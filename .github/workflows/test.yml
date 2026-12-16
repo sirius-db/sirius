@@ -183,7 +183,10 @@ jobs:
       - name: Build Simpatico cache GPU regression workers and codec tests
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} cmake --build build/release \
-            --target simpatico_cache_gpu_tests test_compressed_table_io test_masked_decode_variants
+            --target simpatico_cache_gpu_tests test_compressed_table_io test_masked_decode_variants \
+            test_hpln_describe test_chunk_test_utils test_chunk_cursor test_chunk_validity \
+            test_chunk_bitpack test_chunk_stored test_chunk_ans_blocks test_chunk_delta \
+            test_chunk_dictionary test_chunk_str_split test_chunk_decode_equivalence
 
       - name: Package build artifacts
         run: tar -cf build.tar build/release/ sirius-duckdb/build/release/
@@ -294,6 +297,18 @@ jobs:
             build/release/simpatico_codegen/test_compressed_table_io
           pixi run -e ${{ matrix.cuda.pixi-environment }} \
             build/release/simpatico_codegen/test_masked_decode_variants
+
+      - name: Test Simpatico chunk decode
+        run: |
+          for test in test_hpln_describe test_chunk_test_utils test_chunk_cursor \
+            test_chunk_validity test_chunk_bitpack test_chunk_stored test_chunk_ans_blocks \
+            test_chunk_delta test_chunk_dictionary test_chunk_str_split \
+            test_chunk_decode_equivalence; do
+            echo "::group::${test}"
+            pixi run -e ${{ matrix.cuda.pixi-environment }} \
+              "build/release/simpatico_codegen/${test}"
+            echo "::endgroup::"
+          done
 
       - name: Run C++ unit tests
         id: cpp-tests

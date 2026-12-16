@@ -103,6 +103,8 @@ struct Error {
   friend class PlanNode;
   friend class Plan;
   friend class Context;
+  friend class PreparedPlan;
+  friend class Execution;
   friend class ObjectStoreConfigBuilder;
   friend class ObjectStoreRegistry;
 };

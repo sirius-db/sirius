@@ -30,7 +30,6 @@
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
-#include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
 #include <duckdb/common/file_system.hpp>
 #include <duckdb/common/path.hpp>
 #include <duckdb/common/types/value_map.hpp>
@@ -38,11 +37,7 @@
 #include <duckdb/common/vector/struct_vector.hpp>
 #include <duckdb/common/vector/unified_vector_format.hpp>
 #include <duckdb/main/client_context.hpp>
-#include <duckdb/main/connection.hpp>
-#include <duckdb/main/database.hpp>
-#include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/main/query_result_stream.hpp>
-#include <duckdb/transaction/meta_transaction.hpp>
 #include <log/logging.hpp>
 #include <memory/device_transfer.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
@@ -304,20 +299,6 @@ std::shared_ptr<physical_check_counters> iceberg_counters(duckdb::ClientContext&
   return state ? state->physical_counters() : nullptr;
 }
 
-bool iceberg_metadata_accepts_expected_table_uuid(duckdb::ClientContext& context)
-{
-  duckdb::ExtensionLoader loader(duckdb::DatabaseInstance::GetDatabase(context), "iceberg");
-  auto entry = loader.TryGetTableFunction(duckdb::Identifier("iceberg_metadata"));
-  if (!entry) return false;
-  duckdb::Identifier const option("expected_table_uuid");
-  auto const& functions = entry->Cast<duckdb::TableFunctionCatalogEntry>().functions.functions;
-  return std::ranges::any_of(functions, [&](auto const& function) {
-    auto const& signature = function->GetSignature();
-    auto const kwargs     = signature.GetTypedKwargs();
-    return signature.GetParameterIndexByName(option).IsValid() || (kwargs && kwargs->Find(option));
-  });
-}
-
 }  // namespace
 
 void validate_deletion_vector_claims(iceberg_delete_discovery const& files)
@@ -379,44 +360,34 @@ std::unordered_set<std::string> iceberg_files_without_partition_values(
   return files;
 }
 
-inventory_result read_delete_inventory(
-  duckdb::ClientContext& context,
-  std::string const& table_path,
-  std::optional<int64_t> snapshot_id,
-  std::string_view injection,
-  std::string_view expected_table_uuid,
-  std::function<std::string(duckdb::ClientContext&)> const& unconfirmed_table)
+inventory_result read_delete_inventory(duckdb::ClientContext& context,
+                                       std::string const& table_path,
+                                       iceberg_snapshot_binding const& snapshot,
+                                       std::string_view injection)
 {
   auto counters = iceberg_counters(context);
   iceberg_metadata_connection metadata_conn(context);
-  auto& conn            = metadata_conn.get();
-  std::string arguments = "('" + escape_sql_string(table_path) + "'";
-  if (snapshot_id.has_value()) {
-    arguments += ", snapshot_from_id = " + std::to_string(snapshot_id.value());
-  }
-  auto source = "iceberg_metadata" + arguments;
-  bool const extension_checks_uuid =
-    !expected_table_uuid.empty() && iceberg_metadata_accepts_expected_table_uuid(context);
-  if (extension_checks_uuid) {
-    source +=
-      ", expected_table_uuid = '" + escape_sql_string(std::string(expected_table_uuid)) + "'";
-  }
-  source += ")";
+  auto& conn           = metadata_conn.get();
+  auto const arguments = "('" + escape_sql_string(table_path) +
+                         "', snapshot_from_id = " + std::to_string(snapshot.snapshot_id);
+  // A path or catalog name can resolve to a different table with the same snapshot ID.
+  // Verify the UUID in the call that lists the entries, including on every replan.
+  auto const source = "iceberg_metadata" + arguments + ", expected_table_uuid = '" +
+                      escape_sql_string(snapshot.table_uuid) + "')";
   // status is the entry's liveness (ADDED / EXISTING / DELETED); a manifest keeps listing entries
   // that later commits retired. Without this filter a delete file that a compaction replaced is
   // read back as live and removes rows the current snapshot keeps.
   auto const live = source + " WHERE status <> 'DELETED'";
 
+  constexpr auto missing_result =
+    "the iceberg delete probe returned no rows, so the table's delete files could not be inspected";
+  auto const read_error = [](std::string const& detail) {
+    return inventory_query_error("the iceberg delete probe could not read this table's metadata (" +
+                                 detail + "), so its delete files could not be inspected");
+  };
   // Injection is latched by the planning attempt, after the original scan bound successfully.
-  if (injection == "missing") throw inventory_query_error("", true);
-  if (injection == "fail") throw inventory_query_error("injected inventory query failure", false);
-  if (unconfirmed_table && !extension_checks_uuid) {
-    // Returned, not thrown: an exception from the callback would invalidate this connection's
-    // transaction, which the inventory query below runs in.
-    std::string reason;
-    conn.read_catalog([&](duckdb::ClientContext& inner) { reason = unconfirmed_table(inner); });
-    if (!reason.empty()) throw inventory_query_error(reason, false, /*unconfirmed=*/true);
-  }
+  if (injection == "missing") throw inventory_query_error(missing_result);
+  if (injection == "fail") throw read_error("injected inventory query failure");
   // One query supplies the equality count and the inventory the equality plan is checked against.
   if (counters) ++counters->iceberg_manifest_walks;
   auto meta_result = conn.Submit(
@@ -424,8 +395,8 @@ inventory_result read_delete_inventory(
     "data_sequence_number "
     "FROM " +
     live);
-  if (!meta_result) throw inventory_query_error("", true);
-  if (meta_result->HasError()) throw inventory_query_error(meta_result->GetError(), false);
+  if (!meta_result) throw inventory_query_error(missing_result);
+  if (meta_result->HasError()) throw read_error(meta_result->GetError());
   inventory_result result{iceberg_delete_inventory{}, 0};
   result.inventory->table = table_path;
   std::vector<duckdb::unique_ptr<duckdb::DataChunk>> chunks;
@@ -451,7 +422,7 @@ inventory_result read_delete_inventory(
     }
     if (stream.HasError()) throw std::runtime_error(stream.GetError());
   } catch (std::exception const& error) {
-    throw inventory_query_error(error.what(), false);
+    throw read_error(error.what());
   }
   for (auto& chunk : chunks) {
     for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
@@ -484,8 +455,8 @@ inventory_result read_delete_inventory(
                   [](auto const& entry) { return entry.content == "POSITION_DELETES"; })) {
     auto listed =
       conn.Query("SELECT path, partition_spec_id FROM iceberg_manifests" + arguments + ")");
-    if (!listed) throw inventory_query_error("", true);
-    if (listed->HasError()) throw inventory_query_error(listed->GetError(), false);
+    if (!listed) throw inventory_query_error(missing_result);
+    if (listed->HasError()) throw read_error(listed->GetError());
     while (auto chunk = listed->Fetch()) {
       if (chunk->size() == 0) break;
       for (duckdb::idx_t i = 0; i < chunk->size(); ++i)
@@ -502,11 +473,9 @@ inventory_result read_delete_inventory(
       if (!result.inventory->manifest_specs.contains(entry.manifest_path))
         throw inventory_query_error(
           "the manifest list read for " + table_path + " does not list manifest '" +
-            entry.manifest_path +
-            "', which its entries were read from: the table was replaced between the two reads, "
-            "so its delete files cannot be tied to the bound table",
-          false,
-          /*unconfirmed=*/true);
+          entry.manifest_path +
+          "', which its entries were read from: the table was replaced between the two reads, "
+          "so its delete files cannot be tied to the bound table");
     }
   }
   if (counters) {

@@ -2,19 +2,17 @@
 #include "c_api/context_internal.hpp"
 #include "c_api/engine_type.hpp"
 #include "c_api/error_internal.hpp"
-#include "c_api/plan_internal.hpp"
 #include "c_api/prepare_internal.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/scan/parquet_metadata.hpp"
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
-#include "planner/bound_parquet_scan.hpp"
+#include "planner/prepared_expression_lowering.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
 #include <filesystem>
 #include <stdexcept>
-#include <variant>
 
 struct sirius_bindings {};
 
@@ -23,6 +21,9 @@ struct sirius_prepare_options {
 };
 
 namespace sirius::c_api {
+using planner::prepared_filter;
+using planner::prepared_node;
+
 namespace {
 
 struct prepare_failure : std::runtime_error {
@@ -31,17 +32,6 @@ struct prepare_failure : std::runtime_error {
   {
   }
   sirius_status status;
-};
-
-struct prepared_node;
-
-struct prepared_filter {
-  std::unique_ptr<const prepared_node> input;
-};
-
-struct prepared_node {
-  const sirius_plan_node& plan_node;
-  std::variant<planner::bound_parquet_scan, prepared_filter> binding;
 };
 
 std::string bind_local_path(const std::string& path)
@@ -75,11 +65,11 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
     planner::validate_bound_parquet_scan(description);
     return std::make_unique<prepared_node>(prepared_node{node, std::move(description)});
   }
-  // All filter expressions representable by the current builder are supported:
-  // scoped columns, Boolean and INT64 literals, and typed comparisons.
   if (const auto* filter = std::get_if<plan::filter>(&node.value)) {
     return std::make_unique<prepared_node>(
-      prepared_node{node, prepared_filter{bind_node(*filter->input)}});
+      prepared_node{node,
+                    prepared_filter{bind_node(*filter->input),
+                                    planner::lower_prepared_expression(*filter->predicate)}});
   }
   throw prepare_failure(SIRIUS_UNSUPPORTED, "Preparation does not support this plan node");
 }
@@ -141,19 +131,16 @@ void verify_sources(const prepared_node& node,
 {
   if (const auto* scan = std::get_if<planner::bound_parquet_scan>(&node.binding)) {
     verify_parquet_files(*scan, manager, source_check);
-    return;
+  } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
+    verify_sources(*filter->input, manager, source_check);
+  } else {
+    throw prepare_failure(SIRIUS_UNSUPPORTED,
+                          "Source verification does not support this plan node");
   }
-  verify_sources(*std::get<prepared_filter>(node.binding).input, manager, source_check);
 }
 
 }  // namespace
 }  // namespace sirius::c_api
-
-struct sirius_prepared_plan {
-  std::shared_ptr<duckdb::SiriusContext> engine;
-  sirius::c_api::plan::owner<sirius_plan> plan;
-  std::unique_ptr<const sirius::c_api::prepared_node> root;
-};
 
 sirius_status sirius_bindings_local(sirius_bindings** out, sirius_error** error) noexcept
 {

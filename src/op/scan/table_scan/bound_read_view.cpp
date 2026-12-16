@@ -18,6 +18,7 @@
 
 #include "exec/stream_plan_bindings.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "sirius_registration.hpp"
@@ -91,6 +92,34 @@ void number(std::string& out, uint64_t value)
 }
 
 void boolean(std::string& out, bool value) { append(out, 'b', value ? "1" : "0"); }
+
+// Hashes the canonical, length-delimited encoding of the spec, so the result depends only on
+// the spec's values. Doubles contribute their bit pattern.
+uint64_t generator_spec_hash(generator::generator_spec const& spec)
+{
+  auto real = [](std::string& out, double value) {
+    uint64_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    number(out, bits);
+  };
+  std::string text;
+  append(text, 'v', "sirius.generate.spec.1");
+  number(text, spec.num_batches);
+  number(text, spec.rows_per_batch);
+  number(text, spec.seed);
+  number(text, spec.columns.size());
+  for (auto const& column : spec.columns) {
+    append(text, 's', column.name);
+    number(text, static_cast<uint8_t>(column.type));
+    number(text, static_cast<uint8_t>(column.dist));
+    real(text, column.p1);
+    real(text, column.p2);
+    real(text, column.cardinality);
+    real(text, column.null_fraction);
+  }
+  return duckdb::Hash(text.data(), text.size());
+}
 
 template <typename MAP, typename VALUE>
 void append_sorted_map(std::string& out, MAP const& map, VALUE&& encode_value)
@@ -391,6 +420,16 @@ bound_read_view capture(capture_input input, duckdb::ClientContext& context)
     identity.bound_types = sirius::to_duckdb_vec(binding.types);
     identity.bound_names = duckdb::vector<std::string>(binding.names.begin(), binding.names.end());
     identity.data_view   = stream_identity{typed->stream_id};
+  } else if (source->kind == source_kind::generator) {
+    auto const* typed = dynamic_cast<generator::GenerateFunctionData const*>(input.bind_data);
+    if (!typed) throw std::runtime_error("generator capture has no GenerateFunctionData");
+    auto const& spec = typed->spec;
+    for (auto const& column : spec.columns) {
+      identity.bound_types.push_back(generator::to_logical_type(column.type));
+      identity.bound_names.push_back(column.name);
+    }
+    identity.data_view = generator_identity{
+      generator_spec_hash(spec), spec.num_batches, spec.rows_per_batch, spec.seed};
   } else if (source->kind == source_kind::parquet_s3) {
     auto const* typed = dynamic_cast<duckdb::SiriusReadParquetBindData const*>(input.bind_data);
     if (!typed) throw std::runtime_error("Sirius S3 capture has no typed bind data");
@@ -524,7 +563,9 @@ bound_read_view capture(capture_input input, duckdb::ClientContext& context)
   }
   if (!view.replay_policy.permits_cpu_replay) {
     switch (view.replay_policy.source) {
-      case transparent::byte_source_class::stream: view.replay_policy.reason = "stream"; break;
+      case transparent::byte_source_class::stream:
+        view.replay_policy.reason = source->kind == source_kind::generator ? "generator" : "stream";
+        break;
       case transparent::byte_source_class::sirius_owned_s3: view.replay_policy.reason = "s3"; break;
       default: view.replay_policy.reason = "connector policy"; break;
     }
@@ -543,8 +584,7 @@ bound_read_view capture(capture_input input, duckdb::ClientContext& context)
   }
   view.selector_evidence_required = source->selector_outside_bind_data;
   if (view.selector_evidence_required && input.named_parameters) {
-    auto evidence                = selector_evidence(input.parameters, *input.named_parameters);
-    auto const explicit_snapshot = input.named_parameters->find("snapshot_from_id");
+    auto evidence = selector_evidence(input.parameters, *input.named_parameters);
     if (source->function_name == "iceberg_scan") {
       // Rebinding the same arguments can select another table or snapshot with the same data
       // files.
@@ -553,10 +593,8 @@ bound_read_view capture(capture_input input, duckdb::ClientContext& context)
         append(evidence, 'i', snapshot->table_uuid);
         number(evidence, snapshot->snapshot_id);
         number(evidence, snapshot->schema_id);
+        view.logical_selector_evidence = std::move(evidence);
       }
-      bool const pinned =
-        explicit_snapshot != input.named_parameters->end() && !explicit_snapshot->second.IsNull();
-      if (snapshot || pinned) view.logical_selector_evidence = std::move(evidence);
     } else {
       view.logical_selector_evidence = std::move(evidence);
     }
@@ -668,6 +706,12 @@ std::shared_ptr<bound_read_identity const> make_bound_read_identity_preanalyzed(
   } else if (auto stream = std::get_if<stream_identity>(&identity.data_view)) {
     if (!paths.empty()) throw std::invalid_argument("Stream read view has file inventory");
     number(text, stream->stream_id);
+  } else if (auto const* generated = std::get_if<generator_identity>(&identity.data_view)) {
+    if (!paths.empty()) throw std::invalid_argument("Generator read view has file inventory");
+    number(text, generated->spec_hash);
+    number(text, generated->num_batches);
+    number(text, generated->rows_per_batch);
+    number(text, generated->seed);
   } else {
     auto const& provider = std::get<provider_read_identity>(identity.data_view);
     if (!paths.empty() || provider.key.empty())
@@ -677,22 +721,6 @@ std::shared_ptr<bound_read_identity const> make_bound_read_identity_preanalyzed(
   text += tail;
   identity.fingerprint.hash = duckdb::Hash(text.data(), text.size());
   return std::make_shared<bound_read_identity const>(std::move(identity));
-}
-
-// What a verified Iceberg scan publishes about its binding, or nullopt when it publishes nothing.
-std::optional<duckdb::BindInfo> iceberg_bind_info(duckdb::BoundTableFunction const& function,
-                                                  duckdb::FunctionData const* bind_data,
-                                                  duckdb::ClientContext& context)
-{
-  if (!function.get_bind_info || !bind_data) return std::nullopt;
-  duckdb::TableFunctionGetBindInfoInput input(context,
-                                              const_cast<duckdb::FunctionData*>(bind_data));
-  auto info = function.get_bind_info(input);
-  // A path scan binds as EXTERNAL and a catalog table as TABLE; both publish these options.
-  if (info.type != duckdb::ScanType::EXTERNAL && info.type != duckdb::ScanType::TABLE) {
-    return std::nullopt;
-  }
-  return info;
 }
 
 // The published option @p name when it is present, not NULL and of @p type.
@@ -707,27 +735,22 @@ duckdb::Value const* bind_option(duckdb::BindInfo const& info,
 }
 }  // namespace
 
-std::optional<std::string> capture_iceberg_table_uuid(duckdb::BoundTableFunction const& function,
-                                                      duckdb::FunctionData const* bind_data,
-                                                      duckdb::ClientContext& context)
-{
-  auto const info = iceberg_bind_info(function, bind_data, context);
-  if (!info) return std::nullopt;
-  auto const* uuid = bind_option(*info, "table_uuid", duckdb::LogicalTypeId::VARCHAR);
-  if (!uuid || duckdb::StringValue::Get(*uuid).empty()) return std::nullopt;
-  return duckdb::StringValue::Get(*uuid);
-}
-
 std::optional<iceberg_snapshot_binding> capture_iceberg_snapshot(
   duckdb::BoundTableFunction const& function,
   duckdb::FunctionData const* bind_data,
   duckdb::ClientContext& context)
 {
-  auto const info = iceberg_bind_info(function, bind_data, context);
-  if (!info) return std::nullopt;
-  auto const* uuid   = bind_option(*info, "table_uuid", duckdb::LogicalTypeId::VARCHAR);
-  auto const* id     = bind_option(*info, "snapshot_id", duckdb::LogicalTypeId::BIGINT);
-  auto const* schema = bind_option(*info, "schema_id", duckdb::LogicalTypeId::INTEGER);
+  if (!function.get_bind_info || !bind_data) return std::nullopt;
+  duckdb::TableFunctionGetBindInfoInput input(context,
+                                              const_cast<duckdb::FunctionData*>(bind_data));
+  auto const info = function.get_bind_info(input);
+  // Path scans bind as EXTERNAL and catalog tables bind as TABLE.
+  if (info.type != duckdb::ScanType::EXTERNAL && info.type != duckdb::ScanType::TABLE) {
+    return std::nullopt;
+  }
+  auto const* uuid   = bind_option(info, "table_uuid", duckdb::LogicalTypeId::VARCHAR);
+  auto const* id     = bind_option(info, "snapshot_id", duckdb::LogicalTypeId::BIGINT);
+  auto const* schema = bind_option(info, "schema_id", duckdb::LogicalTypeId::INTEGER);
   if (!uuid || !id || !schema) return std::nullopt;
   auto const& table_uuid = duckdb::StringValue::Get(*uuid);
   auto const snapshot_id = id->GetValue<int64_t>();

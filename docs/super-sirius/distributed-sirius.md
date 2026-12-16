@@ -414,7 +414,9 @@ single-process plan already partitions:
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to worker 0; after a distributed sort, ordered by worker and by `MERGE_SORT`'s positions within a worker |
 
-`GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement. A `CTE`
+`GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement, and so does
+the `DISCARD_SINK` of a `COPY ... (FORMAT sirius_discard)`: each worker drops and counts the rows
+it holds, and the `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` above it gathers the counts. A `CTE`
 places nothing itself: each worker materializes its share, and the `CTE_SCAN`s under the consumer side
 take the materialization's placement. A hash exchange may start from an input on worker 0 alone (a
 gathered scalar): worker 0 sends its rows by key, and the other workers' copies of it hold none.
