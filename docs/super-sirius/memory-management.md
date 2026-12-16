@@ -256,7 +256,7 @@ tier it relieves, which for a batch stored compressed is not what reaches the ho
 disk. `sirius::spill::io_stats` (`src/data/spill_io_stats.hpp`) counts both directions in
 stored bytes: batches moved to host and to disk (source and stored bytes, so a compressed file
 counts as its file size, and the time the stores took), GPU batches stored compressed (input
-and output bytes), batches that qualified and were stored uncompressed (no headroom, a busy
+and output bytes), attempts to fall back to an uncompressed write (no headroom, a busy
 allocation tracker, too small a saving, a failed encode, a failed store of the compressed
 form), what the encodes reserved and their peak demand, batches the exchange received
 into host memory, and whole batches converted back to the GPU from host and from disk (stored
@@ -293,6 +293,10 @@ What the fields of the line mean:
   (`fixed_size_host_memory_resource::get_block_size()`).
 - `to_host_micros` and `to_disk_micros` time every store, compressed or not, with an attempt at
   compression that was given up. `compress_micros` is their part for batches stored compressed.
+- `uncompressed_fallback_bytes` counts the source bytes each time Sirius falls back to an
+  uncompressed write. If that write fails and the retry also falls back, the same batch
+  counts twice. Use `to_host_stored_bytes` and `to_disk_stored_bytes` for bytes successfully
+  stored in each tier.
 - `encode_failed` counts the attempts in which the encoder threw. `compressed_store_failed`
   counts the batches that encoded and whose compressed form could not be stored: the host
   blocks, the copy to them or the file write failed. Each is counted where it happens, and the

@@ -56,9 +56,9 @@ struct io_totals {
   std::uint64_t compressed_input_bytes{0};
   std::uint64_t compressed_output_bytes{0};
   std::uint64_t compress_micros{0};  ///< their part of to_host_micros and to_disk_micros
-  // Batches that qualified for compression and were stored uncompressed: the encoder declined
-  // them, the encoder threw (encode_failed), or they encoded and the compressed form could not
-  // be stored (compressed_store_failed: the host blocks, the copy or the file).
+  // A compression attempt can end in a decline, an encode failure, or a failed store of
+  // the compressed batch. Each fallback counts the source bytes before the uncompressed
+  // write starts. If that write fails, a retry can count the same bytes again.
   std::uint64_t declined_no_headroom{0};
   std::uint64_t declined_tracker_busy{0};
   std::uint64_t declined_small_saving{0};
@@ -141,8 +141,8 @@ class io_stats {
                     bool compressed_from_gpu,
                     std::uint64_t micros = 0) noexcept;
 
-  /// A batch of @p bytes qualified for compression and is stored uncompressed, after an attempt
-  /// that took @p micros and that the encoder declined for @p reason.
+  /// Count @p bytes before trying the uncompressed write. The encoder declined the batch
+  /// for @p reason after @p micros.
   void record_uncompressed_fallback(encode_outcome reason,
                                     std::size_t bytes,
                                     std::uint64_t micros = 0) noexcept;
