@@ -1679,6 +1679,80 @@ TEST_CASE("merge sort starts every pass from the derived sizes after a task shra
   REQUIRE(test.merge->counters().shrinks == 1);
 }
 
+TEST_CASE("merge sort reserves every batch of a run that one task may convert whole",
+          "[merge_sort_arming]")
+{
+  // Four runs under a fan-in of 2: two intermediate passes, then the final one over their two
+  // runs, which hold one batch per task that wrote them.
+  host_runs_merge test(20000, 4096, 4, 2);
+
+  // The first pass, task by task.
+  auto next                   = test.merge->get_next_task_input_data();
+  auto const first_pass       = cursor_ids(require_windowed_input(next));
+  auto const reads_first_pass = [&first_pass](const merge::windowed_merge_input& input) {
+    auto const ids = cursor_ids(input);
+    return std::all_of(ids.begin(), ids.end(), [&](auto id) {
+      return std::find(first_pass.begin(), first_pass.end(), id) != first_pass.end();
+    });
+  };
+  while (reads_first_pass(require_windowed_input(next))) {
+    test.run(*next);
+    next = test.merge->get_next_task_input_data();
+  }
+
+  // Its run is complete: every batch in the repository that the second pass does not read. As
+  // packed host batches no row-range reader serves them, so a task converts them whole.
+  auto const second_pass = cursor_ids(require_windowed_input(next));
+  std::map<std::uint64_t, std::size_t> intermediate_bytes;
+  for (auto id : test.repo.get_batch_ids(0)) {
+    if (std::find(second_pass.begin(), second_pass.end(), id) != second_pass.end()) { continue; }
+    auto batch = test.repo.get_data_batch_by_id(id, 0);
+    REQUIRE(batch);
+    intermediate_bytes.emplace(id, decoded_bytes(*batch));
+    auto mut = batch->to_mutable();
+    mut.convert_to<cucascade::host_data_packed_representation>(
+      sirius::converter_registry::get(), test.fx.host, test.fx.stream_ref());
+  }
+  test.fx.stream.synchronize();
+  REQUIRE(intermediate_bytes.size() >= 4);
+
+  // The second pass, to its end.
+  while (!require_windowed_input(next).final_pass()) {
+    test.run(*next);
+    next = test.merge->get_next_task_input_data();
+  }
+  auto& final_input = require_windowed_input(next);
+  REQUIRE(final_input.cursors().size() == 2);
+  auto const converted_run = std::find_if(
+    final_input.cursors().begin(), final_input.cursors().end(), [&](auto const& cursor) {
+      return intermediate_bytes.contains(cursor.run.batch_ids.front());
+    });
+  REQUIRE(converted_run != final_input.cursors().end());
+  auto const& run = converted_run->run;
+  REQUIRE(run.batch_ids.size() == intermediate_bytes.size());
+
+  // A converted batch stays on the GPU until the task commits. The task enters the run's first
+  // batch, and each later one once it has read the batch before it: that batch's rows, at eight
+  // bytes each, of an output that holds the target and one more round.
+  std::vector<merge::convertible_batch> batches;
+  std::size_t run_bytes = 0;
+  for (std::size_t b = 0; b < run.batch_ids.size(); ++b) {
+    auto const bytes = intermediate_bytes.at(run.batch_ids[b]);
+    batches.push_back(
+      {.bytes = bytes, .unlock_bytes = b == 0 ? 0 : run.batch_rows[b - 1] * sizeof(int64_t)});
+    run_bytes += bytes;
+  }
+  auto const config = final_input.config();
+  auto const max_output =
+    config.output_target_bytes + config.effective_round_rows() * sizeof(int64_t);
+  auto const fallback = merge::estimate_converted_bytes(batches, max_output);
+  // More than the one batch the run is at, and less than the whole run.
+  REQUIRE(fallback >= batches[0].bytes + batches[1].bytes);
+  REQUIRE(fallback < run_bytes);
+  REQUIRE(final_input.get_estimated_size_in_bytes() ==
+          expected_task_bytes(final_input, 0, fallback));
+}
+
 TEST_CASE("merge sort frees the window buffers of its kept mergers when it is finalized",
           "[merge_sort_arming]")
 {
