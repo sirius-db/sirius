@@ -42,14 +42,17 @@ namespace sirius::planner {
  * Works on DuckDB's optimized, unresolved plan, like the other subquery rewrites of the transparent
  * path. The aggregate keeps its table indexes and result types, so nothing above it changes.
  *
- * @param context Client context of the query
- * @param binder  Binder that hands out the table indexes of the new CTE and its scans
- * @param plan    Root of the plan to rewrite in place
+ * @param context            Client context of the query
+ * @param binder             Binder that hands out the table indexes of the new CTE and its scans
+ * @param plan               Root of the plan to rewrite in place
+ * @param read_view_captures Optional counter receiving the number of scan read views captured
+ *                           during this pass
  * @return The number of subqueries rewritten
  */
 [[nodiscard]] std::size_t share_scans_with_scalar_subqueries(
   duckdb::ClientContext& context,
   duckdb::Binder& binder,
-  duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
+  duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
+  std::size_t* read_view_captures = nullptr);
 
 }  // namespace sirius::planner

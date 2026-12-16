@@ -17,6 +17,7 @@
 #include "planner/sirius_plan_scalar_subquery_scan_sharing.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -45,6 +46,8 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace sirius::planner {
@@ -465,40 +468,279 @@ bool reads_runtime_filter(Expression const& expression)
   return found;
 }
 
-/// Per scan of a plan, the number of the plan's scans, itself included, that read the same view of
-/// the same source.
-using source_scan_counts = std::unordered_map<duckdb::LogicalGet const*, std::size_t>;
+/**
+ * @brief Lightweight schema key used to partition @c duckdb::LogicalGet nodes before capturing
+ *        bound read views.
+ *
+ * Two scans can satisfy @c same_source only when their table function name, output column types,
+ * and output column names match. Partitioning scans by @c scan_schema_key lets
+ * @c source_scan_counter avoid capturing read views for scans whose schema differs from every
+ * candidate pair.
+ */
+struct scan_schema_key {
+  duckdb::Identifier function_name;                    ///< Bound table function name
+  duckdb::vector<duckdb::LogicalType> returned_types;  ///< Full output column types of the scan
+  duckdb::vector<duckdb::Identifier> names;            ///< Full output column names of the scan
 
-void collect_scans(LogicalOperator const& op, std::vector<duckdb::LogicalGet const*>& scans)
+  /**
+   * @brief Compare two @c scan_schema_key values for equality.
+   *
+   * @return True if the table function name, column types, and column names are all equal.
+   */
+  bool operator==(scan_schema_key const&) const = default;
+};
+
+/**
+ * @brief Hash functor for @c scan_schema_key compatible with @c scan_schema_key::operator==.
+ */
+struct scan_schema_key_hash {
+  /**
+   * @brief Compute a combined hash of @p key's table function name, column types, and column names.
+   *
+   * @param key Schema key to hash.
+   * @return Hash value consistent with @c scan_schema_key::operator==.
+   */
+  std::size_t operator()(scan_schema_key const& key) const noexcept
+  {
+    auto seed = key.function_name.Hash();
+    for (auto const& type : key.returned_types) {
+      seed = duckdb::CombineHash(seed, type.Hash());
+    }
+    for (auto const& name : key.names) {
+      seed = duckdb::CombineHash(seed, name.Hash());
+    }
+    return static_cast<std::size_t>(seed);
+  }
+};
+
+/**
+ * @brief Extract the @c scan_schema_key of @p scan.
+ *
+ * @param scan Logical table scan whose schema metadata is extracted.
+ * @return A @c scan_schema_key holding @p scan's function name, returned types, and column names.
+ */
+scan_schema_key schema_of(duckdb::LogicalGet const& scan)
 {
-  if (op.type == LogicalOperatorType::LOGICAL_GET) {
-    scans.push_back(&op.Cast<duckdb::LogicalGet>());
-  }
-  for (auto const& child : op.children) {
-    collect_scans(*child, scans);
-  }
+  return {scan.function.GetName(), scan.returned_types, scan.names};
 }
 
 /**
- * @brief Count, for each scan of a plan, the scans that read the same view of the same source
- *
- * @param context Client context of the query
- * @param plan    Root of the plan
- * @return The count per scan of @p plan
+ * @brief Hash functor for @c scan_source delegating to @c scan_source::hash.
  */
-source_scan_counts count_scans_per_source(duckdb::ClientContext& context,
-                                          LogicalOperator const& plan)
-{
-  std::vector<duckdb::LogicalGet const*> scans;
-  collect_scans(plan, scans);
-  source_scan_counts counts;
-  for (auto const* scan : scans) {
-    counts.emplace(scan, std::ranges::count_if(scans, [&](auto const* other) {
-                     return same_source(context, *scan, *other);
-                   }));
+struct scan_source_hash {
+  /**
+   * @brief Compute the hash of @p source.
+   *
+   * @param source Captured scan source identity to hash.
+   * @return Hash value returned by @c scan_source::hash.
+   */
+  std::size_t operator()(scan_source const& source) const noexcept { return source.hash(); }
+};
+
+/**
+ * @brief Counts scans per source view during scalar subquery scan sharing while capturing each
+ *        @c duckdb::LogicalGet's bound read view at most once.
+ *
+ * Candidate pairs are checked by caching each probed scan's captured @c scan_source in
+ * @c cached_sources_. On the first candidate pair whose two scans satisfy @c same_source,
+ * @c source_scan_counter walks @c root_ once and partitions every non-sampled @c duckdb::LogicalGet
+ * by @c scan_schema_key into @c uncounted_by_schema_. Counting a schema bucket reuses and erases
+ * any entries already in @c cached_sources_, captures each remaining unprobed scan in that bucket
+ * once via @c capture_scan_source, groups equivalent scans by @c scan_source, records each scan's
+ * group identifier and group size in @c scan_groups_, and erases the bucket from
+ * @c uncounted_by_schema_.
+ *
+ * @invariant Once a schema bucket is erased from @c uncounted_by_schema_ and recorded in
+ *            @c counted_schemas_, every scan in that bucket has also been removed from
+ *            @c cached_sources_. Therefore @c share_rows may safely destroy the rewritten
+ *            subquery's @c duckdb::LogicalGet because no live pointer to that scan remains in
+ *            @c uncounted_by_schema_ or @c cached_sources_, and @c scan_groups_ is queried by
+ *            pointer address only.
+ */
+class source_scan_counter {
+ public:
+  /**
+   * @brief Construct a @c source_scan_counter for a single rewrite pass over @p root.
+   *
+   * @param context            DuckDB client context used by @c capture_scan_source.
+   * @param root               Reference to the plan root pointer, which @c share_rows may replace
+   *                           with a new @c duckdb::LogicalMaterializedCTE.
+   * @param read_view_captures Optional counter incremented on every @c capture_scan_source call,
+   *                           or @c nullptr when capture counting is not requested.
+   */
+  source_scan_counter(duckdb::ClientContext& context,
+                      unique_ptr<LogicalOperator> const& root,
+                      std::size_t* read_view_captures)
+    : context_(context), root_(root), read_view_captures_(read_view_captures)
+  {
   }
-  return counts;
-}
+
+  /**
+   * @brief Check whether @p outer_scan and @p sub_scan read the same source view and are the only
+   *        two scans of that view in the plan.
+   *
+   * Rejects sampled scans and schema mismatches without capturing read views. If the schema of
+   * @p outer_scan has already been counted, answers directly from @c scan_groups_ without further
+   * captures; otherwise caches captures for @p outer_scan and @p sub_scan in @c cached_sources_
+   * and counts their schema bucket only when they match.
+   *
+   * @param outer_scan The outer query's @c duckdb::LogicalGet.
+   * @param sub_scan   The scalar aggregate subquery's @c duckdb::LogicalGet.
+   * @return True if @p outer_scan and @p sub_scan are distinct scans reading the same source view
+   *         and no third scan in @c root_ reads that view; false otherwise.
+   */
+  [[nodiscard]] bool is_only_pair_of_source(duckdb::LogicalGet const& outer_scan,
+                                            duckdb::LogicalGet const& sub_scan)
+  {
+    if (&outer_scan == &sub_scan || outer_scan.extra_info.sample_options ||
+        sub_scan.extra_info.sample_options ||
+        outer_scan.function.GetName() != sub_scan.function.GetName() ||
+        outer_scan.returned_types != sub_scan.returned_types ||
+        outer_scan.names != sub_scan.names) {
+      return false;
+    }
+
+    if (auto const outer_it = scan_groups_.find(&outer_scan); outer_it != scan_groups_.end()) {
+      auto const sub_it = scan_groups_.find(&sub_scan);
+      return sub_it != scan_groups_.end() && outer_it->second.group_id == sub_it->second.group_id &&
+             outer_it->second.count == 2;
+    }
+    auto const schema = schema_of(outer_scan);
+    if (counted_schemas_.contains(schema)) { return false; }
+
+    if (!capture_cached(outer_scan) || !capture_cached(sub_scan)) { return false; }
+    if (!(*cached_sources_.at(&outer_scan) == *cached_sources_.at(&sub_scan))) { return false; }
+
+    if (!scans_collected_) {
+      collect_uncounted_scans(*root_);
+      scans_collected_ = true;
+    }
+    count_schema(schema);
+    auto const it = scan_groups_.find(&outer_scan);
+    return it != scan_groups_.end() && it->second.count == 2;
+  }
+
+ private:
+  /**
+   * @brief Equivalence-class identifier and member count assigned to a counted @c
+   * duckdb::LogicalGet.
+   */
+  struct group_info {
+    std::size_t group_id = 0;  ///< Pass-unique identifier for the scan's source-view group
+    std::size_t count    = 0;  ///< Total number of scans in the plan belonging to this group
+  };
+
+  /**
+   * @brief Capture @p scan's @c scan_source and increment @c read_view_captures_ if set.
+   *
+   * @param scan Logical table scan to capture.
+   * @return The captured @c scan_source, or @c std::nullopt if @p scan is ineligible or cannot be
+   *         captured.
+   */
+  std::optional<scan_source> capture(duckdb::LogicalGet const& scan)
+  {
+    if (read_view_captures_) { ++(*read_view_captures_); }
+    return capture_scan_source(context_, scan);
+  }
+
+  /**
+   * @brief Ensure @p scan has a cached capture entry in @c cached_sources_, capturing it at most
+   *        once.
+   *
+   * @param scan Logical table scan to probe and cache.
+   * @return True if @p scan produced a valid @c scan_source; false if capture yielded
+   *         @c std::nullopt.
+   */
+  bool capture_cached(duckdb::LogicalGet const& scan)
+  {
+    auto [it, inserted] = cached_sources_.try_emplace(&scan, std::nullopt);
+    if (inserted) { it->second = capture(scan); }
+    return it->second.has_value();
+  }
+
+  /**
+   * @brief Recursively collect all non-sampled @c duckdb::LogicalGet nodes under @p op into
+   *        @c uncounted_by_schema_.
+   *
+   * @param op Root of the logical operator subtree to traverse.
+   */
+  void collect_uncounted_scans(LogicalOperator const& op)
+  {
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+      auto const& get = op.Cast<duckdb::LogicalGet>();
+      if (!get.extra_info.sample_options) { uncounted_by_schema_[schema_of(get)].push_back(&get); }
+    }
+    for (auto const& child : op.children) {
+      collect_uncounted_scans(*child);
+    }
+  }
+
+  /**
+   * @brief Capture and group all scans in the @p schema bucket, reusing any entries already in
+   *        @c cached_sources_.
+   *
+   * Moves the bucket out of @c uncounted_by_schema_, marks @p schema in @c counted_schemas_,
+   * consumes and erases any cached captures for scans in the bucket, captures every remaining
+   * unprobed scan once, groups equal @c scan_source values, and writes the resulting @c group_info
+   * entries into @c scan_groups_.
+   *
+   * @param schema Schema bucket key to count.
+   */
+  void count_schema(scan_schema_key const& schema)
+  {
+    counted_schemas_.insert(schema);
+    auto const bucket_it = uncounted_by_schema_.find(schema);
+    if (bucket_it == uncounted_by_schema_.end()) { return; }
+    auto const scans = std::move(bucket_it->second);
+    uncounted_by_schema_.erase(bucket_it);
+
+    std::unordered_map<scan_source, std::size_t, scan_source_hash> local_groups;
+    std::vector<std::size_t> local_sizes;
+    std::vector<std::pair<duckdb::LogicalGet const*, std::size_t>> assignments;
+    assignments.reserve(scans.size());
+
+    auto const record = [&](duckdb::LogicalGet const* scan, scan_source source) {
+      auto const [it, inserted] = local_groups.try_emplace(std::move(source), local_sizes.size());
+      if (inserted) {
+        local_sizes.push_back(1);
+      } else {
+        ++local_sizes[it->second];
+      }
+      assignments.emplace_back(scan, it->second);
+    };
+
+    for (auto const* scan : scans) {
+      if (auto const cached_it = cached_sources_.find(scan); cached_it != cached_sources_.end()) {
+        auto source = std::move(cached_it->second);
+        cached_sources_.erase(cached_it);
+        if (source) { record(scan, std::move(*source)); }
+      } else if (auto source = capture(*scan)) {
+        record(scan, std::move(*source));
+      }
+    }
+
+    auto const base_group_id = next_group_id_;
+    next_group_id_ += local_sizes.size();
+    for (auto const& [scan, local_id] : assignments) {
+      scan_groups_.emplace(scan, group_info{base_group_id + local_id, local_sizes[local_id]});
+    }
+  }
+
+  duckdb::ClientContext& context_;             ///< DuckDB client context for read-view capture
+  unique_ptr<LogicalOperator> const& root_;    ///< Live reference to the plan root pointer
+  std::size_t* read_view_captures_ = nullptr;  ///< Optional counter of @c capture_scan_source calls
+  bool scans_collected_            = false;    ///< Whether @c collect_uncounted_scans has run
+  std::size_t next_group_id_       = 0;        ///< Next unused source-view group identifier
+  /// Non-sampled scans not yet captured, partitioned by @c scan_schema_key.
+  std::unordered_map<scan_schema_key, std::vector<duckdb::LogicalGet const*>, scan_schema_key_hash>
+    uncounted_by_schema_;
+  /// Schema keys whose buckets have already been counted and removed from @c uncounted_by_schema_.
+  std::unordered_set<scan_schema_key, scan_schema_key_hash> counted_schemas_;
+  /// Cached @c capture_scan_source results for scans probed before their schema bucket is counted.
+  std::unordered_map<duckdb::LogicalGet const*, std::optional<scan_source>> cached_sources_;
+  /// Source-view group membership and count for each eligible scan in a counted schema bucket.
+  std::unordered_map<duckdb::LogicalGet const*, group_info> scan_groups_;
+};
 
 /**
  * @brief The scan under a chain of filters and projections
@@ -750,13 +992,12 @@ void share_rows(duckdb::Binder& binder,
 }
 
 /// Walks the plan matching and rewriting shareable scalar subqueries. A rewrite consumes the only
-/// two scans of its view (see `match_shareable_subquery`), so `counts` stays accurate for every
-/// remaining scan.
+/// two scans of its view (see `match_shareable_subquery`), so `source_counter` stays accurate for
+/// every remaining scan.
 struct rewriter {
-  duckdb::ClientContext& context;
   duckdb::Binder& binder;
   unique_ptr<LogicalOperator>& root;
-  std::optional<source_scan_counts> counts;
+  source_scan_counter source_counter;
   std::size_t rewrites = 0;
 
   /**
@@ -789,11 +1030,9 @@ struct rewriter {
       if (!aggregate) { continue; }
       auto const* const outer_scan = scan_below(*join.children[1 - side]);
       auto const* const sub_scan   = scan_below(*aggregate->children[0]);
-      if (!outer_scan || !sub_scan || !same_source(context, *outer_scan, *sub_scan)) { continue; }
       // The outer scan and the subquery's scan must be the only scans of T's view in the plan.
-      if (!counts) { counts = count_scans_per_source(context, *root); }
-      if (auto const count = counts->find(outer_scan);
-          count == counts->end() || count->second != 2) {
+      if (!outer_scan || !sub_scan ||
+          !source_counter.is_only_pair_of_source(*outer_scan, *sub_scan)) {
         continue;
       }
       // Reject throwing subquery conditions and unpaired runtime filters before flattening or
@@ -876,9 +1115,11 @@ struct rewriter {
 
 std::size_t share_scans_with_scalar_subqueries(duckdb::ClientContext& context,
                                                duckdb::Binder& binder,
-                                               duckdb::unique_ptr<duckdb::LogicalOperator>& plan)
+                                               duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
+                                               std::size_t* read_view_captures)
 {
-  rewriter pass{context, binder, plan};
+  if (read_view_captures) { *read_view_captures = 0; }
+  rewriter pass{binder, plan, source_scan_counter{context, plan, read_view_captures}};
   pass.visit(plan);
   if (pass.rewrites > 0) {
     plan->ResolveOperatorTypes();

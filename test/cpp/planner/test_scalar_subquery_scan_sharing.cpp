@@ -110,9 +110,10 @@ struct transaction_guard {
  * @tparam BeforeRewrite Optional hook invoked on the optimized logical plan before the rewrite
  * @param con            Connection to plan @p query on
  * @param query          SQL query to plan
- * @param rewrite        Whether to apply `share_scans_with_scalar_subqueries`
- * @param consume        Receives the resolved logical plan
- * @param before_rewrite Optional hook to inspect or mutate the optimized plan before rewriting
+ * @param rewrite            Whether to apply `share_scans_with_scalar_subqueries`
+ * @param consume            Receives the resolved logical plan
+ * @param before_rewrite     Optional hook to inspect or mutate the optimized plan before rewriting
+ * @param read_view_captures Optional counter receiving the number of scan read views captured
  * @return The number of subqueries rewritten
  */
 template <class Consume, class BeforeRewrite = decltype([](LogicalOperator&) {})>
@@ -120,7 +121,8 @@ std::size_t with_resolved_plan(Connection& con,
                                std::string const& query,
                                bool rewrite,
                                Consume&& consume,
-                               BeforeRewrite&& before_rewrite = {})
+                               BeforeRewrite&& before_rewrite  = {},
+                               std::size_t* read_view_captures = nullptr)
 {
   auto& context = *con.context;
   disabled_optimizers_guard optimizer_guard(context);
@@ -141,7 +143,8 @@ std::size_t with_resolved_plan(Connection& con,
   before_rewrite(*plan);
   std::size_t rewrites = 0;
   if (rewrite) {
-    rewrites = sirius::planner::share_scans_with_scalar_subqueries(context, *planner.binder, plan);
+    rewrites = sirius::planner::share_scans_with_scalar_subqueries(
+      context, *planner.binder, plan, read_view_captures);
   }
   plan->ResolveOperatorTypes();
   ColumnBindingResolver verifier(true);
@@ -296,14 +299,15 @@ void count_shared_ctes(LogicalOperator const& op,
  * @brief What one planning of a query shows, with or without the rewrite
  */
 struct plan_inspection {
-  std::size_t rewrites         = 0;      ///< The number of subqueries rewritten
-  std::size_t scans            = 0;      ///< The scans of `customer`
-  std::size_t shared_ctes      = 0;      ///< Materialized CTEs created by scan sharing
-  std::size_t shared_cte_scans = 0;      ///< CTE scans reading those materialized CTEs
-  std::size_t gpu_scans        = 0;      ///< The GPU scans of the physical plan, when built
-  std::size_t hinted_scans     = 0;      ///< The scans of `customer` that carry a hint
-  bool filtered                = false;  ///< Whether some aggregate carries a FILTER clause
-  std::string text;                      ///< The printed logical plan
+  std::size_t rewrites           = 0;      ///< The number of subqueries rewritten
+  std::size_t read_view_captures = 0;      ///< The number of scan read views captured
+  std::size_t scans              = 0;      ///< The scans of `customer`
+  std::size_t shared_ctes        = 0;      ///< Materialized CTEs created by scan sharing
+  std::size_t shared_cte_scans   = 0;      ///< CTE scans reading those materialized CTEs
+  std::size_t gpu_scans          = 0;      ///< The GPU scans of the physical plan, when built
+  std::size_t hinted_scans       = 0;      ///< The scans of `customer` that carry a hint
+  bool filtered                  = false;  ///< Whether some aggregate carries a FILTER clause
+  std::string text;                        ///< The printed logical plan
 };
 
 /**
@@ -351,8 +355,11 @@ struct scan_sharing_fixture {
                           bool build_physical = false)
   {
     plan_inspection result;
-    result.rewrites =
-      with_resolved_plan(*con, query, rewrite, [&](ClientContext& context, auto& plan) {
+    result.rewrites = with_resolved_plan(
+      *con,
+      query,
+      rewrite,
+      [&](ClientContext& context, auto& plan) {
         result.scans        = scans_of(*plan, customer_column);
         result.hinted_scans = hinted_scans_of(*plan, customer_column);
         result.filtered     = has_aggregate_filter(*plan);
@@ -365,7 +372,9 @@ struct scan_sharing_fixture {
           REQUIRE(operators);
           result.gpu_scans = count_operators(operators.get(), physical_operator_type::GPU_SCAN);
         }
-      });
+      },
+      [](LogicalOperator&) {},
+      &result.read_view_captures);
     return result;
   }
 
@@ -770,4 +779,134 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   // not.
   CHECK(inspect(aggregate_over(chain(16, "1"), "sum(v)")).rewrites == 1);
   check_declined(aggregate_over(chain(16, "v"), "sum(v)"));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing counts each scan source at most once",
+                 "[scan_sharing][plan]")
+{
+  auto copy_res =
+    con->Query("COPY customer TO " + files.file_literal("customer2.parquet") + " (FORMAT PARQUET)");
+  REQUIRE_FALSE(copy_res->HasError());
+  auto view_res = con->Query("CREATE VIEW pq_customer2 AS SELECT * FROM read_parquet(" +
+                             files.file_literal("customer2.parquet") + ")");
+  REQUIRE_FALSE(view_res->HasError());
+
+  // Unrelated UNION ALL branches over a second Parquet file with the same schema must capture
+  // each scan once rather than comparing every pair quadratically.
+  for (std::size_t const total_scans : {4u, 8u, 16u, 32u}) {
+    CAPTURE(total_scans);
+    std::string sql =
+      "SELECT c_custkey, c_acctbal FROM pq_customer WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer)";
+    for (std::size_t i = 2; i < total_scans; ++i) {
+      sql += " UNION ALL SELECT c_custkey, c_acctbal FROM pq_customer2";
+    }
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == 1);
+    CHECK(plan.shared_ctes == 1);
+    CHECK(plan.shared_cte_scans == 2);
+    CHECK(plan.read_view_captures == total_scans);
+  }
+
+  // A third scan of the candidate's own Parquet view still prevents sharing, with linear captures.
+  {
+    std::string sql =
+      "SELECT c_custkey, c_acctbal FROM pq_customer WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer)"
+      " UNION ALL SELECT c_custkey, c_acctbal FROM pq_customer";
+    for (std::size_t i = 3; i < 8; ++i) {
+      sql += " UNION ALL SELECT c_custkey, c_acctbal FROM pq_customer2";
+    }
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == 0);
+    CHECK(plan.text == inspect(sql, false).text);
+    CHECK(plan.read_view_captures == 8);
+  }
+
+  // Unrelated scans with a different schema are never captured.
+  {
+    std::string const sql =
+      "SELECT c_custkey FROM pq_customer WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer)"
+      " UNION ALL SELECT o_orderkey FROM pq_orders"
+      " UNION ALL SELECT o_orderkey FROM pq_orders"
+      " UNION ALL SELECT o_orderkey FROM pq_orders";
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == 1);
+    CHECK(plan.read_view_captures == 2);
+  }
+
+  // Multiple independent candidate pairs sharing one schema reuse the first counting pass.
+  {
+    std::string const sql =
+      "SELECT c_custkey, c_acctbal FROM pq_customer WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer)"
+      " UNION ALL "
+      "SELECT c_custkey, c_acctbal FROM pq_customer2 WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer2)";
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == 2);
+    CHECK(plan.shared_ctes == 2);
+    CHECK(plan.shared_cte_scans == 4);
+    CHECK(plan.read_view_captures == 4);
+  }
+
+  // Multiple independent candidate pairs across different schemas count each schema once even
+  // after the first pair has been rewritten.
+  {
+    std::string const sql =
+      "SELECT c_custkey FROM pq_customer WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer)"
+      " UNION ALL "
+      "SELECT o_orderkey FROM pq_orders WHERE o_custkey > "
+      "(SELECT avg(o_custkey) FROM pq_orders)";
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == 2);
+    CHECK(plan.shared_ctes == 2);
+    CHECK(plan.shared_cte_scans == 4);
+    CHECK(plan.read_view_captures == 4);
+  }
+
+  // Mismatched same-schema candidates preceding a matching candidate still capture each scan once.
+  {
+    auto copy3 = con->Query("COPY customer TO " + files.file_literal("customer3.parquet") +
+                            " (FORMAT PARQUET)");
+    REQUIRE_FALSE(copy3->HasError());
+    auto view3 = con->Query("CREATE VIEW pq_customer3 AS SELECT * FROM read_parquet(" +
+                            files.file_literal("customer3.parquet") + ")");
+    REQUIRE_FALSE(view3->HasError());
+
+    std::string sql;
+    for (int i = 0; i < 15; ++i) {
+      if (i > 0) { sql += " UNION ALL "; }
+      sql +=
+        "SELECT c_custkey, c_acctbal FROM pq_customer WHERE c_acctbal > "
+        "(SELECT avg(c_acctbal) FROM pq_customer2)";
+    }
+    sql +=
+      " UNION ALL "
+      "SELECT c_custkey, c_acctbal FROM pq_customer3 WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer3)";
+    auto const plan = inspect(sql);
+    CHECK(plan.rewrites == 1);
+    CHECK(plan.shared_ctes == 1);
+    CHECK(plan.shared_cte_scans == 2);
+    CHECK(plan.read_view_captures == 32);
+  }
+
+  // Plans with no shareable candidate or with sampled scans capture zero read views.
+  {
+    auto const no_candidate =
+      inspect("SELECT c_custkey FROM pq_customer UNION ALL SELECT c_custkey FROM pq_customer2");
+    CHECK(no_candidate.rewrites == 0);
+    CHECK(no_candidate.read_view_captures == 0);
+
+    std::string const sampled_sql =
+      "SELECT c_custkey FROM pq_customer TABLESAMPLE BERNOULLI(50 PERCENT) WHERE c_acctbal > "
+      "(SELECT avg(c_acctbal) FROM pq_customer)";
+    auto const sampled = inspect(sampled_sql);
+    CHECK(sampled.rewrites == 0);
+    CHECK(sampled.read_view_captures == 0);
+  }
 }
