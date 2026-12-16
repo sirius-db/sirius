@@ -1,0 +1,1565 @@
+{
+  "gpu": "name, uuid, driver_version, memory.total [MiB]\nNVIDIA GB300, GPU-1755c413-4192-2e90-947b-8dd5db1c00a4, 610.43.02, 256703 MiB\n",
+  "source_commit": "13470d33b90ec4f23063854fa9dd5f47139c513c",
+  "submodules": " bcfccda6e35b50f356df99c2baae16204901ede3 .claude/claude-tools (heads/main)\n 672f02e97e0662d38258fc40380cf726248dd673 cucascade (remotes/origin/release/26.04-140-g672f02e)\n 8d78114e90a53823803660bf821f6073ac87da8c duckdb (v2.0.1)\n ad35a140c7fd0b842f18c23300bac581f7d04326 experimental/doris/doris (ad35a140c7)\n 10f7ff082a0f1239f8cc39ccba39d11f32ca2407 experimental/doris/doris/.github/actions/action-pr-title (v1.0.2-1-g10f7ff0)\n ca3acd2731eef11f1572ccb126356c2f9298d35e experimental/doris/doris/.github/actions/ccache-action (v1.2.9)\n e2dae063368361e4cd1f510e8785cd73bca9352e experimental/doris/doris/.github/actions/get-workflow-origin (v1_5)\n 0058d0094da27e116fad6e0da516ebe1107f26de experimental/doris/doris/.github/actions/label-when-approved-action (v1.4)\n 4512585405083f25c027a35db413c2b3b9006d50 experimental/doris/doris/.github/actions/paths-filter (v2)\n be0f1b73a7aeb78824a03e0dcb692c50a176d513 experimental/doris/doris/contrib/apache-orc (be0f1b73a7a)\n 08d45e541fef1e48dc4ab00d2d5fde9569b49ee3 experimental/doris/doris/contrib/clucene (libclucene-v2.4.12-139-g08d45e541fe)\n de8553ba372e618382c2e7b44b0ffc9422b9458c experimental/doris/doris/contrib/datasketches-cpp (5.2.0)\n 032afe95f671cd50b82d52d901345600776d7855 experimental/doris/doris/contrib/faiss (remotes/origin/faiss)\n 77986e49425532bf8f651db74cbe1579bcb4a5bf experimental/doris/doris/contrib/openblas (remotes/origin/openblas)\n 7daed0be6bf1f4d64b25554c72de7d9319a35dd7 experimental/starrocks/brpc (1.9.0)\n 8a8e18642450fba09149c8a3f149abefa043c2b7 experimental/starrocks/starrocks (4.1.3)\n 8d78114e90a53823803660bf821f6073ac87da8c sirius-duckdb/duckdb (v2.0.1)\n 55e9f697b4fb70f357cc1bd4d1893cbf217ee359 sirius-duckdb/extension-ci-tools (remotes/origin/v1.5.1-194-g55e9f69)\n cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3 sirius-duckdb/vcpkg (2026.06.24)\n 922489d3c8c77140b189ad3847554de141378b04 substrait (v1.2.0-35-g922489d)\n d8cdaa33fda8df955cc76ef58a280f68f4cd43fa substrait/duckdb (v1.5.5)\n 72e76e99cd7fee45a99739cd118ec2db64e034ec substrait/extension-ci-tools (remotes/origin/v1.5.5)\n 29844f1b58a666f36493c27def553854e81328a7 substrait/substrait (v0.78.0)\n",
+  "benchmark_sha256": "3b69f54470538264222ccbbb79044cd0f21d8d0fa8388a1728cf22366fc4454d",
+  "steps": [
+    {
+      "queries": [
+        1
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker001",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "1",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker001/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker001/benchmark",
+        "--name",
+        "worker001",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        2
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker002",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "2",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker002/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker002/benchmark",
+        "--name",
+        "worker002",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        3
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker003",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "3",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker003/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker003/benchmark",
+        "--name",
+        "worker003",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        4
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker004",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "4",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker004/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker004/benchmark",
+        "--name",
+        "worker004",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        5
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker005",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "5",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker005/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker005/benchmark",
+        "--name",
+        "worker005",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        6
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker006",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "6",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker006/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker006/benchmark",
+        "--name",
+        "worker006",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        7
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker007",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "7",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker007/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker007/benchmark",
+        "--name",
+        "worker007",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        8
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker008",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "8",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker008/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker008/benchmark",
+        "--name",
+        "worker008",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        9
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker009",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "9",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker009/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker009/benchmark",
+        "--name",
+        "worker009",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        10
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker010",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "10",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker010/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker010/benchmark",
+        "--name",
+        "worker010",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        11
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker011",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "11",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker011/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker011/benchmark",
+        "--name",
+        "worker011",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        12
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker012",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "12",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker012/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker012/benchmark",
+        "--name",
+        "worker012",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        13
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker013",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "13",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker013/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker013/benchmark",
+        "--name",
+        "worker013",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        14
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker014",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "14",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker014/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker014/benchmark",
+        "--name",
+        "worker014",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        15
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker015",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "15",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker015/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker015/benchmark",
+        "--name",
+        "worker015",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        16
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker016",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "16",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker016/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker016/benchmark",
+        "--name",
+        "worker016",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        17
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker017",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "17",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker017/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker017/benchmark",
+        "--name",
+        "worker017",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        18
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker018",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "18",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker018/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker018/benchmark",
+        "--name",
+        "worker018",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        19
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker019",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "19",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker019/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker019/benchmark",
+        "--name",
+        "worker019",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        20
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker020",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "20",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker020/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker020/benchmark",
+        "--name",
+        "worker020",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        21
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker021",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "21",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker021/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker021/benchmark",
+        "--name",
+        "worker021",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        22
+      ],
+      "iterations": [
+        1
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker022",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "22",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker022/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker022/benchmark",
+        "--name",
+        "worker022",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        1
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker023",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "1",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker023/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker023/benchmark",
+        "--name",
+        "worker023",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        2
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker024",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "2",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker024/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker024/benchmark",
+        "--name",
+        "worker024",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        3
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker025",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "3",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker025/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker025/benchmark",
+        "--name",
+        "worker025",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        4
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker026",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "4",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker026/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker026/benchmark",
+        "--name",
+        "worker026",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        5
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker027",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "5",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker027/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker027/benchmark",
+        "--name",
+        "worker027",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        6
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker028",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "6",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker028/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker028/benchmark",
+        "--name",
+        "worker028",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        7
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker029",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "7",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker029/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker029/benchmark",
+        "--name",
+        "worker029",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        8
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker030",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "8",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker030/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker030/benchmark",
+        "--name",
+        "worker030",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        9
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker031",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "9",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker031/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker031/benchmark",
+        "--name",
+        "worker031",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        10
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker032",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "10",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker032/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker032/benchmark",
+        "--name",
+        "worker032",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        11
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker033",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "11",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker033/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker033/benchmark",
+        "--name",
+        "worker033",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        12
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker034",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "12",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker034/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker034/benchmark",
+        "--name",
+        "worker034",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        13
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker035",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "13",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker035/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker035/benchmark",
+        "--name",
+        "worker035",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        14
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker036",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "14",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker036/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker036/benchmark",
+        "--name",
+        "worker036",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        15
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker037",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "15",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker037/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker037/benchmark",
+        "--name",
+        "worker037",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        16
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker038",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "16",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker038/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker038/benchmark",
+        "--name",
+        "worker038",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        17
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker039",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "17",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker039/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker039/benchmark",
+        "--name",
+        "worker039",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        18
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker040",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "18",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker040/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker040/benchmark",
+        "--name",
+        "worker040",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        19
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker041",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "19",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker041/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker041/benchmark",
+        "--name",
+        "worker041",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        20
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker042",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "20",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker042/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker042/benchmark",
+        "--name",
+        "worker042",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        21
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker043",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "21",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker043/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker043/benchmark",
+        "--name",
+        "worker043",
+        "--pin",
+        "none"
+      ]
+    },
+    {
+      "queries": [
+        22
+      ],
+      "iterations": [
+        2
+      ],
+      "config": "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/bench/gb300/configs/cold.yaml",
+      "directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker044",
+      "source_sha256": "0553ff8d5a0bd614c339ae8851f02ecd50d4a0b2d98faa1ff5c44cb2426af4e6",
+      "command": [
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/.pixi/envs/default/bin/python",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-pr2548-update/sirius/test/tpch_performance/performance_test.py",
+        "--input",
+        "/mnt/datasets/tpch_parquet_sf100",
+        "--scale-factor",
+        "100",
+        "--engine",
+        "gpu",
+        "--profile",
+        "cold",
+        "--iterations",
+        "1",
+        "--queries",
+        "22",
+        "--config",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker044/effective-config.yaml",
+        "--output",
+        "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-rerun-20261216/tpch/sf100-cold/worker044/benchmark",
+        "--name",
+        "worker044",
+        "--pin",
+        "none"
+      ]
+    }
+  ],
+  "hardware": "gb300",
+  "scale_factor": 100,
+  "profile": "cold",
+  "input": "/mnt/datasets/tpch_parquet_sf100",
+  "cpu_fallback": false,
+  "source_dir": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius",
+  "runner_commit": "4e5ce259d56ad634aba72da07cc7172e25a03dc3",
+  "extension_sha256": "8da24f5aab2a5b7102e5db66a61eaf065d7e02b69744421211e42dd7de667e1f",
+  "source_status": "?? test_datasets/gb300-device-spill-ablation/\n?? test_datasets/gb300-main13470-rerun-20261216/\n?? test_datasets/tpch_parquet_sf100\n?? test_datasets/tpch_parquet_sf1000\n?? test_datasets/tpch_parquet_sf10000\n?? test_datasets/tpch_parquet_sf300\n?? test_datasets/tpch_parquet_sf3000\n",
+  "worker_timeout_s": 3600,
+  "libraries_sha256": {
+    "build/release/install/lib/libsirius.so.0.0.0": "6d5a47ab0735c39f0e565001cc5a809a7ebba6ef2ef28b47989909470f3c2472"
+  },
+  "logging": {
+    "SIRIUS_LOG_BACKEND": "spdlog",
+    "SIRIUS_LOG_LEVEL": "info"
+  }
+}
