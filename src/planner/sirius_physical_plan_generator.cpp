@@ -2076,6 +2076,8 @@ void wrap_join(sirius::op::sirius_physical_operator& join_op,
                               hash_join.join_type == duckdb::JoinType::RIGHT &&
                               !hash_join.is_mixed_join();
     hash_join.set_right_may_stream(right_stream);
+    hash_join.set_planned_probe_row_bytes(sirius::planner::estimate_bytes_per_row(
+      hash_join.children[0]->types, op_params.avg_variable_column_bytes));
     if (hash_join.build_counts() && !right_stream) {
       throw std::logic_error("a hash join counting its build matches must stream its probe");
     }

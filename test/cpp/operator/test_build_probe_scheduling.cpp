@@ -383,6 +383,43 @@ TEST_CASE("compute_hash_join_partition_strategy - right-family joins never broad
   REQUIRE_FALSE(build_driven.build_probe);
 }
 
+TEST_CASE(
+  "compute_hash_join_partition_strategy - a RIGHT join left STANDARD sizes its probe partitions "
+  "at the probe's row width",
+  "[hash_join][build_probe][unit]")
+{
+  // Six million 4-byte build rows over the hash-table budget; ten probe rows planned per build row.
+  constexpr uint64_t build_rows = 6'000'000;
+  auto const sized              = [&](uint64_t probe_row_bytes, std::optional<uint64_t> rows) {
+    return compute_hash_join_partition_strategy(build_rows * 4,
+                                                rows,
+                                                /*is_build_side=*/true,
+                                                /*build_foldable=*/true,
+                                                gpu_ids(1),
+                                                /*single_partition_rotation=*/0,
+                                                /*hash_partition_bytes=*/100'000'000,
+                                                /*max_build_hash_table_bytes=*/1,
+                                                kMaxBuildBytes,
+                                                kMaxBroadcastBytes,
+                                                duckdb::JoinType::RIGHT,
+                                                HASH_JOIN_MODE::STANDARD,
+                                                /*estimated_probe_to_build_ratio=*/10.0,
+                                                std::nullopt,
+                                                /*kept_build_streaming=*/false,
+                                                /*correlated_mark=*/false,
+                                                /*right_may_stream=*/true,
+                                                probe_row_bytes);
+  };
+  // 60 million planned probe rows of 36 bytes are 2.16 GB: 22 partitions of 100 MB.
+  auto const wide_probe = sized(36, build_rows);
+  CHECK_FALSE(wide_probe.build_probe);
+  CHECK(wide_probe.num_partitions == 22);
+  // Without a planned width, or without the build's row count, the build's width stands in:
+  // 24 MB times ten.
+  CHECK(sized(0, build_rows).num_partitions == 3);
+  CHECK(sized(36, std::nullopt).num_partitions == 3);
+}
+
 TEST_CASE("compute_hash_join_partition_strategy - MARK partitions like SEMI",
           "[hash_join][build_probe][unit][mark]")
 {

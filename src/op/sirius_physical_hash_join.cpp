@@ -919,7 +919,8 @@ partition_strategy compute_hash_join_partition_strategy(uint64_t total_bytes,
                                                         std::optional<uint64_t> resident_bytes,
                                                         bool kept_build_streaming,
                                                         bool correlated_mark,
-                                                        bool right_may_stream)
+                                                        bool right_may_stream,
+                                                        uint64_t probe_row_bytes)
 {
   // Without a GPU list (engine-free tests) plan as a single GPU and leave partitions unpinned.
   int const num_gpus = std::max(1, static_cast<int>(active_gpu_ids.size()));
@@ -1024,9 +1025,15 @@ partition_strategy compute_hash_join_partition_strategy(uint64_t total_bytes,
   }
   int num_partitions = build_probe ? build_probe_partitions : natural;
   if (streams_right && !build_probe) {
-    // A STANDARD RIGHT join folds each probe partition whole, so size it for the planned probe.
+    // A STANDARD RIGHT join folds each probe partition whole, so size it for the planned probe:
+    // the planned row ratio over the build, at the probe's planned row width. Without that width
+    // or the build's row count, the build's own width stands in.
+    double const build_at_probe_width =
+      total_rows && probe_row_bytes > 0
+        ? static_cast<double>(*total_rows) * static_cast<double>(probe_row_bytes)
+        : static_cast<double>(total_bytes);
     double const probe_bytes =
-      std::min(static_cast<double>(total_bytes) * std::max(estimated_probe_to_build_ratio, 1.0),
+      std::min(build_at_probe_width * std::max(estimated_probe_to_build_ratio, 1.0),
                static_cast<double>(std::numeric_limits<uint64_t>::max() / 2));
     num_partitions = std::max(
       num_partitions,
@@ -1091,7 +1098,8 @@ partition_strategy sirius_physical_hash_join::get_partition_strategy(
                                                              in.resident_bytes,
                                                              kept_build_streaming(),
                                                              mark_is_correlated(),
-                                                             _right_may_stream);
+                                                             _right_may_stream,
+                                                             _planned_probe_row_bytes);
 
   // A hash-partitioned MARK build: marks use the join-wide build observation.
   if (join_type == duckdb::JoinType::MARK && in.is_build_side) {

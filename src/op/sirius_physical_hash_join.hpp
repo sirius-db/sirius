@@ -153,7 +153,8 @@ struct build_probe_decision {
 /// and full-outer joins remain STANDARD because streaming would over-emit build rows, except a
 /// build-driven RIGHT join when `right_may_stream`: it tracks which build rows matched and emits
 /// the rest once per partition, so it is never broadcast. Left STANDARD, it is partitioned for its
-/// planned probe, which each partition folds whole.
+/// planned probe, which each partition folds whole: the build's rows times the planned row ratio
+/// at @p probe_row_bytes, the planned width of a probe row (0: the build's own width).
 ///
 /// Broadcast candidacy: a build is replicate-worthy when it is below the small-table threshold, OR
 /// when it is below `max_broadcast_join_size` AND the probe side is large relative to the build
@@ -193,7 +194,8 @@ struct build_probe_decision {
   std::optional<uint64_t> resident_bytes = std::nullopt,
   bool kept_build_streaming              = false,
   bool correlated_mark                   = false,
-  bool right_may_stream                  = false);
+  bool right_may_stream                  = false,
+  uint64_t probe_row_bytes               = 0);
 
 /**
  * @brief Select never-probed build slots that can be reclaimed after the probe producer closes.
@@ -706,6 +708,13 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! Lets a build-driven RIGHT join stream its probe through a resident build (BUILD_PROBE).
   [[nodiscard]] bool right_may_stream() const noexcept { return _right_may_stream; }
   void set_right_may_stream(bool value) noexcept { _right_may_stream = value; }
+  //! The planned width of a probe row. A RIGHT join that may stream decides before its probe is
+  //! measured, so when it is left STANDARD this sizes the probe partitions.
+  void set_planned_probe_row_bytes(uint64_t bytes) noexcept { _planned_probe_row_bytes = bytes; }
+  [[nodiscard]] uint64_t planned_probe_row_bytes() const noexcept
+  {
+    return _planned_probe_row_bytes;
+  }
 
   /// A RIGHT join fused with the COUNT above it that groups on the build key alone: it emits
   /// `[build key, BIGINT count]`, the count of a key with P build rows and M counted matches
@@ -753,7 +762,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// Kept-build: issue the emit task for the first slot whose probe stream is complete. Must be
   /// called with op_state_mutex held.
   std::unique_ptr<operator_data> next_kept_build_emit_task();
-  bool _right_may_stream = false;
+  bool _right_may_stream            = false;
+  uint64_t _planned_probe_row_bytes = 0;
   std::optional<build_count_spec> _build_counts;
   std::once_flag _probe_schema_once;
   std::unique_ptr<cudf::table> _probe_schema;

@@ -3568,6 +3568,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const [probe, build] = barriers(join);
     CHECK(probe == MemoryBarrierType::PARTIAL);
     CHECK(build == MemoryBarrierType::FULL);
+    // The probe is not measured when the build sizes the join, so the plan records its row
+    // width: two INTEGER columns.
+    CHECK(join->Cast<sirius::op::sirius_physical_hash_join>().planned_probe_row_bytes() == 8);
   }
 
   SECTION(
