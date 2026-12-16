@@ -57,7 +57,8 @@ struct SelectionListener : Catch::TestEventListenerBase {
   // file that stops at an error in `set ignore_error_messages` passes with a skipped part.
   void testCaseEnded(Catch::TestCaseStats const& stats) override
   {
-    if (stats.totals.assertions.total() == 0) {
+    // --output-sql prints each file's SQL instead of running it.
+    if (stats.totals.assertions.total() == 0 && !m_config->outputSQL()) {
       errors += "no assertions in " + stats.testInfo.name + "\n";
     }
     if (stats.totals.skippedTests > 0) {

@@ -183,6 +183,11 @@ proc.wait()
         )
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_informational_options_exit_0(self):
+        for args in (["-sh", CTE], ["--help", CTE], ["--output-sql", "true", CTE]):
+            with self.subTest(args=args):
+                self.run_runner("sql", "--", *args, status=0)
+
     def test_valid_options_and_input_file(self):
         cases = self.logs / "cases.txt"
         cases.write_text(CTE + "\n")
