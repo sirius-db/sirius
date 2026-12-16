@@ -320,6 +320,10 @@ def main() -> int:
     else:
         log_root = (build_dir / UNITTEST_DIR / "log").resolve()
     gpus = visible_gpus()
+    # Before any step empties its log folder.
+    if interrupted.is_set():
+        print("Interrupted", file=sys.stderr)
+        return 130
     print(f"Visible GPUs: {', '.join(gpus) or 'none'}", flush=True)
     needed = max(args.require_gpus, 1)
     if len(gpus) < needed:
@@ -355,6 +359,8 @@ def main() -> int:
         defaults += ["--rng-seed", seed]
     results: list[Result] = []
     for step in steps:
+        if interrupted.is_set():
+            break
         if step == "multi_gpu" and len(gpus) < 2:
             print("Skipping multi_gpu: needs at least 2 GPUs", flush=True)
             continue
@@ -485,6 +491,9 @@ def main() -> int:
             print(f"Stopping after the failed {step} step", flush=True)
             break
 
+    if interrupted.is_set():
+        print("Interrupted", file=sys.stderr)
+        return 130
     print(f"\nUnit test summary (logs in {log_root}/<process>/):")
     for r in results:
         print(f"{r.label:<14} exit {r.status:<4} {r.seconds:5.0f}s  {r.summary}")
