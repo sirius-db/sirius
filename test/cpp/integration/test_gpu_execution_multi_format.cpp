@@ -326,14 +326,7 @@ class MultiFormatFixtureBase {
     auto after_gpu_stats = sirius::test::get_transparent_execution_stats(*con);
     require_route(before_gpu_stats, after_gpu_stats, route);
 
-    // Run on CPU (disable transparent execution)
-    con->Query("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    con->Query("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    REQUIRE_FALSE(cpu_result->HasError());
-    auto after_cpu_stats = sirius::test::get_transparent_execution_stats(*con);
-    sirius::test::require_transparent_execution_delta(after_gpu_stats, after_cpu_stats, 0, 0, 0);
+    auto cpu_result = sirius::test::run_cpu_query(*con, query);
 
     REQUIRE(gpu_result->ColumnCount() == cpu_result->ColumnCount());
     REQUIRE(gpu_result->RowCount() == cpu_result->RowCount());
@@ -1036,26 +1029,6 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
     REQUIRE(delete_file_count(table_path) == expected);
   }
 
-  auto duckdb_iceberg_rows(std::string const& query)
-  {
-    auto const before_cpu = sirius::test::get_transparent_execution_stats(*con);
-    sirius::test::scoped_sirius_setting cpu{*con, "gpu_execution", false};
-    auto cpu_result = con->Query(query);
-    REQUIRE(cpu_result);
-    if (cpu_result->HasError()) {
-      UNSCOPED_INFO("DuckDB reader error: " << cpu_result->GetError());
-    }
-    REQUIRE_FALSE(cpu_result->HasError());
-    // Prove the oracle is actually DuckDB. `gpu_execution=false` disables transparent
-    // interception but does NOT unload Sirius (only SIRIUS_DISABLE=1 does), so "we set the flag"
-    // is not evidence — zero rebinds, zero fallbacks and zero GPU executions is. Without this,
-    // a comparison against an oracle that had quietly stayed on the GPU would be the engine
-    // agreeing with itself.
-    sirius::test::require_transparent_execution_delta(
-      before_cpu, sirius::test::get_transparent_execution_stats(*con), 0, 0, 0);
-    return collect_rows(*cpu_result);
-  }
-
   static void check_missing_evidence(auto const& before, auto const& after)
   {
     constexpr auto index =
@@ -1087,7 +1060,7 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
     require_route(before, sirius::test::get_transparent_execution_stats(*con), route);
 
     auto gpu_rows = collect_rows(*gpu_result);
-    auto cpu_rows = duckdb_iceberg_rows(query);
+    auto cpu_rows = collect_rows(*sirius::test::run_cpu_query(*con, query));
     std::sort(expected.begin(), expected.end());
 
     REQUIRE(gpu_rows == cpu_rows);
@@ -4213,7 +4186,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   auto const query = "SELECT fruit, count FROM " + scan + " ORDER BY count";
   std::vector<std::vector<std::string>> const original_rows{
     {"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}};
-  REQUIRE(duckdb_iceberg_rows(query) == original_rows);
+  REQUIRE(collect_rows(*sirius::test::run_cpu_query(*con, query)) == original_rows);
 
   sirius::test::scoped_sirius_setting fallback_setting{*con, "enable_duckdb_fallback", fallback};
   auto const before = sirius::test::get_transparent_execution_stats(*con);
