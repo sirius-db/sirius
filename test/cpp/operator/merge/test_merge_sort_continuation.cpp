@@ -94,6 +94,11 @@ struct task_record {
   std::optional<std::size_t> position;
   std::size_t output_batches{0};
   std::size_t output_rows{0};
+  /// Of a windowed task: the GPU it ran on, and its input's estimate on that GPU and on
+  /// `other_device`.
+  int device{-1};
+  std::size_t estimate_bytes{0};
+  std::size_t estimate_elsewhere_bytes{0};
 };
 
 /// MERGE_SORT that records every task it executes, in completion order.
@@ -119,11 +124,14 @@ class recording_merge_sort final : public sirius_physical_merge_sort {
 
     task_record record;
     if (auto const* windowed = dynamic_cast<const merge::windowed_merge_input*>(&input)) {
-      record.windowed    = true;
-      record.partition   = windowed->partition();
-      record.final_pass  = windowed->final_pass();
-      record.first_chunk = windowed->first_chunk();
-      record.runs        = windowed->cursors().size();
+      record.windowed                 = true;
+      record.partition                = windowed->partition();
+      record.final_pass               = windowed->final_pass();
+      record.first_chunk              = windowed->first_chunk();
+      record.runs                     = windowed->cursors().size();
+      record.device                   = windowed->gpu_memory_space().get_device_id();
+      record.estimate_bytes           = windowed->get_estimated_size_in_bytes(record.device);
+      record.estimate_elsewhere_bytes = windowed->get_estimated_size_in_bytes(other_device);
       note_started(record.partition);
     } else {
       auto const& one_shot = dynamic_cast<const pipelineable_operator_data&>(input);
@@ -150,6 +158,10 @@ class recording_merge_sort final : public sirius_physical_merge_sort {
     std::lock_guard<std::mutex> lock(_mutex);
     return _records;
   }
+
+  /// The GPU a task's estimate is also taken for (task_record::estimate_elsewhere_bytes). Set
+  /// before the merge runs.
+  int other_device{-1};
 
   /// Most tasks of this operator that were inside execute() at once.
   [[nodiscard]] std::size_t peak_running() const { return _peak_running.load(); }
@@ -880,5 +892,50 @@ TEST_CASE("windowed merge sort merges runs spread over two GPUs, one partition p
   REQUIRE(counters.windowed_tasks == records.size());
   REQUIRE(counters.rounds.fallback_conversions == num_partitions * (runs_per_part / 3));
   REQUIRE(counters.rounds.refill_rows == 0);
+  test.require_inputs_popped();
+}
+
+TEST_CASE("windowed merge sort reserves for the runs its task converts from the other GPU",
+          "[merge_sort_mgpu][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) { SKIP("needs two GPUs"); }
+  constexpr std::size_t num_runs     = 6;
+  constexpr std::size_t home_runs    = 4;
+  constexpr std::size_t rows_per_run = 20'000;
+  // What one run holds at least: about twenty 1,024-row windows.
+  constexpr std::size_t run_bytes = rows_per_run * 2 * sizeof(std::int64_t);
+  merge_harness test{{.num_partitions = 1, .executor_threads = 1, .num_gpus = 2}};
+  test.configure(small_window_params());
+  auto const home          = test.gpus[0]->get_device_id();
+  test.merge->other_device = test.gpus[1]->get_device_id();
+  // Four runs on one GPU, where the task is sent, and two on the other: the task moves those
+  // two to its GPU whole, whatever its windows are.
+  std::vector<host_rows> runs;
+  for (std::size_t run = 0; run < num_runs; ++run) {
+    runs.push_back(test.add_run(0, run, rows_per_run, 0, 5000, run < home_runs ? 0 : 1));
+  }
+
+  test.run();
+
+  auto const records = test.merge->records();
+  REQUIRE(require_chunk_chain(records, 0) >= 3);
+  REQUIRE(test.collected(0) == full_sort(concatenate(runs)));
+  for (auto const& record : records) {
+    REQUIRE(record.device == home);
+  }
+  auto const counters = test.merge->counters();
+  REQUIRE(counters.rounds.fallback_conversions == num_runs - home_runs);
+  REQUIRE(counters.rounds.refill_rows == 0);
+
+  // The first task's estimate on its GPU covers both conversions on top of its windows. The
+  // second one finds every run on its GPU and reserves for none.
+  auto const& first  = records.at(0);
+  auto const& second = records.at(1);
+  REQUIRE(first.estimate_bytes >= second.estimate_bytes + (num_runs - home_runs) * run_bytes);
+  // On the other GPU the first task would have converted the four runs instead of the two.
+  REQUIRE(first.estimate_elsewhere_bytes >=
+          first.estimate_bytes + (2 * home_runs - num_runs) * run_bytes);
+  // Once the runs are together, a task on the other GPU would convert all six.
+  REQUIRE(second.estimate_elsewhere_bytes >= second.estimate_bytes + num_runs * run_bytes);
   test.require_inputs_popped();
 }

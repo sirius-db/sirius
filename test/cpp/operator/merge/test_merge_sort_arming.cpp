@@ -746,6 +746,10 @@ TEST_CASE("merge sort no-history estimate of a windowed task is its input's size
   input_stats windowed{
     .num_batches = 3, .bytes = 12345, .type = operator_data_type::WINDOWED_MERGE};
   REQUIRE(merge->no_history_peak_memory_estimate(windowed) == 12345);
+  // On the GPU that runs the task the input may need more: the batches it converts from
+  // another GPU.
+  windowed.working_set_bytes = 20000;
+  REQUIRE(merge->no_history_peak_memory_estimate(windowed) == 20000);
 
   // By default a one-shot input keeps the base operator's estimate too: the rule is off.
   input_stats pipelineable{
