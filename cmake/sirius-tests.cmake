@@ -26,6 +26,10 @@ add_executable(sirius_extension_host test/cpp/utils/duckdb_extension_host.cpp)
 target_link_libraries(sirius_extension_host PRIVATE Catch2::Catch2WithMain
                                                     sirius::duckdb_dependency)
 sirius_link_duckdb_extensions(sirius_extension_host PRIVATE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(sirius_extension_host
+                 PRIVATE test/cpp/integration/test_paimon_signed_cpu.cpp)
+endif()
 target_include_directories(sirius_extension_host
                            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp")
 target_compile_definitions(

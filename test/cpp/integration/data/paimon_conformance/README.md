@@ -105,18 +105,52 @@ pixi run --locked python3 -m unittest discover \
   -s test/cpp/integration/data/paimon_conformance -p route_replay_test.py -v
 ```
 
+### Signed DuckDB CPU control on Linux
+
+Use the repository's `sirius_extension_host` target. This hidden case needs a
+matching signed Community Paimon installation, including the adjacent `.info`
+file. With a DuckDB CLI matching the host, run `INSTALL paimon FROM community;`
+once and take the extension path from `duckdb_extensions()`. Freeze the files
+before the run. The Linux amd64 DuckDB v2.0.1 control used extension SHA256
+`79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed`.
+For another release use its independently verified digest.
+
+From the repository root, after configuring the release build with tests enabled:
+
+```bash
+pixi run cmake --build build/release --target sirius_extension_host
+host=build/release/test/cpp/sirius_extension_host
+corpus=test/cpp/integration/data/paimon_conformance
+export SIRIUS_PAIMON_TEST_EXTENSION="$(realpath "$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension")"
+export SIRIUS_METADATA_TEST_WAREHOUSE="$(realpath "$corpus/warehouse")"
+SIRIUS_DISABLE=1 pixi run --locked python3 "$corpus/run_e2e.py" \
+  --group signed-cpu --binary "$host" --sha256 "$(sha256sum "$host" | cut -d' ' -f1)" \
+  --provider-sha256 79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed \
+  --output build/paimon-signed-cpu
+```
+
+Discovery is mandatory. The test loads by name with signature verification on,
+checks the physical scan and callback module, and verifies that the result
+collector uses the original plan. Swapping the observed read columns must fail
+even with unchanged names and rows. Snapshot 2 must yield the four expected
+typed rows, then the same connection must answer a second query. This CPU
+control runs without the native SDK or a GPU. The launcher leaves the Sirius
+forced-CPU rejection, GPU reference, historical GPU case and direct decode
+`NOT RUN`. Requesting either GPU group against this host fails.
+
 ### SDK-to-Arrow reference and forced-CPU pair
 
 These Catch2 cases depend on the [binding and execution integration](https://github.com/sirius-db/sirius/issues/2212).
-This checkout alone lacks the provider and scan adapter headers. Setting
-`SIRIUS_ENABLE_PAIMON_SDK` alone cannot supply them. The launcher reports the
-reference result separately and always marks direct decode as `NOT RUN`.
+The positive and historical cases require an installed execution path that emits
+the SDK reader, Arrow import, EOF and cleanup records. Enabling SDK compilation
+alone cannot supply those records. The launcher reports the reference result
+separately and always marks direct decode as `NOT RUN`.
 
 Use an SDK-enabled Linux `sirius_unittest` with the ordinary Paimon GPU path available,
 a matching Paimon extension and SDK modules, and one reserved GPU. Set the
 following variables to absolute, canonical paths before launching the pair:
 
-- `SIRIUS_PAIMON_TEST_EXTENSION`: the matching `paimon.duckdb_extension` file.
+- `SIRIUS_PAIMON_TEST_EXTENSION`: the signed Community installation path above.
 - `SIRIUS_METADATA_TEST_WAREHOUSE`: the committed `warehouse` directory.
 - `SIRIUS_PAIMON_E2E_ARTIFACTS`: a fresh, writable evidence directory.
 - `SIRIUS_TEST_INTEGRATION_CONFIG`: the one-GPU integration YAML file. Set

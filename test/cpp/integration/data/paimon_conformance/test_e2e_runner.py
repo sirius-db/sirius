@@ -120,6 +120,49 @@ class E2ERunnerTests(unittest.TestCase):
             hashlib.sha256((self.attempt / "tests.xml").read_bytes()).hexdigest(),
         )
 
+    def test_signed_cpu_always_discovers_and_never_credits_gpu(self):
+        name = "Signed Paimon CPU scan delegates the bound snapshot"
+        found = (
+            f"<MatchingTests><TestCase><Name>{name}</Name></TestCase></MatchingTests>"
+        )
+        ran = f"""<Catch2TestRun xml-format-version="3">
+<TestCase name="{name}"><OverallResult success="true" skips="0"/></TestCase>
+<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>
+<OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
+</Catch2TestRun>"""
+        extension = self.root / "paimon.duckdb_extension"
+        extension.write_bytes(b"fixture")
+        Path(str(extension) + ".info").write_bytes(b"metadata")
+        pin = hashlib.sha256(extension.read_bytes()).hexdigest()
+        for digest, xml, status in [(pin, ran, 0), (pin, XML, 1), ("0" * 64, ran, 1)]:
+            with self.subTest(
+                digest=digest, status=status
+            ), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp)
+                self.binary = self.root / "test-binary"
+                report = self.invoke(
+                    xml,
+                    extra=("--group", "signed-cpu", "--provider-sha256", digest),
+                    expected=status,
+                    selector="[paimon_signed_cpu]",
+                    discovery=found,
+                    env=dict(
+                        os.environ,
+                        SIRIUS_DISABLE="1",
+                        SIRIUS_PAIMON_TEST_EXTENSION=str(extension),
+                        SIRIUS_METADATA_TEST_WAREHOUSE=str(
+                            Path(__file__).resolve().parent / "warehouse"
+                        ),
+                    ),
+                )
+                for key in ("reference", "history", "forced_cpu", "direct_decode"):
+                    self.assertEqual(report[key], "NOT RUN")
+                if digest == pin:
+                    self.assertEqual(report["discovery"]["cases"], [name])
+                else:
+                    self.assertIn("provider SHA256", report["error"])
+                    self.assertEqual(report["process"]["termination"], "not_started")
+
     def test_missing_report_and_truncated_xml_fail(self):
         for xml in (None, "", XML[:-20]):
             with self.subTest(xml=xml), tempfile.TemporaryDirectory() as tmp:

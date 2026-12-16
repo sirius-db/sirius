@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the SDK-to-Arrow reference cases; retain every attempt.
+"""Run signed CPU or SDK-to-Arrow reference cases; retain every attempt.
 
 This verifies execution/report integrity, not independent build provenance. The
 selected C++ tests must implement the SQL, route and independent-result checks.
@@ -30,6 +30,7 @@ CASES = {
     "Paimon E2E append snapshot GPU",
     "Paimon E2E forced CPU rejects GPU qualification",
 }
+SIGNED_CPU_CASES = {"Signed Paimon CPU scan delegates the bound snapshot"}
 HISTORY_CASES = {"Paimon E2E binds a retained historical snapshot"}
 
 
@@ -68,6 +69,32 @@ def regular_reader(path):
 def digest(path):
     with regular_reader(path) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def signed_inputs(expected_sha):
+    if os.environ.get("SIRIUS_DISABLE") != "1":
+        raise ValueError("Set SIRIUS_DISABLE=1 for the standalone signed CPU control")
+    provider = Path(os.environ["SIRIUS_PAIMON_TEST_EXTENSION"])
+    warehouse = Path(os.environ["SIRIUS_METADATA_TEST_WAREHOUSE"])
+    for path in (provider, warehouse):
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("Expected canonical signed CPU inputs")
+    observed = digest(provider)
+    if not expected_sha or observed != expected_sha:
+        raise ValueError("Signed CPU provider SHA256 mismatch")
+    root = warehouse.parent
+    if warehouse.name != "warehouse":
+        raise ValueError("Expected the conformance warehouse")
+    manifest = root / "manifest.json"
+    if digest(manifest) != digest(Path(__file__).with_name("manifest.json")):
+        raise ValueError("Unexpected signed CPU fixture manifest")
+    validate_inventory(root, json.loads(manifest.read_bytes()))
+    return {
+        "extension": str(provider),
+        "extension_sha256": observed,
+        "info_sha256": digest(Path(str(provider) + ".info")),
+        "manifest_sha256": digest(manifest),
+    }
 
 
 def verify_inputs(path):
@@ -524,9 +551,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument(
+        "--provider-sha256", help="Expected signed CPU extension digest"
+    )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=180)
-    parser.add_argument("--group", choices=("pair", "history"), default="pair")
+    parser.add_argument(
+        "--group", choices=("pair", "history", "signed-cpu"), default="pair"
+    )
     parser.add_argument(
         "--discover",
         action="store_true",
@@ -544,18 +576,30 @@ def main(argv=None):
         parser.error("timeout must be finite and positive")
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=args.output)).resolve()
-    selector, expected_cases, evidence_names = (
-        ("[paimon_e2e]", CASES, ("gpu", "forced-cpu"))
-        if args.group == "pair"
-        else (
-            "[paimon_e2e_history]",
-            HISTORY_CASES,
-            ("history", "history-latest-control"),
+    signed_cpu = args.group == "signed-cpu"
+    if signed_cpu:
+        selector, expected_cases, evidence_names = (
+            "[paimon_signed_cpu]",
+            SIGNED_CPU_CASES,
+            (),
         )
-    )
+    elif args.group == "pair":
+        selector, expected_cases, evidence_names = (
+            "[paimon_e2e]",
+            CASES,
+            ("gpu", "forced-cpu"),
+        )
+    else:
+        selector = "[paimon_e2e_history]"
+        expected_cases = HISTORY_CASES
+        evidence_names = ("history", "history-latest-control")
     report = {
         "state": "NOT RUN",
-        "scope": f"SDK-to-Arrow reference: selected C++ {args.group} cases",
+        "scope": (
+            "Signed DuckDB CPU binding only"
+            if signed_cpu
+            else f"SDK-to-Arrow reference: selected C++ {args.group} cases"
+        ),
         "direct_decode": "NOT RUN",
         "expected_cases": sorted(expected_cases),
         "process": {"termination": "not_started", "exit_status": None},
@@ -571,6 +615,13 @@ def main(argv=None):
         require_identity = (
             args.require_runtime_identity or args.ci_build_revisions is not None
         )
+        if args.provider_sha256 is not None and not signed_cpu:
+            raise ValueError("--provider-sha256 applies only to signed-cpu")
+        if signed_cpu:
+            report.update(reference="NOT RUN", history="NOT RUN", forced_cpu="NOT RUN")
+            if args.input_receipt or require_identity:
+                raise ValueError("SDK qualification requires the pair or history group")
+            report["signed_inputs"] = signed_inputs(args.provider_sha256)
         if require_identity and args.input_receipt is None:
             raise ValueError("Runtime qualification requires a frozen input receipt")
         if args.input_receipt is not None:
@@ -607,7 +658,7 @@ def main(argv=None):
             raise ValueError("Test binary SHA256 mismatch")
         if require_identity:
             expected_images = runtime_expectations(report["inputs"], binary)
-        if args.discover:
+        if args.discover or signed_cpu:
             discovery = directory / "discovery"
             discovery.mkdir()
             xml = discovery / "tests.xml"
@@ -657,6 +708,11 @@ def main(argv=None):
         with regular_reader(directory / "tests.xml") as stream:
             raw_xml = stream.read()
         report["cases"] = verify_xml(raw_xml, expected_cases)
+        if (
+            signed_cpu
+            and signed_inputs(args.provider_sha256) != report["signed_inputs"]
+        ):
+            raise ValueError("Signed CPU inputs changed during execution")
         report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
         if args.input_receipt is not None:
             if verify_inputs(args.input_receipt) != report["inputs"]:

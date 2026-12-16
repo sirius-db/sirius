@@ -1,18 +1,9 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
-#include "paimon_e2e_route.hpp"
+#include "paimon_signed_binding.hpp"
 
 #include <catch.hpp>
 #include <config_loading.hpp>
-#include <duckdb.hpp>
-#include <duckdb/execution/operator/helper/physical_result_collector.hpp>
-#include <duckdb/execution/operator/scan/physical_table_scan.hpp>
-#include <duckdb/execution/physical_plan_generator.hpp>
-#include <duckdb/main/client_config.hpp>
-#include <duckdb/main/database.hpp>
-#include <duckdb/main/prepared_statement_data.hpp>
-#include <planner/paimon_metadata_provider.hpp>
-#include <planner/paimon_scan_adapter.hpp>
 #include <unistd.h>
 #include <utils/log_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
@@ -28,126 +19,6 @@
 #include <tuple>
 
 namespace {
-namespace fs = std::filesystem;
-
-fs::path canonical_input(char const* variable)
-{
-  INFO(variable);
-  auto const* value = std::getenv(variable);
-  REQUIRE(value);
-  fs::path const path(value);
-  REQUIRE(path.is_absolute());
-  REQUIRE(fs::canonical(path) == path);
-  return path;
-}
-
-void run_sql(duckdb::Connection& connection, std::string const& sql)
-{
-  auto result = connection.Query(sql);
-  REQUIRE(result);
-  if (result->HasError()) FAIL(result->GetError());
-}
-
-bool setting(duckdb::Connection& connection, std::string const& name)
-{
-  duckdb::Value value;
-  const bool found = connection.context->TryGetCurrentSetting(duckdb::Identifier{name}, value);
-  REQUIRE(found);
-  REQUIRE(value.type() == duckdb::LogicalType::BOOLEAN);
-  REQUIRE_FALSE(value.IsNull());
-  return value.GetValue<bool>();
-}
-
-using append_row = std::tuple<std::int64_t, std::optional<std::string>>;
-
-std::vector<append_row> expected_append_rows(std::uint64_t snapshot)
-{
-  // Independent append_a and append_b write intent, with scale and duplicate.
-  std::vector<append_row> rows{{1, "10.00"}, {1, "10.00"}, {2, std::nullopt}};
-  if (snapshot == 2) rows.emplace_back(3, "5.00");
-  return rows;
-}
-
-std::vector<append_row> read_append_rows(duckdb::QueryResult& result)
-{
-  REQUIRE(result.ColumnCount() == 2);
-  REQUIRE(result.GetNames()[0].GetIdentifierName() == "id");
-  REQUIRE(result.GetNames()[1].GetIdentifierName() == "amount");
-  REQUIRE(result.GetTypes()[0] == duckdb::LogicalType::BIGINT);
-  REQUIRE(result.GetTypes()[1] == duckdb::LogicalType::DECIMAL(12, 2));
-  std::vector<append_row> actual;
-  for (duckdb::idx_t row = 0; row < result.RowCount(); ++row) {
-    auto id     = result.Collection().GetValue(0, row);
-    auto amount = result.Collection().GetValue(1, row);
-    REQUIRE_FALSE(id.IsNull());
-    actual.emplace_back(id.GetValue<std::int64_t>(),
-                        amount.IsNull() ? std::nullopt : std::optional{amount.ToString()});
-  }
-  std::sort(actual.begin(), actual.end());
-  return actual;
-}
-
-class cpu_binding_witness {
- public:
-  cpu_binding_witness(duckdb::Connection& connection,
-                      fs::path const& table,
-                      std::uint64_t ordinal,
-                      bool& delegated)
-    : config_(duckdb::ClientConfig::GetConfig(*connection.context))
-  {
-    REQUIRE_FALSE(config_.get_result_collector);
-    config_.get_result_collector = [&table, ordinal, &delegated](
-                                     duckdb::ClientContext& context,
-                                     duckdb::PreparedStatementData& data) {
-      REQUIRE_FALSE(delegated);
-      auto state = duckdb::get_sirius_connection_state(context);
-      REQUIRE(state->current_query_ordinal() == ordinal);
-      duckdb::Value value;
-      const bool found = context.TryGetCurrentSetting(duckdb::Identifier{"gpu_execution"}, value);
-      REQUIRE(found);
-      REQUIRE(value.type() == duckdb::LogicalType::BOOLEAN);
-      REQUIRE_FALSE(value.IsNull());
-      REQUIRE_FALSE(value.GetValue<bool>());
-      REQUIRE(data.physical_plan);
-
-      auto provider =
-        sirius::planner::loaded_paimon_provider(duckdb::DatabaseInstance::GetDatabase(context));
-      REQUIRE(provider);
-      unsigned scans = 0;
-      auto visit     = [&](auto&& self, duckdb::PhysicalOperator const& op) -> void {
-        if (op.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
-          REQUIRE(++scans == 1);
-          auto const& scan = op.Cast<duckdb::PhysicalTableScan>();
-          REQUIRE(sirius::planner::lookup_connector(scan, context));
-          auto const metadata = provider->capture(scan.function, scan.bind_data.get(), context);
-          REQUIRE(metadata);
-          REQUIRE(metadata->path == table.string());
-          REQUIRE(metadata->snapshot_id == std::optional<std::int64_t>(2));
-          REQUIRE(metadata->schema_id == 0);
-          auto schema = sirius::planner::validate_paimon_metadata_schema(
-            *metadata, scan.returned_types, scan.names);
-          REQUIRE(schema);
-          REQUIRE(schema->field_ids == (std::vector<std::int32_t>{0, 1}));
-        }
-        for (auto const& child : op.GetChildren())
-          self(self, child.get());
-      };
-      visit(visit, data.physical_plan->Root());
-      REQUIRE(scans == 1);
-      auto collector = duckdb::PhysicalResultCollector::GetResultCollector(context, data);
-      REQUIRE(collector);
-      delegated = true;
-      return collector;
-    };
-  }
-
-  ~cpu_binding_witness() { config_.get_result_collector = nullptr; }
-  cpu_binding_witness(cpu_binding_witness const&)            = delete;
-  cpu_binding_witness& operator=(cpu_binding_witness const&) = delete;
-
- private:
-  duckdb::ClientConfig& config_;
-};
 
 class recorded_sql_log {
  public:
@@ -268,9 +139,7 @@ void qualify_append_snapshot(bool gpu,
     REQUIRE(telemetry_config.enable_quent);
     REQUIRE_FALSE(telemetry_config.enable_nvtx);
     run_sql(connection, "SET gpu_execution=false");
-    run_sql(connection, "SET allow_extensions_metadata_mismatch=false");
-    run_sql(connection, "LOAD " + duckdb::Value(extension.string()).ToSQLString());
-    REQUIRE(sirius::planner::loaded_paimon_provider(*db->instance));
+    load_signed_paimon(connection, extension);
     run_sql(connection, "SET enable_duckdb_fallback=false");
     run_sql(connection, "SET enable_paimon_gpu=true");
     if (gpu) run_sql(connection, "SET gpu_execution=true");
@@ -291,7 +160,12 @@ void qualify_append_snapshot(bool gpu,
         if (gpu) {
           result = connection.Query(sql);
         } else {
-          cpu_binding_witness witness(connection, table, ordinal, delegated);
+          cpu_binding_witness witness(
+            connection, table, extension, delegated, [&](duckdb::ClientContext& measured) {
+              REQUIRE(measured.GetCurrentQuery() == sql);
+              REQUIRE(state->current_query_ordinal() == ordinal);
+              REQUIRE_FALSE(setting(connection, "gpu_execution"));
+            });
           result = connection.Query(sql);
         }
       } catch (...) {
