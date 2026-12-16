@@ -134,10 +134,12 @@ inline constexpr std::size_t kShrinkWindowRowsFloor = 1024;  // shrink_for_retry
 /// with the disk tier in use the sort got 7% to 24% slower.
 inline constexpr double kBudgetFloorFraction = 0.25;
 
-/// Most rows a round sized from the output emits. A task whose round stops short of the output
-/// target (a truncated window) runs another one, and the rounds of a task are concatenated
-/// into one table: with rounds of at most half the cudf row limit, a task that reaches its
-/// target in two rounds cannot pass that limit.
+/// Most rows a round sized from the output emits: half the cudf row limit, which bounds the
+/// gather map and the output of one round. It does not bound a task: a round that stops short
+/// of the output target (a truncated window, narrow rows) is followed by another, and the
+/// rounds of a task are concatenated into one table. The merger keeps that table within the
+/// row limit by asking each round for no more rows than it has left
+/// (window_config::max_output_rows).
 inline constexpr std::size_t kMaxRoundRows = ((std::size_t{1} << 31) - 1) / 2;
 
 /// Rows a one-shot merge can emit: cudf::merge writes one table. A partition with this many rows

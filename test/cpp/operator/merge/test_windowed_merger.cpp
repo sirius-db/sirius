@@ -318,6 +318,50 @@ TEST_CASE("windowed_merger stops at output_target_bytes and continues exactly", 
   }
 }
 
+TEST_CASE("windowed_merger stops a run() at the rows its output table can hold",
+          "[windowed_merger]")
+{
+  const auto keys = ascending_key();
+  merge_fixture f;
+  f.add_run(random_rows(2600, 1000, 0, 41)->view(), keys);
+  f.add_run(random_rows(1800, 1000, 10000, 42)->view(), keys);
+  f.add_run(random_rows(2200, 1000, 20000, 43)->view(), keys);
+  auto expected = expected_full_sort(f.runs, keys);
+
+  std::vector<cudf::size_type> asked;
+  auto recording_merge = [&](std::span<const cudf::table_view> windows,
+                             const merge_key_spec& key_spec,
+                             std::span<const std::uint8_t> truncated,
+                             cudf::size_type max_rows,
+                             ::cuda::stream_ref stream,
+                             rmm::device_async_resource_ref mr) {
+    asked.push_back(max_rows);
+    return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
+  };
+  // The byte target is never reached, as with rows too narrow to fill it before the row limit
+  // of a table. The limit is lowered to 2,500 rows, which three 1,000-row rounds would pass.
+  auto merger = f.make_merger(
+    keys,
+    {.window_rows = 1000, .output_target_bytes = kUnlimitedOutput, .max_output_rows = 2500},
+    recording_merge);
+  merge_round_stats stats;
+  auto collected = collect_full_sort(merger, f.cursors, f.stream, f.mr(), &stats);
+
+  CHECK(tables_equal(collected.table->view(), expected->view()));
+  CHECK(all_exhausted(f.cursors));
+  // 6,600 rows: two full tables and the rest. Each run() took several rounds.
+  REQUIRE(collected.chunks.size() == 3);
+  CHECK(collected.chunks[0]->num_rows() == 2500);
+  CHECK(collected.chunks[1]->num_rows() == 2500);
+  CHECK(collected.chunks[2]->num_rows() == 1600);
+  CHECK(stats.rounds == asked.size());
+  CHECK(stats.rounds > 3);
+  // No round was asked for more than a round emits, and the round that filled a table was
+  // asked only for the rows the table had left.
+  CHECK(std::all_of(asked.begin(), asked.end(), [](auto rows) { return rows <= 1000; }));
+  CHECK(std::any_of(asked.begin(), asked.end(), [](auto rows) { return rows < 1000; }));
+}
+
 TEST_CASE("windowed_merger rejects inconsistent inputs", "[windowed_merger]")
 {
   const auto keys = ascending_key();
@@ -532,6 +576,19 @@ TEST_CASE("windowed_merger rejects a bounded merge that breaks its contract", "[
   SECTION("no output table")
   {
     bad = tampering([](bounded_merge_result& r) { r.output.reset(); });
+  }
+  SECTION("more rows than the round was asked for")
+  {
+    bad = [](std::span<const cudf::table_view> windows,
+             const merge_key_spec& key_spec,
+             std::span<const std::uint8_t> truncated,
+             cudf::size_type max_rows,
+             ::cuda::stream_ref stream,
+             rmm::device_async_resource_ref mr) {
+      // With no window counted as truncated the merge emits every row up to its bound.
+      const std::vector<std::uint8_t> complete(truncated.size(), 0);
+      return reference_bounded_merge(windows, key_spec, complete, 2 * max_rows, stream, mr);
+    };
   }
 
   auto merger = f.make_merger(keys, cfg, bad);

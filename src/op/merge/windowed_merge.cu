@@ -532,6 +532,16 @@ struct windowed_merger::impl {
     }
   }
 
+  /// Rows the output of one run() holds at most: what one cudf column holds, one row less with a
+  /// STRING column (its offsets have one entry more than its rows), or cfg.max_output_rows when
+  /// that is set and lower.
+  [[nodiscard]] std::size_t output_row_capacity() const noexcept
+  {
+    const auto limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()) -
+                       (string_cols.empty() ? 0 : 1);
+    return cfg.max_output_rows == 0 ? limit : std::min(cfg.max_output_rows, limit);
+  }
+
   [[nodiscard]] std::unique_ptr<cudf::table> empty_output() const
   {
     std::vector<std::unique_ptr<cudf::column>> columns;
@@ -587,6 +597,7 @@ struct windowed_merger::impl {
     merge_round_stats local;
     std::vector<std::unique_ptr<cudf::table>> outputs;
     std::size_t output_bytes = 0;
+    const auto row_capacity  = output_row_capacity();
 
     std::vector<std::size_t> active;
     std::vector<cudf::table_view> round_views;
@@ -618,12 +629,12 @@ struct windowed_merger::impl {
       }
       if (active.empty()) { break; }
 
-      auto merged = merge(round_views,
-                          keys,
-                          truncated,
-                          static_cast<cudf::size_type>(cfg.effective_round_rows()),
-                          stream,
-                          mr);
+      // The rounds of a task are concatenated into one table, so a round emits no more rows
+      // than that table still has room for. The byte target alone does not bound them: narrow
+      // rows reach the row limit first.
+      const auto round_rows = std::min(cfg.effective_round_rows(), row_capacity - local.rows_out);
+      auto merged =
+        merge(round_views, keys, truncated, static_cast<cudf::size_type>(round_rows), stream, mr);
       ++local.rounds;
       if (!merged.output || merged.consumed.size() != active.size()) {
         throw sirius::internal_exception(
@@ -631,7 +642,13 @@ struct windowed_merger::impl {
           merged.consumed.size(),
           active.size());
       }
-      const auto out_rows       = static_cast<std::size_t>(merged.output->num_rows());
+      const auto out_rows = static_cast<std::size_t>(merged.output->num_rows());
+      if (out_rows > round_rows) {
+        throw sirius::internal_exception(
+          "windowed merge: the bounded merge emitted {} rows, it was asked for at most {}",
+          out_rows,
+          round_rows);
+      }
       std::size_t consumed_rows = 0;
       for (std::size_t w = 0; w < active.size(); ++w) {
         const auto consumed = merged.consumed[w];
@@ -671,7 +688,7 @@ struct windowed_merger::impl {
       // The sizes of the buffers the round's output owns: known on the host, no device read.
       output_bytes += merged.output->alloc_size();
       outputs.push_back(std::move(merged.output));
-      if (output_bytes >= cfg.output_target_bytes) { break; }
+      if (output_bytes >= cfg.output_target_bytes || local.rows_out >= row_capacity) { break; }
     }
 
     std::unique_ptr<cudf::table> result;
