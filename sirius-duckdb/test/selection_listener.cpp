@@ -53,6 +53,14 @@ struct SelectionListener : Catch::TestEventListenerBase {
     errors += "invalid filter " + spec + "\n";
   }
 
+  // A file whose queries are all skipped on this engine passes with no assertion.
+  void testCaseEnded(Catch::TestCaseStats const& stats) override
+  {
+    if (stats.totals.assertions.total() == 0) {
+      errors += "no assertions in " + stats.testInfo.name + "\n";
+    }
+  }
+
   void testRunEnded(Catch::TestRunStats const& stats) override
   {
     // The wrapper owns the file. Keep diagnostics out of the caller's XML or JUnit stream.

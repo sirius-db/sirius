@@ -69,7 +69,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
             return 1
         count, _, errors = report.read_text(errors="replace").partition("\n")
     if errors:
-        print(f"Sirius SQL selection error: {errors}", end="", file=sys.stderr)
+        print(f"Sirius SQL test error: {errors}", end="", file=sys.stderr)
         return 2
     # DuckDB prints the skip list itself, including skips inside a file.
     ran = int(count) if count.isdecimal() else 0
