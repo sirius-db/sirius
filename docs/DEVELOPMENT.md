@@ -130,7 +130,11 @@ pixi run test-sql -- test/sql/gpu/cte.test       # one file
 The wrapper forwards arguments after `--` to DuckDB. A Catch listener in the wrapper build reports
 malformed filters and selectors with no matches, even with `--warn NoAssertions`, `--out` or a
 different reporter. Rebuild the test runner with `pixi run make` after changing the listener.
-Run `pixi run python test/scripts/gpu_runner_selection.py -v` to check both runners on a GPU.
+Run `pixi run python test/scripts/gpu_runner_selection.py -v` to check both runners on a GPU. The
+listener also fails a file that records no Catch assertion or skips a part of itself (an error
+that matches `set ignore_error_messages`). A query with an empty expected result makes no Catch
+assertion, with or without a label, so a file whose only checks are such queries fails: add a
+`statement ok` or a query that returns rows.
 
 Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
 
