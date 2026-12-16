@@ -21,6 +21,7 @@
 
 #include <rmm/aligned.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/buffer>
@@ -37,6 +38,25 @@ namespace sirius {
 
 /// The byte buffer cuDF uses to own column data.
 using column_data_buffer = typename decltype(cudf::column::contents::data)::element_type;
+
+/// Typed storage that can be moved directly into a cuDF column.
+template <typename T>
+using typed_column_buffer =
+  std::conditional_t<std::is_same_v<column_data_buffer, rmm::device_buffer>,
+                     rmm::device_uvector<T>,
+                     ::cuda::device_buffer<T>>;
+
+template <typename T>
+[[nodiscard]] typed_column_buffer<T> make_typed_column_buffer(std::size_t count,
+                                                              ::cuda::stream_ref stream,
+                                                              rmm::device_async_resource_ref mr)
+{
+  if constexpr (std::is_same_v<typed_column_buffer<T>, rmm::device_uvector<T>>) {
+    return typed_column_buffer<T>(count, stream, mr);
+  } else {
+    return typed_column_buffer<T>(stream, mr, count, ::cuda::no_init);
+  }
+}
 
 /// Allocate column bytes with RMM's alignment guarantee across cuDF buffer types.
 template <typename Buffer = column_data_buffer>
@@ -73,7 +93,10 @@ template <typename Buffer = column_data_buffer>
 template <typename Buffer>
 [[nodiscard]] auto strings_data_buffer(Buffer buffer)
 {
-  if constexpr (std::is_same_v<Buffer, rmm::device_buffer>) {
+  if constexpr (std::is_same_v<Buffer, rmm::device_uvector<char>>) {
+    return buffer.release();
+  } else if constexpr (std::is_same_v<Buffer, rmm::device_buffer> ||
+                       std::is_same_v<Buffer, ::cuda::device_buffer<char>>) {
     return buffer;
   } else {
     return std::move(buffer).template as_bytes<char>();

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "cudf/column_data_buffer.hpp"
 #include "op/scan/generator/generator_detail.cuh"
 
 #include <cudf/column/column_factories.hpp>
@@ -130,7 +131,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
   return cudf::make_strings_column(
     rows,
     std::move(offsets),
-    chars.release(),
+    strings_data_buffer(std::move(chars)),
     null_count,
     null_count > 0 ? std::move(null_mask)
                    : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
