@@ -412,13 +412,10 @@ It is used three ways:
   (`sort_boundaries::rows`), and SORT_PARTITION searches each batch for the distinct keys
   only.
 
-  A sort that keeps equal keys in one range gets none of this sizing, and none reaches the
-  boundary hook. Every `ORDER BY` is planned with the split on (`wrap_order_by()`). The only
-  sort planned with it off is the input of a framed window (`build_window_sort_exchange()`),
-  and `distribute_plan()` has no placement for `WINDOW`: it refuses the query at the window,
-  before it visits the sort below. It would refuse that sort as well, whose ranges are cut on
-  the partition keys, a prefix of its sort keys. Distributing a window means sizing its sort
-  per worker first.
+  Every distributed `ORDER BY` splits equal keys (`wrap_order_by()`). Framed windows normally
+  split on the full key, but can also keep equal keys together by cutting on the partition
+  keys alone. In either mode, `distribute_plan()` rejects `WINDOW` before visiting its sort.
+  Only sorts that split equal keys reach the distributed boundary hook.
 
   The boundary work is two tasks, and neither takes a batch:
 

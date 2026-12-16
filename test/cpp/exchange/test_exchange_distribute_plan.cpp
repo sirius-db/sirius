@@ -198,11 +198,12 @@ struct fixture {
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
-  plan lowered(std::string const& sql)
+  plan lowered(std::string const& sql, bool allow_full_key_window_cuts = true)
   {
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
     physical_planner planner(*con->context);
-    auto p = planner.lowered(con->ExtractPlan(sql));
+    planner.allow_full_key_window_cuts = allow_full_key_window_cuts;
+    auto p                             = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
   }
@@ -1019,9 +1020,8 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
   // A refusal throws before the description check, so one worker is enough.
-  auto const refused = [&](std::string const& sql) {
+  auto const refused = [&](plan p) {
     workers c(2, f.gpu());
-    auto p = f.lowered(sql);
     try {
       sirius::planner::distribute_plan(p, c.all[0].service, f.gpu(), 7, c.lifecycle);
     } catch (sirius::not_implemented_exception const& e) {
@@ -1032,7 +1032,8 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 
   SECTION("COUNT(DISTINCT) with grouping sets")
   {
-    CHECK_THAT(refused("SELECT v, count(DISTINCT k) FROM big GROUP BY GROUPING SETS ((v), ())"),
+    auto p = f.lowered("SELECT v, count(DISTINCT k) FROM big GROUP BY GROUPING SETS ((v), ())");
+    CHECK_THAT(refused(std::move(p)),
                Catch::Matchers::ContainsSubstring("COUNT(DISTINCT) with grouping sets"));
   }
 
@@ -1042,35 +1043,38 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
     auto const sql = GENERATE(as<std::string>{},
                               "SELECT count(DISTINCT k) FROM big",
                               "SELECT v, stddev_samp(k) FROM big GROUP BY v");
-    CHECK_THAT(refused(sql), Catch::Matchers::ContainsSubstring("an exchange of a column"));
+    CHECK_THAT(refused(f.lowered(sql)),
+               Catch::Matchers::ContainsSubstring("an exchange of a column"));
   }
 
   SECTION("an operator it has no placement for")
   {
-    CHECK_THAT(refused("SELECT k FROM big UNION SELECT k FROM big2"),
+    CHECK_THAT(refused(f.lowered("SELECT k FROM big UNION SELECT k FROM big2")),
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
   }
 
-  SECTION("a window, whose sort is the only one that keeps equal keys in one range")
+  SECTION("a framed window is refused before its sort in either boundary mode")
   {
-    // The boundary hook sizes a worker's ranges for its share of a query-wide estimate only when
-    // the sort splits equal keys (sample_all_gather_boundaries::share). That is every sort the
-    // rewrite gives a hook: the one sort planned without the split is a framed window's input,
-    // and the rewrite refuses the WINDOW above it before it reaches that sort. The sort's ranges
-    // are cut on the partition key alone, which the rewrite refuses as well.
+    // Full-key cuts can split equal keys. Only the partition-key mode keeps them together.
+    // Neither sort should reach the distributed boundary hook.
+    auto const full_key = GENERATE(true, false);
+    CAPTURE(full_key);
     std::string const sql =
       "SELECT sum(k) OVER (PARTITION BY v ORDER BY k "
       "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM big";
-    auto p       = f.lowered(sql);
+    auto p       = f.lowered(sql, full_key);
     auto* window = find(*p, T::WINDOW);
     REQUIRE(window);
-    REQUIRE(window->children.at(0)->type == T::MERGE_SORT);
-    auto* sample = find(*window, T::SORT_SAMPLE);
+    auto* merge = find(*window, T::MERGE_SORT);
+    REQUIRE(merge);
+    auto* sample = find(*merge, T::SORT_SAMPLE);
     REQUIRE(sample);
     auto const& sort_sample = sample->Cast<sirius::op::sirius_physical_sort_sample>();
-    CHECK(sort_sample.split_equal_keys() == sirius::op::split_equal_keys::no);
-    CHECK(sort_sample.boundary_key_count() < sort_sample.orders.size());
-    CHECK_THAT(refused(sql),
+    using sirius::op::split_equal_keys;
+    CHECK(sort_sample.split_equal_keys() ==
+          (full_key ? split_equal_keys::yes : split_equal_keys::no));
+    CHECK(sort_sample.boundary_key_count() == (full_key ? 2U : 1U));
+    CHECK_THAT(refused(std::move(p)),
                Catch::Matchers::ContainsSubstring("distributed execution does not support WINDOW"));
   }
 }
