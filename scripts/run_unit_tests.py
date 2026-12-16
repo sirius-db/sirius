@@ -299,23 +299,27 @@ class Launcher:
 _launcher = Launcher()
 
 
-def split_option(options: list[str], name: str) -> tuple[list[str], list[str]]:
-    """All values of option `name`, and the options without it.
+def find_option(options: list[str], *names: str) -> tuple[list[str], slice]:
+    """Return the values and the span of the last occurrence (insert at 0 if absent).
 
     Catch2 ends an option at its first space, colon or equals sign (catch_clara.cpp), and
     otherwise takes the next argument as its value. Count even a missing value so Catch2
     can reject it instead of the wrapper supplying a default.
     """
-    values, rest = [], []
-    args = iter(options)
-    for option in args:
-        if option == name:
-            values.append(next(args, ""))
-        elif option.startswith((name + " ", name + ":", name + "=")):
-            values.append(option[len(name) + 1 :])
-        else:
-            rest.append(option)
-    return values, rest
+    values, span = [], slice(0, 0)
+    args = enumerate(options)
+    for i, option in args:
+        for name in names:
+            if option == name:
+                _, value = next(args, (i, ""))
+                values.append(value)
+                span = slice(i, i + 2)
+                break
+            if option.startswith((name + " ", name + ":", name + "=")):
+                values.append(option[len(name) + 1 :])
+                span = slice(i, i + 1)
+                break
+    return values, span
 
 
 def visible_gpus(launcher: Launcher) -> list[str]:
@@ -503,8 +507,8 @@ def run_tests(args: argparse.Namespace) -> int:
 
     # Catch2 skips standalone empty arguments before it pairs options with values.
     catch2_args = [arg for arg in args.catch2_args if arg != ""]
-    orders, _ = split_option(catch2_args, "--order")
-    durations, _ = split_option(catch2_args, "--durations")
+    orders, _ = find_option(catch2_args, "--order")
+    durations, _ = find_option(catch2_args, "--durations", "-d")
     defaults = []
     if not orders:
         defaults += ["--order", "decl"]
@@ -514,17 +518,17 @@ def run_tests(args: argparse.Namespace) -> int:
     # Shards must slice the same permutation, even if they start in different seconds.
     # Only replace a single dynamic seed. Leave numeric seeds (including octal), invalid
     # arguments and duplicate options to Catch2. Every prefix of "random" is accepted.
-    seeds, without_seed = split_option(catch2_args, "--rng-seed")
+    seeds, seed_span = find_option(catch2_args, "--rng-seed")
     order = orders[0] if len(orders) == 1 else ""
     if (
         order
         and "random".startswith(order.lower())
         and seeds in ([], ["time"], ["random-device"])
     ):
-        catch2_args = without_seed
         seed = str(random.SystemRandom().randrange(1, 2**32))
         _launcher.console.write(f"Random order: --rng-seed {seed} for every process")
-        defaults += ["--rng-seed", seed]
+        # Moving an existing option could give its preceding flag a new value.
+        catch2_args[seed_span] = ["--rng-seed", seed]
     results: list[Result] = []
     repetitions: Counter[str] = Counter()
     for step in args.steps:
@@ -544,7 +548,13 @@ def run_tests(args: argparse.Namespace) -> int:
             else binary
         )
         cmd = ["timeout", f"{TIMEOUT_MIN[step]}m", str(step_binary)]
-        cmd += [*defaults, *catch2_args, STEP_SPECS[step]]
+        # Keep the spec last for comma-separated filters. Separate it from
+        # forwarded options so a trailing --name cannot consume the spec.
+        cmd += [*catch2_args, *defaults]
+        if step != "shards":
+            if not defaults and not find_option(catch2_args, "--shard-count")[0]:
+                cmd += ["--shard-count", "1"]
+            cmd.append(STEP_SPECS[step])
         match step:
             case "shards":
                 count = args.shards or SHARDS_PER_GPU * len(gpus)
@@ -552,7 +562,13 @@ def run_tests(args: argparse.Namespace) -> int:
                     Job(
                         label=f"shard-{i}",
                         cmd=cmd
-                        + ["--shard-count", str(count), "--shard-index", str(i)],
+                        + [
+                            "--shard-count",
+                            str(count),
+                            "--shard-index",
+                            str(i),
+                            STEP_SPECS[step],
+                        ],
                         env={
                             "SIRIUS_TEST_SINGLE_GPU": "1",
                             "SIRIUS_TEST_INTEGRATION_CONFIG": str(SHARD_CONFIG),

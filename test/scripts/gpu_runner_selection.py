@@ -72,8 +72,13 @@ class RunnerSelection(unittest.TestCase):
         self.assertIn("No shard ran a test", output)
         self.assertEqual(keep.read_text(), "keep")
 
-    def test_invalid_or_duplicate_seed_never_runs_tests(self):
+    def test_invalid_shard_options_never_run_tests(self):
         for options, reason in [
+            (["--durations", "yes", "--name"], "Expected argument following --name"),
+            (
+                ["--name", "--rng-seed", "time", MISSING],
+                "Expected argument following --name",
+            ),
             (["--rng-seed", MISSING], "Could not parse"),
             (["--rng-seed", "12", "--rng-seed", "time"], "Unrecognised token"),
         ]:
@@ -82,12 +87,30 @@ class RunnerSelection(unittest.TestCase):
                 self.assertIn(reason, output)
                 self.assertNotIn("Running:", output)
 
+    def test_missing_option_value_cannot_consume_a_step_filter(self):
+        output = self.run_runner(
+            "unit",
+            "--steps",
+            "context",
+            "--log-dir",
+            self.logs,
+            "--",
+            "--list-tests",
+            "--order",
+            "decl",
+            "-d",
+            "no",
+            "--name",
+            status=1,
+        )
+        self.assertIn("Expected argument following --name", output)
+
     def test_shards_share_one_seed_and_run_each_case_once(self):
         reference = None
         order = ["--order", "rand"]
         for options, expected in [
             ([*order, "--rng-seed", "010"], "8"),
-            ([*order, "--rng-seed:5"], "5"),
+            ([*order, "-d", "", "no", "--rng-seed:5"], "5"),
             ([*order, "--rng-seed=0x10"], "16"),
             ([*order, "--rng-seed=time"], None),
             ([*order, "--rng-seed", "random-device"], None),
