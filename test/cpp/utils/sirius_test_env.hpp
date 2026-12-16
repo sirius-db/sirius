@@ -20,8 +20,10 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace sirius::test {
 
@@ -53,7 +55,8 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
  *
  * For tests tagged [isolated_context] or [integration] that need their own SiriusContext,
  * the environment is temporarily paused (DuckDB destroyed) via a Catch2
- * listener, then resumed after the isolated test completes.
+ * listener, then resumed after the isolated test completes. The [isolated_context] cases of one
+ * file may share one context for the file, see keep_for_file().
  */
 class shared_test_env {
  public:
@@ -141,5 +144,26 @@ shared_test_env* acquire_integration_env_for(int num_gpus);
  * shards with SIRIUS_TEST_SINGLE_GPU set, under which a shortfall FAILs instead of skipping.
  */
 bool has_gpus(int n);
+
+/**
+ * @brief Keep a database of @p source_file for the consecutive cases of that file.
+ *
+ * The Catch2 listener calls @p drop, which must destroy the database, before a case of another
+ * file or a case that needs a shared environment starts, after a run of a case with a failed
+ * assertion, and when the test run ends. A case run alone therefore still gets a database of its
+ * own. One database is kept at a time.
+ *
+ * @param source_file __FILE__ of the test file.
+ * @param drop Destroys the database.
+ * @throws std::logic_error when another file still keeps a database.
+ */
+void keep_for_file(std::string source_file, std::function<void()> drop);
+
+/**
+ * @brief Drop the kept database, if any, unless it belongs to @p source_file.
+ *
+ * @param source_file File whose database stays; empty to drop whatever is kept.
+ */
+void drop_kept_unless(std::string_view source_file = {});
 
 }  // namespace sirius::test
