@@ -84,7 +84,63 @@ FAILED_TEST_PREFIX = ":test-result: FAIL "
 SHARDS_PER_GPU = 6
 SHARD_PROCESSES_PER_GPU = 2
 
-_print_lock = threading.Lock()
+
+class Console:
+    """Keep a stalled output consumer from holding a process group alive."""
+
+    def __init__(self, interrupted: threading.Event) -> None:
+        self.interrupted = interrupted
+        self.pending: queue.Queue[tuple[int, bytes] | None] = queue.Queue(maxsize=64)
+        self.writer = threading.Thread(target=self._drain, daemon=True)
+        self.failed = False
+        self._message = threading.Lock()
+
+    def _drain(self) -> None:
+        # Raw writes avoid holding a buffered stream lock at interpreter shutdown.
+        try:
+            while (item := self.pending.get()) is not None:
+                fd, data = item
+                remaining = memoryview(data)
+                while remaining:
+                    remaining = remaining[os.write(fd, remaining) :]
+        except OSError:
+            # A closed pipe must fail the run and stop any outstanding children.
+            self.failed = True
+            self.interrupted.set()
+
+    def _put(self, item: tuple[int, bytes] | None) -> bool:
+        # Apply backpressure during ordinary runs. On cancellation, retain
+        # whatever fits without delaying the worker's next signal check.
+        while not self.failed:
+            try:
+                self.pending.put(item, timeout=0 if self.interrupted.is_set() else 0.05)
+                return True
+            except queue.Full:
+                if self.interrupted.is_set():
+                    break
+        return False
+
+    def write(self, text: str | bytes, *, error: bool = False) -> None:
+        stream = sys.stderr if error else sys.stdout
+        data = (
+            text
+            if isinstance(text, bytes)
+            else (text + "\n").encode(stream.encoding, errors="replace")
+        )
+        # Bound the queue in bytes, even for long lines and whole SQL reports.
+        # Keep chunks from different workers from interleaving.
+        with self._message:
+            for start in range(0, len(data), 65536):
+                if not self._put((stream.fileno(), data[start : start + 65536])):
+                    return
+
+    def finish(self) -> None:
+        self._put(None)
+        # Successful runs must deliver the entire report, including XML/JUnit.
+        # Only cancellation can abandon the console copy. File logs are separate.
+        while self.writer.is_alive() and not self.interrupted.is_set():
+            self.writer.join(0.05)
+        self.writer.join(0.05)
 
 
 class Job(NamedTuple):
@@ -112,6 +168,16 @@ class Launcher:
     def __init__(self) -> None:
         self.interrupted = threading.Event()
         self.exit_code = 0
+        self.console = Console(self.interrupted)
+
+    def run(self, tests: Callable[[], int]) -> int:
+        self.cancel_on_signals()
+        self.console.writer.start()
+        try:
+            result = tests()
+        finally:
+            self.console.finish()
+        return self.exit_code or int(self.console.failed) or result
 
     def cancel(self, signum: int = signal.SIGINT) -> None:
         # Only the main thread cancels. Event.set() takes a lock before the
@@ -298,7 +364,9 @@ def run_job(job: Job) -> Result:
                 job.label, 1, time.monotonic() - started, f"Launch failed: {error}"
             )
         if proc is None:
-            return Result(label=job.label, status=_launcher.exit_code, seconds=0.0, summary="")
+            return Result(
+                label=job.label, status=_launcher.exit_code, seconds=0.0, summary=""
+            )
         with _launcher.supervise(proc), open(job.log_dir / "unittest.log", "wb") as log:
             for raw in _launcher.lines(proc):
                 log.write(raw)
@@ -306,8 +374,7 @@ def run_job(job: Job) -> Result:
                 if line.startswith(SUMMARY_PREFIXES):
                     summary = line
                 if line or not job.prefix:
-                    with _print_lock:
-                        print(job.prefix + line, flush=True)
+                    _launcher.console.write(job.prefix + line)
     return Result(
         label=job.label,
         status=proc.returncode,
@@ -359,7 +426,6 @@ def write_failure_summary(path: Path, log_root: Path, results: list[Result]) -> 
 
 
 def main() -> int:
-    interrupted = _launcher.cancel_on_signals()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -401,21 +467,25 @@ def main() -> int:
     parser.add_argument("catch2_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    steps = args.steps.split(",")
-    if unknown := [s for s in steps if s not in STEPS]:
+    args.steps = args.steps.split(",")
+    if unknown := [s for s in args.steps if s not in STEPS]:
         parser.error(f"unknown steps: {', '.join(unknown)}")
+    return _launcher.run(lambda: run_tests(args))
 
+
+def run_tests(args: argparse.Namespace) -> int:
+    interrupted = _launcher.interrupted
     build_dir = args.build_dir.resolve()
     binary = build_dir / UNITTEST_DIR / "sirius_unittest"
     gpus = visible_gpus(_launcher)
     if interrupted.is_set():
-        print("Interrupted", file=sys.stderr)
+        _launcher.console.write("Interrupted", error=True)
         return _launcher.exit_code
-    print(f"Visible GPUs: {', '.join(gpus) or 'none'}", flush=True)
+    _launcher.console.write(f"Visible GPUs: {', '.join(gpus) or 'none'}")
     needed = max(args.require_gpus, 1)
     if len(gpus) < needed:
         error = f"Needs {needed} GPUs, {len(gpus)} visible."
-        print(error, file=sys.stderr)
+        _launcher.console.write(error, error=True)
         if args.failure_summary:
             with args.failure_summary.open("a", encoding="utf-8") as summary:
                 summary.write(f"## C++ unit test setup failed\n\n{error}\n")
@@ -425,7 +495,7 @@ def main() -> int:
     log_parent = (args.log_dir or binary.parent / "log").resolve()
     log_parent.mkdir(parents=True, exist_ok=True)
     log_root = Path(tempfile.mkdtemp(prefix="unit-tests-", dir=log_parent))
-    print(f"Unit test logs: {log_root}", flush=True)
+    _launcher.console.write(f"Unit test logs: {log_root}")
 
     # Catch2 skips standalone empty arguments before it pairs options with values.
     catch2_args = [arg for arg in args.catch2_args if arg != ""]
@@ -449,18 +519,20 @@ def main() -> int:
     ):
         catch2_args = without_seed
         seed = str(random.SystemRandom().randrange(1, 2**32))
-        print(f"Random order: --rng-seed {seed} for every process", flush=True)
+        _launcher.console.write(f"Random order: --rng-seed {seed} for every process")
         defaults += ["--rng-seed", seed]
     results: list[Result] = []
     repetitions: Counter[str] = Counter()
-    for step in steps:
+    for step in args.steps:
         if interrupted.is_set():
             break
         if step == "multi_gpu" and len(gpus) < 2:
-            print("Skipping multi_gpu: needs at least 2 GPUs", flush=True)
+            _launcher.console.write("Skipping multi_gpu: needs at least 2 GPUs")
             continue
         if step == "cuda_fault" and sys.platform != "linux":
-            print("Skipping cuda_fault: requires Linux linker wrapping", flush=True)
+            _launcher.console.write(
+                "Skipping cuda_fault: requires Linux linker wrapping"
+            )
             continue
         step_binary = (
             binary.with_name("sirius_cuda_fault_test")
@@ -563,7 +635,7 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             step_results = list(pool.map(run, jobs))
         if interrupted.is_set():
-            print("Interrupted", file=sys.stderr)
+            _launcher.console.write("Interrupted", error=True)
             return _launcher.exit_code
         if step == "shards":
             # Catch2 judges one process: 2 when it ran no test, 4 when it skipped every test.
@@ -582,26 +654,28 @@ def main() -> int:
                 for r in step_results
             ]
             if all(outcome == NO_TESTS_RAN for outcome in outcomes):
-                print(
-                    "No shard ran a test: the filter matches no test case", flush=True
+                _launcher.console.write(
+                    "No shard ran a test: the filter matches no test case"
                 )
                 step_results.append(Result("shards", 1, 0.0, "No tests ran"))
             elif all(outcome in quiet for outcome in outcomes):
-                print("Every selected test case was skipped", flush=True)
+                _launcher.console.write("Every selected test case was skipped")
                 step_results.append(
                     Result("shards", ALL_TESTS_SKIPPED, 0.0, "All tests skipped")
                 )
         results += step_results
         if any(r.status != 0 for r in step_results):
-            print(f"Stopping after the failed {step} step", flush=True)
+            _launcher.console.write(f"Stopping after the failed {step} step")
             break
 
     if interrupted.is_set():
-        print("Interrupted", file=sys.stderr)
+        _launcher.console.write("Interrupted", error=True)
         return _launcher.exit_code
-    print(f"\nUnit test summary (logs in {log_root}/<process>/):")
+    _launcher.console.write(f"\nUnit test summary (logs in {log_root}/<process>/):")
     for r in results:
-        print(f"{r.label:<14} exit {r.status:<4} {r.seconds:5.0f}s  {r.summary}")
+        _launcher.console.write(
+            f"{r.label:<14} exit {r.status:<4} {r.seconds:5.0f}s  {r.summary}"
+        )
     failed = [result for result in results if result.status != 0]
     if failed and args.failure_summary:
         write_failure_summary(args.failure_summary, log_root, failed)

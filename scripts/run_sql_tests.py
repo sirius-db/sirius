@@ -56,10 +56,8 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
         if proc is None:
             return _launcher.exit_code
         stdout, stderr = _launcher.capture(proc)
-        sys.stdout.write(stdout.decode(errors="replace"))
-        sys.stdout.flush()
-        sys.stderr.write(stderr.decode(errors="replace"))
-        sys.stderr.flush()
+        _launcher.console.write(stdout)
+        _launcher.console.write(stderr, error=True)
         if proc.returncode:
             return proc.returncode
         if not report.is_file():
@@ -71,7 +69,9 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
                 for arg in cmd
             ):
                 return 0
-            print("error: missing SQL test report, rebuild with make", file=sys.stderr)
+            _launcher.console.write(
+                "error: missing SQL test report, rebuild with make", error=True
+            )
             return 1
         count, *lines = report.read_text(errors="replace").splitlines()
     selection = [
@@ -81,11 +81,11 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
     ]
     incomplete = [line for line in lines if line not in selection]
     for line in selection:
-        print(f"Sirius SQL selection error: {line}", file=sys.stderr)
+        _launcher.console.write(f"Sirius SQL selection error: {line}", error=True)
     if selection:
         return 2
     for line in incomplete:
-        print(f"Sirius SQL test error: {line}", file=sys.stderr)
+        _launcher.console.write(f"Sirius SQL test error: {line}", error=True)
     # DuckDB prints the skip list itself, including skips inside a file.
     ran = int(count) if count.isdecimal() else 0
     if (
@@ -94,13 +94,12 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
         or ran == 0
         or (expected is not None and ran != expected)
     ):
-        print("error: not every selected test file ran", file=sys.stderr)
+        _launcher.console.write("error: not every selected test file ran", error=True)
         return 1
     return 0
 
 
-def run_tests() -> int:
-    interrupted = _launcher.cancel_on_signals()
+def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -117,11 +116,17 @@ def run_tests() -> int:
     )
     parser.add_argument("runner_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    return _launcher.run(lambda: run_tests(args))
 
+
+def run_tests(args: argparse.Namespace) -> int:
+    interrupted = _launcher.interrupted
     build_dir = (REPO_ROOT / args.build_dir).resolve()
     runner = build_dir / "test/unittest"
     if not runner.is_file():
-        print(f"error: no test runner at {runner}; build first", file=sys.stderr)
+        _launcher.console.write(
+            f"error: no test runner at {runner}; build first", error=True
+        )
         return 1
 
     env = dict(os.environ)
@@ -160,7 +165,7 @@ def run_tests() -> int:
         )
         gpus = visible_gpus(_launcher) or [""]
         if interrupted.is_set():
-            print("Interrupted", file=sys.stderr)
+            _launcher.console.write("Interrupted", error=True)
             return _launcher.exit_code
         jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
         # DuckDB removes $ROOT/<RUN_ID> on exit. Explicitly pass "auto" even
@@ -180,20 +185,14 @@ def run_tests() -> int:
     with ThreadPoolExecutor(max_workers=len(selections)) as pool:
         codes = list(pool.map(lambda selection: run_files(*selection), selections))
     if interrupted.is_set():
-        print("Interrupted", file=sys.stderr)
+        _launcher.console.write("Interrupted", error=True)
         return _launcher.exit_code
     if args.runner_args:
         return codes[0]
-    print(f"{len(files)} files in {jobs} processes: exit codes {codes}")
+    _launcher.console.write(
+        f"{len(files)} files in {jobs} processes: exit codes {codes}"
+    )
     return _launcher.exit_code or int(any(codes))
-
-
-def main() -> int:
-    try:
-        return run_tests()
-    except KeyboardInterrupt:
-        print("Interrupted", file=sys.stderr)
-        return 130
 
 
 if __name__ == "__main__":
