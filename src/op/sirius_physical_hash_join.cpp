@@ -1942,6 +1942,7 @@ static probe_range_result probe_first_range(cudf::hash_join const& hash_table,
   result.end = rows;
   if (pairs_per_range && static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(build_rows) >
                            *pairs_per_range) {
+    // The partitioned join reuses the counts, so they cost little beyond planning.
     count_matches();
     auto ends = join::plan_probe_ranges(context->match_counts(), *pairs_per_range, stream);
     if (ends.size() > 1) {
@@ -2700,8 +2701,17 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       // With rows of equal size, a range of that many pairs fits. Otherwise a few wide rows that
       // match often can outweigh the average, so the range's output is measured.
       if (!join::rows_have_equal_size(probe_out) || !join::rows_have_equal_size(other_out)) {
-        fit = [probe_out, other_out, range_bytes, stream](
+        // An output whose pairs fit at the largest row sizes needs no measuring.
+        auto const probe_max = join::max_row_bytes(probe_out, stream);
+        auto const other_max = join::max_row_bytes(other_out, stream);
+        std::optional<std::size_t> pair_bound;
+        if (probe_max && other_max) { pair_bound = memory::saturating_add(*probe_max, *other_max); }
+        fit = [probe_out, other_out, range_bytes, pair_bound, stream](
                 cudf::column_view probe_map, cudf::column_view other_map, cudf::size_type rows) {
+          if (pair_bound && memory::saturating_mul(static_cast<std::size_t>(probe_map.size()),
+                                                   *pair_bound) <= range_bytes) {
+            return rows;
+          }
           return join::fit_probe_rows(
             probe_out, probe_map, other_out, other_map, rows, range_bytes, stream);
         };

@@ -24,6 +24,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -47,11 +49,12 @@ namespace sirius::op::join {
 
 namespace {
 
-//! One side's gather map, the bit count of each row of its table, and the bit count of the
-//! NULL row an index outside the table gathers.
+//! One side's gather map, the bit count of each row of its table (equal_row_bits for every row
+//! when row_bits is null), and the bit count of the NULL row an index outside the table gathers.
 struct side_bits {
   cudf::size_type const* map      = nullptr;
   cudf::size_type const* row_bits = nullptr;
+  int64_t equal_row_bits          = 0;
   cudf::size_type num_rows        = 0;
   int64_t null_row_bits           = 0;
 
@@ -59,7 +62,8 @@ struct side_bits {
   {
     if (map == nullptr) { return 0; }
     auto const row = map[i];
-    return row >= 0 && row < num_rows ? static_cast<int64_t>(row_bits[row]) : null_row_bits;
+    if (row < 0 || row >= num_rows) { return null_row_bits; }
+    return row_bits == nullptr ? equal_row_bits : static_cast<int64_t>(row_bits[row]);
   }
 };
 
@@ -103,9 +107,14 @@ int64_t total_bits(cudf::table_view const& table, ::cuda::stream_ref stream)
 
 //! A side's per-row bit counts and the bytes each slice copies from it whatever its rows.
 struct side_cost {
+  //! Null when every row has the same size, equal_row_bits.
   std::unique_ptr<cudf::column> row_bits;
-  int64_t null_row_bits = 0;
-  int64_t slice_bytes   = 0;
+  int64_t equal_row_bits   = 0;
+  cudf::size_type num_rows = 0;
+  int64_t null_row_bits    = 0;
+  int64_t slice_bytes      = 0;
+  //! Whether the side is gathered at all: it has a map and columns.
+  bool gathered = false;
 };
 
 //! Sizes @p table's rows, counting a DICTIONARY32 column by its codes and its keys once per slice.
@@ -115,6 +124,20 @@ side_cost cost_of(cudf::table_view const& table,
 {
   side_cost cost;
   if (map == nullptr || table.num_columns() == 0) { return cost; }
+  cost.gathered = true;
+  cost.num_rows = table.num_rows();
+  if (std::all_of(table.begin(), table.end(), [](cudf::column_view const& column) {
+        return cudf::is_fixed_width(column.type());
+      })) {
+    // What cudf::row_bit_count gives each row: the values, and a validity bit per nullable column.
+    // The NULL row an index outside the table gathers is nullable in every column.
+    for (auto const& column : table) {
+      auto const value_bits = 8 * static_cast<int64_t>(cudf::size_of(column.type()));
+      cost.equal_row_bits += value_bits + (column.nullable() ? 1 : 0);
+      cost.null_row_bits += value_bits + 1;
+    }
+    return cost;
+  }
   std::vector<cudf::column_view> per_row;
   per_row.reserve(table.num_columns());
   for (auto const& column : table) {
@@ -139,10 +162,11 @@ side_cost cost_of(cudf::table_view const& table,
 
 side_bits side_of(cudf::column_view const* map, side_cost const& cost)
 {
-  if (!cost.row_bits) { return {}; }
+  if (!cost.gathered) { return {}; }
   return {map->data<cudf::size_type>(),
-          cost.row_bits->view().data<cudf::size_type>(),
-          cost.row_bits->size(),
+          cost.row_bits ? cost.row_bits->view().data<cudf::size_type>() : nullptr,
+          cost.equal_row_bits,
+          cost.num_rows,
           cost.null_row_bits};
 }
 

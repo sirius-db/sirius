@@ -516,6 +516,26 @@ TEST_CASE("average_row_bytes counts a dictionary column by its codes", "[hash_jo
   CHECK(sirius::op::join::average_row_bytes(cudf::table_view({dictionary->view()}), s) == 4);
 }
 
+TEST_CASE("row sizes counted on the host match cudf::row_bit_count for a sliced table",
+          "[hash_join_probe_ranges]")
+{
+  auto& space      = *get_default_gpu_space();
+  auto const s     = default_stream();
+  auto const batch = concatenate_batches_horizontal(
+    {make_numeric_batch_with_nulls<int32_t>(
+       space, {1, 2, 3, 4, 5}, {true, false, true, true, true}, cudf::type_id::INT32),
+     make_string_batch(space, {"a", "bb", "ccc", "dddd", "eeeee"})},
+    space);
+  auto const table = cudf::slice(sirius::get_cudf_table_view(*batch), {1, 4})[0];
+  int64_t bits     = 0;
+  for (auto const row_bits : copy_column_to_host<int32_t>(cudf::row_bit_count(table, s)->view())) {
+    bits += row_bits;
+  }
+  auto const bytes = static_cast<std::size_t>((bits + 7) / 8);
+  CHECK(sirius::op::join::average_row_bytes(table, s) == (bytes + 2) / 3);
+  CHECK(sirius::op::join::max_row_bytes(table, s) == bytes);
+}
+
 TEST_CASE("plan_probe_ranges splits probe rows by their matches", "[hash_join_probe_ranges]")
 {
   using ends = std::vector<cudf::size_type>;
@@ -765,6 +785,32 @@ TEST_CASE("wide build rows that match often split their probe range by output by
   CHECK(keys_match(output.whole.rows));
   CHECK(output.bounded.num_tasks > 1);
   check_task_bytes(output.bounded);
+}
+
+TEST_CASE("wide probe rows diluted by many unmatched rows still split at the default floor",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // 100 probe rows with 16 KiB payloads match all 200 build rows: 20,000 output rows of about
+  // 312.5 MiB. The 9,900 unmatched probe rows bring the average row down so far that the matches
+  // alone would plan one range above the 256 MiB target.
+  constexpr uint64_t target = 256ULL << 20;
+  nullable_keys left_keys(10'000, 1);
+  std::vector<std::string> payloads(10'000);
+  for (std::size_t i = 0; i < 100; ++i) {
+    left_keys[i] = 0;
+    payloads[i]  = std::string(16'384, 'x');
+  }
+  std::vector<int32_t> const right_keys(200, 0);
+
+  auto& space       = *get_default_gpu_space();
+  auto join         = make_join(duckdb::JoinType::INNER, target);
+  auto const output = run(*join.hash_join, space, left_keys, right_keys, payloads);
+  CHECK(output.rows.size() == 20'000);
+  CHECK(output.num_tasks > 1);
+  for (std::size_t task = 0; task < output.num_tasks; ++task) {
+    INFO("task " << task << " of " << output.num_tasks);
+    CHECK(output.task_bytes[task] <= static_cast<int64_t>(target + output.task_rows[task]));
+  }
 }
 
 TEST_CASE("an INNER join probing with its right side pairs the rows of each side correctly",

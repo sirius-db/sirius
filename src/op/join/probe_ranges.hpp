@@ -23,6 +23,7 @@
 #include <cuda/stream_ref>
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace sirius::op::join {
@@ -54,9 +55,19 @@ namespace sirius::op::join {
 /**
  * @brief The average `cudf::row_bit_count` of @p table's rows in bytes, rounded up, counting a
  *        DICTIONARY32 column by its codes; zero for a table without rows or columns. Computed on
- *        the host when every column is fixed width.
+ *        the host when every column is fixed width, STRING or DICTIONARY32.
  */
 [[nodiscard]] std::size_t average_row_bytes(cudf::table_view const& table,
                                             ::cuda::stream_ref stream);
+
+/**
+ * @brief A bound on the largest `cudf::row_bit_count` of @p table's rows in bytes, counting a
+ *        DICTIONARY32 column by its codes, computed on the host: the row size when every row has
+ *        the same size, and otherwise the size of all rows.
+ *
+ * @return nullopt when a column is neither fixed width, STRING nor DICTIONARY32.
+ */
+[[nodiscard]] std::optional<std::size_t> max_row_bytes(cudf::table_view const& table,
+                                                       ::cuda::stream_ref stream);
 
 }  // namespace sirius::op::join
