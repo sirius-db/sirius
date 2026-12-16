@@ -145,6 +145,8 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   SORT_PARTITION,
   SORT_SAMPLE,
   SORT_KEY_SAMPLE,
+  WINDOW_INDEX,
+  WINDOW_GHOST_SLICE,
   GPU_VALUES,
   GPU_SCAN,
   DYNAMIC_FILTER,
@@ -154,7 +156,8 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   BUILD_FILTER,
   REPLICATE,
   EXCHANGE_SINK,
-  EXCHANGE_SOURCE
+  EXCHANGE_SOURCE,
+  DISCARD_SINK,
 };
 
 std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type);

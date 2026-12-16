@@ -27,6 +27,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -79,4 +80,16 @@ TEST_CASE("as_gather_map views an index vector as an INT32 column", "[join][gath
 
   rmm::device_uvector<cudf::size_type> empty(0, stream);
   CHECK(as_gather_map(empty, "test").size() == 0);
+}
+
+TEST_CASE("as_gather_map preserves a borrowed subspan", "[join][gather_map]")
+{
+  std::array<cudf::size_type, 4> storage{};
+  cudf::device_span<cudf::size_type const> const indices{storage.data() + 1, 2};
+  auto const map = as_gather_map(indices, "test");
+  CHECK(map.type() == cudf::data_type(cudf::type_id::INT32));
+  CHECK(map.size() == 2);
+  CHECK(map.head<cudf::size_type>() == storage.data() + 1);
+  CHECK_FALSE(map.nullable());
+  CHECK(as_gather_map(indices.first(0), "test").size() == 0);
 }

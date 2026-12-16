@@ -76,6 +76,8 @@ class Binder;
 
 namespace sirius::planner {
 
+struct plan_description;
+
 /// Rewrite nested decorrelated `[NOT] EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)`
 /// subqueries over the same table in the optimized, unresolved plan into one scan of `t`: the outer
 /// rows become a CTE, LEFT JOINed against `MIN(t.x), MAX(t.x) GROUP BY k` per subquery over `t`
@@ -336,6 +338,11 @@ class sirius_physical_plan_generator {
   //! plan was not captured with proofs; then no read is treated as restrictable.
   std::shared_ptr<delim_cte_proofs const> cte_reader_proofs;
 
+  //! Set by sirius_worker_describe: a distributed plan is then only described into this, for
+  //! another worker to build (planner/distributed_plan.hpp). No query is numbered, and the plan
+  //! that create_plan returns has no exchanges.
+  plan_description* describe_into = nullptr;
+
   //! Base scans that joins above the operator being planned expect to bind a dynamic filter to
   //! (see expected_probe_targets). A join adds its own while it plans its probe side.
   std::vector<duckdb::LogicalGet const*> expected_filter_targets;
@@ -355,6 +362,8 @@ class sirius_physical_plan_generator {
   std::shared_ptr<sirius::transparent::read_view_registry> read_views;
   uint64_t next_scan_node_id = 0;
   scan_contract_provenance contract_provenance;
+  //! Whether framed windows plan onto full-key sort cuts (including unpartitioned windows).
+  bool allow_full_key_window_cuts = true;
 
  public:
   duckdb::ClientContext& context;

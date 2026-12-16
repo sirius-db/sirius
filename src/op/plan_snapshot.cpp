@@ -18,6 +18,7 @@
 
 #include "op/plan_walk.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_replicate.hpp"
 
 #include <utility>
 
@@ -27,11 +28,13 @@ plan_snapshot::node::node(SiriusPhysicalOperatorType type,
                           std::string name,
                           std::size_t estimated_cardinality,
                           node_role role,
+                          display_params params,
                           std::vector<node> children)
   : _type(type),
     _name(std::move(name)),
     _estimated_cardinality(estimated_cardinality),
     _role(role),
+    _params(std::move(params)),
     _children(std::move(children))
 {
 }
@@ -62,8 +65,17 @@ plan_snapshot::node plan_snapshot::capture_node(sirius_physical_operator const& 
     return executed{op.has_operator_id() ? std::optional<std::size_t>{op.get_operator_id()}
                                          : std::nullopt};
   }();
-  return node{
-    op.type, op.get_name(), op.estimated_cardinality, std::move(role), std::move(children)};
+  display_params params;
+  if (auto const* replicate = dynamic_cast<sirius_physical_replicate const*>(&op)) {
+    auto const& limits = replicate->output_limits();
+    params             = replicate_params{limits.max_rows, limits.max_bytes};
+  }
+  return node{op.type,
+              op.get_name(),
+              op.estimated_cardinality,
+              std::move(role),
+              std::move(params),
+              std::move(children)};
 }
 
 }  // namespace sirius::op

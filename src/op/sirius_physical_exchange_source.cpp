@@ -249,7 +249,7 @@ void sirius_physical_exchange_source::bind_repository()
 
 std::optional<task_creation_hint> sirius_physical_exchange_source::get_next_task_hint()
 {
-  // Before the lock: the gate reads another operator.
+  // Before the lock: the gate reads state this source does not own.
   bool const open = !_open || _open();
   bool finished   = false;
   {
@@ -283,7 +283,7 @@ bool sirius_physical_exchange_source::all_ports_empty()
 
 std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_input_data()
 {
-  // Before the lock: the gate reads another operator.
+  // Before the lock: the gate reads state this source does not own.
   bool const open = !_open || _open();
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   cucascade::memory::memory_space* empty_on = nullptr;

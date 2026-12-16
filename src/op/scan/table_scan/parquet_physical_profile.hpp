@@ -59,11 +59,14 @@ physical_profile_result check_parquet_split_profile(
 // the Parquet format defines for that type. A declared name that is also the dotted path of a
 // nested field is refused, whichever of the two fields comes first. Reads the schema tree, so
 // it holds for a file without row groups and for columns the scan does not read.
+// If declared nullability is supplied, a required field needs REQUIRED in the raw footer.
 physical_profile_result check_declared_parquet_schema(
   cudf::io::parquet::FileMetaData const&,
   std::span<std::string const> declared_names,
   std::span<duckdb::LogicalType const> declared_types,
-  std::span<uint8_t const> original_logical_annotations = {});
+  std::span<uint8_t const> original_logical_annotations = {},
+  std::span<uint8_t const> declared_nullable            = {},
+  std::span<uint8_t const> original_required_fields     = {});
 
 // Refuses a file in which one of @p names, the names a scan reads the file's columns by, can
 // select a field other than the one bound to it:

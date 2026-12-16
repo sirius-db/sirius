@@ -1,5 +1,6 @@
 # cmake-format: off
 set(TEST_SOURCES
+    test/cpp/test_exception.cpp
     test/cpp/output/test_parquet_session.cpp
     test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
@@ -48,13 +49,16 @@ set(TEST_SOURCES
     test/cpp/config/test_config_values.cpp
     test/cpp/config/test_config_yaml.cpp
     test/cpp/config/test_context.cpp
+    test/cpp/config/test_public_execution_internal.cpp
     test/cpp/config/test_object_store_config.cpp
     test/cpp/config/test_scan_manager_config.cpp
     test/cpp/config/test_topology_config.cpp
     test/cpp/creator/test_task_creator_query_state.cpp
     test/cpp/creator/test_task_creator_schedule_validation.cpp
+    test/cpp/memory/test_peer_islands.cpp
     test/cpp/memory/test_pool_peer_access.cpp
     test/cpp/memory/test_device_transfer.cpp
+    test/cpp/memory/test_held_gpu_state_accounting.cpp
     test/cpp/downgrade/test_downgrade_acquisition_failure.cpp
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
@@ -121,6 +125,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_narrow_integer_arithmetic.cpp
     test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
     test/cpp/expression_evaluator/test_nvrtc_casts.cpp
     test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
@@ -200,6 +205,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
     test/cpp/integration/test_gpu_execution_abs.cpp
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
+    test/cpp/integration/test_gpu_execution_narrow_integer_arithmetic.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
@@ -308,6 +314,7 @@ set(TEST_SOURCES
     test/cpp/operator/window/test_framed.cpp
     test/cpp/operator/window/test_ranking.cpp
     test/cpp/operator/window/test_whole_partition.cpp
+    test/cpp/operator/window/test_window_index_and_intervals.cpp
     test/cpp/operator/aggregate/test_average_as_double.cpp
     test/cpp/operator/aggregate/test_decimal_sum_widening.cpp
     test/cpp/operator/aggregate/test_dictionary_carrier_groupby.cpp
@@ -366,6 +373,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
+    test/cpp/planner/test_describe_run_plan.cpp
     test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_subquery_aggregate_reuse.cpp

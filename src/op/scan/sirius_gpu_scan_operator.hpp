@@ -167,6 +167,19 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
    */
   [[nodiscard]] bool cached_view_possible() const noexcept;
 
+  /// Hands the scan's compressed resident batches to the Meld unit above it as they are, to be
+  /// decoded where the unit reads them, wherever passes_compressed_batches() allows.
+  void pass_compressed_batches() noexcept { _passes_compressed_batches = true; }
+
+  /**
+   * @brief Whether a compressed resident batch leaves this scan as it is
+   *
+   * Only for a Meld unit, and only where the scan has nothing to do to the batch: no filter of its
+   * own or from a join, no deferral, no carriers of its own, and output columns that are the ones
+   * it materializes, in order.
+   */
+  [[nodiscard]] bool passes_compressed_batches() const;
+
   // -----------------------------
   // Source interface
   // -----------------------------
@@ -294,6 +307,7 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   std::shared_ptr<std::atomic<bool>> _decode_selection_unprofitable =
     std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<dynamic_filter_consumer> _dynamic_filter_consumer;
+  bool _passes_compressed_batches = false;
   /// Non-owning observer. The registered-state shared_ptr owns the context for
   /// at least as long as the query plan; unit-test operators may leave it null.
   duckdb::SiriusContext* _compressed_materialization_observer;

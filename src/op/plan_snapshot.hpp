@@ -19,6 +19,7 @@
 #include "op/sirius_physical_operator_type.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <variant>
@@ -48,6 +49,13 @@ class plan_snapshot {
   struct routing_only {};
   using node_role = std::variant<executed, routing_only>;
 
+  //! Positive limits per REPLICATE output batch. SIZE_MAX for max_bytes disables byte accounting.
+  struct replicate_params {
+    std::int32_t max_rows;
+    std::size_t max_bytes;
+  };
+  using display_params = std::variant<std::monostate, replicate_params>;
+
   class node {
    public:
     [[nodiscard]] SiriusPhysicalOperatorType type() const noexcept { return _type; }
@@ -60,6 +68,8 @@ class plan_snapshot {
     }
     [[nodiscard]] node_role const& role() const& noexcept { return _role; }
     node_role const& role() const&& = delete;
+    [[nodiscard]] display_params const& params() const& noexcept { return _params; }
+    display_params const& params() const&& = delete;
     [[nodiscard]] bool is_routing_only() const noexcept
     {
       return std::holds_alternative<routing_only>(_role);
@@ -80,12 +90,14 @@ class plan_snapshot {
          std::string name,
          std::size_t estimated_cardinality,
          node_role role,
+         display_params params,
          std::vector<node> children);
 
     SiriusPhysicalOperatorType _type;
     std::string _name;
     std::size_t _estimated_cardinality;
     node_role _role;
+    display_params _params;
     std::vector<node> _children;
   };
 
