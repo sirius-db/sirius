@@ -1139,6 +1139,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
   auto const partition = plan.partition;
   auto const num_runs  = plan.cursors.size();
   std::unordered_map<int, std::size_t> device_bytes;
+  std::size_t fallback_bytes   = 0;
   std::size_t compressed_runs  = 0;
   std::size_t kept_buffer_runs = 0;
   // Per run: the batch it is at is read through a window buffer, as far as can be told now.
@@ -1146,52 +1147,31 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
   // Per run: the device every batch it still has is an uncompressed table on, or nullopt when
   // some batch is anything else. A task on that device slices the whole run in place.
   std::vector<std::optional<int>> in_place_device(num_runs);
-  // Every batch the runs still have, run by run in key order, with what a conversion of it
-  // costs and where it needs none.
-  struct planned_batch {
-    std::size_t run;
-    std::size_t bytes;
-    /// What the batch adds to the task's output when the task reads it to its end.
-    std::size_t output_bytes;
-    /// No row-range reader serves it, or it could not be read-locked: converted on every GPU.
-    bool converts_anywhere;
-    /// The GPU it is read on without a conversion. No reader crosses devices, so a task on
-    /// another GPU converts it whole.
-    std::optional<int> gpu;
-  };
-  std::vector<planned_batch> planned;
+  // Per run and device, the largest batch the run has on that GPU and reads without a
+  // conversion there. No reader crosses devices, so a task on another GPU converts it whole.
+  std::vector<merge::run_gpu_batch> gpu_batches;
   try {
     for (std::size_t r = 0; r < num_runs; ++r) {
-      auto const& cursor  = plan.cursors[r];
-      bool any_compressed = false;
-      bool all_in_place   = !plan.batches[r].empty();
+      // The largest batch of the run that may be converted whole to the GPU tier on any device.
+      // The converted batches of different runs are on the GPU at once, so the runs add up.
+      std::size_t run_fallback_bytes = 0;
+      bool any_compressed            = false;
+      bool all_in_place              = !plan.batches[r].empty();
+      std::unordered_map<int, std::size_t> run_gpu_bytes;
+      auto const on_own_device = [&run_gpu_bytes](int device, std::size_t bytes) {
+        auto& largest = run_gpu_bytes[device];
+        largest       = std::max(largest, bytes);
+      };
       for (std::size_t b = 0; b < plan.batches[r].size(); ++b) {
         auto const& batch  = plan.batches[r][b];
         auto const bytes   = plan.batch_bytes[r][b];
-        auto const current = b == cursor.batch;
-        // A row of the batch adds the estimated width of the fetched columns to the output, or
-        // what the batch holds per row when that is less: a batch narrower than the estimate
-        // lets the task read further.
-        auto const rows       = cursor.run.batch_rows[b];
-        auto const unread     = rows - (current ? std::min(cursor.row, rows) : 0);
-        auto const width      = rows == 0 ? std::size_t{0}
-                                          : std::min(std::max<std::size_t>(plan.row_width, 1),
-                                                bytes / rows + (bytes % rows != 0 ? 1 : 0));
-        auto const plan_batch = [&](bool converts_anywhere, std::optional<int> gpu) {
-          // The task enters no batch before the one its cursor is at.
-          if (b < cursor.batch) { return; }
-          planned.push_back({.run               = r,
-                             .bytes             = bytes,
-                             .output_bytes      = sirius::memory::saturating_mul(unread, width),
-                             .converts_anywhere = converts_anywhere,
-                             .gpu               = gpu});
-        };
+        auto const current = b == plan.cursors[r].batch;
         // A batch that cannot be read-locked right now is being moved between tiers. What it
         // will be when the task reads it is not known: it may have no reader.
         auto const ro    = batch->try_to_read_only();
         auto const* data = ro.has_value() ? ro->get_data() : nullptr;
         if (data == nullptr) {
-          plan_batch(true, std::nullopt);
+          run_fallback_bytes = std::max(run_fallback_bytes, bytes);
           if (current) { buffered[r] = true; }
           all_in_place = false;
           continue;
@@ -1204,7 +1184,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
           // Only an uncompressed table is sliced in place; a compressed device batch is read
           // into a window buffer like the batches of the other tiers.
           if (dynamic_cast<const cucascade::gpu_table_representation*>(data) != nullptr) {
-            plan_batch(false, space->get_device_id());
+            on_own_device(space->get_device_id(), bytes);
             if (!in_place_device[r].has_value()) { in_place_device[r] = space->get_device_id(); }
             all_in_place = all_in_place && *in_place_device[r] == space->get_device_id();
             continue;
@@ -1215,13 +1195,19 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
         // No reader for the representation, or one that refuses this batch's plan: the merger
         // decodes the whole batch to the GPU. A compressed device batch that has a reader is
         // read by rows on its own GPU only.
-        auto const readable = has_row_range_reader(*data) &&
-                              reads_by_row_range(batch->get_batch_id(), *data, plan.fetch_cols);
-        plan_batch(!readable,
-                   readable && on_gpu ? std::optional<int>{space->get_device_id()} : std::nullopt);
+        if (!has_row_range_reader(*data) ||
+            !reads_by_row_range(batch->get_batch_id(), *data, plan.fetch_cols)) {
+          run_fallback_bytes = std::max(run_fallback_bytes, bytes);
+        } else if (on_gpu) {
+          on_own_device(space->get_device_id(), bytes);
+        }
         any_compressed = any_compressed ||
                          dynamic_cast<const simpatico_compressed_representation*>(data) != nullptr;
       }
+      for (auto const& [device, bytes] : run_gpu_bytes) {
+        gpu_batches.push_back({.run = r, .device_id = device, .bytes = bytes});
+      }
+      fallback_bytes = sirius::memory::saturating_add(fallback_bytes, run_fallback_bytes);
       if (any_compressed) { ++compressed_runs; }
       if (plan.kept_buffer[r] && buffered[r]) { ++kept_buffer_runs; }
       if (!all_in_place) { in_place_device[r].reset(); }
@@ -1234,46 +1220,6 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
     state.in_flight = false;
     throw;
   }
-
-  // A converted batch stays on the task's GPU until the task commits, and a task that reads a
-  // batch to its end enters the next one of the run. How far it gets is bounded by its output:
-  // the target and one more round.
-  auto const max_output_bytes = sirius::memory::saturating_add(
-    plan.config.output_target_bytes,
-    sirius::memory::saturating_mul(plan.config.effective_round_rows(), plan.row_width));
-  // The bytes of the batches @p converts picks that one task converts at most.
-  auto const converted = [&planned, num_runs, max_output_bytes](auto const& converts) {
-    std::vector<merge::convertible_batch> batches;
-    std::size_t run    = num_runs;
-    std::size_t unlock = 0;
-    for (auto const& batch : planned) {
-      if (batch.run != run) {
-        run    = batch.run;
-        unlock = 0;
-      }
-      if (converts(batch)) {
-        batches.push_back({.bytes = batch.bytes, .unlock_bytes = unlock});
-        unlock = 0;
-      }
-      unlock = sirius::memory::saturating_add(unlock, batch.output_bytes);
-    }
-    return merge::estimate_converted_bytes(std::move(batches), max_output_bytes);
-  };
-  auto const fallback_bytes =
-    converted([](const planned_batch& batch) { return batch.converts_anywhere; });
-  // What the task converts from other GPUs depends on the GPU that runs it, which the executor
-  // names when it sizes the reservation.
-  std::vector<merge::device_conversion> cross_device;
-  cross_device.reserve(device_bytes.size());
-  for (auto const& on_device : device_bytes) {
-    auto const device = on_device.first;
-    cross_device.push_back(
-      {.device_id = device, .bytes = converted([device](const planned_batch& batch) {
-                              return batch.gpu.has_value() && *batch.gpu != device;
-                            })});
-  }
-  auto const cross_device_elsewhere =
-    converted([](const planned_batch& batch) { return batch.gpu.has_value(); });
 
   // On another device the kept merger, and every row it buffered, would be thrown away.
   std::optional<int> preferred_device = plan.kept_device;
@@ -1314,7 +1260,9 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
   // The kept merger already holds these runs' window buffers, allocated by an earlier task of
   // the partition: this task reuses them, so they are not reserved again.
   input->set_kept_buffer_runs(kept_buffer_runs);
-  input->set_cross_device_bytes(std::move(cross_device), cross_device_elsewhere);
+  // What the task converts depends on the GPU that runs it, which the executor names when it
+  // sizes the reservation.
+  input->set_gpu_batches(std::move(gpu_batches));
   // The input shrinks outside the operator, when the executor retries its task after an OOM.
   input->set_shrink_observer([this] {
     std::lock_guard<std::mutex> lg(_drain_mutex);

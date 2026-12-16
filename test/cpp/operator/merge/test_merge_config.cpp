@@ -37,10 +37,8 @@
 
 using sirius::sort_merge_mode;
 using sirius::op::merge::choose_route;
-using sirius::op::merge::convertible_batch;
 using sirius::op::merge::derive_merge_config;
 using sirius::op::merge::device_budget;
-using sirius::op::merge::estimate_converted_bytes;
 using sirius::op::merge::estimate_task_bytes;
 using sirius::op::merge::estimate_window_slot_bytes;
 using sirius::op::merge::kBudgetFloorFraction;
@@ -1015,64 +1013,6 @@ TEST_CASE("estimate_task_bytes sums window buffers, output, merge scratch and fa
     CHECK(estimate_task_bytes(k, g, n, w, kw, out, fallback, 1, kMax) == kMax);
     // Only the two tile boundaries of an empty merge remain.
     CHECK(estimate_task_bytes(0, 0, 0, 0, 0, 0, 0) == 2 * 4);
-  }
-}
-
-TEST_CASE("estimate_converted_bytes counts every batch the task's output can unlock",
-          "[merge_config][unit]")
-{
-  using batches = std::vector<convertible_batch>;
-
-  SECTION("nothing to convert") { CHECK(estimate_converted_bytes({}, 64 * kMiB) == 0); }
-
-  SECTION("the batch each run is at counts whatever the output")
-  {
-    const batches at_cursor{{.bytes = 5 * kMiB, .unlock_bytes = 0},
-                            {.bytes = 7 * kMiB, .unlock_bytes = 0}};
-    CHECK(estimate_converted_bytes(at_cursor, 0) == 12 * kMiB);
-    CHECK(estimate_converted_bytes(at_cursor, 64 * kMiB) == 12 * kMiB);
-  }
-
-  SECTION("a run of small batches: the one it is at and those the output reads through")
-  {
-    // Ten 16 MiB batches of one run, each behind the 16 MiB the one before it adds to the
-    // output.
-    batches chunks{{.bytes = 16 * kMiB, .unlock_bytes = 0}};
-    for (int i = 0; i < 9; ++i) {
-      chunks.push_back({.bytes = 16 * kMiB, .unlock_bytes = 16 * kMiB});
-    }
-    CHECK(estimate_converted_bytes(chunks, 0) == 16 * kMiB);
-    // 64 MiB of output read four batches to their end, so the task enters five.
-    CHECK(estimate_converted_bytes(chunks, 64 * kMiB) == 5 * 16 * kMiB);
-    // With output left over, the next batch counts whole.
-    CHECK(estimate_converted_bytes(chunks, 64 * kMiB + 1) == 6 * 16 * kMiB);
-    CHECK(estimate_converted_bytes(chunks, 1024 * kMiB) == 10 * 16 * kMiB);
-  }
-
-  SECTION("a batch behind more output than the task emits still counts while output is left")
-  {
-    CHECK(estimate_converted_bytes(
-            {{.bytes = 10, .unlock_bytes = 0}, {.bytes = 100, .unlock_bytes = 1000}}, 64) == 110);
-  }
-
-  SECTION("the batches that convert the most per output byte come first")
-  {
-    // The output unlocks one of the two: the larger one, in either order.
-    CHECK(estimate_converted_bytes(
-            {{.bytes = 30, .unlock_bytes = 50}, {.bytes = 100, .unlock_bytes = 50}}, 50) == 100);
-    CHECK(estimate_converted_bytes(
-            {{.bytes = 100, .unlock_bytes = 50}, {.bytes = 30, .unlock_bytes = 50}}, 50) == 100);
-    CHECK(estimate_converted_bytes(
-            {{.bytes = 30, .unlock_bytes = 50}, {.bytes = 100, .unlock_bytes = 50}}, 51) == 130);
-    // The cheap batch uses the output up: the one behind a thousand bytes is not reached.
-    CHECK(estimate_converted_bytes(
-            {{.bytes = 100, .unlock_bytes = 1000}, {.bytes = 50, .unlock_bytes = 10}}, 10) == 50);
-  }
-
-  SECTION("huge sizes saturate")
-  {
-    CHECK(estimate_converted_bytes(
-            {{.bytes = kMax, .unlock_bytes = 0}, {.bytes = kMax, .unlock_bytes = 1}}, 8) == kMax);
   }
 }
 
