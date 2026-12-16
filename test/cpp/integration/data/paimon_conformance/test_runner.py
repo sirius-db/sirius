@@ -153,9 +153,41 @@ class ReferenceHarnessTests(unittest.TestCase):
 
     def test_invalid_decimal_categories_fail(self):
         case = {"columns": [["amount", "DECIMAL(12,2)"]], "rows": [["1.00"]]}
-        for value in (True, False, 1.0, "NaN", "Infinity"):
+        for value in (
+            True,
+            False,
+            1.0,
+            "NaN",
+            "Infinity",
+            [0, [1], 0],
+            "1_.00",
+            " 1.00",
+            "1e0",
+        ):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 compare_rows(case, [{"amount": value}])
+
+    def test_exact_decimal_result_forms(self):
+        case = {
+            "columns": [["amount", "DECIMAL(38,2)"]],
+            "rows": [
+                ["-0.01"],
+                ["0.00"],
+                ["10.00"],
+                ["10.00"],
+                [None],
+                ["123456789012345678901234567890123456.78"],
+            ],
+        }
+        values = [
+            None,
+            Decimal("-0.01"),
+            0,
+            "10.00",
+            Decimal("10.0"),
+            "123456789012345678901234567890123456.78",
+        ]
+        compare_rows(case, [{"amount": v} for v in values])
 
     def test_missing_duplicate_fails(self):
         with self.assertRaises(AssertionError):
