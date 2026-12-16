@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
                 "error: missing SQL test report, rebuild with make", error=True
             )
             return 1
-        count, *lines = report.read_text(errors="replace").splitlines()
+        count, *lines = report.read_text(errors="replace").splitlines() or [""]
     selection = [
         line
         for line in lines
@@ -196,4 +197,6 @@ def run_tests(args: argparse.Namespace) -> int:
 
 
 if __name__ == "__main__":
+    # Before any child exists, Ctrl-C can stop even argparse writing to a full pipe.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     sys.exit(main())

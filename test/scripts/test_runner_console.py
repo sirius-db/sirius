@@ -19,6 +19,59 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class RunnerConsole(unittest.TestCase):
+    def test_setup_errors_reach_the_error_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A regular file cannot be the log directory. The empty PATH also
+            # makes the SQL runner fail to launch GNU timeout.
+            file = Path(tmp) / "test/unittest"
+            file.parent.mkdir()
+            file.touch()
+            for wrapper, args, reason in [
+                ("unit", ["--log-dir", file], str(file)),
+                ("sql", ["--", "test/sql/gpu/cte.test"], "timeout"),
+            ]:
+                with self.subTest(wrapper=wrapper):
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            ROOT / f"scripts/run_{wrapper}_tests.py",
+                            "--build-dir",
+                            tmp,
+                            *args,
+                        ],
+                        env=dict(os.environ, PATH=tmp, CUDA_VISIBLE_DEVICES="0"),
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(done.returncode, 1)
+                    self.assertIn("error:", done.stderr)
+                    self.assertIn(reason, done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+
+    def test_empty_sql_report_fails_even_after_a_clean_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "test/unittest"
+            helper.parent.mkdir()
+            helper.write_text('#!/bin/sh\n: > "$SIRIUS_SQL_TEST_REPORT"\n')
+            helper.chmod(0o755)
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    ROOT / "scripts/run_sql_tests.py",
+                    "--build-dir",
+                    tmp,
+                    "--",
+                    "test/sql/gpu/cte.test",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("not every selected test file ran", done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
     def test_sql_reports_preserve_bytes_and_fail_on_a_closed_pipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             helper = Path(tmp) / "test/unittest"

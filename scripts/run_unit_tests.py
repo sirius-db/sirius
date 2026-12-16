@@ -175,6 +175,10 @@ class Launcher:
         self.console.writer.start()
         try:
             result = tests()
+        except OSError as error:
+            # A traceback to a stalled stderr can itself prevent cancellation.
+            self.console.write(f"error: {error}", error=True)
+            result = 1
         finally:
             self.console.finish()
         return self.exit_code or int(self.console.failed) or result
@@ -683,4 +687,6 @@ def run_tests(args: argparse.Namespace) -> int:
 
 
 if __name__ == "__main__":
+    # Before any child exists, Ctrl-C can stop even argparse writing to a full pipe.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     sys.exit(main())
