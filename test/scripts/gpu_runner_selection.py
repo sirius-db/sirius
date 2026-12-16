@@ -188,6 +188,31 @@ proc.wait()
             with self.subTest(args=args):
                 self.run_runner("sql", "--", *args, status=0)
 
+    def test_a_cancelled_run_keeps_the_logs_of_jobs_it_never_starts(self):
+        code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import run_unit_tests as runner
+logs = Path(sys.argv[1])
+for name in ("started", "queued"):
+    (logs / name).mkdir()
+    (logs / name / "unittest.log").write_text("previous run")
+job = runner.Job(label="started", cmd=["true"], env={}, log_dir=logs / "started")
+assert runner.run_job(job).status == 0
+runner._launcher.cancel()
+job = runner.Job(label="queued", cmd=["true"], env={}, log_dir=logs / "queued")
+assert runner.run_job(job).status == 130
+"""
+        done = subprocess.run(
+            [sys.executable, "-c", code, self.logs], cwd=ROOT, capture_output=True
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.logs / "started/unittest.log").read_text(), "")
+        self.assertEqual(
+            (self.logs / "queued/unittest.log").read_text(), "previous run"
+        )
+
     def test_valid_options_and_input_file(self):
         cases = self.logs / "cases.txt"
         cases.write_text(CTE + "\n")

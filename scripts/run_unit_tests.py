@@ -46,6 +46,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import indent
@@ -112,11 +113,19 @@ class Launcher:
         self._procs: list[subprocess.Popen] = []
         self._cancelled = False
 
-    def popen(self, *args, **kwargs) -> subprocess.Popen | None:
-        """Start a process, or return None after cancel()."""
+    def popen(
+        self, *args, prepare: Callable[[], None] | None = None, **kwargs
+    ) -> subprocess.Popen | None:
+        """Start a process, or return None after cancel().
+
+        `prepare` runs under the same lock, only for a process that starts, so a cancel
+        either comes before it or stops the process it prepared.
+        """
         with self._lock:
             if self._cancelled:
                 return None
+            if prepare:
+                prepare()
             proc = subprocess.Popen(*args, **kwargs)
             self._procs.append(proc)
             return proc
@@ -194,8 +203,12 @@ def visible_gpus() -> list[str]:
 
 def run_job(job: Job) -> Result:
     """Run one test process and tee its output to its log directory."""
-    shutil.rmtree(job.log_dir, ignore_errors=True)
-    job.log_dir.mkdir(parents=True)
+
+    def reset_log_dir() -> None:
+        # Only for a process that starts: a cancelled run keeps the logs of the rest.
+        shutil.rmtree(job.log_dir, ignore_errors=True)
+        job.log_dir.mkdir(parents=True)
+
     summary = "no Catch2 summary"
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="sirius-unittest-") as tmp:
@@ -211,6 +224,7 @@ def run_job(job: Job) -> Result:
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            prepare=reset_log_dir,
         )
         if proc is None:
             return Result(label=job.label, status=130, seconds=0.0, summary="")
