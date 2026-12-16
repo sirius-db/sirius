@@ -159,7 +159,7 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   REPLICATE,
   EXCHANGE_SINK,
   EXCHANGE_SOURCE,
-  DISCARD_SINK,
+  C_API_DISCARD_SINK,
 };
 
 std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type);
