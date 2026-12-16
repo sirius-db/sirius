@@ -84,6 +84,13 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
         if (!build_concat) { throw std::logic_error("BUILD_PROBE requires a bound build CONCAT"); }
         build_concat->set_concat_all(true);
         build_arrives_whole = strategy.num_partitions == 1 || strategy.broadcast;
+        // Hash skew can put more rows than cuDF's limit in one kept-build partition; such a
+        // partition arrives as several batches, which the join builds and emits one by one.
+        if (join.kept_build_streaming()) {
+          build_concat->allow_build_split(
+            [&join] { join.note_build_split(); },
+            static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()));
+        }
         // A streamed RIGHT join probes each batch as it arrives instead of a folded partition.
         if (probe_concat && join.join_type == duckdb::JoinType::RIGHT) {
           probe_concat->set_concat_all(false);

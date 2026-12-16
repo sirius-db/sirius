@@ -1967,3 +1967,57 @@ TEST_CASE("CONCAT that may split forwards batches at the row-count limit unread"
   CHECK(dynamic_cast<partitioned_operator_data&>(*output).get_data_batches() ==
         std::vector<std::shared_ptr<data_batch>>{large, small});
 }
+
+TEST_CASE("only a kept-build join lets its build CONCAT split a partition above the row limit",
+          "[physical_partition][physical_concat]")
+{
+  bool const kept_build = GENERATE(false, true);
+  CAPTURE(kept_build);
+  auto* space = get_shared_mem_space();
+  auto fixture =
+    create_test_hash_join(kept_build ? duckdb::JoinType::RIGHT_SEMI : duckdb::JoinType::SEMI,
+                          {duckdb::LogicalType::INTEGER});
+  fixture.hash_join->set_kept_build_streaming(kept_build);
+  fixture.hash_join->set_active_gpu_ids({space->get_device_id()});
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition build(
+    types, 4, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, true));
+  sirius_physical_partition probe(
+    types, 9, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, false));
+  sirius_physical_concat build_concat(types, 4, false);
+  build.add_next_port_after_sink({&build_concat, "input"});
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  auto attach = [](sirius_physical_operator& op, cucascade::shared_data_repository& repo) {
+    auto port  = std::make_unique<sirius_physical_operator::port>();
+    port->type = MemoryBarrierType::FULL;
+    port->repo = &repo;
+    op.add_port("default", std::move(port));
+  };
+  attach(build, build_repo);
+  attach(probe, probe_repo);
+  build_repo.add_data_batch(make_int32_batch(*space, 4), 0);
+  probe_repo.add_data_batch(make_int32_batch(*space, 9), 0);
+  size_t id = 100;
+  number_operator_tree(build, id);
+  number_operator_tree(probe, id);
+  bind_partition_inputs(*fixture.hash_join, build, probe, &build_concat);
+  REQUIRE(build.get_next_task_input_data() != nullptr);
+  REQUIRE(fixture.hash_join->is_build_probe_mode());
+  REQUIRE(build_concat.concat_all());
+
+  // Metadata-only payloads, over the limit together: the claim must not execute them.
+  cucascade::shared_data_repository concat_repo;
+  attach_concat_port(build_concat, concat_repo);
+  concat_repo.add_data_batch(make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max()),
+                             0);
+  concat_repo.add_data_batch(make_host_metadata_batch(1), 0);
+  if (kept_build) {
+    auto claim = build_concat.get_next_task_input_data();
+    REQUIRE(claim != nullptr);
+    CHECK(dynamic_cast<pipelineable_operator_data&>(*claim).get_data_batches().size() == 2);
+  } else {
+    CHECK_THROWS_AS(build_concat.get_next_task_input_data(), std::overflow_error);
+  }
+}

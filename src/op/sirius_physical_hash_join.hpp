@@ -395,6 +395,11 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   // Publication may claim only a delivery known to contain the whole build.
   void set_build_arrives_whole(bool arrives_whole);
 
+  /// Called by the build CONCAT of a kept-build join before it pushes a partition above the cuDF
+  /// row limit as several batches. From then on a partition is built only once the build producer
+  /// has finished, so every batch has arrived, and no delivery counts as the whole build.
+  void note_build_split();
+
   /// @brief Called by the build-side PARTITION's observer for every build batch it hash-partitions
   /// (before scattering). For a MARK join with null-propagating keys this records, join-wide,
   /// whether the build has any row and whether any build key is NULL, so every partition's marks
@@ -505,6 +510,9 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
 
   bool _build_arrives_whole = false;
 
+  // Set by note_build_split before the first batch of a split build partition arrives.
+  std::atomic<bool> _build_split{false};
+
   // Guarded by op_state_mutex.
   bool _build_not_whole_reported = false;
 
@@ -578,12 +586,22 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     // GPU space the slot's kept memory was allocated in. Its tables are leased from it, and its
     // kept memory is freed through it uncharged (see memory/held_gpu_memory.hpp).
     cucascade::memory::memory_space* kept_space = nullptr;
-    // Kept-build joins: one byte per build row, set once any probe row matches it.
-    std::unique_ptr<rmm::device_uvector<std::uint8_t>> kept_matched;
-    // Kept-build joins: the prepared kept keys, over build_table and built_table_cast_columns.
-    cudf::table_view kept_keys;
-    // Kept-build joins: the folded build batch, handed to the emit task so it carries input.
-    std::shared_ptr<cucascade::data_batch> kept_build_batch;
+    // Kept-build joins: one chunk per build batch. A partition arrives as one batch unless its
+    // build is above the cuDF row limit (see note_build_split).
+    struct kept_chunk {
+      std::optional<::cucascade::read_only_data_batch> build_table;
+      // Scope holder for key columns cast for the chunk's lifetime.
+      std::vector<std::unique_ptr<cudf::column>> cast_columns;
+      // The prepared kept keys, over build_table and cast_columns.
+      cudf::table_view keys;
+      // One byte per build row, set once any probe row matches it.
+      std::unique_ptr<rmm::device_uvector<std::uint8_t>> matched;
+      // Only with a residual condition, which sizes each probe batch's equality pairs.
+      std::unique_ptr<cudf::hash_join> table;
+    };
+    std::vector<kept_chunk> kept_chunks;
+    // Kept-build joins: the build batches, handed to the emit task so it carries input.
+    std::vector<std::shared_ptr<cucascade::data_batch>> kept_build_batches;
     // Kept-build joins: probe tasks issued for this slot whose execute() has not completed. The
     // emit task waits for zero so it reads every probe batch's flags.
     std::atomic<int> probes_in_flight{0};
