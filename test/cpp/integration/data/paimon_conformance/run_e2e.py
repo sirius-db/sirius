@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the first dedicated Paimon E2E test pair; retain every attempt.
+"""Run the SDK-to-Arrow reference cases; retain every attempt.
 
 This verifies execution/report integrity, not independent build provenance. The
 selected C++ tests must implement the SQL, route and independent-result checks.
@@ -555,7 +555,8 @@ def main(argv=None):
     )
     report = {
         "state": "NOT RUN",
-        "scope": f"selected C++ {args.group} cases",
+        "scope": f"SDK-to-Arrow reference: selected C++ {args.group} cases",
+        "direct_decode": "NOT RUN",
         "expected_cases": sorted(expected_cases),
         "process": {"termination": "not_started", "exit_status": None},
     }

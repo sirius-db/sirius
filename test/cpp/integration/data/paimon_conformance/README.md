@@ -68,7 +68,25 @@ the Linux CUDA environment, the same unittest command can run through an isolate
 CPU-only Pixi environment containing Python 3.12. The subprocess fixtures check
 harness behavior, including rejection of failed, incomplete or undiscovered tests.
 
-The route checker also has a CPU replay suite. It compiles the live C++ checker
+### Direct Parquet decode
+
+[Q01 and Q02](https://github.com/sirius-db/sirius/issues/2213) distinguish cuDF
+decode from SDK reads followed by GPU import. The harness tests above include
+`test_direct_decode.py`. They use the committed append expectations and model
+per-scan events. They do not run a decoder or qualify the installed build.
+
+`direct_decode.check_pair` checks the same SQL, ordered inputs and independent
+typed answer for the two executions. Supply the expected generation for each
+execution separately from its observations. For each nonempty scan, supply the
+planned units in binding order from the file plan, independently of decode and
+consumer records. Restrict all observations to the measured execution. Compare
+the ordered field IDs, file and row-group identities, completed device work
+and consuming GPU scan tasks. Missing counters must remain unknown. Only
+explicit CPU delegation with no GPU work qualifies as the negative control.
+
+### SDK-to-Arrow reference replay
+
+The reference route checker has a CPU replay suite. It compiles the live C++ checker
 against the pinned DuckDB submodule's yyjson sources. Its fixture retains the
 checker inputs derived from a prior successful GPU and forced-CPU pair. Paths,
 process and telemetry IDs, and the timestamp origin are normalized. The replay
@@ -81,7 +99,11 @@ pixi run --locked python3 -m unittest discover \
   -s test/cpp/integration/data/paimon_conformance -p route_replay_test.py -v
 ```
 
-### Native GPU and forced-CPU pair
+### SDK-to-Arrow reference and forced-CPU pair
+
+These Catch2 cases depend on the [binding and execution integration](https://github.com/sirius-db/sirius/issues/2212).
+The default build does not provide those cases. The launcher reports the
+reference result separately and always marks direct decode as `NOT RUN`.
 
 Use a Linux SDK-ON `sirius_unittest` with the ordinary Paimon GPU path available,
 a matching Paimon extension and SDK modules, and one reserved GPU. Set the
@@ -123,8 +145,8 @@ checker. Retain the as-loaded module records and same-binary discovery XML
 alongside the attempt. Record the combined verdicts using
 [#2213](https://github.com/sirius-db/sirius/issues/2213).
 
-For the SDK-ON CI job, pass its `build-revisions.txt` with
-`--ci-build-revisions`. CI adds `revisions.checkout` to the receipt. On
+For a build with a recorded SDK revision, pass its `build-revisions.txt` with
+`--ci-build-revisions`. Include `revisions.checkout` in the receipt. On
 `pull_request`, `base` and `head` are the event's base and PR head, while
 `checkout` and the test build's `sirius` identify the tested merge checkout.
 For a push, `base` is the prior revision and `head` is the tested checkout.
@@ -146,8 +168,7 @@ contains the measured `pid`, the `binary_sha256` from `/proc/self/exe`,
 `maps_sha256` and `images`
 with the same roles and actual mapped `path`, `sha256`, `device` and `inode`.
 The launcher independently records the direct child PID from its private
-launch channel and requires both statement and observer to match it. CI
-requires these records. For an equivalent local run use
+launch channel and requires both statement and observer to match it. For a local run use
 `--require-runtime-identity`. Preserve the actual install and signature
 receipts separately, and join the observed images to those approved inputs.
 
@@ -172,33 +193,6 @@ budgets. The exact outside-pool coverage, limits and maximum qualified input
 sizes depend on the SDK, enabled formats and build. Record them with the
 qualified versions and resource evidence. For cancellation and errors, check
 that the measured work retires and resources return to the initialized baseline.
-
-### Report references
-
-Use the public acceptance requirements in
-[#2213](https://github.com/sirius-db/sirius/issues/2213). Record PASS, FAIL or
-NOT RUN for each row in the version-bound qualification report, with the original
-outputs and the scope of each executed case. Preserve separate evidence for M1
-append-only and M2 primary-key tables.
-
-| Row | Evidence to link from the qualification report |
-| --- | --- |
-| Q01 | GPU pair attempt, authenticated scan and owned GPU route |
-| Q02 | Forced-CPU pair attempt and designated checker rejection |
-| Q03 | History attempt and separate empty and unknown snapshot results |
-| Q04 | Batch counts, terminal read and independent result |
-| Q05 | Projected and filter-only columns, schema and typed result |
-| Q06 | Prepared, repeated and multiple scan SQL and per-scan bindings |
-| Q07 | Concurrent writer, schema and snapshot-retention observations |
-| Q08 | Read and import error outcomes before and after progress |
-| Q09 | In-flight cancellation and retirement records |
-| Q10 | Memory limits, input sizes, admission and refusal evidence |
-| Q11 | Resource cleanup, replay decisions and same-connection queries |
-| Q12 | Fresh-session load orders, actual image origins and ABI checks |
-| Q13 | Clean acquisition, immutable build and installation evidence |
-| Q14 | CI job, discovery and execution reports, exit status, checker rejection controls and artifact hashes |
-| Q15 | M2 independent primary-key results and [duckdb-paimon #95](https://github.com/polardb/duckdb-paimon/issues/95) disposition |
-| Q16 | Results from the affected checks on actual merged revisions |
 
 ### CPU reader
 

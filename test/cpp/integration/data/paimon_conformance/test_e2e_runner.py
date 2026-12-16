@@ -109,6 +109,7 @@ class E2ERunnerTests(unittest.TestCase):
     def test_complete_pair_passes_and_preserves_actual_argv_and_hash(self):
         r = self.invoke()
         self.assertEqual(r["state"], "PASS")
+        self.assertEqual(r["direct_decode"], "NOT RUN")
         self.assertEqual(r["process"]["exit_status"], 0)
         self.assertEqual(
             r["binary_sha256"], hashlib.sha256(self.binary.read_bytes()).hexdigest()
