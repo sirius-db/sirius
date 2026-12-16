@@ -641,6 +641,302 @@ TEST_CASE("Fused integer group lookup handles inward and outward overflow",
   CHECK(sirius::test::operator_utils::copy_column_to_host<int>(rows->view(), stream) == expected);
 }
 
+TEST_CASE("Benchmark ordered RANGE owner endpoint lookup", "[.][range_endpoint_bench]")
+{
+  // At 64M rows each DECIMAL128 column occupies 1 GiB.
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.gpu_bytes = std::size_t{8} << 30});
+  auto& space          = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto const mr        = space.get_default_allocator();
+  auto stream          = space.acquire_stream();
+  auto const direction = cudf::order::ASCENDING;
+  auto const side      = window_endpoint_side::suffix;
+  auto const nulls     = cudf::null_order::AFTER;
+  window_order const order{{0}, {direction}, {nulls}};
+  using endpoint = framed_window_plan::range_endpoint;
+  using cudf::size_type;
+  using cudf::type_id;
+  constexpr std::size_t iterations = 9;
+  std::cout << "key_type,owner_rows,request_rows,spacing,distribution,owner_span,following_ticks,"
+               "strategy,median_ms\n";
+  auto const run = [&]<typename Rep>(char const* name, cudf::data_type type) {
+    auto const make_keys = [&](size_type count, auto key_at) {
+      std::vector<Rep> keys(count);
+      for (size_type row = 0; row < count; ++row) {
+        keys[row] = key_at(row);
+      }
+      auto col =
+        cudf::make_fixed_width_column(type, count, cudf::mask_state::UNALLOCATED, stream, mr);
+      REQUIRE(cudaMemcpyAsync(col->mutable_view().head(),
+                              keys.data(),
+                              keys.size() * sizeof(Rep),
+                              cudaMemcpyHostToDevice,
+                              stream.get()) == cudaSuccess);
+      stream.sync();
+      return col;
+    };
+    for (size_type const n : {1 << 20, 16 << 20, 64 << 20}) {
+      auto const owner = make_keys(n, [](auto row) { return 2 * row; });
+      auto const keys  = owner->view();
+      for (size_type const spacing : {1, 10, 16, 100, 10000}) {
+        auto const m = n / spacing;
+        for (auto const& [distribution, span] : {std::pair{"uniform", n},
+                                                 std::pair{"clustered", std::max(2, m / 4)},
+                                                 std::pair{"repeated", 1}}) {
+          // Even owner keys. Alternating exact hits and gaps both have the
+          // prescribed lower-bound rank. Repeated probes use a single key.
+          auto const rank = [&](size_type row) {
+            return (n - span) / 2 + std::int64_t{row} * (span - 1) / (m - 1);
+          };
+          auto const needle = [&](size_type row) {
+            auto const pos = rank(row);
+            return 2 * pos - (span > 1 && pos % 2 != 0);
+          };
+          for (int const ticks : {0, 32768}) {
+            CAPTURE(name, n, m, spacing, distribution, ticks);
+            endpoint const frame{endpoint::kind::offset, -ticks};
+            auto const original  = make_keys(m, [&](auto row) { return needle(row) - ticks; });
+            auto const raw       = original->view();
+            auto const lookup    = [&] {
+              return resolve_shifted_window_range(keys, raw, {}, 0, order, frame, side, stream, mr);
+            };
+            {
+              auto const result = lookup();
+              auto const rows = sirius::test::operator_utils::copy_column_to_host<size_type>(
+                result->view(), stream);
+              REQUIRE(rows.size() == static_cast<std::size_t>(m));
+              for (size_type row = 0; row < m; ++row) {
+                if (rows[row] != rank(row)) {
+                  CAPTURE(row);
+                  FAIL("Expected rank " << rank(row) << ", got " << rows[row]);
+                }
+              }
+            }
+            std::array<double, iterations> samples{};
+            for (auto& sample : samples) {
+              auto const start  = std::chrono::steady_clock::now();
+              auto const result = lookup();
+              stream.sync();
+              sample =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                  .count();
+            }
+            std::sort(samples.begin(), samples.end());
+            std::cout << name << ',' << n << ',' << m << ',' << spacing << ',' << distribution
+                      << ',' << span << ',' << ticks << ",typed_raw," << samples[iterations / 2]
+                      << '\n';
+            std::cout.flush();
+          }
+        }
+      }
+    }
+  };
+  run.operator()<std::int32_t>("int32", cudf::data_type{type_id::INT32});
+  run.operator()<std::int64_t>("int64", cudf::data_type{type_id::INT64});
+  run.operator()<std::int64_t>("decimal64", cudf::data_type{type_id::DECIMAL64, -2});
+  run.operator()<__int128_t>("decimal128", cudf::data_type{type_id::DECIMAL128, -2});
+  run.operator()<std::int64_t>("timestamp_us", cudf::data_type{type_id::TIMESTAMP_MICROSECONDS});
+}
+
+TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
+          "[.][range_post_sort_bench]")
+{
+  auto manager                   = sirius::test::operator_utils::initialize_memory_manager(1);
+  auto& space                    = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto stream                    = space.acquire_stream();
+  auto mr                        = space.get_default_allocator();
+  constexpr cudf::size_type rows = 1 << 21;
+  constexpr cudf::size_type group_rows = 8191;
+  std::size_t const batches            = GENERATE(4, 16, 32);
+  enum class key_kind { integer, decimal, timestamp };
+  auto const kind     = GENERATE(key_kind::integer, key_kind::decimal, key_kind::timestamp);
+  bool const temporal = kind == key_kind::timestamp;
+  bool const decimal  = kind == key_kind::decimal;
+  auto const batch_rows                = static_cast<cudf::size_type>(rows / batches);
+  using stage                          = sirius_physical_window_endpoint;
+  using sirius::test::operator_utils::copy_column_to_host;
+  auto const i64    = cudf::data_type{cudf::type_id::INT64};
+  auto const bigint = sirius::logical_type::make(sirius::type_id::BIGINT);
+  auto const string = sirius::logical_type::make(sirius::type_id::VARCHAR);
+  window_order const order{{0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
+  auto const timestamp = sirius::logical_type::make(sirius::type_id::TIMESTAMP);
+  auto const key_type  = temporal  ? cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}
+                         : decimal ? cudf::data_type{cudf::type_id::DECIMAL64, -2}
+                                   : i64;
+  auto const logical   = temporal  ? timestamp
+                         : decimal ? sirius::logical_type::make_decimal(18, 2)
+                                   : bigint;
+  auto const key_label = temporal ? "timestamp_us" : decimal ? "decimal64" : "int64";
+  if (batches == 4 && kind == key_kind::integer) {
+    std::cout << "variant,key_type,batches,iteration,warmup,route_workspace_bytes,index_ms,route_"
+                 "ms,reply_ms,assembly_ms,"
+                 "logical_pairs,requests,remote_requests,request_bytes,reply_bytes,"
+                 "owner_bounds_uploaded,host_bound_comparisons,device_bound_searches,lookup\n";
+  }
+  for (std::string_view name :
+       {"ungrouped", "integer", "string", "null", "composite", "small_groups"}) {
+    bool const small_groups = name == "small_groups";
+    auto const shift        = small_groups ? 1024 : 32768;
+    window_frame const frame{
+      frame_unit::range, frame_range_offset{shift, false}, frame_unbounded{}};
+    duckdb::vector<sirius::logical_type> types{logical};
+    std::vector<cudf::data_type> physical_types{key_type};
+    std::vector<cudf::size_type> groups;
+    if (name != "ungrouped") {
+      groups.push_back(1);
+      types.push_back(name == "string" ? string : bigint);
+      physical_types.push_back(name == "string" ? cudf::data_type{cudf::type_id::STRING} : i64);
+    }
+    if (name == "composite") {
+      groups.push_back(2);
+      types.push_back(string);
+      physical_types.push_back(cudf::data_type{cudf::type_id::STRING});
+    }
+    auto plan =
+      plan_framed_window(physical_types, groups, order, {{aggregate_id::count_star, 0, frame}});
+    auto& range = std::get<framed_window_plan::offset_range_frame>(plan.frames.front().strategy);
+    range.start.normalized_temporal = temporal;
+    range.end.normalized_temporal   = temporal;
+    auto const displaced            = select_displaced_window_frame(plan);
+    REQUIRE(displaced);
+    auto result_types = types;
+    result_types.push_back(bigint);
+    std::vector<std::shared_ptr<cucascade::data_batch>> input;
+    for (std::size_t b = 0; b < batches; ++b) {
+      cudf::numeric_scalar<std::int64_t> const first(b * batch_rows, true, stream, mr);
+      cudf::numeric_scalar<std::int64_t> const key(17, name != "null", stream, mr);
+      cudf::string_scalar const label("constant", true, stream, mr);
+      std::vector<std::unique_ptr<cudf::column>> columns;
+      auto ticks = cudf::sequence(batch_rows, first, stream, mr);
+      if (key_type != i64) {
+        columns.push_back(
+          std::make_unique<cudf::column>(cudf::bit_cast(ticks->view(), key_type), stream, mr));
+      } else {
+        columns.push_back(std::move(ticks));
+      }
+      if (small_groups) {
+        auto const keys = cudf::bit_cast(columns.front()->view(), i64);
+        cudf::numeric_scalar<std::int64_t> const size(group_rows, true, stream, mr);
+        columns.push_back(
+          cudf::binary_operation(keys, size, cudf::binary_operator::DIV, i64, stream, mr));
+      } else if (!groups.empty()) {
+        auto const& scalar = name == "string" ? static_cast<cudf::scalar const&>(label) : key;
+        columns.push_back(cudf::make_column_from_scalar(scalar, batch_rows, stream, mr));
+      }
+      if (name == "composite") {
+        columns.push_back(cudf::make_column_from_scalar(label, batch_rows, stream, mr));
+      }
+      input.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                              space,
+                                              stream,
+                                              sirius::telemetry::batch_telemetry_info{}));
+    }
+    stream.sync();
+    for (int i = 0; i <= 3; ++i) {
+      std::size_t const route_budget = i == 3 && !small_groups ? 2 * 1024 * 1024 : 0;
+      auto const index               = std::make_shared<window_range_index>();
+      sirius_physical_window_index index_op(types, rows, {groups, order}, {}, index, plan);
+      stage route(types, rows, plan, index, *displaced, stage::phase::route);
+      stage reply(types, rows, plan, index, *displaced, stage::phase::reply);
+      sirius_physical_window window(
+        result_types, types, types.size(), plan, rows, framed_cut_mode::full_key);
+      window.use_endpoint_replies(index);
+      cucascade::shared_data_repository indexed, requests, replies;
+      wire_window_test_stage(index_op, route, indexed);
+      wire_window_test_stage(route, reply, requests);
+      wire_window_test_stage(reply, window, replies);
+
+      auto const timed = [&](auto&& operation) {
+        auto const start = std::chrono::steady_clock::now();
+        operation();
+        stream.sync();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+          .count();
+      };
+      auto const drain = [&](sirius_physical_operator& op) {
+        while (auto task = op.get_next_task_input_data()) {
+          task->prepare_for_processing(&space, stream);
+          if (&op == &route && route_budget != 0) {
+            auto const* allocator = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
+            dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*task).set_workspace_reservation(
+              allocator->get_allocated_bytes(stream) + route_budget);
+          }
+          op.sink(*op.execute(*task, stream), stream);
+        }
+      };
+      auto const index_ms = timed([&] {
+        for (std::size_t b = 0; b < batches; ++b) {
+          pipelineable_operator_data task({input[b]}, b);
+          task.prepare_for_processing(&space, stream);
+          index_op.sink(*index_op.execute(task, stream), stream);
+        }
+      });
+      auto const route_ms = timed([&] { drain(route); });
+      std::set<std::pair<std::size_t, std::size_t>> logical_pairs;
+      std::size_t self_payloads = 0;
+      for (std::size_t owner = 0; owner < static_cast<std::size_t>(batches); ++owner) {
+        for (auto const slot : requests.get_positions(owner)) {
+          if (slot == 0) { continue; }
+          auto const position = decode_window_endpoint_slot(batches, slot);
+          logical_pairs.emplace(position.batch, owner);
+          self_payloads += position.batch == owner;
+        }
+      }
+      auto const reply_ms = timed([&] { drain(reply); });
+      std::vector<std::unique_ptr<operator_data>> outputs;
+      auto const assembly_ms = timed([&] {
+        while (auto task = window.get_next_task_input_data()) {
+          task->prepare_for_processing(&space, stream);
+          outputs.push_back(window.execute(*task, stream));
+        }
+      });
+      REQUIRE(outputs.size() == batches);
+      for (std::size_t b = 0; b < batches; ++b) {
+        auto const output =
+          dynamic_cast<pipelineable_operator_data&>(*outputs[b]).get_read_only_batches();
+        auto const table = sirius::get_cudf_table_view(output.front());
+        auto const keys =
+          copy_column_to_host<std::int64_t>(cudf::bit_cast(table.column(0), i64), stream);
+        auto const counts = copy_column_to_host<std::int64_t>(table.column(types.size()), stream);
+        auto correct      = true;
+        for (cudf::size_type row = 0; row < batch_rows && correct; ++row) {
+          auto const id = static_cast<std::int64_t>(b * batch_rows + row);
+          auto const end =
+            small_groups ? std::min<std::int64_t>(rows, (id / group_rows + 1) * group_rows) : rows;
+          correct = keys[row] == id && counts[row] == std::max<std::int64_t>(0, end - id - shift);
+        }
+        REQUIRE(correct);
+      }
+      auto const rt = route.transfers();
+      auto const rp = reply.transfers();
+      if (!small_groups) {
+        CHECK(logical_pairs.size() == 2 * batches - 1);
+        CHECK(rt.owner_bounds_uploaded == 2 * batches - 1);
+        if (route_budget == 0) {
+          CHECK(rt.payloads == logical_pairs.size());
+          CHECK(rt.remote_payloads == batches - 1);
+          CHECK(rp.remote_payloads == batches - 1);
+          CHECK(rt.owner_bound_searches == rt.owner_bounds_uploaded);
+        } else {
+          CHECK(rt.payloads > logical_pairs.size());
+          CHECK(rt.owner_bound_searches > rt.owner_bounds_uploaded);
+        }
+        CHECK(rt.routed_bytes == (batches - 1) * shift * sizeof(std::int64_t) +
+                                   self_payloads * sizeof(cudf::size_type));
+      }
+      auto const lookup = rt.payloads == 0        ? "none"
+                          : (temporal || decimal) ? "typed_cut"
+                                                  : "fused_int64";
+      std::cout << name << ',' << key_label << ',' << batches << ',' << i << ',' << (i == 0) << ','
+                << route_budget << ',' << index_ms << ',' << route_ms << ',' << reply_ms << ','
+                << assembly_ms << ',' << logical_pairs.size() << ',' << rt.payloads << ','
+                << rt.remote_payloads << ',' << rt.routed_bytes << ',' << rp.routed_bytes << ','
+                << rt.owner_bounds_uploaded << ',' << rt.owner_bound_comparisons << ','
+                << rt.owner_bound_searches << ',' << lookup << '\n';
+    }
+  }
+}
+
 TEST_CASE("Ordered RANGE cuts match the predecessor and successor oracle",
           "[window][window_index][displaced_window][gpu]")
 {
