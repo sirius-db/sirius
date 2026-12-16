@@ -398,14 +398,19 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   /// once the line is taken. Needs _drain_mutex.
   [[nodiscard]] std::optional<merge_sort_counters> claim_stats_line();
 
-  /// Whether as many windowed partitions are open as the window budget of @p candidate assumes,
-  /// so that @p candidate, which holds no merger, has to wait for one of them to finish. A
-  /// partition is open while it has a task in flight or keeps its merger. The budget is per
-  /// device and so is the count: an open partition counts on the device of its merger or of its
-  /// running task, and one whose first task has not started, like @p candidate itself, may land
-  /// on any device and counts on each. One-shot partitions hold no merger and are not counted.
-  /// Needs _drain_mutex.
-  [[nodiscard]] bool at_open_partition_cap(const partition_merge_state& candidate) const;
+  /// The most windowed partitions that are open on one device. A partition is open while it has
+  /// a task in flight or keeps its merger. The window budget is per device and so is the count:
+  /// an open partition counts on the device of its merger or of its running task, and one whose
+  /// first task has not started may land on any device and counts on each. One-shot partitions
+  /// hold no merger and are not counted. Walks every unfinished partition, so a sweep over the
+  /// partitions counts once, not once per partition it looks at. Needs _drain_mutex.
+  [[nodiscard]] std::size_t open_windowed_partitions() const;
+
+  /// Whether @p open partitions (open_windowed_partitions()) are as many as the window budget of
+  /// @p candidate assumes, so that @p candidate, which holds no merger, has to wait for one of
+  /// them to finish.
+  [[nodiscard]] static bool at_open_partition_cap(const partition_merge_state& candidate,
+                                                  std::size_t open) noexcept;
 
   /// Whether a call to get_next_task_input_data() would produce a task. Needs _drain_mutex.
   [[nodiscard]] bool has_armable_partition(::cucascade::shared_data_repository& repo);

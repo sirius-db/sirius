@@ -556,7 +556,7 @@ std::vector<std::size_t> sirius_physical_merge_sort::output_columns(
   return columns;
 }
 
-bool sirius_physical_merge_sort::at_open_partition_cap(const partition_merge_state& candidate) const
+std::size_t sirius_physical_merge_sort::open_windowed_partitions() const
 {
   std::unordered_map<const cucascade::memory::memory_space*, std::size_t> on_device;
   std::size_t undecided = 0;
@@ -578,12 +578,21 @@ bool sirius_physical_merge_sort::at_open_partition_cap(const partition_merge_sta
   for (auto const& [space, open] : on_device) {
     most = std::max(most, open);
   }
-  return most + undecided >= std::max<std::size_t>(candidate.concurrent_tasks, 1);
+  return most + undecided;
+}
+
+bool sirius_physical_merge_sort::at_open_partition_cap(const partition_merge_state& candidate,
+                                                       std::size_t open) noexcept
+{
+  return open >= std::max<std::size_t>(candidate.concurrent_tasks, 1);
 }
 
 bool sirius_physical_merge_sort::has_armable_partition(::cucascade::shared_data_repository& repo)
 {
   initialize_partitions(repo);
+  // Counted when the first partition without a merger asks, and then kept: the sweep opens and
+  // closes no partition.
+  std::optional<std::size_t> open;
   for (auto p : _unfinished_partitions) {
     auto const it = _partitions.find(p);
     if (it == _partitions.end() || !it->second.armed) {
@@ -594,10 +603,10 @@ bool sirius_physical_merge_sort::has_armable_partition(::cucascade::shared_data_
       if (repo.size(p) > 0) { return true; }
       continue;
     }
-    if (!it->second.in_flight && !it->second.runs.empty() &&
-        (it->second.merger || !at_open_partition_cap(it->second))) {
-      return true;
-    }
+    if (it->second.in_flight || it->second.runs.empty()) { continue; }
+    if (it->second.merger) { return true; }
+    if (!open.has_value()) { open = open_windowed_partitions(); }
+    if (!at_open_partition_cap(it->second, *open)) { return true; }
   }
   return false;
 }
@@ -628,6 +637,9 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::get_next_task_input_d
     {
       std::lock_guard<std::mutex> lg(_drain_mutex);
       bool task_in_flight = false;
+      // Counted when the first partition without a merger asks, and then kept: the sweep ends
+      // with the first partition it opens.
+      std::optional<std::size_t> open;
       initialize_partitions(*repo);
       for (auto p : _unfinished_partitions) {
         auto it = _partitions.find(p);
@@ -661,7 +673,10 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::get_next_task_input_d
         // Opening the partition would add a merger the window budget does not cover: it waits
         // until an open one finishes, whose commit schedules the operator again. A partition
         // that keeps its merger is open already and is served as before.
-        if (!state.merger && at_open_partition_cap(state)) { continue; }
+        if (!state.merger) {
+          if (!open.has_value()) { open = open_windowed_partitions(); }
+          if (at_open_partition_cap(state, *open)) { continue; }
+        }
         task = plan_windowed_task(p, state, *repo);
         break;
       }
