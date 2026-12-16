@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cudf/types.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
 
@@ -30,7 +31,7 @@ namespace sirius::op {
 /// Set `matched[row]` for every build row in `build_rows`. Concurrent calls over one array are
 /// safe: every write stores the same value.
 void mark_build_matches(rmm::device_uvector<std::uint8_t>& matched,
-                        rmm::device_uvector<cudf::size_type> const& build_rows,
+                        cudf::device_span<cudf::size_type const> build_rows,
                         ::cuda::stream_ref stream);
 
 /// The build rows never marked, ascending; every row when `matched` is null.
@@ -43,8 +44,8 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_build_rows(
 /// `counted_mask`, holds a valid value at bit `probe_rows[i] + counted_offset`. Concurrent calls
 /// over one array are safe.
 void count_build_matches(rmm::device_uvector<std::int64_t>& counts,
-                         rmm::device_uvector<cudf::size_type> const& probe_rows,
-                         rmm::device_uvector<cudf::size_type> const& build_rows,
+                         cudf::device_span<cudf::size_type const> probe_rows,
+                         cudf::device_span<cudf::size_type const> build_rows,
                          cudf::bitmask_type const* counted_mask,
                          cudf::size_type counted_offset,
                          ::cuda::stream_ref stream);

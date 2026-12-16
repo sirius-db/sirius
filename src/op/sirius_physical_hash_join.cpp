@@ -3366,8 +3366,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
 void sirius_physical_hash_join::count_probe_matches(
   rmm::device_uvector<std::int64_t>& counts,
   cudf::table_view const& probe_view,
-  rmm::device_uvector<cudf::size_type> const& probe_rows,
-  rmm::device_uvector<cudf::size_type> const& build_rows,
+  cudf::device_span<cudf::size_type const> probe_rows,
+  cudf::device_span<cudf::size_type const> build_rows,
   ::cuda::stream_ref stream) const
 {
   cudf::bitmask_type const* mask = nullptr;
@@ -3457,19 +3457,22 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::emit_unmatched_build_r
                         stream,
                         batch_telemetry())});
   } else {
-    auto build_rows = unmatched_build_rows(slot.build_matched.get(), build_view.num_rows(), stream);
-    auto probe_rows = no_match_rows(build_rows->size(), stream);
-    output          = gather_join_output(duckdb::JoinType::RIGHT,
-                                probe_view,
-                                build_view,
-                                lhs_output_columns.col_idxs,
-                                rhs_output_columns.col_idxs,
-                                std::move(probe_rows),
-                                std::move(build_rows),
-                                space,
-                                stream,
-                                batch_telemetry(),
-                                _hash_partition_bytes);
+    auto const build_rows =
+      unmatched_build_rows(slot.build_matched.get(), build_view.num_rows(), stream);
+    auto const probe_rows = no_match_rows(build_rows->size(), stream);
+    auto const probe_map  = as_gather_map(*probe_rows);
+    auto const build_map  = as_gather_map(*build_rows);
+    output                = gather_join_output_from_maps(duckdb::JoinType::RIGHT,
+                                          probe_view,
+                                          build_view,
+                                          lhs_output_columns.col_idxs,
+                                          rhs_output_columns.col_idxs,
+                                          &probe_map,
+                                          &build_map,
+                                          space,
+                                          stream,
+                                          batch_telemetry(),
+                                          _hash_partition_bytes);
   }
   stream.sync();
   release_streamed_slot(slot, stream);

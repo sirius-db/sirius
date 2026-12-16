@@ -40,6 +40,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
 
@@ -610,8 +611,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// Adds the pairs of one probe batch to per-build-row match counts.
   void count_probe_matches(rmm::device_uvector<std::int64_t>& counts,
                            cudf::table_view const& probe_view,
-                           rmm::device_uvector<cudf::size_type> const& probe_rows,
-                           rmm::device_uvector<cudf::size_type> const& build_rows,
+                           cudf::device_span<cudf::size_type const> probe_rows,
+                           cudf::device_span<cudf::size_type const> build_rows,
                            ::cuda::stream_ref stream) const;
   /// `[build key, BIGINT count]` from per-build-row match counts, one row per distinct key.
   std::unique_ptr<cudf::table> build_count_table(rmm::device_uvector<std::int64_t>&& counts,
