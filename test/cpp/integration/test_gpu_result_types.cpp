@@ -612,3 +612,67 @@ TEST_CASE_METHOD(ResultTypesFixture,
   require_cpu_result_types(*this, "SELECT SUM(n_dec64), MIN(n_dec64), MAX(n_dec64)" + scan);
   require_cpu_result_types(*this, "SELECT MIN(n_date), MAX(n_date), MIN(n_ts), MAX(n_ts)" + scan);
 }
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - empty results from materialized CTEs",
+                 "[integration][gpu_execution][result_types]")
+{
+  // cte.test folds away all references (folded_1/2) or skips the definition's scan (skipped_1/2).
+  run_ok("CREATE TABLE ct AS SELECT range::BIGINT AS k, (range % 5)::BIGINT AS g FROM range(50);");
+  run_ok("CHECKPOINT;");
+  for (auto const* query : {
+         "WITH c AS MATERIALIZED (SELECT g AS c0, max(k) AS c1 FROM ct WHERE (673 IS NULL) "
+         "GROUP BY g HAVING max(k) < 188) SELECT c1, count(*) FROM c WHERE c1 IS NULL GROUP BY c1",
+         "WITH o AS MATERIALIZED (SELECT k FROM ct), c AS MATERIALIZED (SELECT k AS c0, "
+         "max(k) AS c1 FROM o WHERE (673 IS NULL) GROUP BY k HAVING max(k) < 188) "
+         "SELECT c1, count(*) FROM c WHERE c1 IS NULL GROUP BY c1",
+         "WITH c AS MATERIALIZED (SELECT k FROM ct) SELECT min(k) AS m FROM c HAVING min(k) > 100",
+         "WITH o AS MATERIALIZED (SELECT k FROM ct), c AS MATERIALIZED (SELECT k FROM o) "
+         "SELECT min(k) AS m FROM c HAVING min(k) > 100",
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - empty and NULL results of LIST reductions and stddev_samp",
+                 "[integration][gpu_execution][result_types]")
+{
+  // In aggregate_nulls.test group 2 has one non-NULL value and group 999 has no rows.
+  run_ok("CREATE TABLE agg_n (g INTEGER, v INTEGER, d DECIMAL(10,2), f DOUBLE, allnull INTEGER);");
+  run_ok(
+    "INSERT INTO agg_n VALUES (1,10,1.00,1.5,NULL), (1,20,2.00,NULL,NULL), "
+    "(1,NULL,NULL,2.5,NULL), (2,5,5.00,5.0,NULL), (2,NULL,NULL,NULL,NULL), "
+    "(NULL,100,10.00,10.0,NULL), (NULL,200,NULL,NULL,NULL), (3,NULL,NULL,NULL,NULL);");
+  run_ok("CHECKPOINT;");
+  require_cpu_result_types(*this,
+                           "WITH empty_input AS (SELECT list(v) AS vals FROM agg_n WHERE g = 999) "
+                           "SELECT list_sum(vals), list_avg(vals), len(vals) FROM empty_input");
+  run_ok("SET lambda_syntax = 'ENABLE_SINGLE_ARROW';");
+  require_cpu_result_types(
+    *this,
+    "WITH groups AS (SELECT g, list(v) AS vals, list(d) AS decimals FROM agg_n WHERE g = 999 "
+    "GROUP BY g) SELECT g, list_sum(list_transform(list_zip(vals, decimals), "
+    "x -> x[1] * (1 - x[2]))) FROM groups");
+  run_ok("RESET lambda_syntax;");
+  require_cpu_result_types(*this, "SELECT stddev_samp(v) FROM agg_n WHERE g = 2");
+  require_cpu_result_types(*this, "SELECT stddev_samp(v) FROM agg_n WHERE g = 999");
+  require_cpu_result_types(*this, "SELECT g, stddev_samp(v) FROM agg_n WHERE g = 999 GROUP BY g");
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - aggregates over an all-NULL Parquet DECIMAL(38,4)",
+                 "[integration][gpu_execution][result_types]")
+{
+  // parquet_nulls.test uses precision 38 to force FIXED_LEN_BYTE_ARRAY storage.
+  sirius::test::scratch_dir directory("result_types");
+  auto const file = directory.file_literal("flba_dec.parquet");
+  run_ok("SET gpu_execution = false;");
+  run_ok(
+    "COPY (SELECT i AS id, CASE WHEN i % 3 <> 0 THEN CAST(i AS DECIMAL(38,4)) ELSE NULL END "
+    "AS big_dec, CAST(NULL AS DECIMAL(38,4)) AS n_big_dec FROM range(1, 41) AS t(i)) TO " +
+    file + " (FORMAT PARQUET);");
+  run_ok("SET gpu_execution = true;");
+  require_cpu_result_types(
+    *this, "SELECT SUM(n_big_dec), MIN(n_big_dec), MAX(n_big_dec) FROM read_parquet(" + file + ")");
+}
