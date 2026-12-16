@@ -112,6 +112,10 @@ struct window_config {
   /// 0 = window_rows. Sized from the output target (round_rows_for) a round fills the task's
   /// output in one bounded merge when its runs are GPU-resident.
   std::size_t round_rows{0};
+  /// Rows the output of one task holds at most. 0 = what one cudf column holds: 2^31 - 1 rows,
+  /// one less when a STRING column is fetched (its offsets have one entry more than its rows).
+  /// A lower value stops a task earlier; the tests use it to reach the limit with small inputs.
+  std::size_t max_output_rows{0};
 
   /// round_rows, or window_rows when it is 0.
   [[nodiscard]] std::size_t effective_round_rows() const noexcept
@@ -124,7 +128,8 @@ struct window_config {
   [[nodiscard]] bool same_sizes(const window_config& other) const noexcept
   {
     return window_rows == other.window_rows && output_target_bytes == other.output_target_bytes &&
-           effective_round_rows() == other.effective_round_rows();
+           effective_round_rows() == other.effective_round_rows() &&
+           max_output_rows == other.max_output_rows;
   }
 };
 
@@ -213,9 +218,12 @@ using run_fallback_fn =
  * run() returns). The operator passes that same allocator as `mr`, so all of it is charged to
  * the task whose reservation is attached to the stream.
  *
- * run() stops when its output reaches cfg.output_target_bytes or every cursor is exhausted, and
- * returns ONE table (0 rows only if all inputs were already exhausted). `cursors` are written
- * back only when run() returns normally.
+ * run() stops when its output reaches cfg.output_target_bytes or the rows one table can hold
+ * (cfg.max_output_rows), or when every cursor is exhausted, and returns ONE table (0 rows only
+ * if all inputs were already exhausted). A round is asked for no more rows than the output has
+ * room for, so the table the rounds are concatenated into never passes the cudf row limit,
+ * however many rounds it takes to reach the byte target. `cursors` are written back only when
+ * run() returns normally.
  *
  * The merger may be kept for several run() calls (the tasks of one partition). The window
  * buffers live as long as the merger: a later run() continues with the rows an earlier one read
