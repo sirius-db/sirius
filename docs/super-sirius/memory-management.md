@@ -494,32 +494,20 @@ first ends at that row count, and the next task continues.
 **Reader state and fallback.** `c` is the number of runs that hold a Simpatico-compressed batch:
 a compressed run is read through one decode cursor per fetched column, which keeps its scratch
 between refills. The dictionary keys a cursor also keeps depend on the data and are not
-estimated. The fallback term covers the batches that are converted whole on any GPU: one whose
-representation has no registered reader, whose compressed header says a fetched column cannot be
-decoded by chunk, or that a tier move holds locked when the task is planned. A batch that its
-reader refuses only at read time (see [Row-Range Readers](#row-range-readers)) is converted too,
-but is not in the estimate.
+estimated. The fallback term adds, per run, its largest batch that may be converted whole: one
+whose representation has no registered reader, whose compressed header says a fetched column
+cannot be decoded by chunk, or that a tier move holds locked when the task is planned. A batch
+that its reader refuses only at read time (see [Row-Range Readers](#row-range-readers)) is
+converted too, but is not in the estimate.
 
 **Batches on another GPU.** No row-range reader reads across devices: the GPU reader and the
 reader of a compressed device batch both refuse a source on another GPU than the task's stream,
 and the merger then converts the whole batch to the task's GPU. The size of that conversion is
-the batch's, not the window's, so shrinking the windows does not lower it. The cross-GPU term
-covers these batches. It depends on the GPU that runs the task, so the operator works it out for
-every GPU that holds a batch of the task's runs and for any other GPU
-(`windowed_merge_input::set_cross_device_bytes()`). Without a device the estimate is the one of
-the GPU the operator sent the task to.
-
-**How many batches a task converts.** A converted batch stays on the task's GPU until the task
-commits, also once the task has read it to its end, and one task can read through several
-batches of a run: an intermediate pass that shrank to 16 MiB chunks leaves a run of 16 MiB
-batches, which a later task with a 64 MiB target crosses four at a time. Both terms therefore
-count every batch the task can enter (`merge::estimate_converted_bytes()`). The task enters the
-batch each run's cursor is at, and a later batch of a run only once it has read the ones before
-it, which all goes to its output of at most `output_target_bytes + r × w`. A row adds `w` to
-the output, or what its batch holds per row when that is less. The estimate takes the batches
-the cursors are at and then spends that output on the batches that convert the most per output
-byte, counting the one that crosses the limit whole. It does not tie the output to the runs it
-comes from, so it is an upper bound for any split of the output among them.
+the batch's, not the window's, so shrinking the windows does not lower it. The task input
+therefore carries, per run and GPU, the largest GPU-tier batch the run has there
+(`windowed_merge_input::set_gpu_batches()`), and the estimate for a device adds, per run, the
+largest such batch on any other device. Without a device the estimate is the one of the GPU the
+operator sent the task to.
 
 The arithmetic saturates. `n` and `output_target_bytes` are the task's current values, so the
 estimate drops after a shrink (below). See [Sort Merge](configuration.md#sort-merge) for how `n`,

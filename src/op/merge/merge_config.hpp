@@ -325,38 +325,6 @@ std::size_t estimate_window_slot_bytes(std::size_t window_rows,
                                        std::size_t string_row_width = 0);
 
 /**
- * @brief One batch a windowed merge task may convert whole to its GPU.
- */
-struct convertible_batch {
-  std::size_t bytes{0};  ///< what the conversion allocates on the task's GPU
-  /// Output bytes the task emits between entering the convertible batch before this one in the
-  /// same run (or starting, for the run's first) and entering this one: what the batches in
-  /// between add to the output when they are read to their end. 0 for the batch a run's cursor
-  /// is at, which every task enters.
-  std::size_t unlock_bytes{0};
-};
-
-/**
- * @brief Estimate the bytes of @p batches that one windowed merge task converts at most.
- *
- * A converted batch stays on the task's GPU until the task commits, also once the task has read
- * it to its end, so every batch the task enters counts and not only the one each run is at. The
- * task enters a later batch of a run only after it read the ones before it, and what it reads
- * goes to its output, which holds at most @p max_output_bytes.
- *
- * The estimate is the most that budget unlocks: every batch with unlock_bytes == 0, then the
- * others by bytes per unlock byte, largest first, until their unlock bytes use the budget up (the
- * batch that crosses it counts whole). It lets the task spend the budget on any batches, whatever
- * runs they belong to, so it is an upper bound for every way the output can be drawn from the
- * runs.
- *
- * @param batches The batches the task may convert, of all its runs.
- * @param max_output_bytes The most bytes the task emits.
- */
-std::size_t estimate_converted_bytes(std::vector<convertible_batch> batches,
-                                     std::size_t max_output_bytes);
-
-/**
  * @brief Estimate the GPU bytes one windowed merge task needs.
  *
  * The sum of:
@@ -377,9 +345,9 @@ std::size_t estimate_converted_bytes(std::vector<convertible_batch> batches,
  * @param row_width Estimated row width in bytes of the fetched columns.
  * @param key_row_width Unused: no key column is copied. Kept until the callers stop passing it.
  * @param output_target_bytes Output chunk target of the task.
- * @param fallback_runs_bytes Bytes of the batches the task converts whole to the GPU tier (a
- *        batch without a row-range reader, or one on another GPU), see
- *        estimate_converted_bytes(). They stay resident until the task commits, so they add up.
+ * @param fallback_runs_bytes Sum, over the runs that may be converted whole to the GPU tier (a
+ *        batch without a row-range reader), of each such run's largest batch. A task can hold one
+ *        converted batch per fallback run at once, so this is a sum, not the largest of them.
  * @param fetch_columns Columns the task fetches (each has a validity mask per buffer slot).
  * @param string_columns How many of them are STRING (chars slack and offsets per buffer slot).
  * @param round_rows Rows one round emits at most; 0 = window_rows.

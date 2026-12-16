@@ -309,7 +309,7 @@ TEST_CASE("a windowed merge task reserves at least its working set when the hist
   REQUIRE(estimate.reservation_size == working_set);
 }
 
-TEST_CASE("windowed_merge_input charges what its task converts from another GPU",
+TEST_CASE("windowed_merge_input charges the batches its task converts from another GPU",
           "[windowed_merge_input]")
 {
   const window_config cfg{.window_rows = 4096, .output_target_bytes = 32 * kMiB};
@@ -320,13 +320,14 @@ TEST_CASE("windowed_merge_input charges what its task converts from another GPU"
   REQUIRE(input.get_estimated_size_in_bytes() == base);
   REQUIRE(input.get_estimated_size_in_bytes(0) == base);
 
-  // Its runs have batches on GPU 0 and GPU 1. A task on GPU 0 converts 9 MiB of them, one on
-  // GPU 1 5 MiB, and one on a GPU that holds none of them 12 MiB.
-  input.set_cross_device_bytes(
-    {{.device_id = 0, .bytes = 9 * kMiB}, {.device_id = 1, .bytes = 5 * kMiB}}, 12 * kMiB);
-  CHECK(input.get_estimated_size_in_bytes(0) == base + 9 * kMiB);
+  // Run 0 has a batch on each of two GPUs, run 1 on GPU 1 only, run 2 none.
+  input.set_gpu_batches({{.run = 0, .device_id = 0, .bytes = 5 * kMiB},
+                         {.run = 0, .device_id = 1, .bytes = 2 * kMiB},
+                         {.run = 1, .device_id = 1, .bytes = 7 * kMiB}});
+  // GPU 0 converts what is on GPU 1 and the reverse; a third GPU the largest batch of each run.
+  CHECK(input.get_estimated_size_in_bytes(0) == base + 2 * kMiB + 7 * kMiB);
   CHECK(input.get_estimated_size_in_bytes(1) == base + 5 * kMiB);
-  CHECK(input.get_estimated_size_in_bytes(2) == base + 12 * kMiB);
+  CHECK(input.get_estimated_size_in_bytes(2) == base + 5 * kMiB + 7 * kMiB);
   CHECK(input.get_estimated_working_set_size_in_bytes(0) == base + 9 * kMiB);
 
   // Without a device: the GPU the task was sent to, and before that one that holds no batch.
@@ -341,7 +342,10 @@ TEST_CASE("windowed_merge_input charges what its task converts from another GPU"
   REQUIRE(shrunk < base);
   CHECK(input.get_estimated_size_in_bytes(0) == shrunk + 9 * kMiB);
   CHECK(input.get_estimated_size_in_bytes(1) == shrunk + 5 * kMiB);
-  CHECK(input.get_estimated_size_in_bytes(2) == shrunk + 12 * kMiB);
+
+  // A batch of a run the task does not read is not charged.
+  input.set_gpu_batches({{.run = 3, .device_id = 0, .bytes = kMiB}});
+  CHECK(input.get_estimated_size_in_bytes(1) == shrunk);
 }
 
 TEST_CASE("a windowed merge task reserves for the batches the GPU that runs it converts",
@@ -363,10 +367,9 @@ TEST_CASE("a windowed merge task reserves for the batches the GPU that runs it c
 
   auto input = std::make_unique<windowed_merge_input>(
     make_input({.window_rows = 65536, .output_target_bytes = 64 * kMiB}));
-  // One run has a 24 MiB batch on this GPU, another a 40 MiB batch on the other one, where the
-  // operator sent the task.
-  input->set_cross_device_bytes(
-    {{.device_id = here, .bytes = 40 * kMiB}, {.device_id = other, .bytes = 24 * kMiB}}, 64 * kMiB);
+  // The operator sent the task to the GPU that holds the larger batch.
+  input->set_gpu_batches({{.run = 0, .device_id = here, .bytes = 24 * kMiB},
+                          {.run = 1, .device_id = other, .bytes = 40 * kMiB}});
   input->set_preferred_device_id(other);
   const auto on_other = input->get_estimated_working_set_size_in_bytes();
   const auto on_here  = input->get_estimated_working_set_size_in_bytes(here);

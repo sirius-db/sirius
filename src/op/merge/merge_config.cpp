@@ -336,34 +336,8 @@ std::size_t estimate_task_bytes(std::size_t k,
   total =
     saturating_add(total, saturating_mul(boundaries, saturating_add(4, saturating_mul(12, k))));
 
-  // The converted batches stay resident until the task commits.
+  // Every fallback run can hold one converted batch at once.
   return saturating_add(total, fallback_runs_bytes);
-}
-
-std::size_t estimate_converted_bytes(std::vector<convertible_batch> batches,
-                                     std::size_t max_output_bytes)
-{
-  // Every task enters the batch each run's cursor is at.
-  auto const priced = std::partition(
-    batches.begin(), batches.end(), [](auto const& batch) { return batch.unlock_bytes == 0; });
-  std::size_t total = 0;
-  for (auto it = batches.begin(); it != priced; ++it) {
-    total = saturating_add(total, it->bytes);
-  }
-  // The rest in the order that converts the most per output byte: the fractional knapsack
-  // bound, with the batch that crosses the budget taken whole.
-  auto const density = [](const convertible_batch& batch) {
-    return static_cast<double>(batch.bytes) / static_cast<double>(batch.unlock_bytes);
-  };
-  std::sort(priced, batches.end(), [&density](auto const& a, auto const& b) {
-    return density(a) > density(b);
-  });
-  auto budget = max_output_bytes;
-  for (auto it = priced; it != batches.end() && budget > 0; ++it) {
-    total = saturating_add(total, it->bytes);
-    budget -= std::min(budget, it->unlock_bytes);
-  }
-  return total;
 }
 
 std::size_t estimate_reader_state_bytes(std::size_t compressed_runs,
