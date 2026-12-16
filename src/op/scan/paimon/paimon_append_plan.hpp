@@ -1,0 +1,90 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "op/scan/paimon/paimon_read_metadata.hpp"
+#include "scan_manager/preparation_stop_token.hpp"
+
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace paimon {
+class FileSystem;
+}
+namespace sirius::op::scan {
+enum class paimon_refusal { unsupported, limit, pressure };
+class paimon_planning_error : public std::runtime_error {
+ public:
+  paimon_planning_error(paimon_refusal reason, std::string const& message)
+    : std::runtime_error(message), reason(reason)
+  {
+  }
+  paimon_refusal const reason;
+};
+
+// All limits are explicit. Pool bytes cover SDK pool requests, including buffered
+// metadata. The pool does not account for parser, codec or STL allocations.
+struct paimon_planning_limits {
+  paimon_planning_limits(uint64_t list_rows,
+                         uint64_t entry_rows,
+                         uint64_t manifest_bytes,
+                         uint64_t manifest_file_bytes,
+                         uint64_t block_bytes,
+                         uint64_t snapshot_bytes,
+                         uint64_t pool_bytes)
+    : max_manifest_list_rows(list_rows),
+      max_manifest_entry_rows(entry_rows),
+      max_manifest_bytes(manifest_bytes),
+      max_manifest_file_bytes(manifest_file_bytes),
+      max_block_decompressed_bytes(block_bytes),
+      max_snapshot_bytes(snapshot_bytes),
+      max_pool_bytes(pool_bytes)
+  {
+  }
+  uint64_t max_manifest_list_rows, max_manifest_entry_rows, max_manifest_bytes;
+  uint64_t max_manifest_file_bytes, max_block_decompressed_bytes, max_snapshot_bytes,
+    max_pool_bytes;
+};
+struct paimon_planning_environment {
+  std::shared_ptr<void> modules;
+  std::shared_ptr<paimon::FileSystem> filesystem;
+  paimon_planning_limits limits;
+  // Retain a claim from the caller's query budget. Null signals transient pressure.
+  std::function<std::shared_ptr<void>(uint64_t)> reserve_pool;
+};
+
+struct paimon_plan_field {
+  int32_t id;
+  std::string name, type;
+  bool nullable;
+};
+struct paimon_plan_file {
+  std::string path;
+  int64_t file_size, row_count, schema_id;
+};
+struct paimon_plan_split {
+  int32_t bucket;
+  std::vector<paimon_plan_file> files;
+};
+struct paimon_plan_owner;
+struct paimon_append_plan {
+  std::shared_ptr<paimon_plan_owner const> owner;
+  std::optional<int64_t> snapshot_id;
+  int64_t schema_id;
+  std::vector<paimon_plan_field> fields;
+  std::vector<paimon_plan_split> splits;
+  // File metadata alone cannot certify independent Parquet reads on the stock SDK.
+  enum class decision { empty, missing_split_eligibility };
+  decision admission;
+};
+
+// CPU preparation lane only. The caller authenticates the binding, retains local
+// storage and keeps this result through the last consumer. I/O errors (including
+// expiration) are hard failures. Cancellation throws operation_canceled.
+std::shared_ptr<paimon_append_plan const> plan_paimon_append(
+  paimon_read_metadata const&,
+  std::vector<int32_t> const& required_ids,
+  paimon_planning_environment,
+  scan_manager::preparation_stop_token);
+}  // namespace sirius::op::scan
