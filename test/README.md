@@ -31,6 +31,8 @@ The script runs five steps:
 
 It respects `CUDA_VISIBLE_DEVICES` and shards over the GPUs it lists. Each process writes `unittest.log` and `sirius.log` to its own subdirectory of `build/release/test/cpp/log/`, for example `shard-0/` or `late_mat/`.
 
+Use `--log-dir <parent>` to give each invocation a fresh log directory. See the [runner cancellation checks](scripts/runner-cancellation.md) for how Ctrl-C affects queued shards and active workers.
+
 Multi-GPU tests of direct peer copies skip when a GPU's memory pool does not grant the other GPUs access, as on some PCIe topologies. On a machine whose GPUs must support those copies, set `SIRIUS_TEST_REQUIRE_POOL_PEER_ACCESS=1` so these tests fail instead of skipping.
 
 Iceberg tests use the installed `iceberg` extension by default. Its `iceberg_metadata()` must support [`expected_table_uuid`](https://github.com/duckdb/duckdb-iceberg/pull/1729), as the official build for DuckDB v2.0.1 does. To run the table replacement test against another build, set `SIRIUS_TEST_ICEBERG_EXTENSION`.
