@@ -524,7 +524,8 @@ class union_run {
   }
 
   /**
-   * @brief Plans transfer roles and acquires all workspace without submitting GPU work
+   * @brief Plans transfer roles and acquires all workspace without submitting array transfers or
+   *        kernels
    *
    * Non-root islands (and non-root members of the root's island) acquire scratch before the root so
    * @c union_request::root_scratch is queried at most once even if another GPU triggers
@@ -1789,7 +1790,8 @@ std::optional<union_report> unite(union_request const& request)
     run = std::make_unique<union_run>(request);
     if (!run->prepare()) { return std::nullopt; }
   } catch (std::bad_alloc const&) {
-    // Nothing was submitted: a refused host allocation only refuses the call.
+    // No array transfers or kernels were submitted: a refused host allocation only refuses the
+    // call.
     return std::nullopt;
   }
   try {
