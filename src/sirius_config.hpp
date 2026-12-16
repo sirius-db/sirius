@@ -112,9 +112,13 @@ constexpr double DEFAULT_MARK_JOIN_BUILD_SWITCH_RATIO = 8.0;
 
 struct valid_domain_coverage_threshold {
   [[nodiscard]] bool operator()(double value) const noexcept
-  { return std::isfinite(value) && value > 0.0; }
+  {
+    return std::isfinite(value) && value > 0.0;
+  }
   [[nodiscard]] static constexpr char const* description() noexcept
-  { return "must be finite and greater than 0.0"; }
+  {
+    return "must be finite and greater than 0.0";
+  }
 };
 
 /// Test build-key uniqueness at runtime when the planner could not prove it statically.
@@ -281,7 +285,9 @@ struct operator_params {
   /// Engine-owned per-GPU Bloom-array cap, always 4x this query's scan batch size.
   /// Saturate overflow; YAML and SQL cannot override the budget independently.
   [[nodiscard]] uint64_t max_dynamic_filter_bloom_bytes_per_gpu() const noexcept
-  { return memory::saturating_mul(4, scan_task_batch_size); }
+  {
+    return memory::saturating_mul(4, scan_task_batch_size);
+  }
 
   /// Distributed execution: "host:port" of every worker's exchange listener, indexed by worker.
   /// Fewer than two run in one process. Every worker runs the same SQL over every file of each
@@ -314,8 +320,7 @@ struct operator_params {
   std::string telemetry_query_uuid;
   std::string telemetry_query_attempt_uuid;
 
-  /// Set by a gateway before sirius_telemetry_engine_uuid: this worker's telemetry tag / its gateway
-  /// name, e.g. "worker_2". Empty: "worker".
+  /// Gateway worker name, e.g. "worker_2". Set before the engine UUID.
   std::string telemetry_worker_tag;
 
   /// More than one worker: plans are split across processes and exchange rows.
@@ -325,7 +330,9 @@ struct operator_params {
   /// their samples by this budget, so such a sort left at 0 takes one scan batch. A sort that
   /// stays on one worker takes sort_sample_bytes as it is.
   [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
-  { return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes; }
+  {
+    return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
+  }
 
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;
@@ -648,7 +655,9 @@ struct sirius_config {
   [[nodiscard]] int max_concurrent_queries() const noexcept { return _max_concurrent_queries; }
 
   [[nodiscard]] const cucascade::memory::system_topology_info& get_hw_topology() const noexcept
-  { return _hw_topology; }
+  {
+    return _hw_topology;
+  }
 
   [[nodiscard]] const std::vector<cucascade::memory::memory_space_config>&
   get_memory_space_configs() const noexcept;
@@ -662,7 +671,9 @@ struct sirius_config {
   /// scan_manager config, which is its only consumer, so the two can never
   /// disagree.
   [[nodiscard]] const cucascade::io::cache::config& get_cache_config() const noexcept
-  { return _scan_manager_config.cache; }
+  {
+    return _scan_manager_config.cache;
+  }
 
   /// Overwrite the stored scan_manager_config. Allows callers (e.g.
   /// SiriusContext::initialize()) to persist runtime-derived wiring so a later
@@ -677,7 +688,9 @@ struct sirius_config {
 
   /// Process CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
   [[nodiscard]] const std::vector<int>& get_startup_cpus() const noexcept
-  { return _scan_manager_config.startup_cpus; }
+  {
+    return _scan_manager_config.startup_cpus;
+  }
 
   /// Startup CPUs for unconfigured worker/management and exchange threads, excluding
   /// reserved reactor CPUs when any were reserved. Explicit pool masks remain authoritative
@@ -687,27 +700,39 @@ struct sirius_config {
   /// CPUs reserved for the pinned REST reactors and kept out of every Sirius
   /// thread pool's affinity; empty when nothing is reserved.
   [[nodiscard]] const std::vector<int>& get_rest_reactor_cpus() const noexcept
-  { return _rest_reactor_cpus; }
+  {
+    return _rest_reactor_cpus;
+  }
 
   [[nodiscard]] const exec::downgrade_executor_config& get_downgrade_executor_config()
     const noexcept;
 
   [[nodiscard]] const operator_params& get_operator_params() const noexcept
-  { return _operator_params; }
+  {
+    return _operator_params;
+  }
 
   [[nodiscard]] operator_params& get_operator_params() noexcept { return _operator_params; }
 
   [[nodiscard]] const telemetry_config& get_telemetry_config() const noexcept
-  { return _telemetry_config; }
+  {
+    return _telemetry_config;
+  }
 
   [[nodiscard]] const compression_config& get_compression_config() const noexcept
-  { return _compression_config; }
+  {
+    return _compression_config;
+  }
 
   [[nodiscard]] compression_config& get_compression_config() noexcept
-  { return _compression_config; }
+  {
+    return _compression_config;
+  }
 
   output::parquet_compression parquet_output_compression() const noexcept
-  { return _parquet_output_compression; }
+  {
+    return _parquet_output_compression;
+  }
 
   /// How many GPUs to allocate per query. 0 = use all active GPUs (default).
   /// Limits each query to the first @c gpus_per_query entries of the sorted

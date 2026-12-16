@@ -1,6 +1,7 @@
 //! Generated-schema ingestion and UI response tests.
 
 use quent_analyzer::{Entity, Model};
+use quent_dynamic_attributes::DynamicAttribute;
 use quent_events::{EntityRef, Event};
 use quent_query_engine_analyzer::ui::UiAnalyzer;
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
@@ -717,6 +718,16 @@ fn distributed_root_is_ui_only() {
     let analyzer = SiriusUiAnalyzer::try_new(id(1), two_worker_fixture().into_iter()).unwrap();
     let bundle = analyzer.query_bundle(id(4)).unwrap();
     let root = &bundle.plan_tree;
+    assert!(
+        bundle
+            .entities
+            .query
+            .custom_attributes
+            .contains(&DynamicAttribute::string(
+                "worker_queries",
+                "1 [worker-42 successful, worker-43 successful]",
+            ))
+    );
 
     assert_eq!(root.id, analyzer.query_bundle(id(4)).unwrap().plan_tree.id);
     assert_eq!(root.worker, None);
@@ -856,6 +867,19 @@ fn retry_preserves_both_attempts() {
     let query = model.queries[&id(4)].to_ui().unwrap();
     assert_eq!(query.planning_s, Some(1.0));
     assert_eq!(query.executing_s, Some(7.0));
+    assert_eq!(
+        query.custom_attributes,
+        [
+            DynamicAttribute::string("query_group", "group"),
+            DynamicAttribute::string("success", "true"),
+            DynamicAttribute::u64("attempt_count", 2),
+            DynamicAttribute::string("attempts", "1 (K=7) unsuccessful, 2 (K=9) successful"),
+            DynamicAttribute::string(
+                "worker_queries",
+                "1 [worker-42 unsuccessful], 2 [worker-43 successful]"
+            ),
+        ]
+    );
     assert!((query.completed_s.unwrap() - 15.0).abs() < 1.0 / SECOND as f64);
     assert_eq!(
         analyzer
@@ -884,7 +908,15 @@ fn incomplete_attempt_spares_retry() {
     assert!(!model.worker_queries.contains_key(&id(19)));
     assert!(!model.plans.contains_key(&id(5)));
     assert_eq!(model.queries[&id(4)].to_ui().unwrap().planning_s, Some(6.0));
-    assert_eq!(analyzer.query_bundle(id(4)).unwrap().plan_tree.id, id(41));
+    let bundle = analyzer.query_bundle(id(4)).unwrap();
+    assert_eq!(bundle.plan_tree.id, id(41));
+    let attributes = &bundle.entities.query.custom_attributes;
+    assert!(attributes.contains(&DynamicAttribute::u64("attempt_count", 1)));
+    assert!(attributes.contains(&DynamicAttribute::string("attempts", "2 (K=9) successful")));
+    assert!(attributes.contains(&DynamicAttribute::string(
+        "worker_queries",
+        "2 [worker-43 successful]"
+    )));
 }
 
 #[test]
@@ -1240,18 +1272,45 @@ fn fsm_diagrams_use_final_states() {
 }
 
 #[test]
-fn query_groups_use_ui_attributes() {
+fn attempt_without_workers() {
+    let events = fixture().into_iter().filter(|e| {
+        matches!(
+            e.data,
+            E::Engine(_) | E::QueryGroup(_) | E::Query(_) | E::QueryAttempt(_)
+        )
+    });
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), events).unwrap();
+    let attributes = analyzer
+        .query_bundle(id(4))
+        .unwrap()
+        .entities
+        .query
+        .custom_attributes;
+    assert!(attributes.contains(&DynamicAttribute::u64("attempt_count", 1)));
+    assert!(attributes.contains(&DynamicAttribute::string("attempts", "1 successful")));
+    assert!(
+        !attributes
+            .iter()
+            .any(|attribute| attribute.key == "worker_queries")
+    );
+}
+
+#[test]
+fn standalone_query_attributes() {
     use quent_query_engine_analyzer::QueryEntity;
 
     let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
     let query = analyzer.model.queries[&id(4)].to_ui().unwrap();
-    assert_eq!(query.custom_attributes.len(), 1);
-    let attribute = &query.custom_attributes[0];
-    assert_eq!(attribute.key, crate::boilerplate::QUERY_GROUP_ATTRIBUTE);
-    assert!(matches!(
-        &attribute.value,
-        Some(quent_dynamic_attributes::DynamicValue::String(label)) if label == "group"
-    ));
+    assert_eq!(
+        query.custom_attributes,
+        [
+            DynamicAttribute::string("query_group", "group"),
+            DynamicAttribute::string("success", "true"),
+            DynamicAttribute::u64("attempt_count", 1),
+            DynamicAttribute::string("attempts", "1 successful"),
+            DynamicAttribute::string("worker_queries", "1 [worker-42 successful]"),
+        ]
+    );
     assert_eq!(
         analyzer.query_initial_group_by_attribute().as_deref(),
         Some(crate::boilerplate::QUERY_GROUP_ATTRIBUTE)

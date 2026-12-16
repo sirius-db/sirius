@@ -4268,15 +4268,16 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::distributed,
                     "sirius_telemetry_query_uuid",
-                    "Distributed execution: UUID of the gateway's telemetry Query for the next "
-                    "statement, set by a gateway; empty: the worker creates its own Query",
+                    "Distributed execution: gateway Query UUID, shared across retries. "
+                    "Set with sirius_telemetry_query_attempt_uuid",
                     LogicalType::VARCHAR,
                     Value(""),
                     SetTelemetryQueryUuid);
   add_sirius_option(config,
                     option_visibility::distributed,
                     "sirius_telemetry_query_attempt_uuid",
-                    "Distributed execution: UUID of the gateway's current telemetry QueryAttempt",
+                    "Distributed execution: gateway QueryAttempt UUID, renewed on each retry. "
+                    "Leave both query UUIDs empty for standalone execution",
                     LogicalType::VARCHAR,
                     Value(""),
                     SetTelemetryQueryAttemptUuid);

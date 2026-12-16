@@ -704,7 +704,8 @@ query gateway_state::begin_query(ClientContext& context, std::string const& sql)
 
   // Never export text the gateway cannot inspect for credentials.
   auto const redact = statement_count(sql) != 1 || holds_credentials(sql);
-  return query{sql, telemetry_->begin_query(context, redact ? REDACTED_LABEL : std::string_view(sql))};
+  return query{sql,
+               telemetry_->begin_query(context, redact ? REDACTED_LABEL : std::string_view(sql))};
 }
 
 std::shared_ptr<worker_result> gateway_state::run(ClientContext& context, std::string const& sql)

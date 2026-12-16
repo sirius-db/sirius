@@ -46,7 +46,15 @@ impl WorkerQuery {
         }
     }
 
-    #[cfg(test)]
+    pub(super) fn outcome(&self, name: Option<&str>) -> Option<(String, bool)> {
+        // A partial capture may contain the worker reference but no worker declaration.
+        let label = match name {
+            Some(name) => name.to_owned(),
+            None => self.worker_id()?.to_string(),
+        };
+        Some((label, self.success()?))
+    }
+
     fn success(&self) -> Option<bool> {
         match &self.fsm.transitions().last()?.data {
             schema::WorkerQueryEvent::Finished { success, .. } => Some(*success),
@@ -136,7 +144,7 @@ mod tests {
         assert_eq!(query.id(), id);
         assert_eq!(query.parent_id(), Some(query_attempt_id));
         assert_eq!(query.worker_id(), Some(worker_id));
-        assert_eq!(query.success(), Some(false));
+        assert_eq!(query.outcome(None), Some((worker_id.to_string(), false)));
         assert_eq!(query.earliest_timestamp(), TimeUnixNanoSec::from(10_u64));
         assert_eq!(
             query.transition(1).unwrap().timestamp(),

@@ -4,15 +4,25 @@
 use super::*;
 
 use quent_dynamic_attributes::DynamicAttribute;
+use std::collections::BTreeMap;
 
 pub(crate) const QUERY_GROUP_ATTRIBUTE: &str = "query_group";
 
 pub(crate) type QueryBuilder = AnalyzedFsmBuilder<schema::QueryEvent>;
 
 #[derive(Debug)]
+struct AttemptSummary {
+    execution_number: Option<u64>,
+    success: bool,
+    workers: BTreeMap<(String, Uuid), bool>,
+}
+
+#[derive(Debug)]
 pub struct Query {
     fsm: AnalyzedFsm<schema::QueryEvent>,
     group_label: Option<String>,
+    // Sort by ordinal and worker name, using IDs to disambiguate repeated labels.
+    attempts: BTreeMap<(u32, Uuid), AttemptSummary>,
 
     // Earliest worker phases across all attempts, including failed ones.
     first_planning: Option<TimeUnixNanoSec>,
@@ -24,6 +34,7 @@ impl Query {
         Ok(Self {
             fsm: builder.try_build()?,
             group_label: None,
+            attempts: BTreeMap::new(),
             first_planning: None,
             first_executing: None,
         })
@@ -52,7 +63,6 @@ impl Query {
         })
     }
 
-    #[cfg(test)]
     fn success(&self) -> Option<bool> {
         match self.transitions().last()?.data {
             schema::QueryEvent::Finished { success, .. } => Some(success),
@@ -60,9 +70,42 @@ impl Query {
         }
     }
 
-    pub(crate) fn include_worker_timing(&mut self, worker: &WorkerQuery) {
-        assert_eq!(worker.query_id(), Some(self.id()));
+    pub(crate) fn include_attempt(&mut self, attempt: &QueryAttempt) {
+        // A gateway attempt can finish before any worker starts.
+        let (Some(number), Some(success)) = (attempt.attempt_number(), attempt.success()) else {
+            return;
+        };
+        self.attempts.insert(
+            (number, attempt.id()),
+            AttemptSummary {
+                execution_number: attempt.execution_number(),
+                success,
+                workers: BTreeMap::new(),
+            },
+        );
+    }
 
+    pub(crate) fn include_worker_query(
+        &mut self,
+        attempt: &QueryAttempt,
+        worker: &WorkerQuery,
+        name: Option<&str>,
+    ) {
+        assert_eq!(worker.query_id(), Some(self.id()));
+        self.include_worker_timing(worker);
+
+        let Some(summary) = attempt
+            .attempt_number()
+            .and_then(|number| self.attempts.get_mut(&(number, attempt.id())))
+        else {
+            return;
+        };
+        if let Some((label, success)) = worker.outcome(name) {
+            summary.workers.insert((label, worker.id()), success);
+        }
+    }
+
+    fn include_worker_timing(&mut self, worker: &WorkerQuery) {
         // Different workers can reach planning and execution first.
         for state in worker.states() {
             let transition = state.next_transition();
@@ -74,6 +117,57 @@ impl Query {
             let time = transition.timestamp();
             *first = Some(first.map_or(time, |previous| previous.min(time)));
         }
+    }
+
+    fn attributes(&self) -> Vec<DynamicAttribute> {
+        let mut attributes = Vec::new();
+        if let Some(label) = &self.group_label {
+            attributes.push(DynamicAttribute::string(QUERY_GROUP_ATTRIBUTE, label));
+        }
+        if let Some(success) = self.success() {
+            attributes.push(DynamicAttribute::string("success", success.to_string()));
+        }
+        attributes.push(DynamicAttribute::u64(
+            "attempt_count",
+            self.attempts.len() as u64,
+        ));
+
+        // Keep the catalog width independent of the worker and retry counts.
+        let outcome = |success| {
+            if success {
+                "successful"
+            } else {
+                "unsuccessful"
+            }
+        };
+        let mut attempts = Vec::new();
+        let mut workers = Vec::new();
+        for ((number, _), summary) in &self.attempts {
+            let execution = summary
+                .execution_number
+                .map(|k| format!(" (K={k})"))
+                .unwrap_or_default();
+            attempts.push(format!("{number}{execution} {}", outcome(summary.success)));
+            if summary.workers.is_empty() {
+                continue;
+            }
+            let labels = summary
+                .workers
+                .iter()
+                .map(|((name, _), success)| format!("{name} {}", outcome(*success)))
+                .collect::<Vec<_>>();
+            workers.push(format!("{number} [{}]", labels.join(", ")));
+        }
+        if !attempts.is_empty() {
+            attributes.push(DynamicAttribute::string("attempts", attempts.join(", ")));
+        }
+        if !workers.is_empty() {
+            attributes.push(DynamicAttribute::string(
+                "worker_queries",
+                workers.join(", "),
+            ));
+        }
+        attributes
     }
 }
 
@@ -135,13 +229,7 @@ impl QueryEntity for Query {
 
         Ok(query_engine_ui::Query {
             id: self.id(),
-            // Preserve session grouping through Quent's generic query attributes.
-            custom_attributes: self.group_label.as_ref().map_or_else(Vec::new, |label| {
-                vec![DynamicAttribute::string(
-                    QUERY_GROUP_ATTRIBUTE,
-                    label.clone(),
-                )]
-            }),
+            custom_attributes: self.attributes(),
             instance_name: transitions
                 .first()
                 .and_then(|transition| match &transition.data {
@@ -198,6 +286,13 @@ mod tests {
         assert_eq!(ui.planning_s, None);
         assert_eq!(ui.executing_s, None);
         assert_eq!(ui.completed_s, Some(1.0));
+        assert_eq!(
+            ui.custom_attributes,
+            [
+                DynamicAttribute::string("success", "false"),
+                DynamicAttribute::u64("attempt_count", 0),
+            ]
+        );
     }
 
     #[test]
@@ -241,6 +336,7 @@ mod tests {
         ));
         let attempt = QueryAttempt::try_from_builder(attempt).unwrap();
         assert_eq!(attempt.execution_number(), None);
+        query.include_attempt(&attempt);
 
         for (worker, plan, execute) in [(3, 4, 5), (4, 3, 6)] {
             let id = Uuid::from_u128(worker + 10);
@@ -266,7 +362,7 @@ mod tests {
             ));
             let mut worker = WorkerQuery::try_from_builder(builder).unwrap();
             worker.bind_query_attempt(&attempt);
-            query.include_worker_timing(&worker);
+            query.include_worker_query(&attempt, &worker, None);
         }
 
         assert_eq!(query.running_timestamp(), Some(2 * SECOND));

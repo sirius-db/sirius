@@ -63,10 +63,8 @@ class telemetry_context {
     quent::Handle<quent::ThreadGroup> executor_threads;
   };
 
-  /// Takes ownership of an already-created Quent context. Building it is the
-  /// caller's job: `quent::create_context` is what installs the process-global
-  /// NVTX injection hook, and Quent drops every event dispatched before that hook
-  /// exists, so the caller must create it before anything else emits NVTX.
+  /// Takes ownership of a Quent context. Call make_quent_context() before
+  /// topology discovery to capture its NVTX events.
   ///
   /// GPU memory spaces declare resource groups and thread buckets under the worker.
   [[nodiscard]] static std::shared_ptr<const telemetry_context> create(
@@ -91,18 +89,22 @@ class telemetry_context {
   /// nullopt falls back to the default session-scoped group. Thread-safe.
   [[nodiscard]] const quent::query_group::QueryGroupId query_group_id_for(
     const std::optional<std::string>& session_label) const;
-  /// The `gpu-N` device group for `device_id`; falls back to the engine group
-  /// (with a warning) when the device was not declared at creation time.
+  /// Undeclared devices share the worker's `gpu-fallback` group.
   [[nodiscard]] const gpu_device_telemtry_handles& gpu_device_telemetry_handles(
     int device_id) const;
 
   /// Group for threads serving more than one GPU.
   [[nodiscard]] quent::thread_group::ThreadGroupId shared_group_id() const
-  { return shared_thread_group_handle_.id(); }
+  {
+    return shared_thread_group_handle_.id();
+  }
   [[nodiscard]] const quent::Context& context() const { return context_; }
   [[nodiscard]] const std::shared_ptr<const memory_context>& get_memory_context() const
-  { return memory_context_; }
+  {
+    return memory_context_;
+  }
 
+  /// Bind before the first query. The worker keeps its first Engine for its lifetime.
   void bind_engine(quent::engine::EngineId gateway_engine_id, std::string const& worker_tag) const;
 
  private:

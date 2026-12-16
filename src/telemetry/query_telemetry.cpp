@@ -105,7 +105,9 @@ quent::query_attempt::QueryAttemptId query_telemetry::attempt_id() const
 }
 
 quent::worker_query::WorkerQueryId query_telemetry::worker_query_id() const
-{ return worker_query_handle_.id(); }
+{
+  return worker_query_handle_.id();
+}
 
 query_telemetry::query_telemetry(const telemetry_context& context, query_info info)
   : query_info_(std::move(info)),

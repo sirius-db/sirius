@@ -130,8 +130,7 @@ class coordinator::record {
 /// are read.
 class coordinator::accepted final : public statement, private chunk_sink {
  public:
-  accepted(coordinator& owner, query q)
-    : owner_(owner), q_(std::move(q)), shown_(owner, q_)
+  accepted(coordinator& owner, query q) : owner_(owner), q_(std::move(q)), shown_(owner, q_)
   {
     q_.coordinated = true;
   }

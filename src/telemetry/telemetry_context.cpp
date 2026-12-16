@@ -90,9 +90,7 @@ telemetry_context::telemetry_context(quent::Context&& context,
     worker_handle_(context_.worker_observer()->handle()),
     shared_thread_group_handle_(context_.thread_group_observer()->handle())
 {
-  // Per-GPU device groups plus per-thread-type buckets underneath, so the
-  // viewer renders threads as an engine -> gpu-N -> thread-type tree instead
-  // of a flat sibling list. Threads with no single GPU go under `shared`.
+  // Group each worker's threads by GPU and role. Shared threads belong to the worker.
   auto gpu_device_observer   = context_.gpu_device_observer();
   auto thread_group_observer = context_.thread_group_observer();
 
@@ -165,15 +163,14 @@ const quent::query_group::QueryGroupId telemetry_context::query_group_id_for(
   }
   return it->second;
 }
+
 const telemetry_context::gpu_device_telemtry_handles&
 telemetry_context::gpu_device_telemetry_handles(int device_id) const
 {
   if (const auto it = gpu_group_ids_.find(device_id); it != gpu_group_ids_.end()) {
     return it->second;
   }
-  SIRIUS_LOG_WARN(
-    "Telemetry: no device group declared for GPU {}; falling back to fallback GPU device group",
-    device_id);
+  SIRIUS_LOG_WARN("Telemetry: GPU {} was not declared. Using gpu-fallback.", device_id);
   return fallback_gpu_device_telemtry_handles();
 }
 
@@ -211,8 +208,7 @@ telemetry_context::fallback_gpu_device_telemtry_handles() const
 const quent::engine::EngineId telemetry_context::engine_id() const
 {
   std::call_once(engine_flag_, [this] {
-    // no engine has been bound yet (no bind_engine call from gateway):
-    // declare a local engine
+    // A query arriving before gateway binding creates a local Engine.
     auto engine_handle = context_.engine_observer()->handle();
     engine_handle.init({.label = engine_name_});
     auto engine_id = engine_handle.id();
@@ -224,9 +220,8 @@ const quent::engine::EngineId telemetry_context::engine_id() const
 
     if (this->binding_ == engine_binding::gateway) {
       SIRIUS_LOG_WARN(
-        "This worker was supposed to be bound to a gateway, a but query arrived before that "
-        "binding happened. Declaring and using a local engine now (id={:016x}{:016x}). Subsequent "
-        "bind calls will be ignored.",
+        "Query arrived before gateway binding. This worker will keep its local Engine "
+        "(id={:016x}{:016x}) until restart.",
         engine_id.raw().high_bits,
         engine_id.raw().low_bits);
     }
@@ -276,7 +271,7 @@ void telemetry_context::bind_engine(quent::engine::EngineId gateway_engine_id,
   if (engine_id() != gateway_engine_id) {
     auto engine_id = this->engine_id().raw();
     SIRIUS_LOG_WARN(
-      "An engine(id={:016x}{:016x}) has already been bound to this worker, skipping rebinding.",
+      "Worker already bound to Engine {:016x}{:016x}. Restart the worker to change engines.",
       engine_id.high_bits,
       engine_id.low_bits);
   }

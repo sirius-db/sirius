@@ -900,10 +900,7 @@ impl SiriusModelBuilder {
                     continue;
                 }
             };
-            if !attempt
-                .query_id()
-                .is_some_and(|id| queries.contains_key(&id))
-            {
+            let Some(query) = attempt.query_id().and_then(|id| queries.get_mut(&id)) else {
                 tracing::warn!(
                     %attempt_id, query_id = ?attempt.query_id(),
                     attempt_number = ?attempt.attempt_number(),
@@ -912,7 +909,8 @@ impl SiriusModelBuilder {
                     "skipping attempt without a valid query"
                 );
                 continue;
-            }
+            };
+            query.include_attempt(&attempt);
             query_attempts.insert(attempt_id, attempt);
         }
 
@@ -936,7 +934,11 @@ impl SiriusModelBuilder {
                 .query_id()
                 .and_then(|id| queries.get_mut(&id))
                 .expect("retained attempts have a valid query");
-            query.include_worker_timing(&worker_query);
+            let name = worker_query
+                .worker_id()
+                .and_then(|id| self.workers.get(&id))
+                .and_then(|worker| worker.data().instance_name.as_deref());
+            query.include_worker_query(attempt, &worker_query, name);
             worker_queries.insert(worker_query_id, worker_query);
         }
 

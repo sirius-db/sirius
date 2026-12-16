@@ -45,7 +45,8 @@ struct query {
   void begin_attempt() { telemetry.begin_attempt(number, ++attempts_); }
   [[nodiscard]] std::uint32_t attempts() const noexcept { return attempts_; }
 
-  /// K, the same on each worker; 0 until the query runs.
+  /// Gateway-wide execution number K. All workers share it for one attempt.
+  /// Each retry gets a new K. Zero until the first attempt.
   std::uint64_t number = 0;
   std::string sql;
   query_telemetry telemetry;

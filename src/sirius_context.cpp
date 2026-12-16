@@ -546,7 +546,9 @@ SiriusContext::internal_connection& SiriusContext::internal_connection::operator
 SiriusContext::internal_connection::~internal_connection() noexcept = default;
 
 unique_ptr<QueryResult> SiriusContext::internal_connection::Query(const string& sql)
-{ return impl_->connection.Query(impl_->parse(sql)); }
+{
+  return impl_->connection.Query(impl_->parse(sql));
+}
 
 unique_ptr<QueryResult> SiriusContext::internal_connection::Submit(const string& sql)
 {
@@ -1101,7 +1103,9 @@ void SiriusContext::restore_cudf_pinned_memory_resource() noexcept
 }
 
 void SiriusContext::initialize(const sirius::config::user_config& config)
-{ initialize(sirius::parsed_sirius_config::from_user_config(config)); }
+{
+  initialize(sirius::parsed_sirius_config::from_user_config(config));
+}
 
 void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
 {
@@ -1207,8 +1211,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // manager so an index build can reserve its GPU footprint through Sirius.
   cuvs_index_cache_ = std::make_unique<sirius::vss::cuvs_index_cache>(*memory_manager_);
 
-  // Declare one telemetry device group per GPU so thread/queue telemetry can
-  // nest under its device instead of piling up flat under the engine.
+  // Group threads and queues under their worker's GPU in Quent.
   telemetry_context_ =
     sirius::telemetry::telemetry_context::create(std::move(quent_context),
                                                  config_.get_telemetry_config(),
@@ -1538,7 +1541,9 @@ void SiriusContext::shutdown_exchange()
 
 void SiriusContext::set_exchange_service_for_testing(
   std::shared_ptr<sirius::exchange::exchange_service> service)
-{ distributed_session_for_use().set_service_for_testing(std::move(service)); }
+{
+  distributed_session_for_use().set_service_for_testing(std::move(service));
+}
 
 namespace {
 
@@ -1877,7 +1882,9 @@ const sirius::vss::cuvs_index_cache& SiriusContext::get_cuvs_index_cache() const
 
 sirius::exec::query_admission::permit SiriusContext::acquire_pinned_update_guard(
   ClientContext& context)
-{ return acquire_query_lifecycle_slot(&context, sirius::exec::query_admission::access::writer); }
+{
+  return acquire_query_lifecycle_slot(&context, sirius::exec::query_admission::access::writer);
+}
 
 std::shared_ptr<const sirius::telemetry::telemetry_context> SiriusContext::get_telemetry_context()
   const
@@ -2087,7 +2094,9 @@ std::shared_ptr<sirius::pipeline::completion_handler> SiriusContext::window_comp
 }
 
 void SiriusContext::record_late_failure(sirius::transparent::late_failure_cause cause) noexcept
-{ late_failures_[static_cast<size_t>(cause)].fetch_add(1, std::memory_order_relaxed); }
+{
+  late_failures_[static_cast<size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
+}
 void SiriusContext::record_late_replay(sirius::transparent::late_failure_cause cause,
                                        bool read_only) noexcept
 {
@@ -2096,7 +2105,9 @@ void SiriusContext::record_late_replay(sirius::transparent::late_failure_cause c
 }
 void SiriusContext::record_late_refusal(
   sirius::transparent::late_failure_condition condition) noexcept
-{ late_failure_no_replay_[static_cast<size_t>(condition)].fetch_add(1, std::memory_order_relaxed); }
+{
+  late_failure_no_replay_[static_cast<size_t>(condition)].fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_scan_certification(sirius::op::scan::eligibility_certificate const& cert)
 {
@@ -2163,28 +2174,44 @@ void SiriusContext::record_transparent_decline(sirius::transparent::decline_reas
 }
 
 void SiriusContext::record_transparent_fallback_replan() noexcept
-{ transparent_fallback_replan_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_fallback_replan_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_rebind_success() noexcept
-{ transparent_rebind_success_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_rebind_success_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_fallback() noexcept
-{ transparent_fallback_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_fallback_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_execution() noexcept
-{ transparent_execution_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_execution_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_runtime_fallback() noexcept
-{ transparent_runtime_fallback_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_runtime_fallback_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_exists_minmax_rewrites(uint64_t count) noexcept
-{ exists_minmax_rewrite_count_.fetch_add(count, std::memory_order_relaxed); }
+{
+  exists_minmax_rewrite_count_.fetch_add(count, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_partial_aggregate_pushdowns(uint64_t count) noexcept
-{ partial_aggregate_pushdown_count_.fetch_add(count, std::memory_order_relaxed); }
+{
+  partial_aggregate_pushdown_count_.fetch_add(count, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_equal_join_shares(uint64_t count) noexcept
-{ equal_join_share_count_.fetch_add(count, std::memory_order_relaxed); }
+{
+  equal_join_share_count_.fetch_add(count, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_subquery_aggregate_reuses(uint64_t count) noexcept
 {
@@ -2192,22 +2219,34 @@ void SiriusContext::record_subquery_aggregate_reuses(uint64_t count) noexcept
 }
 
 void SiriusContext::record_transparent_certificate_incomplete() noexcept
-{ transparent_certificate_incomplete_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_certificate_incomplete_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_certificate_mismatch() noexcept
-{ transparent_certificate_mismatch_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_certificate_mismatch_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_read_view_mismatch() noexcept
-{ transparent_read_view_mismatch_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_read_view_mismatch_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_transparent_execution_rebuild() noexcept
-{ transparent_execution_rebuild_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  transparent_execution_rebuild_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_checkpoint_revalidation_failure() noexcept
-{ checkpoint_revalidation_failure_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  checkpoint_revalidation_failure_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 void SiriusContext::record_lease_held_at_replay() noexcept
-{ lease_held_at_replay_count_.fetch_add(1, std::memory_order_relaxed); }
+{
+  lease_held_at_replay_count_.fetch_add(1, std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -2844,15 +2883,21 @@ void SiriusContextExtensionCallback::OnConnectionClosed(ClientContext& context)
 }
 
 void SiriusContextExtensionCallback::OnExtensionLoaded(DatabaseInstance& db, const string& name)
-{ SIRIUS_LOG_INFO("Extension loaded: {}", name); }
+{
+  SIRIUS_LOG_INFO("Extension loaded: {}", name);
+}
 
 void SiriusContextExtensionCallback::OnBeginExtensionLoad(DatabaseInstance& db, const string& name)
-{ SIRIUS_LOG_INFO("Beginning to load extension: {}", name); }
+{
+  SIRIUS_LOG_INFO("Beginning to load extension: {}", name);
+}
 
 void SiriusContextExtensionCallback::OnExtensionLoadFail(DatabaseInstance& db,
                                                          const string& name,
                                                          const ErrorData& error)
-{ SIRIUS_LOG_ERROR("Failed to load extension: {}. Error: {}", name, error.RawMessage()); }
+{
+  SIRIUS_LOG_ERROR("Failed to load extension: {}. Error: {}", name, error.RawMessage());
+}
 
 void SiriusContextExtensionCallback::read_config_file_if_exists()
 {

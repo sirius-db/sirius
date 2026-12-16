@@ -69,8 +69,7 @@ TEST_CASE("parse_uuid recovers a Quent UUID sent through DuckDB", "[telemetry][u
     auto const stored =
       query_value(con, "SELECT '" + text + "'::UUID").GetValueUnsafe<duckdb::hugeint_t>();
 
-    CHECK((static_cast<std::uint64_t>(stored.upper) ^ DUCKDB_UUID_FLIPPED_BIT) ==
-          minted.high_bits);
+    CHECK((static_cast<std::uint64_t>(stored.upper) ^ DUCKDB_UUID_FLIPPED_BIT) == minted.high_bits);
     CHECK(stored.lower == minted.low_bits);
   }
 }
