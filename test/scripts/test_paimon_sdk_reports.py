@@ -116,6 +116,8 @@ if mode == "empty":
     names = []
 if mode == "omit":
     names = names[1:] + ["unrelated replacement"]
+if mode.startswith("arrow-replace-") and tag == "[arrow_driver]":
+    names[int(mode[-1])] = "unrelated replacement"
 if mode == "arrow-short" and tag == "[arrow_driver]":
     names = names[:-1]
 if mode == "missing" and not listing:
@@ -179,6 +181,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
+                if mode.startswith("arrow-replace-"):
+                    self.assertIn(
+                        "required Catch2 cases were not discovered", result.stderr
+                    )
                 self.assertFalse((root / "summary").exists())
                 self.assertNotIn("arrow: 44 cases passed", result.stdout)
 
@@ -193,6 +199,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "discovery-exit",
             "arrow-exit",
             "arrow-short",
+            "arrow-replace-0",
+            "arrow-replace-1",
             "tag-wrong",
             "tag-missing",
             "tag-run",
