@@ -1857,3 +1857,113 @@ TEST_CASE("sirius_physical_concat counts compressed batches at their decoded siz
   REQUIRE(hint.has_value());
   CHECK(hint->hint == TaskCreationHint::READY);
 }
+
+TEST_CASE("CONCAT that may split claims a complete partition above the row-count limit",
+          "[physical_concat]")
+{
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_concat concat(types, 0, true);
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(3)));
+  concat.allow_build_split([] {},
+                           static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()));
+  cucascade::shared_data_repository repo;
+  // Metadata-only payloads: the claim must not execute them.
+  std::vector<std::shared_ptr<data_batch>> batches{
+    make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max()),
+    make_host_metadata_batch(1)};
+  attach_concat_port(concat, repo);
+  for (auto const& batch : batches) {
+    repo.add_data_batch(batch, 2);
+  }
+  auto input = concat.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  CHECK(repo.total_size() == 0);
+  CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches() == batches);
+  CHECK_THROWS_AS(concat.allow_build_split([] {}, 1), std::logic_error);
+}
+
+TEST_CASE("CONCAT that may split packs a partition into row-bounded batches", "[physical_concat]")
+{
+  auto* space = get_shared_mem_space();
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_concat concat(types, 0, true);
+  concat.operator_id = 0;  // Its split is logged by id.
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  sirius_physical_concat downstream(types, 0, false);
+  cucascade::shared_data_repository downstream_repo;
+  attach_concat_port(downstream, downstream_repo);
+  concat.add_next_port_after_sink({&downstream, "input"});
+  int splits                      = 0;
+  std::size_t delivered_at_notice = 0;
+  concat.allow_build_split(
+    [&] {
+      ++splits;
+      delivered_at_notice = downstream_repo.total_size();
+    },
+    5);
+
+  // 3 + 2 rows fill a batch; 7 rows exceed the bound alone and stay whole; 1 row is left.
+  std::vector<std::shared_ptr<data_batch>> batches;
+  for (auto const& values :
+       std::vector<std::vector<int32_t>>{{1, 2, 3}, {4, 5}, {6, 7, 8, 9, 10, 11, 12}, {13}}) {
+    batches.push_back(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+  }
+  auto const whole_batch = batches[2];
+  cucascade::shared_data_repository repo;
+  auto input = claim_concat_input(concat, repo, batches, 0);
+  input->prepare_for_processing(space, default_stream());
+  auto output         = concat.execute(*input, default_stream());
+  auto const& outputs = dynamic_cast<partitioned_operator_data const&>(*output).get_data_batches();
+  REQUIRE(outputs.size() == 3);
+  std::vector<std::vector<int32_t>> rows;
+  for (auto const& batch : outputs) {
+    auto const ro = batch->to_read_only();
+    rows.push_back(copy_column_to_host<int32_t>(sirius::get_cudf_table_view(ro).column(0)));
+  }
+  CHECK(rows == std::vector<std::vector<int32_t>>{{1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11, 12}, {13}});
+  CHECK(outputs[1] == whole_batch);
+
+  // The consumer is told before the first batch of the split partition reaches it.
+  concat.sink(*output, default_stream());
+  CHECK(splits == 1);
+  CHECK(delivered_at_notice == 0);
+  CHECK(downstream_repo.total_size() == 3);
+  // A partition that leaves as one batch is no split.
+  concat.sink(unpinned_partition({make_int32_batch(*space, 2)}, 0), default_stream());
+  CHECK(splits == 1);
+}
+
+TEST_CASE("CONCAT that may split forwards batches at the row-count limit unread",
+          "[physical_concat]")
+{
+  auto* space = get_shared_mem_space();
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_concat concat(types, 0, true);
+  concat.operator_id = 0;  // Its split is logged by id.
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  concat.allow_build_split([] {},
+                           static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()));
+  auto owner         = make_int32_batch(*space, 1);
+  auto const ro      = owner->to_read_only();
+  auto const pointer = sirius::get_cudf_table_view(ro).column(0).data<int32_t>();
+  cudf::column_view column(cudf::data_type{cudf::type_id::INT32},
+                           std::numeric_limits<cudf::size_type>::max(),
+                           pointer,
+                           nullptr,
+                           0);
+  auto repr = std::make_unique<cucascade::gpu_table_representation>(
+    cudf::table_view{{column}}, owner, sizeof(int32_t), *space, default_stream());
+  auto large = data_batch::make(sirius::get_next_batch_id(), std::move(repr));
+  auto small = make_int32_batch(*space, 1);
+  // The synthetic large view must never be read: a split this size forwards each batch alone.
+  auto input  = unpinned_partition({large, small}, 0);
+  auto output = concat.execute(input, default_stream());
+  CHECK(dynamic_cast<partitioned_operator_data&>(*output).get_data_batches() ==
+        std::vector<std::shared_ptr<data_batch>>{large, small});
+}
