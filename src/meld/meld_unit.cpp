@@ -832,6 +832,10 @@ std::unique_ptr<op::operator_data> meld_unit::execute(
                                pair.size());
     }
     auto* space = pair[0].get_memory_space();
+    // A batch with no data has no space, and an inner join of it answers no rows.
+    if (!space || !pair[1].get_memory_space()) {
+      return std::make_unique<op::pipelineable_operator_data>(answers);
+    }
     answers.push_back(make_data_batch(
       run(gpu_view_of(pair[0]), gpu_view_of(pair[1]), stream, space->get_default_allocator()),
       *space,
@@ -863,6 +867,8 @@ std::unique_ptr<op::operator_data> meld_unit::probe(
 {
   auto* space = probe.get_memory_space();
   std::vector<std::shared_ptr<cucascade::data_batch>> answers;
+  // A probe batch with no data has no space, and an inner join of it answers no rows.
+  if (!space) { return std::make_unique<op::pipelineable_operator_data>(answers); }
   answers.push_back(make_data_batch(
     run(gpu_view_of(probe), gpu_view_of(build), table, stream, space->get_default_allocator()),
     *space,
