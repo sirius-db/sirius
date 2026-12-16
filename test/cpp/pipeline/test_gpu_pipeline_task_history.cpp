@@ -1152,9 +1152,11 @@ TEST_CASE("gpu_pipeline_task runs an operator over a host batch left in its tier
   }
   rmm::cuda_stream stream, stream_data_init;
   auto input_batch = f.create_host_data_batch(kNumRows, stream_data_init);
+  // Output checks take a read lock while the task still holds the input lock.
+  auto output_batch = f.create_host_data_batch(kNumRows, stream_data_init);
 
-  for (bool forward_input : {false, true}) {
-    INFO("operator forwards its input: " << forward_input);
+  for (bool emit_host_output : {false, true}) {
+    INFO("operator emits a host batch: " << emit_host_output);
     auto ctx = create_pipeline_context();
     std::optional<std::size_t> rows_seen;
     ctx.stub_op->on_execute = [&](const sirius::op::operator_data& input, ::cuda::stream_ref) {
@@ -1165,7 +1167,7 @@ TEST_CASE("gpu_pipeline_task runs an operator over a host batch left in its tier
       CHECK(batches[0].get_current_tier() == cucascade::memory::Tier::HOST);
       rows_seen = sirius::representation_num_rows(batches[0].get_data());
       std::vector<std::shared_ptr<cucascade::data_batch>> output;
-      if (forward_input) { output = pipelineable.get_data_batches(); }
+      if (emit_host_output) { output.push_back(output_batch); }
       return std::make_unique<sirius::op::pipelineable_operator_data>(std::move(output));
     };
     auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
