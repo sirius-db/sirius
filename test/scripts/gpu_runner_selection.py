@@ -161,6 +161,28 @@ class RunnerSelection(unittest.TestCase):
                 )
                 self.assertIn(f"Sirius SQL test error: skipped part of {case}", output)
 
+    def test_second_sigint_during_cancel_returns(self):
+        # The second Ctrl-C arrives while cancel() holds the launcher's lock.
+        code = """
+import os, signal, sys
+sys.path.insert(0, "scripts")
+from run_unit_tests import Launcher
+launcher = Launcher()
+launcher.cancel_on_sigint()
+proc = launcher.popen(["sleep", "30"])
+terminate = proc.terminate
+def terminate_after_a_second_sigint():
+    os.kill(os.getpid(), signal.SIGINT)
+    terminate()
+proc.terminate = terminate_after_a_second_sigint
+os.kill(os.getpid(), signal.SIGINT)
+proc.wait()
+"""
+        done = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, timeout=30
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_valid_options_and_input_file(self):
         cases = self.logs / "cases.txt"
         cases.write_text(CTE + "\n")

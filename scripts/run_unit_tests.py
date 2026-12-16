@@ -138,6 +138,10 @@ class Launcher:
         interrupted = threading.Event()
 
         def handler(signum, frame) -> None:
+            # A second Ctrl-C can arrive while cancel() holds its lock, which is not
+            # reentrant.
+            if interrupted.is_set():
+                return
             interrupted.set()
             self.cancel()
 
