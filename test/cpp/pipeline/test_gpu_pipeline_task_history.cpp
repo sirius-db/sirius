@@ -27,6 +27,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/pipeline_memory_history.hpp"
@@ -694,6 +695,56 @@ TEST_CASE("pipeline memory history clamps extrapolated estimates",
     REQUIRE(estimate.has_value());
     CHECK(*estimate == max_size);
   }
+}
+
+TEST_CASE("WINDOW cold-start sizing counts resident and spilled rows",
+          "[gpu_pipeline_task][history][estimation][window]")
+{
+  pipeline_task_history_fixture fixture;
+  if (!fixture.setup()) { SKIP("Requires GPU 0"); }
+  auto stream                     = fixture.gpu_space->acquire_stream();
+  constexpr std::size_t gpu_rows  = 128;
+  constexpr std::size_t host_rows = 64;
+
+  using namespace sirius::op;
+  auto const bigint = sirius::logical_type::make(sirius::type_id::BIGINT);
+  auto const i64    = cudf::data_type{cudf::type_id::INT64};
+  window_order const order{{0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
+  window_frame const frame{frame_unit::rows, frame_unbounded{}, frame_current_row{}};
+  auto const plan =
+    plan_framed_window({i64}, {}, order, {{sirius::aggregate_id::count_star, 0, frame}});
+  sirius_physical_window window(
+    {bigint, bigint}, {bigint}, 1, plan, gpu_rows + host_rows, framed_cut_mode::full_key);
+  auto pipe = std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr});
+  pipe->set_pipeline_id(42);
+  sirius::pipeline::sirius_pipeline_build_state build_state;
+  build_state.set_pipeline_source(*pipe, window);
+  build_state.add_pipeline_operator(*pipe, window);
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    pipe, sirius::test::make_test_telemetry_context());
+
+  auto gpu   = fixture.create_gpu_data_batch(gpu_rows, stream);
+  auto host  = fixture.create_host_data_batch(host_rows, stream);
+  auto input = std::make_unique<pipelineable_operator_data>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{gpu, host});
+  sirius::pipeline::gpu_pipeline_task task(
+    1,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input)),
+    global_state);
+  auto const cold = task.get_estimated_reservation_size_info(fixture.gpu_space);
+  CHECK_FALSE(cold.had_history);
+  CHECK(cold.peak_memory_estimate == window.no_history_peak_memory_estimate(
+                                       {.bytes = cold.input_basis, .rows = gpu_rows + host_rows}));
+  CHECK(cold.peak_memory_estimate <
+        window.no_history_peak_memory_estimate({.bytes = cold.input_basis}));
+  CHECK(cold.bytes_to_materialize_input > 0);
+  CHECK(cold.reservation_size == cold.peak_memory_estimate + cold.bytes_to_materialize_input);
+  global_state->get_memory_history().record({cold.input_basis, 4096, cold.input_basis});
+  auto const warm = task.get_estimated_reservation_size_info(fixture.gpu_space);
+  CHECK(warm.had_history);
+  CHECK(warm.peak_memory_estimate == 4096);
 }
 
 TEST_CASE("gpu pipeline reservation estimates saturate instead of wrapping",

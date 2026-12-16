@@ -554,6 +554,8 @@ struct input_stats {
   /// scan_operator_input::conversion_destination_bytes). Zero means unknown; the scan estimate
   /// then keeps its conservative maximum-expansion bound.
   std::size_t conversion_destination_bytes = 0;
+  /// Physical row count from batch metadata, when the source needs it for cold-start sizing.
+  std::optional<std::size_t> rows = std::nullopt;
 };
 
 //! sirius_physical_operator is the base class of the physical operators present in the

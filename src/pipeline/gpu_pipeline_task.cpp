@@ -1038,8 +1038,24 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   }
 
   std::size_t num_batches = 0;
-  if (auto* pd = dynamic_cast<const op::pipelineable_operator_data*>(ls._input_data.get())) {
-    num_batches = pd->get_data_batches().size();
+  std::optional<std::size_t> input_rows;
+  if (auto const* pd = dynamic_cast<op::pipelineable_operator_data const*>(ls._input_data.get())) {
+    num_batches      = pd->get_data_batches().size();
+    auto const* pipe = gs.get_pipeline();
+    if (!task_estimate && !peak_opt && pipe &&
+        pipe->get_source_operator().second == op::SiriusPhysicalOperatorType::WINDOW) {
+      input_rows = 0;
+      // Row metadata is available on the host and disk as well as on the device.
+      for (auto const& batch : pd->get_read_only_batches()) {
+        auto const* data = batch.get_data();
+        auto const rows  = data ? representation_num_rows(*data) : std::nullopt;
+        if (!rows) {
+          input_rows.reset();
+          break;
+        }
+        *input_rows = memory::saturating_add(*input_rows, *rows);
+      }
+    }
   }
   const op::input_stats stats{
     .num_batches                  = num_batches,
@@ -1048,7 +1064,8 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
     .resident                     = input_resident,
     .working_set_bytes            = working_set_bytes,
     .needs_carrier_conversion     = input_needs_scan_carrier_conversion,
-    .conversion_destination_bytes = input_scan_conversion_destination_bytes};
+    .conversion_destination_bytes = input_scan_conversion_destination_bytes,
+    .rows                         = input_rows};
 
   pipeline::reservation_size_info info;
   info.input_basis                = input_basis;
