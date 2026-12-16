@@ -29,15 +29,14 @@
 namespace sirius::op::merge {
 
 /**
- * @brief The largest batch one run has on one GPU, as the batches lay when the task was planned.
+ * @brief What a task converts from other GPUs when it runs on GPU `device_id`.
  *
- * No row-range reader reads across devices, so a task that runs on another GPU converts such a
- * batch whole to its own, whatever its window size.
+ * No row-range reader reads across devices, so a task converts the batches its runs have on
+ * another GPU whole to its own, whatever its window size.
  */
-struct run_gpu_batch {
-  std::size_t run;    ///< index of the run among the task's cursors
-  int device_id;      ///< the GPU the batch is on
-  std::size_t bytes;  ///< its uncompressed size
+struct device_conversion {
+  int device_id;      ///< the GPU the task runs on
+  std::size_t bytes;  ///< bytes of the batches on other GPUs it converts at most
 };
 
 /**
@@ -48,7 +47,7 @@ struct run_gpu_batch {
  * (estimate_task_bytes), not partition-sized, and leave out the window buffers a merger kept
  * from the partition's previous task already holds (set_kept_buffer_runs). They depend on the
  * GPU the task runs on: the batches its runs have on other GPUs are converted whole
- * (set_gpu_batches). Use operator_data::set_preferred_device_id for locality.
+ * (set_cross_device_bytes). Use operator_data::set_preferred_device_id for locality.
  */
 class windowed_merge_input final : public operator_data {
  public:
@@ -63,10 +62,10 @@ class windowed_merge_input final : public operator_data {
    * @param gpu_runs How many of the runs are sliced in place on the GPU and so need no window
    *        buffer, as far as their residency when the task was planned tells. The estimates
    *        still charge the window buffers of one of them (see get_estimated_size_in_bytes()).
-   * @param fallback_bytes Sum, over the runs, of the largest batch of the run that may be
-   *        converted whole to the GPU tier on any device: one that no row-range reader serves,
-   *        or one that could not be read-locked. The batches that are converted only on another
-   *        GPU than their own are given to set_gpu_batches().
+   * @param fallback_bytes Bytes of the batches the task converts whole to the GPU tier on any
+   *        device, at most (merge::estimate_converted_bytes): batches that no row-range reader
+   *        serves or that could not be read-locked. What it converts only because it runs on
+   *        another GPU than a batch's is given to set_cross_device_bytes().
    * @param compressed_runs How many of the runs hold a compressed batch (read through decode
    *        cursors that keep scratch between refills).
    * @param fetch_columns Columns the task fetches. Both estimates use it: 0 leaves the validity
@@ -109,18 +108,17 @@ class windowed_merge_input final : public operator_data {
   /// reserved as a spare. More than one moving in that time is left to the retry (see
   /// shrink_for_retry()).
   ///
-  /// For the device the task was sent to (operator_data::get_preferred_device_id()): the
-  /// batches of set_gpu_batches() on other GPUs are added, see the overload below. Without a
-  /// preferred device every one of them counts as on another GPU.
+  /// For the device the task was sent to (operator_data::get_preferred_device_id()): what it
+  /// converts from other GPUs is added, see the overload below. Without a preferred device the
+  /// task counts as on a GPU that holds none of its batches.
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override;
 
   /// Same as get_estimated_size_in_bytes().
   [[nodiscard]] std::size_t get_estimated_working_set_size_in_bytes() const override;
 
-  /// The estimate of a task that runs on GPU @p device_id. On top of the fallback bytes of the
-  /// constructor, every run adds the largest batch it has on another GPU (set_gpu_batches()):
-  /// the task converts that batch whole, and the window sizes do not bound it. A run is charged
-  /// one such batch, like a run without a reader.
+  /// The estimate of a task that runs on GPU @p device_id: on top of the fallback bytes of the
+  /// constructor, the bytes it converts from other GPUs (set_cross_device_bytes()). The window
+  /// sizes do not bound a conversion.
   [[nodiscard]] std::size_t get_estimated_size_in_bytes(int device_id) const;
 
   /// Same as get_estimated_size_in_bytes(device_id).
@@ -147,10 +145,10 @@ class windowed_merge_input final : public operator_data {
   /// allocate. The estimates charge no window buffer for them. 0 until set.
   void set_kept_buffer_runs(std::size_t runs) noexcept;
 
-  /// The GPU-tier batches of the runs, by device: per run and device, the largest one. A task
-  /// on another device than a batch's converts it whole, so the estimate of that device charges
-  /// it. Shrinking the windows does not lower that charge. Empty until set.
-  void set_gpu_batches(std::vector<run_gpu_batch> batches);
+  /// What the task converts from other GPUs, at most: @p on_device for each GPU that holds a
+  /// batch of its runs, @p elsewhere on any other GPU. Shrinking the windows does not lower
+  /// these. Nothing until set.
+  void set_cross_device_bytes(std::vector<device_conversion> on_device, std::size_t elsewhere);
 
   /// Called, with no argument, each time shrink_for_retry() shrinks the task; the operator that
   /// made the input counts its shrinks through it. May be called from any thread.
@@ -186,8 +184,8 @@ class windowed_merge_input final : public operator_data {
   /// The estimate with @p converted_bytes added to the fallback bytes.
   [[nodiscard]] std::size_t estimate_with(std::size_t converted_bytes) const;
 
-  /// Sum, over the runs, of the largest batch of set_gpu_batches() the run has on another GPU
-  /// than @p device_id; with nullopt, on any GPU.
+  /// What a task on GPU @p device_id converts from other GPUs (set_cross_device_bytes()); with
+  /// nullopt, a task on a GPU that holds none of the batches.
   [[nodiscard]] std::size_t cross_device_bytes(std::optional<int> device_id) const;
 
   std::size_t _partition;
@@ -205,7 +203,8 @@ class windowed_merge_input final : public operator_data {
   std::size_t _string_row_width;
   bool _round_follows_output;
   std::size_t _kept_buffer_runs{0};
-  std::vector<run_gpu_batch> _gpu_batches;
+  std::vector<device_conversion> _cross_device;
+  std::size_t _cross_device_elsewhere{0};
   std::function<void()> _shrink_observer;
   std::function<void()> _recharge_observer;
   cucascade::memory::memory_space* _gpu_memory_space = nullptr;

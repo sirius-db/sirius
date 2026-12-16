@@ -101,19 +101,12 @@ std::size_t windowed_merge_input::estimate_with(std::size_t converted_bytes) con
 
 std::size_t windowed_merge_input::cross_device_bytes(std::optional<int> device_id) const
 {
-  // Per run, the largest batch on another device: a run holds one converted batch at a time.
-  std::vector<std::size_t> largest(_cursors.size(), 0);
-  for (auto const& batch : _gpu_batches) {
-    if (batch.run >= largest.size() || (device_id.has_value() && batch.device_id == *device_id)) {
-      continue;
+  if (device_id.has_value()) {
+    for (auto const& conversion : _cross_device) {
+      if (conversion.device_id == *device_id) { return conversion.bytes; }
     }
-    largest[batch.run] = std::max(largest[batch.run], batch.bytes);
   }
-  std::size_t total = 0;
-  for (auto const bytes : largest) {
-    total = sirius::memory::saturating_add(total, bytes);
-  }
-  return total;
+  return _cross_device_elsewhere;
 }
 
 std::size_t windowed_merge_input::get_estimated_size_in_bytes() const
@@ -177,9 +170,11 @@ void windowed_merge_input::set_kept_buffer_runs(std::size_t runs) noexcept
   _kept_buffer_runs = runs;
 }
 
-void windowed_merge_input::set_gpu_batches(std::vector<run_gpu_batch> batches)
+void windowed_merge_input::set_cross_device_bytes(std::vector<device_conversion> on_device,
+                                                  std::size_t elsewhere)
 {
-  _gpu_batches = std::move(batches);
+  _cross_device           = std::move(on_device);
+  _cross_device_elsewhere = elsewhere;
 }
 
 std::size_t windowed_merge_input::partition() const noexcept { return _partition; }
