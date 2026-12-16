@@ -13,6 +13,7 @@
 #include <duckdb/common/exception.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <exception>
 #include <list>
@@ -194,16 +195,91 @@ sirius_status result_status(const materialized_result& result, sirius_error** er
   return SIRIUS_SUCCESS;
 }
 
+struct stream_state {
+  std::shared_ptr<duckdb::SiriusContext> runtime;
+  std::shared_ptr<materialized_result> result;
+  plan::owner<sirius_schema> schema;
+  sirius_error* error = nullptr;
+
+  ~stream_state()
+  {
+    sirius_error_destroy(error);
+    result->close_reader();
+  }
+};
+
+template <typename T, typename F>
+int read_stream(ArrowArrayStream* stream, T* out, F read) noexcept
+{
+  if (out) *out = {};
+  if (!stream || !stream->release) return EINVAL;
+  auto& state = *static_cast<stream_state*>(stream->private_data);
+  sirius_error_destroy(std::exchange(state.error, nullptr));
+  if (!out) return EINVAL;
+  const auto status = invoke(&state.error, [&] { return read(state); });
+  switch (status) {
+    case SIRIUS_SUCCESS: return 0;
+    case SIRIUS_CANCELLED: return ECANCELED;
+    case SIRIUS_ALLOCATION_FAILURE: return ENOMEM;
+    case SIRIUS_SOURCE_MISMATCH: return EIO;
+    default: return EFAULT;
+  }
+}
+
+int get_schema(ArrowArrayStream* stream, ArrowSchema* out) noexcept
+{
+  return read_stream(stream, out, [&](stream_state& state) {
+    auto schema     = std::make_unique<exported_schema>(*state.schema);
+    out->format     = "+s";
+    out->name       = "result";
+    out->n_children = static_cast<int64_t>(schema->children.size());
+    out->children   = schema->children.data();
+    out->release    = [](ArrowSchema* value) {
+      auto schema =
+        std::unique_ptr<exported_schema>(static_cast<exported_schema*>(value->private_data));
+      for (auto& child : schema->fields) {
+        if (child.release) child.release(&child);
+      }
+      *value = {};
+    };
+    out->private_data = schema.release();
+    return sirius_status{SIRIUS_SUCCESS};
+  });
+}
+
+int get_next(ArrowArrayStream* stream, ArrowArray* out) noexcept
+{
+  return read_stream(stream, out, [&](stream_state& state) {
+    auto& result = *state.result;
+    std::unique_lock lock(result.mutex);
+    result.ready.wait(lock, [&] { return result.retired; });
+    const auto status = result_status(result, &state.error);
+    if (status != SIRIUS_SUCCESS || result.batches.empty()) return status;
+    auto& batch    = result.batches.front();
+    *out           = *batch;
+    batch->release = nullptr;
+    result.batches.pop_front();
+    return sirius_status{SIRIUS_SUCCESS};
+  });
+}
+
+const char* get_last_error(ArrowArrayStream* stream) noexcept
+{
+  if (!stream || !stream->release) return nullptr;
+  const auto* error = static_cast<stream_state*>(stream->private_data)->error;
+  return error ? sirius_error_message(error) : nullptr;
+}
+
+void release_stream(ArrowArrayStream* stream) noexcept
+{
+  if (!stream || !stream->release) return;
+  auto* state = static_cast<stream_state*>(stream->private_data);
+  *stream     = {};
+  delete state;
+}
+
 }  // namespace
 }  // namespace sirius::c_api
-
-struct sirius_batch_reader {
-  std::shared_ptr<duckdb::SiriusContext> runtime;
-  std::shared_ptr<sirius::c_api::materialized_result> result;
-  sirius::c_api::plan::owner<sirius_schema> schema;
-
-  ~sirius_batch_reader() { result->close_reader(); }
-};
 
 struct sirius_execution {
   std::shared_ptr<duckdb::SiriusContext> runtime;
@@ -214,7 +290,7 @@ struct sirius_execution {
 
 sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prepared,
                                                      sirius_execution** out_execution,
-                                                     sirius_batch_reader** out_reader,
+                                                     ArrowArrayStream* out_stream,
                                                      sirius_error** error,
                                                      batch_observer observe,
                                                      host_buffer_allocator allocate) noexcept
@@ -222,7 +298,7 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
   using namespace sirius;
   using namespace sirius::c_api;
   if (out_execution) *out_execution = nullptr;
-  if (out_reader) *out_reader = nullptr;
+  if (out_stream) *out_stream = {};
   return invoke(error, [&] {
     if (!prepared || !*prepared || !out_execution) {
       return fail(
@@ -236,10 +312,10 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
     auto execution               = std::make_unique<sirius_execution>();
     execution->runtime           = plan->engine;
     execution->result            = std::make_shared<materialized_result>();
-    execution->result->accepting = out_reader != nullptr;
-    std::unique_ptr<sirius_batch_reader> reader;
-    if (out_reader) {
-      reader = std::make_unique<sirius_batch_reader>(
+    execution->result->accepting = out_stream != nullptr;
+    std::unique_ptr<stream_state> reader;
+    if (out_stream) {
+      reader = std::make_unique<stream_state>(
         plan->engine, execution->result, plan::acquire(plan->plan->root->schema.get()));
     }
     auto graph = duckdb::make_uniq<host_arrow_sink>(
@@ -270,7 +346,9 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
         }
         state->result->finish();
       });
-    if (out_reader) *out_reader = reader.release();
+    if (out_stream) {
+      *out_stream = {get_schema, get_next, get_last_error, release_stream, reader.release()};
+    }
     *out_execution = execution.release();
     return sirius_status{SIRIUS_SUCCESS};
   });
@@ -278,10 +356,10 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
 
 sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
                                          sirius_execution** out_execution,
-                                         sirius_batch_reader** out_reader,
+                                         ArrowArrayStream* out_stream,
                                          sirius_error** error) noexcept
 {
-  return sirius::c_api::start_observing_batches(prepared, out_execution, out_reader, error, {});
+  return sirius::c_api::start_observing_batches(prepared, out_execution, out_stream, error, {});
 }
 
 sirius_status sirius_execution_wait(sirius_execution** execution,
@@ -305,56 +383,3 @@ sirius_status sirius_execution_wait(sirius_execution** execution,
 }
 
 void sirius_execution_destroy(sirius_execution* execution) noexcept { delete execution; }
-
-sirius_status sirius_batch_reader_get_schema(const sirius_batch_reader* reader,
-                                             ArrowSchema* out,
-                                             sirius_error** error) noexcept
-{
-  using namespace sirius::c_api;
-  if (out) *out = {};
-  return invoke(error, [&] {
-    if (!reader || !out) {
-      return fail(SIRIUS_INVALID_ARGUMENT, "A reader and schema output are required", error);
-    }
-    auto schema     = std::make_unique<exported_schema>(*reader->schema);
-    out->format     = "+s";
-    out->name       = "result";
-    out->n_children = static_cast<int64_t>(schema->children.size());
-    out->children   = schema->children.data();
-    out->release    = [](ArrowSchema* value) {
-      auto schema =
-        std::unique_ptr<exported_schema>(static_cast<exported_schema*>(value->private_data));
-      for (auto& child : schema->fields) {
-        if (child.release) child.release(&child);
-      }
-      *value = {};
-    };
-    out->private_data = schema.release();
-    return sirius_status{SIRIUS_SUCCESS};
-  });
-}
-
-sirius_status sirius_batch_reader_next(sirius_batch_reader* reader,
-                                       ArrowArray* out,
-                                       sirius_error** error) noexcept
-{
-  using namespace sirius::c_api;
-  if (out) *out = {};
-  return invoke(error, [&] {
-    if (!reader || !out) {
-      return fail(SIRIUS_INVALID_ARGUMENT, "A reader and batch output are required", error);
-    }
-    auto& result = *reader->result;
-    std::unique_lock lock(result.mutex);
-    result.ready.wait(lock, [&] { return result.retired; });
-    const auto status = result_status(result, error);
-    if (status != SIRIUS_SUCCESS || result.batches.empty()) return status;
-    auto& batch    = result.batches.front();
-    *out           = *batch;
-    batch->release = nullptr;
-    result.batches.pop_front();
-    return sirius_status{SIRIUS_SUCCESS};
-  });
-}
-
-void sirius_batch_reader_destroy(sirius_batch_reader* reader) noexcept { delete reader; }

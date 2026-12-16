@@ -26,6 +26,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -331,12 +332,14 @@ TEST_CASE("public start and wait reject missing handles", "[public_context][star
 {
   sirius_prepared_plan* prepared = nullptr;
   sirius_execution* execution    = nullptr;
-  auto* reader                   = reinterpret_cast<sirius_batch_reader*>(&prepared);
-  sirius_error* error            = nullptr;
+  ArrowArrayStream reader{};
+  reader.private_data = &prepared;
+  sirius_error* error = nullptr;
   CHECK(sirius_prepared_plan_start(&prepared, &execution, &reader, &error) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(execution == nullptr);
-  CHECK(reader == nullptr);
+  CHECK(reader.private_data == nullptr);
+  CHECK(reader.release == nullptr);
   CHECK(error != nullptr);
   sirius_error_destroy(error);
 
@@ -404,7 +407,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto& reader = started->outputs.front().reader;
 
     ArrowSchema output_schema{};
-    REQUIRE(reader.get_schema(output_schema));
+    REQUIRE(std::as_const(reader).get_schema(output_schema));
     auto release_schema = [](ArrowSchema* schema) {
       if (schema->release) schema->release(schema);
     };
@@ -486,6 +489,31 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     INFO((report ? "" : report.error().message));
     REQUIRE(report);
     CHECK(report->rows == 3);
+  }
+
+  SECTION("transfer the result to an Arrow stream consumer")
+  {
+    auto scan    = prepare(fixture, false);
+    auto started = std::move(scan).start();
+    REQUIRE(started);
+    auto& reader = started->outputs.front().reader;
+    auto stream  = reader.release();
+    REQUIRE(stream.release);
+    std::unique_ptr<ArrowArrayStream, decltype(stream.release)> owner(&stream, stream.release);
+    CHECK_FALSE(reader.next());
+    ArrowSchema schema{};
+    schema.private_data = &stream;
+    CHECK_FALSE(std::as_const(reader).get_schema(schema));
+    CHECK(schema.private_data == nullptr);
+    started->outputs.clear();
+    REQUIRE(std::move(started->execution).wait());
+    ArrowArray array{};
+    REQUIRE(stream.get_next(&stream, &array) == 0);
+    REQUIRE(array.release);
+    owner.reset();
+    CHECK(stream.release == nullptr);
+    CHECK(array.length > 0);
+    array.release(&array);
   }
 
   SECTION("dropping the reader still lets the query finish")

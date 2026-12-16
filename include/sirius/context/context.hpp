@@ -27,7 +27,8 @@ namespace sirius {
  * managed by other Sirius integrations. Callers must ensure engine lifetimes do not
  * overlap. Before creating another engine, destroy the Context and all of its
  * PreparedPlan, Execution, and BatchReader objects that still own their handles,
- * including readers at end of output. Exported RecordBatch objects and Arrow arrays
+ * including readers at end of output. Release any Arrow streams transferred by
+ * BatchReader::release() as well. Exported RecordBatch objects and Arrow arrays
  * own independent host memory.
  * Multiple configurations may exist independently of the active context.
  * Destruction does not reset all process-wide settings: changing
