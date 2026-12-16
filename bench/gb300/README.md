@@ -39,3 +39,21 @@ Additional studies:
 - [Concurrency and ablation figures](analysis-figures/README.md)
 - [Spill figures](spill-figures/README.md)
 - [Parquet, Simpatico and Vortex ingestion comparison](ingest-compare/README.md)
+
+## Matching the SF10k spilling-ablation build
+
+[`reproduce_main13470.sh`](reproduce_main13470.sh) reruns the host-memory sweep
+(SF1000, SF3000, SF10000), then the GPU-memory sweep (SF1000 and SF3000 only),
+then the cold, hot, and host-pinned TPC-H profiles (SF100 through SF10000;
+SF10000 has no complete host-pinned result). The completed SF10000
+proactive-spilling-with-compression GPU-budget points are already saved in
+[`device-spill-ablation/`](device-spill-ablation/), so the campaign does not
+repeat them. It requires the exact Sirius main commit `13470d33` and the
+extension checksum from that study, sets DuckDB's external file cache off,
+checks the performance governor, and saves per-query traces outside the PR.
+It validates all 22 query results at every sweep point before advancing.
+
+Set `RUNTIME_ROOT` to the built Sirius checkout, `PIXI_BIN` to its matching
+Pixi executable, and optionally `RUN_OUTPUT` to a persistent output directory.
+The script can be restarted with the same `RUN_OUTPUT`: the sweep runners skip
+completed queries and the TPC-H replay skips completed profiles.

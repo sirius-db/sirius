@@ -12,6 +12,11 @@ stays on, and max readahead scans stays at 8. No `--profile` override is used.
 Each fresh Sirius process starts with an empty Sirius cache; OS page-cache state
 is not controlled because this sweep measures batch movements, not cold I/O time.
 
+For a separate built Sirius checkout, the Python runner accepts
+`--runtime-root /path/to/built/sirius`. It retains the saved GB300 cold YAML
+from this checkout while loading the benchmark harness, extension, and datasets
+from the runtime checkout.
+
 To reproduce SF1000, SF3000, and SF10000 sequentially from the repository
 root, run:
 

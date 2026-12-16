@@ -15,7 +15,6 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE_CONFIG = ROOT / "bench/gb300/configs/cold.yaml"
-BENCHMARK = ROOT / "test/tpch_performance/performance_test.py"
 TIER = re.compile(r"tier=(GPU|HOST|DISK)")
 GIB = 1024**3
 FIELDS = (
@@ -195,7 +194,7 @@ def write_reports(output, sf, caps, queries):
     temporary.replace(report_dir / "totals.csv")
 
 
-def run_query(sf, cap, query, output, timeout):
+def run_query(sf, cap, query, output, timeout, runtime_root):
     query_dir = output / f"sf{sf}" / f"host{cap}Gi" / f"q{query:02}"
     if query_dir.exists() and any(query_dir.iterdir()):
         query_dir.rename(
@@ -207,11 +206,16 @@ def run_query(sf, cap, query, output, timeout):
     config = query_dir / "config.yaml"
     config.write_text(make_config(cap, trace_dir))
     benchmark_root = query_dir / "benchmark"
+    benchmark = runtime_root / "test/performance/performance_test.py"
+    if not benchmark.is_file():
+        benchmark = runtime_root / "test/tpch_performance/performance_test.py"
+    if not benchmark.is_file():
+        raise FileNotFoundError(f"TPC-H performance harness missing under {runtime_root}")
     command = [
         sys.executable,
-        str(BENCHMARK),
+        str(benchmark),
         "--input",
-        str(ROOT / f"test_datasets/tpch_parquet_sf{sf}"),
+        str(runtime_root / f"test_datasets/tpch_parquet_sf{sf}"),
         "--scale-factor",
         str(sf),
         "--engine",
@@ -248,7 +252,7 @@ def run_query(sf, cap, query, output, timeout):
                     "SIRIUS_PRE_SQL": os.environ.get("SIRIUS_PRE_SQL", "").rstrip("; ")
                     + "; SET enable_external_file_cache = false;",
                 },
-                cwd=ROOT,
+                cwd=runtime_root,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
@@ -316,6 +320,7 @@ def main():
     parser.add_argument("--sf", type=int, required=True)
     parser.add_argument("--caps", default="32,64,128,256,450")
     parser.add_argument("--queries", default=",".join(map(str, range(1, 23))))
+    parser.add_argument("--runtime-root", type=Path, default=ROOT)
     parser.add_argument(
         "--output", type=Path, default=ROOT / "test_datasets/gb300-spill-sweep"
     )
@@ -327,14 +332,16 @@ def main():
     caps = parse_numbers(args.caps)
     queries = parse_numbers(args.queries, maximum=22)
     output = args.output.resolve()
+    runtime_root = args.runtime_root.resolve()
     if args.recount_from_traces:
         recount_from_traces(output, args.sf, caps, queries)
         return
-    dataset = ROOT / f"test_datasets/tpch_parquet_sf{args.sf}"
+    dataset = runtime_root / f"test_datasets/tpch_parquet_sf{args.sf}"
     if not dataset.is_dir():
         parser.error(f"dataset missing: {dataset}")
     if not (
-        ROOT / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
+        runtime_root
+        / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
     ).is_file():
         parser.error("built Sirius extension is missing")
     print(
@@ -369,7 +376,7 @@ def main():
                 f"{datetime.now(timezone.utc).isoformat()} start host={cap}Gi q{query}",
                 flush=True,
             )
-            result = run_query(args.sf, cap, query, output, args.timeout)
+            result = run_query(args.sf, cap, query, output, args.timeout, runtime_root)
             write_reports(output, args.sf, caps, queries)
             print(
                 f"{datetime.now(timezone.utc).isoformat()} done host={cap}Gi q{query} "
