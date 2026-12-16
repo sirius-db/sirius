@@ -26,9 +26,9 @@ The run has five steps:
              are enabled by default; their master controls are SQL settings.
 
 The run stops after a step that fails. Arguments after -- are Catch2 options
-passed to every process. Every process writes its console output (unittest.log)
-and the Sirius logs to its own subdirectory of
-<build-dir>/test/cpp/log.
+passed to every process. Each run prints its new log directory before starting
+tests. Each process writes its console output (unittest.log) and the Sirius
+logs under <build-dir>/test/cpp/log/unit-tests-<id>/<process>/ by default.
 With --failure-summary, each process also writes its Catch2 outcomes to unittest.trs.
 """
 
@@ -39,14 +39,13 @@ import os
 import queue
 import random
 import selectors
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -138,8 +137,8 @@ class Launcher:
     def popen(
         self, *args, prepare: Callable[[], None] | None = None, **kwargs
     ) -> subprocess.Popen | None:
-        # This is the launch decision. If cancellation wins, keep the old
-        # logs. Otherwise finish starting the child and supervise it even
+        # This is the launch decision. If cancellation wins, leave the job
+        # directory absent. Otherwise start and supervise the child even
         # if Ctrl-C arrives in prepare() or Popen().
         if self.interrupted.is_set():
             return None
@@ -274,11 +273,6 @@ def visible_gpus(launcher: Launcher) -> list[str]:
 def run_job(job: Job) -> Result:
     """Run one test process and tee its output to its log directory."""
 
-    def reset_log_dir() -> None:
-        # Only jobs admitted for launch may replace previous logs.
-        shutil.rmtree(job.log_dir, ignore_errors=True)
-        job.log_dir.mkdir(parents=True)
-
     summary = "no Catch2 summary"
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="sirius-unittest-") as tmp:
@@ -288,14 +282,19 @@ def run_job(job: Job) -> Result:
             "SIRIUS_TEST_LOG_DIR": str(job.log_dir),
             "TMPDIR": tmp,
         }
-        proc = _launcher.popen(
-            job.cmd,
-            cwd=REPO_ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            prepare=reset_log_dir,
-        )
+        try:
+            proc = _launcher.popen(
+                job.cmd,
+                cwd=REPO_ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                prepare=job.log_dir.mkdir,
+            )
+        except OSError as error:
+            return Result(
+                job.label, 1, time.monotonic() - started, f"Launch failed: {error}"
+            )
         if proc is None:
             return Result(label=job.label, status=130, seconds=0.0, summary="")
         with _launcher.supervise(proc), open(job.log_dir / "unittest.log", "wb") as log:
@@ -332,7 +331,14 @@ def write_failure_summary(path: Path, log_root: Path, results: list[Result]) -> 
         for result in results:
             log_dir = log_root / result.label
             summary.write(f"\n### {result.label} (exit {result.status})\n\n")
-            summary.write(f"Full console log at `{result.label}/unittest.log`.\n\n")
+            # Paths are relative to the log parent, as in the CI artifact.
+            relative = log_dir.relative_to(log_root.parent)
+            if not (log_dir / "unittest.log").is_file():
+                summary.write(f"{result.summary}\n\n")
+                continue
+            summary.write(f"Full console log at `{relative}/unittest.log`.\n\n")
+            if (log_dir / REPORT_NAME).is_file():
+                summary.write(f"Test results at `{relative}/{REPORT_NAME}`.\n\n")
             failures = failed_test_cases(log_dir / REPORT_NAME)
             if failures:
                 detail = "\n".join(failures)
@@ -381,8 +387,8 @@ def main() -> int:
     parser.add_argument(
         "--log-dir",
         type=Path,
-        help="directory in which each run makes a new folder for the logs of its "
-        "processes (default: the logs replace those in <build-dir>/test/cpp/log)",
+        help="parent for a new unit-tests-<id> directory on each run "
+        "(default: <build-dir>/test/cpp/log)",
     )
     parser.add_argument(
         "--failure-summary",
@@ -399,16 +405,7 @@ def main() -> int:
 
     build_dir = args.build_dir.resolve()
     binary = build_dir / UNITTEST_DIR / "sirius_unittest"
-    if args.log_dir:
-        # Each step empties its own folder first, so a given folder only gets a new one.
-        args.log_dir.mkdir(parents=True, exist_ok=True)
-        log_root = Path(
-            tempfile.mkdtemp(prefix="unit-tests-", dir=args.log_dir)
-        ).resolve()
-    else:
-        log_root = (build_dir / UNITTEST_DIR / "log").resolve()
     gpus = visible_gpus(_launcher)
-    # Before any step empties its log folder.
     if interrupted.is_set():
         print("Interrupted", file=sys.stderr)
         return 130
@@ -421,6 +418,12 @@ def main() -> int:
             with args.failure_summary.open("a", encoding="utf-8") as summary:
                 summary.write(f"## C++ unit test setup failed\n\n{error}\n")
         return 1
+
+    # Keep completed and interrupted runs available even if the next launch fails.
+    log_parent = (args.log_dir or binary.parent / "log").resolve()
+    log_parent.mkdir(parents=True, exist_ok=True)
+    log_root = Path(tempfile.mkdtemp(prefix="unit-tests-", dir=log_parent))
+    print(f"Unit test logs: {log_root}", flush=True)
 
     catch2_args = list(args.catch2_args)
     orders, _ = split_option(catch2_args, "--order")
@@ -446,6 +449,7 @@ def main() -> int:
         print(f"Random order: --rng-seed {seed} for every process", flush=True)
         defaults += ["--rng-seed", seed]
     results: list[Result] = []
+    repetitions: Counter[str] = Counter()
     for step in steps:
         if interrupted.is_set():
             break
@@ -519,6 +523,16 @@ def main() -> int:
                         prefix="[late_mat_fused] ",
                     ),
                 ]
+        # --steps accepts the same step more than once.
+        repetitions[step] += 1
+        if repetitions[step] > 1:
+            suffix = f"-{repetitions[step]}"
+            jobs = [
+                job._replace(
+                    label=job.label + suffix, log_dir=log_root / (job.label + suffix)
+                )
+                for job in jobs
+            ]
         if args.failure_summary:
             jobs = [
                 job._replace(

@@ -31,8 +31,8 @@ pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, do
 `UNITTEST_ARGS` it runs the C++ tests only.
 See [test/README.md](test/README.md) for its options.
 
-Test logs are written to `build/release/test/cpp/log/`, one subdirectory per
-test process.
+The C++ runner prints the new directory for each run under
+`build/release/test/cpp/log/unit-tests-<id>/`, with one subdirectory per process.
 
 ### On-demand SQL fuzzing
 
@@ -110,7 +110,7 @@ When the C++ unit test job fails or times out, the workflow automatically upload
 
 | Artifact | Contents | Retained |
 |---|---|---|
-| `unittest-logs-<run_id>` | Sirius log files from the failing test run | 14 days |
+| `unittest-logs-cuda<version>-<run_id>` | C++ test and host smoke logs | 14 days |
 | `tpch-run-<run_id>` | TPC-H benchmark comparison and validation CSV | 14 days |
 
 ### How to download
@@ -118,7 +118,7 @@ When the C++ unit test job fails or times out, the workflow automatically upload
 1. Open the failed GitHub Actions run
 2. Scroll to the **Artifacts** section at the bottom of the Summary tab
 3. Click the artifact name to download a zip
-4. The unit test log is at `sirius_<YYYY-MM-DD>.log` inside the zip
+4. Open `unit-tests-<id>/<process>/` in the zip. Match the ID to the path in the job log or failure summary. The directory contains `unittest.log`, `unittest.trs` and any `sirius_<YYYY-MM-DD>.log` files the process produced.
 
 ### What to look for in `sirius_<date>.log`
 

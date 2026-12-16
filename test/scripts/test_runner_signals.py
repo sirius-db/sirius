@@ -145,10 +145,14 @@ time.sleep(5)
             timeout=10,
         )
         self.assertEqual(done.returncode, 130, done.stderr)
+        (run,) = root.glob("unit-tests-*")
         self.assertCountEqual(
-            [p.stem for p in root.glob("*.started")], ["shard-0", "shard-1"]
+            [p.stem for p in run.glob("*.started")], ["shard-0", "shard-1"]
         )
-        for i in range(2, 6):
+        self.assertCountEqual(
+            [p.name for p in run.iterdir() if p.is_dir()], ["shard-0", "shard-1"]
+        )
+        for i in range(6):
             for name, data in previous.items():
                 path = root / f"shard-{i}" / name
                 self.assertEqual(path.read_bytes(), data, path)

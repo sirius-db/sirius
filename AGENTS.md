@@ -52,7 +52,7 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"  # by Catch2 tag/
 
 `scripts/run_unit_tests.py` runs the unit tests in parallel shards (6 per GPU, 2 at a time), then the
 `[multi_gpu]` and late-materialization tests. Arguments after `--` go to every Catch2 process.
-Logs go to `build/release/test/cpp/log/<process>/`.
+Each run prints its log directory under `build/release/test/cpp/log/unit-tests-<id>/`, with a subdirectory per process.
 
 **Python API**: the default Pixi environment includes DuckDB's Python package. Load the built
 Sirius extension from Python as shown in [docs/README.md](docs/README.md#python-api).
