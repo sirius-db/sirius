@@ -85,15 +85,22 @@ def signed_inputs(expected_sha):
     root = warehouse.parent
     if warehouse.name != "warehouse":
         raise ValueError("Expected the conformance warehouse")
-    manifest = root / "manifest.json"
-    if digest(manifest) != digest(Path(__file__).with_name("manifest.json")):
+    # The warehouse can be adjacent to this script. Comparing two paths could
+    # compare the same mutable manifest, so pin the reviewed writer inventory.
+    with regular_reader(root / "manifest.json") as stream:
+        raw = stream.read()
+    manifest_sha = hashlib.sha256(raw).hexdigest()
+    if (
+        manifest_sha
+        != "ac14e6dc1c644895647dcaeb05f272f95dc1486bd8f21dfe6f9affe2d147c01a"
+    ):
         raise ValueError("Unexpected signed CPU fixture manifest")
-    validate_inventory(root, json.loads(manifest.read_bytes()))
+    validate_inventory(root, json.loads(raw))
     return {
         "extension": str(provider),
         "extension_sha256": observed,
         "info_sha256": digest(Path(str(provider) + ".info")),
-        "manifest_sha256": digest(manifest),
+        "manifest_sha256": manifest_sha,
     }
 
 

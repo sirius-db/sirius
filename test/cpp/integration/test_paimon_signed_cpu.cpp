@@ -17,7 +17,11 @@ TEST_CASE("Signed Paimon CPU scan delegates the bound snapshot",
   decltype(connection.Query(sql)) result;
   {
     cpu_binding_witness witness(
-      connection, table, extension, delegated, [&](duckdb::ClientContext& context) {
+      connection,
+      table,
+      extension,
+      delegated,
+      [&](duckdb::ClientContext& context, duckdb::PhysicalTableScan const&) {
         REQUIRE(context.GetCurrentQuery() == sql);
       });
     result = connection.Query(sql);

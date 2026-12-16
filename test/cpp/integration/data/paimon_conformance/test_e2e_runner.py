@@ -45,6 +45,7 @@ class E2ERunnerTests(unittest.TestCase):
         env=None,
         selector="[paimon_e2e]",
         discovery=None,
+        runner=RUNNER,
     ):
         self.binary.write_text(
             f"#!{sys.executable}\n"
@@ -73,7 +74,7 @@ class E2ERunnerTests(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
-                str(RUNNER),
+                str(runner),
                 "--binary",
                 str(self.binary),
                 "--sha256",
@@ -162,6 +163,41 @@ class E2ERunnerTests(unittest.TestCase):
                 else:
                     self.assertIn("provider SHA256", report["error"])
                     self.assertEqual(report["process"]["termination"], "not_started")
+
+    def test_signed_cpu_rejects_self_consistent_manifest_drift(self):
+        corpus = self.root / "copy"
+        corpus.mkdir()
+        for name in ("run_e2e.py", "process_anchor.py", "corpus_checks.py"):
+            shutil.copyfile(RUNNER.parent / name, corpus / name)
+        shutil.copytree(RUNNER.parent / "warehouse", corpus / "warehouse")
+        latest = "warehouse/reference.db/append_basic/snapshot/LATEST"
+        (corpus / latest).write_bytes(b"1")
+        manifest = json.loads((RUNNER.parent / "manifest.json").read_bytes())
+        manifest["files"][latest] = hashlib.sha256(b"1").hexdigest()
+        (corpus / "manifest.json").write_text(json.dumps(manifest))
+        extension = self.root / "paimon.duckdb_extension"
+        extension.write_bytes(b"fixture")
+        Path(str(extension) + ".info").write_bytes(b"metadata")
+        report = self.invoke(
+            runner=corpus / "run_e2e.py",
+            selector="[paimon_signed_cpu]",
+            expected=1,
+            extra=(
+                "--group",
+                "signed-cpu",
+                "--provider-sha256",
+                hashlib.sha256(b"fixture").hexdigest(),
+            ),
+            env=dict(
+                os.environ,
+                SIRIUS_DISABLE="1",
+                SIRIUS_PAIMON_TEST_EXTENSION=str(extension),
+                SIRIUS_METADATA_TEST_WAREHOUSE=str(corpus / "warehouse"),
+            ),
+        )
+        self.assertIn("Unexpected signed CPU fixture manifest", report["error"])
+        self.assertEqual(report["process"]["termination"], "not_started")
+        self.assertNotIn("discovery", report)
 
     def test_missing_report_and_truncated_xml_fail(self):
         for xml in (None, "", XML[:-20]):

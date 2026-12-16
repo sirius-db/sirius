@@ -115,10 +115,14 @@ before the run. The Linux amd64 DuckDB v2.0.1 control used extension SHA256
 `79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed`.
 For another release use its independently verified digest.
 
-From the repository root, after configuring the release build with tests enabled:
+Start at the repository root and follow the [source setup](../../../../../docs/README.md#quick-start),
+including submodule initialization. Root configuration requires the CUDA build
+toolchain and cuDF 26.12 or newer. On a Linux builder without a driver, set
+`CONDA_OVERRIDE_CUDA=13` as in the Check workflow. The test itself needs no GPU.
 
 ```bash
-pixi run cmake --build build/release --target sirius_extension_host
+pixi run --locked cmake --preset release
+pixi run --locked cmake --build build/release --target sirius_extension_host
 host=build/release/test/cpp/sirius_extension_host
 corpus=test/cpp/integration/data/paimon_conformance
 export SIRIUS_PAIMON_TEST_EXTENSION="$(realpath "$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension")"
@@ -129,7 +133,9 @@ SIRIUS_DISABLE=1 pixi run --locked python3 "$corpus/run_e2e.py" \
   --output build/paimon-signed-cpu
 ```
 
-Discovery is mandatory. The test loads by name with signature verification on,
+Discovery is mandatory. The launcher pins the writer manifest independently of
+the selected warehouse. Update that digest only after reviewing a regenerated
+corpus. The test loads by name with signature verification on,
 checks the physical scan and callback module, and verifies that the result
 collector uses the original plan. Swapping the observed read columns must fail
 even with unchanged names and rows. Snapshot 2 must yield the four expected
@@ -170,7 +176,8 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
 The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
 and compare its typed rows to the independent append oracle. The same checker
 requires matched GPU execution for the positive and rejects an authenticated
-CPU delegation with no GPU work for the forced-CPU case. Both probe the
+CPU delegation with no GPU work for the forced-CPU case. That case also
+requires Sirius to recognize the physical scan through its connector registry. Both probe the
 original connection after the measured query.
 
 The launcher writes Catch2 XML, process status and child logs in a new attempt

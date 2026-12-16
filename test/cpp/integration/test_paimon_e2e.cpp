@@ -4,6 +4,7 @@
 
 #include <catch.hpp>
 #include <config_loading.hpp>
+#include <planner/connector_registry.hpp>
 #include <unistd.h>
 #include <utils/log_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
@@ -161,10 +162,15 @@ void qualify_append_snapshot(bool gpu,
           result = connection.Query(sql);
         } else {
           cpu_binding_witness witness(
-            connection, table, extension, delegated, [&](duckdb::ClientContext& measured) {
+            connection,
+            table,
+            extension,
+            delegated,
+            [&](duckdb::ClientContext& measured, duckdb::PhysicalTableScan const& scan) {
               REQUIRE(measured.GetCurrentQuery() == sql);
               REQUIRE(state->current_query_ordinal() == ordinal);
               REQUIRE_FALSE(setting(connection, "gpu_execution"));
+              REQUIRE(sirius::planner::lookup_connector(scan, measured));
             });
           result = connection.Query(sql);
         }

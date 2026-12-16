@@ -152,20 +152,20 @@ void check_append_binding(duckdb::BindInfo const& metadata,
 
 class cpu_binding_witness {
  public:
-  cpu_binding_witness(duckdb::Connection& connection,
-                      fs::path const& table,
-                      fs::path const& extension,
-                      bool& delegated,
-                      std::function<void(duckdb::ClientContext&)> check_context)
+  cpu_binding_witness(
+    duckdb::Connection& connection,
+    fs::path const& table,
+    fs::path const& extension,
+    bool& delegated,
+    std::function<void(duckdb::ClientContext&, duckdb::PhysicalTableScan const&)> check_scan)
     : config_(duckdb::ClientConfig::GetConfig(*connection.context))
   {
     REQUIRE_FALSE(config_.get_result_collector);
-    config_.get_result_collector = [&connection, &table, &extension, &delegated, check_context](
+    config_.get_result_collector = [&connection, &table, &extension, &delegated, check_scan](
                                      duckdb::ClientContext& context,
                                      duckdb::PreparedStatementData& data) {
       REQUIRE(&context == connection.context.get());
       REQUIRE_FALSE(delegated);
-      check_context(context);
       REQUIRE(data.physical_plan);
       auto const& root = data.physical_plan->Root();
       unsigned scans   = 0;
@@ -174,6 +174,7 @@ class cpu_binding_witness {
           REQUIRE(++scans == 1);
           auto const& scan = op.Cast<duckdb::PhysicalTableScan>();
           REQUIRE(scan.bind_data);
+          check_scan(context, scan);
           auto from_extension = [&](auto callback) {
             Dl_info module{};
             REQUIRE(callback != nullptr);
