@@ -144,6 +144,23 @@ class RunnerSelection(unittest.TestCase):
         output = self.run_runner("sql", "--", "--test-dir", self.logs, case, status=1)
         self.assertIn(f"Sirius SQL test error: no assertions in {case}", output)
 
+    def test_partly_skipped_file_fails(self):
+        case = "test/sql/gpu/partial_skip.test"
+        path = self.logs / case
+        path.parent.mkdir(parents=True)
+        # The error stops the file, so the wrong expected result below is never checked.
+        path.write_text(
+            "set ignore_error_messages HTTP\n\nstatement ok\nSELECT 1\n\n"
+            "statement ok\nSELECT error('HTTP')\n\nquery I\nSELECT 2\n----\n3\n"
+        )
+        (self.logs / CTE).write_text((ROOT / CTE).read_text())
+        for selection in (case, f"{CTE},{case}"):
+            with self.subTest(selection=selection):
+                output = self.run_runner(
+                    "sql", "--", "--test-dir", self.logs, selection, status=1
+                )
+                self.assertIn(f"Sirius SQL test error: skipped part of {case}", output)
+
     def test_valid_options_and_input_file(self):
         cases = self.logs / "cases.txt"
         cases.write_text(CTE + "\n")

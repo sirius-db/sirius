@@ -53,11 +53,15 @@ struct SelectionListener : Catch::TestEventListenerBase {
     errors += "invalid filter " + spec + "\n";
   }
 
-  // A file whose queries are all skipped on this engine passes with no assertion.
+  // A file whose queries are all skipped on this engine passes with no assertion, and a
+  // file that stops at an error in `set ignore_error_messages` passes with a skipped part.
   void testCaseEnded(Catch::TestCaseStats const& stats) override
   {
     if (stats.totals.assertions.total() == 0) {
       errors += "no assertions in " + stats.testInfo.name + "\n";
+    }
+    if (stats.totals.skippedTests > 0) {
+      errors += "skipped part of " + stats.testInfo.name + "\n";
     }
   }
 
