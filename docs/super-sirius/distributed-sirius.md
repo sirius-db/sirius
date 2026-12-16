@@ -620,6 +620,7 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   order (`pipeline::make_spill_order`) ranks as an input in use. So the downgrade executor
   reaches an ordered gather's waiting batches after the repositories whose consumers still wait
   for a producer, although nothing takes those batches until every sender has ended.
+  [Issue #3106](https://github.com/sirius-db/sirius/issues/3106) tracks this spill order.
 - **Blocking collectives:** a Bloom merge blocks a GPU worker thread until every worker's
   contribution arrives (#2375). `SORT_SAMPLE` no longer does.
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
