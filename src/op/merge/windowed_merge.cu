@@ -102,7 +102,8 @@ const std::vector<cucascade::memory::column_metadata>* column_metadata_of(
 
 /**
  * @brief The window buffer of one run on a non-GPU tier. Lives as long as the merger, so a later
- * run() continues with the rows an earlier one read but did not emit.
+ * run() continues with the rows an earlier one read but did not emit. The reader state lives
+ * for one run() only.
  *
  * The unread rows are rows [start, buffer->size()) of the buffer; row `start` is source row `row`
  * of batch `batch` of the run. Consuming only moves `start`: the tail is copied to the front of
@@ -125,6 +126,14 @@ struct buffered_run {
     return buffer ? buffer->size() - start : 0;
   }
 
+  /// Destroys the reader state, which waits for the reads made with it. The next refill builds
+  /// a new one.
+  void drop_reader() noexcept
+  {
+    reader_state.reset();
+    reader_type.reset();
+  }
+
   /// Forgets the buffered rows and the reader state; keeps the allocation.
   void clear_rows(::cuda::stream_ref stream)
   {
@@ -133,8 +142,7 @@ struct buffered_run {
     low_water      = 1;
     refill_blocked = false;
     view           = cudf::table_view{};
-    reader_state.reset();
-    reader_type.reset();
+    drop_reader();
   }
 
   /// Forgets the buffered rows and frees the buffer.
@@ -686,6 +694,9 @@ struct windowed_merger::impl {
       cursors[i].row    = windows.runs[i].cursor.row;
       buffered[i].batch = cursors[i].batch;
       buffered[i].row   = cursors[i].row;
+      // The rows read so far stay in the window buffer. The reader state does not: it owns a
+      // share of the batch's backing store, which a downgrade between two tasks could not free.
+      buffered[i].drop_reader();
     }
     rollback.committed = true;
     if (stats != nullptr) {
