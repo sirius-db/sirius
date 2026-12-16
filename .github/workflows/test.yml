@@ -66,6 +66,11 @@ jobs:
           environments: ${{ matrix.cuda.pixi-environment }}
           activate-environment: ${{ matrix.cuda.pixi-environment }}
 
+      - name: Test runner cancellation without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/scripts -p 'test_runner_signals.py' -v
+
       - name: Test concurrent benchmark harness without a GPU
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
