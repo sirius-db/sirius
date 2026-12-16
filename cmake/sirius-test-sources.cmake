@@ -1,5 +1,6 @@
 # cmake-format: off
 set(TEST_SOURCES
+    test/cpp/test_exception.cpp
     test/cpp/output/test_parquet_session.cpp
     test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
@@ -55,6 +56,7 @@ set(TEST_SOURCES
     test/cpp/creator/test_task_creator_schedule_validation.cpp
     test/cpp/memory/test_pool_peer_access.cpp
     test/cpp/memory/test_device_transfer.cpp
+    test/cpp/memory/test_held_gpu_state_accounting.cpp
     test/cpp/downgrade/test_downgrade_acquisition_failure.cpp
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
@@ -121,6 +123,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_narrow_integer_arithmetic.cpp
     test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
     test/cpp/expression_evaluator/test_nvrtc_casts.cpp
     test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
@@ -138,6 +141,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
+    test/cpp/helper/test_column_data_buffer.cpp
     test/cpp/helper/test_cudf_utils.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
@@ -166,6 +170,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
+    test/cpp/integration/test_gpu_execution_subquery_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp
@@ -198,6 +203,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
     test/cpp/integration/test_gpu_execution_abs.cpp
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
+    test/cpp/integration/test_gpu_execution_narrow_integer_arithmetic.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
@@ -300,6 +306,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_cross_schedule.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
+    test/cpp/operator/test_hash_join_output_slices.cpp
     test/cpp/operator/window/test_cumulative.cpp
     test/cpp/operator/window/test_framed.cpp
     test/cpp/operator/window/test_ranking.cpp
@@ -309,7 +316,6 @@ set(TEST_SOURCES
     test/cpp/operator/aggregate/test_dictionary_carrier_groupby.cpp
     test/cpp/operator/aggregate/test_gpu_merge_impl.cpp
     test/cpp/operator/aggregate/test_sorted_keys.cpp
-    test/cpp/operator/aggregate/test_group_key_labels.cpp
     test/cpp/operator/aggregate/test_low_cardinality_groupby.cpp
     test/cpp/operator/aggregate/test_physical_grouped_aggregate.cpp
     test/cpp/operator/aggregate/test_physical_grouped_aggregate_count_distinct.cpp
@@ -363,11 +369,14 @@ set(TEST_SOURCES
     test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
+    test/cpp/planner/test_describe_run_plan.cpp
     test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
+    test/cpp/planner/test_subquery_aggregate_reuse.cpp
     test/cpp/planner/test_gpu_admission.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
+    test/cpp/planner/test_bound_parquet_scan.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
@@ -384,6 +393,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_dynamic_filter_target_discovery.cpp
     test/cpp/planner/test_join_expression_key.cpp
     test/cpp/planner/test_plan_aggregate_filter.cpp
+    test/cpp/planner/test_plan_snapshot.cpp
     test/cpp/planner/test_plan_tree_shape.cpp
     test/cpp/planner/test_projection_fold.cpp
     test/cpp/planner/test_set_operation_lowering.cpp

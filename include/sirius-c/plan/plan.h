@@ -59,7 +59,7 @@ enum {
  *
  * A name without a URI scheme is a native-byte local path. A name with a scheme-shaped
  * prefix, such as data:1.parquet, is not a local path; use ./data:1.parquet to identify that
- * literal POSIX filename. Relative paths use the working directory at future preparation time.
+ * literal POSIX filename. Relative paths use the working directory at preparation time.
  * A leading space or quote is part of the name. A name without a leading URI scheme remains a
  * local path even if it looks like an S3 URI, and its escaped path appears in plan
  * descriptions. Only a location accepted as S3 is displayed as `s3://<redacted>`.
@@ -73,12 +73,14 @@ enum {
  * not meet the S3 rules returns `SIRIUS_INVALID_ARGUMENT`; it is not treated as a local path.
  * A diagnostic for an invalid location describes the rule without copying the supplied
  * location into the message. A scan takes no credentials or configuration reference, and
- * construction does not select a store. Future preparation can refuse an S3 location that
- * construction accepts: the current object-store prefix matcher cannot serve a key containing
- * `%`, an empty segment, a `.` or `..` segment, or a trailing slash.
+ * construction does not select a store. Preparation currently refuses S3 sources. Once it
+ * supports them, it can still refuse an S3 location that construction accepts: the current
+ * object-store prefix matcher cannot serve a key containing `%`, an empty segment, a `.` or
+ * `..` segment, or a trailing slash.
  *
- * No source is opened or schema inferred; preparation must bind the source
- * and check its schema and engine support. schema and out_node must not be NULL.
+ * Construction opens no source and infers no schema. Preparation binds the source
+ * and checks engine support. The file schema is checked at open and optionally
+ * during preparation. schema and out_node must not be NULL.
  * @code{.c}
  * sirius_plan_node *scan = NULL;
  * sirius_status status = sirius_plan_scan_parquet("data.parquet", 12, schema, &scan, NULL);
@@ -192,6 +194,23 @@ SIRIUS_EXPORT sirius_schema* sirius_plan_node_schema(const sirius_plan_node* nod
 SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
                                                   sirius_plan** out_plan,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Translate a serialized Substrait protobuf into an owned immutable plan using the public
+ * builder. No source is opened and no GPU or engine context is required. The bytes are
+ * borrowed only for this call. Supported relations and types are limited by the consumer;
+ * malformed or unsupported plans return SIRIUS_INVALID_ARGUMENT.
+ *
+ * out must not be NULL and is cleared before work. data may be NULL only when size is zero.
+ * Encoded input is limited to 16 MiB. Decoder allocations have no separate budget, and
+ * exhaustion during decoding can abort the process. On success, release *out with
+ * sirius_plan_release. On failure, *out is NULL and the common diagnostic rules apply.
+ * Native allocation failures preserve SIRIUS_ALLOCATION_FAILURE; unexpected failures,
+ * including caught Rust panics, return SIRIUS_INTERNAL_ERROR. No exceptions or panics cross
+ * the ABI. Thread safety and output-slot rules are those of sirius_plan_node.
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_from_substrait(const uint8_t* data,
+                                                       size_t size,
+                                                       sirius_plan** out,
+                                                       sirius_error** error) SIRIUS_C_NOEXCEPT;
 /** Borrow the immutable root; NULL for a NULL plan. Retain it before releasing plan
  * if it is needed independently.
  * @code{.c}

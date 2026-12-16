@@ -2,8 +2,9 @@
 
 Three commands put the GPUs of several machines behind one SQL endpoint: a gateway, one node
 per GPU machine, and a client. The client runs plain SQL. The gateway sends each statement to
-every worker (one process per GPU), and worker 0 returns the result. The gateway only forwards:
-no process plans the query for the others ([Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator)).
+every worker (one process per GPU), and worker 0 returns the result. Every worker runs the whole
+statement, and for a read worker 0 decides the distributed plan for all of them
+([what the coordinator does](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers)).
 How the gateway works is in
 [Distributed Gateway](distributed-gateway.md); how a query runs across workers is in
 [Distributed Execution](distributed-sirius.md).

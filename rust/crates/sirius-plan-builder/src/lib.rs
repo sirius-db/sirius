@@ -683,7 +683,20 @@ impl Expression {
     }
 }
 
+impl From<native::Plan> for Plan {
+    fn from(plan: native::Plan) -> Self {
+        Self(plan)
+    }
+}
+
 impl Plan {
+    /// Transfer this owning native reference to the caller. The caller must release it
+    /// with `sirius_plan_release` exactly once.
+    #[doc(hidden)]
+    pub fn into_raw(self) -> *mut ffi::sirius_plan {
+        self.0.into_raw()
+    }
+
     /// Finish a plan by retaining its root and creating a diagnostic description.
     /// The plan may outlive the root handle passed by the caller.
     ///

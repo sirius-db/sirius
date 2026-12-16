@@ -81,7 +81,7 @@ std::unique_ptr<compressed_representation> deflate_compressor::compress(
   auto const n  = col.size();
   if (n == 0) {
     return std::make_unique<deflate_compressed_representation>(
-      dt, 0, std::make_unique<rmm::device_buffer>(0, stream, mr), 0, 0);
+      dt, 0, std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)), 0, 0);
   }
   auto [buf, actual]  = detail::nvcomp_compress_impl(deflate_ops(), col, stream, mr);
   size_t const uncomp = static_cast<size_t>(n) * cudf::size_of(dt);

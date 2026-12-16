@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,23 +26,38 @@ struct telemetry_config {
   [[nodiscard]] static telemetry_config from_env();
 };
 
-enum class query_outcome { success, failure };
-
-/// Owns one statement's trace until it finishes or unwinds. An empty trace emits nothing.
-class gateway_query {
+/// Owns one logical query and at most one active execution attempt.
+class query_telemetry {
  public:
-  gateway_query();
-  ~gateway_query();
+  query_telemetry();
+  ~query_telemetry();
+  query_telemetry(query_telemetry&& other) noexcept;
+  query_telemetry& operator=(query_telemetry&& other) noexcept;
 
+  // Query lifecycle
+  void bound();
+  void queued();
   void running();
-  void finished(query_outcome outcome);
-  /// Empty traces omit the worker UUID setting.
-  [[nodiscard]] std::string uuid() const;
+  void finished(bool success) noexcept;
+
+  // Attempt lifecycle
+  void begin_attempt(std::uint64_t execution_number, std::uint32_t attempt_number);
+  void describing_plan();
+  void sharing_plan();
+  void executing();
+  void streaming();
+  void finish_attempt(bool success) noexcept;
+
+  /// Empty when telemetry is disabled or the corresponding lifecycle has ended.
+  [[nodiscard]] std::string query_uuid() const;
+  [[nodiscard]] std::string attempt_uuid() const;
 
  private:
   friend class telemetry_context;
+
+  // Keep Quent's C++20 types out of the C++17 gateway headers.
   struct Impl;
-  explicit gateway_query(std::unique_ptr<Impl> impl);
+  explicit query_telemetry(std::unique_ptr<Impl> impl);
   std::optional<std::unique_ptr<Impl>> impl_;
 };
 
@@ -49,22 +66,27 @@ class telemetry_context {
   [[nodiscard]] static std::shared_ptr<const telemetry_context> create();
   ~telemetry_context();
 
+  [[nodiscard]] bool enabled() const { return config_.enable_quent; }
+
   /// Empty when telemetry is disabled.
   [[nodiscard]] std::string engine_id() const;
 
   /// Reuse the connection's QueryGroup and create a fresh Query for each statement.
-  [[nodiscard]] gateway_query begin_query(duckdb::ClientContext& client,
-                                          std::string_view label) const;
+  [[nodiscard]] query_telemetry begin_query(duckdb::ClientContext& client,
+                                            std::string_view label) const;
 
   /// Recovery belongs to the gateway, independent of the client that triggered it.
-  [[nodiscard]] gateway_query begin_replay(std::string_view label) const;
+  [[nodiscard]] query_telemetry begin_replay(std::string_view label) const;
 
  private:
-  explicit telemetry_context(telemetry_config const& config);
+  explicit telemetry_context(telemetry_config config);
 
   // Keep Quent's C++20 types out of the C++17 gateway headers.
   struct Impl;
-  std::optional<std::unique_ptr<Impl>> impl_;
+  Impl& instance() const;
+  telemetry_config config_;
+  mutable std::once_flag initialized_;
+  mutable std::optional<std::unique_ptr<Impl>> impl_;
 };
 
 }  // namespace sirius_gateway

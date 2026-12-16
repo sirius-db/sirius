@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include "cudf/column_data_buffer.hpp"
 #include "expression_evaluator/comparison_expression.hpp"
 
 #include <expression/ast/node.hpp>
@@ -210,8 +211,9 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
   }
   offsets.push_back(offset);
 
-  rmm::device_uvector<char> chars_buffer(offset, stream, mr);
-  rmm::device_uvector<cudf::size_type> offsets_buffer(num_offsets, stream, mr);
+  auto chars_buffer   = sirius::make_column_data_buffer(offset, stream, mr);
+  auto offsets_buffer = sirius::make_column_data_buffer(
+    static_cast<std::size_t>(num_offsets) * sizeof(cudf::size_type), stream, mr);
   CUDF_CUDA_TRY(cudaMemcpyAsync(chars_buffer.data(),
                                 chars.data(),
                                 chars.size() * sizeof(char),
@@ -226,7 +228,7 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
   auto offsets_col =
     std::make_unique<cudf::column>(cudf::data_type(cudf::type_id::INT32),
                                    num_offsets,
-                                   std::move(offsets_buffer).release(),
+                                   std::move(offsets_buffer),
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                    0);
   std::vector<std::unique_ptr<cudf::column>> children;
@@ -234,7 +236,7 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
   auto in_strings_col =
     std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRING},
                                    num_strings,
-                                   std::move(chars_buffer).release(),
+                                   std::move(chars_buffer),
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                    0,
                                    std::move(children));

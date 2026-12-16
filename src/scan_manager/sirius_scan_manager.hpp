@@ -610,17 +610,17 @@ class sirius_scan_manager {
   void close_preparation(sirius::query_id_t, stop_reason) noexcept;
   void release_footer_hold_for_testing(uint64_t file_number)
   {
-    if (auto completion = _execution_completion.load())
+    if (auto completion = _execution_completion.load().lock())
       completion->release_footer_for_testing(file_number);
   }
   bool wait_for_preparation_error_for_testing(std::chrono::milliseconds timeout)
   {
-    auto completion = _execution_completion.load();
+    auto completion = _execution_completion.load().lock();
     return completion && completion->wait_for_error_for_testing(timeout);
   }
   bool wait_for_publication_for_testing(std::chrono::milliseconds timeout)
   {
-    auto completion = _execution_completion.load();
+    auto completion = _execution_completion.load().lock();
     return completion && completion->wait_for_publication_for_testing(timeout);
   }
 
@@ -1431,7 +1431,7 @@ class sirius_scan_manager {
   void release_checkpoint_keys(sirius::query_id_t query_id);
   std::map<sirius::query_id_t, std::vector<checkpoint_lock_entry>> _checkpoint_locks;
   mutable std::mutex _checkpoint_locks_mutex;
-  std::atomic<std::shared_ptr<pipeline::completion_handler>> _execution_completion;
+  std::atomic<std::weak_ptr<pipeline::completion_handler>> _execution_completion;
 
   cucascade::io::io_context_registry _ioctx_registry;
 };

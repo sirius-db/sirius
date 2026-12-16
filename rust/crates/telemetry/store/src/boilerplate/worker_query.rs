@@ -51,7 +51,7 @@ mod tests {
 
         let init = Init {
             seq: 0,
-            query_id: EntityRef::new(Default::default(), ()),
+            query_attempt_id: EntityRef::new(Default::default(), ()),
             worker_id: EntityRef::new(Default::default(), ()),
         };
         let planning = Planning { seq: 1 };

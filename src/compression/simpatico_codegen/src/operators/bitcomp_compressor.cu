@@ -132,7 +132,7 @@ std::unique_ptr<compressed_representation> bitcomp_compressor::compress(
     return std::make_unique<bitcomp_compressed_representation>(
       dt,
       0,
-      std::make_unique<rmm::device_buffer>(0, stream, mr),
+      std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)),
       /*comp_size=*/0,
       /*uncomp_size=*/0,
       algorithm_);

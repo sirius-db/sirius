@@ -46,6 +46,7 @@
 #include "cuda/scan/gpu_native_decode.cuh"
 #include "cuda/scan/validity_overlay.cuh"
 #include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
@@ -394,7 +395,7 @@ void dispatch_data_run(gpu_codec_run const& run,
 
 /// Allocates the column's data buffer, validates type metadata, and runs
 /// every codec_run in `col.data` into the buffer.
-rmm::device_buffer decode_column_data(gpu_column_decode_input const& col,
+column_data_buffer decode_column_data(gpu_column_decode_input const& col,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
@@ -414,8 +415,8 @@ rmm::device_buffer decode_column_data(gpu_column_decode_input const& col,
   auto type_size = static_cast<uint32_t>(cudf::size_of(col.out_type));
   validate_segment_bounds(col.data, col.total_rows, "data");
 
-  rmm::device_buffer data_buf(size_t{col.total_rows} * type_size, stream, mr);
-  auto* d_output = static_cast<uint8_t*>(data_buf.data());
+  auto data_buf  = make_column_data_buffer(size_t{col.total_rows} * type_size, stream, mr);
+  auto* d_output = reinterpret_cast<uint8_t*>(data_buf.data());
   for (auto const& run : col.data) {
     dispatch_data_run(run, d_output, col.out_type, type_size, stream, mr);
   }
@@ -487,7 +488,7 @@ std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_inpu
                              ") > cudf::size_type max");
   }
 
-  std::vector<rmm::device_buffer> data_bufs;
+  std::vector<column_data_buffer> data_bufs;
   std::vector<sirius::bitmask_buffer> null_masks;
   data_bufs.reserve(num_cols);
   null_masks.reserve(num_cols);

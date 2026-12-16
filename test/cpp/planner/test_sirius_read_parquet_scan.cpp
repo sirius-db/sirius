@@ -23,6 +23,8 @@
 // path without an S3 harness. A passing query also proves the GPU path served it: the
 // DuckDB-side execute callback for this function unconditionally throws.
 
+#include "../operator/operator_test_utils.hpp"
+
 #include <cudf/cudf_utils.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
@@ -37,6 +39,7 @@
 #include <op/sirius_physical_table_scan.hpp>
 #include <planner/sirius_physical_plan_generator.hpp>
 #include <sirius_context.hpp>
+#include <utils/bound_projection_fixture.hpp>
 #include <utils/local_ioctx.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/sirius_test_env.hpp>
@@ -417,6 +420,91 @@ TEST_CASE("parquet lineage and lowering agree on registered dynamic-filter chann
       split, *space, cudf::get_default_stream(), false, nullptr);
     CHECK(decoded.table.num_rows() == 19);
     CHECK(reader.reader_calls() == (channel_state == 2 ? 1 : 0));
+  }
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
+TEST_CASE("a virtual scan checks the file's chosen carrier without decoding an unused wide decimal",
+          "[planner][integration][virtual_columns][parquet_name_guard]")
+{
+  namespace scan  = sirius::op::scan;
+  using op_type   = sirius::op::SiriusPhysicalOperatorType;
+  auto const twin = GENERATE(false, true);
+  CAPTURE(twin);
+  sirius::test::scratch_dir scratch{"parquet_carrier"};
+  auto con = sirius::test::g_integration_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  auto first = scratch.file("first.parquet");
+  REQUIRE_FALSE(con
+                  .Query("COPY (SELECT 123::BIGINT AS k) TO " + sirius::test::sql_literal(first) +
+                         " (FORMAT PARQUET)")
+                  ->HasError());
+  auto second = sirius::test::write_bound_projection(
+    scratch, twin ? "sql-carrier-twin-wide" : "sql-carrier-control-wide");
+  REQUIRE_FALSE(con.Query("BEGIN TRANSACTION READ ONLY")->HasError());
+  scan_layout_planner planner(*con.context);
+  auto plan       = planner.before_lowering(con.ExtractPlan("SELECT filename FROM read_parquet([" +
+                                                      sirius::test::sql_literal(first) + "," +
+                                                      sirius::test::sql_literal(second) + "])"));
+  auto* unwrapped = find_scan(*plan, op_type::TABLE_SCAN);
+  REQUIRE(unwrapped);
+  // A possible filter requires real rows. The first file binds k; in the second file
+  // the narrower BOOLEAN wins, so checking k alone would miss the ambiguous carrier.
+  auto& op                  = unwrapped->Cast<sirius::op::sirius_physical_table_scan>();
+  op.sirius_dynamic_filters = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+  auto producer             = op.sirius_dynamic_filters->register_producer({0});
+  planner.insert_gpu_pipeline_operators(plan);
+  auto* lowered = find_scan(*plan, op_type::GPU_SCAN);
+  REQUIRE(lowered);
+  auto& reader = dynamic_cast<scan::parquet_gpu_ingestible&>(
+    lowered->Cast<scan::sirius_gpu_scan_operator>().get_ingestible());
+  auto ctx        = sirius::test::make_test_local_ioctx();
+  auto resolve    = [&](std::string_view) { return ctx; };
+  auto first_task = reader.next_split_provider(resolve);
+  REQUIRE(first_task);
+  auto first_info = first_task({});
+  REQUIRE(first_info);
+  REQUIRE(dynamic_cast<scan::parquet_file_scan_info const&>(*first_info).file_path == first);
+  auto task = reader.next_split_provider(resolve);
+  REQUIRE(task);
+  auto state = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(state);
+  constexpr auto why   = static_cast<std::size_t>(scan::verdict_reason::parquet_type_unqualified);
+  auto const& refusals = state->physical_counters()->rejections[why];
+  auto const before    = refusals.load();
+  if (twin) {
+    try {
+      task({});
+      FAIL("ambiguous carrier supplied a file scan");
+    } catch (scan::unsupported_physical_input const& e) {
+      CHECK(e.input_identity == second);
+      CHECK(e.reason == scan::verdict_reason::parquet_type_unqualified);
+      CHECK(std::string_view(e.what()).find("nested field's path") != std::string_view::npos);
+    }
+    CHECK(refusals.load() == before + 1);
+    CHECK(reader.reader_calls() == 0);
+  } else {
+    auto coalescer = reader.create_batch_coalescer();
+    auto splits    = coalescer->push(task({}));
+    for (auto& split : coalescer->flush())
+      splits.push_back(std::move(split));
+    REQUIRE(splits.size() == 1);
+    auto const& split = dynamic_cast<scan::parquet_split_info const&>(*splits.front());
+    REQUIRE(split.read_mode == scan::parquet_read_mode::READER);
+    REQUIRE(split.reader_options->get_column_names());
+    CHECK(*split.reader_options->get_column_names() == std::vector<std::string>{"a.b"});
+    auto const* space =
+      state->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
+    REQUIRE(space);
+    auto stream  = cudf::get_default_stream();
+    auto decoded = reader.materialize_metadata_to_table(split, *space, stream, false, nullptr);
+    auto output  = reader.post_filter_and_project(std::move(decoded), *space, stream);
+    REQUIRE(output->num_columns() == 1);
+    REQUIRE(output->view().column(0).type().id() == cudf::type_id::STRING);
+    CHECK(sirius::test::operator_utils::copy_column_to_host<std::string>(
+            output->view().column(0)) == std::vector<std::string>{second});
+    CHECK(reader.reader_calls() == 1);
+    CHECK(refusals.load() == before);
   }
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }

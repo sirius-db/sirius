@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "c_api/engine_type.hpp"
 #include "c_api/plan_internal.hpp"
 
 #include <catch2/catch_message.hpp>
@@ -422,6 +423,14 @@ TEST_CASE("C expressions enforce types and exact input scopes", "[public_plan]")
   out = nullptr;
   CHECK(sirius_expression_literal_boolean(2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
   CHECK(sirius_expression_column(first.get(), 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("Plan types map to engine types without a Boolean fallback", "[public_plan]")
+{
+  using sirius::c_api::engine_type;
+  CHECK(engine_type(SIRIUS_TYPE_BOOLEAN).id() == sirius::type_id::BOOLEAN);
+  CHECK(engine_type(SIRIUS_TYPE_INT64).id() == sirius::type_id::BIGINT);
+  CHECK_THROWS_AS(engine_type(0), sirius::not_implemented_exception);
 }
 
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")

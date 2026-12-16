@@ -21,9 +21,11 @@ CONDA_OVERRIDE_CUDA=13 pixi exec --spec rattler-build -- rattler-build build \
 This builds both CUDA versions. `cuda_version` and `cuda_archs` are zipped, so
 select one version by overriding both, for example
 `--variant cuda_version=13 --variant "cuda_archs=80-real"` (a single architecture
-makes for a fast local build). `rapids_version` selects the RAPIDS release; for
-a nightly build, add
-`--variant rapids_version=26.12 --channel rapidsai-nightly --channel rapidsai --channel conda-forge`.
+makes for a fast local build). `rapids_version` selects the RAPIDS release of
+the shared package; the static package builds RAPIDS from the release tags in
+the vcpkg ports. To build the shared package against RAPIDS nightlies, set
+`--variant rapids_version=<version>` to the nightly release and add
+`--up-to libsirius --channel rapidsai-nightly --channel rapidsai --channel conda-forge`.
 
 The static package builds RAPIDS and the other dependencies from source with
 vcpkg, which takes hours; dependency builds can be cached across runs by setting

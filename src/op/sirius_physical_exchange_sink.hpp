@@ -65,6 +65,13 @@ struct exchange_spec {
   std::vector<cudf::null_order> null_precedence;
   /// gather: the receiving worker.
   exchange::worker_t target = 0;
+  /// gather: the target's EXCHANGE_SOURCE is ordered, so this worker's batches must reach it in
+  /// their order. A task's output that carries a position (MERGE_SORT's partition) is sent under
+  /// that position, since tasks finish, and so send, in any order; output without one is sent in
+  /// send order. A sink sees positions on all of its input or on none of it.
+  bool ordered = false;
+
+  bool operator==(exchange_spec const&) const = default;
 };
 
 /**
@@ -100,7 +107,10 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
   /// order; worker i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
-  void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
+  /// @p equal_key_fractions, when given, holds for each boundary the fraction in [0, 1) of the
+  /// rows equal to it that go to the lower worker instead; the rest go to the higher one.
+  void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries,
+                            std::vector<double> equal_key_fractions = {});
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
@@ -108,7 +118,9 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
-  /// Sends each slice to its worker.
+  /// Sends each slice to its worker. An ordered gather forwards each batch's optional position
+  /// to the transport, which rejects repeated positions or mixed numbering on that stream to
+  /// that worker.
   void sink(const operator_data& input_data, ::cuda::stream_ref stream) override;
 
   /// An empty table shaped like the batches this sink's input produced, or null before the first
@@ -136,6 +148,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   exchange_spec _spec;
   std::mutex _boundaries_mutex;
   std::shared_ptr<cudf::table const> _boundaries;
+  /// See set_range_boundaries(); empty when every row equal to a boundary goes to one worker.
+  std::vector<double> _boundary_fractions;
   mutable std::mutex _input_schema_mutex;
   /// Empty, with the columns of the first input batch.
   std::unique_ptr<cudf::table> _input_schema;

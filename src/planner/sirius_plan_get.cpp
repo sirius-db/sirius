@@ -49,6 +49,7 @@
 #include "log/logging.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
+#include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
@@ -272,8 +273,33 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   duckdb::ClientContext& context,
   uint64_t& delete_time_us,
   std::optional<op::scan::iceberg_delete_inventory>& inventory,
+  std::optional<op::scan::bound_row_lineage>& row_lineage,
   std::string_view injection)
 {
+  // The Iceberg extension scans its empty column when a query needs none, so the row-id column
+  // in a scan is `_row_id` of a V3 table. The scan computes row lineage from what the extension
+  // says of each data file; a row-id column bound as anything else would read as a count marker.
+  bool reads_row_lineage = false;
+  for (auto const& id : op.GetColumnIds()) {
+    auto const bound   = id.HasPrimaryIndex() ? op.virtual_columns.find(id.GetPrimaryIndex())
+                                              : op.virtual_columns.end();
+    bool const lineage = bound != op.virtual_columns.end() &&
+                         is_iceberg_row_lineage_column(bound->first, bound->second);
+    if (id.IsRowIdColumn() && !lineage) {
+      return iceberg_decline(scan_reason::iceberg_row_lineage,
+                             "the scan reads the row-id column, which is not bound as '_row_id'");
+    }
+    reads_row_lineage |= lineage;
+  }
+  if (reads_row_lineage) {
+    try {
+      row_lineage = bound_file_row_lineage(op.bind_data.get());
+    } catch (std::exception const& error) {
+      return iceberg_decline(scan_reason::iceberg_row_lineage,
+                             std::string("the query reads row lineage and ") + error.what());
+    }
+  }
+
   std::string table_path;
   std::optional<duckdb::QualifiedName> catalog_name;
   bool const catalog_table = op.parameters.empty() || op.parameters.front().IsNull();
@@ -750,6 +776,7 @@ op::scan::pre_capture_result registered_iceberg_decline_reason(duckdb::LogicalGe
                                                    context,
                                                    result.cost.delete_preparation_time_us,
                                                    result.inventory,
+                                                   result.row_lineage,
                                                    provenance.injections.iceberg_discovery);
   return result;
 }
@@ -1349,6 +1376,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     node->delete_preparation_time_us   = pre_capture.cost.delete_preparation_time_us;
     node->pre_declined                 = marked_decline;
     node->delete_inventory             = std::move(pre_capture.inventory);
+    node->row_lineage                  = std::move(pre_capture.row_lineage);
     // first check if an additional projection is necessary
     if (column_ids.size() == op.returned_types.size()) {
       bool projection_necessary = false;
@@ -1436,6 +1464,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   node->delete_preparation_time_us   = pre_capture.cost.delete_preparation_time_us;
   node->pre_declined                 = marked_decline;
   node->delete_inventory             = std::move(pre_capture.inventory);
+  node->row_lineage                  = std::move(pre_capture.row_lineage);
   if (filter) {
     filter->children.push_back(std::move(node));
     return filter;

@@ -5,8 +5,14 @@ project(SiriusGatewayExtension)
 include_directories(src/include)
 
 set(EXTENSION_SOURCES
-    src/sirius_gateway_extension.cpp src/gateway_state.cpp
-    src/gateway_telemetry.cpp src/worker_supervisor.cpp src/statement_facts.cpp
+    src/sirius_gateway_extension.cpp
+    src/gateway_state.cpp
+    src/gateway_telemetry.cpp
+    src/coordinator.cpp
+    src/statement_dispatcher.cpp
+    src/shadow_catalog.cpp
+    src/worker_supervisor.cpp
+    src/statement_facts.cpp
     src/statement_router.cpp)
 
 # Only the generated Quent headers require C++20.

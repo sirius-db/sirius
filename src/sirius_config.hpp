@@ -137,6 +137,11 @@ constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 /// both places (TPC-H q11).
 constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
 
+/// Take the outer query's per-key aggregates (SUM, COUNT, MIN, MAX) from an IN subquery that
+/// already computed them over the same rows, instead of scanning and aggregating those rows again
+/// (TPC-H Q18). See `reuse_subquery_aggregates`.
+constexpr bool DEFAULT_ENABLE_SUBQUERY_AGGREGATE_REUSE = true;
+
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
 constexpr bool DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE = true;
@@ -305,9 +310,9 @@ struct operator_params {
   /// worker's queries. Must increase; zero numbers queries per process.
   uint64_t distributed_query_id = 0;
 
-  /// Set by a gateway: UUID text of the telemetry Query this worker's next query belongs to.
-  /// Validated when set. Empty: the worker creates its own Query.
+  /// The gateway supplies both UUIDs. Standalone execution leaves both empty.
   std::string telemetry_query_uuid;
+  std::string telemetry_query_attempt_uuid;
 
   /// Set by a gateway before sirius_telemetry_engine_uuid: this worker's telemetry tag / its gateway
   /// name, e.g. "worker_2". Empty: "worker".
@@ -433,6 +438,11 @@ struct operator_params {
   /// row. The join is an inner join, or an outer join that keeps every row of the aggregated
   /// side. See `push_partial_aggregates_below_joins`.
   bool enable_partial_aggregate_below_join = config::DEFAULT_ENABLE_PARTIAL_AGGREGATE_BELOW_JOIN;
+
+  /// Take the outer query's per-key aggregates (SUM, COUNT, MIN, MAX) from an IN subquery that
+  /// already computed them over the same rows, instead of scanning and aggregating those rows again
+  /// (TPC-H Q18). See `reuse_subquery_aggregates`.
+  bool enable_subquery_aggregate_reuse = config::DEFAULT_ENABLE_SUBQUERY_AGGREGATE_REUSE;
 
   /// Under `delim_join_as_cte`, a subquery restricted to the outer rows' keys on one column also
   /// gets them on every column of another table an equality ties to it. See

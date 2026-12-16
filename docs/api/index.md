@@ -7,7 +7,8 @@ API.
 
 New fallible public C++ operations report errors through
 `std::expected<T, sirius::Error>`. Factory methods return allocation failures as
-`ErrorCode::allocation_failure`; the default constructors of the builders and of the
+`ErrorCode::allocation_failure`. If only copying a failure's diagnostic fails, the error keeps
+its category and has an empty message. The default constructors of the builders and of the
 object-store registry may throw.
 Constructing an argument, such as a filesystem path, can also throw before entering a factory.
 The public API therefore requires C++23 and standard-library support for
@@ -53,6 +54,12 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
   return Plan::from_root(*filtered);
 }
 ```
+
+If the caller already has a serialized Substrait protobuf plan, pass its bytes to
+sirius::Plan::from_substrait(). The factory returns an owned plan that can be
+inspected with `root()` or `describe()` before creating a context. It supports
+one local Parquet scan with nullable i64 columns and comparison filters. Set both
+byte-range fields (`start` and `length`) to zero for a whole-file scan.
 
 ## More documentation
 

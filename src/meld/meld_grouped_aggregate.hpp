@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "meld/meld_operator.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 
 #include <cuda/stream>
@@ -35,7 +36,8 @@ class meld_unit;
  * It is a HASH_GROUP_BY to the rest of Sirius, so the partition and merge above it and the
  * pipelines around it are those of the aggregate it stands in for.
  */
-class meld_grouped_aggregate final : public op::sirius_physical_grouped_aggregate {
+class meld_grouped_aggregate final : public op::sirius_physical_grouped_aggregate,
+                                     public meld_operator {
  public:
   /// Takes @p aggregate's layout and children. Only before the plan's parents and operator ids are
   /// set, and for an aggregate of one grouping set whose columns are in their native carriers.

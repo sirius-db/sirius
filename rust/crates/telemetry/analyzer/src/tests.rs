@@ -934,6 +934,7 @@ fn consumer_view_resolves_foreign_producer_batch() {
 
 // TODO: Import one gateway and two worker contexts from separate NDJSON streams.
 // Verify one Query, two WorkerQueries and a virtual root with both worker plans.
+#[cfg(feature = "filesystem")]
 #[test]
 fn generated_ndjson_imports_into_analyzer() {
     use quent_io::{

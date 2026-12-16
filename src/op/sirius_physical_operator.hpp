@@ -356,6 +356,17 @@ class pipelineable_operator_data : public operator_data {
     std::optional<std::size_t> position) const;
 
   /**
+   * @brief Output of @p batches, some of which this payload forwards, holding a read handle for
+   * each.
+   *
+   * A forwarded batch keeps this payload's handle, as in the overload above; any other batch (one
+   * the operator just produced) gets a new handle.
+   */
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> forward_with_read_only_locks(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+    std::optional<std::size_t> position) const;
+
+  /**
    * @brief Release all read-only locks by resetting _read_only_data_batches.
    */
   void remove_read_only_lock()
@@ -432,8 +443,10 @@ class pipelineable_operator_data : public operator_data {
 class routed_operator_data : public pipelineable_operator_data {
  public:
   routed_operator_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
-                       std::vector<std::size_t> destinations)
-    : pipelineable_operator_data(std::move(batches)), _destinations(std::move(destinations))
+                       std::vector<std::size_t> destinations,
+                       std::optional<std::size_t> position = std::nullopt)
+    : pipelineable_operator_data(std::move(batches), position),
+      _destinations(std::move(destinations))
   {
     if (get_data_batches().size() != _destinations.size()) {
       throw std::invalid_argument("routed_operator_data: destination/batch count mismatch");
@@ -966,9 +979,6 @@ class sirius_physical_operator {
   //! Check if all ports are empty
   [[nodiscard]] virtual bool all_ports_empty();
 
-  //! Whether the task creator may hand this operator a task with no input batches. A distributed
-  //! collective needs one on a worker whose input is empty, since the other workers wait for it.
-  [[nodiscard]] virtual bool runs_without_input() const { return false; }
   //! Check if the pipeline is finished
   bool check_pipeline_finished();
 

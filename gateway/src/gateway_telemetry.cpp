@@ -116,85 +116,167 @@ std::shared_ptr<const telemetry_context> telemetry_context::create()
     new telemetry_context(telemetry_config::from_env()));
 }
 
-telemetry_context::telemetry_context(telemetry_config const& config)
+telemetry_context::telemetry_context(telemetry_config config) : config_(std::move(config)) {}
+
+telemetry_context::Impl& telemetry_context::instance() const
 {
-  if (config.enable_quent) { impl_.emplace(std::make_unique<Impl>(config)); }
+  // The shadow catalog loads the extension too, but never starts a gateway.
+  std::call_once(initialized_, [this] { impl_.emplace(std::make_unique<Impl>(config_)); });
+  return **impl_;
 }
 
 std::string telemetry_context::engine_id() const
 {
-  if (!impl_.has_value()) { return {}; }
-  return quent::to_string((*impl_)->engine.id().raw());
+  if (!enabled()) { return {}; }
+  return quent::to_string(instance().engine.id().raw());
 }
 
-struct gateway_query::Impl {
+struct query_telemetry::Impl {
   Impl(quent::Context const& context,
        quent::query_group::QueryGroupId group,
        std::string_view label)
-    : handle(context.query_observer()
-               ->handle()
-               .init({.instance_name = std::string(label), .query_group_id = group})
-               .into_dynamic())
+    : query(context.query_observer()
+              ->handle()
+              .received({.instance_name = std::string(label), .query_group_id = group})
+              .into_dynamic()),
+      attempts(context.query_attempt_observer())
   {
   }
 
-  quent::DynamicFsmHandle<quent::Query> handle;
+  quent::DynamicFsmHandle<quent::Query> query;
+  std::shared_ptr<quent::query_attempt::QueryAttemptObserver> attempts;
+  std::optional<quent::DynamicFsmHandle<quent::QueryAttempt>> attempt;
 };
 
-gateway_query::gateway_query() = default;
-gateway_query::gateway_query(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+query_telemetry::query_telemetry() = default;
+query_telemetry::query_telemetry(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-gateway_query::~gateway_query()
+// Leave the source disengaged so its destructor cannot finish the transferred query.
+query_telemetry::query_telemetry(query_telemetry&& other) noexcept
+  : impl_(std::exchange(other.impl_, std::nullopt))
 {
-  // Interrupted waits and worker errors unwind before the normal finish.
-  finished(query_outcome::failure);
 }
 
-void gateway_query::running()
+query_telemetry& query_telemetry::operator=(query_telemetry&& other) noexcept
 {
-  if (impl_) { (*impl_)->handle.running(); }
+  if (this == &other) { return *this; }
+  finished(false);
+  impl_ = std::exchange(other.impl_, std::nullopt);
+  return *this;
 }
 
-void gateway_query::finished(query_outcome outcome)
+query_telemetry::~query_telemetry() { finished(false); }
+
+void query_telemetry::bound()
+{
+  if (impl_) { (*impl_)->query.bound(); }
+}
+
+void query_telemetry::queued()
+{
+  if (impl_) { (*impl_)->query.queued(); }
+}
+
+void query_telemetry::running()
+{
+  if (impl_) { (*impl_)->query.running(); }
+}
+
+void query_telemetry::finished(bool success) noexcept
 {
   if (!impl_) { return; }
-  (*impl_)->handle.finished({.success = outcome == query_outcome::success});
-  // Disarm the destructor's failure path after emitting the terminal event.
+  finish_attempt(success);
+  try {
+    (*impl_)->query.finished({.success = success});
+  } catch (...) {
+    std::fprintf(stderr, "sirius_gateway: failed to finish query telemetry\n");
+  }
   impl_.reset();
 }
 
-std::string gateway_query::uuid() const
+void query_telemetry::begin_attempt(std::uint64_t execution_number, std::uint32_t attempt_number)
 {
-  if (!impl_) { return {}; }
-  return quent::to_string((*impl_)->handle.id().raw());
+  if (!impl_) { return; }
+  auto& impl = **impl_;
+  // A retry supersedes the previous attempt without ending the logical query.
+  finish_attempt(false);
+  impl.attempt.emplace(impl.attempts->handle()
+                         .created({.query_id         = impl.query.id(),
+                                   .execution_number = execution_number,
+                                   .attempt_number   = attempt_number})
+                         .into_dynamic());
 }
 
-gateway_query telemetry_context::begin_query(duckdb::ClientContext& client,
-                                             std::string_view label) const
+void query_telemetry::describing_plan()
+{
+  if (impl_ && (*impl_)->attempt) { (*impl_)->attempt->describing_plan(); }
+}
+
+void query_telemetry::sharing_plan()
+{
+  if (impl_ && (*impl_)->attempt) { (*impl_)->attempt->sharing_plan(); }
+}
+
+void query_telemetry::executing()
+{
+  if (impl_ && (*impl_)->attempt) { (*impl_)->attempt->executing(); }
+}
+
+void query_telemetry::streaming()
+{
+  if (impl_ && (*impl_)->attempt) { (*impl_)->attempt->streaming(); }
+}
+
+void query_telemetry::finish_attempt(bool success) noexcept
+{
+  if (!impl_ || !(*impl_)->attempt) { return; }
+  auto& attempt = (*impl_)->attempt;
+  try {
+    attempt->finished({.success = success});
+  } catch (...) {
+    std::fprintf(stderr, "sirius_gateway: failed to finish query attempt telemetry\n");
+  }
+  attempt.reset();
+}
+
+std::string query_telemetry::query_uuid() const
 {
   if (!impl_) { return {}; }
+  return quent::to_string((*impl_)->query.id().raw());
+}
 
-  auto const& impl = **impl_;
+std::string query_telemetry::attempt_uuid() const
+{
+  if (!impl_ || !(*impl_)->attempt) { return {}; }
+  return quent::to_string((*impl_)->attempt->id().raw());
+}
+
+query_telemetry telemetry_context::begin_query(duckdb::ClientContext& client,
+                                               std::string_view label) const
+{
+  if (!enabled()) { return {}; }
+
+  auto const& impl = instance();
   auto group       = client.registered_state->GetOrCreate<client_query_group>(
     QUERY_GROUP_KEY, impl.context, impl.engine.id(), client.GetConnectionId());
-  return gateway_query(
-    std::make_unique<gateway_query::Impl>(impl.context, group->handle.id(), label));
+  return query_telemetry(
+    std::make_unique<query_telemetry::Impl>(impl.context, group->handle.id(), label));
 }
 
-gateway_query telemetry_context::begin_replay(std::string_view label) const
+query_telemetry telemetry_context::begin_replay(std::string_view label) const
 {
-  if (!impl_) { return {}; }
+  if (!enabled()) { return {}; }
 
   // The gateway FIFO serializes recovery. Declare the group only on the first replay.
-  auto& impl = **impl_;
+  auto& impl = instance();
   if (!impl.replay_group) {
     auto group = impl.context.query_group_observer()->handle();
     group.declaration({.label = REPLAY_GROUP_LABEL, .engine_id = impl.engine.id()});
     impl.replay_group.emplace(std::move(group));
   }
 
-  return gateway_query(
-    std::make_unique<gateway_query::Impl>(impl.context, impl.replay_group->id(), label));
+  return query_telemetry(
+    std::make_unique<query_telemetry::Impl>(impl.context, impl.replay_group->id(), label));
 }
 
 telemetry_context::~telemetry_context() = default;
