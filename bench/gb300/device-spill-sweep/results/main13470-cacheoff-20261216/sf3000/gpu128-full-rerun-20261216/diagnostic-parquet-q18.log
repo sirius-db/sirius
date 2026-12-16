@@ -1,0 +1,48 @@
+[23:43:55.956] Profile:       (unset) — no profile: the Sirius config is used as given, iterations back-to-back per query
+[23:43:55.960] Source:        /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/tpch_parquet_sf3000
+[23:43:55.961] Data source:   parquet
+[23:43:55.961] Result format: parquet; Parquet codec: snappy
+[23:43:55.961] Profile:       default
+[23:43:55.961] Mode:          (unset)
+[23:43:55.961] Iterations:    1
+[23:43:55.961] Engine:        gpu
+[23:43:55.961] Scale factor:  3000
+[23:43:55.961] Queries:       [18]
+[23:43:55.961] Config:        /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/gpu/host384Gi/sf3000/gpu128GB/q18/config.yaml
+[23:43:55.961] Pin:           none
+[23:43:55.961] DuckDB profiling: False
+[23:43:55.961] Pre-command:   none
+[23:43:55.961] Benchmark dir: test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-parquet-q18/tpch_20261216_234355_default_gpu_iter1_gpu128GB_q18_parquet_diag
+[23:43:55.961] Runtime CSV:   test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-parquet-q18/tpch_20261216_234355_default_gpu_iter1_gpu128GB_q18_parquet_diag/csv/runtimes.csv
+[23:43:55.961] Log dir:       test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-parquet-q18/tpch_20261216_234355_default_gpu_iter1_gpu128GB_q18_parquet_diag/log_dir
+[23:43:55.961] Dropping OS page cache
+[23:43:56.068] posix_fadvise(DONTNEED) applied to 263 file(s)
+[23:43:56.068] Ordering 'grouped': single connection per engine, iterations back-to-back per query (drop_scope=run)
+[23:43:56.068] Opening DuckDB connection over parquet dir /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/tpch_parquet_sf3000
+[23:43:56.098] Loading Sirius extension from /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+[23:44:02.465] Sirius extension loaded
+[23:44:02.465] Registering benchmark parquet views
+[23:44:02.582] All benchmark views registered
+[23:44:02.582] Executing SIRIUS_PRE_SQL: SET enable_external_file_cache = false;
+[23:44:02.583] --- q18 iter0 engine=sirius ---
+[23:44:02.584]   SET gpu_execution = true (GPU/sirius)
+[23:44:02.584]   Executing q18 on GPU/sirius…
+[23:44:07.584]   q18 executed in 4.9993s, fetched 1 rows
+[23:44:07.587]   Parquet output: {'rows': 100, 'files': 1, 'bytes': 3395, 'compression': 'snappy', 'created_by': ['cudf version 26.12.00'], 'timing': 'query_and_export', 'files_in_name_order': ['part-00000000000000000000-00000000000000000000.parquet']}
+[23:44:07.587] [sirius] q18 iter0: 4.9993s
+[23:44:07.587] Closing connection
+[23:44:08.246] [sirius] TOTAL iter0: 4.9993s
+[23:44:08.246] Benchmark run complete
+[23:44:08.247] Splitting test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-parquet-q18/tpch_20261216_234355_default_gpu_iter1_gpu128GB_q18_parquet_diag/log_dir/sirius_2026-12-16.log per query
+[23:44:08.247] No matched query begins in the Sirius log; skipping per-query split
+
+=== Runtime Summary (seconds) ===
+
+[sirius]
+Query         iter0
+-------------------
+q18          4.9993
+-------------------
+Total        4.9993
+
+[23:44:08.247] Wrote test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-parquet-q18/tpch_20261216_234355_default_gpu_iter1_gpu128GB_q18_parquet_diag/comparison.txt

@@ -46,3 +46,31 @@ Quent traces are under
 `test_datasets/gb300-main13470-rerun-20261216/gpu/` in the measurement
 checkout. The runner requested OS page-cache eviction but did not guarantee a
 fully cold page cache.
+
+## Fresh SF3000/128 GB full rerun
+
+The [full-point rerun](retry_sf3000_128_main13470.sh) on 2026-12-16 used a
+new output directory and the same source commit, extension, dataset, 128
+decimal GB GPU cap, 384 GiB host cap, 10 ms monitor, spill compression, and
+external-cache setting. Q1–Q17 and Q19–Q22 succeeded. Q18 failed again with
+the same invalid UTF-8 error. The validation script exited 1, correctly
+refusing to mark the point complete.
+
+| Attempt | Successful queries | Sum query time (s) | GPU→host (GiB) | Host→disk (GiB) | GPU→disk (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original sweep | 21/22 | 137.442 (partial) | 84.979 (partial) | 0 | 0 |
+| Fresh full rerun | 21/22 | 137.746 (partial) | 102.050 (partial) | 0 | 0 |
+
+The new [per-query CSV](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/per-query.csv),
+[exact-byte totals](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/totals.csv),
+[runner log](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/run.log),
+and [Q18 failure log](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/q18-runner.log)
+are saved. Retrieving one result row at a time also failed before the first
+row. A separate GPU-executed Parquet export completed, but 65 of its 100
+`c_name` values contain invalid UTF-8; the
+[output file](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/q18-invalid-output.parquet),
+[diagnostic log](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/diagnostic-parquet-q18.log),
+and [GPU plan log](results/main13470-cacheoff-20261216/sf3000/gpu128-full-rerun-20261216/diagnostic-parquet-sirius.log)
+are preserved. That export has a different timed operation and provides no
+substitute Q18 benchmark time. The 128 GB point remains incomplete on this
+build because Q18's GPU output is invalid.

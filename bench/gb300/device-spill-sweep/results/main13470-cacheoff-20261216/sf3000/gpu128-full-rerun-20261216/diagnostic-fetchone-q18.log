@@ -1,0 +1,73 @@
+[23:42:55.665] Profile:       (unset) — no profile: the Sirius config is used as given, iterations back-to-back per query
+[23:42:55.670] Source:        /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/tpch_parquet_sf3000
+[23:42:55.670] Data source:   parquet
+[23:42:55.670] Result format: rows; Parquet codec: snappy
+[23:42:55.670] Profile:       default
+[23:42:55.670] Mode:          (unset)
+[23:42:55.670] Iterations:    1
+[23:42:55.670] Engine:        gpu
+[23:42:55.670] Scale factor:  3000
+[23:42:55.670] Queries:       [18]
+[23:42:55.670] Config:        /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/gpu/host384Gi/sf3000/gpu128GB/q18/config.yaml
+[23:42:55.670] Pin:           none
+[23:42:55.670] DuckDB profiling: False
+[23:42:55.670] Pre-command:   none
+[23:42:55.670] Benchmark dir: test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-fetchone-q18/tpch_20261216_234255_default_gpu_iter1_gpu128GB_q18_fetchone_diag
+[23:42:55.670] Runtime CSV:   test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-fetchone-q18/tpch_20261216_234255_default_gpu_iter1_gpu128GB_q18_fetchone_diag/csv/runtimes.csv
+[23:42:55.670] Log dir:       test_datasets/gb300-main13470-sf3000-gpu128-rerun-20261216/diagnostic-fetchone-q18/tpch_20261216_234255_default_gpu_iter1_gpu128GB_q18_fetchone_diag/log_dir
+[23:42:55.670] Dropping OS page cache
+[23:42:55.726] posix_fadvise(DONTNEED) applied to 263 file(s)
+[23:42:55.726] Ordering 'grouped': single connection per engine, iterations back-to-back per query (drop_scope=run)
+[23:42:55.726] Opening DuckDB connection over parquet dir /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/tpch_parquet_sf3000
+[23:42:55.753] Loading Sirius extension from /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+[23:43:02.122] Sirius extension loaded
+[23:43:02.122] Registering benchmark parquet views
+[23:43:02.240] All benchmark views registered
+[23:43:02.240] Executing SIRIUS_PRE_SQL: SET enable_external_file_cache = false;
+[23:43:02.241] --- q18 iter0 engine=sirius ---
+[23:43:02.241]   SET gpu_execution = true (GPU/sirius)
+[23:43:02.241]   Executing q18 on GPU/sirius…
+FETCH_ERROR_AFTER_ROWS=0
+[23:43:07.225] Closing connection
+Traceback (most recent call last):
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 3011, in <module>
+    main()
+    ~~~~^^
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 3007, in main
+    return _main(args)
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 2871, in _main
+    RUNNERS[profile["ordering"]](
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        source,
+        ^^^^^^^
+    ...<12 lines>...
+        keep_going=args.keep_going,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 1292, in run_grouped
+    if not _run_one_or_record(
+           ~~~~~~~~~~~~~~~~~~^
+        keep_going,
+        ^^^^^^^^^^^
+    ...<9 lines>...
+        s3_input,
+        ^^^^^^^^^
+    ):
+    ^
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 1128, in _run_one_or_record
+    _run_one(*run_args, duckdb_profiling, s3_input)
+    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 1091, in _run_one
+    elapsed, rows = time_query(
+                    ~~~~~~~~~~^
+        con,
+        ^^^^
+    ...<4 lines>...
+        **({"workload": workload, "result_format": result_format} if workload else {}),
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test/performance/performance_test_fetchone_diag.py", line 972, in time_query
+    row = result.fetchone()
+_duckdb.InvalidInputException: Invalid Input Error: Invalid unicode (byte sequence mismatch) detected in value construction
