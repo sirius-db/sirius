@@ -161,8 +161,34 @@ class RunnerSelection(unittest.TestCase):
                 )
                 self.assertIn(f"Sirius SQL test error: skipped part of {case}", output)
 
+    def test_second_sigint_before_interrupt_flag_is_set(self):
+        # Event.set() holds a lock before publishing the flag. Detect re-entry
+        # at that boundary without depending on the event's private lock.
+        code = """
+import os, signal, sys
+sys.path.insert(0, "scripts")
+from run_unit_tests import Launcher
+launcher = Launcher()
+interrupted = launcher.cancel_on_sigint()
+set_flag = interrupted.set
+def interrupt_before_set():
+    interrupted.set = set_flag
+    os.kill(os.getpid(), signal.SIGINT)
+    if interrupted.is_set():
+        raise AssertionError("second SIGINT re-entered Event.set()")
+    set_flag()
+interrupted.set = interrupt_before_set
+os.kill(os.getpid(), signal.SIGINT)
+if not interrupted.is_set():
+    raise AssertionError("lost first SIGINT")
+"""
+        done = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, timeout=10
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_second_sigint_during_cancel_returns(self):
-        # The second Ctrl-C arrives while cancel() holds the launcher's lock.
+        # The second Ctrl-C arrives while cancel() is terminating a child.
         code = """
 import os, signal, sys
 sys.path.insert(0, "scripts")

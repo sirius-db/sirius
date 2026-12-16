@@ -133,9 +133,12 @@ class Launcher:
     def cancel(self) -> None:
         """Terminate every started process and keep new ones from starting."""
         with self._lock:
+            if self._cancelled:
+                return
             self._cancelled = True
-            for proc in self._procs:
-                proc.terminate()
+            running = tuple(self._procs)
+        for proc in running:
+            proc.terminate()
 
     def cancel_on_sigint(self) -> threading.Event:
         """From now on Ctrl-C calls cancel(); the event tells whether it came.
@@ -145,12 +148,15 @@ class Launcher:
         not reach the tests in timeout's process group, but timeout passes SIGTERM on.
         """
         interrupted = threading.Event()
+        cancelling = False
 
         def handler(signum, frame) -> None:
-            # A second Ctrl-C can arrive while cancel() holds its lock, which is not
-            # reentrant.
-            if interrupted.is_set():
+            # Event.set() takes a lock before the flag becomes visible. Guard
+            # the handler on the main thread before taking either lock.
+            nonlocal cancelling
+            if cancelling:
                 return
+            cancelling = True
             interrupted.set()
             self.cancel()
 
