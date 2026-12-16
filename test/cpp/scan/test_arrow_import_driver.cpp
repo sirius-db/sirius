@@ -451,6 +451,8 @@ TEST_CASE("Qualified Arrow preserves independent cancellation before and during 
     if (original_failure) q->fail(std::make_exception_ptr(std::runtime_error("original failure")));
     q->cancel();
     if (token_stopped) stop.request_stop();
+    // A sibling finishing after cancellation must not replace or re-report the first failure.
+    if (original_failure) q->fail(std::make_exception_ptr(std::runtime_error("late failure")));
   };
   std::exception_ptr error;
   if (during) {
@@ -486,6 +488,7 @@ TEST_CASE("Qualified Arrow preserves independent cancellation before and during 
   REQUIRE(error);
   if (original_failure) {
     CHECK_THROWS_WITH(std::rethrow_exception(error), "original failure");
+    CHECK_THROWS_WITH(q->check_status(), "original failure");
   } else if (token_stopped) {
     try {
       std::rethrow_exception(error);
