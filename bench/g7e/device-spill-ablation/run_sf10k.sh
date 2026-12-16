@@ -3,6 +3,11 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 engine=
 dry_run=false
+script=run.py
+if [[ ${1:-} == --study-13470d33 ]]; then
+    script=run_13470d33.py
+    shift
+fi
 arguments=("$@")
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -16,7 +21,7 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 if "$dry_run"; then
-    exec python3 "$here/run.py" "${arguments[@]}"
+    exec python3 "$here/$script" "${arguments[@]}"
 fi
 [[ -n "$engine" ]] || { echo '--source-dir is required' >&2; exit 2; }
 export CONDA_OVERRIDE_CUDA=13.5
@@ -25,4 +30,4 @@ ulimit -l unlimited
 ulimit -n 1048576
 ulimit -c 0
 exec "${PIXI_BIN:-pixi}" run --locked --manifest-path "$engine/pixi.toml" \
-    python "$here/run.py" "${arguments[@]}"
+    python "$here/$script" "${arguments[@]}"

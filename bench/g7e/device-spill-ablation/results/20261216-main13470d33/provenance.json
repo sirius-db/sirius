@@ -1,0 +1,64 @@
+{
+  "archives": {
+    "g7e8-sf10k-main13470d33-no-proactive-raw-budget-sweep-20261215-results.tar.gz": {
+      "bytes": 357173682,
+      "controller_sha256": "d83c6cb9269341d03acd90928583f1c2add0ef77df7348c5df9cb3152c3bb7ee",
+      "measurements_sha256": "5095c35004ffc1c9c8487d3b93981146e69d1b5348b5f0a4e248176889ea6f9f",
+      "payloads": 2565,
+      "sha256": "2c38bd7fe33291a2be0010afb176980f263dff493778213df74539eb15ebd6be"
+    },
+    "g7e8-sf10k-main13470d33-proactive-compression-sweep-20261215-results.tar.gz": {
+      "bytes": 913089159,
+      "controller_sha256": "0800662fff3dcc337d306b5ba29b21a72aa77f3885db5b9e3764b105a36c56b5",
+      "measurements_sha256": "b7bd9e2b75a7c6665a85c77b892925f4cab289a134a6d007268690c64f9651aa",
+      "payloads": 5441,
+      "sha256": "1f147f27e3be3f0e1eb96b314bd584ee5ad2f00cadda62eb4fbc00c320c4a76b"
+    },
+    "g7e8-sf10k-main13470d33-usage95-ablation-20261216-results.tar.gz": {
+      "bytes": 528446204,
+      "controller_sha256": "9a674707d519b3a5404059804a54b5e42fcadde8f585245aa0394d168faf08e8",
+      "measurements_sha256": "1072728623eac30b0a5d73ef5138215ea966078286ffd4600782f7a9571b5443",
+      "payloads": 3684,
+      "sha256": "390b6f62276379025535ac2b8597a0cea142a142aa8afc3540b82c83d01df8a4"
+    },
+    "g7e8-sf10k-main13470d33-usage95-off-off-resume-q9-20261216-results.tar.gz": {
+      "bytes": 125461194,
+      "controller_sha256": "fe866fea03fd6b64a1293311eaf0a44bfa1c5c50d90b82af0c7a61e34c412d68",
+      "measurements_sha256": "bb1a3ec7bf7db4ea313bd4a1d7cf9d6f21806c86c54cd9137c7f07135287b1b8",
+      "payloads": 966,
+      "sha256": "ee6d5f32fbd1d4b1687601e6d71b1e7eae2c505b835bf539759a1adae944aff3"
+    }
+  },
+  "harness_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "harness_sha256": {
+    "parquet_output.py": "ab07fe91b3d3e86d683853410696b6167489501c5159b31e607171171c50d1d5",
+    "performance_test.py": "ad4af1a647e08a063959f63acaee2d42024e7d348c7603b6c4ffbc1ee52be44e",
+    "queries.py": "c9ae5a51870ced2e1f7aec82eb58517536fa66615c94ba1d3e3953d6b41d0e8b",
+    "tpch_pin_columns.py": "3a8f64241345f22aa1761c0efc43d86cce2624766d6b5bfb394d8f38b50339fc"
+  },
+  "run": {
+    "binaries_sha256": {
+      "libsirius.so.0.0.0": "87e469873aece08ddfaf421b40275766a5efa1adc8a55d8b9da853189f780c9b",
+      "sirius.duckdb_extension": "7ae35b21ee679f3fb5dfe389797b35cef15dd88e011fe844d84e07b0d959e5b3"
+    },
+    "cpu_references_sha256": "9d4c3983a08a9968a5f39098dfbc2b83fe2a39d3ca2f52cc7269b94f00a0b72a",
+    "dataset_manifest_sha256": "18eeeaf6bf3611bb89087c70aeaf3157a94b85cced29a328de7b75685bae9412",
+    "duckdb_python_version": "2.0.1",
+    "duckdb_source_commit": "8d78114e90a53823803660bf821f6073ac87da8c",
+    "enable_external_file_cache": false,
+    "query_timeout_s": 1800,
+    "source_commit": "13470d33b90ec4f23063854fa9dd5f47139c513c"
+  },
+  "settings_sha256": {
+    "32-off-off.yaml": "aa915ac81589ec5960143426552f43a550ff0e25d9e319fef2344ae755bbaa09",
+    "32-on-off.yaml": "ffee2c0032f7c60da701ff83be2e386b7f022d62f590208cd61f1e3fefff424b",
+    "32-on-on.yaml": "d59b809e3d747ff1c145fdbb13c5322fde7c9aab8afd172186a2fdfc5655a2de",
+    "64-off-off.yaml": "8f9bec87c9b5cff0977652b520e3f80c782f7538d6e3d73e7ad5430eb3bd0e3e",
+    "64-on-off.yaml": "85a0eadbbe2d743d7bc24da416d4b26950c266b5c0ce8a30499a571aaaad7094",
+    "64-on-on.yaml": "4170e865253bed0d4c68b9c5c2a972832696f1b5ab816e3977f810d5e782c32c",
+    "96-off-off.yaml": "75ef1a044e1a9e68e164ad302f54925c962c546be42d9a19bb4bf1e2ea301d1b",
+    "96-on-off.yaml": "a14a00349153f59f386d7ffc1a587de1d6abe8bfcfd4258e1ed1e96a35fb9ea9",
+    "96-on-on.yaml": "7c8c3d87ac722bd8b3f7bba2fb04a2113cb5bce5aa011ac04ac54ee2e5fe261d",
+    "session.sql": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635"
+  }
+}

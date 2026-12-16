@@ -1,0 +1,25 @@
+Query,Original attempt,Resumed pass 1,Pass 2,Pass 1 source
+Q1,53.972230,53.972230,54.020059,prior run
+Q2,9.701549,9.701549,9.215666,prior run
+Q3,53.890405,53.890405,54.367679,prior run
+Q4,30.720027,30.720027,30.355878,prior run
+Q5,63.524427,63.524427,62.928662,prior run
+Q6,41.272199,41.272199,41.353914,prior run
+Q7,72.798158,72.798158,70.196581,prior run
+Q8,86.268462,86.268462,85.543875,prior run
+Q9,OOM,>1800,OOM,retry campaign
+Q10,Skipped,62.206722,Skipped,retry campaign
+Q11,Skipped,8.352519,Skipped,retry campaign
+Q12,Skipped,45.416322,Skipped,retry campaign
+Q13,Skipped,66.706436,Skipped,retry campaign
+Q14,Skipped,58.027007,Skipped,retry campaign
+Q15,Skipped,55.303382,Skipped,retry campaign
+Q16,Skipped,8.733083,Skipped,retry campaign
+Q17,Skipped,52.142264,Skipped,retry campaign
+Q18,Skipped,482.484924,Skipped,retry campaign
+Q19,Skipped,70.517534,Skipped,retry campaign
+Q20,Skipped,65.085838,Skipped,retry campaign
+Q21,Skipped,96.966567,Skipped,retry campaign
+Q22,Skipped,15.137164,Skipped,retry campaign
+Validated subtotal,412.147457,1499.227219,407.982314
+Full sum or bound,Unavailable,>3299.227219,Unavailable

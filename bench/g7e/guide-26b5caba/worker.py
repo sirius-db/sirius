@@ -58,6 +58,7 @@ def expanded_query(sql, query):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine-root", type=Path, required=True)
+    parser.add_argument("--harness-dir", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--input", required=True)
     parser.add_argument("--sf", type=int, required=True)
@@ -101,11 +102,15 @@ def main():
     (args.output / "storage-preflight.json").write_text(
         json.dumps(storage, indent=2) + "\n"
     )
-    sys.path.insert(0, str(args.engine_root / "test/tpch_performance"))
+    sys.path.insert(
+        0, str(args.harness_dir or args.engine_root / "test/tpch_performance")
+    )
     os.environ["SIRIUS_BUILD_PATH"] = str(
         args.engine_root / "sirius-duckdb/build/release"
     )
     m = importlib.import_module("performance_test")
+    if args.harness_dir:
+        m.REPO_ROOT = str(args.engine_root)
     original_connect = m.duckdb.connect
 
     def cache_aware_connect(*a, **kw):
@@ -245,7 +250,7 @@ def main():
     m.queries_for_scale_factor = queries
     m.open_connection = open_connection
     sys.argv = [
-        str(args.engine_root / "test/tpch_performance/performance_test.py"),
+        str(Path(m.__file__).resolve()),
         "--input",
         args.input,
         "--scale-factor",

@@ -61,11 +61,12 @@ host-pin allocation failures; failed stages are not assigned suite sums.
 The [type-narrowing-first order](ablation/results/20261123-type-first/RESULTS.md)
 is saved separately with the same base configuration and process protocol.
 
-The [SF10k spilling ablation](device-spill-ablation/README.md) derives 32 GiB,
-64 GiB, and full-baseline GPU-budget cases from the same balanced cold preset.
-It compares proactive spilling and spill compression, once per query, and
-requires the 32 GiB/no-proactive/no-compression case to pass all 22 queries
-before starting the remaining cases.
+The [December 16 SF10k spilling study](device-spill-ablation/results/20261216-main13470d33/RESULTS.md)
+compares 32 GiB, 64 GiB and the 96 GB preset at 95% usage on `13470d33`.
+The [reproducer](device-spill-ablation/README.md#december-16-study-on-13470d33)
+plans two cold passes per case and stops only the affected case after a
+terminal OOM. The earlier single-pass study on `26b5caba` has its own
+feasibility gate and remains available in the same directory.
 
 The older custom presets and historical custom-config snapshots are retained
 locally outside this guide-only publication. The selected table and reproducer

@@ -1,8 +1,88 @@
 # G7e SF10k spilling ablation
 
-New runs follow the [benchmark-wide external-cache policy](../../README.md#external-file-cache-policy):
-Sirius OFF, standalone DuckDB ON; metadata cache is unchanged. Historical
-results below remain cache-ON measurements.
+New runs follow the [benchmark-wide external-cache policy](../../README.md#external-file-cache-policy).
+Sirius disables DuckDB's external file cache and standalone DuckDB enables it.
+The metadata cache setting is unchanged. Historical snapshots retain their recorded settings.
+
+## December 16 study on 13470d33
+
+[Results and per-query tables](results/20261216-main13470d33/RESULTS.md) ·
+[CSV](results/20261216-main13470d33/ablation.csv) ·
+[Exact YAMLs](results/20261216-main13470d33/configs/) ·
+[Session SQL](results/20261216-main13470d33/session.sql) ·
+[Runner](run_13470d33.py)
+
+The runner combines four measured campaigns into one portable protocol.
+It uses the engine at `13470d33b90ec4f23063854fa9dd5f47139c513c` and extracts
+the original timing harness from `26b5caba3e2c96290fdc63d4cf40ac42572eaab8`
+in the runner checkout. It verifies the harness hashes and matching query
+definitions. A shallow checkout may need the older commit fetched first.
+
+Use a dedicated London `g7e.8xlarge`, a clean separate engine checkout with
+recursive submodules, a matching DuckDB Python client, and an instance role
+that can read the London SF10000 Parquet prefix and its generation manifest.
+The measured client was DuckDB 2.0.1 at revision `8d78114e90`. Prepare an
+empty, writable `/opt/dlami/nvme/spill` on EC2 instance storage with at least
+1 TiB free. The supervisor uses noninteractive sudo to drop Linux caches.
+The launcher requires unlimited locked memory and a file limit of 1,048,576.
+It neither provisions instances nor formats storage.
+
+Run from the PR checkout after setting the paths for your machine.
+
+```bash
+engine=/path/to/clean/sirius-13470d33
+refs=/path/to/sf10000-cpu-references
+input=s3://YOUR_LONDON_BUCKET/datasets/tpch_sf10000_regenerated/
+out=/path/to/new-sf10k-study
+runner=bench/g7e/device-spill-ablation/run_sf10k.sh
+sudo modprobe tls
+export CONDA_OVERRIDE_CUDA=13.5
+(cd "$engine" && pixi run --locked make TEST_BUILD_TARGET=)
+bash "$runner" --study-13470d33 --source-dir "$engine" \
+    --input "$input" --references "$refs" --output "$out"
+```
+
+Use `--dry-run` to preview the plan and check the nine settings files and
+session SQL without AWS, a GPU or an engine. The study selector must come
+first. For an actual run, supply the [guide CPU references](../guide-26b5caba/README.md#host-pinning-and-answer-checks)
+used for that dataset. If unavailable, add `--generate-references /mnt/datasets/cpu-temp`
+with a new reference directory and a separate local NVMe scratch path.
+This optional preparation uses standalone DuckDB with HTTPFS and external
+caching enabled. It checks Q3 and Q18 against expanded LIMIT ties. Allow
+additional time and disk space for the CPU runs.
+
+The first switch in each filename controls proactive spilling (`0ms` or
+`10ms` monitor), and the second controls compression. Reactive spilling
+remains available. The 32 and 64 GiB limits are byte caps. The 96 GB preset
+sets GPU usage to 0.95 and reservation to 0.85. The runner visits 32 then
+64 GiB for each switch combination, then all three 96 GB cases. It runs a
+separate untimed GPU check on the region table before each case.
+
+Each case schedules Q1–Q22 twice in order with a fresh engine and cleared
+OS caches for every query. The worker uses isolated mode without profile
+overrides or a warmup. It checks kTLS, local NVMe, the effective config,
+GPU execution, the cache policy, Quent and independent CPU answers. A timed
+query exceeding 1,800 seconds contributes a lower bound and the next query
+runs. Terminal engine OOM after 100 retries skips the rest of that case,
+including any remaining pass. Other failures abort the run. Each output
+directory retains worker evidence, settings, timings and `ablation.csv`.
+
+### Repeat the recorded Q9 retry
+
+Only if pass 1 of `96-off-off` stopped at Q9 with a terminal OOM, rerun the
+following command after the matrix finishes. It requires the same instance,
+binaries, settings, inputs and references. It preserves the original output,
+retains Q1–Q8 and the other cases, then schedules Q9–Q22 and a second pass
+under the same stop rule. The new CSV identifies the resumed pass. The
+recorded retry timed out at Q9, so **>3,299.227 s** is a lower bound.
+
+```bash
+bash "$runner" --study-13470d33 --source-dir "$engine" \
+    --input "$input" --references "$refs" --output "${out}-retry" \
+    --retry-q9-from "$out"
+```
+
+## Earlier study on 26b5caba
 
 This study derives every configuration from the existing
 [SF10k guide cold preset](../guide-26b5caba/configs/balanced-cold.yaml).

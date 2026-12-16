@@ -98,6 +98,7 @@ def run_worker(
     output_root=None,
     allow_pinned_suite=False,
     stage_timeout_s=None,
+    harness_dir=None,
 ):
     label = "suite" if len(selected) > 1 else f"q{selected[0]:02}"
     out = (output_root or ROOT) / "runs" / f"sf{sf}" / kind / label
@@ -134,6 +135,8 @@ def run_worker(
     ]
     if effective:
         args += ["--config", str(effective)]
+    if harness_dir is not None:
+        args += ["--harness-dir", str(harness_dir)]
     record = {
         "scale_factor": sf,
         "kind": kind,
