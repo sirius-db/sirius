@@ -1049,8 +1049,7 @@ static bool can_use_perfect_hash_aggregate(duckdb::ClientContext& context,
     uint64_t range;
     if (!duckdb::Hugeint::TryCast(range_h, range)) { return false; }
 
-    // bail out on any range bigger than 2^32
-    if (range >= duckdb::NumericLimits<int32_t>::Maximum()) { return false; }
+    if (range >= std::numeric_limits<std::int32_t>::max()) { return false; }
 
     range += 2;
     // figure out how many bits we need
