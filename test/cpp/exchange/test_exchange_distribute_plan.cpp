@@ -22,6 +22,7 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/sirius_physical_discard_sink.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -643,6 +644,64 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   REQUIRE(distributed->children.size() == 1);
   // The key rows are still taken where the worker sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
+}
+
+TEST_CASE("distribute_plan leaves a discard sink on every worker and gathers its counts",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto const copy = [](std::string const& query, std::string const& options = "") {
+    return "COPY (" + query + ") TO '/dev/null' (FORMAT sirius_discard" + options + ")";
+  };
+
+  SECTION("an ORDER BY: each worker drops the range it merged")
+  {
+    auto plans =
+      plan_on_every_worker(f, copy("SELECT k, v FROM big ORDER BY v, k", ", check_order true"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto const& plan : plans) {
+      // The count is on worker 0 once the merge has run: nothing is gathered above the plan, and
+      // the sorted rows cross no exchange after the range exchange.
+      CHECK(plan->type != T::EXCHANGE_SOURCE);
+      auto* sink = find(*plan, T::DISCARD_SINK);
+      REQUIRE(sink);
+      CHECK(sink->children.at(0)->type == T::MERGE_SORT);
+      // Each worker checks the order of the rows it holds.
+      CHECK(sink->Cast<sirius::op::sirius_physical_discard_sink>().order_checked());
+      // The partial sums of the counts are gathered to worker 0, which merges them.
+      auto* merge = find(*plan, T::MERGE_AGGREGATE);
+      REQUIRE(merge);
+      auto& source = *merge->children.at(0);
+      REQUIRE(source.type == T::EXCHANGE_SOURCE);
+      auto const& gather =
+        source.children.at(0)->Cast<sirius::op::sirius_physical_exchange_sink>().spec();
+      CHECK(gather.routing == exchange_spec::mode::gather);
+      CHECK_FALSE(gather.ordered);
+      auto& partial = *source.children.at(0)->children.at(0);
+      CHECK(partial.type == T::UNGROUPED_AGGREGATE);
+      CHECK(partial.children.at(0).get() == sink);
+      auto* partition = find(*plan, T::SORT_PARTITION);
+      REQUIRE(partition);
+      REQUIRE(sink_below(*partition));
+      CHECK(sink_below(*partition)->spec().routing == exchange_spec::mode::range);
+    }
+  }
+
+  SECTION("no ORDER BY: each worker drops the rows it scanned")
+  {
+    auto plans = plan_on_every_worker(f, copy("SELECT k, v FROM big"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto const& plan : plans) {
+      CHECK(plan->type != T::EXCHANGE_SOURCE);
+      REQUIRE(find(*plan, T::DISCARD_SINK));
+      // The only exchange is the gather of the partial sums.
+      CHECK(find_all(*plan, T::EXCHANGE_SINK).size() == 1);
+      auto* merge = find(*plan, T::MERGE_AGGREGATE);
+      REQUIRE(merge);
+      CHECK(merge->children.at(0)->type == T::EXCHANGE_SOURCE);
+    }
+  }
 }
 
 TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its boundaries are made",
