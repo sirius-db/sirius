@@ -36,7 +36,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PROCESSES_PER_GPU = 2
 TIMEOUT_MIN = 20
 
-# Starts a process and records it under one lock, so cancel() reaches every one.
 _launcher = Launcher()
 
 
@@ -55,7 +54,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
         )
         if proc is None:
             return 130
-        stdout, stderr = proc.communicate()
+        stdout, stderr = _launcher.capture(proc)
         sys.stdout.write(stdout.decode(errors="replace"))
         sys.stdout.flush()
         sys.stderr.write(stderr.decode(errors="replace"))
@@ -158,7 +157,10 @@ def run_tests() -> int:
             str(path.relative_to(REPO_ROOT))
             for path in (REPO_ROOT / "test/sql/gpu").glob("*.test")
         )
-        gpus = visible_gpus() or [""]
+        gpus = visible_gpus(_launcher) or [""]
+        if interrupted.is_set():
+            print("Interrupted", file=sys.stderr)
+            return 130
         jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
         selections = []
         for index in range(jobs):
@@ -183,7 +185,7 @@ def run_tests() -> int:
     if args.runner_args:
         return codes[0]
     print(f"{len(files)} files in {jobs} processes: exit codes {codes}")
-    return 1 if any(codes) else 0
+    return 130 if interrupted.is_set() else int(any(codes))
 
 
 def main() -> int:

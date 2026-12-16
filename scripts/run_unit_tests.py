@@ -38,6 +38,7 @@ import argparse
 import os
 import queue
 import random
+import selectors
 import shutil
 import signal
 import subprocess
@@ -46,11 +47,12 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from textwrap import indent
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UNITTEST_DIR = Path("test/cpp")
@@ -106,62 +108,121 @@ class Result(NamedTuple):
 
 
 class Launcher:
-    """Starts test processes and terminates all of them on cancel()."""
+    """Each worker supervises its own process group until its pipes close."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._procs: list[subprocess.Popen] = []
-        self._cancelled = False
+        self.interrupted = threading.Event()
+        self._cancelling = False
+
+    def cancel(self) -> None:
+        # Only the main thread cancels. Event.set() takes a lock before the
+        # flag becomes visible, so guard against re-entry before calling it.
+        if self._cancelling:
+            return
+        self._cancelling = True
+        self.interrupted.set()
+
+    def cancel_on_sigint(self) -> threading.Event:
+        # Raising KeyboardInterrupt could abandon a child during launch or
+        # interrupt the thread pool with its locks held. Only set a flag here.
+
+        def handler(signum, frame) -> None:
+            self.cancel()
+
+        signal.signal(signal.SIGINT, handler)
+        # An inherited SIG_IGN would release child PIDs and discard their
+        # exit status before the owning worker can signal or reap them.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        return self.interrupted
 
     def popen(
         self, *args, prepare: Callable[[], None] | None = None, **kwargs
     ) -> subprocess.Popen | None:
-        """Start a process, or return None after cancel().
+        # This is the launch decision. If cancellation wins, keep the old
+        # logs. Otherwise finish starting the child and supervise it even
+        # if Ctrl-C arrives in prepare() or Popen().
+        if self.interrupted.is_set():
+            return None
+        if prepare:
+            prepare()
+        # Set the group before exec, including during GNU timeout's own startup.
+        return subprocess.Popen(*args, process_group=0, **kwargs)
 
-        `prepare` runs under the same lock, only for a process that starts, so a cancel
-        either comes before it or stops the process it prepared.
-        """
-        with self._lock:
-            if self._cancelled:
-                return None
-            if prepare:
-                prepare()
-            proc = subprocess.Popen(*args, **kwargs)
-            self._procs.append(proc)
-            return proc
+    @staticmethod
+    def _signal_group(proc: subprocess.Popen, sig: signal.Signals) -> None:
+        # Only the worker sends signals, and only before it reaps the leader.
+        # Until then the group ID cannot be reused for an unrelated process.
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, sig)
 
-    def cancel(self) -> None:
-        """Terminate every started process and keep new ones from starting."""
-        with self._lock:
-            if self._cancelled:
-                return
-            self._cancelled = True
-            running = tuple(self._procs)
-        for proc in running:
-            proc.terminate()
+    @contextmanager
+    def supervise(self, proc: subprocess.Popen) -> Iterator[None]:
+        with proc:
+            try:
+                yield
+            finally:
+                # A log or console error can cut short the drain. Don't let
+                # Popen.__exit__ wait forever with no one watching for Ctrl-C.
+                if proc.returncode is None:
+                    self._signal_group(proc, signal.SIGKILL)
 
-    def cancel_on_sigint(self) -> threading.Event:
-        """From now on Ctrl-C calls cancel(); the event tells whether it came.
+    def output(self, proc: subprocess.Popen) -> Iterator[tuple[BinaryIO, bytes]]:
+        """Drain pipes and reap the leader, even on Ctrl-C during Popen."""
+        deadline = None
+        stopped = False
+        with selectors.DefaultSelector() as pipes:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    pipes.register(stream, selectors.EVENT_READ)
+            while True:
+                if not stopped and self.interrupted.is_set():
+                    if deadline is None:
+                        self._signal_group(proc, signal.SIGTERM)
+                        deadline = time.monotonic() + 1
+                    # Give blocked tests one second. Keep draining while a test
+                    # flushes on SIGTERM, then stop any surviving descendants.
+                    # Retain ownership of the group ID through our last signal.
+                    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                    if time.monotonic() >= deadline or os.waitid(
+                        os.P_PID, proc.pid, flags
+                    ):
+                        self._signal_group(proc, signal.SIGKILL)
+                        stopped = True
+                if not pipes.get_map():
+                    if deadline is not None and not stopped:
+                        time.sleep(0.02)
+                        continue
+                    try:
+                        proc.wait(timeout=0.1)
+                        return
+                    except subprocess.TimeoutExpired:
+                        continue
+                for key, _ in pipes.select(timeout=0.1):
+                    if data := key.fileobj.read1(65536):
+                        yield key.fileobj, data
+                    else:
+                        pipes.unregister(key.fileobj)
 
-        A handler, not KeyboardInterrupt: the exception can land inside the thread
-        pool's own code and leave a process unrecorded or the pool stuck. Ctrl-C does
-        not reach the tests in timeout's process group, but timeout passes SIGTERM on.
-        """
-        interrupted = threading.Event()
-        cancelling = False
+    def capture(self, proc: subprocess.Popen) -> tuple[bytes, bytes]:
+        stdout, stderr = bytearray(), bytearray()
+        with self.supervise(proc):
+            for stream, chunk in self.output(proc):
+                (stdout if stream is proc.stdout else stderr).extend(chunk)
+        return bytes(stdout), bytes(stderr)
 
-        def handler(signum, frame) -> None:
-            # Event.set() takes a lock before the flag becomes visible. Guard
-            # the handler on the main thread before taking either lock.
-            nonlocal cancelling
-            if cancelling:
-                return
-            cancelling = True
-            interrupted.set()
-            self.cancel()
-
-        signal.signal(signal.SIGINT, handler)
-        return interrupted
+    def lines(self, proc: subprocess.Popen) -> Iterator[bytes]:
+        # Don't block on readline() when a test prints a partial line and stalls.
+        pending = bytearray()
+        for _, chunk in self.output(proc):
+            *lines, tail = chunk.split(b"\n")
+            for line in lines:
+                pending.extend(line)
+                pending.extend(b"\n")
+                yield bytes(pending)
+                pending.clear()
+            pending.extend(tail)
+        if pending:
+            yield bytes(pending)
 
 
 _launcher = Launcher()
@@ -186,22 +247,25 @@ def split_option(options: list[str], name: str) -> tuple[list[str], list[str]]:
     return values, rest
 
 
-def visible_gpus() -> list[str]:
+def visible_gpus(launcher: Launcher) -> list[str]:
     """GPU ids from CUDA_VISIBLE_DEVICES when set, otherwise from nvidia-smi."""
     if "CUDA_VISIBLE_DEVICES" in os.environ:
         ids = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
     else:
         try:
-            result = subprocess.run(
+            proc = launcher.popen(
                 ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
+            if proc is None:
+                return []
+            output, _ = launcher.capture(proc)
             # Driver failures can write diagnostics to stdout. Never interpret those
             # words as device IDs and launch a pair of shards for each one.
-            if result.returncode != 0:
+            if proc.returncode != 0:
                 return []
-            ids = result.stdout.split()
+            ids = output.decode().split()
         except OSError:
             ids = []
     return [i.strip() for i in ids if i.strip()]
@@ -211,7 +275,7 @@ def run_job(job: Job) -> Result:
     """Run one test process and tee its output to its log directory."""
 
     def reset_log_dir() -> None:
-        # Only for a process that starts: a cancelled run keeps the logs of the rest.
+        # Only jobs admitted for launch may replace previous logs.
         shutil.rmtree(job.log_dir, ignore_errors=True)
         job.log_dir.mkdir(parents=True)
 
@@ -234,8 +298,8 @@ def run_job(job: Job) -> Result:
         )
         if proc is None:
             return Result(label=job.label, status=130, seconds=0.0, summary="")
-        with proc, open(job.log_dir / "unittest.log", "wb") as log:
-            for raw in proc.stdout:
+        with _launcher.supervise(proc), open(job.log_dir / "unittest.log", "wb") as log:
+            for raw in _launcher.lines(proc):
                 log.write(raw)
                 line = raw.decode(errors="replace").rstrip("\n")
                 if line.startswith(SUMMARY_PREFIXES):
@@ -343,7 +407,7 @@ def main() -> int:
         ).resolve()
     else:
         log_root = (build_dir / UNITTEST_DIR / "log").resolve()
-    gpus = visible_gpus()
+    gpus = visible_gpus(_launcher)
     # Before any step empties its log folder.
     if interrupted.is_set():
         print("Interrupted", file=sys.stderr)
@@ -524,7 +588,7 @@ def main() -> int:
     failed = [result for result in results if result.status != 0]
     if failed and args.failure_summary:
         write_failure_summary(args.failure_summary, log_root, failed)
-    return int(bool(failed))
+    return 130 if interrupted.is_set() else int(bool(failed))
 
 
 if __name__ == "__main__":

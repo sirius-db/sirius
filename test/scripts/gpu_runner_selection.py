@@ -188,26 +188,103 @@ if not interrupted.is_set():
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_second_sigint_during_cancel_returns(self):
-        # The second Ctrl-C arrives while cancel() is terminating a child.
+        # Deliver the second Ctrl-C while terminating the group.
         code = """
-import os, signal, sys
+import os, signal, subprocess, sys
 sys.path.insert(0, "scripts")
 from run_unit_tests import Launcher
 launcher = Launcher()
 launcher.cancel_on_sigint()
-proc = launcher.popen(["sleep", "30"])
-terminate = proc.terminate
-def terminate_after_a_second_sigint():
-    os.kill(os.getpid(), signal.SIGINT)
-    terminate()
-proc.terminate = terminate_after_a_second_sigint
+proc = launcher.popen(["sleep", "15"], stdout=subprocess.PIPE)
+send = os.killpg
+def interrupt_during_termination(group, sig):
+    if sig == signal.SIGTERM:
+        os.kill(os.getpid(), signal.SIGINT)
+    send(group, sig)
+os.killpg = interrupt_during_termination
 os.kill(os.getpid(), signal.SIGINT)
-proc.wait()
+launcher.capture(proc)
+assert proc.returncode < 0 and launcher.popen(["false"]) is None
 """
         done = subprocess.run(
-            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, timeout=30
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, timeout=10
         )
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_ignored_sigchld_does_not_hide_child_failure(self):
+        binary = self.logs / "test/cpp/sirius_unittest"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 37\n")
+        binary.chmod(0o755)
+        done = subprocess.run(
+            [
+                "sh",
+                "-c",
+                "trap '' CHLD; exec \"$@\"",
+                "sh",
+                sys.executable,
+                ROOT / "scripts/run_unit_tests.py",
+                "--build-dir",
+                self.logs,
+                "--steps",
+                "context",
+            ],
+            env=dict(os.environ, CUDA_VISIBLE_DEVICES="0"),
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(b"exit 37", done.stdout)
+
+    def test_sigint_with_blocked_sigterm(self):
+        # Signal the wrapper only, after the helper has blocked SIGTERM and
+        # written an incomplete line. Waiting for a newline would hang.
+        helper = f"""#!{sys.executable}
+import os, signal, time
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+os.write(1, b"partial")
+os.kill(os.getsid(0), signal.SIGINT)
+time.sleep(5)
+with open(os.environ["FINISHED"], "w"):
+    pass
+os.write(1, b"finished")
+"""
+        for binary, runner, args in [
+            ("test/cpp/sirius_unittest", "unit", ["--steps", "context"]),
+            ("test/unittest", "sql", ["--", CTE]),
+            ("nvidia-smi", "unit", ["--steps", "context"]),
+            ("nvidia-smi", "sql", []),
+        ]:
+            with self.subTest(binary=binary, runner=runner):
+                path = self.logs / binary
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(helper)
+                path.chmod(0o755)
+                finished = self.logs / "finished"
+                finished.unlink(missing_ok=True)
+                env = dict(os.environ, CUDA_VISIBLE_DEVICES="0", FINISHED=str(finished))
+                if binary == "nvidia-smi":
+                    del env["CUDA_VISIBLE_DEVICES"]
+                    env["PATH"] = str(self.logs)
+                done = subprocess.run(
+                    [
+                        sys.executable,
+                        ROOT / f"scripts/run_{runner}_tests.py",
+                        "--build-dir",
+                        self.logs,
+                        *args,
+                    ],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    start_new_session=True,
+                    timeout=10,
+                )
+                self.assertEqual(done.returncode, 130, done.stderr)
+                self.assertFalse(finished.exists())
+                if binary != "nvidia-smi":
+                    self.assertIn(b"partial", done.stdout)
+                    self.assertNotIn(b"finished", done.stdout)
 
     def test_informational_options_exit_0(self):
         for args in (["-sh", CTE], ["--help", CTE], ["--output-sql", "true", CTE]):
