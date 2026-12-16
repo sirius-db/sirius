@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -161,9 +162,12 @@ def run_tests() -> int:
             gpu = gpus[index % len(gpus)]
             worker_env = {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else dict(env)
             # Each runner deletes its run folder $ROOT/<RUN_ID> when it ends, so the
-            # workers must not share an inherited run ID.
-            if run_id := env.get("DUCKDB_TEST_RUN_ID"):
-                worker_env["DUCKDB_TEST_RUN_ID"] = f"{run_id}-{index}"
+            # workers must not share a run ID. "auto" makes a new ID in each process,
+            # and the environment wins over a run_id from DUCKDB_TEST_CONFIG.
+            run_id = env.get("DUCKDB_TEST_RUN_ID", "auto")
+            worker_env["DUCKDB_TEST_RUN_ID"] = (
+                run_id if run_id == "auto" else f"{run_id}-{index}"
+            )
             selections.append((cmd + [",".join(selected)], worker_env, len(selected)))
 
     with ThreadPoolExecutor(max_workers=len(selections)) as pool:
