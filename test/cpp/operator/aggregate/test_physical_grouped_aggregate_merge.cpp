@@ -255,7 +255,7 @@ TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key"
   auto& space       = *get_default_gpu_space();
   auto const stream = default_stream();
   auto const mr     = get_resource_ref(space);
-  auto const run    = [&](std::vector<int32_t> const& keys, __int128_t value) {
+  auto const run    = [&](std::size_t count, std::vector<int32_t> const& keys, __int128_t value) {
     auto const batch = [&] {
       std::vector<std::unique_ptr<cudf::column>> columns;
       columns.push_back(vector_to_cudf_column<gpu_type_traits<int32_t>>(keys, stream, mr));
@@ -268,21 +268,23 @@ TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key"
                                      stream,
                                      sirius::telemetry::batch_telemetry_info{});
     };
-    return merge.execute(pipelineable_operator_data({batch(), batch()}), stream);
+    std::vector<std::shared_ptr<data_batch>> batches(count);
+    std::generate(batches.begin(), batches.end(), batch);
+    return merge.execute(pipelineable_operator_data(std::move(batches)), stream);
   };
 
   constexpr auto partial = __int128_t{1} << 125;
   SECTION("without a local aggregate a key can repeat within a partition batch")
   {
     merge.children.push_back(std::move(partition));
-    CHECK_THROWS_AS(run({1, 1}, partial), sirius::not_implemented_exception);
+    CHECK_THROWS_AS(run(2, {1, 1}, partial), sirius::not_implemented_exception);
   }
   SECTION("each partition batch comes from a single local aggregate")
   {
     partition->children.push_back(std::move(local));
     merge.children.push_back(std::move(partition));
     // The sum over all keys reaches 2^127 but each key sums to 2^126.
-    auto output = run({1, 2}, partial);
+    auto output = run(2, {1, 2}, partial);
     auto const& batches =
       dynamic_cast<pipelineable_operator_data const&>(*output).get_data_batches();
     REQUIRE(batches.size() == 1);
@@ -290,7 +292,9 @@ TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key"
     CHECK(copy_column_to_host<__int128_t>(view.column(1), stream) ==
           std::vector<__int128_t>{2 * partial, 2 * partial});
     // The same total in one key would overflow.
-    CHECK_THROWS_AS(run({1}, 2 * partial), sirius::not_implemented_exception);
+    CHECK_THROWS_AS(run(2, {1}, 2 * partial), sirius::not_implemented_exception);
+    // With four batches each key reaches 2^127, even though each batch totals only 2^126.
+    CHECK_THROWS_AS(run(4, {1, 2}, partial), sirius::not_implemented_exception);
   }
 }
 
