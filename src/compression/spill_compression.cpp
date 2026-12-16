@@ -444,7 +444,7 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   }
   absl::Cleanup detach = [&] {
     if (!reserved) { return; }
-    // What the encode allocated at most under its reservation, also when it failed.
+    // cuCascade updates the peak before allocation. A rejected request still contributes to it.
     spill::io_stats::get().record_encode(reserved_bytes, gpu_mr->get_peak_allocated_bytes(stream));
     gpu_mr->reset_stream_reservation(stream);
   };

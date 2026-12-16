@@ -672,10 +672,10 @@ TEST_CASE("spill compression: the spill counters report stored bytes and reloads
   // One store, compressed: its time is the host tier's and the compressed part's alike.
   CHECK(after.to_host_micros - before.to_host_micros ==
         after.compress_micros - before.compress_micros);
-  // The encode ran under its reservation and reported what it allocated.
+  // The encode ran under its reservation and reported its peak demand.
   CHECK(after.encodes - before.encodes == 1);
   CHECK(after.encode_reserved_bytes > before.encode_reserved_bytes);
-  CHECK(after.encode_peak_bytes > before.encode_peak_bytes);
+  CHECK(after.encode_peak_demand_bytes > before.encode_peak_demand_bytes);
 
   // Already compressed: written out as is, which is not another compressed batch.
   before = after;

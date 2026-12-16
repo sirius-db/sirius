@@ -84,12 +84,12 @@ void io_stats::record_encode_failure() noexcept { add(_c.encode_failed, 1); }
 
 void io_stats::record_compressed_store_failure() noexcept { add(_c.compressed_store_failed, 1); }
 
-void io_stats::record_encode(std::size_t reserved_bytes, std::size_t peak_bytes) noexcept
+void io_stats::record_encode(std::size_t reserved_bytes, std::size_t peak_demand_bytes) noexcept
 {
   add(_c.encodes, 1);
   add(_c.encode_reserved_bytes, reserved_bytes);
-  add(_c.encode_peak_bytes, peak_bytes);
-  if (peak_bytes > reserved_bytes) { add(_c.encodes_over_reservation, 1); }
+  add(_c.encode_peak_demand_bytes, peak_demand_bytes);
+  if (peak_demand_bytes > reserved_bytes) { add(_c.encodes_over_reservation, 1); }
 }
 
 void io_stats::record_exchange_landing(std::size_t stored_bytes) noexcept
@@ -156,7 +156,7 @@ io_totals io_stats::read() noexcept
   t.fallback_micros                   = value(_c.fallback_micros);
   t.encodes                           = value(_c.encodes);
   t.encode_reserved_bytes             = value(_c.encode_reserved_bytes);
-  t.encode_peak_bytes                 = value(_c.encode_peak_bytes);
+  t.encode_peak_demand_bytes          = value(_c.encode_peak_demand_bytes);
   t.encodes_over_reservation          = value(_c.encodes_over_reservation);
   t.exchange_to_host_batches          = value(_c.exchange_to_host_batches);
   t.exchange_to_host_stored_bytes     = value(_c.exchange_to_host_stored_bytes);
@@ -193,7 +193,7 @@ std::format_context::iterator std::formatter<sirius::spill::io_totals>::format(
     "compressed_batches={} compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
     "declined_no_headroom={} declined_tracker_busy={} declined_small_saving={} encode_failed={} "
     "compressed_store_failed={} uncompressed_fallback_bytes={} fallback_micros={} encodes={} "
-    "encode_reserved_bytes={} encode_peak_bytes={} encodes_over_reservation={} "
+    "encode_reserved_bytes={} encode_peak_demand_bytes={} encodes_over_reservation={} "
     "exchange_to_host_batches={} exchange_to_host_stored_bytes={} from_host_batches={} "
     "from_host_stored_bytes={} from_host_device_bytes={} from_host_micros={} "
     "from_disk_batches={} from_disk_stored_bytes={} from_disk_device_bytes={} "
@@ -221,7 +221,7 @@ std::format_context::iterator std::formatter<sirius::spill::io_totals>::format(
     t.fallback_micros,
     t.encodes,
     t.encode_reserved_bytes,
-    t.encode_peak_bytes,
+    t.encode_peak_demand_bytes,
     t.encodes_over_reservation,
     t.exchange_to_host_batches,
     t.exchange_to_host_stored_bytes,

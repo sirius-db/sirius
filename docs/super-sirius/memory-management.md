@@ -258,7 +258,7 @@ stored bytes: batches moved to host and to disk (source and stored bytes, so a c
 counts as its file size, and the time the stores took), GPU batches stored compressed (input
 and output bytes), batches that qualified and were stored uncompressed (no headroom, a busy
 allocation tracker, too small a saving, a failed encode, a failed store of the compressed
-form), what the encodes reserved and the peak they allocated, batches the exchange received
+form), what the encodes reserved and their peak demand, batches the exchange received
 into host memory, and whole batches converted back to the GPU from host and from disk (stored
 and decoded bytes). `SiriusContext` resets the counters at the end of each execution window
 (a query, a `pin_table`, a streaming fragment), even when cleanup fails. It formats and logs
@@ -297,10 +297,13 @@ What the fields of the line mean:
   counts the batches that encoded and whose compressed form could not be stored: the host
   blocks, the copy to them or the file write failed. Each is counted where it happens, and the
   batch then takes the uncompressed path, like one the encoder declined.
-- `encodes` counts every encode attempt that got its reservation, also the ones that then
-  declined (no column compresses, too small a saving) or failed. `encode_reserved_bytes` and
-  `encode_peak_bytes` are sums over those attempts. With
-  `compression.spill_encode_reserve_fraction` at 0 no encode reserves, and none is counted.
+- `encodes` counts every attempt that got a reservation, including declines and failures.
+  `encode_reserved_bytes` sums the reservations. `encode_peak_demand_bytes` sums the peak
+  demand of each attempt. cuCascade measures live bytes plus the next allocation request
+  before it knows whether the request will succeed. A rejected request can therefore raise
+  the peak and count the attempt in `encodes_over_reservation` even if actual GPU usage
+  stayed within the reservation. Setting `compression.spill_encode_reserve_fraction` to
+  zero disables reservations and leaves these four counters at zero.
 
 ### Candidate Selection Strategy
 

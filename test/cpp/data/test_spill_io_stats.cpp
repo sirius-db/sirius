@@ -89,7 +89,7 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   CHECK(after.fallback_micros - before.fallback_micros == 9);
   CHECK(after.encodes - before.encodes == 2);
   CHECK(after.encode_reserved_bytes - before.encode_reserved_bytes == 200);
-  CHECK(after.encode_peak_bytes - before.encode_peak_bytes == 190);
+  CHECK(after.encode_peak_demand_bytes - before.encode_peak_demand_bytes == 190);
   CHECK(after.encodes_over_reservation - before.encodes_over_reservation == 1);
   CHECK(after.exchange_to_host_batches - before.exchange_to_host_batches == 2);
   CHECK(after.exchange_to_host_stored_bytes - before.exchange_to_host_stored_bytes == 25);
@@ -106,6 +106,26 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   CHECK(after.from_disk_compressed_stored_bytes - before.from_disk_compressed_stored_bytes == 9);
   CHECK(after.from_disk_compressed_micros - before.from_disk_compressed_micros == 300);
   CHECK(after.from_host_compressed_batches == before.from_host_compressed_batches);
+}
+
+TEST_CASE("spill io stats include peak demand from failed encodes", "[spill_io_stats]")
+{
+  auto& stats = io_stats::get();
+  stats.take();
+  stats.record_encode(1024, 1024);  // Fits exactly.
+  // With 512 bytes live, a rejected 2048-byte request brings peak demand to 2560.
+  stats.record_encode(1024, 2560);
+  stats.record_encode_failure();
+  auto const totals = stats.take();
+
+  CHECK(totals.encodes == 2);
+  CHECK(totals.encode_failed == 1);
+  CHECK(totals.encode_reserved_bytes == 2048);
+  CHECK(totals.encode_peak_demand_bytes == 3584);
+  CHECK(totals.encodes_over_reservation == 1);
+  CHECK(
+    std::format("{}", totals).find("encode_peak_demand_bytes=3584 encodes_over_reservation=1 ") !=
+    std::string::npos);
 }
 
 TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[spill_io_stats]")
@@ -143,7 +163,7 @@ TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[
   expected.fallback_micros                   = 7;
   expected.encodes                           = 1;
   expected.encode_reserved_bytes             = 100;
-  expected.encode_peak_bytes                 = 130;
+  expected.encode_peak_demand_bytes          = 130;
   expected.encodes_over_reservation          = 1;
   expected.exchange_to_host_batches          = 1;
   expected.exchange_to_host_stored_bytes     = 21;

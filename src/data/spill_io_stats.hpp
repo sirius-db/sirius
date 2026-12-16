@@ -66,14 +66,12 @@ struct io_totals {
   std::uint64_t compressed_store_failed{0};
   std::uint64_t uncompressed_fallback_bytes{0};
   std::uint64_t fallback_micros{0};  ///< wall time of the attempts that were given up
-  // Encode attempts that got their reservation, also those that then declined (no column
-  // compresses, too small a saving) or failed, which are counted above as well: the sum of what
-  // they reserved, the sum of the peaks they allocated (scratch and compressed output), and how
-  // many of them allocated more than they had reserved. With
-  // compression.spill_encode_reserve_fraction at 0 no encode reserves, and none is counted here.
+  // Reserved attempts include declines and failures. Sum each attempt's reservation and
+  // peak demand (live bytes plus the next request, even if rejected). Count attempts whose
+  // demand exceeded their reservation. A zero spill_encode_reserve_fraction disables reservations.
   std::uint64_t encodes{0};
   std::uint64_t encode_reserved_bytes{0};
-  std::uint64_t encode_peak_bytes{0};
+  std::uint64_t encode_peak_demand_bytes{0};
   std::uint64_t encodes_over_reservation{0};
   // Batches the exchange received into host memory because no GPU reservation was free. No
   // downgrade stored them, and they are read from host like the batches a downgrade stored.
@@ -160,8 +158,8 @@ class io_stats {
   /// A batch was encoded and its compressed form could not be stored.
   void record_compressed_store_failure() noexcept;
 
-  /// An encode that reserved @p reserved_bytes of GPU memory allocated @p peak_bytes at most.
-  void record_encode(std::size_t reserved_bytes, std::size_t peak_bytes) noexcept;
+  /// Record one reserved encode's peak GPU memory demand, including rejected requests.
+  void record_encode(std::size_t reserved_bytes, std::size_t peak_demand_bytes) noexcept;
 
   /// The exchange received a batch into host memory, where it occupies @p stored_bytes.
   void record_exchange_landing(std::size_t stored_bytes) noexcept;
@@ -204,7 +202,7 @@ class io_stats {
     std::atomic<std::uint64_t> fallback_micros{0};
     std::atomic<std::uint64_t> encodes{0};
     std::atomic<std::uint64_t> encode_reserved_bytes{0};
-    std::atomic<std::uint64_t> encode_peak_bytes{0};
+    std::atomic<std::uint64_t> encode_peak_demand_bytes{0};
     std::atomic<std::uint64_t> encodes_over_reservation{0};
     std::atomic<std::uint64_t> exchange_to_host_batches{0};
     std::atomic<std::uint64_t> exchange_to_host_stored_bytes{0};
