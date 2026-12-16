@@ -618,7 +618,7 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
                                                  cudf::table_view const& build_view,
                                                  ::cuda::stream_ref stream) const;
   /// Free a streamed RIGHT partition once its unmatched rows are emitted.
-  static void release_streamed_slot(per_partition_build_state& slot);
+  static void release_streamed_slot(per_partition_build_state& slot, ::cuda::stream_ref stream);
   // Sized to num_partitions when BUILD_PROBE is entered (see get_partition_strategy). Elements are
   // non-movable (atomic member), so the vector is default-constructed at the target size and only
   // ever whole-move-assigned — never resized or push_back'd — so element moves are never required.

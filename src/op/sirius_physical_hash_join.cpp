@@ -2830,21 +2830,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
               fixed_width_copy_bytes(correlated_mark_group_keys(build_keys), null_in_keys);
           }
         }
-        // A streamed RIGHT join's counts or flags, allocated before its hash table is stored: an
-        // OOM here then leaves no table in the slot for the retry to build a second one beside.
-        std::unique_ptr<rmm::device_uvector<std::int64_t>> match_counts;
-        std::unique_ptr<rmm::device_uvector<std::uint8_t>> matched;
+        // A streamed RIGHT join keeps a count or a flag for each build row as long as the table.
+        auto const build_rows = static_cast<std::size_t>(build_keys.num_rows());
         if (streams_right_join()) {
-          auto const build_rows =
-            static_cast<std::size_t>(get_cudf_table_view(input_batches[1]).num_rows());
-          if (_build_counts) {
-            match_counts = std::make_unique<rmm::device_uvector<std::int64_t>>(build_rows, stream);
-            CUDF_CUDA_TRY(cudaMemsetAsync(
-              match_counts->data(), 0, build_rows * sizeof(std::int64_t), stream.get()));
-          } else {
-            matched = std::make_unique<rmm::device_uvector<std::uint8_t>>(build_rows, stream);
-            CUDF_CUDA_TRY(cudaMemsetAsync(matched->data(), 0, build_rows, stream.get()));
-          }
+          kept_bytes += build_rows * (_build_counts ? sizeof(std::int64_t) : sizeof(std::uint8_t));
         }
         build_kept_state(build_space, kept_bytes, stream, [&] {
           // Build into locals and publish them after the sync, so a throw (an OOM retry) leaves no
@@ -2854,6 +2843,17 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           std::unique_ptr<correlated_mark_build> correlated_mark;
           std::unique_ptr<cudf::distinct_hash_join> distinct_table;
           std::unique_ptr<cudf::hash_join> hash_table;
+          std::unique_ptr<rmm::device_uvector<std::int64_t>> match_counts;
+          std::unique_ptr<rmm::device_uvector<std::uint8_t>> matched;
+          if (streams_right_join() && _build_counts) {
+            match_counts =
+              std::make_unique<rmm::device_uvector<std::int64_t>>(build_rows, stream, mr);
+            CUDF_CUDA_TRY(cudaMemsetAsync(
+              match_counts->data(), 0, build_rows * sizeof(std::int64_t), stream.get()));
+          } else if (streams_right_join()) {
+            matched = std::make_unique<rmm::device_uvector<std::uint8_t>>(build_rows, stream, mr);
+            CUDF_CUDA_TRY(cudaMemsetAsync(matched->data(), 0, build_rows, stream.get()));
+          }
           if (filter_join) {
             // MARK/SEMI/ANTI: build a reusable filtered_join on the right (filter) keys; each
             // probe batch's semi_join/anti_join returns left-row match indices (scattered into a
@@ -2886,9 +2886,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           slot.correlated_mark     = std::move(correlated_mark);
           slot.distinct_hash_table = std::move(distinct_table);
           slot.hash_table          = std::move(hash_table);
+          slot.build_match_counts  = std::move(match_counts);
+          slot.build_matched       = std::move(matched);
         });
-        slot.build_match_counts = std::move(match_counts);
-        slot.build_matched      = std::move(matched);
         // The slot takes the key copies with its table: a build that fails keeps none.
         slot.built_table_cast_columns = std::move(build_keys_result.prepared.owned_cast_columns);
         slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
@@ -3407,13 +3407,20 @@ std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
-void sirius_physical_hash_join::release_streamed_slot(per_partition_build_state& slot)
+void sirius_physical_hash_join::release_streamed_slot(per_partition_build_state& slot,
+                                                      ::cuda::stream_ref stream)
 {
-  slot.hash_table.reset();
+  {
+    // The build task that allocated these has ended: free them without crediting this task. A
+    // slot that was never built has no kept space, and the counts its emit task made are its own.
+    auto const release = uncharge_kept_memory(slot.kept_space, stream);
+    slot.hash_table.reset();
+    slot.built_table_cast_columns.clear();
+    slot.build_matched.reset();
+    slot.build_match_counts.reset();
+  }
   slot.build_table = std::nullopt;
-  slot.built_table_cast_columns.clear();
-  slot.build_matched.reset();
-  slot.build_match_counts.reset();
+  slot.kept_space  = nullptr;
   slot.build_batch.reset();
   slot.build_state.store(BUILD_HASH_TABLE_STATE::DESTROYED, std::memory_order_release);
 }
@@ -3465,7 +3472,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::emit_unmatched_build_r
                                 _hash_partition_bytes);
   }
   stream.sync();
-  release_streamed_slot(slot);
+  release_streamed_slot(slot, stream);
   return output;
 }
 
@@ -3529,12 +3536,12 @@ void sirius_physical_hash_join::on_finalize_operator()
         slot.kept_matched.reset();
         slot.correlated_mark.reset();
         slot.built_table_cast_columns.clear();
+        slot.build_matched.reset();
+        slot.build_match_counts.reset();
       }
       slot.kept_build_batch.reset();
       slot.build_table = std::nullopt;
       slot.kept_space  = nullptr;
-      slot.build_matched.reset();
-      slot.build_match_counts.reset();
       slot.build_batch.reset();
       slot.build_state.store(BUILD_HASH_TABLE_STATE::DESTROYED, std::memory_order_release);
     }
