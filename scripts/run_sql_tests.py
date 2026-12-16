@@ -54,7 +54,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
             stderr=subprocess.PIPE,
         )
         if proc is None:
-            return 130
+            return _launcher.exit_code
         stdout, stderr = _launcher.capture(proc)
         sys.stdout.write(stdout.decode(errors="replace"))
         sys.stdout.flush()
@@ -100,7 +100,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
 
 
 def run_tests() -> int:
-    interrupted = _launcher.cancel_on_sigint()
+    interrupted = _launcher.cancel_on_signals()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -161,7 +161,7 @@ def run_tests() -> int:
         gpus = visible_gpus(_launcher) or [""]
         if interrupted.is_set():
             print("Interrupted", file=sys.stderr)
-            return 130
+            return _launcher.exit_code
         jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
         # DuckDB removes $ROOT/<RUN_ID> on exit. Explicitly pass "auto" even
         # when a config sets run_id. A named prefix must distinguish concurrent
@@ -181,11 +181,11 @@ def run_tests() -> int:
         codes = list(pool.map(lambda selection: run_files(*selection), selections))
     if interrupted.is_set():
         print("Interrupted", file=sys.stderr)
-        return 130
+        return _launcher.exit_code
     if args.runner_args:
         return codes[0]
     print(f"{len(files)} files in {jobs} processes: exit codes {codes}")
-    return 130 if interrupted.is_set() else int(any(codes))
+    return _launcher.exit_code or int(any(codes))
 
 
 def main() -> int:

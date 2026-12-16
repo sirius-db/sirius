@@ -111,24 +111,26 @@ class Launcher:
 
     def __init__(self) -> None:
         self.interrupted = threading.Event()
-        self._cancelling = False
+        self.exit_code = 0
 
-    def cancel(self) -> None:
+    def cancel(self, signum: int = signal.SIGINT) -> None:
         # Only the main thread cancels. Event.set() takes a lock before the
         # flag becomes visible, so guard against re-entry before calling it.
-        if self._cancelling:
+        if self.exit_code:
             return
-        self._cancelling = True
+        self.exit_code = 128 + signum
         self.interrupted.set()
 
-    def cancel_on_sigint(self) -> threading.Event:
+    def cancel_on_signals(self) -> threading.Event:
         # Raising KeyboardInterrupt could abandon a child during launch or
         # interrupt the thread pool with its locks held. Only set a flag here.
 
         def handler(signum, frame) -> None:
-            self.cancel()
+            self.cancel(signum)
 
         signal.signal(signal.SIGINT, handler)
+        # An outer timeout signals the wrapper, not our separate process groups.
+        signal.signal(signal.SIGTERM, handler)
         # An inherited SIG_IGN would release child PIDs and discard their
         # exit status before the owning worker can signal or reap them.
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
@@ -296,7 +298,7 @@ def run_job(job: Job) -> Result:
                 job.label, 1, time.monotonic() - started, f"Launch failed: {error}"
             )
         if proc is None:
-            return Result(label=job.label, status=130, seconds=0.0, summary="")
+            return Result(label=job.label, status=_launcher.exit_code, seconds=0.0, summary="")
         with _launcher.supervise(proc), open(job.log_dir / "unittest.log", "wb") as log:
             for raw in _launcher.lines(proc):
                 log.write(raw)
@@ -357,7 +359,7 @@ def write_failure_summary(path: Path, log_root: Path, results: list[Result]) -> 
 
 
 def main() -> int:
-    interrupted = _launcher.cancel_on_sigint()
+    interrupted = _launcher.cancel_on_signals()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -408,7 +410,7 @@ def main() -> int:
     gpus = visible_gpus(_launcher)
     if interrupted.is_set():
         print("Interrupted", file=sys.stderr)
-        return 130
+        return _launcher.exit_code
     print(f"Visible GPUs: {', '.join(gpus) or 'none'}", flush=True)
     needed = max(args.require_gpus, 1)
     if len(gpus) < needed:
@@ -562,7 +564,7 @@ def main() -> int:
             step_results = list(pool.map(run, jobs))
         if interrupted.is_set():
             print("Interrupted", file=sys.stderr)
-            return 130
+            return _launcher.exit_code
         if step == "shards":
             # Catch2 judges one process: 2 when it ran no test, 4 when it skipped every test.
             # A shard is a part of the selection, so the two are judged over all shards.
@@ -596,14 +598,14 @@ def main() -> int:
 
     if interrupted.is_set():
         print("Interrupted", file=sys.stderr)
-        return 130
+        return _launcher.exit_code
     print(f"\nUnit test summary (logs in {log_root}/<process>/):")
     for r in results:
         print(f"{r.label:<14} exit {r.status:<4} {r.seconds:5.0f}s  {r.summary}")
     failed = [result for result in results if result.status != 0]
     if failed and args.failure_summary:
         write_failure_summary(args.failure_summary, log_root, failed)
-    return 130 if interrupted.is_set() else int(bool(failed))
+    return _launcher.exit_code or int(bool(failed))
 
 
 if __name__ == "__main__":

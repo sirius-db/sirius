@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest import mock
 
@@ -24,7 +25,7 @@ import run_unit_tests as runner  # noqa: E402
 def double_sigint(event_line=None):
     """Run in a disposable interpreter so a regression cannot hang the suite."""
     launcher = runner.Launcher()
-    interrupted = launcher.cancel_on_sigint()
+    interrupted = launcher.cancel_on_signals()
     proc = launcher.popen(["sleep", "3"], stdout=subprocess.PIPE)
     send = os.killpg
     terminations = []
@@ -181,6 +182,67 @@ time.sleep(5)
         )
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn(b"exit 37", done.stdout)
+
+    def test_sigterm_stops_discovery_and_active_workers(self):
+        pid_file = self.logs / "helper.pid"
+        for wrapper, worker, args in [
+            ("unit", "test/cpp/sirius_unittest", ["--steps", "context"]),
+            ("sql", "test/unittest", ["--", "test/sql/gpu/cte.test"]),
+        ]:
+            binary = self.logs / worker
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.touch()  # The SQL wrapper checks for its binary before discovery.
+            for discovery in (True, False):
+                with self.subTest(wrapper=wrapper, discovery=discovery):
+                    cmd = [
+                        sys.executable,
+                        ROOT / f"scripts/run_{wrapper}_tests.py",
+                        "--build-dir",
+                        self.logs,
+                    ]
+                    env = dict(os.environ, PID_FILE=str(pid_file))
+                    if discovery:
+                        env.pop("CUDA_VISIBLE_DEVICES", None)
+                        env["PATH"] = f"{self.logs}:{env['PATH']}"
+                        cmd = ["timeout", "10", *cmd]
+                    else:
+                        env["CUDA_VISIBLE_DEVICES"] = "0"
+                        cmd.extend(args)
+                    # Trigger GNU timeout's alarm only once discovery is running.
+                    # For an active test, send TERM directly to the wrapper.
+                    helper = self.logs / "nvidia-smi" if discovery else binary
+                    helper.write_text(
+                        f"""#!{sys.executable}
+import os, signal, time
+from pathlib import Path
+Path(os.environ["PID_FILE"]).write_text(str(os.getpid()))
+os.kill(os.getsid(0), signal.{"SIGALRM" if discovery else "SIGTERM"})
+time.sleep(10)
+"""
+                    )
+                    helper.chmod(0o755)
+                    pid_file.unlink(missing_ok=True)
+                    with subprocess.Popen(
+                        cmd,
+                        env=env,
+                        start_new_session=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                    ) as proc:
+                        try:
+                            output, _ = proc.communicate(timeout=5)
+                        finally:
+                            if proc.poll() is None:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            # Clean up a leaked group only in this test's session.
+                            if pid_file.exists():
+                                pid = int(pid_file.read_text())
+                                with suppress(ProcessLookupError):
+                                    if os.getsid(pid) == proc.pid:
+                                        os.killpg(os.getpgid(pid), signal.SIGKILL)
+                                        self.fail(f"helper {pid} survived cancellation")
+                    self.assertTrue(pid_file.exists(), output)
+                    self.assertEqual(proc.returncode, 124 if discovery else 143, output)
 
     def test_sigint_with_blocked_sigterm(self):
         # Signal the wrapper only, after the helper has blocked SIGTERM and
