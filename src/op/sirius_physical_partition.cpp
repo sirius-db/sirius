@@ -31,6 +31,8 @@
 
 #include <rmm/aligned.hpp>
 
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -547,16 +549,29 @@ std::size_t sirius_physical_partition::no_history_peak_memory_estimate(
   auto const padding    = memory::saturating_mul(
     memory::saturating_mul(memory::saturating_add(partitions, 1), types.size()),
     std::size_t{2} * rmm::CUDA_ALLOCATION_ALIGNMENT);
-  // cuDF 26.10 keeps two row-index arrays, two per-block partition histograms, and a
-  // global histogram alive while allocating the reordered table. Allow a third row-index
-  // array for nullable/wide-column gathering (or the fallback scatter path). Use the full
-  // partition count, including empty partitions, when sizing hashing workspace.
-  auto const num_partitions    = resolved->placement->num_partitions();
-  auto const rows_per_block    = num_partitions <= 1024 ? std::size_t{4096} : std::size_t{256};
-  auto const blocks            = rows / rows_per_block + (rows % rows_per_block != 0);
-  auto const histogram_entries = memory::saturating_add(
-    memory::saturating_mul(memory::saturating_mul(blocks, num_partitions), std::size_t{2}),
-    memory::saturating_add(num_partitions, std::size_t{1}));
+  // Mirror cuDF 26.10's dispatch: the global-memory path has no per-block histograms.
+  // The executor manager selects its execution device before requesting this estimate.
+  // If device attributes are unavailable, retain the larger per-block estimate.
+  auto const num_partitions = resolved->placement->num_partitions();
+  bool per_block_histograms = true;
+  int device = 0, shared_memory_bytes = 0;
+  if (cudaGetDevice(&device) == cudaSuccess &&
+      cudaDeviceGetAttribute(&shared_memory_bytes, cudaDevAttrMaxSharedMemoryPerBlock, device) ==
+        cudaSuccess &&
+      shared_memory_bytes > 0) {
+    per_block_histograms =
+      num_partitions < static_cast<std::size_t>(shared_memory_bytes) / sizeof(cudf::size_type);
+  }
+  // Both paths keep row maps and a global histogram. Allow a third row-index array for
+  // nullable/wide-column gathering or scatter. Count empty partitions in the histograms too.
+  auto histogram_entries = memory::saturating_add(num_partitions, std::size_t{1});
+  if (per_block_histograms) {
+    auto const rows_per_block = num_partitions <= 1024 ? std::size_t{4096} : std::size_t{256};
+    auto const blocks         = rows / rows_per_block + (rows % rows_per_block != 0);
+    histogram_entries         = memory::saturating_add(
+      histogram_entries,
+      memory::saturating_mul(memory::saturating_mul(blocks, num_partitions), std::size_t{2}));
+  }
   auto const workspace = memory::saturating_mul(
     memory::saturating_add(memory::saturating_mul(rows, std::size_t{3}), histogram_entries),
     sizeof(cudf::size_type));

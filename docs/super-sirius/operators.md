@@ -638,9 +638,12 @@ Complex join keys are materialized into columns before this description is const
   for nullable/wide-column gathering or fallback scatter. Infer row count and the largest column
   from input bytes and physical column widths, allowing for a validity mask and buffer alignment.
   Hashing workspace uses the full partition count and is not capped at `2N`, since row indices
-  can exceed the payload for narrow schemas. Variable-width columns, representation changes,
-  unresolved layouts, and the order-preserving path retain the `2N` fallback. Forwarding layouts
-  need no partition workspace.
+  can exceed the payload for narrow schemas. Match cuDF's dispatch using the execution GPU's
+  shared-memory limit: when the partition count is at least that limit divided by the row-index
+  width, omit the two per-block histograms used only by the shared-memory path. If the device
+  limit cannot be queried, retain the larger estimate. Variable-width columns, representation
+  changes, unresolved layouts, and the order-preserving path retain the `2N` fallback.
+  Forwarding layouts need no partition workspace.
   Resident input is already accounted for; the executor adds input materialization separately
   when needed. This is a cold-start payload heuristic, not an upper bound on cuDF scratch;
   measured execution history and allocation-failure retry floors still apply.
