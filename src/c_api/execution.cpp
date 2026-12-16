@@ -21,10 +21,14 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace sirius::c_api {
 namespace {
+
+using execution_outcome =
+  std::variant<std::monostate, transparent::failure_cause, std::exception_ptr>;
 
 struct materialized_result {
   using batches_type = std::list<owned_arrow_array>;
@@ -33,22 +37,54 @@ struct materialized_result {
   std::condition_variable ready;
   batches_type batches;
   bool accepting = true;
-  bool retired   = false;
-  std::exception_ptr exception;
-  std::optional<transparent::failure_cause> failure;
+  std::optional<execution_outcome> outcome;
   std::atomic<uint64_t> rows{0};
   std::atomic<uint64_t> batch_count{0};
 
-  bool wants_batches()
-  {
-    std::lock_guard lock(mutex);
-    return accepting;
-  }
+  class export_permit {
+   public:
+    explicit export_permit(std::unique_lock<std::mutex> lock, materialized_result& result)
+      : lock_(std::move(lock)), result_(result)
+    {
+      lock_.unlock();
+    }
+    export_permit(export_permit&&) noexcept   = default;
+    export_permit& operator=(export_permit&&) = delete;
 
-  void append(owned_arrow_array batch)
+    void publish(owned_arrow_array batch)
+    {
+      // Allocate the queue node before taking the lock. Splicing cannot allocate.
+      batches_type ready_batch;
+      ready_batch.push_back(std::move(batch));
+      lock_.lock();
+      if (result_.accepting) result_.batches.splice(result_.batches.end(), ready_batch);
+      lock_.unlock();
+    }
+
+    // A host allocation failure matters only while the stream still accepts output.
+    [[nodiscard]] bool failure_is_observable()
+    {
+      lock_.lock();
+      const bool observable = result_.accepting;
+      lock_.unlock();
+      return observable;
+    }
+
+   private:
+    std::unique_lock<std::mutex> lock_;
+    materialized_result& result_;
+  };
+
+  [[nodiscard]] std::optional<export_permit> try_export(std::stop_token stop)
   {
-    std::lock_guard lock(mutex);
-    if (accepting) batches.push_back(std::move(batch));
+    std::unique_lock lock(mutex);
+    if (!accepting) return std::nullopt;
+    if (stop.stop_requested()) {
+      // An attached stream must never see a successful result with a skipped batch.
+      lock.unlock();
+      throw duckdb::InterruptException();
+    }
+    return export_permit(std::move(lock), *this);
   }
 
   void close_reader() noexcept
@@ -61,13 +97,13 @@ struct materialized_result {
     }
   }
 
-  void finish() noexcept
+  void finish(execution_outcome terminal) noexcept
   {
     batches_type abandoned;
     {
       std::lock_guard lock(mutex);
-      if (exception || failure) abandoned.swap(batches);
-      retired = true;
+      if (!std::holds_alternative<std::monostate>(terminal)) abandoned.swap(batches);
+      outcome.emplace(std::move(terminal));
     }
     ready.notify_all();
   }
@@ -150,9 +186,13 @@ class host_arrow_sink final : public op::sirius_physical_operator {
       if (table.num_rows() == 0) continue;
       rows += table.num_rows();
       ++batches;
-      if (result_->wants_batches()) {
+      if (auto permit = result_->try_export(stop_)) {
         gpu.wait_for_writer(stream);
-        result_->append(export_host_arrow(table, stream, allocate_));
+        try {
+          permit->publish(export_host_arrow(table, stream, allocate_));
+        } catch (const std::bad_alloc&) {
+          if (permit->failure_is_observable()) throw;
+        }
       }
     }
     result_->rows.fetch_add(rows, std::memory_order_relaxed);
@@ -180,17 +220,17 @@ sirius_status execution_status(transparent::late_failure_cause cause)
   }
 }
 
-sirius_status result_status(const materialized_result& result, sirius_error** error)
+sirius_status result_status(const execution_outcome& outcome, sirius_error** error)
 {
-  if (result.exception) {
+  if (const auto* exception = std::get_if<std::exception_ptr>(&outcome)) {
     try {
-      std::rethrow_exception(result.exception);
+      std::rethrow_exception(*exception);
     } catch (const duckdb::InterruptException& e) {
       return fail(SIRIUS_CANCELLED, e.what(), error);
     }
   }
-  if (result.failure) {
-    return fail(execution_status(result.failure->cause), result.failure->detail, error);
+  if (const auto* failure = std::get_if<transparent::failure_cause>(&outcome)) {
+    return fail(execution_status(failure->cause), failure->detail, error);
   }
   return SIRIUS_SUCCESS;
 }
@@ -252,8 +292,8 @@ int get_next(ArrowArrayStream* stream, ArrowArray* out) noexcept
   return read_stream(stream, out, [&](stream_state& state) {
     auto& result = *state.result;
     std::unique_lock lock(result.mutex);
-    result.ready.wait(lock, [&] { return result.retired; });
-    const auto status = result_status(result, &state.error);
+    result.ready.wait(lock, [&] { return result.outcome.has_value(); });
+    const auto status = result_status(*result.outcome, &state.error);
     if (status != SIRIUS_SUCCESS || result.batches.empty()) return status;
     auto& batch    = result.batches.front();
     *out           = *batch;
@@ -325,6 +365,7 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
     execution->worker =
       std::jthread([state = execution.get(), graph = std::move(graph), inputs = std::move(inputs)](
                      std::stop_token stop) mutable {
+        execution_outcome outcome;
         try {
           auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*state->runtime, [stop] {
                           return stop.stop_requested();
@@ -339,12 +380,15 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
             execution_error = std::current_exception();
             window.report_failure(execution_error);
           }
-          state->result->failure = std::move(window).finish().failure();
-          if (!state->result->failure) state->result->exception = std::move(execution_error);
+          if (auto failure = std::move(window).finish().failure()) {
+            outcome = std::move(*failure);
+          } else if (execution_error) {
+            outcome = std::move(execution_error);
+          }
         } catch (...) {
-          state->result->exception = std::current_exception();
+          outcome = std::current_exception();
         }
-        state->result->finish();
+        state->result->finish(std::move(outcome));
       });
     if (out_stream) {
       *out_stream = {get_schema, get_next, get_last_error, release_stream, reader.release()};
@@ -374,7 +418,7 @@ sirius_status sirius_execution_wait(sirius_execution** execution,
     }
     std::unique_ptr<sirius_execution> state(std::exchange(*execution, nullptr));
     state->worker.join();
-    const auto status = result_status(*state->result, error);
+    const auto status = result_status(*state->result->outcome, error);
     if (status != SIRIUS_SUCCESS) return status;
     *out_report = {state->result->rows.load(std::memory_order_relaxed),
                    state->result->batch_count.load(std::memory_order_relaxed)};

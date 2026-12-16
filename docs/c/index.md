@@ -255,8 +255,9 @@ and wait returns `SIRIUS_CANCELLED`. Copy any diagnostic before the next stream 
 Release schemas obtained with `stream.get_schema` and batches independently. Both can
 outlive the stream and engine.
 
-Releasing the stream discards unread batches and skips new conversions. An in-flight
-conversion can still finish or fail. The query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
+Releasing the stream discards unread batches and skips new conversions. When a host allocation
+failure is observed after the stream closes, the in-flight export is discarded and the query
+continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
 
 ## Ownership and errors
 

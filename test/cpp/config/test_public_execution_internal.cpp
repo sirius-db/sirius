@@ -7,16 +7,22 @@
 #include "data/data_batch_utils.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "sirius_context.hpp"
+#include "utils/host_allocation_fault.hpp"
 #include "utils/scoped_temp_directory.hpp"
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 
 #include <cuda_runtime_api.h>
 
 #include <core_functions_extension.hpp>
+#include <duckdb/common/arrow/arrow.hpp>
 #include <parquet_extension.hpp>
 #include <sirius-c/arrow.h>
 #include <sirius-c/context/config_builder.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -36,6 +42,9 @@
 #include <vector>
 
 extern "C" int sirius_test_read_arrow_batch(ArrowArrayStream* reader);
+
+static_assert(std::string_view(ARROW_STATISTICS_KEY_NULL_COUNT_EXACT) == "ARROW:null_count:exact");
+static_assert(sizeof(ArrowArrayStream::get_next) == sizeof(void*));
 
 namespace {
 
@@ -261,11 +270,16 @@ TEST_CASE("public execution cancels a running query when destroyed",
       saw_stop.store(stop.stop_requested());
     });
   };
+  std::atomic<bool> allocated_after_stop{false};
+  auto allocate = [&](std::size_t size) {
+    allocated_after_stop.store(saw_stop.load());
+    return std::malloc(size);
+  };
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
   const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
+    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe, allocate);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -274,7 +288,12 @@ TEST_CASE("public execution cancels a running query when destroyed",
   CHECK(context->engine->admission_counts().active_queries == 1);
   execution.reset();
   CHECK(saw_stop.load());
+  CHECK_FALSE(allocated_after_stop.load());
   CHECK(context->engine->admission_counts().active_queries == 0);
+  ArrowArray batch{};
+  CHECK(reader.get_next(&reader, &batch) == ECANCELED);
+  CHECK(batch.release == nullptr);
+  if (batch.release) batch.release(&batch);
 }
 
 TEST_CASE("public execution filters the expected values",
@@ -625,4 +644,137 @@ TEST_CASE("the C99 SDK can read an Arrow batch", "[public_context][isolated_cont
   auto owned_reader = own<release_reader>(&reader);
   REQUIRE(status == SIRIUS_SUCCESS);
   CHECK(sirius_test_read_arrow_batch(&reader));
+}
+
+TEST_CASE("closing the public stream discards an in-flight host allocation failure",
+          "[public_context][isolated_context][start]")
+{
+  using namespace std::chrono_literals;
+  auto context  = make_c_context();
+  auto prepared = prepare_c_scan(*context);
+  std::promise<void> entered;
+  std::promise<void> close_completed;
+  auto allocation_started = entered.get_future();
+  auto stream_closed      = close_completed.get_future();
+  auto allocate           = [&](std::size_t) -> void* {
+    entered.set_value();
+    if (stream_closed.wait_for(10s) != std::future_status::ready) {
+      throw std::runtime_error("timed out waiting for stream release");
+    }
+    return nullptr;
+  };
+
+  auto* slot                = prepared.release();
+  sirius_execution* started = nullptr;
+  ArrowArrayStream stream{};
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, &stream, nullptr, {}, allocate);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_stream = own<release_reader>(&stream);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  REQUIRE(allocation_started.wait_for(10s) == std::future_status::ready);
+  owned_stream.reset();
+  close_completed.set_value();
+
+  started = execution.release();
+  sirius_execution_report report{};
+  const auto outcome = sirius_execution_wait(&started, &report, nullptr);
+  execution.reset(started);
+  REQUIRE(outcome == SIRIUS_SUCCESS);
+  CHECK(report.rows == 3);
+  CHECK(report.batches > 0);
+}
+
+TEST_CASE("a public stream preserves cancellation when diagnostic allocation fails",
+          "[.][public_execution_allocation_fault][isolated_context]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  if (!fault::available()) SKIP("requires the host allocation fault helper");
+  using namespace std::chrono_literals;
+  const auto fail_on_report = GENERATE(false, true);
+  auto context              = make_c_context();
+  auto prepared             = prepare_c_scan(*context);
+  auto interrupt            = std::make_exception_ptr(duckdb::InterruptException());
+  std::promise<void> entered;
+  auto in_sink = entered.get_future();
+  std::once_flag first_batch;
+  auto observe = [&](const auto&, ::cuda::stream_ref, std::stop_token stop) {
+    std::call_once(first_batch, [&] {
+      entered.set_value();
+      std::mutex mutex;
+      std::unique_lock lock(mutex);
+      std::condition_variable_any changed;
+      changed.wait_for(lock, stop, 10s, [] { return false; });
+    });
+  };
+
+  auto* slot                = prepared.release();
+  sirius_execution* started = nullptr;
+  ArrowArrayStream stream{};
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, &stream, nullptr, observe);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_stream = own<release_reader>(&stream);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  REQUIRE(in_sink.wait_for(10s) == std::future_status::ready);
+  auto completion = context->engine->window_completion(sirius::make_query_id(1));
+  REQUIRE(completion);
+
+  if (fail_on_report) {
+    fault inject(fault::every_allocation_scope, 1);
+    completion->report_error(interrupt);
+    static_cast<void>(inject.stop());
+    REQUIRE(inject.fired());
+  } else {
+    completion->report_error(interrupt);
+    // ActiveQuery::finish takes this same snapshot of the terminal failure.
+    fault inject(fault::every_allocation_scope, 1);
+    const auto snapshot = completion->failure();
+    static_cast<void>(inject.stop());
+    REQUIRE(inject.fired());
+    CHECK(snapshot.cause == sirius::transparent::late_failure_cause::cancelled);
+    CHECK(snapshot.detail.empty());
+  }
+  execution.reset();
+  ArrowArray batch{};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    CHECK(stream.get_next(&stream, &batch) == ECANCELED);
+    CHECK(batch.release == nullptr);
+    if (batch.release) batch.release(&batch);
+  }
+}
+
+TEST_CASE("host Arrow export preserves sliced column values and validity",
+          "[public_context][isolated_context][start]")
+{
+  const auto stream = cudf::get_default_stream();
+  const std::array<int64_t, 6> values{10, 20, 30, 40, 50, 60};
+  auto column = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT64}, values.size(), cudf::mask_state::ALL_VALID, stream);
+  const cudf::bitmask_type mask = 0b101101;
+  auto view                     = column->mutable_view();
+  REQUIRE(
+    cudaMemcpyAsync(
+      view.data<int64_t>(), values.data(), sizeof(values), cudaMemcpyHostToDevice, stream.get()) ==
+    cudaSuccess);
+  REQUIRE(
+    cudaMemcpyAsync(view.null_mask(), &mask, sizeof(mask), cudaMemcpyHostToDevice, stream.get()) ==
+    cudaSuccess);
+  column->set_null_count(2);
+
+  auto slice = cudf::slice(column->view(), {1, 5}, stream).front();
+  REQUIRE(slice.offset() == 1);
+  auto batch = sirius::c_api::export_host_arrow(cudf::table_view{{slice}}, stream, {});
+  REQUIRE(batch->n_children == 1);
+  const auto& result = *batch->children[0];
+  CHECK(result.offset == 0);
+  CHECK(result.length == 4);
+  CHECK(result.null_count == 2);
+  REQUIRE(result.buffers[0]);
+  CHECK((static_cast<const uint8_t*>(result.buffers[0])[0] & 0b1111) == 0b0110);
+  const auto* data = static_cast<const int64_t*>(result.buffers[1]);
+  CHECK(data[1] == 30);
+  CHECK(data[2] == 40);
 }

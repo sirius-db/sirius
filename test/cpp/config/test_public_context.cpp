@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
+#include "utils/host_allocation_fault.hpp"
 #include "utils/log_test_utils.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
@@ -362,8 +363,11 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
                        "integration/data/iceberg_eq_seq_number/data/data1.parquet";
   REQUIRE(std::filesystem::is_regular_file(fixture));
   sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
-  auto schema            = sirius::Schema::create(fields);
-  REQUIRE(schema);
+  auto schema            = [&] {
+    auto created = sirius::Schema::create(fields);
+    REQUIRE(created);
+    return std::optional<sirius::Schema>(std::move(*created));
+  }();
 
   auto prepare = [&](const std::filesystem::path& path, bool filter_rows) {
     auto scan = sirius::PlanNode::scan_parquet(path.native(), *schema);
@@ -455,6 +459,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     output_schema.children[0]->release = nullptr;
     std::unique_ptr<ArrowSchema, decltype(release_schema)> field_owner(&field, release_schema);
     schema_owner.reset();
+    schema.reset();
 
     // Moved-out children own what they need after parent release and engine shutdown.
     auto replacement = sirius::Context::create(*config);
@@ -711,3 +716,43 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
                                      : "[gpu_alloc] query allocated 2 GPU(s)"));
 }
 #endif
+
+TEST_CASE("public C++ start reserves output storage before submission",
+          "[.][public_execution_allocation_fault][isolated_context]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  if (!fault::available()) SKIP("requires the host allocation fault helper");
+
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
+  const sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
+  auto schema                  = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  REQUIRE(scan);
+  auto plan = sirius::Plan::from_root(*scan);
+  REQUIRE(plan);
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  REQUIRE(prepared);
+
+  fault inject(fault::every_allocation_scope, 1);
+  auto failed            = std::move(*prepared).start();
+  const auto hit         = inject.fired();
+  const auto allocations = inject.stop();
+  CHECK(hit);
+  CHECK(allocations == 1);
+  REQUIRE_FALSE(failed);
+  CHECK(failed.error().code == sirius::ErrorCode::allocation_failure);
+
+  // The same prepared handle remains usable because submission was never attempted.
+  auto started = std::move(*prepared).start();
+  REQUIRE(started);
+  REQUIRE(started->outputs.size() == 1);
+  auto report = std::move(started->execution).wait();
+  REQUIRE(report);
+  CHECK(report->rows == 3);
+}

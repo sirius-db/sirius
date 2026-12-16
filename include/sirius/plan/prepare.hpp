@@ -117,6 +117,13 @@ class PreparedPlan {
   /// Query failures are returned by BatchReader::next() and Execution::wait().
   [[nodiscard]] std::expected<StartedExecution, Error> start() && noexcept
   {
+    StartedExecution started{Execution(nullptr), {}};
+    try {
+      started.outputs.reserve(1);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    }
+
     auto* prepared              = handle_.release();
     sirius_execution* execution = nullptr;
     ArrowArrayStream stream{};
@@ -124,13 +131,9 @@ class PreparedPlan {
     const auto status   = sirius_prepared_plan_start(&prepared, &execution, &stream, &error);
     handle_.reset(prepared);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
-    StartedExecution started{Execution(execution), {}};
-    OutputReader output{"result", BatchReader(stream)};
-    try {
-      started.outputs.push_back(std::move(output));
-    } catch (const std::bad_alloc&) {
-      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
-    }
+
+    started.execution = Execution(execution);
+    if (stream.release) started.outputs.push_back(OutputReader{"result", BatchReader(stream)});
     return started;
   }
 

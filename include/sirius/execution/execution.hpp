@@ -101,7 +101,7 @@ class BatchReader {
     return *this;
   }
 
-  /// Drop unread batches and skip new conversions. In-flight work can still finish or fail.
+  /// Drop unread batches and skip new conversions. The execution continues.
   ~BatchReader()
   {
     if (stream_.release) stream_.release(&stream_);

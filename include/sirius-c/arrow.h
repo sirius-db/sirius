@@ -74,6 +74,10 @@ struct ArrowArray {
   void* private_data;
 };
 
+#endif  // ARROW_C_DATA_INTERFACE
+
+// Earlier Arrow headers can supply the data structs without the statistics keys.
+#ifndef ARROW_STATISTICS_KEY_AVERAGE_BYTE_WIDTH_EXACT
 #define ARROW_STATISTICS_KEY_AVERAGE_BYTE_WIDTH_EXACT       "ARROW:average_byte_width:exact"
 #define ARROW_STATISTICS_KEY_AVERAGE_BYTE_WIDTH_APPROXIMATE "ARROW:average_byte_width:approximate"
 #define ARROW_STATISTICS_KEY_DISTINCT_COUNT_EXACT           "ARROW:distinct_count:exact"
@@ -89,7 +93,7 @@ struct ArrowArray {
 #define ARROW_STATISTICS_KEY_ROW_COUNT_EXACT                "ARROW:row_count:exact"
 #define ARROW_STATISTICS_KEY_ROW_COUNT_APPROXIMATE          "ARROW:row_count:approximate"
 
-#endif  // ARROW_C_DATA_INTERFACE
+#endif  // ARROW_STATISTICS_KEY_AVERAGE_BYTE_WIDTH_EXACT
 
 #ifndef ARROW_C_STREAM_INTERFACE
 #define ARROW_C_STREAM_INTERFACE
