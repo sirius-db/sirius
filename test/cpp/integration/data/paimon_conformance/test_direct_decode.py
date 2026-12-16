@@ -91,6 +91,26 @@ class DirectDecode(unittest.TestCase):
             with self.assertRaises(ForcedCPU):
                 check_execution(*args, 21, cpu)
 
+    def test_empty_plan_cannot_hide_missing_scan(self):
+        args, gpu, cpu = sample(2)
+        missing = replace(gpu, gpu_tasks=0, inputs=(), decoded=(), operators=())
+        for units in [(), iter(()), (iter(()),)]:
+            with self.subTest(units=units), self.assertRaisesRegex(
+                AssertionError, "planned"
+            ):
+                check_pair(*args[:3], (units,), 20, missing, 21, cpu)
+
+    def test_decimal_shape_on_either_execution(self):
+        args, gpu, cpu = sample(2)
+        for value in ([0, [1, 0], 0], "1__0.00", " 10.00", "1e1"):
+            rows = [dict(id=1, amount=value), *gpu.rows[1:]]
+            for a, b in [
+                (replace(gpu, rows=rows), cpu),
+                (gpu, replace(cpu, rows=rows)),
+            ]:
+                with self.subTest(amount=value), self.assertRaises(ValueError):
+                    check_pair(*args, 20, a, 21, b)
+
     def test_control_must_fail_for_cpu_only(self):
         args, gpu, cpu = sample(2)
         for change in [
@@ -180,8 +200,12 @@ class DirectDecode(unittest.TestCase):
         right = scan_sql(bindings[0].table, 1)
         sql = f"SELECT l.* FROM {left} l JOIN {right} r ON l.id=r.id"
         other = replace(bindings[0], snapshot=1)
-        rows = gpu.rows[:2] * 2
-        case = dict(case, rows=[[1, "10.00"]] * 4)
+        rows = gpu.rows[:2] * 2 + [gpu.rows[2]]
+        history = sample(1)[0][0]
+        case = dict(
+            case,
+            rows=[l for l in case["rows"] for r in history["rows"] if l[0] == r[0]],
+        )
         groups = plans[0][0][:1]
         args = case, sql, (*bindings, other), (*plans, (groups,))
         key = Unit(2, 20, 0)
@@ -196,6 +220,15 @@ class DirectDecode(unittest.TestCase):
             operators=(*gpu.operators, Operator((4, 1, 2), "GPU_SCAN", 24)),
         )
         check_execution(*args, 20, both)
+        with self.assertRaises(AssertionError):
+            check_execution(*args, 20, replace(both, rows=rows[:-1]))
+        with self.assertRaisesRegex(AssertionError, "planned"):
+            check_execution(
+                *args[:3],
+                (*plans, iter(())),
+                20,
+                replace(gpu, sql=sql, scans=both.scans, rows=rows),
+            )
         for field in ("scans", "decoded", "inputs", "operators"):
             with self.subTest(field=field), self.assertRaises(AssertionError):
                 check_execution(

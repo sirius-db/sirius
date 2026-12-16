@@ -104,9 +104,11 @@ def check_work(scans, plans, decoded, inputs, operators, *, window, start_ns, en
     require(scans and len(plans) == len(scans), "missing plan")
     expected = {}
     for scan, units in zip(scans, plans, strict=True):
+        units = tuple(units)
         require(units, "missing planned units")
         seen = set()
         for index, groups in enumerate(units):
+            groups = tuple(groups)
             require(groups, "empty planned unit")
             for group in groups:
                 identity = (group.path, group.index)
@@ -224,6 +226,7 @@ def check_execution(case, sql, bindings, plans, generation, result):
         "stale execution",
     )
     check_bindings(bindings, result.scans, generation)
+    require(type(result.rows) is list, "missing result rows")
     require(result.columns == case["columns"], "wrong SQL types")
     compare_rows(case, result.rows)
     require(
