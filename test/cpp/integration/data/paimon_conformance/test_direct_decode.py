@@ -22,7 +22,6 @@ from direct_decode import (
 )
 from run_conformance import scan_sql
 
-
 HERE = Path(__file__).resolve().parent
 
 
@@ -191,6 +190,18 @@ class DirectDecode(unittest.TestCase):
         ]:
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 check_execution(*args, 20, replace(gpu, **change))
+
+    def test_additional_tasks_must_identify_the_operator(self):
+        args, gpu, cpu = sample(2)
+
+        def with_extra(name):
+            op = Operator((4, 1, 2), name, 26)
+            return replace(gpu, gpu_tasks=2, operators=(*gpu.operators, op))
+
+        check_pair(*args, 20, with_extra("FILTER"), 21, cpu)
+        for name in (None, "", "  ", "GPU_SCAN", " GPU_SCAN ", "gpu_scan", 42):
+            with self.subTest(name=name), self.assertRaises(AssertionError):
+                check_pair(*args, 20, with_extra(name), 21, cpu)
 
     def test_two_inputs_cannot_share_evidence(self):
         args, gpu, _ = sample(2)

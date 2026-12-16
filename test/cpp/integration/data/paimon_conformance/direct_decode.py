@@ -4,6 +4,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
+import re
 
 from run_conformance import compare_rows
 
@@ -170,6 +171,10 @@ def check_work(scans, plans, decoded, inputs, operators, *, window, start_ns, en
         require(
             number(op.completed_ns) and start_ns < op.completed_ns <= end_ns,
             "operator outside execution",
+        )
+        require(
+            isinstance(op.name, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", op.name),
+            "invalid operator name",
         )
         if op.name == "GPU_SCAN":
             require(
