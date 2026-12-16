@@ -61,11 +61,12 @@ namespace sirius::op::join {
                                             ::cuda::stream_ref stream);
 
 /**
- * @brief A bound on the largest `cudf::row_bit_count` of @p table's rows in bytes, counting a
- *        DICTIONARY32 column by its codes, computed on the host: the row size when every row has
- *        the same size, and otherwise the size of all rows.
+ * @brief The largest `cudf::row_bit_count` of @p table's rows in bytes, or a bound on it: each
+ *        column's largest value, a STRING column's longest string.
  *
- * @return nullopt when a column is neither fixed width, STRING nor DICTIONARY32.
+ * @param stream CUDA stream for the device work; synchronized before returning.
+ * @return nullopt when a column is neither fixed width nor STRING, including a DICTIONARY32
+ *         column, whose output slices each copy its keys.
  */
 [[nodiscard]] std::optional<std::size_t> max_row_bytes(cudf::table_view const& table,
                                                        ::cuda::stream_ref stream);

@@ -283,6 +283,7 @@ cudf::size_type fit_probe_rows(cudf::table_view const& probe,
                                cudf::column_view const& other_map,
                                cudf::size_type num_probe_rows,
                                std::size_t max_bytes,
+                               std::size_t slice_bytes,
                                ::cuda::stream_ref stream)
 {
   auto const num_pairs = probe_map.size();
@@ -297,7 +298,30 @@ cudf::size_type fit_probe_rows(cudf::table_view const& probe,
   auto const pairs = thrust::counting_iterator<cudf::size_type>(0);
   auto const total = thrust::transform_reduce(
     policy, pairs, pairs + num_pairs, bytes, int64_t{0}, thrust::plus<int64_t>{});
-  if (total <= target) { return num_probe_rows; }
+
+  // Every output slice copies the dictionary keys, so the rows get what the copies leave.
+  int64_t row_target   = target;
+  auto const key_bytes = probe_cost.slice_bytes + other_cost.slice_bytes;
+  if (key_bytes > 0) {
+    if (key_bytes >= target) { return 1; }
+    // An unsliced output copies them once. A sliced one is cut as plan_output_slices cuts it,
+    // whose slices hold at most the smaller of the target less the keys and half the target.
+    // Each slice but the last holds more than that less the largest row, so r row bytes take at
+    // most r / room + 1 slices, and r + (r / room + 1) * key_bytes must fit in the target.
+    double rows_share = 1.0;
+    if (slice_bytes > 0) {
+      auto const slice_target = static_cast<int64_t>(
+        std::min<std::size_t>(slice_bytes, std::numeric_limits<int64_t>::max()));
+      auto const per_slice   = std::min(slice_target - key_bytes, slice_target / 2);
+      auto const largest_row = thrust::transform_reduce(
+        policy, pairs, pairs + num_pairs, bytes, int64_t{0}, thrust::maximum<int64_t>{});
+      auto const room = static_cast<double>(std::max<int64_t>(per_slice - largest_row, 1));
+      rows_share      = room / (room + static_cast<double>(key_bytes));
+    }
+    row_target = std::max<int64_t>(
+      static_cast<int64_t>(static_cast<double>(target - key_bytes) * rows_share), 1);
+  }
+  if (total <= row_target) { return num_probe_rows; }
 
   rmm::device_uvector<int64_t> running(num_probe_rows, stream);
   CUDF_CUDA_TRY(cudaMemsetAsync(running.data(), 0, running.size() * sizeof(int64_t), stream.get()));
@@ -307,7 +331,7 @@ cudf::size_type fit_probe_rows(cudf::table_view const& probe,
                    add_to_probe_row{bytes, probe_map.data<cudf::size_type>(), running.data()});
   thrust::inclusive_scan(policy, running.begin(), running.end(), running.begin());
   auto const fits = static_cast<cudf::size_type>(
-    thrust::upper_bound(policy, running.begin(), running.end(), target) - running.begin());
+    thrust::upper_bound(policy, running.begin(), running.end(), row_target) - running.begin());
   return std::max<cudf::size_type>(fits, 1);
 }
 

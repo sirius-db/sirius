@@ -2706,14 +2706,19 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         auto const other_max = join::max_row_bytes(other_out, stream);
         std::optional<std::size_t> pair_bound;
         if (probe_max && other_max) { pair_bound = memory::saturating_add(*probe_max, *other_max); }
-        fit = [probe_out, other_out, range_bytes, pair_bound, stream](
+        fit = [probe_out,
+               other_out,
+               range_bytes,
+               pair_bound,
+               slice_bytes = _hash_partition_bytes,
+               stream](
                 cudf::column_view probe_map, cudf::column_view other_map, cudf::size_type rows) {
           if (pair_bound && memory::saturating_mul(static_cast<std::size_t>(probe_map.size()),
                                                    *pair_bound) <= range_bytes) {
             return rows;
           }
           return join::fit_probe_rows(
-            probe_out, probe_map, other_out, other_map, rows, range_bytes, stream);
+            probe_out, probe_map, other_out, other_map, rows, range_bytes, slice_bytes, stream);
         };
       }
     }

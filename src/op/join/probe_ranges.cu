@@ -31,15 +31,18 @@
 
 #include <cuda_runtime_api.h>
 #include <thrust/binary_search.h>
+#include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/reduce.h>
 #include <thrust/scan.h>
+#include <thrust/transform_reduce.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <type_traits>
 
 namespace sirius::op::join {
 
@@ -122,15 +125,52 @@ std::optional<int64_t> host_total_bits(cudf::table_view const& table, ::cuda::st
   return bits;
 }
 
+template <typename Offset>
+struct string_length {
+  Offset const* offsets;
+  __device__ int64_t operator()(cudf::size_type row) const
+  {
+    return static_cast<int64_t>(offsets[row + 1] - offsets[row]);
+  }
+};
+
+//! The bytes of the longest string in a STRING @p column.
+int64_t longest_string(cudf::column_view const& column, ::cuda::stream_ref stream)
+{
+  if (column.size() == 0) { return 0; }
+  auto const offsets = cudf::strings_column_view(column).offsets();
+  auto const policy  = rmm::exec_policy(stream, cudf::get_current_device_resource_ref());
+  auto const rows    = thrust::counting_iterator<cudf::size_type>(0);
+  auto const longest = [&](auto const* data) {
+    using offset_type = std::remove_cv_t<std::remove_pointer_t<decltype(data)>>;
+    return thrust::transform_reduce(policy,
+                                    rows,
+                                    rows + column.size(),
+                                    string_length<offset_type>{data + column.offset()},
+                                    int64_t{0},
+                                    thrust::maximum<int64_t>{});
+  };
+  return offsets.type().id() == cudf::type_id::INT64 ? longest(offsets.data<int64_t>())
+                                                     : longest(offsets.data<int32_t>());
+}
+
 }  // namespace
 
 std::optional<std::size_t> max_row_bytes(cudf::table_view const& table, ::cuda::stream_ref stream)
 {
   if (table.num_columns() == 0 || table.num_rows() == 0) { return 0; }
-  if (rows_have_equal_size(table)) { return average_row_bytes(table, stream); }
-  auto const bits = host_total_bits(table, stream);
-  if (!bits) { return std::nullopt; }
-  return static_cast<std::size_t>((*bits + 7) / 8);
+  int64_t bits = 0;
+  for (auto const& column : table) {
+    bits += column.nullable() ? 1 : 0;
+    if (cudf::is_fixed_width(column.type())) {
+      bits += 8 * static_cast<int64_t>(cudf::size_of(column.type()));
+    } else if (column.type().id() == cudf::type_id::STRING) {
+      bits += 32 + 8 * longest_string(column, stream);
+    } else {
+      return std::nullopt;
+    }
+  }
+  return static_cast<std::size_t>((bits + 7) / 8);
 }
 
 std::size_t average_row_bytes(cudf::table_view const& table, ::cuda::stream_ref stream)

@@ -74,6 +74,9 @@ namespace sirius::op::join {
  * each probe row's output and returns how many rows from the first fit, or @p num_probe_rows when
  * all of them do.
  *
+ * The output counts the dictionary keys each of its slices copies: the slices plan_output_slices
+ * cuts it into at @p slice_bytes, or one when @p slice_bytes is zero.
+ *
  * @param stream CUDA stream for the device work; synchronized before returning.
  */
 [[nodiscard]] cudf::size_type fit_probe_rows(cudf::table_view const& probe,
@@ -82,6 +85,7 @@ namespace sirius::op::join {
                                              cudf::column_view const& other_map,
                                              cudf::size_type num_probe_rows,
                                              std::size_t max_bytes,
+                                             std::size_t slice_bytes,
                                              ::cuda::stream_ref stream);
 
 }  // namespace sirius::op::join

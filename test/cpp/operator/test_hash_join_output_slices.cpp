@@ -22,7 +22,10 @@
 #include "operator_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
 
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/encode.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 
@@ -46,6 +49,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -528,12 +532,14 @@ TEST_CASE("row sizes counted on the host match cudf::row_bit_count for a sliced 
     space);
   auto const table = cudf::slice(sirius::get_cudf_table_view(*batch), {1, 4})[0];
   int64_t bits     = 0;
+  int64_t max_bits = 0;
   for (auto const row_bits : copy_column_to_host<int32_t>(cudf::row_bit_count(table, s)->view())) {
     bits += row_bits;
+    max_bits = std::max<int64_t>(max_bits, row_bits);
   }
   auto const bytes = static_cast<std::size_t>((bits + 7) / 8);
   CHECK(sirius::op::join::average_row_bytes(table, s) == (bytes + 2) / 3);
-  CHECK(sirius::op::join::max_row_bytes(table, s) == bytes);
+  CHECK(sirius::op::join::max_row_bytes(table, s) == static_cast<std::size_t>((max_bits + 7) / 8));
 }
 
 TEST_CASE("plan_probe_ranges splits probe rows by their matches", "[hash_join_probe_ranges]")
@@ -602,7 +608,7 @@ TEST_CASE("fit_probe_rows keeps the leading probe rows whose output fits",
   auto const build     = sirius::get_cudf_table_view(*build_batch);
   auto const fit       = [&](std::size_t max_bytes) {
     return sirius::op::join::fit_probe_rows(
-      probe, probe_map, build, build_map, 4, max_bytes, default_stream());
+      probe, probe_map, build, build_map, 4, max_bytes, 0, default_stream());
   };
   // Each output row takes 1,000 characters, a string offset and an INTEGER: 1,008 bytes, so each
   // probe row's two take 2,016.
@@ -811,6 +817,73 @@ TEST_CASE("wide probe rows diluted by many unmatched rows still split at the def
     INFO("task " << task << " of " << output.num_tasks);
     CHECK(output.task_bytes[task] <= static_cast<int64_t>(target + output.task_rows[task]));
   }
+}
+
+TEST_CASE("a task's output counts the dictionary keys each of its slices copies",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // 49,152 probe rows each match 100 build rows: 4,915,200 output rows of 16 bytes (three
+  // INTEGERs and a dictionary code), 75 MiB. Gathered in 512 KiB batches, each also copying the
+  // 384 keys of 1 KiB, a single task would hold about 304 MiB.
+  constexpr uint64_t target = 256ULL << 20;
+  auto& space               = *get_default_gpu_space();
+  auto const stream         = default_stream();
+  std::vector<std::string> payloads(49'152);
+  for (std::size_t i = 0; i < payloads.size(); ++i) {
+    payloads[i] = std::to_string(i % 384);
+    payloads[i].resize(1024, 'x');
+  }
+  auto const strings = make_string_batch(space, payloads);
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(cudf::dictionary::encode(sirius::get_cudf_table_view(*strings).column(0),
+                                             cudf::data_type{cudf::type_id::INT32},
+                                             stream));
+  auto const dictionary = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                                  space,
+                                                  stream,
+                                                  sirius::telemetry::batch_telemetry_info{});
+  auto const left       = concatenate_batches_horizontal(
+    {make_numeric_batch<int32_t>(
+       space, std::vector<int32_t>(payloads.size(), 0), cudf::type_id::INT32),
+           dictionary},
+    space);
+  std::vector<int32_t> right_values(100);
+  std::iota(right_values.begin(), right_values.end(), 0);
+  auto const right = make_two_column_batch<int32_t, int32_t>(space,
+                                                             std::vector<int32_t>(100, 0),
+                                                             right_values,
+                                                             cudf::type_id::INT32,
+                                                             std::nullopt,
+                                                             cudf::type_id::INT32);
+
+  auto join   = make_join(duckdb::JoinType::INNER, 512ULL << 10);
+  auto output = join.hash_join->execute(pipelineable_operator_data({left, right}), stream);
+  std::size_t num_tasks  = 0;
+  std::size_t total_rows = 0;
+  while (output) {
+    ++num_tasks;
+    std::size_t bytes = 0;
+    std::set<char const*> key_buffers;
+    for (auto const& batch :
+         dynamic_cast<pipelineable_operator_data&>(*output).get_data_batches()) {
+      auto const view = sirius::get_cudf_table_view(*batch);
+      REQUIRE(view.column(1).type().id() == cudf::type_id::DICTIONARY32);
+      auto const keys = cudf::dictionary_column_view(view.column(1)).keys();
+      cudf::strings_column_view const key_strings(keys);
+      if (key_buffers.insert(key_strings.chars_begin(stream)).second) {
+        bytes += key_strings.chars_size(stream) + (keys.size() + 1) * sizeof(int32_t);
+      }
+      bytes += static_cast<std::size_t>(view.num_rows()) * 4 * sizeof(int32_t);
+      total_rows += view.num_rows();
+    }
+    INFO("task " << num_tasks << ": " << key_buffers.size() << " key copies");
+    CHECK(bytes <= target);
+    auto next = join.hash_join->next_probe_range_task();
+    if (!next) { break; }
+    output = join.hash_join->execute(*next, stream);
+  }
+  CHECK(num_tasks > 1);
+  CHECK(total_rows == 4'915'200);
 }
 
 TEST_CASE("an INNER join probing with its right side pairs the rows of each side correctly",
