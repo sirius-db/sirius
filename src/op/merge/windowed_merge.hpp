@@ -209,9 +209,9 @@ using run_fallback_fn =
  * Memory: the window buffers, the merge scratch and the output come from the `mr` of run(). The
  * readers allocate from the default allocator of the GPU space, on the stream of the run() that
  * reads: the temporaries of a refill and, for a compressed batch, the decode state its reader
- * keeps with the run between refills (dropped with the run's rows, and by the reader when a
- * later run() uses another stream). The operator passes that same allocator as `mr`, so all of
- * it is charged to the task whose reservation is attached to the stream.
+ * keeps with the run between the refills of one run() (dropped with the run's rows, and when
+ * run() returns). The operator passes that same allocator as `mr`, so all of it is charged to
+ * the task whose reservation is attached to the stream.
  *
  * run() stops when its output reaches cfg.output_target_bytes or every cursor is exhausted, and
  * returns ONE table (0 rows only if all inputs were already exhausted). `cursors` are written
@@ -222,7 +222,11 @@ using run_fallback_fn =
  * but did not emit, as long as the cursors are where that run() left them (rebase_consumed()
  * keeps them consistent); rows buffered for another position are dropped. A run() that throws
  * drops and frees every buffer, so a retry reads them again from the unchanged cursors. No read
- * lock outlives a run().
+ * lock and no reader state outlives a run(): a reader state owns a share of its batch's backing
+ * store (see compression::compressed_reader_state), so between two tasks the merger holds none
+ * and a downgrade of a run frees the tier it leaves. The first refill of a run in each run()
+ * builds the state again; for a compressed batch that parses its header and rebuilds the decode
+ * cursors.
  *
  * Lifetime: the cursor span, the reader registry, the GPU space and the memory resource the
  * buffers were allocated from (the `mr` of the run() calls, which must be the same resource in

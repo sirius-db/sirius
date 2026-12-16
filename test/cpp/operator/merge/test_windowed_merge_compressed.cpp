@@ -920,7 +920,7 @@ TEST_CASE("windowed_merger keeps the compressed readers' memory in the task's GP
   tiers_fixture fx;
   scoped_spill_compression compression;
   // Dictionary, bitpack and delta columns: their readers keep decode state on the device from
-  // one refill to the next, and so from one run() to the next.
+  // one refill to the next of a run().
   compressed_runs runs(fx,
                        {{.batch_rows = {9000}, .null_keys = 50},
                         {.batch_rows = {7000}, .null_keys = 0},
@@ -948,8 +948,8 @@ TEST_CASE("windowed_merger keeps the compressed readers' memory in the task's GP
         REQUIRE(chunks.size() < 1000);
         chunks.push_back(merger.run(fx.stream_view(), fx.mr(), &stats));
         views.push_back(chunks.back()->view());
-        // Between two run() calls the merger holds its windows and the readers' state: all of
-        // it in the GPU space, none in the current device resource.
+        // During a run() the merger holds its windows and the readers' state, and between two
+        // calls its windows: all of it in the GPU space, none in the current device resource.
         CHECK(current.get_bytes_counter().value == 0);
         if (!all_exhausted(runs.cursors)) {
           CHECK(fx.gpu->get_available_memory() < available_before);
