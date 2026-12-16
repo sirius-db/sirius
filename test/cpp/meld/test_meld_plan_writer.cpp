@@ -30,6 +30,10 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/error.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
@@ -762,6 +766,12 @@ TEST_CASE("write_meld_plan writes an inner join that Meld runs", "[meld_plan_wri
     rows.insert({xs[at], ys[at], sums[at]});
   }
   CHECK(rows == std::multiset<row>{{20.0, 25.0, 45.0}, {40.0, 45.0, 85.0}});
+
+  rmm::mr::limiting_resource_adaptor buffer{
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}, 1};
+  CHECK_THROWS_AS(
+    unit->build(build, cudf::get_default_stream(), ::cuda::mr::device_resource_ref{buffer}),
+    rmm::out_of_memory);
 }
 
 TEST_CASE("write_meld_plan does not hand Meld a join it would not hash", "[meld_plan_writer]")

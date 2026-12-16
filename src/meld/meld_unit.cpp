@@ -739,16 +739,19 @@ std::shared_ptr<meld_join_table const> meld_unit::build(
   auto& parsed = lease.plan();
   if (!parsed.build) { throw internal_exception("a unit that does not join is built a table"); }
 
-  auto table    = std::make_shared<meld_join_table>();
-  table->memory = std::make_unique<resource_allocator>(mr);
+  auto table      = std::make_shared<meld_join_table>();
+  auto memory     = std::make_unique<resource_allocator>(mr);
+  auto& allocator = *memory;
+  table->memory   = std::move(memory);
   llvm::StringMap<mlir::meld::BoundTable> tables;
   tables[parsed.build->tableName] = bind_batch(build, *parsed.build, _build_column_names, stream);
-  auto options    = gpu_options(rmm::get_current_cuda_device().value(), *table->memory);
-  options.planKey = parsed.text;
+  auto options                    = gpu_options(rmm::get_current_cuda_device().value(), allocator);
+  options.planKey                 = parsed.text;
   stream.sync();
   auto built = mlir::meld::buildJoinTables(
     *parsed.module, parsed.inputs, tables, mlir::meld::DictionaryMap(), options);
   if (mlir::failed(built)) {
+    allocator.rethrow_out_of_memory();
     throw internal_exception(lease.run_session().why("Meld could not build a join's table"));
   }
   table->tables = std::move(*built);
