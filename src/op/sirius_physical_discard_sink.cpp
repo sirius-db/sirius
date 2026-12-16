@@ -249,7 +249,8 @@ std::unique_ptr<operator_data> sirius_physical_discard_sink::execute(
 
   // The read locks are the prepared ones when the task prepared its input; a batch that was not
   // prepared is locked in the tier it is in and counted from its metadata.
-  auto const batches = input->get_read_only_batches();
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = input->read_only_batch_view(transient);
 
   // The count row goes to the task's GPU memory space, or failing that (an input that was not
   // prepared) to the space of the first input batch that is on the GPU.

@@ -183,8 +183,6 @@ void pipelineable_operator_data::prepare_for_processing(
             _materialize_on_gpu
               ? pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)
               : pipeline::lock_batch_in_place(batch, requested_memory_space, stream)) {
-        pipeline::lock_and_prepare_batch_result result = *maybe_result;
-
         std::visit(
           cucascade::utils::overloaded{
             [&ro_batches](pipeline::lock_to_existing_batch& result) {
@@ -206,7 +204,7 @@ void pipelineable_operator_data::prepare_for_processing(
               ro_batches.push_back(std::move(result.ro_lock));
             },
           },
-          result);
+          *maybe_result);
       } else {
         throw sirius::internal_exception(
           "pipelineable_operator_data: failed to lock batch {} for processing, state: {}",

@@ -160,6 +160,16 @@ TEST_CASE("prepare locks a batch in place when the input does not materialize on
   pipelineable_operator_data input(std::vector<std::shared_ptr<cucascade::data_batch>>{batch});
   input.set_materialize_on_gpu(false);
 
+  // Without a prepared input the view pins the batch only for the caller's scope.
+  {
+    std::vector<cucascade::read_only_data_batch> transient;
+    auto const view = input.read_only_batch_view(transient);
+    REQUIRE(view.size() == 1);
+    CHECK(view.data() == transient.data());
+    CHECK(batch->get_read_only_count() == 1);
+  }
+  REQUIRE(batch->get_read_only_count() == 0);
+
   const auto gpu_available_before = f.gpu0->get_available_memory();
   input.prepare_for_processing(f.gpu0, stream);
   stream.synchronize();
@@ -171,8 +181,11 @@ TEST_CASE("prepare locks a batch in place when the input does not materialize on
   REQUIRE(batch->get_state() == cucascade::batch_state::read_only);
   REQUIRE(f.gpu0->get_available_memory() == gpu_available_before);
   {
-    auto ro_batches = input.get_read_only_batches();
+    std::vector<cucascade::read_only_data_batch> transient;
+    auto const ro_batches = input.read_only_batch_view(transient);
     REQUIRE(ro_batches.size() == 1);
+    REQUIRE(transient.empty());
+    REQUIRE(batch->get_read_only_count() == 1);
     REQUIRE(ro_batches[0].get_batch_id() == source_id);
     REQUIRE(ro_batches[0].get_current_tier() == tier);
     REQUIRE(ro_batches[0].get_memory_space()->get_id() == space->get_id());
@@ -181,7 +194,7 @@ TEST_CASE("prepare locks a batch in place when the input does not materialize on
               nullptr);
     }
   }
-  // The stored locks keep the batch pinned after the transient copies above are gone.
+  // Inspecting the prepared batch leaves the input's own lock in place.
   REQUIRE(batch->get_state() == cucascade::batch_state::read_only);
   REQUIRE_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
 
@@ -223,7 +236,8 @@ TEST_CASE(
   REQUIRE(f.gpu0->get_available_memory() == gpu0_available_before);
   REQUIRE(f.gpu1->get_available_memory() == gpu1_available_before);
   {
-    auto ro_batches = input.get_read_only_batches();
+    std::vector<cucascade::read_only_data_batch> transient;
+    auto const ro_batches = input.read_only_batch_view(transient);
     REQUIRE(ro_batches.size() == 1);
     REQUIRE(ro_batches[0].get_batch_id() == source_id);
     REQUIRE(ro_batches[0].get_current_tier() == cucascade::memory::Tier::GPU);
@@ -290,21 +304,20 @@ TEST_CASE("prepare of an input that does not materialize on the GPU races a down
 
     // Whichever side won, the input holds a lock on the batch in the tier it ended up in.
     REQUIRE(input.get_data_batches().at(0) == batch);
-    cucascade::memory::Tier locked_tier{};
-    {
-      auto ro_batches = input.get_read_only_batches();
-      REQUIRE(ro_batches.size() == 1);
-      REQUIRE(ro_batches[0].get_memory_space() != nullptr);
-      locked_tier = ro_batches[0].get_current_tier();
-    }
-    const bool on_gpu = locked_tier == cucascade::memory::Tier::GPU;
+    std::vector<cucascade::read_only_data_batch> transient;
+    auto const ro_batches = input.read_only_batch_view(transient);
+    REQUIRE(transient.empty());
+    REQUIRE(ro_batches.size() == 1);
+    REQUIRE(ro_batches[0].get_memory_space() != nullptr);
+    auto const locked_tier = ro_batches[0].get_current_tier();
+    const bool on_gpu      = locked_tier == cucascade::memory::Tier::GPU;
     REQUIRE((on_gpu || locked_tier == cucascade::memory::Tier::HOST));
 
     // While the lock is held the batch cannot be taken exclusively, so a downgrade skips it.
     REQUIRE_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
     const auto freed_while_locked = executor.request_free_memory_and_wait(free_everything);
     REQUIRE(freed_while_locked == 0);
-    REQUIRE(input.get_read_only_batches().at(0).get_current_tier() == locked_tier);
+    REQUIRE(ro_batches[0].get_current_tier() == locked_tier);
 
     // Released, it is downgradable again; this also leaves the repository with nothing on the
     // GPU for the next iteration.
@@ -328,7 +341,8 @@ TEST_CASE("prepare converts a host batch to the GPU when the input materializes 
   REQUIRE(input.materializes_on_gpu());
   input.prepare_for_processing(f.gpu0, stream);
 
-  auto ro_batches = input.get_read_only_batches();
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const ro_batches = input.read_only_batch_view(transient);
   REQUIRE(ro_batches.size() == 1);
   REQUIRE(ro_batches[0].get_batch_id() == source_id);
   REQUIRE(ro_batches[0].get_current_tier() == cucascade::memory::Tier::GPU);

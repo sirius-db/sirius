@@ -187,9 +187,14 @@ Conversions that land data on the HOST tier draw down a caller-owned reservation
 
 **Files:** `src/op/sirius_physical_operator.hpp`, `src/pipeline/gpu_pipeline_executor.cpp`, `src/pipeline/gpu_pipeline_task.hpp`
 
-A task that runs out of GPU memory is rescheduled with the same input object and a raised
-**retry reservation floor**: the larger of twice the reservation it had and its live allocations
-plus the failed request. The next attempt reserves at least the floor.
+The **retry reservation floor** sets a minimum for the next attempt's memory estimate.
+The executor caps the request at the memory space's limit and can proceed with a partial grant.
+The actual reservation can therefore be smaller than the floor.
+
+A GPU OOM during input preparation or the operator loop sets the floor to the largest of its
+previous value, twice the current reservation, live allocations plus the failed request, and
+1 MiB. An unknown request size counts as 1 MiB. A GPU OOM while restoring deferred columns
+at the sink leaves the floor unchanged.
 
 `operator_data::shrink_for_retry()` lets a task input reduce its own working set instead. The GPU
 pipeline executor's reschedule path calls it on the input that will be retried, when the task ran
@@ -201,9 +206,8 @@ alone too.
 - A pipelineable input's read-only locks are released before the call, so an override may lock,
   spill or drop its batches.
 - When it returns `true`, the rescheduled task inherits the floor as it was before this OOM
-  (`inherit_retry_reservation_floor_before_last_oom()`), so the retry asks for the smaller
-  estimate the input now reports.
-- When it returns `false`, the raised floor is inherited as usual.
+  (`inherit_retry_reservation_floor_before_last_oom()`). The normal estimate can still be higher.
+- When it returns `false`, the rescheduled task inherits the current floor, including any increase.
 - The retry count increments either way, so the retry limit bounds a run of shrinks.
 
 The default returns `false`, and no task input in the tree overrides it.

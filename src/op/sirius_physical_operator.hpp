@@ -40,6 +40,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -295,11 +296,7 @@ class operator_data {
 /**
  * @brief Operator data carrying data batches for pipeline execution.
  *
- * Unifies idle and read-only-locked batch access in a single container. Holds an
- * optional vector of idle data_batch shared_ptrs and/or an optional vector of
- * read_only_data_batch RAII accessors. Lazy conversion is performed on demand:
- *   - get_data_batches() populates _data_batches from _read_only_data_batches if needed
- *   - get_read_only_batches() populates _read_only_data_batches from _data_batches if needed
+ * Holds batch pointers and, once prepared, read-only accessors for the same batches.
  *
  * prepare_for_processing() locks idle batches and stores the result in
  * _read_only_data_batches. remove_read_only_lock() releases all shared locks.
@@ -366,10 +363,24 @@ class pipelineable_operator_data : public operator_data {
     const;
 
   /**
-   * @brief Get read-only accessors for the batches. Returns the pin locks acquired by
-   * prepare_for_processing if present, otherwise transient read locks built from the idle batches.
+   * @brief Get owning read handles. Copying a prepared handle takes another shared lock.
+   * Use read_only_batch_view() to inspect batches already locked by this thread.
    */
   [[nodiscard]] std::vector<::cucascade::read_only_data_batch> get_read_only_batches() const;
+
+  /**
+   * @brief Borrow the prepared handles, or keep temporary locks in @p transient for idle input.
+   *
+   * The view expires when the input releases its locks or the temporary handles are destroyed.
+   * Pass an empty vector and keep it alive for the duration of the read.
+   */
+  [[nodiscard]] std::span<const ::cucascade::read_only_data_batch> read_only_batch_view(
+    std::vector<::cucascade::read_only_data_batch>& transient) const
+  {
+    if (_read_only_data_batches) { return *_read_only_data_batches; }
+    transient = get_read_only_batches();
+    return transient;
+  }
 
   /**
    * @brief Forward the same batches in a plain payload, retaining their read locks.
@@ -415,8 +426,8 @@ class pipelineable_operator_data : public operator_data {
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
   {
     std::size_t total = 0;
-    auto ro_batches   = get_read_only_batches();
-    for (auto const& ro : ro_batches) {
+    std::vector<::cucascade::read_only_data_batch> transient;
+    for (auto const& ro : read_only_batch_view(transient)) {
       if (!ro.get_data()) { continue; }
       total = memory::saturating_add(total, ro.get_data()->get_uncompressed_data_size_in_bytes());
     }
@@ -426,7 +437,8 @@ class pipelineable_operator_data : public operator_data {
   [[nodiscard]] std::string get_origin_tiers() const override
   {
     std::array<bool, static_cast<std::size_t>(::cucascade::memory::Tier::SIZE)> present{};
-    for (auto const& ro : get_read_only_batches()) {
+    std::vector<::cucascade::read_only_data_batch> transient;
+    for (auto const& ro : read_only_batch_view(transient)) {
       if (!ro.get_data()) { continue; }
       auto tier = static_cast<std::size_t>(ro.get_current_tier());
       if (tier < present.size()) { present[tier] = true; }

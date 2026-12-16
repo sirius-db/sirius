@@ -1159,7 +1159,8 @@ TEST_CASE("gpu_pipeline_task runs an operator over a host batch left in its tier
     std::optional<std::size_t> rows_seen;
     ctx.stub_op->on_execute = [&](const sirius::op::operator_data& input, ::cuda::stream_ref) {
       auto& pipelineable = dynamic_cast<const sirius::op::pipelineable_operator_data&>(input);
-      auto const batches = pipelineable.get_read_only_batches();
+      std::vector<cucascade::read_only_data_batch> transient;
+      auto const batches = pipelineable.read_only_batch_view(transient);
       REQUIRE(batches.size() == 1);
       CHECK(batches[0].get_current_tier() == cucascade::memory::Tier::HOST);
       rows_seen = sirius::representation_num_rows(batches[0].get_data());

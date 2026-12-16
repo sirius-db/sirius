@@ -145,8 +145,9 @@ void log_operator_data(const op::sirius_physical_operator& op,
   size_t num_batches     = 0;
 
   if (auto* p_data = dynamic_cast<const op::pipelineable_operator_data*>(&data)) {
-    const auto& batches = p_data->get_read_only_batches();
-    num_batches         = batches.size();
+    std::vector<cucascade::read_only_data_batch> transient;
+    const auto batches = p_data->read_only_batch_view(transient);
+    num_batches        = batches.size();
     for (auto const& batch : batches) {
       auto const* data = batch.get_data();
       if (!data) { continue; }
@@ -214,7 +215,8 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   if (directive.empty()) { return nullptr; }
   auto const* input = dynamic_cast<op::pipelineable_operator_data const*>(&input_data);
   if (input == nullptr) { return nullptr; }
-  auto const& batches = input->get_read_only_batches();
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = input->read_only_batch_view(transient);
   if (batches.empty()) { return nullptr; }
 
   std::vector<cudf::table_view> views;

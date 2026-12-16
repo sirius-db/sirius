@@ -744,9 +744,14 @@ TEST_CASE("sirius_physical_discard_sink counts a task whose batches all spilled,
 
   // What the task does: prepare for its GPU memory space, then run.
   input->prepare_for_processing(fixture.gpu0, stream);
-  CHECK(host_batch->to_read_only().get_current_tier() == cucascade::memory::Tier::HOST);
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = task_input.read_only_batch_view(transient);
+  REQUIRE(batches.size() == 1);
+  CHECK(transient.empty());
+  CHECK(host_batch->get_read_only_count() == 1);
+  CHECK(batches.front().get_current_tier() == cucascade::memory::Tier::HOST);
   auto output = sink.execute(*input, stream);
-  CHECK(host_batch->to_read_only().get_current_tier() == cucascade::memory::Tier::HOST);
+  CHECK(batches.front().get_current_tier() == cucascade::memory::Tier::HOST);
   CHECK(sink.rows_discarded() == rows);
   CHECK(sink.bytes_discarded() == rows * sizeof(std::int64_t));
 
@@ -786,13 +791,12 @@ TEST_CASE("sirius_physical_discard_sink counts a batch on disk or stored compres
   auto batch = fixture.make_gpu_batch(stream);
   spill(fixture, batch, form, stream);
   // The form the task finds the batch in, and the decoded size that form records.
-  auto const spilled_bytes = [&] {
-    auto const spilled = batch->to_read_only();
+  auto const spilled_bytes = [&](const cucascade::read_only_data_batch& spilled) {
     REQUIRE(spilled.get_current_tier() == tier);
     REQUIRE(sirius::is_simpatico_compressed_representation(spilled.get_data()) == compressed);
     return spilled.get_data()->get_uncompressed_data_size_in_bytes();
   };
-  auto const decoded_bytes = spilled_bytes();
+  auto const decoded_bytes = spilled_bytes(batch->to_read_only());
   sink.push_data_batch_at_position("default", batch, 2);
 
   auto input = sink.get_next_task_input_data();
@@ -803,7 +807,11 @@ TEST_CASE("sirius_physical_discard_sink counts a batch on disk or stored compres
   // Counted from the metadata of that form, which the task leaves as it found it.
   CHECK(sink.rows_discarded() == rows);
   CHECK(sink.bytes_discarded() == decoded_bytes);
-  CHECK(spilled_bytes() == decoded_bytes);
+  auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = task_input.read_only_batch_view(transient);
+  REQUIRE(batches.size() == 1);
+  CHECK(spilled_bytes(batches.front()) == decoded_bytes);
 
   auto const& counted = dynamic_cast<const pipelineable_operator_data&>(*output);
   REQUIRE(counted.get_data_batches().size() == 1);
@@ -852,7 +860,10 @@ TEST_CASE("sirius_physical_discard_sink counts and drops a batch that lies on an
   auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
   REQUIRE(task_input.get_data_batches().size() == 1);
   CHECK(task_input.get_data_batches().front() == batch);
-  CHECK(batch->to_read_only().get_memory_space() == fixture.gpu1);
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = task_input.read_only_batch_view(transient);
+  REQUIRE(batches.size() == 1);
+  CHECK(batches.front().get_memory_space() == fixture.gpu1);
 
   auto const& counted = dynamic_cast<const pipelineable_operator_data&>(*output);
   REQUIRE(counted.get_data_batches().size() == 1);
