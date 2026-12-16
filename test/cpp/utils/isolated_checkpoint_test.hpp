@@ -69,7 +69,8 @@ inline child_result run_test_child(std::string const& test_name, std::string con
   argv.push_back(nullptr);
   sirius::test::child_process_environment environment(
     {{"SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT", variant},
-     {"SIRIUS_NATIVE_LEASE_CHILD_CASE", test_name}});
+     {"SIRIUS_NATIVE_LEASE_CHILD_CASE", test_name},
+     {"SIRIUS_TEST_CHILD_PROCESS", "1"}});
 
   posix_spawn_file_actions_t actions;
   REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
@@ -98,7 +99,7 @@ inline child_result run_test_child(std::string const& test_name, std::string con
       wait_error = true;
       break;
     }
-    std::this_thread::sleep_for(50ms);
+    std::this_thread::sleep_for(5ms);
   }
   if (timed_out) {
     (void)::kill(pid, SIGKILL);

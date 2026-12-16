@@ -48,6 +48,9 @@ struct progress_line_listener : Catch::EventListenerBase {
 
 CATCH_REGISTER_LISTENER(progress_line_listener)
 
+// Set by the helpers that start this binary again to run one case in a process of its own.
+static bool is_test_child_process() { return std::getenv("SIRIUS_TEST_CHILD_PROCESS") != nullptr; }
+
 /**
  * @brief Catch2 listener that activates/deactivates shared test environments
  * based on test tags.
@@ -62,6 +65,9 @@ CATCH_REGISTER_LISTENER(progress_line_listener)
  *   [integration]               → g_integration_env (one-GPU integration tests)
  *   [integration][multi_gpu]    → g_integration_env_2gpu
  *   anything else               → no env active     (isolated / standalone tests)
+ *
+ * A [child_process] case runs its body in a child process. The parent only starts and reaps the
+ * child, so it activates no environment for the case; the tags above apply in the child.
  */
 struct shared_env_listener : Catch::EventListenerBase {
   using EventListenerBase::EventListenerBase;
@@ -72,11 +78,16 @@ struct shared_env_listener : Catch::EventListenerBase {
   {
     bool is_integration = false;
     bool is_multi_gpu   = false;
+    bool is_shared      = false;
+    bool runs_in_child  = false;
     for (auto const& tag : info.tags) {
-      if (tag.original == "shared_context") return env_need::SHARED;
+      if (tag.original == "shared_context") is_shared = true;
       if (tag.original == "integration") is_integration = true;
       if (tag.original == "multi_gpu") is_multi_gpu = true;
+      if (tag.original == "child_process") runs_in_child = true;
     }
+    if (runs_in_child && !is_test_child_process()) return env_need::NONE;
+    if (is_shared) return env_need::SHARED;
     if (is_integration && is_multi_gpu) return env_need::INTEGRATION_2GPU;
     if (is_integration) return env_need::INTEGRATION;
     return env_need::NONE;
@@ -221,20 +232,29 @@ int main(int argc, char* argv[])
   // by the listener for tests with the matching tag. This avoids GPU memory
   // conflicts with operator tests that use their own memory managers.
   // Only one environment can be active at a time.
+  //
+  // A test child builds no environment here: the listener builds the one its case is tagged for.
+  bool const is_child  = is_test_child_process();
+  auto const env_start = is_child ? sirius::test::shared_test_env::start::PAUSED
+                                  : sirius::test::shared_test_env::start::ACTIVE;
+  // The first build disables Sirius for the DuckDB instances the tests open themselves
+  // (shared_test_env::create_db). A child can reach its case without a build.
+  if (is_child) { setenv("SIRIUS_DISABLE", "1", 1); }
+
   auto const* child_config_override = std::getenv("SIRIUS_TEST_SHARED_CONFIG_OVERRIDE");
   auto scan_config_path =
     child_config_override != nullptr
       ? std::filesystem::path(child_config_override)
       : std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "scan" / "memory.yaml";
-  sirius::test::shared_test_env scan_env(scan_config_path);
-  scan_env.pause();
+  sirius::test::shared_test_env scan_env(scan_config_path, env_start);
+  if (!is_child) { scan_env.pause(); }
   sirius::test::g_shared_env = &scan_env;
 
   auto integration_config_path = child_config_override != nullptr
                                    ? std::filesystem::path(child_config_override)
                                    : sirius::test::integration_config_path();
-  sirius::test::shared_test_env integration_env(integration_config_path);
-  integration_env.pause();
+  sirius::test::shared_test_env integration_env(integration_config_path, env_start);
+  if (!is_child) { integration_env.pause(); }
   sirius::test::g_integration_env = &integration_env;
 
   // 2-GPU integration env. The listener activates it for [integration][multi_gpu]
@@ -245,8 +265,8 @@ int main(int argc, char* argv[])
   cudaGetDeviceCount(&_dev_count);
   std::optional<sirius::test::shared_test_env> integration_env_2gpu_holder;
   if (_dev_count >= 2) {
-    integration_env_2gpu_holder.emplace(integration_config_2gpu_path);
-    integration_env_2gpu_holder->pause();
+    integration_env_2gpu_holder.emplace(integration_config_2gpu_path, env_start);
+    if (!is_child) { integration_env_2gpu_holder->pause(); }
     sirius::test::g_integration_env_2gpu = &(*integration_env_2gpu_holder);
   }
 
