@@ -678,7 +678,8 @@ class plan_builder {
     // unless DuckDB capped it and checks it: a product of operands of up to 18 digits at 18, which
     // Meld checks as DuckDB does, as it checks any result typed narrower than its operands; or a
     // result at 38, which stays on Sirius. Division is of floating point only, which divides by
-    // zero as IEEE 754 says, as DuckDB and cuDF do.
+    // zero as IEEE 754 says, as cuDF does and as DuckDB does with ieee_floating_point_ops on, its
+    // default. With it off DuckDB answers NULL; Sirius does not read the setting.
     static std::map<sirius::function_id, char const*> const names = {
       {sirius::function_id::add, "add"},
       {sirius::function_id::sub, "subtract"},
