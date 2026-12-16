@@ -10,6 +10,8 @@ import xml.etree.ElementTree as ET
 
 
 PLAN_CASES = {
+    "Paimon checks empty bindings and rejects unsupported inputs before admission",
+    "Paimon retires the filesystem before modules on every planning exit",
     "Paimon plans bound and historical append snapshots without authorizing direct reads",
     "Paimon preserves an empty binding and never replaces an expired snapshot",
     "Paimon rejects incompatible bindings and field maps before reading data",
