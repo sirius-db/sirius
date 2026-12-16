@@ -202,10 +202,18 @@ SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
  * out must not be NULL and is cleared before work. data may be NULL only when size is zero.
  * Encoded input is limited to 16 MiB. Decoder allocations have no separate budget, and
  * exhaustion during decoding can abort the process. On success, release *out with
- * sirius_plan_release. On failure, *out is NULL and the common diagnostic rules apply.
+ * sirius_plan_release(). On failure, *out is NULL and the common diagnostic rules apply.
  * Native allocation failures preserve SIRIUS_ALLOCATION_FAILURE; unexpected failures,
  * including caught Rust panics, return SIRIUS_INTERNAL_ERROR. No exceptions or panics cross
  * the ABI. Thread safety and output-slot rules are those of sirius_plan_node.
+ *
+ * @code{.c}
+ * sirius_plan *plan = NULL;
+ * sirius_error *error = NULL;
+ * sirius_status status = sirius_plan_from_substrait(data, size, &plan, &error);
+ * if (status == SIRIUS_SUCCESS) { sirius_plan_release(plan); }
+ * sirius_error_destroy(error);
+ * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_plan_from_substrait(const uint8_t* data,
                                                        size_t size,
