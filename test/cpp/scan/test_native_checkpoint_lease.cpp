@@ -443,6 +443,7 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{prepared};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
   prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
@@ -589,6 +590,7 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{walk_failed};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
   walk_failed.release();
   REQUIRE(explicit_query.wait_for(10s) == std::future_status::ready);
@@ -635,6 +637,7 @@ TEST_CASE("native checkpoint lease releases on cancellation with a forced checkp
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{prepared};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
   con->Interrupt();
   prepared.release();
@@ -782,6 +785,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
     auto result = checkpoint_connection->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{prepared};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
 
   auto write = std::async(std::launch::async, [&] {
@@ -1200,6 +1204,7 @@ TEST_CASE("explicit error-result releases its lease before CPU replay",
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{prepared};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
   prepared.release();
   CHECK(explicit_query.wait_for(10s) == std::future_status::ready);
