@@ -1613,7 +1613,9 @@ std::pair<bool, bool> sirius_physical_hash_join::refresh_cross_schedule()
         std::to_string(p) + " has " + std::to_string(_cross[p].build_ids.size()) +
         " build batches in operator " + std::to_string(this->get_operator_id()));
     }
-    if ((check_probe_whole || check_probe_whole_outer) && _cross[p].probe_ids.size() > 1) {
+    // A right-family partition that has no build batch emits nothing, however its probe arrives.
+    if ((check_probe_whole_outer || (check_probe_whole && !_cross[p].build_ids.empty())) &&
+        _cross[p].probe_ids.size() > 1) {
       throw std::runtime_error(
         "In sirius_physical_hash_join:refresh_cross_schedule: join type " +
         duckdb::JoinTypeToString(join_type) +

@@ -88,6 +88,10 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
         if (probe_concat && join.join_type == duckdb::JoinType::RIGHT) {
           probe_concat->set_concat_all(false);
         }
+      } else if (empty && !probe_drives && probe_concat &&
+                 join.join_type == duckdb::JoinType::RIGHT) {
+        // The build finished empty, so the join emits nothing: its probe drains without a fold.
+        probe_concat->set_concat_all(false);
       } else if (!empty && in.is_build_side && strategy.num_partitions == 1 &&
                  join.publishes_dynamic_filters() &&
                  in.resident_bytes.value_or(in.total_bytes) < join.max_build_probe_resident_bytes &&

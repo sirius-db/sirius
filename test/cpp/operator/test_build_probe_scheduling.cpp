@@ -1288,6 +1288,55 @@ TEST_CASE("refresh_cross_schedule rejects a SEMI or MARK build partition that is
                       Catch::Matchers::ContainsSubstring("single concat-folded build batch"));
 }
 
+TEST_CASE("refresh_cross_schedule takes an unfolded RIGHT probe partition that has no build batch",
+          "[hash_join][cross_schedule][build_probe]")
+{
+  auto* space              = sirius::test::operator_utils::get_default_gpu_space();
+  auto f                   = make_join(duckdb::JoinType::RIGHT);
+  f.hash_join->operator_id = 1;
+  f.hash_join->set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  sirius::pipeline::pipeline_build_context ctx{nullptr};
+  for (auto [name, repo] : {std::pair{"build", &build_repo}, std::pair{"default", &probe_repo}}) {
+    auto pipeline      = std::make_shared<finishable_pipeline>(ctx);
+    pipeline->finished = true;
+    auto port          = std::make_unique<sirius::op::sirius_physical_operator::port>();
+    port->repo         = repo;
+    port->src_pipeline = std::move(pipeline);
+    f.hash_join->add_port(name, std::move(port));
+  }
+  auto batch = [&] {
+    return sirius::test::operator_utils::make_numeric_batch<int32_t>(
+      *space, {1}, cudf::type_id::INT32);
+  };
+  // The probe of a join whose build finished empty is not folded: two batches in one partition.
+  probe_repo.add_data_batch(batch());
+  probe_repo.add_data_batch(batch());
+  REQUIRE_NOTHROW(f.hash_join->refresh_cross_schedule());
+
+  SECTION("each probe batch leaves as a task with an empty build")
+  {
+    for (int task = 0; task < 2; ++task) {
+      auto input = f.hash_join->get_next_task_input_data();
+      REQUIRE(input != nullptr);
+      auto const& batches =
+        dynamic_cast<sirius::op::pipelineable_operator_data&>(*input).get_data_batches();
+      REQUIRE(batches.size() == 2);
+      CHECK(sirius::get_cudf_table_view(*batches[1]).num_rows() == 0);
+    }
+    CHECK(f.hash_join->get_next_task_input_data() == nullptr);
+    CHECK(probe_repo.total_size() == 0);
+  }
+  SECTION("with a build batch the probe must still be folded")
+  {
+    build_repo.add_data_batch(batch());
+    REQUIRE_THROWS_WITH(f.hash_join->refresh_cross_schedule(),
+                        Catch::Matchers::ContainsSubstring("single concat-folded probe batch"));
+  }
+}
+
 TEST_CASE("probe bytes are only unweighted in BUILD_PROBE mode",
           "[hash_join][size_estimation][unit]")
 {
