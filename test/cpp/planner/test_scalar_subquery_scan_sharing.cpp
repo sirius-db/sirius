@@ -504,11 +504,11 @@ TEST_CASE_METHOD(scan_sharing_fixture,
             "(c_custkey > 100 AND c_nationkey = 1)"),
      false,
      1},
-    // Positive 0.0 is unambiguous (only -0.0 and NaN are ambiguous floats), so matching conditions
-    // over 0.0 pair.
-    {shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+    // A non-zero float constant is never declined, so matching conditions over it pair (`> 0`
+    // binds a directly compared 0.0).
+    {shared("c_acctbal::DOUBLE / '2.0'::DOUBLE > 0",
             "avg(c_acctbal)",
-            "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0 AND c_nationkey = 3"),
+            "c_acctbal::DOUBLE / '2.0'::DOUBLE > 0 AND c_nationkey = 3"),
      true,
      std::nullopt},
     // Top-level intervals compare exactly (unlike intervals inside a nested list), so they pair.
@@ -622,6 +622,10 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
            "avg(c_acctbal)",
            "c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0"),
+    // Positive 0.0 outside a direct comparison is declined too.
+    shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+           "avg(c_acctbal)",
+           "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0"),
     shared("c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey",
            "avg(c_acctbal)",
            "c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey"),
