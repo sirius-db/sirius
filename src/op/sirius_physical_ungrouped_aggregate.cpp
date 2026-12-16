@@ -65,7 +65,6 @@ sirius_physical_ungrouped_aggregate::sirius_physical_ungrouped_aggregate(
   duckdb::vector<sirius::logical_type> types,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
   std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*distinct_validity*/,
   std::vector<std::optional<std::uint64_t>> aggregate_input_max_abs_p)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE, std::move(types), estimated_cardinality),
@@ -702,16 +701,14 @@ sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_m
   : sirius_physical_ungrouped_aggregate_merge(
       ungrouped_aggregate->types,                         // copied by value
       copy_expressions(ungrouped_aggregate->aggregates),  // deep copy
-      ungrouped_aggregate->estimated_cardinality,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES)  // default - not stored in source
+      ungrouped_aggregate->estimated_cardinality)
 {
 }
 
 sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_merge(
   duckdb::vector<sirius::logical_type> types,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
-  std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*distinct_validity*/)
+  std::size_t estimated_cardinality)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::MERGE_AGGREGATE, std::move(types), estimated_cardinality),
     aggregates(std::move(expressions))

@@ -66,15 +66,12 @@ std::unique_ptr<sirius_physical_grouped_aggregate> make_mixed_stddev_aggregate(b
     defs.output_types.insert(defs.output_types.begin() + 2,
                              sirius::logical_type::make(sirius::type_id::BIGINT));
   }
-  return std::make_unique<sirius_physical_grouped_aggregate>(
-    std::move(defs.output_types),
-    std::move(defs.aggregates),
-    std::move(defs.groups),
-    std::move(sets),
-    std::move(functions),
-    7,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  return std::make_unique<sirius_physical_grouped_aggregate>(std::move(defs.output_types),
+                                                             std::move(defs.aggregates),
+                                                             std::move(defs.groups),
+                                                             std::move(sets),
+                                                             std::move(functions),
+                                                             7);
 }
 }  // namespace
 
@@ -120,8 +117,6 @@ TEST_CASE("a FIRST before a bounded decimal SUM leaves the bound on the SUM requ
     {},
     {},
     1,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
     {std::nullopt, std::uint64_t{5000}, std::uint64_t{5000}});
 
   // The FIRST adds no cuDF request: SUM is request 0, and AVG is requests 1 (SUM) and 2 (COUNT).
@@ -168,14 +163,7 @@ TEST_CASE("grouped merge returns its partials as output only when they are in ou
     auto defs = sirius::test::create_aggregate_expressions<Traits>(
       {0}, aggregations, std::vector<std::size_t>(aggregations.size(), 1));
     sirius_physical_grouped_aggregate aggregate(
-      std::move(defs.output_types),
-      std::move(defs.aggregates),
-      std::move(defs.groups),
-      {},
-      {},
-      1,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+      std::move(defs.output_types), std::move(defs.aggregates), std::move(defs.groups), {}, {}, 1);
     return sirius_physical_grouped_aggregate_merge(&aggregate).partials_are_output();
   };
 

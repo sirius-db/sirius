@@ -47,6 +47,7 @@
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
+#include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/planner.hpp>
 #include <unistd.h>
 
@@ -802,4 +803,24 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
             ->get<sirius::ast::reference>()
             .column_index == 0);
   }
+}
+
+TEST_CASE_METHOD(plan_aggregate_filter_fixture,
+                 "grouped aggregate plans without group statistics",
+                 "[aggregate_filter][isolated_context]")
+{
+  bool cleared_stats                                = false;
+  std::function<void(LogicalOperator&)> clear_stats = [&](LogicalOperator& op) {
+    if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+      op.Cast<LogicalAggregate>().group_stats.clear();
+      cleared_stats = true;
+    }
+    for (auto& child : op.children) {
+      clear_stats(*child);
+    }
+  };
+  auto plan =
+    generate_sirius_plan(*con, "SELECT val % 2 AS g, sum(val) FROM events GROUP BY g", clear_stats);
+  REQUIRE(cleared_stats);
+  REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY) != nullptr);
 }

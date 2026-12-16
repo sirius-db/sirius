@@ -1083,7 +1083,6 @@ static bool can_use_perfect_hash_aggregate(duckdb::ClientContext& context,
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_grouping_sets_aggregate(
   duckdb::LogicalAggregate& op,
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
-  duckdb::TupleDataValidityType group_validity,
   const std::vector<std::optional<std::uint64_t>>& decimal_sum_bounds)
 {
   auto const num_groups     = op.groups.size();
@@ -1106,8 +1105,6 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_grouping_sets_aggr
     std::move(op.grouping_sets),
     std::move(op.grouping_functions),
     op.estimated_cardinality,
-    group_validity,
-    op.distinct_validity,
     decimal_sum_bounds);
   group_by->children.push_back(std::move(child));
 
@@ -1290,14 +1287,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
     }
   }
 
-  // Check if all groups are valid
   if (op.group_stats.empty()) { op.group_stats.resize(op.groups.size()); }
-  auto group_validity = duckdb::TupleDataValidityType::CANNOT_HAVE_NULL_VALUES;
-  for (const auto& stats : op.group_stats) {
-    if (stats && !stats->CanHaveNull()) { continue; }
-    group_validity = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
-    break;
-  }
 
   if (op.groups.empty() && op.grouping_sets.size() <= 1) {
     // Sirius reductions do not depend on DuckDB's optional cluster-update callback.
@@ -1306,14 +1296,13 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
       sirius::from_duckdb_vec(op.types),
       translate_expressions(std::move(op.expressions)),
       op.estimated_cardinality,
-      op.distinct_validity,
       decimal_sum_bounds);
     group_by->children.push_back(std::move(plan));
     return group_by;
   }
 
   if (has_grouping_sets) {
-    return plan_grouping_sets_aggregate(op, std::move(plan), group_validity, decimal_sum_bounds);
+    return plan_grouping_sets_aggregate(op, std::move(plan), decimal_sum_bounds);
   }
 
   // groups! create a GROUP BY aggregator
@@ -1330,8 +1319,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
       std::move(op.grouping_sets),
       std::move(op.grouping_functions),
       op.estimated_cardinality,
-      group_validity,
-      op.distinct_validity,
       decimal_sum_bounds);
     group_by->children.push_back(std::move(plan));
     return group_by;
@@ -1346,8 +1333,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
       std::move(op.grouping_sets),
       std::move(op.grouping_functions),
       op.estimated_cardinality,
-      group_validity,
-      op.distinct_validity,
       decimal_sum_bounds);
     group_by->children.push_back(std::move(plan));
     return group_by;
@@ -1361,8 +1346,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
     std::move(op.grouping_sets),
     std::move(op.grouping_functions),
     op.estimated_cardinality,
-    group_validity,
-    op.distinct_validity,
     decimal_sum_bounds);
   group_by->children.push_back(std::move(plan));
   return group_by;

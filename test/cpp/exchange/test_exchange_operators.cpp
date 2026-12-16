@@ -780,8 +780,7 @@ TEST_CASE("an exchange source ends its pipeline under a merge of partial results
   CHECK_FALSE(alone->is_sink());
 
   // Pipelined behind the source instead, a merge would run once per arriving batch.
-  sirius::op::sirius_physical_ungrouped_aggregate_merge aggregate(
-    key_value_types(), {}, 0, duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  sirius::op::sirius_physical_ungrouped_aggregate_merge aggregate(key_value_types(), {}, 0);
   aggregate.children.push_back(source());
   sirius_physical_plan_generator::set_parent_ops(aggregate, nullptr);
   CHECK(aggregate.children[0]->is_sink());
