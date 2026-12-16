@@ -153,95 +153,6 @@ std::unique_ptr<cucascade::idata_representation> to_gpu_representation(
     std::move(decompressed), target, stream);
 }
 
-/// One device buffer that leaf_slab_resource hands out in allocation order, sized for the leaves
-/// of a full read of @p payload_bytes, which take about that many bytes.
-struct leaf_slab {
-  leaf_slab(std::size_t payload_bytes,
-            ::cuda::stream_ref stream,
-            rmm::device_async_resource_ref upstream)
-    : buffer(payload_bytes + payload_bytes / 32 + (std::size_t{1} << 16), stream, upstream)
-  {
-  }
-
-  rmm::device_buffer buffer;
-  std::atomic<std::size_t> used{0};
-};
-
-/// Hands out aligned slices of @c slab, to any number of threads at once, and never reclaims
-/// them; an allocation that does not fit comes from the upstream. The slab must outlive every
-/// allocation made from it.
-class leaf_slab_resource {
- public:
-  leaf_slab_resource(leaf_slab& slab, rmm::device_async_resource_ref upstream)
-    : slab_{&slab}, upstream_{upstream}
-  {
-  }
-
-  [[nodiscard]] void* allocate(::cuda::stream_ref stream,
-                               std::size_t bytes,
-                               std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
-  {
-    if (bytes == 0) { return nullptr; }
-    if (auto* const slice = bump(bytes, alignment)) { return slice; }
-    return upstream_.allocate(stream, bytes, alignment);
-  }
-
-  void deallocate(::cuda::stream_ref stream,
-                  void* ptr,
-                  std::size_t bytes,
-                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
-  {
-    if (ptr != nullptr && !owns(ptr)) { upstream_.deallocate(stream, ptr, bytes, alignment); }
-  }
-
-  [[nodiscard]] void* allocate_sync(std::size_t bytes,
-                                    std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
-  {
-    if (bytes == 0) { return nullptr; }
-    if (auto* const slice = bump(bytes, alignment)) { return slice; }
-    return upstream_.allocate_sync(bytes, alignment);
-  }
-
-  void deallocate_sync(void* ptr,
-                       std::size_t bytes,
-                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
-  {
-    if (ptr != nullptr && !owns(ptr)) { upstream_.deallocate_sync(ptr, bytes, alignment); }
-  }
-
-  [[nodiscard]] bool operator==(leaf_slab_resource const& other) const noexcept
-  {
-    return slab_ == other.slab_;
-  }
-
-  friend void get_property(leaf_slab_resource const&, ::cuda::mr::device_accessible) noexcept {}
-
- private:
-  void* bump(std::size_t bytes, std::size_t alignment)
-  {
-    alignment          = std::max(alignment, rmm::CUDA_ALLOCATION_ALIGNMENT);
-    auto const size    = slab_->buffer.size();
-    auto used          = slab_->used.load(std::memory_order_relaxed);
-    std::size_t offset = 0;
-    do {
-      if (used > size || alignment - 1 > size - used) { return nullptr; }
-      offset = (used + alignment - 1) / alignment * alignment;
-      if (offset > size || bytes > size - offset) { return nullptr; }
-    } while (!slab_->used.compare_exchange_weak(used, offset + bytes, std::memory_order_relaxed));
-    return static_cast<std::byte*>(slab_->buffer.data()) + offset;
-  }
-
-  [[nodiscard]] bool owns(void const* ptr) const noexcept
-  {
-    auto const* const p    = static_cast<std::byte const*>(ptr);
-    auto const* const base = static_cast<std::byte const*>(slab_->buffer.data());
-    return p >= base && p < base + slab_->buffer.size();
-  }
-
-  leaf_slab* slab_;
-  rmm::device_async_resource_ref upstream_;
-};
-
 /// Workers a restored batch's columns decode on, shared by every converting thread. A column's
 /// decode synchronizes its stream on each size it reads back, so columns overlap only on threads
 /// of their own.
@@ -453,7 +364,6 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   const cucascade::memory::memory_space& space,
   ::cuda::stream_ref stream,
   simpatico::payload_flush_fn const& flush = {},
-  std::size_t payload_bytes                = 0,
   simpatico::resident_payload resident     = {})
 {
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
@@ -461,15 +371,6 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
     throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
   }
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
-  // A full read's leaves, which take about its payload's bytes, share one allocation, unless they
-  // are built over @p resident. Decode borrows the leaves, so none outlives the table, which goes
-  // before the slab.
-  std::optional<leaf_slab> slab;
-  std::optional<leaf_slab_resource> leaf_mr;
-  if (payload_bytes > 0 && !selected_indices.has_value() && resident.data == nullptr) {
-    slab.emplace(payload_bytes, stream, mr);
-    leaf_mr.emplace(*slab, mr);
-  }
   // Reconstruct only the requested columns. read_compressed_table_subset_from_memory
   // fetches just those columns' payload buffers, so serving a projection of a wide
   // pin does not pull every column's compressed bytes onto the GPU — that over-fetch
@@ -486,7 +387,7 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
           stream,
           mr,
           &read_error,
-          leaf_mr ? std::optional{rmm::device_async_resource_ref{*leaf_mr}} : std::nullopt,
+          std::nullopt,
           flush,
           resident);
   if (!read_error.empty()) {
@@ -674,7 +575,6 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
                                            space,
                                            stream,
                                            flush,
-                                           rep.get_size_in_bytes(),
                                            resident);
 }
 
