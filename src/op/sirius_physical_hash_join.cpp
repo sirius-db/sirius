@@ -72,6 +72,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -1893,56 +1894,102 @@ void sirius_physical_hash_join::set_min_probe_range_bytes_for_testing(uint64_t b
 }
 
 struct probe_range_result {
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices;
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices;
-  //! Exclusive end rows of the probe ranges left to later tasks; empty when there are none.
+  join::index_buffer_ptr probe_indices;
+  join::index_buffer_ptr build_indices;
+  //! Exclusive end rows of the probe ranges left to later tasks, relative to the probed rows;
+  //! empty when there are none.
   std::vector<cudf::size_type> later_ends;
   //! The probe rows [0, end) these indices cover.
   cudf::size_type end = 0;
 };
 
-// Probes @p hash_table with @p probe_keys for an INNER or LEFT join. With @p pairs_per_range set,
-// joins only the first range of probe rows of about that many pairs, counted from the per-row
-// matches, and returns the ends of the other ranges. With @p predicate set, keeps the pairs for
-// which it holds over @p left_conditional and @p right_conditional, as a mixed join does.
+//! Given the probe and build indices of a range's pairs and its probe rows, how many of its first
+//! probe rows to keep so that its output fits.
+using fit_probe_range =
+  std::function<cudf::size_type(cudf::column_view, cudf::column_view, cudf::size_type)>;
+
+// Probes @p hash_table, built over @p build_rows rows, with @p probe_keys for an INNER or LEFT
+// join, and joins the first range of probe rows:
+// - With @p pairs_per_range set and more probe x build rows than that, the range holds at most
+//   that many pairs, counted from the per-row matches, and the ends of the other ranges are
+//   returned. A join with fewer probe x build rows is one range, joined without counting.
+// - With @p fit set, a range whose output does not fit keeps only the probe rows @p fit returns,
+//   and the rest of it becomes the first later range.
+// With @p predicate set, keeps the pairs for which it holds over @p left_conditional (the probe
+// side) and @p right_conditional, as a mixed join does.
 static probe_range_result probe_first_range(cudf::hash_join const& hash_table,
+                                            cudf::size_type build_rows,
                                             duckdb::JoinType join_type,
                                             cudf::table_view const& probe_keys,
                                             cudf::table_view const& left_conditional,
                                             cudf::table_view const& right_conditional,
                                             cudf::ast::expression const* predicate,
                                             std::optional<std::size_t> pairs_per_range,
+                                            fit_probe_range const& fit,
                                             ::cuda::stream_ref stream)
 {
   bool const inner = join_type == duckdb::JoinType::INNER;
-  auto context     = std::make_unique<cudf::join_match_context>(
-    inner ? hash_table.inner_join_match_context(probe_keys, stream)
-          : hash_table.left_join_match_context(probe_keys, stream));
+  auto const rows  = probe_keys.num_rows();
+  std::unique_ptr<cudf::join_match_context> context;
+  auto const count_matches = [&] {
+    if (context) { return; }
+    context = std::make_unique<cudf::join_match_context>(
+      inner ? hash_table.inner_join_match_context(probe_keys, stream)
+            : hash_table.left_join_match_context(probe_keys, stream));
+  };
+
   probe_range_result result;
-  result.end = probe_keys.num_rows();
-  if (pairs_per_range) {
-    auto ends = join::plan_probe_ranges(*context->_match_counts, *pairs_per_range, stream);
+  result.end = rows;
+  if (pairs_per_range && static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(build_rows) >
+                           *pairs_per_range) {
+    count_matches();
+    auto ends = join::plan_probe_ranges(context->match_counts(), *pairs_per_range, stream);
     if (ends.size() > 1) {
       result.end = ends.front();
       result.later_ends.assign(ends.begin() + 1, ends.end());
     }
   }
-  cudf::join_partition_context const partition{std::move(context), 0, result.end};
-  auto indices = inner ? hash_table.partitioned_inner_join(partition, stream)
-                       : hash_table.partitioned_left_join(partition, stream);
-  if (predicate) {
-    indices =
-      cudf::filter_join_indices(cudf::slice(left_conditional, {0, result.end})[0],
-                                right_conditional,
-                                *indices.first,
-                                *indices.second,
-                                *predicate,
-                                inner ? cudf::join_kind::INNER_JOIN : cudf::join_kind::LEFT_JOIN,
-                                std::nullopt,
-                                stream);
+
+  // Joins the probe rows [0, end); without counted matches, end is every row.
+  auto const join_rows = [&](cudf::size_type end) {
+    join::index_pair indices;
+    if (!context) {
+      indices = inner ? hash_table.inner_join(probe_keys, {}, stream)
+                      : hash_table.left_join(probe_keys, {}, stream);
+    } else {
+      cudf::join_partition_context partition{std::move(context), 0, end};
+      indices = inner ? hash_table.partitioned_inner_join(partition, stream)
+                      : hash_table.partitioned_left_join(partition, stream);
+      context = std::move(partition.left_table_context);
+    }
+    if (predicate) {
+      indices =
+        cudf::filter_join_indices(cudf::slice(left_conditional, {0, end})[0],
+                                  right_conditional,
+                                  *indices.first,
+                                  *indices.second,
+                                  *predicate,
+                                  inner ? cudf::join_kind::INNER_JOIN : cudf::join_kind::LEFT_JOIN,
+                                  std::nullopt,
+                                  stream);
+    }
+    return indices;
+  };
+
+  auto indices = join_rows(result.end);
+  if (fit) {
+    auto const fits =
+      fit(as_gather_map(*indices.first), as_gather_map(*indices.second), result.end);
+    if (fits < result.end) {
+      result.later_ends.insert(result.later_ends.begin(), result.end);
+      result.end = fits;
+      indices    = {};
+      count_matches();
+      indices = join_rows(fits);
+    }
   }
-  result.left_indices  = std::move(indices.first);
-  result.right_indices = std::move(indices.second);
+  result.probe_indices = std::move(indices.first);
+  result.build_indices = std::move(indices.second);
   return result;
 }
 
@@ -2611,35 +2658,67 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
 
   // An INNER or LEFT join with matches on both sides probes in ranges of probe rows: the first task
   // of a probe batch counts each row's matches, joins the first range, and leaves the others to
-  // tasks of their own (next_probe_range_task), which join only their range.
-  auto const* const probe_range = dynamic_cast<const hash_join_probe_range_data*>(&input_data);
+  // tasks of their own (next_probe_range_task), which join only their range. A task whose output
+  // is over the target joins fewer rows and leaves the rest of its range to another task.
+  auto const* const probe_range      = dynamic_cast<const hash_join_probe_range_data*>(&input_data);
+  cudf::size_type const probe_offset = probe_range ? probe_range->probe_begin : 0;
   std::optional<probe_range_result> ranged;
   auto const probes_in_ranges = [&] {
     return (join_type == duckdb::JoinType::INNER || join_type == duckdb::JoinType::LEFT) &&
            left_full.num_rows() > 0 && right_full.num_rows() > 0;
   };
+  // @p probe_right: an INNER join whose table is built over the left side probes with the right.
   auto const probe_in_ranges = [&](cudf::hash_join const& hash_table,
                                    cudf::table_view probe_keys,
-                                   cudf::ast::expression const* predicate) {
-    std::optional<std::size_t> pairs_per_range;
+                                   cudf::ast::expression const* predicate,
+                                   bool probe_right = false) {
+    auto& probe_full       = probe_right ? right_full : left_full;
+    auto const& other_full = probe_right ? left_full : right_full;
+    auto const& probe_cols =
+      probe_right ? rhs_output_columns.col_idxs : lhs_output_columns.col_idxs;
+    auto const& other_cols =
+      probe_right ? lhs_output_columns.col_idxs : rhs_output_columns.col_idxs;
     if (probe_range) {
-      left_full  = cudf::slice(left_full, {probe_range->probe_begin, probe_range->probe_end})[0];
+      probe_full = cudf::slice(probe_full, {probe_range->probe_begin, probe_range->probe_end})[0];
       probe_keys = cudf::slice(probe_keys, {probe_range->probe_begin, probe_range->probe_end})[0];
-    } else if (_hash_partition_bytes > 0) {
-      auto const pair_bytes =
-        memory::saturating_add(
-          join::average_row_bytes(left_full.select(lhs_output_columns.col_idxs), stream),
-          join::average_row_bytes(right_full.select(rhs_output_columns.col_idxs), stream)) +
-        2 * sizeof(cudf::size_type);
+    }
+    std::optional<std::size_t> pairs_per_range;
+    fit_probe_range fit;
+    if (_hash_partition_bytes > 0) {
       auto const range_bytes =
         std::max(_hash_partition_bytes, min_probe_range_bytes.load(std::memory_order_relaxed));
-      pairs_per_range =
-        std::clamp<std::size_t>(range_bytes / pair_bytes, 1, k_max_pairs_per_probe_range);
+      auto const probe_out = probe_full.select(probe_cols);
+      auto const other_out = other_full.select(other_cols);
+      // A range task's rows were planned by the first task of its batch.
+      if (!probe_range) {
+        auto const pair_bytes = memory::saturating_add(join::average_row_bytes(probe_out, stream),
+                                                       join::average_row_bytes(other_out, stream)) +
+                                2 * sizeof(cudf::size_type);
+        pairs_per_range =
+          std::clamp<std::size_t>(range_bytes / pair_bytes, 1, k_max_pairs_per_probe_range);
+      }
+      // With rows of equal size, a range of that many pairs fits. Otherwise a few wide rows that
+      // match often can outweigh the average, so the range's output is measured.
+      if (!join::rows_have_equal_size(probe_out) || !join::rows_have_equal_size(other_out)) {
+        fit = [probe_out, other_out, range_bytes, stream](
+                cudf::column_view probe_map, cudf::column_view other_map, cudf::size_type rows) {
+          return join::fit_probe_rows(
+            probe_out, probe_map, other_out, other_map, rows, range_bytes, stream);
+        };
+      }
     }
-    ranged = probe_first_range(
-      hash_table, join_type, probe_keys, left_full, right_full, predicate, pairs_per_range, stream);
-    left_indices  = std::move(ranged->left_indices);
-    right_indices = std::move(ranged->right_indices);
+    ranged                                       = probe_first_range(hash_table,
+                               other_full.num_rows(),
+                               join_type,
+                               probe_keys,
+                               left_full,
+                               right_full,
+                               predicate,
+                               pairs_per_range,
+                               fit,
+                               stream);
+    (probe_right ? right_indices : left_indices) = std::move(ranged->probe_indices);
+    (probe_right ? left_indices : right_indices) = std::move(ranged->build_indices);
   };
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
@@ -3064,8 +3143,13 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                 batch_telemetry());
       }
     } else if (probes_in_ranges()) {
-      cudf::hash_join const hash_table(right_keys, compare_nulls(), stream);
-      probe_in_ranges(hash_table, left_keys, nullptr);
+      // As cudf::inner_join does, an INNER join builds its table over the smaller side. The full
+      // batches decide it, so every range task of a batch probes the same side.
+      bool const probe_right =
+        join_type == duckdb::JoinType::INNER && left_full.num_rows() < right_full.num_rows();
+      cudf::hash_join const hash_table(
+        probe_right ? left_keys : right_keys, compare_nulls(), stream);
+      probe_in_ranges(hash_table, probe_right ? right_keys : left_keys, nullptr, probe_right);
     } else if (join_type == duckdb::JoinType::INNER) {
       auto join_result = cudf::inner_join(left_keys, right_keys, compare_nulls(), stream);
       left_indices     = std::move(join_result.first);
@@ -3202,11 +3286,15 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
     if (auto const* partitioned = dynamic_cast<const partitioned_operator_data*>(&input_data)) {
       pending.partition = partitioned->get_partition_idx();
     }
-    pending.next_begin = ranged->end;
+    pending.next_begin = probe_offset + ranged->end;
     pending.ends       = std::move(ranged->later_ends);
+    for (auto& end : pending.ends) {
+      end += probe_offset;
+    }
     SIRIUS_LOG_DEBUG(
-      "sirius_physical_hash_join id {}: joining a probe batch of {} rows in {} probe range tasks",
+      "sirius_physical_hash_join id {}: joining probe rows [{}, {}) in {} probe range tasks",
       this->get_operator_id(),
+      probe_offset,
       pending.ends.back(),
       pending.ends.size() + 1);
     {

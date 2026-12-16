@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "op/join/output_slices.hpp"
 #include "op/join/probe_ranges.hpp"
 
 #include <cudf/column/column.hpp>
@@ -21,6 +22,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
@@ -34,6 +37,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace sirius::op::join {
 
@@ -41,11 +45,6 @@ namespace {
 
 struct widen_count {
   __device__ int64_t operator()(cudf::size_type count) const { return static_cast<int64_t>(count); }
-};
-
-struct range_target {
-  int64_t pairs_per_range;
-  __device__ int64_t operator()(int64_t k) const { return k * pairs_per_range; }
 };
 
 }  // namespace
@@ -57,48 +56,35 @@ std::vector<cudf::size_type> plan_probe_ranges(
 {
   auto const num_rows = static_cast<cudf::size_type>(match_counts.size());
   if (num_rows == 0) { return {}; }
-  auto const per_range = static_cast<int64_t>(std::max<std::size_t>(pairs_per_range, 1));
+  // A range's join indices are one cuDF column, so no range targets more rows than one holds. A
+  // range larger than its target is a single row, which holds fewer pairs than that.
+  auto const per_range = static_cast<int64_t>(std::clamp<std::size_t>(
+    pairs_per_range, 1, static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())));
   auto const policy    = rmm::exec_policy(stream, cudf::get_current_device_resource_ref());
   auto const counts    = thrust::make_transform_iterator(match_counts.begin(), widen_count{});
-
-  auto const total = thrust::reduce(policy, counts, counts + num_rows, int64_t{0});
-  if (total <= per_range) { return {num_rows}; }
-
-  // Range k ends after the last row whose running pair total is at most k * per_range.
   rmm::device_uvector<int64_t> running_totals(num_rows, stream);
   thrust::inclusive_scan(policy, counts, counts + num_rows, running_totals.begin());
-  auto const num_targets = static_cast<std::size_t>((total - 1) / per_range);
-  rmm::device_uvector<cudf::size_type> ends(num_targets, stream);
-  auto const targets =
-    thrust::make_transform_iterator(thrust::counting_iterator<int64_t>(1), range_target{per_range});
-  thrust::upper_bound(policy,
-                      running_totals.begin(),
-                      running_totals.end(),
-                      targets,
-                      targets + num_targets,
-                      ends.begin());
+  return cut_running_totals(running_totals, per_range, stream);
+}
 
-  std::vector<cudf::size_type> host_ends(num_targets);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(host_ends.data(),
-                                ends.data(),
-                                num_targets * sizeof(cudf::size_type),
-                                cudaMemcpyDeviceToHost,
-                                stream.get()));
-  stream.sync();
-
-  // A row with more than per_range pairs spans several targets; drop the empty ranges it leaves.
-  std::vector<cudf::size_type> result;
-  result.reserve(num_targets + 1);
-  for (auto const end : host_ends) {
-    if (end > (result.empty() ? 0 : result.back()) && end < num_rows) { result.push_back(end); }
-  }
-  result.push_back(num_rows);
-  return result;
+bool rows_have_equal_size(cudf::table_view const& table)
+{
+  return std::all_of(table.begin(), table.end(), [](cudf::column_view const& column) {
+    return cudf::is_fixed_width(column.type());
+  });
 }
 
 std::size_t average_row_bytes(cudf::table_view const& table, ::cuda::stream_ref stream)
 {
   if (table.num_columns() == 0 || table.num_rows() == 0) { return 0; }
+  if (rows_have_equal_size(table)) {
+    // What cudf::row_bit_count gives every row: the values, and a validity bit per nullable column.
+    std::size_t bits = 0;
+    for (auto const& column : table) {
+      bits += 8 * cudf::size_of(column.type()) + (column.nullable() ? 1 : 0);
+    }
+    return (bits + 7) / 8;
+  }
   // row_bit_count rejects a DICTIONARY32 carrier, so count its codes.
   std::vector<cudf::column_view> columns(table.begin(), table.end());
   for (auto& column : columns) {

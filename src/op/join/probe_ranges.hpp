@@ -28,11 +28,12 @@
 namespace sirius::op::join {
 
 /**
- * @brief Splits the probe rows of a join into consecutive ranges of about @p pairs_per_range
+ * @brief Splits the probe rows of a join into consecutive ranges of at most @p pairs_per_range
  * output pairs each.
  *
- * A range holds fewer than `pairs_per_range` pairs plus the pairs of its first row, so only a row
- * with more than `pairs_per_range` matches makes its range larger than the target.
+ * Each range takes rows from the previous cut while their pairs fit. A row with more pairs than
+ * that gets a range of its own, so only such a row makes its range larger than the target. The
+ * target is capped at the rows one cuDF column holds, so every range's pairs fit in one.
  *
  * @param match_counts The output pairs of each probe row, such as the match counts of
  *                     `cudf::hash_join::inner_join_match_context`.
@@ -46,9 +47,14 @@ namespace sirius::op::join {
   std::size_t pairs_per_range,
   ::cuda::stream_ref stream);
 
+/// Whether every row of @p table has the same `cudf::row_bit_count`: all its columns are fixed
+/// width.
+[[nodiscard]] bool rows_have_equal_size(cudf::table_view const& table);
+
 /**
  * @brief The average `cudf::row_bit_count` of @p table's rows in bytes, rounded up, counting a
- *        DICTIONARY32 column by its codes; zero for a table without rows or columns.
+ *        DICTIONARY32 column by its codes; zero for a table without rows or columns. Computed on
+ *        the host when every column is fixed width.
  */
 [[nodiscard]] std::size_t average_row_bytes(cudf::table_view const& table,
                                             ::cuda::stream_ref stream);

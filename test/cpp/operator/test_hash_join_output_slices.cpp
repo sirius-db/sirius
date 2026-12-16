@@ -24,6 +24,7 @@
 
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
 
 #include <rmm/device_uvector.hpp>
 
@@ -42,6 +43,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -112,19 +114,23 @@ join_fixture make_join(duckdb::JoinType join_type, uint64_t hash_partition_bytes
   return f;
 }
 
-//! @p left_keys with payload "left row <i> ...", and @p right_keys with value 1000 + i.
+//! @p left_keys with payload "left row <i> ..." unless @p left_payloads gives them, and
+//! @p right_keys with value 1000 + i.
 std::vector<std::shared_ptr<cucascade::data_batch>> make_inputs(
   cucascade::memory::memory_space& space,
   nullable_keys const& left_keys,
-  std::vector<int32_t> const& right_keys)
+  std::vector<int32_t> const& right_keys,
+  std::vector<std::string> left_payloads = {})
 {
   std::vector<int32_t> key_values;
   std::vector<bool> key_valids;
-  std::vector<std::string> payloads;
+  auto payloads = std::move(left_payloads);
   for (std::size_t i = 0; i < left_keys.size(); ++i) {
     key_values.push_back(left_keys[i].value_or(0));
     key_valids.push_back(left_keys[i].has_value());
-    payloads.push_back("left row " + std::to_string(i) + " with a longer payload");
+    if (payloads.size() == i) {
+      payloads.push_back("left row " + std::to_string(i) + " with a longer payload");
+    }
   }
   std::vector<int32_t> right_values;
   for (std::size_t i = 0; i < right_keys.size(); ++i) {
@@ -164,14 +170,27 @@ struct join_output {
   std::size_t num_tasks   = 0;
   std::size_t num_batches = 0;
   std::vector<std::string> rows;
+  //! Each task's output bytes, as cudf::row_bit_count sizes its rows.
+  std::vector<int64_t> task_bytes;
+  //! Each task's output rows.
+  std::vector<std::size_t> task_rows;
 };
 
 void append_rows(operator_data const& output, join_output& result)
 {
   auto const& batches = dynamic_cast<const pipelineable_operator_data&>(output).get_data_batches();
   result.num_batches += batches.size();
+  int64_t bytes         = 0;
+  std::size_t task_rows = 0;
   for (auto const& batch : batches) {
     auto const view = sirius::get_cudf_table_view(*batch);
+    task_rows += view.num_rows();
+    if (view.num_rows() > 0) {
+      auto const bits = cudf::row_bit_count(view, default_stream());
+      for (auto const row_bits : copy_column_to_host<int32_t>(bits->view())) {
+        bytes += (row_bits + 7) / 8;
+      }
+    }
     std::vector<std::string> rows(view.num_rows());
     for (cudf::size_type col = 0; col < view.num_columns(); ++col) {
       auto const valids = copy_validity_to_host(view.column(col));
@@ -189,6 +208,8 @@ void append_rows(operator_data const& output, join_output& result)
     }
     result.rows.insert(result.rows.end(), rows.begin(), rows.end());
   }
+  result.task_bytes.push_back(bytes);
+  result.task_rows.push_back(task_rows);
 }
 
 //! Runs the join's task for the inputs, then every probe range task it leaves, as the task creator
@@ -196,10 +217,12 @@ void append_rows(operator_data const& output, join_output& result)
 join_output run(sirius_physical_hash_join& join,
                 cucascade::memory::memory_space& space,
                 nullable_keys const& left_keys,
-                std::vector<int32_t> const& right_keys)
+                std::vector<int32_t> const& right_keys,
+                std::vector<std::string> const& left_payloads = {})
 {
   join_output result;
-  append_rows(*join.execute(pipelineable_operator_data(make_inputs(space, left_keys, right_keys)),
+  append_rows(*join.execute(pipelineable_operator_data(
+                              make_inputs(space, left_keys, right_keys, left_payloads)),
                             default_stream()),
               result);
   result.num_tasks = 1;
@@ -236,15 +259,16 @@ struct bounded_and_whole {
 bounded_and_whole check_bounded_matches_whole(duckdb::JoinType join_type,
                                               uint64_t batch_bytes,
                                               nullable_keys const& left_keys,
-                                              std::vector<int32_t> const& right_keys)
+                                              std::vector<int32_t> const& right_keys,
+                                              std::vector<std::string> const& left_payloads = {})
 {
   scoped_no_probe_range_floor const no_floor;
   auto& space  = *get_default_gpu_space();
   auto whole   = make_join(join_type, one_slice);
   auto bounded = make_join(join_type, batch_bytes);
 
-  bounded_and_whole result{run(*bounded.hash_join, space, left_keys, right_keys),
-                           run(*whole.hash_join, space, left_keys, right_keys)};
+  bounded_and_whole result{run(*bounded.hash_join, space, left_keys, right_keys, left_payloads),
+                           run(*whole.hash_join, space, left_keys, right_keys, left_payloads)};
   REQUIRE(result.whole.num_tasks == 1);
   REQUIRE(result.whole.num_batches == 1);
   CHECK(result.bounded.rows == result.whole.rows);
@@ -265,18 +289,52 @@ std::vector<cudf::size_type> plan(std::vector<cudf::size_type> const& counts,
   return sirius::op::join::plan_probe_ranges(device_counts, pairs_per_range, stream);
 }
 
-bool log_dir_contains(std::filesystem::path const& log_dir, std::string const& needle)
-{
-  (void)sirius::log::get_sink()->flush();
-  std::error_code ec;
-  for (auto const& entry : std::filesystem::recursive_directory_iterator(log_dir, ec)) {
-    if (!entry.is_regular_file()) { continue; }
-    std::ifstream in(entry.path());
-    std::stringstream contents;
-    contents << in.rdbuf();
-    if (contents.str().find(needle) != std::string::npos) { return true; }
+//! Reads what the log files under a directory gained since the previous read.
+class log_reader {
+ public:
+  explicit log_reader(std::filesystem::path log_dir) : _log_dir(std::move(log_dir)) {}
+
+  std::string read_new()
+  {
+    (void)sirius::log::get_sink()->flush();
+    std::string text;
+    std::error_code ec;
+    for (auto const& entry : std::filesystem::recursive_directory_iterator(_log_dir, ec)) {
+      if (!entry.is_regular_file()) { continue; }
+      std::ifstream in(entry.path(), std::ios::binary | std::ios::ate);
+      auto const size = static_cast<std::size_t>(in.tellg());
+      auto& offset    = _offsets[entry.path()];
+      if (size < offset) { offset = 0; }
+      std::string added(size - offset, '\0');
+      in.seekg(static_cast<std::streamoff>(offset));
+      in.read(added.data(), static_cast<std::streamsize>(added.size()));
+      offset = size;
+      text += added;
+    }
+    return text;
   }
-  return false;
+
+ private:
+  std::filesystem::path _log_dir;
+  std::map<std::filesystem::path, std::size_t> _offsets;
+};
+
+bool contains(std::string const& text, std::string const& needle)
+{
+  return text.find(needle) != std::string::npos;
+}
+
+//! Whether every output row of the test join pairs rows with equal keys: "key|payload|key|value|".
+bool keys_match(std::vector<std::string> const& rows)
+{
+  return std::all_of(rows.begin(), rows.end(), [](std::string const& row) {
+    std::vector<std::string> cells;
+    std::stringstream in(row);
+    for (std::string cell; std::getline(in, cell, '|');) {
+      cells.push_back(cell);
+    }
+    return cells.size() == 4 && cells[0] == cells[2];
+  });
 }
 
 }  // namespace
@@ -468,15 +526,70 @@ TEST_CASE("plan_probe_ranges splits probe rows by their matches", "[hash_join_pr
   {
     CHECK(plan(std::vector<cudf::size_type>(10, 1), 3) == ends{3, 6, 9, 10});
   }
-  SECTION("a heavy row shares a range only with rows after it")
+  SECTION("a heavy row gets a range of its own") { CHECK(plan({1, 10, 1, 1}, 3) == ends{1, 2, 4}); }
+  SECTION("rows without matches") { CHECK(plan({0, 0, 5, 0, 0}, 2) == ends{2, 3, 5}); }
+  SECTION("each range is measured from the previous cut")
   {
-    CHECK(plan({1, 10, 1, 1}, 3) == ends{1, 3, 4});
+    CHECK(plan({1, 10, 9}, 10) == ends{1, 2, 3});
+    CHECK(plan({INT_MAX - 1, 1, 1}, std::size_t{1} << 24) == ends{1, 3});
   }
-  SECTION("rows without matches") { CHECK(plan({0, 0, 5, 0, 0}, 2) == ends{2, 5}); }
   SECTION("more matches than cudf::size_type holds")
   {
     CHECK(plan(std::vector<cudf::size_type>(4, 1 << 30), std::size_t{1} << 30) == ends{1, 2, 3, 4});
   }
+  SECTION("a target beyond cudf::size_type is capped so every range fits one column")
+  {
+    CHECK(plan(std::vector<cudf::size_type>(3, INT_MAX / 2), std::size_t{1} << 40) == ends{2, 3});
+  }
+  SECTION("ranges cover every row and hold at most the target or a single row")
+  {
+    std::vector<cudf::size_type> counts(1000);
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+      counts[i] = static_cast<cudf::size_type>((i * 7919) % 23 == 0 ? 50 : i % 5);
+    }
+    std::size_t const target = 17;
+    auto const range_ends    = plan(counts, target);
+    REQUIRE(!range_ends.empty());
+    CHECK(range_ends.back() == static_cast<cudf::size_type>(counts.size()));
+    cudf::size_type begin = 0;
+    for (auto const end : range_ends) {
+      REQUIRE(end > begin);
+      auto const pairs = std::accumulate(counts.begin() + begin, counts.begin() + end, int64_t{0});
+      CHECK((pairs <= static_cast<int64_t>(target) || end - begin == 1));
+      // Each range stops only where the next row would not fit.
+      if (end < static_cast<cudf::size_type>(counts.size())) {
+        CHECK(pairs + counts[end] > static_cast<int64_t>(target));
+      }
+      begin = end;
+    }
+  }
+}
+
+TEST_CASE("fit_probe_rows keeps the leading probe rows whose output fits",
+          "[hash_join_probe_ranges]")
+{
+  auto& space = *get_default_gpu_space();
+  // Probe rows 0..3 hold 1,000-character strings; each matches build rows 0 and 1 (4 bytes each).
+  auto const probe_batch =
+    make_string_batch(space, std::vector<std::string>(4, std::string(1'000, 'p')));
+  auto const build_batch = make_numeric_batch<int32_t>(space, {1, 2}, cudf::type_id::INT32);
+  std::vector<cudf::size_type> probe_rows{0, 0, 1, 1, 2, 2, 3, 3};
+  std::vector<cudf::size_type> build_rows{0, 1, 0, 1, 0, 1, 0, 1};
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> probe_storage, build_storage;
+  auto const probe_map = device_map(probe_rows, probe_storage);
+  auto const build_map = device_map(build_rows, build_storage);
+  auto const probe     = sirius::get_cudf_table_view(*probe_batch);
+  auto const build     = sirius::get_cudf_table_view(*build_batch);
+  auto const fit       = [&](std::size_t max_bytes) {
+    return sirius::op::join::fit_probe_rows(
+      probe, probe_map, build, build_map, 4, max_bytes, default_stream());
+  };
+  // Each output row takes 1,000 characters, a string offset and an INTEGER: 1,008 bytes, so each
+  // probe row's two take 2,016.
+  CHECK(fit(1 << 20) == 4);
+  CHECK(fit(5'000) == 2);
+  CHECK(fit(2'500) == 1);
+  CHECK(fit(1) == 1);
 }
 
 TEST_CASE(
@@ -567,10 +680,11 @@ TEST_CASE("probe range tasks handle a join without matches",
 TEST_CASE("a probe row with more matches than a range gets its output gathered in slices",
           "[physical_hash_join][hash_join_probe_ranges]")
 {
-  // Left row 50 matches the 400 right rows with key 0; every other row matches one right row.
+  // Left row 250 matches the 400 right rows with key 0; every other row matches one right row.
+  // With more left rows than right rows, the INNER join probes with the left side.
   nullable_keys left_keys;
-  for (int32_t i = 0; i < 100; ++i) {
-    left_keys.push_back(i == 50 ? 0 : 1 + i % 9);
+  for (int32_t i = 0; i < 500; ++i) {
+    left_keys.push_back(i == 250 ? 0 : 1 + i % 9);
   }
   std::vector<int32_t> right_keys(400, 0);
   for (int32_t key = 1; key <= 9; ++key) {
@@ -578,9 +692,103 @@ TEST_CASE("a probe row with more matches than a range gets its output gathered i
   }
   auto const output =
     check_bounded_matches_whole(duckdb::JoinType::INNER, tiny_batch, left_keys, right_keys);
-  CHECK(output.whole.rows.size() == 400 + 99);
+  CHECK(output.whole.rows.size() == 400 + 499);
   CHECK(output.bounded.num_tasks > 1);
   CHECK(output.bounded.num_batches > output.bounded.num_tasks);
+}
+
+namespace {
+
+constexpr uint64_t range_bytes = 64 * 1024;
+
+//! Checks that no task of @p output gathered more than range_bytes, allowing a byte per row for the
+//! validity bits a gather may add.
+void check_task_bytes(join_output const& output)
+{
+  REQUIRE(output.task_bytes.size() == output.num_tasks);
+  for (std::size_t task = 0; task < output.num_tasks; ++task) {
+    INFO("task " << task << " of " << output.num_tasks << ": " << output.task_rows[task]
+                 << " rows");
+    CHECK(output.task_bytes[task] <= static_cast<int64_t>(range_bytes + output.task_rows[task]));
+  }
+}
+
+}  // namespace
+
+TEST_CASE("wide probe rows that match often split their probe range by output bytes",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // 1,000 probe rows over keys 0..49 and 10 build rows per key. The first 20 probe rows carry
+  // 2,000-character payloads, so a range planned by the average row holds about 400 KiB of output.
+  nullable_keys left_keys;
+  std::vector<std::string> payloads;
+  for (int32_t i = 0; i < 1000; ++i) {
+    left_keys.push_back(i % 50);
+    payloads.push_back(i < 20 ? std::string(2'000, 'w') : "left row " + std::to_string(i));
+  }
+  std::vector<int32_t> right_keys;
+  for (int32_t i = 0; i < 500; ++i) {
+    right_keys.push_back(i % 50);
+  }
+
+  for (auto const join_type : {duckdb::JoinType::INNER, duckdb::JoinType::LEFT}) {
+    INFO("join: " << duckdb::JoinTypeToString(join_type));
+    auto const output =
+      check_bounded_matches_whole(join_type, range_bytes, left_keys, right_keys, payloads);
+    CHECK(output.whole.rows.size() == 1000 * 10);
+    CHECK(keys_match(output.whole.rows));
+    CHECK(output.bounded.num_tasks > 1);
+    check_task_bytes(output.bounded);
+  }
+}
+
+TEST_CASE("wide build rows that match often split their probe range by output bytes",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // An INNER join builds its table over the smaller side: the 50 left rows, of which keys 0..4
+  // carry 4,000-character payloads. The first 1,000 of the 2,000 probe rows match those, so a
+  // range planned by the average row holds about 580 KiB of output.
+  nullable_keys left_keys;
+  std::vector<std::string> payloads;
+  for (int32_t i = 0; i < 50; ++i) {
+    left_keys.push_back(i);
+    payloads.push_back(i < 5 ? std::string(4'000, 'w') : "left row " + std::to_string(i));
+  }
+  std::vector<int32_t> right_keys;
+  for (int32_t i = 0; i < 2000; ++i) {
+    right_keys.push_back(i < 1000 ? i % 5 : 5 + i % 45);
+  }
+
+  auto const output = check_bounded_matches_whole(
+    duckdb::JoinType::INNER, range_bytes, left_keys, right_keys, payloads);
+  CHECK(output.whole.rows.size() == 2000);
+  CHECK(keys_match(output.whole.rows));
+  CHECK(output.bounded.num_tasks > 1);
+  check_task_bytes(output.bounded);
+}
+
+TEST_CASE("an INNER join probing with its right side pairs the rows of each side correctly",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // 20 left rows, so the table is built over them and the 400 right rows probe it.
+  nullable_keys left_keys;
+  for (int32_t i = 0; i < 20; ++i) {
+    left_keys.push_back(i % 10);
+  }
+  std::vector<int32_t> right_keys;
+  for (int32_t i = 0; i < 400; ++i) {
+    right_keys.push_back(i % 12);
+  }
+  auto const output =
+    check_bounded_matches_whole(duckdb::JoinType::INNER, tiny_batch, left_keys, right_keys);
+  // Each right row with a key below 10 matches 2 left rows.
+  std::size_t expected = 0;
+  for (auto const key : right_keys) {
+    if (key < 10) { expected += 2; }
+  }
+  CHECK(output.whole.rows.size() == expected);
+  CHECK(keys_match(output.whole.rows));
+  CHECK(output.bounded.num_tasks > 1);
 }
 
 TEST_CASE("SEMI join output slices gather only the left side",
@@ -596,8 +804,9 @@ TEST_CASE("SEMI join output slices gather only the left side",
 namespace {
 
 //! Runs `probe <join> build ON <condition>` for INNER and LEFT on one GPU with a 64 KiB
-//! hash_partition_bytes, compares each with DuckDB, and checks that the join ran in @p join_mode
-//! and in probe range tasks.
+//! hash_partition_bytes, compares each with DuckDB, and checks from the log each query wrote that
+//! its join ran in @p join_mode and in probe range tasks. Then checks that at the default probe
+//! range floor one task gathers its output in several batches for TOP_N.
 void check_probe_ranges_match_duckdb(std::string const& tag,
                                      std::string const& condition,
                                      std::string const& join_mode)
@@ -626,46 +835,69 @@ void check_probe_ranges_match_duckdb(std::string const& tag,
   params.hash_partition_bytes = 64 * 1024;
   write_mgpu_yaml(tmp / "sirius.yaml", params);
 
+  auto const query_for = [&](std::string const& join) {
+    return "SELECT probe.k, probe.v, build.v AS build_v FROM read_parquet('" +
+           mgpu::parquet_glob(tmp / "probe") + "') AS probe " + join + " JOIN read_parquet('" +
+           mgpu::parquet_glob(tmp / "build") + "') AS build ON " + condition;
+  };
+
   {
-    scoped_no_probe_range_floor const no_floor;
     mgpu::scoped_log_dir const logs(tmp / "logs", "debug");
     mgpu::scoped_mgpu_env env(tmp / "sirius.yaml");
     auto con = env.make_connection();
+    log_reader log(logs.path());
 
-    for (std::string const join : {"", "LEFT"}) {
-      INFO("join: " << (join.empty() ? "INNER" : join));
-      auto const query = "SELECT probe.k, probe.v, build.v AS build_v FROM read_parquet('" +
-                         mgpu::parquet_glob(tmp / "probe") + "') AS probe " + join +
-                         " JOIN read_parquet('" + mgpu::parquet_glob(tmp / "build") +
-                         "') AS build ON " + condition;
-      mgpu::require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
-      // TOP_N and LIMIT run in the join's pipeline, so they see each range task's output slices.
-      mgpu::require_gpu_matches_cpu(
-        con, query + " ORDER BY probe.k, probe.v, build_v LIMIT 100", /*force_cpu_reference=*/true);
+    {
+      scoped_no_probe_range_floor const no_floor;
+      for (std::string const join : {"INNER", "LEFT"}) {
+        INFO("join: " << join);
+        auto const query = query_for(join);
+        (void)log.read_new();
+        mgpu::require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+        auto const fresh = log.read_new();
+        CHECK(contains(fresh, "Join Type: " + join + ". Join Mode: " + join_mode));
+        CHECK(contains(fresh, "probe range tasks"));
+        // TOP_N and LIMIT run in the join's pipeline, so they see each range task's output.
+        mgpu::require_gpu_matches_cpu(con,
+                                      query + " ORDER BY probe.k, probe.v, build_v LIMIT 100",
+                                      /*force_cpu_reference=*/true);
+        mgpu::require_gpu_matches_cpu(
+          con,
+          query + " ORDER BY build_v DESC NULLS FIRST, probe.v LIMIT 50",
+          /*force_cpu_reference=*/true);
+        mgpu::require_gpu_matches_cpu(con,
+                                      "SELECT count(*) FROM (" + query + " LIMIT 1000)",
+                                      /*force_cpu_reference=*/true);
+      }
+
+      // A GPU filter that keeps only empty lists leaves a VARCHAR[] payload whose strings have no
+      // rows.
+      mgpu::generate_parquet_surface(tmp / "tags",
+                                     "SELECT range % 40 AS k, range % 7 = 0 AS untagged, CASE WHEN "
+                                     "range % 7 = 0 THEN []::VARCHAR[] ELSE ['a' || range, 'b'] "
+                                     "END AS tags FROM range(400)",
+                                     /*num_files=*/1);
       mgpu::require_gpu_matches_cpu(con,
-                                    query + " ORDER BY build_v DESC NULLS FIRST, probe.v LIMIT 50",
-                                    /*force_cpu_reference=*/true);
-      mgpu::require_gpu_matches_cpu(con,
-                                    "SELECT count(*) FROM (" + query + " LIMIT 1000)",
+                                    "SELECT probe.k, probe.v, tagged.tags FROM read_parquet('" +
+                                      mgpu::parquet_glob(tmp / "probe") +
+                                      "') AS probe JOIN (SELECT k, tags FROM read_parquet('" +
+                                      mgpu::parquet_glob(tmp / "tags") +
+                                      "') WHERE untagged) AS tagged ON probe.k = tagged.k",
                                     /*force_cpu_reference=*/true);
     }
 
-    // A GPU filter that keeps only empty lists leaves a VARCHAR[] payload whose strings have no
-    // rows.
-    mgpu::generate_parquet_surface(tmp / "tags",
-                                   "SELECT range % 40 AS k, range % 7 = 0 AS untagged, CASE WHEN "
-                                   "range % 7 = 0 THEN []::VARCHAR[] ELSE ['a' || range, 'b'] END "
-                                   "AS tags FROM range(400)",
-                                   /*num_files=*/1);
-    mgpu::require_gpu_matches_cpu(
-      con,
-      "SELECT probe.k, probe.v, tagged.tags FROM read_parquet('" +
-        mgpu::parquet_glob(tmp / "probe") + "') AS probe JOIN (SELECT k, tags FROM read_parquet('" +
-        mgpu::parquet_glob(tmp / "tags") + "') WHERE untagged) AS tagged ON probe.k = tagged.k",
-      /*force_cpu_reference=*/true);
-
-    CHECK(log_dir_contains(logs.path(), "Join Mode: " + join_mode));
-    CHECK(log_dir_contains(logs.path(), "probe range tasks"));
+    // At the default floor the probe batch is one range, and its task hands TOP_N its output in
+    // several batches, the latest probe rows (the winners) among the later ones.
+    for (std::string const join : {"INNER", "LEFT"}) {
+      INFO("join at the default floor: " << join);
+      (void)log.read_new();
+      mgpu::require_gpu_matches_cpu(con,
+                                    query_for(join) + " ORDER BY probe.v DESC, build_v LIMIT 50",
+                                    /*force_cpu_reference=*/true);
+      auto const fresh = log.read_new();
+      CHECK(contains(fresh, "HASH_JOIN: gathering"));
+      CHECK(!contains(fresh, "probe range tasks"));
+    }
   }
   fs::remove_all(tmp, ec);
 }
