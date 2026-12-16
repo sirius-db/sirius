@@ -127,7 +127,8 @@ class meld_unit {
    * @p build to read rather than build afresh.
    *
    * Built on the GPU from the build keys there, in memory from @p mr, which has to outlast it.
-   * Throws sirius::internal_exception when Meld fails.
+   * Throws the rmm::out_of_memory @p mr threw when Meld runs out of memory, and
+   * sirius::internal_exception otherwise.
    */
   [[nodiscard]] std::shared_ptr<meld_join_table const> build(
     cudf::table_view const& build,
