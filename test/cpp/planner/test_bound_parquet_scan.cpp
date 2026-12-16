@@ -47,6 +47,7 @@
 #include <duckdb.hpp>
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/common/types/blob.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
@@ -179,11 +180,11 @@ struct bound_scan_fixture {
   duckdb::shared_ptr<duckdb::SiriusContext> runtime;
   planner::bound_scan_planning planning;
 
-  bound_scan_fixture()
+  explicit bound_scan_fixture(sirius::test::shared_test_env* env = sirius::test::g_integration_env)
   {
-    REQUIRE(sirius::test::g_integration_env != nullptr);
-    REQUIRE(sirius::test::g_integration_env->is_active());
-    con = std::make_unique<duckdb::Connection>(sirius::test::g_integration_env->make_connection());
+    REQUIRE(env != nullptr);
+    REQUIRE(env->is_active());
+    con     = std::make_unique<duckdb::Connection>(env->make_connection());
     runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     REQUIRE(runtime);
     ok("SET gpu_execution = false");
@@ -691,54 +692,26 @@ TEST_CASE("bound scan: scalar declarations require matching Parquet storage", "[
   }
 }
 
-TEST_CASE_METHOD(bound_scan_fixture,
-                 "bound scan: a Parquet scan runs without a connection",
-                 "[bound_scan][integration]")
-{
-  auto desc = ids(write("native_window", "SELECT unnest([31, NULL, 17, 31])::BIGINT AS id"));
-  con.reset();
-
-  // Read the file here first so the connection-bound control cannot warm its footer.
-  auto leaf = build(desc);
-  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
-    leaf->types,
-    leaf->estimated_cardinality,
-    std::make_shared<cucascade::shared_data_repository>());
-  sink->children.push_back(std::move(leaf));
-  auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*runtime).open("bound_scan_native");
-  rows actual;
-  {
-    auto options =
-      std::make_shared<const sirius::operator_params>(runtime->get_config().get_operator_params());
-    sirius::sirius_engine engine(window, {std::move(options)});
-    engine.initialize_internal(*sink);
-    engine.execute();
-    REQUIRE(engine.plan_users_quiescent());
-    while (auto batch = sink->pull()) {
-      auto locked = (*batch)->to_read_only();
-      auto stream = utils::default_stream();
-      locked.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
-      stream.sync();
-      auto table = sirius::get_cudf_table_view(locked);
-      REQUIRE(table.num_columns() == 1);
-      REQUIRE(table.column(0).type().id() == cudf::type_id::INT64);
-      for (auto const& value : host_column(table.column(0), type_id::BIGINT)) {
-        actual.push_back({value});
-      }
-    }
-    REQUIRE(sink->drained());
-  }
-  REQUIRE_FALSE(std::move(window).finish().failure());
-
-  auto control = bound_scan_fixture{}.execute(desc);
-  if (control.error) { std::rethrow_exception(control.error); }
-  rows const expected{{std::nullopt}, {"17"}, {"31"}, {"31"}};
-  REQUIRE(control.values == expected);
-  std::sort(actual.begin(), actual.end());
-  CHECK(actual == control.values);
-}
-
 namespace {
+
+struct single_slot_bound_scan_fixture {
+  sirius::test::scratch_dir config_dir{"single_slot_scan"};
+  sirius::test::shared_test_env env{single_slot_config()};
+  bound_scan_fixture fixture{&env};
+
+  std::string single_slot_config() const
+  {
+    // Keep the integration shard's resource limits, but make a leaked slot block reuse.
+    auto config = YAML::LoadFile(sirius::test::integration_config_path().string());
+    config["sirius"]["max_concurrent_queries"] = 1;
+    auto path                                  = config_dir.file("single_slot.yaml");
+    std::ofstream out(path);
+    out << config;
+    out.close();
+    REQUIRE(out.good());
+    return path;
+  }
+};
 
 struct connectionless_prep_sync {
   std::mutex mutex;
@@ -906,21 +879,22 @@ void require_interrupt_failure(std::exception_ptr error,
 }  // namespace
 
 TEST_CASE_METHOD(
-  bound_scan_fixture,
+  single_slot_bound_scan_fixture,
   "bound scan: a cancel token stops a connectionless Parquet scan during preparation",
-  "[bound_scan][integration][streaming_fragment_control]")
+  "[bound_scan][isolated_context][streaming_fragment_control]")
 {
   using namespace std::chrono_literals;
 
+  auto const& runtime = fixture.runtime;
   REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
   REQUIRE(runtime->admission_counts().active_queries == 0);
   REQUIRE(runtime->get_scan_manager().num_active_queries() == 0);
 
-  auto part0 = write("prep_cancel_0", "SELECT unnest([31, NULL, 17])::BIGINT AS id");
-  auto part1 = write("prep_cancel_1", "SELECT unnest([42, 31, 9])::BIGINT AS id");
+  auto part0 = fixture.write("prep_cancel_0", "SELECT unnest([31, NULL, 17])::BIGINT AS id");
+  auto part1 = fixture.write("prep_cancel_1", "SELECT unnest([42, 31, 9])::BIGINT AS id");
   planner::bound_parquet_scan desc{
     {{part0, {}}, {part1, {}}}, {{"id", logical_type::make(type_id::BIGINT)}}, {0}};
-  con.reset();
+  fixture.con.reset();
 
   rows const expected{{std::nullopt}, {"17"}, {"31"}, {"31"}, {"42"}, {"9"}};
 
@@ -957,12 +931,7 @@ TEST_CASE_METHOD(
 
     auto worker = std::async(
       std::launch::async,
-      [runtime = this->runtime,
-       &desc,
-       &token,
-       counters,
-       sync,
-       captured = std::move(opened)]() mutable {
+      [runtime, &desc, &token, counters, sync, captured = std::move(opened)]() mutable {
         auto local_opened = std::move(captured);
         struct exit_signal {
           std::shared_ptr<connectionless_prep_sync> s;
@@ -1066,26 +1035,27 @@ TEST_CASE_METHOD(
     CHECK(runtime->admission_counts().active_queries == 0);
   }
 
-  auto control = bound_scan_fixture{}.execute(desc);
+  auto control = bound_scan_fixture{&env}.execute(desc);
   if (control.error) { std::rethrow_exception(control.error); }
   REQUIRE(control.values == expected);
 }
 
-TEST_CASE_METHOD(bound_scan_fixture,
+TEST_CASE_METHOD(single_slot_bound_scan_fixture,
                  "bound scan: cancel_token cancels scan preparation without owner-loop polling",
-                 "[bound_scan][integration][streaming_fragment_control]")
+                 "[bound_scan][isolated_context][streaming_fragment_control]")
 {
   using namespace std::chrono_literals;
 
+  auto const& runtime = fixture.runtime;
   REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
   REQUIRE(runtime->admission_counts().active_queries == 0);
   REQUIRE(runtime->get_scan_manager().num_active_queries() == 0);
 
-  auto part0 = write("prep_gate_0", "SELECT unnest([5, NULL, 11])::BIGINT AS id");
-  auto part1 = write("prep_gate_1", "SELECT unnest([23, 5])::BIGINT AS id");
+  auto part0 = fixture.write("prep_gate_0", "SELECT unnest([5, NULL, 11])::BIGINT AS id");
+  auto part1 = fixture.write("prep_gate_1", "SELECT unnest([23, 5])::BIGINT AS id");
   planner::bound_parquet_scan desc{
     {{part0, {}}, {part1, {}}}, {{"id", logical_type::make(type_id::BIGINT)}}, {0}};
-  con.reset();
+  fixture.con.reset();
 
   rows const expected{{std::nullopt}, {"11"}, {"23"}, {"5"}, {"5"}};
 
@@ -1198,6 +1168,53 @@ TEST_CASE_METHOD(bound_scan_fixture,
     CHECK(runtime->get_scan_manager().num_active_queries() == 0);
     CHECK(runtime->admission_counts().active_queries == 0);
   }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a Parquet scan runs without a connection",
+                 "[bound_scan][integration]")
+{
+  auto desc = ids(write("native_window", "SELECT unnest([31, NULL, 17, 31])::BIGINT AS id"));
+  con.reset();
+
+  // Read the file here first so the connection-bound control cannot warm its footer.
+  auto leaf = build(desc);
+  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+    leaf->types,
+    leaf->estimated_cardinality,
+    std::make_shared<cucascade::shared_data_repository>());
+  sink->children.push_back(std::move(leaf));
+  auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*runtime).open("bound_scan_native");
+  rows actual;
+  {
+    auto options =
+      std::make_shared<const sirius::operator_params>(runtime->get_config().get_operator_params());
+    sirius::sirius_engine engine(window, {std::move(options)});
+    engine.initialize_internal(*sink);
+    engine.execute();
+    REQUIRE(engine.plan_users_quiescent());
+    while (auto batch = sink->pull()) {
+      auto locked = (*batch)->to_read_only();
+      auto stream = utils::default_stream();
+      locked.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+      stream.sync();
+      auto table = sirius::get_cudf_table_view(locked);
+      REQUIRE(table.num_columns() == 1);
+      REQUIRE(table.column(0).type().id() == cudf::type_id::INT64);
+      for (auto const& value : host_column(table.column(0), type_id::BIGINT)) {
+        actual.push_back({value});
+      }
+    }
+    REQUIRE(sink->drained());
+  }
+  REQUIRE_FALSE(std::move(window).finish().failure());
+
+  auto control = bound_scan_fixture{}.execute(desc);
+  if (control.error) { std::rethrow_exception(control.error); }
+  rows const expected{{std::nullopt}, {"17"}, {"31"}, {"31"}};
+  REQUIRE(control.values == expected);
+  std::sort(actual.begin(), actual.end());
+  CHECK(actual == control.values);
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
