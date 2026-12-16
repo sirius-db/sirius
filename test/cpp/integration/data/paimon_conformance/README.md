@@ -1,10 +1,11 @@
-# Paimon CPU conformance corpus
+# Paimon conformance corpus
 
 These six small tables are real Paimon writer output. Hand-authored SQL answers
 cover append duplicates, primary-key update/delete/reinsert histories, historical
 reads, NULL/decimal/string/date values, empty tables, and multiple partitions/files.
-The suite compares values and SQL types, then checks connection liveness. It does
-not implement or demonstrate a GPU Paimon scan.
+The CPU conformance suite compares values and SQL types, then checks connection
+liveness. [Sirius #2213](https://github.com/sirius-db/sirius/issues/2213) tracks
+acceptance of the native GPU path.
 
 ## Pinned source build
 
@@ -50,23 +51,156 @@ other merge engines, remote storage, and statement-bound snapshot guarantees.
 
 ## Manual checks and reading
 
-Paimon tests are manual-only. This corpus is not registered in the default test
-runner, and this PR adds no Paimon GitHub Actions jobs or dispatch workflow.
-CI integration is deferred until GPU Paimon support is introduced.
+Native CPU conformance requires a manual build and run. The Check workflow runs
+the standard-library harness tests in its existing lint job.
 
 The standard-library harness tests require Git and Python 3.11 or later; Python 3.12
 is recommended. They need no native build, extension, GPU, external network, or corpus
 regeneration. Download tests use a temporary loopback HTTP server:
 
 ```bash
-pixi run python3 -m unittest discover \
+pixi run --locked python3 -m unittest discover \
   -s test/cpp/integration/data/paimon_conformance -p 'test_*.py' -v
 ```
 
 Run repository commands from its root using its Pixi environment. On a Mac without
 the Linux CUDA environment, the same unittest command can run through an isolated
-CPU-only Pixi environment containing Python 3.12. The fake CLI tests check harness
-decisions; they do not qualify native Paimon behavior.
+CPU-only Pixi environment containing Python 3.12. The subprocess fixtures check
+harness behavior, including rejection of failed, incomplete or undiscovered tests.
+
+The route checker also has a CPU replay suite. It compiles the live C++ checker
+against the pinned DuckDB submodule's yyjson sources. Its fixture retains the
+checker inputs derived from a prior successful GPU and forced-CPU pair. Paths,
+process and telemetry IDs, and the timestamp origin are normalized. The replay
+fixture adds attempt fields to exercise the current import contract. The tests
+replay both inputs and reject targeted changes to their route evidence.
+
+```bash
+git submodule update --init --depth=1 duckdb
+pixi run --locked python3 -m unittest discover \
+  -s test/cpp/integration/data/paimon_conformance -p route_replay_test.py -v
+```
+
+### Native GPU and forced-CPU pair
+
+Use a Linux SDK-ON `sirius_unittest` with the ordinary Paimon GPU path available,
+a matching Paimon extension and SDK modules, and one reserved GPU. Set the
+following variables to absolute, canonical paths before launching the pair:
+
+- `SIRIUS_PAIMON_TEST_EXTENSION`: the matching `paimon.duckdb_extension` file.
+- `SIRIUS_METADATA_TEST_WAREHOUSE`: the committed `warehouse` directory.
+- `SIRIUS_PAIMON_E2E_ARTIFACTS`: a fresh, writable evidence directory.
+- `SIRIUS_TEST_INTEGRATION_CONFIG`: the one-GPU integration YAML file. Set
+  `sirius.telemetry.enable_quent` to true and `enable_nvtx` to false. Set
+  `output_directory` to an existing canonical subdirectory of the evidence
+  directory.
+
+```bash
+SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
+  test/cpp/integration/data/paimon_conformance/run_e2e.py \
+  --binary "$SIRIUS_UNITTEST" --sha256 "$SIRIUS_UNITTEST_SHA256" \
+  --discover \
+  --input-receipt "$SIRIUS_PAIMON_INPUT_RECEIPT" \
+  --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
+```
+
+The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
+and compare its typed rows to the independent append oracle. The same checker
+requires matched GPU execution for the positive and rejects an authenticated
+CPU delegation with no GPU work for the forced-CPU case. Both probe the
+original connection after the measured query.
+
+The launcher writes Catch2 XML, process status and child logs in a new attempt
+directory. For qualification, supply a JSON receipt from the frozen build and
+installation. Its `revisions` object contains the full `base`, `head`, `duckdb`,
+`sirius`, `paimon_provider` and `paimon_sdk` Git SHAs. Its `artifacts` object
+maps `duckdb_host`, `sirius`, `paimon_provider`, `paimon_sdk`, `config` and
+`fixture_manifest` to objects with an absolute canonical `path` and `sha256`.
+List other loaded SDK and format modules the same way. The runner rechecks the
+pinned bytes and corpus inventory. It records the receipt and hashes of the
+case logs and matches the retained telemetry to the exact bytes read by the
+checker. Retain the as-loaded module records and same-binary discovery XML
+alongside the attempt. Record the combined verdicts using
+[#2213](https://github.com/sirius-db/sirius/issues/2213).
+
+For the SDK-ON CI job, pass its `build-revisions.txt` with
+`--ci-build-revisions`. CI adds `revisions.checkout` to the receipt. On
+`pull_request`, `base` and `head` are the event's base and PR head, while
+`checkout` and the test build's `sirius` identify the tested merge checkout.
+For a push, `base` is the prior revision and `head` is the tested checkout.
+Manual dispatch uses the tested checkout for all three. The launcher checks
+the actual checkout and DuckDB gitlink, plus the job's built Sirius and SDK
+revisions before starting the tests.
+
+Runtime qualification also requires a `runtime_images` object in the input
+receipt with `host`, `backend`, `provider` and `sdk` roles referring to hashed
+artifacts. Use `duckdb_host` for the host, `paimon_provider` for the provider,
+and `sirius` or `sirius_backend` for a separate backend. A host-embedded backend
+uses `duckdb_host` and must reside in the launched test ELF. Use `paimon_sdk`
+for a shared SDK and use its backend's artifact key for an embedded SDK. A
+separate SDK module such as `sdk_avro` uses its own artifact key. Modules
+embedded with the SDK use its containing backend's key.
+The runtime observer attributes the actual roles and records `runtime-identity.json`
+and raw Linux `runtime-maps.txt` beside each statement's `result.txt`. The JSON
+contains the measured `pid`, the `binary_sha256` from `/proc/self/exe`,
+`maps_sha256` and `images`
+with the same roles and actual mapped `path`, `sha256`, `device` and `inode`.
+The launcher independently records the direct child PID from its private
+launch channel and requires both statement and observer to match it. CI
+requires these records. For an equivalent local run use
+`--require-runtime-identity`. Preserve the actual install and signature
+receipts separately, and join the observed images to those approved inputs.
+
+Run the launcher again with `--group history --discover` on the same frozen
+test binary. This selects `[paimon_e2e_history]` and retains its own discovery
+XML, execution XML, exit status and both statement receipts. The case runs ordinary SQL with fallback off
+and compares explicit snapshot 1 with the default latest snapshot, using the
+independent three-row and four-row expectations. The successful latest query
+must fail comparison against the historical expectation. Track this result
+separately from the two route cases. Empty and unknown snapshot checks are
+outside this historical test.
+
+### Memory accounting
+
+The admitted Paimon SDK pool caps requests that use the supplied allocator.
+The cap covers the SDK pool's charged backing. Track allocations outside that
+allocator separately, including planning objects and metadata, snapshot and
+manifest decoding, allocator-independent Avro and Parquet work buffers, and
+Arrow export objects or buffers whose allocator differs from the supplied pool.
+Track Sirius's copied Arrow batches and GPU allocations in their owning engine
+budgets. The exact outside-pool coverage, limits and maximum qualified input
+sizes depend on the SDK, enabled formats and build. Record them with the
+qualified versions and resource evidence. For cancellation and errors, check
+that the measured work retires and resources return to the initialized baseline.
+
+### Report references
+
+Use the public acceptance requirements in
+[#2213](https://github.com/sirius-db/sirius/issues/2213). Record PASS, FAIL or
+NOT RUN for each row in the version-bound qualification report, with the original
+outputs and the scope of each executed case. Preserve separate evidence for M1
+append-only and M2 primary-key tables.
+
+| Row | Evidence to link from the qualification report |
+| --- | --- |
+| Q01 | GPU pair attempt, authenticated scan and owned GPU route |
+| Q02 | Forced-CPU pair attempt and designated checker rejection |
+| Q03 | History attempt and separate empty and unknown snapshot results |
+| Q04 | Batch counts, terminal read and independent result |
+| Q05 | Projected and filter-only columns, schema and typed result |
+| Q06 | Prepared, repeated and multiple scan SQL and per-scan bindings |
+| Q07 | Concurrent writer, schema and snapshot-retention observations |
+| Q08 | Read and import error outcomes before and after progress |
+| Q09 | In-flight cancellation and retirement records |
+| Q10 | Memory limits, input sizes, admission and refusal evidence |
+| Q11 | Resource cleanup, replay decisions and same-connection queries |
+| Q12 | Fresh-session load orders, actual image origins and ABI checks |
+| Q13 | Clean acquisition, immutable build and installation evidence |
+| Q14 | CI job, discovery and execution reports, exit status, checker rejection controls and artifact hashes |
+| Q15 | M2 independent primary-key results and [duckdb-paimon #95](https://github.com/polardb/duckdb-paimon/issues/95) disposition |
+| Q16 | Results from the affected checks on actual merged revisions |
+
+### CPU reader
 
 Build Sirius and its wrapper first with `pixi run make`. From a Git checkout,
 check that both committed Sirius DuckDB pins and the actual CLI match the recipe:
