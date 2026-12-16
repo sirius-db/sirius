@@ -419,64 +419,68 @@ template <std::predicate<Expression const&> Visit>
   }
 }
 
-/// Whether DuckDB's expression equality treats @p value as equal to a constant that behaves
-/// differently.
-[[nodiscard]] bool is_ambiguous_constant(duckdb::Value const& value)
+/// Whether flat-tree equality declines @p value: either DuckDB's expression equality treats it as
+/// equal to a constant that behaves differently, or it is a positive floating-point zero outside a
+/// direct comparison (@p directly_compared is false).
+[[nodiscard]] bool is_declined_constant(duckdb::Value const& value, bool directly_compared)
 {
   using duckdb::LogicalTypeId;
-  // Only floats and intervals can be ambiguous, and a VARIANT may hold either.
-  auto const may_be_ambiguous = [](LogicalType const& type) {
+  // Only floats and intervals can be declined, and a VARIANT may hold either.
+  auto const may_be_declined = [](LogicalType const& type) {
     auto const id = type.id();
     return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE ||
            id == LogicalTypeId::INTERVAL || id == LogicalTypeId::VARIANT;
   };
   auto const& type = value.type();
-  if (value.IsNull() || !duckdb::TypeVisitor::Contains(type, may_be_ambiguous)) { return false; }
-  auto const ambiguous_float = [](auto const x) {
-    return std::isnan(x) || (x == 0 && std::signbit(x));
+  if (value.IsNull() || !duckdb::TypeVisitor::Contains(type, may_be_declined)) { return false; }
+  auto const declined_float = [directly_compared](auto const x) {
+    return std::isnan(x) || (x == 0 && (!directly_compared || std::signbit(x)));
   };
   switch (type.id()) {
-    case LogicalTypeId::FLOAT: return ambiguous_float(value.GetValue<float>());
-    case LogicalTypeId::DOUBLE: return ambiguous_float(value.GetValue<double>());
+    case LogicalTypeId::FLOAT: return declined_float(value.GetValue<float>());
+    case LogicalTypeId::DOUBLE: return declined_float(value.GetValue<double>());
     // A top-level interval compares exactly.
     case LogicalTypeId::INTERVAL: return false;
     // A nested value compares its floats and intervals by value, so `-0.0` equals `0.0` there and
-    // an interval of 1 month equals one of 30 days. A VARIANT is counted as ambiguous whatever it
-    // holds.
+    // an interval of 1 month equals one of 30 days. A VARIANT is declined whatever it holds.
     default: return true;
   }
 }
 
-/// Whether @p expression holds an ambiguous constant anywhere, lambda bodies included.
-[[nodiscard]] bool holds_ambiguous_constant(Expression const& expression)
+/// Whether @p expression holds a declined constant anywhere, lambda bodies included.
+[[nodiscard]] bool holds_declined_constant(Expression const& expression,
+                                           bool directly_compared = false)
 {
   if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-    return is_ambiguous_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue());
+    return is_declined_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue(),
+                                directly_compared);
   }
   if (!visit_lambda_children(
-        expression, [](Expression const& child) { return !holds_ambiguous_constant(child); })) {
+        expression, [](Expression const& child) { return !holds_declined_constant(child); })) {
     return true;
   }
   // An optional filter keeps its condition in bind data, which DuckDB's equality compares.
   if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
-      optional_child && holds_ambiguous_constant(*optional_child)) {
+      optional_child && holds_declined_constant(*optional_child)) {
     return true;
   }
-  bool found = false;
-  duckdb::ExpressionIterator::EnumerateChildren(
-    expression, [&](Expression const& child) { found = found || holds_ambiguous_constant(child); });
+  bool const compared = duckdb::BoundComparisonExpression::IsComparison(expression);
+  bool found          = false;
+  duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
+    found = found || holds_declined_constant(child, compared);
+  });
   return found;
 }
 
 }  // namespace
 
-/// Equal and holding no ambiguous constant (see the header).
+/// Equal and holding no declined constant (see the header).
 bool same_expression(Expression const& a, Expression const& b)
 {
-  return a.Equals(b) && !holds_ambiguous_constant(a) && !holds_ambiguous_constant(b);
+  return a.Equals(b) && !holds_declined_constant(a) && !holds_declined_constant(b);
 }
 
-/// Equal, or the same comparison with its operands swapped, and holding no ambiguous constant.
+/// Equal, or the same comparison with its operands swapped, and holding no declined constant.
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
@@ -490,7 +494,7 @@ bool same_predicate(Expression const& a, Expression const& b)
       BoundComparisonExpression::Left(fa).Equals(BoundComparisonExpression::Right(fb)) &&
       BoundComparisonExpression::Right(fa).Equals(BoundComparisonExpression::Left(fb));
   }
-  return structurally_same && !holds_ambiguous_constant(a) && !holds_ambiguous_constant(b);
+  return structurally_same && !holds_declined_constant(a) && !holds_declined_constant(b);
 }
 
 /// `x = y` between two plain columns.

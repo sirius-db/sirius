@@ -391,18 +391,21 @@ TEST_CASE_METHOD(
   "delim reuse leaves subqueries whose conditions differ in an ambiguous constant alone",
   "[delim_reuse][plan]")
 {
-  auto const by_zero = [](std::string const& zero) {
-    return "l_discount / '" + zero + "'::DOUBLE > 0";
+  auto const by_divisor = [](std::string const& divisor) {
+    return "l_discount / '" + divisor + "'::DOUBLE > 0";
   };
-  // Control: the same condition on both sides.
-  CHECK(rewrites(q17_shape("AND " + by_zero("0.0"),
+  // Control: the same unambiguous condition on both sides (`> 0` binds a directly compared 0.0).
+  CHECK(rewrites(q17_shape("AND " + by_divisor("2.0"),
                            "0.2 * avg(l_quantity)",
-                           "l_partkey = p_partkey AND " + by_zero("0.0"))) == 1);
+                           "l_partkey = p_partkey AND " + by_divisor("2.0"))) == 1);
   // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
-  // infinities of opposite sign.
-  CHECK(rewrites(q17_shape("AND " + by_zero("0.0"),
+  // infinities of opposite sign; positive 0.0 outside a direct comparison is declined too.
+  CHECK(rewrites(q17_shape("AND " + by_divisor("0.0"),
                            "0.2 * avg(l_quantity)",
-                           "l_partkey = p_partkey AND " + by_zero("-0.0"))) == 0);
+                           "l_partkey = p_partkey AND " + by_divisor("0.0"))) == 0);
+  CHECK(rewrites(q17_shape("AND " + by_divisor("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_divisor("-0.0"))) == 0);
 }
 
 TEST_CASE_METHOD(delim_reuse_fixture,
@@ -427,6 +430,10 @@ TEST_CASE_METHOD(delim_reuse_fixture,
      0},
     {"negative zero arithmetic (outer)",
      "l_discount / '-0.0'::DOUBLE > 0",
+     "l_discount / '0.0'::DOUBLE > 0",
+     0},
+    {"positive zero arithmetic",
+     "l_discount / '0.0'::DOUBLE > 0",
      "l_discount / '0.0'::DOUBLE > 0",
      0},
     {"negative zero FLOAT direct comparison",
@@ -492,9 +499,17 @@ TEST_CASE_METHOD(delim_reuse_fixture,
      "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
      "list_transform([l_discount], lambda x: x / '-0.0'::DOUBLE)[1] > 0",
      0},
-    {"lambda body positive zero control",
+    {"lambda body positive zero arithmetic",
      "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
      "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
+     0},
+    {"lambda body positive zero direct comparison control",
+     "len(list_filter([l_discount], lambda x: x > '0.0'::DOUBLE)) > 0",
+     "len(list_filter([l_discount], lambda x: x > '0.0'::DOUBLE)) > 0",
+     1},
+    {"lambda body non-zero float arithmetic control",
+     "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
+     "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
      1},
     // NULL constants of float, interval, nested and VARIANT types are not ambiguous.
     {"NULL DOUBLE constant",
@@ -537,7 +552,8 @@ TEST_CASE_METHOD(delim_reuse_fixture,
     q17_shape("AND " + cond, "0.2 * avg(l_quantity)", "l_partkey = p_partkey AND " + cond);
   auto const [label, outer_val, sub_val, expected] =
     GENERATE(table<char const*, double, double, std::size_t>({
-      {"positive zero control", 0.0, 0.0, 1},
+      {"non-zero control", 1.0, 1.0, 1},
+      {"positive zero on both", 0.0, 0.0, 0},
       {"negative zero on subquery", 0.0, -0.0, 0},
       {"negative zero on outer", -0.0, 0.0, 0},
       {"NaN on both",
@@ -619,7 +635,8 @@ TEST_CASE_METHOD(delim_reuse_fixture,
                                  "l_partkey = p_partkey AND l_discount < 0.05");
     auto const [label, outer_val, sub_val, expected] =
       GENERATE(table<char const*, double, double, std::size_t>({
-        {"positive zero control", 0.0, 0.0, 1},
+        {"non-zero control", 0.02, 0.02, 1},
+        {"positive zero on both", 0.0, 0.0, 0},
         {"negative zero on subquery", 0.0, -0.0, 0},
         {"negative zero on outer", -0.0, 0.0, 0},
         {"NaN on both",
