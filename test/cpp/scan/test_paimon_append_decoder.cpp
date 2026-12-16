@@ -1,0 +1,253 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/append_decoder.hpp"
+
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/cuda_stream.hpp>
+
+#include <catch.hpp>
+#include <core_functions_extension.hpp>
+#include <duckdb.hpp>
+#include <parquet_extension.hpp>
+#include <utils/local_ioctx.hpp>
+
+#include <cstdlib>
+#include <filesystem>
+#include <stop_token>
+
+namespace {
+using namespace sirius::op::scan::paimon_parquet;
+namespace fs = std::filesystem;
+struct fixture {
+  duckdb::DuckDB db{nullptr};
+  duckdb::Connection con{db};
+  fs::path dir;
+  std::shared_ptr<append_split> split =
+    std::make_shared<append_split>(append_split{17,
+                                                4,
+                                                8,
+                                                {{11, "v", 15, 2, true}, {41, "k", 0, 0, true}},
+                                                {},
+                                                append_split::eligibility::independent_append});
+  group_limits limits{2, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20};
+  std::weak_ptr<void const> lease;
+  std::stop_source cancel;
+  int opened{};
+  int stop_on{};
+  bool pressure{};
+  auto open(std::size_t first = 0)
+  {
+    auto ctx = sirius::test::make_test_local_ioctx();
+    return prepare(
+      split,
+      first,
+      42,
+      limits,
+      [&](group_size const& g) -> std::shared_ptr<void const> {
+        if (pressure) return {};
+        auto token = std::make_shared<group_size>(g);
+        lease      = token;
+        return token;
+      },
+      [&](std::string_view) {
+        if (++opened == stop_on) cancel.request_stop();
+        return ctx;
+      },
+      sirius::scan_manager::preparation_stop_token{cancel.get_token()});
+  }
+
+  fixture()
+  {
+    db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+    db.LoadStaticExtension<duckdb::ParquetExtension>();
+    char tmp[] = "/tmp/sirius-append-XXXXXX";
+    auto name  = mkdtemp(tmp);
+    REQUIRE(name != nullptr);
+    dir = name;
+  }
+  ~fixture()
+  {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  void write(int rows, std::string codec = "ZSTD")
+  {
+    auto index = std::to_string(split->files.size());
+    auto path  = (dir / (index + ".parquet")).string();
+    auto res   = con.Query("COPY (SELECT i%13 AS k, i AS unused, CASE WHEN i%5!=0 THEN (i%17-7+" +
+                         index + ")::DECIMAL(15,2) END AS v FROM range(" + std::to_string(rows) +
+                         ") t(i)) TO '" + path + "' (FORMAT PARQUET, COMPRESSION " + codec +
+                         ", ROW_GROUP_SIZE 2048, FIELD_IDS {k:41,unused:5,v:11})");
+    if (res->HasError()) { FAIL(res->GetError()); }
+    split->files.push_back({path, static_cast<int64_t>(fs::file_size(path)), rows, 4});
+  }
+};
+
+template <class T>
+std::vector<T> download(void const* ptr, std::size_t count)
+{
+  std::vector<T> values(count);
+  REQUIRE(cudaMemcpy(values.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
+  return values;
+}
+
+TEST_CASE("Paimon append projects the requested order and retains file ordinals through decode",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  f.write(5017);
+  f.write(2099);
+  rmm::cuda_stream stream;
+  for (std::size_t first = 0; first < f.split->files.size();) {
+    auto batch = decode(f.open(first), stream, cudf::get_current_device_resource_ref(), {});
+    REQUIRE_FALSE(f.lease.expired());
+    auto const& input = batch->source();
+    REQUIRE(input.charge.files == (first == 0 ? 2 : 1));
+    REQUIRE(input.first_file == first);
+    REQUIRE(input.split->split_index == 8);
+    REQUIRE(input.positions.domain()->file_runs.size() == (first == 0 ? 6 : 2));
+    auto view = batch->view();
+    auto v    = download<int64_t>(view.column(0).head(), view.num_rows());
+    auto k    = download<int64_t>(view.column(1).head(), view.num_rows());
+    REQUIRE(view.column(0).nullable());
+    auto mask =
+      download<cudf::bitmask_type>(view.column(0).null_mask(), (view.num_rows() + 31) / 32);
+    int64_t pos = 0;
+    for (std::size_t j = 0; j < input.charge.files; ++j) {
+      auto const& file = f.split->files.at(first + j);
+      REQUIRE(input.positions.domain()->files.at(j).identity == file.path);
+      for (int64_t i = 0; i < file.row_count; ++i, ++pos) {
+        bool valid = (mask.at(pos / 32) >> (pos % 32)) & 1;
+        if (input.positions.resolve(pos) != std::pair{j, i} || k.at(pos) != i % 13 ||
+            valid != (i % 5 != 0) ||
+            (valid && v.at(pos) != (i % 17 - 7 + static_cast<int64_t>(first + j)) * 100))
+          FAIL("Incorrect Paimon value or position at file " << first + j << " row " << i);
+      }
+    }
+    REQUIRE(pos == view.num_rows());
+    first += input.charge.files;
+    batch.reset();
+    REQUIRE(f.lease.expired());
+  }
+}
+
+TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with explicit mapping",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.split->fields = {{0, "id", 0, 0, false}, {1, "amount", 12, 2, true}};
+  auto dir        = fs::path(__FILE__).parent_path().parent_path() /
+             "integration/data/paimon_conformance/warehouse/reference.db/append_basic/bucket-0";
+  for (auto const& [name, rows] : std::vector<std::pair<std::string, int>>{
+         {"data-d4e61164-1465-4a7e-9d93-a24709c43615-0.parquet", 3},
+         {"data-0e37a213-7502-41ca-a735-1ce737074985-0.parquet", 1}}) {
+    auto path = fs::absolute(dir / name);
+    f.split->files.push_back({path.string(), static_cast<int64_t>(fs::file_size(path)), rows, 4});
+  }
+  REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  f.split->binding = append_split::mapping::same_schema_names;
+  rmm::cuda_stream stream;
+  auto batch = decode(f.open(), stream, cudf::get_current_device_resource_ref(), {});
+  auto view  = batch->view();
+  auto ids   = download<int64_t>(view.column(0).head(), 4);
+  REQUIRE(ids == std::vector<int64_t>({1, 1, 2, 3}));
+  auto amount = download<int64_t>(view.column(1).head(), 4);
+  REQUIRE(amount[0] == 1000);
+  REQUIRE(amount[1] == 1000);
+  REQUIRE(amount[3] == 500);
+  REQUIRE(view.column(1).nullable());
+  REQUIRE((download<cudf::bitmask_type>(view.column(1).null_mask(), 1)[0] & 15) == 11);
+}
+
+TEST_CASE("Paimon append rejects mismatched footer evidence and returns its grant",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  auto& field = f.split->fields.front();
+  auto& file  = f.split->files.front();
+  SECTION("missing")
+  {
+    field.name = "absent";
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("wrong ID")
+  {
+    field.id = 7;
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("scale")
+  {
+    field.scale = 1;
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("required")
+  {
+    field.nullable = false;
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("rows")
+  {
+    --file.row_count;
+    REQUIRE_THROWS_AS(f.open(), std::runtime_error);
+  }
+  SECTION("size")
+  {
+    --file.file_size;
+    REQUIRE_THROWS_AS(f.open(), std::runtime_error);
+  }
+  SECTION("codec")
+  {
+    f.write(2048, "GZIP");
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("footer")
+  {
+    f.limits.footer_bytes_per_file = 1;
+    REQUIRE_THROWS_AS(f.open(), std::length_error);
+  }
+  SECTION("pressure")
+  {
+    f.pressure = true;
+    REQUIRE_THROWS_AS(f.open(), std::system_error);
+    REQUIRE(f.opened == 0);
+  }
+  SECTION("cancel between files")
+  {
+    f.write(2111);
+    f.write(2150);
+    f.limits.files = 3;
+    f.stop_on      = 2;
+    REQUIRE_THROWS_AS(f.open(), std::system_error);
+    REQUIRE(f.opened == 2);
+  }
+  REQUIRE(f.lease.expired());
+}
+
+TEST_CASE("Paimon append drains late failure before returning capacity and reopening",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  rmm::cuda_stream stream;
+  auto read = [&] { return decode(f.open(), stream, cudf::get_current_device_resource_ref(), {}); };
+  {
+    namespace detail = sirius::op::scan::detail;
+    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH);
+    REQUIRE_THROWS_AS(read(), rmm::out_of_memory);
+    REQUIRE(hooks.checkpoint_reached);
+    REQUIRE(f.lease.expired());
+  }
+  {
+    namespace detail = sirius::op::scan::detail;
+    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH, true);
+    REQUIRE_THROWS_AS(read(), sirius::unjoined_gpu_work);
+    REQUIRE(hooks.retained.get<decoded_group>() != nullptr);
+    REQUIRE_FALSE(f.lease.expired());
+  }
+  REQUIRE(f.lease.expired());
+  REQUIRE(read()->view().num_rows() == 5000);
+}
+}  // namespace

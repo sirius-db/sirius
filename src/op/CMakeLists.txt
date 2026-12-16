@@ -54,6 +54,7 @@ target_sources(
           scan/field_id_mapping.cpp
           scan/arrow_materializer.cpp
           scan/parquet_materialize.cpp
+          scan/paimon/append_decoder.cpp
           scan/duckdb_native_gpu_ingestible.cpp
           scan/table_scan/owned_arrow_scan.cpp
           scan/table_scan/split_validation.cpp
