@@ -51,8 +51,12 @@ engine archive followed by `libsirius_plan_native.a`, which provides the plan,
 error, and ABI version functions. An application can link the existing Sirius
 CMake target and call the importer without referencing any builder functions itself.
 
-The 16 MiB limit applies to the serialized protobuf. Decoding repeated fields
-can require more memory, and exhaustion during decoding can abort the process.
+Binary imports accept up to 16 MiB of encoded data. Before decoding, the
+consumer checks a conservative 64 MiB per-plan storage estimate. This can
+reject a plan whose actual allocations would fit. Exceeding either limit
+returns `Error::Unsupported` in the translator, `SIRIUS_INVALID_ARGUMENT` in
+the C ABI, and `PlanError::InvalidArgument` in the Rust facade. The estimate
+covers protobuf decoding only. It cannot prevent process-wide memory exhaustion.
 
 The consumer accepts one root over a single local Parquet file with an explicit
 schema of nullable i64 columns. Both byte-range fields must be zero, the Sirius

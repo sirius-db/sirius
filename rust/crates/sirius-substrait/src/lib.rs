@@ -9,6 +9,8 @@
 //! Translation constructs an immutable, Send + Sync plan without opening the file
 //! or initializing a GPU.
 
+mod decode;
+mod decode_schema;
 mod error;
 mod expression;
 mod extensions;
@@ -18,8 +20,8 @@ mod schema;
 
 pub use error::Error;
 
+use decode::DecodeBudget;
 use extensions::FunctionRegistry;
-use prost::Message;
 use sirius_plan_builder::Plan;
 use substrait::proto as p;
 
@@ -42,7 +44,9 @@ impl SubstraitConsumer {
     ///
     /// Borrows bytes only during the call; failure releases all construction handles.
     /// Independent calls may run concurrently. Input size is limited to 16 MiB and
-    /// relation depth to 64. The protobuf decoder additionally bounds message nesting.
+    /// relation depth to 64. More than 100 nested protobuf messages or a
+    /// conservative decoder storage estimate above 64 MiB returns
+    /// [`Error::Unsupported`] before protobuf decoding.
     ///
     /// ```no_run
     /// # fn translate(bytes: &[u8]) -> Result<sirius_plan_builder::Plan, sirius_substrait::Error> {
@@ -54,7 +58,7 @@ impl SubstraitConsumer {
             bytes.len() <= Self::MAX_PLAN_BYTES,
             "Substrait plan exceeds 16 MiB",
         )?;
-        let plan = p::Plan::decode(bytes).map_err(Error::Decode)?;
+        let plan = DecodeBudget::new(DecodeBudget::LIMIT).decode(bytes)?;
         Self::from_plan(&plan)
     }
 
