@@ -256,6 +256,8 @@ void CompressWalk::publish_dictionary_key_width_hint(NodeId n,
     node.dictionary_keys_bytes =
       static_cast<std::int64_t>(dictionary_keys_bytes(*dictionary->dict_column));
   }
+  node.dictionary_max_key_bytes = dictionary->max_key_bytes;
+  node.dictionary_decoded_chars = dictionary->decoded_chars;
   for (size_t idx = 0; idx < node.output_names.size(); ++idx) {
     if (node.output_names[idx] == "keys_offsets" &&
         consumer_by_input.count(ValueId{n, static_cast<ChannelId>(idx)})) {

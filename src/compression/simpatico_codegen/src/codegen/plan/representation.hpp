@@ -242,6 +242,9 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   // Set before publication: positive uniform key byte-width, 0 for variable/empty keys, or -1 when
   // unknown. Decode observes unknown widths locally without modifying the representation.
   std::int64_t constant_key_width = -1;
+  // The longest key in bytes and the chars a full decode writes, -1 when unknown.
+  std::int32_t max_key_bytes = -1;
+  std::int64_t decoded_chars = -1;
 
   /**
    * @brief Take ownership of an encoded dictionary and prepare its key-width metadata.

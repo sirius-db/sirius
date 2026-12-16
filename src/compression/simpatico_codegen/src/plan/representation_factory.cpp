@@ -92,14 +92,23 @@ std::unique_ptr<compressed_representation> make_simple_payload(
   });
 }
 
+// A dictionary node's published sizes; -1 fields are unknown.
+struct dictionary_hints {
+  std::int64_t key_width;
+  std::int32_t max_key_bytes;
+  std::int64_t decoded_chars;
+};
+
 // Assemble the dictionary by adopting its channels. cuDF's factories retag unsigned indices (for
 // example a narrow field a bitjoin decodes) as the signed type of the same width.
 std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::string> const& names,
                                                            channel_columns& channels,
-                                                           std::optional<std::int64_t> key_width,
+                                                           std::optional<dictionary_hints> hints,
                                                            ::cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr)
 {
+  auto const key_width =
+    hints ? std::optional<std::int64_t>{hints->key_width} : std::optional<std::int64_t>{};
   require_channels("dictionary", names, {"keys_offsets", "keys_chars", "indices"});
   auto const offsets_type = channels[0]->type().id();
   if ((offsets_type != cudf::type_id::INT32 && offsets_type != cudf::type_id::INT64) ||
@@ -131,17 +140,19 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
   }
   auto rep = std::make_unique<dictionary_compressed_representation>(std::move(dictionary));
   rep->constant_key_width = *key_width;
+  rep->max_key_bytes      = hints->max_key_bytes;
+  rep->decoded_chars      = hints->decoded_chars;
   return rep;
 }
 
 // Validate `channels` against the codec named `compressor_name` and adopt them into its
-// representation. `key_width` is the dictionary width to publish; when absent it is measured on
+// representation. `hints` are the dictionary sizes to publish; when absent the width is measured on
 // `stream`, which waits for the stream.
 std::unique_ptr<compressed_representation> reconstruct(std::string const& compressor_name,
                                                        std::vector<std::string> const& names,
                                                        channel_columns channels,
                                                        leaf_meta_v const& meta,
-                                                       std::optional<std::int64_t> key_width,
+                                                       std::optional<dictionary_hints> hints,
                                                        ::cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
@@ -155,7 +166,7 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
     case OpId::Identity:
       if (channels.size() != 1) reject("identity expects exactly one output column");
       return std::make_unique<identity_compressed_representation>(std::move(channels[0]));
-    case OpId::Dictionary: return make_dictionary(names, channels, key_width, stream, mr);
+    case OpId::Dictionary: return make_dictionary(names, channels, hints, stream, mr);
     case OpId::Alp: {
       require_channels("alp", names, {"integers", "exceptions", "exception_positions", "metadata"});
       auto const integers   = channels[0]->type().id();
@@ -324,13 +335,15 @@ std::unique_ptr<compressed_representation> reconstruct_decode_representation(
   std::vector<std::unique_ptr<cudf::column>> channels,
   decode_frame& frame)
 {
-  return reconstruct(node.op,
-                     output_names,
-                     std::move(channels),
-                     node.meta,
-                     node.dictionary_key_width_hint,
-                     frame.stream(),
-                     frame.mr());
+  return reconstruct(
+    node.op,
+    output_names,
+    std::move(channels),
+    node.meta,
+    dictionary_hints{
+      node.dictionary_key_width_hint, node.dictionary_max_key_bytes, node.dictionary_decoded_chars},
+    frame.stream(),
+    frame.mr());
 }
 
 std::unique_ptr<cudf::column> identity_compressed_representation::decompress(

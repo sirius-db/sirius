@@ -78,6 +78,7 @@ namespace sirius {
 namespace {
 
 std::atomic<std::uint64_t> g_chunks_decoded_on_another_gpu{0};
+std::atomic<bool> g_restore_on_workers{true};
 
 // Returned batches may outlive the thread that owns the private decode streams.
 std::unique_ptr<cudf::column> rebind_column_stream(std::unique_ptr<cudf::column> col,
@@ -612,7 +613,8 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   // A spilled batch decodes in full, its columns on threads of their own. A reservation tracked
   // per stream covers only allocations on `stream`, so then it decodes on the calling thread.
   bool const reserved = gpu_mr != nullptr && gpu_mr->is_stream_tracked(stream);
-  if (gpu_mr != nullptr && !rep.selected_indices().has_value() && !rep.pushdown_scan() &&
+  if (g_restore_on_workers.load(std::memory_order_relaxed) && gpu_mr != nullptr &&
+      !rep.selected_indices().has_value() && !rep.pushdown_scan() &&
       !rep.visibility_mask().has_mask() && rep.column_names().size() > 1 &&
       (!reserved || decode_tracking_scope(space) ==
                       cucascade::memory::reservation_aware_resource_adaptor::
@@ -886,6 +888,11 @@ std::unique_ptr<cucascade::idata_representation> decompress_device_to_gpu(
 std::uint64_t compressed_chunks_decoded_on_another_gpu() noexcept
 {
   return g_chunks_decoded_on_another_gpu.load(std::memory_order_relaxed);
+}
+
+void set_restore_on_workers(bool enabled) noexcept
+{
+  g_restore_on_workers.store(enabled, std::memory_order_relaxed);
 }
 
 void register_compression_converters(cucascade::representation_converter_registry& registry)

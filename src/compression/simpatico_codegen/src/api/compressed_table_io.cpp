@@ -401,7 +401,10 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 // 17: an OnPair leaf (META_ONPAIR) records its uncompressed size, original type and
 //     decimal scale, code count and width, dictionary plane layout and whether it is
 //     string-aligned.
-static constexpr std::uint8_t kVersion = 17;
+//
+// 18: a `dictionary` node records its key width hint, longest key and decoded chars, so
+//     neither the reader nor the small-dictionary decode reads key offsets back.
+static constexpr std::uint8_t kVersion = 18;
 
 // Per-column validity record, written right after num_rows:
 //
@@ -471,6 +474,11 @@ static void push_node(std::vector<std::uint8_t>& hdr, PlanNode const& node)
   push_le(hdr, static_cast<std::uint16_t>(node.output_names.size()));
   for (auto const& n : node.output_names)
     push_str16(hdr, n);
+  if (op_id_from_name(node.op) == OpId::Dictionary) {
+    push_le(hdr, node.dictionary_key_width_hint);
+    push_le(hdr, node.dictionary_max_key_bytes);
+    push_le(hdr, node.dictionary_decoded_chars);
+  }
 }
 
 // Inverse of push_node. output_paths mirror output_names as the node-local
@@ -515,6 +523,14 @@ static bool read_node(Reader& r, PlanNode& node)
   for (std::uint16_t i = 0; i < no; ++i) {
     if (!r.read_str16(node.output_names[i])) return false;
     node.output_paths[i] = node.output_names[i];
+  }
+  if (op_id_from_name(node.op) == OpId::Dictionary) {
+    if (!r.read_le(node.dictionary_key_width_hint) || !r.read_le(node.dictionary_max_key_bytes) ||
+        !r.read_le(node.dictionary_decoded_chars))
+      return false;
+    if (node.dictionary_key_width_hint < -1 || node.dictionary_max_key_bytes < -1 ||
+        node.dictionary_decoded_chars < -1)
+      return false;
   }
   return true;
 }
@@ -675,6 +691,7 @@ static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::str
       }
       continue;
     }
+    if (node.dictionary_key_width_hint >= 0) continue;
     auto const* stored = terminal_identity_channel(node, "keys_offsets");
     if (!stored) continue;
     cudf::column_view const offsets = stored->view();
