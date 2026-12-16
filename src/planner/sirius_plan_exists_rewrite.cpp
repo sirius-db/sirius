@@ -68,6 +68,7 @@ using duckdb::LogicalOperatorType;
 using duckdb::LogicalType;
 using duckdb::ProjectionIndex;
 using duckdb::unique_ptr;
+using flat::base_column;
 using namespace sirius::planner::rewrite;  // NOLINT(google-build-using-namespace)
 
 unique_ptr<Expression> column(LogicalType const& type, ColumnBinding binding)
@@ -422,17 +423,6 @@ struct peeled_scan {
   duckdb::vector<unique_ptr<Expression>> predicates;
   std::vector<duckdb::LogicalProjection const*> projections;  ///< Above the scan, outermost first
 };
-
-/// The plain base-table column behind slot @p slot of @p gets column ids.
-std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot)
-{
-  auto const& ids = get.GetColumnIds();
-  if (slot >= ids.size() || !ids[slot].HasPrimaryIndex() || ids[slot].HasChildren() ||
-      ids[slot].IsVirtualColumn() || ids[slot].GetPrimaryIndex() >= get.returned_types.size()) {
-    return std::nullopt;
-  }
-  return ids[slot].GetPrimaryIndex();
-}
 
 /// Peel filters and plain-column projections down to a GET. Anything else between the
 /// subquery's join and its scan declines.
