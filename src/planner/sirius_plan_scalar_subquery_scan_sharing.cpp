@@ -317,7 +317,8 @@ bool charge_aggregate_filters(shareable_subquery const& match, expansion_budget&
  *        evaluation order around throwing predicates.
  */
 struct predicate_origin {
-  bool from_scan = false;  ///< True when the predicate came from @c duckdb::LogicalGet::table_filters
+  bool from_scan =
+    false;  ///< True when the predicate came from @c duckdb::LogicalGet::table_filters
   std::optional<duckdb::idx_t>
     scan_column;  ///< Base-table column of a pushed-down scan filter, if it reads one
 };
@@ -327,10 +328,10 @@ struct predicate_origin {
  *        the origin of each predicate in @c flat_tree::predicates.
  */
 struct flattened_scan {
-  flat_tree tree;                     ///< Flattened scan leaves, resolved columns, and predicates
-  column_node_counts node_counts;     ///< Expanded expression node count per resolved column binding
+  flat_tree tree;                  ///< Flattened scan leaves, resolved columns, and predicates
+  column_node_counts node_counts;  ///< Expanded expression node count per resolved column binding
   std::vector<predicate_origin>
-    predicate_origins;                ///< Evaluation origin parallel to @c flat_tree::predicates
+    predicate_origins;  ///< Evaluation origin parallel to @c flat_tree::predicates
 };
 
 /**
@@ -356,8 +357,8 @@ unique_ptr<Expression> resolve_with_budget(Expression const& expr,
  * @c ExpressionType::OPERATOR_IS_NULL / @c ExpressionType::OPERATOR_IS_NOT_NULL, plain
  * @c duckdb::BoundAggregateExpression arguments, and non-lambda
  * @c duckdb::BoundFunctionExpression arguments. Anything else — including
- * @c ExpressionType::OPERATOR_TRY, later short-circuit operands, @c CASE @c THEN / @c ELSE branches,
- * and @c ExpressionClass::BOUND_LAMBDA nodes — is skipped.
+ * @c ExpressionType::OPERATOR_TRY, later short-circuit operands, @c CASE @c THEN / @c ELSE
+ * branches, and @c ExpressionClass::BOUND_LAMBDA nodes — is skipped.
  *
  * Bindings read while @p in_condition is @c true (the first @c CASE @c WHEN clause and any
  * @c AND / @c OR chain directly beneath it) are inserted into @p condition_out rather than
@@ -402,8 +403,7 @@ void collect_unconditional_reads(Expression const& expr,
     case ExpressionClass::BOUND_CONJUNCTION: {
       auto const& conj = expr.Cast<duckdb::BoundConjunctionExpression>();
       if (!conj.GetChildren().empty()) {
-        collect_unconditional_reads(
-          *conj.GetChildren()[0], in_condition, eager_out, condition_out);
+        collect_unconditional_reads(*conj.GetChildren()[0], in_condition, eager_out, condition_out);
       }
       return;
     }
