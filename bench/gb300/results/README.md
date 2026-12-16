@@ -1,5 +1,9 @@
 # GB300 TPC-H benchmark snapshots
 
+The [Sirius main `13470d33` reruns](RESULTS_MAIN13470_CACHEOFF.md) give a
+consistent-build cold, hot, and host-pinned snapshot with DuckDB's external
+file cache disabled. The selected historical results below remain separate.
+
 ## Replay from this PR
 
 Build the Sirius extension from this checkout with Pixi 0.78 or newer
