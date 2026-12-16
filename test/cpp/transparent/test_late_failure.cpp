@@ -36,6 +36,7 @@
 #include <barrier>
 #include <future>
 #include <iostream>
+#include <string>
 #include <thread>
 
 using namespace sirius::transparent;
@@ -596,10 +597,17 @@ TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
   // One child process for each execution domain runs its four outcomes. Failed cleanup poisons
   // the runtime, so each combination rebuilds the child's runtime before it starts. Twelve
   // rebuilds in one child take half of the child deadline when another shard loads the GPU.
-  auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
-  auto first        = child && *child ? std::stoi(child) : GENERATE(0, 4, 8);
-  if (sirius::test::run_isolated(std::to_string(first))) return;
-  auto variant = first + GENERATE(0, 1, 2, 3);
+  // A numeric replay selects exactly one of the original twelve combinations. Only the
+  // explicit domain requests generated here run four outcomes in the same child.
+  auto const* request = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
+  std::string const selection =
+    request && *request ? request : "domain:" + std::to_string(GENERATE(0, 1, 2));
+  if (sirius::test::run_isolated(selection)) return;
+  bool const grouped = selection.starts_with("domain:");
+  auto const index   = std::stoi(grouped ? selection.substr(7) : selection);
+  REQUIRE(index >= 0);
+  REQUIRE(index < (grouped ? 3 : 12));
+  auto const variant = grouped ? 4 * index + GENERATE(0, 1, 2, 3) : index;
   sirius::test::g_integration_env->pause();
   sirius::test::g_integration_env->resume();
   using domain = sirius::scan_manager::preparation_coordinator::execution_domain;
