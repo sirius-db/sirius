@@ -52,7 +52,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -260,15 +259,7 @@ column_data_buffer gather_fixed_values(std::span<const cudf::table_view> windows
   }
   auto const d_sources = cudf::detail::make_device_uvector_async(sources, stream, temp_mr);
 
-  // Preserve RMM's 256-byte alignment without rounding CUDA allocations up to 256 bytes.
-  auto values = [&] {
-    auto const count = static_cast<std::size_t>(rows);
-    if constexpr (std::is_same_v<column_data_buffer, rmm::device_buffer>) {
-      return make_column_data_buffer(count * sizeof(Storage), stream, mr);
-    } else {
-      return make_typed_column_buffer<Storage>(count, stream, mr).template as_bytes<std::byte>();
-    }
-  }();
+  auto values = make_fixed_width_column_buffer<Storage>(static_cast<std::size_t>(rows), stream, mr);
   auto const begin = cuda::counting_iterator<cudf::size_type>{0};
   thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
                     begin,
