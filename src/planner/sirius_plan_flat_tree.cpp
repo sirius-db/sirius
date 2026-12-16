@@ -335,6 +335,43 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
   }
 }
 
+std::optional<scan_source> capture_scan_source(duckdb::ClientContext& context,
+                                               duckdb::LogicalGet const& scan)
+{
+  if (scan.extra_info.sample_options) { return std::nullopt; }
+  try {
+    auto view = sirius::op::scan::capture_bound_read_view(scan, context);
+    if (!view.identity || !sirius::op::scan::same_selector(view, view)) { return std::nullopt; }
+    return scan_source{scan.function.GetName(),
+                       scan.returned_types,
+                       scan.names,
+                       std::move(view.identity),
+                       view.selector_evidence_required,
+                       std::move(view.logical_selector_evidence)};
+  } catch (std::exception const&) {
+    return std::nullopt;
+  }
+}
+
+std::size_t scan_source::hash() const noexcept
+{
+  return identity ? static_cast<std::size_t>(identity->fingerprint.hash) : 0;
+}
+
+bool scan_source::operator==(scan_source const& other) const
+{
+  if (!identity || !other.identity ||
+      identity->fingerprint.hash != other.identity->fingerprint.hash ||
+      function_name != other.function_name || returned_types != other.returned_types ||
+      names != other.names || !(identity->fingerprint == other.identity->fingerprint)) {
+    return false;
+  }
+  // Matches sirius::op::scan::same_selector.
+  if (!selector_evidence_required && !other.selector_evidence_required) { return true; }
+  return logical_selector_evidence && other.logical_selector_evidence &&
+         *logical_selector_evidence == *other.logical_selector_evidence;
+}
+
 /// Whether two scans read the same view of the same source. This is the identity the transparent
 /// execution path itself compares between plans (`capture_bound_read_view`), which a table
 /// function's own bind-data equality does not reliably provide (parquet's does not, even for a
@@ -350,15 +387,10 @@ bool same_source(duckdb::ClientContext& context,
       a.names != b.names) {
     return false;
   }
-  try {
-    auto const view_a = sirius::op::scan::capture_bound_read_view(a, context);
-    auto const view_b = sirius::op::scan::capture_bound_read_view(b, context);
-    return view_a.identity && view_b.identity &&
-           view_a.identity->fingerprint == view_b.identity->fingerprint &&
-           sirius::op::scan::same_selector(view_a, view_b);
-  } catch (std::exception const&) {
-    return false;
-  }
+  auto const source_a = capture_scan_source(context, a);
+  if (!source_a) { return false; }
+  auto const source_b = capture_scan_source(context, b);
+  return source_b && *source_a == *source_b;
 }
 
 /// Whether two leaves produce the same rows: scans of one view, or scans of one CTE.
