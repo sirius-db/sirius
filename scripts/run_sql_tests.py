@@ -63,7 +63,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
             return proc.returncode
         if not report.is_file():
             # Catch handles informational options before starting a test run.
-            if cmd[-1] in ("--help", "-h", "-?", "--libidentify"):
+            if any(arg in ("--help", "-h", "-?", "--libidentify") for arg in cmd):
                 return 0
             print("error: missing SQL test report, rebuild with make", file=sys.stderr)
             return 1
