@@ -1085,10 +1085,11 @@ as a GPU batch. A Simpatico-compressed batch takes this path when its reader ref
 projection, a filtered view, a device batch without a table or on another GPU, or a plan that
 cannot be decoded by chunk), and when it is short enough to decode whole (see
 [Spill Compression](memory-management.md#spill-compression)). The task input adds to its memory
-estimate, per run, the largest batch that has no reader, whose header says its plan cannot be
-decoded by chunk, or that a tier move holds locked when the task is planned, and, for the GPU
-that runs the task, the run's largest batch on another GPU; a batch that is
-refused only when it is read is not in the estimate (see
+estimate the batches its task can enter that have no reader, whose header says their plan cannot
+be decoded by chunk, or that a tier move holds locked when the task is planned, and, for the GPU
+that runs the task, those on another GPU. A converted batch stays resident until the task
+commits, so a run of small batches counts with every batch the task's output lets it reach; a
+batch that is refused only when it is read is not in the estimate (see
 [Window reservations](memory-management.md#window-reservations)). If a downgrade moves the batch
 again before the merger re-locks it, the merger retries, three attempts in all, then throws.
 
