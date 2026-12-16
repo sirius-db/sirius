@@ -295,9 +295,9 @@ place, as it does for a device-resident batch. Without the copy each refill stag
 of every column separately: a host-to-device copy per buffer for a host batch, a file read and a
 wait per buffer for a disk batch. The copy is allocated on the read's stream from the read's
 scratch resource (for the merge, the allocator of the task's GPU space, which charges the task)
-and is dropped with the decode cursors: when the batch is read to the end, when a read on another
-stream rebuilds them (the next merge task), or with the reader state. It is not part of
-`estimate_reader_state_bytes`. A larger payload is read range by range, since a task that
+and is dropped with the decode cursors: when the batch is read to the end, or with the reader
+state, which the merger drops when a task's `run()` returns. A small payload is therefore copied
+once per task that reads the batch. It is not part of `estimate_reader_state_bytes`. A larger payload is read range by range, since a task that
 consumes a fraction of a large run would otherwise copy all of it once per task; so is a payload
 whose copy cannot be allocated.
 
@@ -441,7 +441,9 @@ memory by its windows, not by the partition.
 `merge::estimate_task_bytes()` plus `merge::estimate_reader_state_bytes()`, and
 `sirius_physical_merge_sort::no_history_peak_memory_estimate()` returns that same value for a
 `WINDOWED_MERGE` input, so the reservation and the memory-history basis are the task's window
-working set:
+working set. The executor asks for the estimate on its own GPU
+(`get_estimated_working_set_size_in_bytes(device_id)`), because the batches a task converts depend
+on where it runs (see *Batches on another GPU* below):
 
 ```
 slot = n × (w − ws) + cols × (n / 8 + 64)     // fixed-width rows of one window + a validity mask per column
@@ -452,6 +454,7 @@ estimate_task_bytes = 2 × (k − g) × slot                // two slots per run
                     + 2 × (output_target_bytes + r × w) // accumulated rounds + the concatenated chunk
                     + 8 × r + (r / 2048 + 2) × (4 + 12 × k)  // gather map and tile co-ranks of one merge
                     + fallback bytes                    // batches that may be converted whole
+                    + cross-GPU bytes                   // batches on another GPU than the task's
 
 estimate_reader_state_bytes = c × (cols × 16 × (n + 2048)  // decode scratch per fetched column
                                    + str_cols × 2 MiB)     // offsets scratch per STRING column
@@ -483,7 +486,10 @@ reads it, so it cannot move during a round.
 round can fill the task's chunk; a round that a batch boundary of a run cuts short is followed by
 another, so a task's output stays below `output_target_bytes + r × w`, and concatenating the
 rounds doubles that for a moment. With rounds sized from the output, `r × w` is about the output
-target, so this term reaches four times the target.
+target, so this term reaches four times the target. The rounds of a task become one cuDF table,
+so each round is also asked for no more rows than that table has left: 2^31 - 1 rows in all, one
+less when a STRING column is fetched. A task whose rows are too narrow to reach the byte target
+first ends at that row count, and the next task continues.
 
 **Reader state and fallback.** `c` is the number of runs that hold a Simpatico-compressed batch:
 a compressed run is read through one decode cursor per fetched column, which keeps its scratch
@@ -493,6 +499,15 @@ whose representation has no registered reader, whose compressed header says a fe
 cannot be decoded by chunk, or that a tier move holds locked when the task is planned. A batch
 that its reader refuses only at read time (see [Row-Range Readers](#row-range-readers)) is
 converted too, but is not in the estimate.
+
+**Batches on another GPU.** No row-range reader reads across devices: the GPU reader and the
+reader of a compressed device batch both refuse a source on another GPU than the task's stream,
+and the merger then converts the whole batch to the task's GPU. The size of that conversion is
+the batch's, not the window's, so shrinking the windows does not lower it. The task input
+therefore carries, per run and GPU, the largest GPU-tier batch the run has there
+(`windowed_merge_input::set_gpu_batches()`), and the estimate for a device adds, per run, the
+largest such batch on any other device. Without a device the estimate is the one of the GPU the
+operator sent the task to.
 
 The arithmetic saturates. `n` and `output_target_bytes` are the task's current values, so the
 estimate drops after a shrink (below). See [Sort Merge](configuration.md#sort-merge) for how `n`,
@@ -509,10 +524,12 @@ starts from the derived sizes again.
 
 **Window buffers outlive a task.** The partition keeps its merger between tasks, so the window
 buffers of its non-GPU runs (two slots per such run) stay allocated on the GPU while no task of
-the partition is in flight, outside any task reservation. So does the decode state the reader of
-a compressed run keeps, until the batch is finished or the next task's first read of it on another
-stream drops it. The next task's estimate does not count the buffers the kept merger already
-holds. They are freed when the partition finishes, when a task fails (an OOM retry starts from
+the partition is in flight, outside any task reservation. The reader state of a run does not
+outlive a task: it owns a share of the batch's backing store (the pinned payload of a compressed
+host batch, a device blob, a small payload's device copy), which a downgrade of the run between
+two tasks could not free while the merger held it. `windowed_merger::run()` drops every reader
+state when it returns, and the first refill of the next task builds it again. The next task's
+estimate does not count the buffers the kept merger already holds. They are freed when the partition finishes, when a task fails (an OOM retry starts from
 empty windows), when the merger is rebuilt, and when the operator is finalized.
 
 ### Runs stay spillable
