@@ -22,7 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include <format>
 
 namespace sirius::spill {
 
@@ -106,8 +106,8 @@ struct io_totals {
  * relieves, which for a compressed batch is not what reaches the host pool or the disk, and
  * nothing else counts a batch that is converted back to the GPU. These counters record both
  * sides in stored bytes. SiriusContext takes them at the end of every execution window (a query,
- * a pin_table, a streaming fragment), which sets them back to zero, and logs them as one
- * [spill_io] line when any of them is not zero.
+ * a pin_table, a streaming fragment), even when cleanup fails. This resets the counters.
+ * With INFO enabled, a nonempty interval emits one [spill_io] line.
  *
  * The counters belong to the process, not to a query: a line holds what moved since the window
  * end before it. With one query at a time that is the query's own traffic; with queries running
@@ -239,7 +239,12 @@ class io_stats {
       .count());
 }
 
-/// One line with every counter of @p totals, as "key=value" pairs.
-[[nodiscard]] std::string format_io_totals(const io_totals& totals);
-
 }  // namespace sirius::spill
+
+/// Let the logger check the sink level before formatting the counters as key=value pairs.
+template <>
+struct std::formatter<sirius::spill::io_totals> {
+  constexpr auto parse(std::format_parse_context& ctx) { return ctx.begin(); }
+  std::format_context::iterator format(sirius::spill::io_totals const& totals,
+                                       std::format_context& ctx) const;
+};

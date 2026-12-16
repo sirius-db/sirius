@@ -666,18 +666,7 @@ std::size_t SiriusContext::run_mandatory_cleanup(sirius::query_id_t query_id,
   // Finish physical retirement, then retain checkpoint keys if a reader failed to close.
   if (completion) completion->throw_if_preparation_cleanup_failed();
   auto const keys_released = release_query_state(query_id, inject_failure);
-  // What spilling stored and read back since the window before, in stored bytes (see
-  // spill::io_stats). Taken outside the log call, which a build can compile out, so the counters
-  // are reset at every window end.
-  auto const spill_io = sirius::spill::io_stats::get().take();
-  try {
-    log_pool_stats(end_tag);
-    // A window in which nothing moved prints no line.
-    if (spill_io != sirius::spill::io_totals{}) {
-      SIRIUS_LOG_INFO("[spill_io] {} {}", end_tag, sirius::spill::format_io_totals(spill_io));
-    }
-  } catch (...) {
-  }
+  sirius::log::log_noexcept([&] { log_pool_stats(end_tag); });
   return keys_released;
 }
 
@@ -894,6 +883,19 @@ struct SiriusContext::WindowRegistration {
     });
   }
 
+  void log_end(const char* outcome, bool opened = true) const noexcept
+  {
+    // Take once after cleanup (including any best-effort drain), even if INFO is disabled.
+    // A failed admission that never opened a window must leave other windows' traffic alone.
+    if (opened) {
+      auto const spill_io = sirius::spill::io_stats::get().take();
+      if (spill_io != sirius::spill::io_totals{}) {
+        sirius::log::log_noexcept([&] { SIRIUS_LOG_INFO("[spill_io] {} {}", end_tag, spill_io); });
+      }
+    }
+    log_event("end", outcome);
+  }
+
   void format_tag(char (&tag)[192], const char* event) const noexcept
   {
     std::snprintf(tag,
@@ -962,7 +964,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
           session->fail_window_begin(sirius::value_of(window.id), failure);
       }
       if (gate_open) window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
-      window.log_event("end", outcome);
+      window.log_end(outcome, gate_open);
     }
   } opening{
     std::make_unique<WindowRegistration>(runtime_, std::move(permit), std::move(interrupted_)),
@@ -1084,10 +1086,10 @@ SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
   } catch (...) {
     window.runtime.mark_runtime_unavailable();
     window.runtime.drop_query_runtime_state_best_effort(window.id);
-    window.log_event("end", "cleanup_failed");
+    window.log_end("cleanup_failed");
     throw;
   }
-  window.log_event("end", "ok");
+  window.log_end("ok");
   return RetiredQuery(
     keys,
     window.completion->has_error() ? std::optional(window.completion->failure()) : std::nullopt);
@@ -1098,7 +1100,7 @@ SiriusContext::ActiveQuery::~ActiveQuery() noexcept
   if (registration_) {
     auto& window = *registration_;
     window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
-    window.log_event("end", "unwind");
+    window.log_end("unwind");
   }
 }
 

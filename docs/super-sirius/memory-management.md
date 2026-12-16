@@ -260,12 +260,11 @@ and output bytes), batches that qualified and were stored uncompressed (no headr
 allocation tracker, too small a saving, a failed encode, a failed store of the compressed
 form), what the encodes reserved and the peak they allocated, batches the exchange received
 into host memory, and whole batches converted back to the GPU from host and from disk (stored
-and decoded bytes). `SiriusContext` takes the
-counters at the end of every execution window (a query, a `pin_table`, a streaming fragment),
-which resets them, and logs them as one `[spill_io]` line when any of them is not zero. A
-window in which nothing moved prints no line. The counters belong to the process, not to a
-query or a database instance: with queries running at the same time, or with two instances in
-one process, a line holds what any of them moved since the window end before it. They cover
+and decoded bytes). `SiriusContext` resets the counters at the end of each execution window
+(a query, a `pin_table`, a streaming fragment), even when cleanup fails. It formats and logs
+one `[spill_io]` line only when INFO is enabled and at least one counter is nonzero. The
+counters are process-wide. When queries overlap or database instances share a process, each
+line includes traffic from all of them since the previous window ended. The counters cover
 the conversions of `convertible_data_batch::convert`, the conversion to the GPU in
 `lock_and_prepare_batch`, the exchange's landings in host memory (`incoming_batch::seal`) and
 the copies to the GPU an all-gather makes of the tables it holds off the GPU

@@ -181,9 +181,13 @@ io_totals io_stats::snapshot() const noexcept { return const_cast<io_stats*>(thi
 
 io_totals io_stats::take() noexcept { return read<true>(); }
 
-std::string format_io_totals(const io_totals& t)
+}  // namespace sirius::spill
+
+std::format_context::iterator std::formatter<sirius::spill::io_totals>::format(
+  sirius::spill::io_totals const& t, std::format_context& ctx) const
 {
-  return std::format(
+  return std::format_to(
+    ctx.out(),
     "to_host_batches={} to_host_source_bytes={} to_host_stored_bytes={} to_host_micros={} "
     "to_disk_batches={} to_disk_source_bytes={} to_disk_stored_bytes={} to_disk_micros={} "
     "compressed_batches={} compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
@@ -236,5 +240,3 @@ std::string format_io_totals(const io_totals& t)
     t.from_disk_compressed_stored_bytes,
     t.from_disk_compressed_micros);
 }
-
-}  // namespace sirius::spill

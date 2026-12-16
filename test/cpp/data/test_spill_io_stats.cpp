@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <format>
 #include <string>
 #include <thread>
 #include <vector>
@@ -227,7 +228,7 @@ TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]"
   totals.exchange_to_host_stored_bytes = 4096;
   totals.from_disk_batches             = 7;
   totals.from_disk_compressed_micros   = 99;
-  auto const line                      = sirius::spill::format_io_totals(totals);
+  auto const line                      = std::format("{}", totals);
   CHECK(line.find("to_disk_stored_bytes=123456 ") != std::string::npos);
   CHECK(line.find("to_host_micros=0 ") != std::string::npos);
   CHECK(line.find("to_disk_micros=31 ") != std::string::npos);
