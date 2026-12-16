@@ -1038,6 +1038,17 @@ partition_strategy compute_hash_join_partition_strategy(uint64_t total_bytes,
     num_partitions = std::max(
       num_partitions,
       natural_num_partitions(static_cast<uint64_t>(probe_bytes), hash_partition_bytes, num_gpus));
+    // Keep each fold, the probe's and a counting join's build, well inside cudf::size_type on
+    // average, as a kept build's is. Hash skew can still pass the limit; CONCAT then throws.
+    if (total_rows) {
+      constexpr uint64_t fold_rows = std::numeric_limits<cudf::size_type>::max() / 2;
+      double const probe_rows =
+        std::min(static_cast<double>(*total_rows) * std::max(estimated_probe_to_build_ratio, 1.0),
+                 static_cast<double>(std::numeric_limits<uint64_t>::max() / 2));
+      num_partitions = std::max(
+        num_partitions,
+        natural_num_partitions(static_cast<uint64_t>(probe_rows), fold_rows, /*num_gpus=*/1));
+    }
   }
   // A lone BUILD_PROBE partition picks its GPU by rotation so several small joins in one query
   // spread across GPUs instead of all landing on the first. STANDARD builds its hash table

@@ -420,6 +420,42 @@ TEST_CASE(
   CHECK(sized(36, std::nullopt).num_partitions == 3);
 }
 
+TEST_CASE(
+  "compute_hash_join_partition_strategy - a RIGHT join left STANDARD keeps its folds inside the "
+  "cuDF row limit",
+  "[hash_join][build_probe][unit]")
+{
+  // Three billion one-byte build rows: over the row limit, so the join stays STANDARD, and under
+  // one 16 GiB partition by bytes. A counting join folds each build partition whole.
+  constexpr uint64_t build_rows = 3'000'000'000;
+  auto const sized              = [&](std::optional<uint64_t> rows, double ratio) {
+    return compute_hash_join_partition_strategy(build_rows,
+                                                rows,
+                                                /*is_build_side=*/true,
+                                                /*build_foldable=*/true,
+                                                gpu_ids(1),
+                                                /*single_partition_rotation=*/0,
+                                                /*hash_partition_bytes=*/16ull << 30,
+                                                kMaxBuildBytes,
+                                                kMaxBuildBytes,
+                                                kMaxBroadcastBytes,
+                                                duckdb::JoinType::RIGHT,
+                                                HASH_JOIN_MODE::STANDARD,
+                                                ratio,
+                                                std::nullopt,
+                                                /*kept_build_streaming=*/false,
+                                                /*correlated_mark=*/false,
+                                                /*right_may_stream=*/true);
+  };
+  auto const by_build_rows = sized(build_rows, 0.0);
+  CHECK_FALSE(by_build_rows.build_probe);
+  CHECK(by_build_rows.num_partitions == 3);
+  // The probe partitions fold too: four planned probe rows per build row.
+  CHECK(sized(build_rows, 4.0).num_partitions == 12);
+  // Unmeasured rows leave the count to the bytes.
+  CHECK(sized(std::nullopt, 0.0).num_partitions == 1);
+}
+
 TEST_CASE("compute_hash_join_partition_strategy - MARK partitions like SEMI",
           "[hash_join][build_probe][unit][mark]")
 {
