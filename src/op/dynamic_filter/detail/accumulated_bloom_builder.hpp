@@ -182,9 +182,10 @@ class accumulated_bloom_builder final {
   /**
    * @brief Allocates zeroed arrays on every GPU of @p targets without waiting on the host.
    *
-   * Each GPU's arrays are allocated under their own lease, attached to a new exclusive stream of
-   * that GPU and sized to the exact allocation charge. The calling thread must hold no allocation
-   * tracker for those GPUs; a tracked caller is refused like missing capacity.
+   * Each GPU's arrays are allocated on a new exclusive stream of that GPU, under their own lease
+   * of the exact allocation charge (`memory::held_gpu_memory::try_charge_exact`). The lease, not
+   * a task the calling thread may be running, is charged for them, and such a task is credited
+   * with nothing when they are freed, as after a creation that fails part-way.
    *
    * @param keys The active keys, in publication order
    * @param geometry The shared array geometry

@@ -928,7 +928,8 @@ class sirius_physical_operator {
 
   void push_data_batch_at_position(std::string_view port_id,
                                    std::shared_ptr<::cucascade::data_batch> batch,
-                                   std::size_t position);
+                                   std::size_t position,
+                                   std::size_t partition_idx = 0);
 
   /// Publish to destination zero after on_input_batch_pushed observes the batch.
   void push_data_batch(std::string_view port_id, std::shared_ptr<::cucascade::data_batch> batch);

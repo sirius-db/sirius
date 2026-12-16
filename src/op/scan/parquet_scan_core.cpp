@@ -102,6 +102,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -1162,8 +1163,10 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
   // Shared reader options — column projection only. set_filter is never applied
   // here: it is a per-split decision (FLBA files disable it) made in
   // materialize_table on a copy of these options.
+  // For a projected read, cuDF with pandas metadata enabled puts the columns that the file's
+  // pandas metadata lists as its index in front of the selected ones.
   _natural_reader_options = std::make_shared<cudf::io::parquet_reader_options>(
-    cudf::io::parquet_reader_options::builder().build());
+    cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build());
   _reader_options = std::make_shared<cudf::io::parquet_reader_options>(*_natural_reader_options);
   // Never hand cuDF an empty column list — a zero-column read over live row groups
   // hangs. is_projected() already excludes it; this pins the invariant here.
@@ -1411,6 +1414,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     throw;
   } catch (std::logic_error const&) {
     throw;
+  } catch (cucascade::io::descriptor_mismatch_error const&) {
+    // The outer task handler records descriptor mismatches and preserves their I/O category.
+    throw;
   } catch (cucascade::io::object_changed_error const&) {
     // Preserve the typed identity failure for the outer task handler.
     throw;
@@ -1426,6 +1432,11 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         "table's data-file footers (" +
           std::string(error.what()) +
           "), so the files could not be proven to carry the table's current schema");
+    }
+    if (_info->validate_declared_schema) {
+      throw transparent::classified_execution_error(
+        transparent::late_failure_cause::physical_input,
+        "Parquet scan '" + file_path + "': " + error.what());
     }
     throw;
   }
@@ -1444,7 +1455,8 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                                          resolved_metadata->original_schema,
                                          resolved_metadata->arrow_schema,
                                          resolved_metadata->original_logical_annotations,
-                                         resolved_metadata->built_for_identity);
+                                         resolved_metadata->built_for_identity,
+                                         resolved_metadata->original_required_fields);
     file_metadata = resolved_metadata->file_metadata();
   }
   if (_info->injections.strip_encryption_evidence) encryption = {};
@@ -1603,6 +1615,39 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       verdict_reason::parquet_encrypted,
       "Encrypted Parquet column metadata is not GPU-decodable: " + file_path);
   }
+  // A plain Parquet scan without a declaration or a field-ID mapping looks the statistics of
+  // its data columns up by name and, with a reader projection, names them to the reader: the
+  // names DuckDB bound, or the file's own for a pin. Refuse a file in which a name can select
+  // another field. A metadata-only scan makes its rows from the footer's counts: it reads no
+  // column, and the planner's row-count placeholder is not a name it uses.
+  bool const reads_names = !_info->validate_declared_schema && !mapping &&
+                           _source_kind == parquet_source_kind::PLAIN_PARQUET &&
+                           _read_mode != parquet_read_mode::METADATA_ONLY;
+  auto require_read_names = [&](std::span<std::string const> names) {
+    auto const named = check_parquet_read_names(metadata, names);
+    if (named.approved) return;
+    if (_info->profiles->counters) _info->profiles->counters->record(named.reason);
+    throw unsupported_physical_input(
+      _info->contract_id, file_path, named.reason, named.text + ": " + file_path);
+  };
+  if (_info->validate_declared_schema) {
+    auto const declared =
+      check_declared_parquet_schema(metadata,
+                                    _info->names,
+                                    _info->bound_types,
+                                    resolved_metadata->original_logical_annotations,
+                                    _info->declared_nullable,
+                                    resolved_metadata->original_required_fields);
+    if (!declared.approved) {
+      if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
+      throw unsupported_physical_input(
+        _info->contract_id, file_path, declared.reason, declared.text + ": " + file_path);
+    }
+    schema_validation |= declared.validation;
+  } else if (reads_names) {
+    auto const names = _plan->data_column_names();
+    require_read_names(names);
+  }
   if (_source_kind == parquet_source_kind::PLAIN_PARQUET && _plan->has_user_virtual_columns()) {
     int64_t rows = 0;
     for (auto const& group : metadata.row_groups) {
@@ -1642,6 +1687,10 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   auto const file_carrier_width  = name_result.file_carrier_width;
   bool const carrier_unavailable = !mapping && name_result.carrier_unavailable;
   auto file_options              = _reader_options;
+  // The carrier is one of the file's own names and is selected by name.
+  if (reads_names && file_carrier) {
+    require_read_names(std::span<std::string const>(&*file_carrier, 1));
+  }
   if (carrier_unavailable || metadata_only) {
     file_options = _natural_reader_options;
   } else if (file_carrier && _reader_options->get_column_names() !=
@@ -1794,8 +1843,12 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // (which fall back to the parquet encoded-uncompressed size in rg_contribution).
   std::vector<std::size_t> selected_chunk_decoded_width;
   std::unordered_set<std::size_t> pure_filter_chunk_indices;
+  // A declared schema is already checked against the footer; a file without row groups has no
+  // column chunk to resolve it by.
+  bool const declared_without_groups =
+    _info->validate_declared_schema && metadata.row_groups.empty();
   // Empty evolved files have a footer schema but no column chunks to account.
-  if (file_projected && (!mapping || !metadata.row_groups.empty())) {
+  if (file_projected && !declared_without_groups && (!mapping || !metadata.row_groups.empty())) {
     // Delete keys are read and dropped like pure-filter columns, so they are accounted alike.
     auto filter_only_positions = _plan->filter_only_batch_positions();
     filter_only_positions.merge(_plan->delete_key_batch_positions());
@@ -1854,6 +1907,21 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // take the union. An empty selection is a valid empty split and flows through the
   // all-pruned fallback below — never a whole-file read.
   if (!_info->reads_whole_file(file_index)) {
+    if (sirius_ds) {
+      // A distributed split cut this file's ranges from the size the file had when the query
+      // was planned, the same on every worker. With another size now it is another file, and
+      // its row groups are not where the workers' ranges expect them.
+      if (file_index < _info->resolved_file_bytes.size() &&
+          sirius_ds->size() != _info->resolved_file_bytes[file_index]) {
+        throw sirius::invalid_input_exception(
+          "'{}' has {} bytes, and had {} when the query's split was cut. Every worker must read "
+          "the same files, and they must not change while a query runs",
+          file_path,
+          sirius_ds->size(),
+          _info->resolved_file_bytes[file_index]);
+      }
+      detail::require_row_groups_in_file(metadata, sirius_ds->size());
+    }
     std::vector<cudf::size_type> owned;
     for (auto const& [start, length] : _info->resolved_file_ranges[file_index]) {
       auto const in_range = detail::row_groups_in_byte_range(metadata, start, length);
@@ -2679,7 +2747,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   // Both checks consume retained evidence before either decoder is dispatched.
   auto required_checks =
     check_bit(later_check::footer_per_file) | check_bit(later_check::profile_per_file);
-  if (_info->physical_schema || physical.field_mapping)
+  if (_info->physical_schema || physical.field_mapping || _info->validate_declared_schema)
     required_checks |= check_bit(later_check::schema_per_file);
   if (!execution.validation ||
       !execution.validation->consume(info, _info->contract_id, required_checks))

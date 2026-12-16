@@ -87,14 +87,19 @@ bool stream_pool::init(size_t n)
   auto& owner = device_pool(device);
   auto leases = std::make_unique<lease_state>();
   leases->streams.reserve(n);
-  streams.reserve(n);
+  // All or none: an acquisition that throws (a full device cannot create a stream) must leave
+  // this pool empty, so that the next init() starts over. A pool left with the first few
+  // handles would pass for initialized, with their leases already returned.
+  std::vector<cudaStream_t> acquired;
+  acquired.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     // Blocking while holding part of a multi-stream lease could deadlock
     // concurrent callers. Grow just as the pipeline executor does.
     leases->streams.push_back(
       owner.acquire_stream(cucascade::memory::exclusive_stream_pool::stream_acquire_policy::GROW));
-    streams.push_back(leases->streams.back().get().get());
+    acquired.push_back(leases->streams.back().get().get());
   }
+  streams = std::move(acquired);
   leases_ = std::move(leases);
 #else
   streams.resize(n);

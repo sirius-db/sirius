@@ -20,6 +20,7 @@
 #include "log/logging.hpp"
 #include "op/scan/duckdb_native_metadata.hpp"
 #include "op/scan/dynamic_filter_merge.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
 #include "planner/duckdb_host.hpp"
@@ -133,6 +134,28 @@ op::scan::certification_result supported_parquet(op::scan::bound_table_scan cons
   result.later_checks = op::scan::check_bit(op::scan::later_check::footer_per_file) |
                         op::scan::check_bit(op::scan::later_check::profile_per_file);
   return result;
+}
+
+// DuckDB's own Parquet functions. A schema given to the function that identifies its columns
+// by name maps each of them onto the file's column of that name, which need not be the name the
+// schema gives the column. The scan would read the files by the schema's own names, so it does
+// not take such a read.
+op::scan::certification_result supported_duckdb_parquet(op::scan::bound_table_scan const& contract,
+                                                        op::sirius_physical_table_scan const& scan,
+                                                        duckdb::ClientContext& context,
+                                                        scan_contract_provenance& provenance)
+{
+  if (auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan.bind_data.get());
+      bind && !bind->reader_bind.schema.empty() &&
+      bind->reader_bind.mapping == duckdb::MultiFileColumnMappingMode::BY_NAME) {
+    op::scan::certification_result result;
+    result.verdict = op::scan::eligibility_verdict::unsupported;
+    result.reason  = op::scan::verdict_reason::interface_unavailable;
+    result.reason_text =
+      "a Parquet scan with a schema that maps columns by name is not read on the GPU";
+    return result;
+  }
+  return supported_parquet(contract, scan, context, provenance);
 }
 
 op::scan::certification_result supported_iceberg(op::scan::bound_table_scan const& contract,
@@ -314,7 +337,7 @@ connector make_parquet_scan_connector()
           .selector_outside_bind_data = false,
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
-          .certify                    = supported_parquet};
+          .certify                    = supported_duckdb_parquet};
 }
 
 connector make_read_parquet_connector()
@@ -330,7 +353,7 @@ connector make_read_parquet_connector()
           .selector_outside_bind_data = false,
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
-          .certify                    = supported_parquet};
+          .certify                    = supported_duckdb_parquet};
 }
 
 connector make_sirius_read_parquet_connector()
@@ -382,12 +405,31 @@ connector make_sirius_stream_source_connector()
           .certify                    = nullptr};
 }
 
-std::array<connector, 6> const entries{make_seq_scan_connector(),
+// No bytes are read and the table function's CPU body only throws, so the generator shares the
+// stream source's byte class and replay veto.
+connector make_sirius_generate_connector()
+{
+  return {.function_name              = op::scan::generator::kGenerateFunctionName,
+          .kind                       = kind::generator,
+          .registry_profile           = "sirius.generate.v1",
+          .bind_data_matches          = matches_bind<op::scan::generator::GenerateFunctionData>,
+          .lower                      = nullptr,
+          .filter_mode                = mode::MEMBERSHIP_MASKS_ONLY,
+          .byte_source                = bytes::stream,
+          .permits_cpu_replay         = false,
+          .selector_outside_bind_data = false,
+          .decline_reason             = nullptr,
+          .provider                   = std::nullopt,
+          .certify                    = nullptr};
+}
+
+std::array<connector, 7> const entries{make_seq_scan_connector(),
                                        make_parquet_scan_connector(),
                                        make_read_parquet_connector(),
                                        make_sirius_read_parquet_connector(),
                                        make_iceberg_scan_connector(),
-                                       make_sirius_stream_source_connector()};
+                                       make_sirius_stream_source_connector(),
+                                       make_sirius_generate_connector()};
 
 duckdb::vector<duckdb::TableFunction> copy_functions(duckdb::TableFunctionSet const& functions)
 {
@@ -510,6 +552,8 @@ duckdb::vector<duckdb::TableFunction> reference_functions(std::string const& nam
   }
   if (name == "sirius_read_parquet") return {duckdb::GetSiriusReadParquetFunction()};
   if (name == "sirius_stream_source") return {exec::get_stream_source_function()};
+  if (name == op::scan::generator::kGenerateFunctionName)
+    return {op::scan::generator::get_generate_function()};
   // Iceberg is initialized at extension load, never during a planning lookup.
   return {};
 }

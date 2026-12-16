@@ -17,6 +17,7 @@
 #pragma once
 
 #include "duckdb/catalog/dependency_list.hpp"
+#include "duckdb/common/column_index.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -76,6 +77,8 @@ class Binder;
 
 namespace sirius::planner {
 
+struct plan_description;
+
 /// Rewrite nested decorrelated `[NOT] EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)`
 /// subqueries over the same table in the optimized, unresolved plan into one scan of `t`: the outer
 /// rows become a CTE, LEFT JOINed against `MIN(t.x), MAX(t.x) GROUP BY k` per subquery over `t`
@@ -113,6 +116,10 @@ struct scan_contract_provenance {
 /// attached to it. Throws std::invalid_argument naming what a file's entry does not prove.
 [[nodiscard]] op::scan::bound_row_lineage bound_file_row_lineage(
   duckdb::FunctionData const* bind_data);
+
+/// Provenance for the scans of one plan built outside an execution window. It reserves a planning
+/// generation: call it once per plan and give every scan of that plan the same value.
+[[nodiscard]] scan_contract_provenance standalone_scan_contract_provenance();
 
 /// Resolved parquet file set identifying a parquet-family scan
 /// ("parquet_scan" / "read_parquet" / "sirius_read_parquet"), derived exactly
@@ -221,6 +228,18 @@ class sirius_physical_plan_generator {
   //! stream_session once the plan tree owns it.
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_streaming_source_plan(
     duckdb::LogicalGet& op);
+
+  //! Builds the GENERATOR source a `sirius_generate(...)` read stands for from its bound spec.
+  //! It generates only the columns the query references. The leaf has no scan metadata; its
+  //! contract is allocated and recorded as supported so plan-wide contract accounting sees it.
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_generator_plan(
+    duckdb::LogicalGet& op);
+
+  //! Captures the read view of a source that produces its batches itself (a stream or a
+  //! generator), allocates its scan contract over @p column_ids under the stream materializer
+  //! with @p profile, and records it as supported. Returns the contract id.
+  sirius::op::scan::scan_contract_id allocate_stream_contract(
+    duckdb::LogicalGet& op, duckdb::vector<duckdb::ColumnIndex> column_ids, std::string profile);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalLimit& op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalOrder& op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalTopN& op);
@@ -332,6 +351,11 @@ class sirius_physical_plan_generator {
   //! plan was not captured with proofs; then no read is treated as restrictable.
   std::shared_ptr<delim_cte_proofs const> cte_reader_proofs;
 
+  //! Set by sirius_worker_describe: a distributed plan is then only described into this, for
+  //! another worker to build (planner/distributed_plan.hpp). No query is numbered, and the plan
+  //! that create_plan returns has no exchanges.
+  plan_description* describe_into = nullptr;
+
   //! Base scans that joins above the operator being planned expect to bind a dynamic filter to
   //! (see expected_probe_targets). A join adds its own while it plans its probe side.
   std::vector<duckdb::LogicalGet const*> expected_filter_targets;
@@ -351,6 +375,8 @@ class sirius_physical_plan_generator {
   std::shared_ptr<sirius::transparent::read_view_registry> read_views;
   uint64_t next_scan_node_id = 0;
   scan_contract_provenance contract_provenance;
+  //! Whether framed windows plan onto full-key sort cuts (including unpartitioned windows).
+  bool allow_full_key_window_cuts = true;
 
  public:
   duckdb::ClientContext& context;

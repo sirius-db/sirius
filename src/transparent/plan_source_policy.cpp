@@ -16,6 +16,7 @@
 
 #include "transparent/plan_source_policy.hpp"
 
+#include "op/discard_copy_function.hpp"
 #include "planner/connector_registry.hpp"
 #include "sirius_sql_rewrite.hpp"
 
@@ -23,7 +24,9 @@
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/multi_file_list.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
+#include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
+#include <duckdb/planner/operator/logical_copy_to_file.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
 #include <algorithm>
@@ -61,7 +64,9 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
   if (entry) {
     result.source             = entry->byte_source;
     result.permits_cpu_replay = entry->permits_cpu_replay;
-    if (result.source == byte_source_class::stream)
+    if (entry->kind == op::scan::source_kind::generator)
+      result.reason = "generator source has no CPU body";
+    else if (result.source == byte_source_class::stream)
       result.reason = "stream source has no CPU body";
     else if (result.source == byte_source_class::sirius_owned_s3)
       result.reason = "S3 CPU fallback is not supported";
@@ -111,6 +116,9 @@ void walk(duckdb::LogicalOperator const& node,
     if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
       auto const& get = node.Cast<duckdb::LogicalGet>();
       policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+    } else if (node.type == duckdb::LogicalOperatorType::LOGICAL_COPY_TO_FILE &&
+               node.Cast<duckdb::LogicalCopyToFile>().function.name == op::kDiscardCopyFormat) {
+      policy.discards_rows = true;
     }
   });
   for (auto const& child : node.children) {
@@ -126,6 +134,9 @@ void walk(duckdb::PhysicalOperator const& node,
     if (node.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
       auto const& get = node.Cast<duckdb::PhysicalTableScan>();
       policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+    } else if (node.type == duckdb::PhysicalOperatorType::COPY_TO_FILE &&
+               node.Cast<duckdb::PhysicalCopyToFile>().function.name == op::kDiscardCopyFormat) {
+      policy.discards_rows = true;
     }
   });
   discover(policy, [&] {
@@ -180,6 +191,14 @@ void require_cpu_replay(plan_source_policy const& policy,
 {
   require_s3_cpu_replay(policy, sql, gpu_error);
   require_non_s3_cpu_replay(policy, gpu_error);
+}
+
+void require_non_discard_cpu_replay(plan_source_policy const& policy, std::string const& gpu_error)
+{
+  if (policy.discards_rows) {
+    throw duckdb::ExecutorException("Sirius discard COPY failed (CPU replay disabled): " +
+                                    gpu_error);
+  }
 }
 
 void require_non_s3_cpu_replay(plan_source_policy const& policy, std::string const& gpu_error)
