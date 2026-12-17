@@ -168,6 +168,74 @@ On allocation failure:
 - Used for GPU↔CPU transfers and scan caching
 - Configured via `sirius.yaml` (see [Configuration](configuration.md))
 
+## PARTITION_COALESCE memory
+
+These rules apply only to a PARTITION side frozen to `partition_execution_mode::COALESCE`. That
+needs `enable_partition_coalesce` (default OFF) and hash routing into a non-concat_all CONCAT. See
+[Operators](operators.md#execution-mode-regular-vs-partition_coalesce). `REGULAR` sides are unchanged.
+
+### Group bound (no new knob)
+
+The group target is the following CONCAT's `get_concat_batch_bytes()`, which comes from
+`operator_params::concat_batch_bytes`. It is read once at the freeze point, so PARTITION and CONCAT
+share one value, and the same value is CONCAT's sized-batch forwarding threshold. No new size
+setting exists. The live limit, `get_coalesce_group_limit_bytes()`, starts at the target and only
+ever shrinks. A regular task's input is already up to about the target, so a group of at most the
+target stays inside today's per-task reservation envelope. A group is also bounded by
+Σ rows ≤ `cudf::size_type` max and by a single memory space (tier + device). A batch at or above the
+target is claimed alone.
+
+### Reservation estimate
+
+`no_history_peak_memory_estimate` estimates only the allocations beyond the resident inputs. The
+task reservation already adds `bytes_to_materialize_input` on top.
+
+| Mode | Estimate (`bytes` = group input) |
+|---|---|
+| REGULAR | unchanged: 0 if n = 1, else `2×bytes` |
+| COALESCE | `2×bytes`: the reordered tables (≈ bytes, plus cast keys) plus the outputs (≈ bytes) |
+
+The estimate is conservative, because the reordered side shrinks column by column while the outputs
+grow. A side keeps one mode for the whole query, and the COALESCE ratio matches REGULAR's, so the
+per-pipeline [memory history](#memory-consumption-history) stays coherent.
+
+### Early release of private columns
+
+`gpu_partition_impl::hash_partition_coalesce` owns its reordered (hash-partitioned) copy of each
+input. Once all n destinations have copied or concatenated column *c*, it resets the k reordered
+*c*-columns, without a `stream.synchronize()`. This is safe because GPU-tier deallocation is
+stream-ordered. The cuCascade `reservation_aware_resource_adaptor` passes the free straight through
+to `rmm::mr::cuda_async_memory_resource`, which calls `cudaFreeAsync` on the task stream. The block
+cannot be reused by another stream until that stream's earlier kernels are done. The precondition
+is that the reordered columns are only read on the task stream. The allocator analysis is in
+`.ai-helper/implementation/phase-01/allocator/stream-ordering.md`. If a custom GPU memory resource
+that is not stream-ordered is ever configured, this needs rechecking. The byte accounting is
+decremented at host time, so the budget can run ahead of the pool. At worst that is an OOM, which
+goes to the normal OOM path, not a corruption.
+
+Peak above the resident inputs is roughly the shrinking reordered columns plus the growing outputs
+plus workspace. One dominant column limits the saving.
+
+### OOM: halve the limit, keep the mode
+
+When a COALESCE `execute` catches `rmm::out_of_memory`, it:
+
+1. halves `_coalesce_group_limit_bytes` with an atomic CAS loop (floor 1 byte, so a single batch is
+   always claimable);
+2. increments `oom_shrinks` in `get_coalesce_stats()`;
+3. rethrows.
+
+The existing reschedule path then retries the **same** input with a history-raised reservation,
+which may trigger downgrade or spill. Later claims form smaller groups. The frozen
+`partition_execution_mode` never changes.
+
+### Inputs are immutable
+
+Coalescing never moves from, mutates or frees storage owned by an input `data_batch`. Inputs are
+`read_only_data_batch` views, every output is a new task-owned batch, and the early release only
+touches PARTITION's private reordered columns. Inputs therefore stay valid for observers, spilling
+and retries.
+
 ## Key Files
 
 | File | Purpose |

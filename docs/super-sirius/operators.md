@@ -281,6 +281,129 @@ Repartitions data into N buckets based on partition keys.
 - **Sibling coordination:** Build-side partition normally determines the shared count. For RIGHT-family hash joins other than `RIGHT_DELIM_JOIN`, the retained probe side determines it instead.
 - **Key members:** `_partition_keys`, `_partition_type`, `_num_partitions`, `_is_build`, `_drives_partition_count`, `_sibling_partition_op`
 
+#### Execution mode: REGULAR vs PARTITION_COALESCE
+
+Each PARTITION runs in one `partition_execution_mode`
+(`src/include/op/partition/partition_execution_mode.hpp`):
+
+- `REGULAR`: one input batch per task. This is the path every PARTITION took before coalescing existed.
+- `COALESCE`: a task claims a bounded group of input batches. It hash-partitions them together and
+  emits exactly n output batches, one per destination.
+
+The mode is only selected when `enable_partition_coalesce` is on (default OFF, see
+[Configuration](configuration.md#pipeline--operator)). With the setting OFF, every PARTITION and CONCAT
+behaves exactly as before.
+
+**Freeze point.** The mode is frozen once per side, inside the sibling-lock resolution block of
+`get_next_task_input_data()`: the `std::scoped_lock guard(lock, sibling.lock)` /
+`!_num_partitions.has_value()` block. It runs for `*this` and the sibling right after the resolved
+`_num_partitions` and `_broadcast` are written to both sides. By then, the strategy, the BUILD_PROBE
+`enable_build_concat_all` override, the dynamic-filter single-partition override and
+`set_build_arrives_whole` have all run. The freeze happens before the first input claim and before
+the executor makes any reservation. After that the mode never changes, not even on an OOM retry.
+Before resolution, `get_execution_mode()` reports `REGULAR`. Two paths bypass the block and stay
+`REGULAR`: the empty-sizing-side shortcut and the no-sibling branch (GROUP BY → MERGE_GROUP_BY).
+Lock order is partition locks → CONCAT `lock` (through `is_concat_all()`), the same order
+`enable_build_concat_all` already uses.
+
+**Selector.** `select_partition_execution_mode(const partition_mode_selection_input&)` is pure and
+`noexcept`. Every input is the final, post-resolution value. The first matching rule wins:
+
+| # | Condition | Mode | Why |
+|---|---|---|---|
+| 1 | `!coalesce_enabled` | REGULAR | A/B switch is off |
+| 2 | `!followed_by_concat` (no next operator, or any next operator is not a CONCAT) | REGULAR | Standalone PARTITION (e.g. GROUP BY) |
+| 3 | `any_following_concat_all` | REGULAR | CONCAT ALL needs the whole side anyway |
+| 4 | `partition_type == NONE` | REGULAR | Single destination (NLJ) |
+| 5 | `num_partitions < 2` | REGULAR | Single destination, including n = 1 overrides |
+| 6 | `broadcast` | REGULAR | Broadcast build / local probe: passthrough |
+| 7 | `!has_partition_keys` | REGULAR | Nothing to hash |
+| 8 | `partition_type == HASH` | COALESCE | Hash routing |
+| 9 | otherwise (`EVENLY` / `RANGE` / `CUSTOM`) | REGULAR | Out of scope |
+
+The selector never looks at the SQL join type or the strategy name. The per-side outcome with the
+setting ON follows from the resolved `concat_all`, broadcast flag and n:
+
+| Resolved case | Build | Probe |
+|---|---|---|
+| INNER, STANDARD / MIXED, n ≥ 2 | COALESCE | COALESCE |
+| LEFT / SEMI / ANTI, n ≥ 2 | REGULAR (concat_all) | COALESCE |
+| RIGHT / RIGHT_SEMI / RIGHT_ANTI, n ≥ 2 | COALESCE | REGULAR (concat_all) |
+| FULL OUTER | REGULAR | REGULAR |
+| BUILD_PROBE (INNER/LEFT/SEMI/ANTI/MARK), hash, n ≥ 2 | REGULAR (forced concat_all) | COALESCE |
+| Broadcast BUILD_PROBE | REGULAR (broadcast + concat_all) | REGULAR (local passthrough) |
+| Any hash join with n = 1, not broadcast (dynamic-filter override included) | REGULAR | REGULAR |
+| NLJ, any join type | REGULAR | REGULAR |
+| GROUP BY → MERGE_GROUP_BY | REGULAR (standalone) | — |
+
+Build-side dynamic-filter publication needs `_build_arrives_whole`, which is only set together with
+build `concat_all`. Rule 3 therefore makes coalescing and filter publication mutually exclusive.
+
+When a side freezes to `COALESCE`, the freeze also does two things. It sets the group target to
+the smallest `get_concat_batch_bytes()` across the following CONCATs, and it calls
+`enable_sized_batch_forwarding()` on each of them (see [CONCAT](#sirius_physical_concat--concat)).
+
+**Grouped claim.** In `COALESCE` mode, `claim_coalesce_group_locked()` replaces the one-batch pop. It
+runs under `lock` and walks the repo in order:
+
+- The first poppable batch fixes the group's **memory space** (tier + device).
+- A batch of at least the target size (a *sized batch*) is claimed **alone**. It is never mixed
+  with small batches.
+- Otherwise, later batches from the same memory space are added while Σ bytes ≤ the current group
+  limit (`get_coalesce_group_limit_bytes()`) and Σ rows ≤ the `cudf::size_type` maximum.
+- Batches in other memory spaces are skipped and left for later groups. A `nullptr` pop from a
+  concurrent drain is tolerated.
+
+Because a group lives in one memory space, the task creator's majority-bytes placement picks exactly
+that GPU, and host-tier groups are materialised once, as regular tasks are.
+
+**Probe-side hint.** For a `COALESCE` probe side after resolution, `get_next_task_hint` returns READY
+when any of these hold:
+
+- a sized batch is present;
+- one memory space holds at least the group limit;
+- the source pipeline has finished and the repo is non-empty.
+
+Otherwise it returns `WAITING_FOR_INPUT_DATA` on the producer. This is the same wait-for-target
+pattern CONCAT uses, so waiting data stays spillable and pipeline end always flushes the tail. The
+build side, sides behind a FULL barrier, and `REGULAR` sides keep the base hint.
+
+**Execute.** `REGULAR` keeps the exactly-one-input check and today's work. In `COALESCE`, a task
+holds 1..k inputs:
+
+- `record_narrow_carrier_columns()` (the compressed-materialization observer) runs once per original
+  input.
+- k = 1 calls `gpu_partition_impl::hash_partition`.
+- k > 1 calls `gpu_partition_impl::hash_partition_coalesce`. It hash-partitions each input with the
+  same key casts, MURMUR3 hash and seed as `hash_partition`, so the row → partition assignment is
+  bit-identical and a coalesced side stays co-partitioned with a `REGULAR` sibling. It then
+  concatenates the k slices per destination column by column, and frees each private reordered
+  column once every destination has consumed it (see
+  [Memory Management](memory-management.md#partition_coalesce-memory)).
+- Either way the task returns exactly n batches, where index = partition id. Zero-row batches are
+  allowed. `sink` is unchanged. Row order inside a destination is not deterministic, which is fine
+  because sink and the hash join are order-insensitive.
+
+Inputs are read-only views. They are never moved from, mutated or freed. Every output is a new,
+task-owned batch.
+
+**Broadcast and local stay a passthrough.** Broadcast (build) and local (probe) routing never
+coalesce (rule 6). PARTITION hands each input through unchanged: `sink` replicates it to every slot
+for broadcast, or deposits it in the slot of the batch's GPU for local. The following CONCAT already
+groups small batches up to its target, so a separate coalesce step here would only repeat that
+work. Their CONCAT keeps forwarding off and so keeps today's grouping and hint.
+
+**Stats.** `get_coalesce_stats()` returns `partition_coalesce_stats { tasks, input_batches,
+output_batches, oom_shrinks }`. These are relaxed atomics and are always on, including in `REGULAR`.
+`on_finalize_operator()` logs one debug line per operator:
+
+```text
+PARTITION coalesce_stats op=<id> side=<build|probe> mode=<REGULAR|COALESCE> group_limit=<bytes> tasks=<n> input_batches=<n> output_batches=<n> oom_shrinks=<n>
+```
+
+`resolve_layout_for_testing(num_partitions, broadcast)` is a test-only hook. It sets the resolved
+layout as if the sibling handshake had run, then freezes through the production path.
+
 ### `sirius_physical_concat` — `CONCAT`
 **File:** `src/include/op/sirius_physical_concat.hpp`
 
@@ -288,6 +411,41 @@ Reassembles partitioned data back into a linear stream. Behavior depends on join
 
 - `_concat_all = true` (LEFT/ANTI/OUTER joins): waits for all data before emitting
 - `_concat_all = false` (INNER joins): emits tasks when byte threshold (`_concat_batch_bytes`) is met
+
+Getters used by PARTITION at its freeze point: `is_concat_all()` (final value, takes `lock`) and
+`get_concat_batch_bytes()`.
+
+#### Sized-batch forwarding
+
+`enable_sized_batch_forwarding()` turns forwarding on. Only a PARTITION that froze to `COALESCE`
+calls it, at its freeze point, before any task is claimed. It is idempotent and has no effect while
+`concat_all` is true. `is_sized_batch_forwarding_enabled()` reports the state. Pairs that never
+enable it (CONCAT ALL, single-destination, broadcast, local, and everything with
+`enable_partition_coalesce` OFF) keep today's exact grouping and hint.
+
+With forwarding enabled and `concat_all == false`:
+
+| Aspect | Behaviour |
+|---|---|
+| Sized batch | A batch with `size >= concat_batch_bytes` is a sized batch. It is popped **alone**, as a 1-batch task forwarded with `to_idle` (no payload copy). A small batch is never appended to a sized one. While upstream runs, the claim scans all partitions for a sized batch first, so it agrees with the hint. |
+| Small batches | Still grouped up to the target with today's rule. While upstream runs, only a complete group is taken. |
+| Hint | READY if any partition holds a sized batch, even while upstream is still running. The existing READY conditions are kept. |
+| End of input | Unchanged: the remaining batches are grouped, and a single remainder is forwarded without a copy. |
+
+The hash-join consumer has no ordered-delivery requirement, so popping a sized batch out of queue
+order is safe.
+
+**Counters.** `get_forwarding_stats()` returns `forwarding_stats`: `forwarded_tasks`,
+`concat_tasks`, `concat_input_batches`, `bytes_copied` and `output_size_log2_histogram`. These are
+relaxed atomics and are always on, so a run with the setting OFF gives an A/B baseline.
+`on_finalize_operator()` logs one debug line per operator:
+
+```text
+CONCAT[<id>] <build|probe>: forwarding=<bool> concat_all=<bool> target_bytes=<n> forwarded_tasks=<n> concat_tasks=<n> concat_input_batches=<n> bytes_copied=<n> output_size_log2_hist=[2^b:count ...]
+```
+
+A retained CONCAT still costs one scheduler task per forwarded batch. That cost is measured rather
+than removed, because the plan graph is fixed.
 
 ### `sirius_physical_sort_sample` — `SORT_SAMPLE`
 **File:** `src/include/op/sirius_physical_sort_sample.hpp`

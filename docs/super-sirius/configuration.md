@@ -364,6 +364,7 @@ batch default**. Each can still be overridden individually.
 | `dynamic_filter_domain_coverage_threshold` | 0.9 | Skip publishing a key's dynamic filters when the build covers at least this fraction of the key's domain; ≥ 1.0 effectively disables the gate. |
 | `dynamic_filter_keep_threshold` | 0.9 | Disable a probe scan's post-decode dynamic filtering once a measured split keeps more than this fraction of its rows; in [0, 1], 1.0 keeps filtering always on. |
 | `enable_pinned_zone_map_pruning` | true | Capture per-chunk min/max statistics while pinning and use them to skip cached chunks that cannot match a scan filter. |
+| `enable_partition_coalesce` | false | A/B switch for runtime PARTITION_COALESCE selection on hash-routed PARTITION → CONCAT pairs. Single-destination, broadcast/local, CONCAT ALL and standalone PARTITIONs always stay regular. See [Partition coalescing](#partition-coalescing). |
 
 **Note:** `max_build_hash_table_bytes` can be larger than `concat_batch_bytes`. When it is, the partition operator configures CONCAT to concatenate all batches, enabling the more efficient BUILD_PROBE join mode for larger build sides. Other joins (STANDARD, MIXED) still use `concat_batch_bytes` as the batch size threshold.
 
@@ -550,6 +551,42 @@ SET enable_compressed_materialization = false;
 | `max_build_hash_table_bytes` | 2× batch default | Max build-side hash table bytes |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join |
 | `mark_join_build_switch_ratio` | 8.0 | STANDARD MARK join build-side switch ratio (0 disables) |
+| `enable_partition_coalesce` | false | Let hash-routed join-side PARTITIONs claim and hash-partition groups of input batches (PARTITION_COALESCE). See [Partition coalescing](#partition-coalescing). |
+
+#### Partition coalescing
+
+`enable_partition_coalesce` is a boolean A/B switch, **default OFF**. With it OFF, every PARTITION and
+CONCAT takes the regular path, bit for bit. With it ON, each join-side PARTITION picks
+`partition_execution_mode::REGULAR` or `COALESCE` at partition-layout resolution through
+`select_partition_execution_mode`. Only a hash-routed side with n ≥ 2 destinations, partition keys,
+no broadcast, and a following non-concat_all CONCAT coalesces. See
+[Operators](operators.md#execution-mode-regular-vs-partition_coalesce) for the rules and
+[Memory Management](memory-management.md#partition_coalesce-memory) for the memory behaviour.
+
+| Surface | Spelling |
+|---|---|
+| C++ | `operator_params::enable_partition_coalesce` (`src/include/sirius_config.hpp`) |
+| YAML | `sirius.operator_params.enable_partition_coalesce` |
+| DuckDB | `SET enable_partition_coalesce = true;` / `RESET enable_partition_coalesce;` (restores `false`) |
+
+```sql
+SET enable_partition_coalesce = true;   -- opt in
+SELECT ... FROM lineitem JOIN orders ON l_orderkey = o_orderkey;
+RESET enable_partition_coalesce;        -- back to the default (false)
+```
+
+```yaml
+sirius:
+  operator_params:
+    enable_partition_coalesce: true
+```
+
+The value is **captured once per plan**, in `wrap_join_child` (`src/planner/sirius_physical_plan_generator.cpp`),
+which passes it to each join-side `sirius_physical_partition` constructor. A `SET` issued while a
+query is running does not affect that query. GROUP BY PARTITIONs (`wrap_hash_group_by`) never
+receive it. **No size knob is added.** The coalesce group bound and CONCAT's sized-batch forwarding
+threshold both use the following CONCAT's `concat_batch_bytes`. Per-operator results are in the
+`PARTITION coalesce_stats` and `CONCAT[...]` debug log lines (see [Logging](#logging)).
 
 ### Dynamic Filters
 
