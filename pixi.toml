@@ -96,6 +96,7 @@ pyroaring = ">=1.0.0, <2"
 # Differential fuzzer; see test/fuzz/README.md. Drives the DuckDB shell from the build.
 fuzz = { cmd = "PYTHONPATH=$PIXI_PROJECT_ROOT/test/fuzz python -m siriusfuzz", description = "Sirius fuzzer: run|doctor|replay|recheck|show-config|selftest (paths resolve from the current directory)" }
 fuzz-test = { cmd = "python -m unittest discover -s tests -t .", cwd = "test/fuzz", description = "Unit tests for the fuzzer harness (no GPU needed)" }
+test-sql = { cmd = "python scripts/run_sql_tests.py", description = "Run the GPU SQL tests in test/sql/gpu with DuckDB's test runner (needs a build and a GPU, no compile)" }
 
 [tasks._clang-tidy-configure]
 cmd = "cmake --preset clang-debug -B build/clang-tidy -U GIT_EXECUTABLE -DSIRIUS_TPCH_HAVOC=OFF"

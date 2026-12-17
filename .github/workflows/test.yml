@@ -66,6 +66,11 @@ jobs:
           environments: ${{ matrix.cuda.pixi-environment }}
           activate-environment: ${{ matrix.cuda.pixi-environment }}
 
+      - name: Test runner cancellation and log isolation without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/scripts -p 'test_runner_*.py' -v
+
       - name: Test concurrent benchmark harness without a GPU
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
@@ -327,6 +332,17 @@ jobs:
           }
           python3 scripts/run_unit_tests.py --require-gpus 2 \
             --failure-summary "$GITHUB_STEP_SUMMARY" -- --abort --reporter console
+
+      - name: Run GPU SQL tests
+        env:
+          # The folder of the C++ step, emptied for every job: the nvrtc_jit lines of the SQL
+          # files do not depend on kernels that an earlier job left on the runner.
+          SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
+          # The four workers inherit one run ID, so each must get its own run folder.
+          DUCKDB_TEST_RUN_ID: ci-sql
+        run: |
+          python3 scripts/run_sql_tests.py
+          python3 test/scripts/gpu_runner_selection.py -v
 
       - name: Run Rust bindings tests
         run: |

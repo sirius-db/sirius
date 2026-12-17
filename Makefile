@@ -93,7 +93,8 @@ clang-tsan: $(BUILD_DIR)/clang-tsan/build.ninja
 	$(CMAKE) --build "$(BUILD_DIR)/clang-tsan" --target $(BUILD_TARGETS)
 
 # The C++ unit tests run through scripts/run_unit_tests.py, as in CI. Pass options through
-# UNITTEST_ARGS, e.g. `make test UNITTEST_ARGS="--steps shards -- --order rand"`.
+# UNITTEST_ARGS, e.g. `make test UNITTEST_ARGS="--steps shards -- --order rand"`. `make test` then
+# runs the GPU SQL tests (scripts/run_sql_tests.py), but not when UNITTEST_ARGS is set.
 RUN_UNIT_TESTS = python3 scripts/run_unit_tests.py
 
 test: test_release
@@ -101,6 +102,9 @@ test: test_release
 test_release: export SIRIUS_EXTENSION_PATH ?= $(abspath $(WRAPPER_BUILD_DIR))/release/extension/sirius/sirius.duckdb_extension
 test_release: sirius-duckdb
 	$(RUN_UNIT_TESTS) --build-dir "$(BUILD_DIR)/release" $(UNITTEST_ARGS)
+ifeq ($(strip $(UNITTEST_ARGS)),)
+	python3 scripts/run_sql_tests.py --build-dir "$(WRAPPER_BUILD_DIR)/release"
+endif
 
 test_debug: debug
 	$(RUN_UNIT_TESTS) --build-dir "$(BUILD_DIR)/debug" $(UNITTEST_ARGS)

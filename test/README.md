@@ -3,7 +3,9 @@ This directory contains all the tests for this extension. The `cpp` directory ho
 
 ## C++ unit tests
 
-CI and `make test` run the C++ unit tests with `scripts/run_unit_tests.py`. `make test` builds the release library and wrapper first, and sets `SIRIUS_EXTENSION_PATH`
+CI and `make test` run the C++ unit tests with `scripts/run_unit_tests.py` and then the GPU SQL tests in
+`test/sql/gpu` with `scripts/run_sql_tests.py` (see "GPU SQL tests" in [docs/DEVELOPMENT.md](../docs/DEVELOPMENT.md));
+with `UNITTEST_ARGS`, `make test` runs the C++ tests only. `make test` builds the release library and wrapper first, and sets `SIRIUS_EXTENSION_PATH`
 to include extension-loading checks. `make test_debug` builds the debug library and tests;
 set `SIRIUS_EXTENSION_PATH` explicitly to test a compatible wrapper with that build:
 ```bash
@@ -17,15 +19,24 @@ pixi run make test UNITTEST_ARGS="-- --abort"                            # optio
 Dynamic scan checks launch `sirius_extension_host`, built alongside `sirius_unittest`.
 This DuckDB-only process loads the wrapper without an embedded Sirius copy.
 
-The script runs three steps:
+The script runs five steps:
 
 | Step | What runs |
 |---|---|
-| `shards` | Two Catch2 shards per visible GPU in parallel. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
+| `shards` | Six Catch2 shards per visible GPU, two at a time on each GPU; a free slot takes the next shard. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
+| `context` | The `[public_context]` and `[whole_gpu]` tests, alone: their contexts take or measure most of each GPU's memory. |
+| `cuda_fault` | The CUDA status-injection tests of `sirius_cuda_fault_test` on one GPU; the `[multi_gpu]` ones in a second process with all GPUs visible. |
 | `multi_gpu` | The `[multi_gpu]` tests with all GPUs visible. Skipped with fewer than two GPUs. |
 | `late_mat` | The `[late_mat]`, `[deferred_query]` and `[native_filter]` tests; late materialization is enabled by default. |
 
-It respects `CUDA_VISIBLE_DEVICES` and shards over the GPUs it lists. Each process writes `unittest.log` and `sirius.log` to its own subdirectory of `build/release/test/cpp/log/`, for example `shard-0/` or `late_mat/`.
+The runner shards over the GPUs listed in `CUDA_VISIBLE_DEVICES`. Each invocation prints a fresh
+`build/release/test/cpp/log/unit-tests-<id>/` directory before starting tests.
+Each process writes its console output (`unittest.log`) and Sirius logs to a subdirectory such as
+`shard-0/` or `late_mat/`. With `--failure-summary`, the runner also requests a Catch2 report
+(`unittest.trs`) per process. Give concurrent runs separate summary filenames.
+
+`--log-dir` changes the parent directory. Completed and interrupted runs keep their files.
+Remove old run directories when you no longer need them.
 
 Multi-GPU tests of direct peer copies skip when a GPU's memory pool does not grant the other GPUs access, as on some PCIe topologies. On a machine whose GPUs must support those copies, set `SIRIUS_TEST_REQUIRE_POOL_PEER_ACCESS=1` so these tests fail instead of skipping.
 

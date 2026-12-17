@@ -24,7 +24,7 @@ require sirius
 # NOTE: the SQLLogic runner uses an in-memory database, which the GPU-native scan rejects at
 # plan time, so every query here transparently falls back to DuckDB CPU execution -- this file
 # validates FILTER semantics, not GPU execution. GPU-executed FILTER coverage (with no-fallback
-# assertions) lives in test/cpp/integration/test_gpu_execution_aggregate_filter.cpp.
+# assertions) lives in test/sql/gpu/aggregate_filter.test.
 
 # Dataset: each residue 0-999 appears exactly 100 times.
 statement ok

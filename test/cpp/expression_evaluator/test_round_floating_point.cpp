@@ -15,7 +15,7 @@
  */
 
 // Host launcher contract of round_floating_point: empty inputs and unsupported types. Values are
-// covered against DuckDB in test/cpp/integration/test_gpu_execution_round.cpp.
+// covered against DuckDB in test/sql/gpu/round.test.
 
 #include "catch.hpp"
 

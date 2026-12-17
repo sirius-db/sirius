@@ -169,3 +169,15 @@ install(
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
+
+# DuckDB creates its test runner after configuring extensions. Only that
+# executable needs the Catch listener used by scripts/run_sql_tests.py.
+function(sirius_add_sql_test_listener)
+  if(TARGET unittest)
+    target_sources(
+      unittest
+      PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/test/selection_listener.cpp")
+  endif()
+endfunction()
+cmake_language(DEFER DIRECTORY "${DuckDB_SOURCE_DIR}" CALL
+               sirius_add_sql_test_listener)
