@@ -1573,6 +1573,15 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   rows(scan(2), {{"1"}, {"1"}, {"3"}});
   std::vector<std::vector<std::string>> const expected{
     {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+    fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error("EXECUTE removed_scan")
+            .find("Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    rows("EXECUTE removed_scan", {});
+  }
   fixture.run_ok("SET enable_duckdb_fallback=false");
   auto const prior = context->get_transparent_execution_stats();
   auto denied      = con.Query(join);

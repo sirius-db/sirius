@@ -2481,12 +2481,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   if (!is_initialized_) { return RebindQueryInfo::DO_NOT_REBIND; }
 
   // In v2, SQL and C++ prepared executions both have an EXECUTE wrapper.
-  auto statement_type = prepared.statement_type;
-  if (statement_type == StatementType::EXECUTE_STATEMENT && prepared.physical_plan &&
+  auto const* underlying = &prepared;
+  if (prepared.statement_type == StatementType::EXECUTE_STATEMENT && prepared.physical_plan &&
       prepared.physical_plan->Root().type == PhysicalOperatorType::EXECUTE) {
-    statement_type =
-      prepared.physical_plan->Root().Cast<PhysicalExecute>().prepared->statement_type;
+    underlying = prepared.physical_plan->Root().Cast<PhysicalExecute>().prepared.get();
   }
+  auto const statement_type = underlying->statement_type;
   bool const sirius_runs_it =
     statement_type == StatementType::SELECT_STATEMENT ||
     (statement_type == StatementType::COPY_STATEMENT && is_gpu_copy_candidate(prepared));
@@ -2517,9 +2517,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
                                               : sirius::transparent::plan_source_policy{{}, false};
 
   // Rebinding SQL or copying the table function can select a newer snapshot.
-  // Keep the original plan only when every source permits it.
+  // EXECUTE only names the statement. Before a SQL replan, check the saved syntax
+  // too, in case DuckDB eliminated the scan with extension hooks disabled.
   if ((conn_state && conn_state->has_bound_paimon()) ||
-      sirius::transparent::contains_paimon_scan(source_policy)) {
+      sirius::transparent::contains_paimon_scan(source_policy) ||
+      (!logical_plan && underlying->unbound_statement &&
+       sirius::transparent::contains_paimon_scan(*underlying->unbound_statement))) {
     sirius::transparent::require_bound_paimon_fallback(
       source_policy, current_query_sql, duckdb_fallback_enabled(context));
     if (conn_state && conn_state->plan_rewritten()) {

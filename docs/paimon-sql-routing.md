@@ -33,15 +33,25 @@ this check.
 
 ## Run the routing checks
 
-Use a GPU test environment and a separate build directory per configuration.
+The standalone routing checks require a GPU test environment and no
+Paimon C++ SDK. When testing alongside the optional planning component,
+use separate build directories for SDK-off and SDK-on builds.
 Run the signed case in its own process with the matching Community extension
 already installed. The test disables extension installation and autoloading.
+For a fresh test user, use the matching DuckDB CLI to verify the version
+and platform, then install the signed extension once.
+
+```sh
+duckdb -init /dev/null -c "SELECT version(); PRAGMA platform;"
+duckdb -init /dev/null -c "INSTALL paimon FROM community;"
+```
 
 ```sh
 set -eu
 # For DuckDB v2.0.1 (8d78114e) on Linux amd64, verify the signed
 # Community build v0.1.4-cyanoptera before loading it.
 ext="$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+test -f "$ext.info"
 echo "79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed  $ext" | sha256sum -c -
 build=build/paimon-policy
 pixi run cmake --preset release -B "$build" -DSIRIUS_BUILD_TESTS=ON
