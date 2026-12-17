@@ -38,6 +38,19 @@ TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);
 }
 
+TEST_CASE("Paimon charges both runs even when very few keys overlap", "[paimon_merge_group]")
+{
+  // Only the shared endpoint can collapse. Reserving just the joined and
+  // merged inputs would miss nearly 2.2 million three-column winners.
+  merge_layout p{{{"a", 1100000, 1, 1100000}, {"b", 1100000, 1100000, 2199999}}, {{{{0}, {1}}}}};
+  REQUIRE(deduplicate_workspace(p, 2) >= 50ULL * 2200000 + 17ULL * 2199999);
+  REQUIRE_THROWS_AS(deduplicate_workspace(p, 1), std::length_error);
+
+  // Two singleton files still allocate each column and mask independently.
+  p.files = {{"a", 1, 1, 1}, {"b", 1, 1, 1}};
+  REQUIRE(deduplicate_workspace(p, 2) == (2 * 4 + 4 + 3) * 512 + 2048);
+}
+
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")
 {
   // Two runs, three files. Each decoded run may have several batches.
