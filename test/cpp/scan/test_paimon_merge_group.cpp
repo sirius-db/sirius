@@ -10,7 +10,10 @@ TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_
   merge_layout p{{{"a", 3, 1, 3}, {"b", 2, 1, 2}, {"c", 1, 1, 1}, {"d", 1, 4, 4}, {"e", 1, 5, 5}},
                  {{{{1, 3}, {0}, {2}}}, {{{4}}}}};
   auto& runs = p.groups.front().runs;
-  REQUIRE(deduplicate_workspace(p, 3) > 0);
+  // Each small allocation rounds to 256 bytes. First group: 3 joined runs
+  // (24 allocations), merged columns (8), winners (6). Second group: 16 for
+  // winners, predicates and output. The split also retains eight scalar buffers.
+  REQUIRE(deduplicate_workspace(p, 3) == (24 + 8 + 6 + 16 + 8) * 256);
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 2), std::length_error);
   SECTION("missing file") { p.groups.pop_back(); }
   SECTION("repeated despite complete membership") { runs.push_back({0}); }
@@ -25,6 +28,11 @@ TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_
   SECTION("empty group") { runs.clear(); }
   SECTION("disjoint groups out of order") { std::swap(p.groups[0], p.groups[1]); }
   SECTION("same key split across groups") { p.files[4].min_key = p.files[4].max_key = 4; }
+  SECTION("only a later run of the next group overlaps")
+  {
+    p.files.push_back({"f", 1, 3, 3});
+    p.groups[1].runs.push_back({5});
+  }
   SECTION("file order") { runs[0] = {3, 1}; }
   SECTION("equal adjacent bounds within a run") { p.files[3].min_key = p.files[3].max_key = 2; }
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);

@@ -126,12 +126,18 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
       throw;
     }
   };
+  rows const visible{{1, 108}, {3, 307}, {5, 8}};
+  auto verify_reopen = [&] {
+    REQUIRE(stats.runs == 99);
+    REQUIRE(tracker.get_bytes_counter().value == 0);
+    REQUIRE(download(run()->view()) == visible);
+    REQUIRE(stats.runs == 4);
+  };
   SECTION("all kinds with obsolete hit and negative winner")
   {
     auto result = download(run()->view());
-    rows expected{{1, 108}, {3, 307}, {5, 8}};
     REQUIRE(stats.runs == 4);
-    REQUIRE(result == expected);
+    REQUIRE(result == visible);
     std::erase_if(result, [](auto row) { return row.second % 100 != 7; });
     rows hits{{3, 307}};
     REQUIRE(result == hits);
@@ -158,11 +164,18 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   }
   SECTION("failure in a later group publishes no partial count")
   {
-    data.back().kind = 4;
+    data.back().kind = 127;
     REQUIRE_THROWS_WITH(run(), "Paimon MERGE unknown kind");
-    REQUIRE(stats.runs == 99);
     data.back().kind = 0;
-    REQUIRE(run()->num_rows() == 3);
+    verify_reopen();
+  }
+  SECTION("a fully retracted group does not end the split")
+  {
+    // Key 1 has older inserts. Dropping its winning delete early revives it.
+    data[3].kind = 3;
+    data[2].kind = 1;
+    rows expected{{5, 8}};
+    REQUIRE(download(run()->view()) == expected);
     REQUIRE(stats.runs == 4);
   }
   SECTION("allocator refuses a request, then a fresh grant succeeds")
@@ -170,9 +183,8 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     rmm::mr::limiting_resource_adaptor tiny{resource{mr}, 1};
     mr = rmm::device_async_resource_ref{tiny};
     REQUIRE_THROWS_AS(run(), rmm::out_of_memory);
-    REQUIRE(stats.runs == 99);
     mr = rmm::device_async_resource_ref{tracker};
-    REQUIRE(run()->num_rows() == 3);
+    verify_reopen();
   }
   SECTION("signed extrema")
   {
@@ -220,10 +232,8 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   {
     --budget;
     REQUIRE_THROWS_AS(run(), std::length_error);
-    REQUIRE(stats.runs == 99);
     ++budget;
-    REQUIRE(run()->num_rows() == 3);
-    REQUIRE(stats.runs == 4);
+    verify_reopen();
   }
   SECTION("partial file")
   {
@@ -258,19 +268,16 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     mr = rmm::device_async_resource_ref{interrupt};
     REQUIRE_THROWS_AS(run(), std::system_error);
     REQUIRE(stop.stop_requested());
-    REQUIRE(stats.runs == 99);
-    REQUIRE(tracker.get_bytes_counter().value == 0);
     stop = std::stop_source{};
     mr   = state.upstream;
-    REQUIRE(run()->num_rows() == 3);
+    verify_reopen();
   }
   SECTION("cancel before admission")
   {
     stop.request_stop();
     REQUIRE_THROWS_AS(run(), std::system_error);
-    REQUIRE(stats.runs == 99);
     stop = std::stop_source{};
-    REQUIRE(run()->num_rows() == 3);
+    verify_reopen();
   }
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
   REQUIRE(tracker.get_bytes_counter().value == 0);
@@ -303,7 +310,11 @@ TEST_CASE("Paimon Q15 resolves a repeated key before value filtering", "[paimon_
     }
     for (std::size_t i = 0; i < owners.size(); ++i) {
       auto view = owners[i]->view();
-      files.push_back({plan.files[i].path, cudf::slice(view, {0, 1, 1, view.num_rows()}, stream)});
+      // Key 2 moves from the first batch to the second on delete, then
+      // back to the first on reinsert. Batch-local reduction loses this history.
+      auto cut = history[i] == 0 ? 2 : 1;
+      files.push_back(
+        {plan.files[i].path, cudf::slice(view, {0, cut, cut, view.num_rows()}, stream)});
     }
     auto out    = deduplicate(plan,
                            files,
