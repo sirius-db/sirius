@@ -2562,19 +2562,26 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // Copy can rebind table functions, whose bind callbacks may acquire maintenance access.
     // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
     duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
-    bool plan_is_copyable = true;
-    try {
-      validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
-    } catch (NotImplementedException&) {
-      plan_is_copyable = false;
+    // An execution that cannot use the validated plan plans a parameterless SELECT again from its
+    // text, through the optimizer hooks, so that statement needs no template.
+    bool const replannable = candidate_source == sirius::transparent::candidate_origin::copy &&
+                             statement.statement_type == StatementType::SELECT_STATEMENT &&
+                             prepared.value_map.empty() && !current_query_sql.empty();
+    bool plan_is_copyable = !replannable;
+    if (plan_is_copyable) {
+      try {
+        validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
+      } catch (NotImplementedException&) {
+        plan_is_copyable = false;
+      }
     }
 
     // Protect pin-registry reads and GPU plan validation against maintenance. Both SQL
     // replanning and logical-plan copying must finish before entering this window.
     // Keep acquisition inside this try so runtime-unavailable errors use the fallback below.
     SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
-    // If Copy is unsupported, consume the logical plan for the first execution. Once that
-    // validated plan is consumed, PhysicalSiriusExecution re-plans from SQL.
+    // Without a copy, validation consumes the logical plan. An execution that cannot use the
+    // validated plan then plans from SQL again.
     auto validated = sirius::transparent::validate_gpu_plan(
       *this,
       context,
