@@ -11,6 +11,7 @@
 #pragma once
 
 #include <sirius-c/context/context.h>
+#include <sirius-c/execution/execution.h>
 #include <sirius-c/plan/plan.h>
 
 #ifdef __cplusplus
@@ -100,19 +101,23 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
 /** Check that the engine can run a plan and bind its resources.
  *
  * Preparation currently supports a Parquet scan of a local file with optional filters; S3
- * sources are unsupported. It resolves relative scan paths against the working directory.
+ * sources are unsupported. It resolves relative scan paths against the working directory
+ * and binds filter predicates to engine expressions. A filter predicate that expands to
+ * more than 100,000 expression nodes after duplicating shared operands is unsupported.
  * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
  * the footer of every bound Parquet file and compares it with the plan's schema. A required field
  * must be REQUIRED in the file.
- * Execution checks each file again when it opens it.
+ * Execution checks each file again when it opens it. Successful preparation establishes support
+ * for the plan's node kinds, bound sources and expressions. Start builds and dispatches the
+ * operators using those bindings. Admission and file-open failures are reported by wait.
  *
  * All arguments except out_error are required; context, plan, bindings and options are
  * borrowed for the call. out_prepared is cleared before work and must not hold an unreleased
  * handle. On success, release *out_prepared with sirius_prepared_plan_destroy(). Failures
  * return:
  * - SIRIUS_INVALID_ARGUMENT if a required argument is NULL;
- * - SIRIUS_UNSUPPORTED if the plan has a node or source this engine cannot run;
+ * - SIRIUS_UNSUPPORTED if the plan has a node, source or expression this engine cannot run;
  * - SIRIUS_BINDING_MISMATCH if a resource cannot be bound;
  * - SIRIUS_SOURCE_MISMATCH if a checked file cannot be read or does not match the plan;
  * - SIRIUS_ALLOCATION_FAILURE if memory runs out;
@@ -143,6 +148,32 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare_with(const sirius_context* co
  */
 SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan* prepared)
   SIRIUS_C_NOEXCEPT;
+
+/** Build the operators synchronously and dispatch the query to a worker thread.
+ *
+ * Start returns SIRIUS_INVALID_ARGUMENT for a missing required argument and leaves
+ * the plan intact. It returns SIRIUS_ALLOCATION_FAILURE if memory runs out and
+ * SIRIUS_INTERNAL_ERROR for other failures building or dispatching the query.
+ *
+ * @code{.c}
+ * sirius_execution *execution = NULL;
+ * sirius_status status = sirius_prepared_plan_start(&prepared, &execution, out_reader, NULL);
+ * if (status == SIRIUS_SUCCESS) {
+ *   sirius_execution_report report;
+ *   status = sirius_execution_wait(&execution, &report, NULL);
+ * }
+ * @endcode
+ *
+ * prepared, *prepared, out_execution and out_reader are required. After argument validation,
+ * *prepared becomes NULL even if lowering or dispatch fails. On success *out_execution
+ * owns the execution and *out_reader is NULL. The query runs to completion and discards its
+ * batches in this version. Admission, source and query failures are delivered through
+ * sirius_execution_wait(). Release without waiting via sirius_execution_destroy().
+ */
+SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
+                                                       sirius_execution** out_execution,
+                                                       sirius_batch_reader** out_reader,
+                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
 /** Release a prepared plan and its references to the engine and plan. A NULL handle is
  * allowed. A released handle must not be reused. Releasing the engine's last owner shuts it

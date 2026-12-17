@@ -296,17 +296,22 @@ static rmm::device_async_resource_ref kept_memory_resource(
 // which the task's unused reservation still counts against, so the build can run out of memory
 // while its task holds enough. Such a build runs once more charged to the task, as it does when
 // the lease is refused. @p build must own what it allocates until it returns, so a failed attempt
-// is freed while the lease is charged.
+// is freed while the lease is charged. @p leased, when given, is set to whether the result was
+// built under the lease.
 template <typename Build>
 static auto build_kept_state(cucascade::memory::memory_space* space,
                              std::size_t bytes,
                              ::cuda::stream_ref stream,
-                             Build&& build)
+                             Build&& build,
+                             bool* leased = nullptr)
 {
+  if (leased != nullptr) { *leased = false; }
   if (auto const hold = charge_kept_memory(space, bytes, stream)) {
+    if (leased != nullptr) { *leased = true; }
     try {
       return build();
     } catch (rmm::out_of_memory const& oom) {
+      if (leased != nullptr) { *leased = false; }
       SIRIUS_LOG_INFO(
         "hash join: kept join state outgrew its {}-byte lease on GPU {}; its task is charged: {}",
         bytes,
@@ -1651,11 +1656,14 @@ struct join_side_keys_result {
 };
 
 /// Select evaluated key columns, restoring only proven compressed carriers. Partitioning uses
-/// the same prepared types and restoration contract before hashing.
-static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data_batch& input_batch,
-                                               const std::vector<cudf::size_type>& key_col_indices,
-                                               const std::vector<cudf::data_type>& key_types,
-                                               ::cuda::stream_ref stream)
+/// the same prepared types and restoration contract before hashing. A restored column is a copy
+/// allocated from @p mr.
+static join_side_keys_result prepare_join_keys(
+  const ::cucascade::read_only_data_batch& input_batch,
+  const std::vector<cudf::size_type>& key_col_indices,
+  const std::vector<cudf::data_type>& key_types,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   join_side_keys_result result;
   auto const table = get_cudf_table_view(input_batch);
@@ -1665,13 +1673,102 @@ static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data
       throw std::out_of_range("prepare_join_keys: key column is outside the input batch");
     }
     auto const column = table.column(idx);
-    auto restored =
-      restore_prepared_key(column, key_types[i], stream, cudf::get_current_device_resource_ref());
+    auto restored     = restore_prepared_key(column, key_types[i], stream, mr);
     result.key_views.push_back(restored ? restored->view() : column);
     if (restored) { result.owned_cast_columns.push_back(std::move(restored)); }
   }
   result.keys = cudf::table_view(result.key_views);
   return result;
+}
+
+// GPU bytes prepare_join_keys allocates for @p input_batch: a copy, in the join's key type, of each
+// key column stored in a narrower one. Only fixed-width types are restored (can_restore_to), so
+// the size follows from the types and the row count.
+static std::size_t restored_key_bytes(const ::cucascade::read_only_data_batch& input_batch,
+                                      const std::vector<cudf::size_type>& key_col_indices,
+                                      const std::vector<cudf::data_type>& key_types)
+{
+  auto const table  = get_cudf_table_view(input_batch);
+  std::size_t bytes = 0;
+  for (std::size_t i = 0; i < key_col_indices.size(); ++i) {
+    auto const idx = key_col_indices[i];
+    // prepare_join_keys rejects a key outside the batch and a type it cannot restore.
+    if (idx < 0 || idx >= table.num_columns()) { continue; }
+    auto const column = table.column(idx);
+    if (column.type() == key_types[i] || !cudf::is_fixed_width(key_types[i])) { continue; }
+    bytes += static_cast<std::size_t>(column.size()) * cudf::size_of(key_types[i]);
+    if (column.nullable()) { bytes += cudf::bitmask_allocation_size_bytes(column.size()); }
+  }
+  return bytes;
+}
+
+// A kept build's prepared keys, from their preparation until its slot takes them by moving
+// `prepared.owned_cast_columns` out. A build that fails first keeps none of those copies of
+// restored key columns: they are freed here, credited as they were paid for. A copy a lease paid
+// for is credited to no reservation, since that lease has ended, and a copy the building task was
+// charged for is credited to that task.
+struct kept_build_keys {
+  join_side_keys_result prepared;
+  // The space whose lease paid for the copies; null when the building task was charged for them.
+  cucascade::memory::memory_space* leased_from;
+  ::cuda::stream_ref stream;
+
+  kept_build_keys(join_side_keys_result keys,
+                  cucascade::memory::memory_space* lease_space,
+                  ::cuda::stream_ref lease_stream)
+    : prepared{std::move(keys)}, leased_from{lease_space}, stream{lease_stream}
+  {
+  }
+  kept_build_keys(kept_build_keys const&)            = delete;
+  kept_build_keys& operator=(kept_build_keys const&) = delete;
+  kept_build_keys(kept_build_keys&&)                 = default;
+  kept_build_keys& operator=(kept_build_keys&&)      = delete;
+
+  ~kept_build_keys()
+  {
+    if (prepared.owned_cast_columns.empty()) { return; }
+    // A thread with no reservation attached credits its frees to none as it is, and the scope is
+    // not taken there: it would add the thread's tracker entry, a host allocation this destructor
+    // could not survive failing.
+    auto const* const allocator =
+      leased_from == nullptr ? nullptr
+                             : leased_from->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+    auto const release = allocator != nullptr && allocator->is_stream_tracked(stream)
+                           ? std::optional{memory::held_gpu_memory::uncharged(*leased_from, stream)}
+                           : std::nullopt;
+    prepared.owned_cast_columns.clear();
+  }
+};
+
+// Prepares the keys of a build whose slot keeps them. The copies of restored key columns live as
+// long as the slot's table, so they are leased and allocated as it is (see build_kept_state): kept
+// out of the build task's reservation and peak, and taken from the allocator of the build's space.
+// The copies ask for their lease before the table is built, so the @p table_bytes the table will
+// lease are held meanwhile: a space with room for one of the two leases keeps it for the table,
+// and the building task is charged for the copies, as it was before they were leased.
+static kept_build_keys prepare_kept_build_keys(const ::cucascade::read_only_data_batch& build_batch,
+                                               const std::vector<cudf::size_type>& key_col_indices,
+                                               const std::vector<cudf::data_type>& key_types,
+                                               ::cuda::stream_ref stream,
+                                               std::size_t table_bytes)
+{
+  auto* const space    = build_batch.get_memory_space();
+  auto const key_bytes = restored_key_bytes(build_batch, key_col_indices, key_types);
+  // Released on return, before the caller asks for the table's lease.
+  auto const table_room = key_bytes > 0 && table_bytes > 0 && holds_kept_memory_apart(space)
+                            ? space->make_reservation_or_null(table_bytes)
+                            : nullptr;
+  bool leased           = false;
+  auto keys             = build_kept_state(
+    space,
+    key_bytes,
+    stream,
+    [&] {
+      return prepare_join_keys(
+        build_batch, key_col_indices, key_types, stream, kept_memory_resource(space));
+    },
+    &leased);
+  return kept_build_keys{std::move(keys), leased ? space : nullptr, stream};
 }
 
 static cudf::column_view as_gather_map(cudf::device_span<cudf::size_type const> indices)
@@ -2329,37 +2426,39 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
         std::to_string(this->get_operator_id()));
     }
     // Single writer: no other task touches this slot until BUILT is published below.
-    auto const& build_ro = input_batches[1];
-    auto build_keys = prepare_join_keys(build_ro, right_key_col_indices, _hash_key_types, stream);
+    auto const& build_ro    = input_batches[1];
     auto* const build_space = build_ro.get_memory_space();
     if (build_space != nullptr) { slot.device_id = build_space->get_device_id(); }
     slot.kept_space       = build_space;
-    auto const build_rows = build_keys.keys.num_rows();
+    auto const build_rows = get_cudf_table_view(build_ro).num_rows();
     // A residual sizes each probe batch's equality pairs against the kept keys.
     bool const needs_table = build_rows > 0 && num_equality_conditions < conditions.size();
     // The slot keeps the flags and the table after this task ends: lease them, a byte a row for
-    // the flags. Built into locals, so a throw frees them while the lease is charged.
-    build_kept_state(
-      build_space,
-      static_cast<std::size_t>(build_rows) + (needs_table ? kept_table_bytes(build_rows) : 0),
-      stream,
-      [&] {
-        auto const mr = kept_memory_resource(build_space);
-        auto matched  = std::make_unique<rmm::device_uvector<std::uint8_t>>(
-          static_cast<std::size_t>(build_rows), stream, mr);
-        std::unique_ptr<cudf::hash_join> table;
-        if (build_rows > 0) {
-          RMM_CUDA_TRY(cudaMemsetAsync(matched->data(), 0, matched->size(), stream.get()));
-          if (needs_table) {
-            table = std::make_unique<cudf::hash_join>(build_keys.keys, compare_nulls(), stream, mr);
-          }
+    // the flags.
+    auto const kept_bytes =
+      static_cast<std::size_t>(build_rows) + (needs_table ? kept_table_bytes(build_rows) : 0);
+    auto build_keys =
+      prepare_kept_build_keys(build_ro, right_key_col_indices, _hash_key_types, stream, kept_bytes);
+    auto const& keys = build_keys.prepared.keys;
+    // Built into locals, so a throw frees them while the lease is charged.
+    build_kept_state(build_space, kept_bytes, stream, [&] {
+      auto const mr = kept_memory_resource(build_space);
+      auto matched  = std::make_unique<rmm::device_uvector<std::uint8_t>>(
+        static_cast<std::size_t>(build_rows), stream, mr);
+      std::unique_ptr<cudf::hash_join> table;
+      if (build_rows > 0) {
+        RMM_CUDA_TRY(cudaMemsetAsync(matched->data(), 0, matched->size(), stream.get()));
+        if (needs_table) {
+          table = std::make_unique<cudf::hash_join>(keys, compare_nulls(), stream, mr);
         }
-        stream.sync();
-        slot.kept_matched = std::move(matched);
-        slot.hash_table   = std::move(table);
-      });
-    slot.kept_keys                = build_keys.keys;
-    slot.built_table_cast_columns = std::move(build_keys.owned_cast_columns);
+      }
+      stream.sync();
+      slot.kept_matched = std::move(matched);
+      slot.hash_table   = std::move(table);
+    });
+    // The slot takes the key copies with its flags and table: a build that fails keeps none.
+    slot.kept_keys                = keys;
+    slot.built_table_cast_columns = std::move(build_keys.prepared.owned_cast_columns);
     slot.build_table              = build_ro;
     slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
   }
@@ -2546,9 +2645,15 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           std::to_string(this->get_operator_id()));
       }
       auto const& build_batch_ro = input_batches[1];
+      // Held for the table while the key copies ask for their lease: what the table itself
+      // leases, by the batch's rows.
       auto build_keys_result =
-        prepare_join_keys(build_batch_ro, right_key_col_indices, _hash_key_types, stream);
-      cudf::table_view build_keys = build_keys_result.keys;
+        prepare_kept_build_keys(build_batch_ro,
+                                right_key_col_indices,
+                                _hash_key_types,
+                                stream,
+                                kept_table_bytes(get_cudf_table_view(build_batch_ro).num_rows()));
+      cudf::table_view build_keys = build_keys_result.prepared.keys;
       {
         // This partition's slot has a single writer — the one SCHEDULED build task — and no probe
         // task for it runs until build_state becomes BUILT below, so the slot needs no lock. The
@@ -2556,9 +2661,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         // partitions build concurrently on their own GPUs.
         auto* const build_space = build_batch_ro.get_memory_space();
         if (build_space != nullptr) { slot.device_id = build_space->get_device_id(); }
-        slot.kept_space               = build_space;
-        slot.built_table_cast_columns = std::move(build_keys_result.owned_cast_columns);
-        slot.build_table              = build_batch_ro;
+        slot.kept_space  = build_space;
+        slot.build_table = build_batch_ro;
 
         bool const filter_join = join_type == duckdb::JoinType::MARK ||
                                  join_type == duckdb::JoinType::SEMI ||
@@ -2630,6 +2734,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           slot.distinct_hash_table = std::move(distinct_table);
           slot.hash_table          = std::move(hash_table);
         });
+        // The slot takes the key copies with its table: a build that fails keeps none.
+        slot.built_table_cast_columns = std::move(build_keys_result.prepared.owned_cast_columns);
         slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
       }
     }

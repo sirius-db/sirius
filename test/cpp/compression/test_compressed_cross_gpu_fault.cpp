@@ -267,8 +267,9 @@ TEST_CASE("cross-GPU compressed decode reports a fatal status from its completio
   rmm::cuda_set_device_raii target_device{rmm::cuda_device_id{f.target->get_device_id()}};
   rmm::cuda_stream target_stream;
   // How many waits on the target stream precede the completion wait depends on the copy route
-  // (a host-staged copy waits for each upload). Fail each wait in turn until a decode reaches
-  // none: the last one failed is the completion wait. The others are not checked here.
+  // (a host-staged copy waits for each upload), not on timing: the fault reports the stream busy
+  // until it fires, so the decode's drain always waits. Fail each wait in turn until a decode
+  // reaches none: the last one failed is the completion wait. The others are not checked here.
   decode_failure last_failure;
   std::size_t waits = 0;
   for (;; ++waits) {

@@ -20,8 +20,7 @@ sirius:
         host:
             capacity_bytes: 471200000000
             initial_number_pools: 392
-            pool_size: 8
-            block_size: 67108864
+            pool_size: 512
         disk:
             capacity_bytes: 1000000000000
             downgrade_root_dirs: "/localhome/local-faramburu/sirius_disk_memory"

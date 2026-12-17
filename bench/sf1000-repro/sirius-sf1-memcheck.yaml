@@ -17,8 +17,7 @@ sirius:
         host:
             capacity_bytes: 68719476736
             initial_number_pools: 64
-            pool_size: 8
-            block_size: 67108864
+            pool_size: 512
         disk:
             disk_id: 0
             capacity_bytes: 100000000000

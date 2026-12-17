@@ -60,6 +60,24 @@ query II nosort sorted
 SELECT k, v FROM fact WHERE g = 3 ORDER BY d DESC, k;
 ----
 
+# The same read with the coordinator off: each worker plans alone and the workers compare their
+# plans. The answer is the same.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query II nosort sorted
+FROM sirius_gateway_run('SELECT k, v FROM fact WHERE g = 3 ORDER BY d DESC, k');
+----
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # Check that a distributed sort on a seven-value key returns the same ordered keys as DuckDB. Only
 # sort keys are returned, since rows with equal keys have no set order. That such a key is cut
 # between the workers is checked in test/cpp/exchange/test_exchange_collectives.cpp.

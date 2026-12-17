@@ -285,12 +285,14 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
       stream,
       telemetry::quent_data_batch_probe::create(batch_telemetry(), clone_batch_id));
   } else {
-    // cuDF's SUM wraps past 128 bits; a HUGEINT input's partials can get there.
+    // Check before cuDF adds the partials because its SUM wraps past 128 bits.
     for (auto const& slot : aggregate_slots) {
       std::optional<std::size_t> sum_idx;
-      if (auto const* plain = std::get_if<plain_slot>(&slot); plain && plain->sums_hugeint_input) {
+      if (auto const* plain = std::get_if<plain_slot>(&slot);
+          plain && plain->sums_decimal128_input) {
         sum_idx = plain->partial_idx;
-      } else if (auto const* avg = std::get_if<avg_slot>(&slot); avg && avg->sums_hugeint_input) {
+      } else if (auto const* avg = std::get_if<avg_slot>(&slot);
+                 avg && avg->sums_decimal128_input) {
         sum_idx = avg->sum_idx;
       }
       if (!sum_idx) { continue; }

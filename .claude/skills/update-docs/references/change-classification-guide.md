@@ -14,11 +14,11 @@ This guide maps source file paths to documentation files for the `/update-docs` 
 | `src/creator/` | `task-creator.md` | Task creation, hint chain |
 | `src/op/sirius_physical_operator.cpp` (`get_next_task_hint`) | `task-creator.md` | Per-operator overrides table |
 | `src/downgrade/` or `src/memory/` | `memory-management.md` | Memory tiers, reservations, downgrade |
-| `src/expression_executor/` | `expression-executor.md` | Expression types, translator |
-| `src/include/sirius_config.hpp` or `config.hpp` | `configuration.md` | Config params, SET vars |
-| `src/include/data/` | `data-management.md` | Data batches, repos, ports |
+| `src/expression_evaluator/`, `src/expression/` | `expression-executor.md` | Expression types, translator |
+| `src/sirius_config.hpp` or `src/config/` | `configuration.md` | Config params, SET vars |
+| `src/data/` | `data-management.md` | Data batches, repos, ports |
 | `src/sirius_interface.cpp` or `src/sirius_extension.cpp` | `execution-flow.md` | Entry points, lifecycle |
-| `src/include/sirius_context.hpp` | `architecture-overview.md` | Ownership, thread model |
+| `src/sirius_context.hpp` | `architecture-overview.md` | Ownership, thread model |
 
 ## PR Title Heuristics
 

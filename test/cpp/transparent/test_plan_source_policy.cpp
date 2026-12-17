@@ -17,6 +17,7 @@
 #include "exec/stream_plan_bindings.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/sink.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "planner/connector_registry.hpp"
 #include "sirius_context.hpp"
@@ -460,13 +461,15 @@ TEST_CASE("Source policy forbids verified stream and Sirius S3 sources",
   auto con = sirius::test::g_shared_env->make_connection();
   REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
   REQUIRE_FALSE(con.Query("BEGIN")->HasError());
-  for (std::string name : {"sirius_stream_source", "sirius_read_parquet"}) {
+  for (std::string name : {"sirius_stream_source", "sirius_read_parquet", "sirius_generate"}) {
     auto& entry = duckdb::Catalog::GetSystemCatalog(*con.context)
                     .GetEntry<duckdb::TableFunctionCatalogEntry>(
                       *con.context, DEFAULT_SCHEMA, duckdb::Identifier(name));
     duckdb::unique_ptr<duckdb::FunctionData> bind;
     if (name == "sirius_stream_source") {
       bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(42);
+    } else if (name == "sirius_generate") {
+      bind = duckdb::make_uniq<sirius::op::scan::generator::GenerateFunctionData>();
     } else {
       bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/data.parquet", 1);
     }
@@ -481,10 +484,46 @@ TEST_CASE("Source policy forbids verified stream and Sirius S3 sources",
     if (name == "sirius_stream_source") {
       REQUIRE(policy.scans.at(0).source == byte_source_class::stream);
       REQUIRE(policy.reason().find("stream source has no CPU body") != std::string::npos);
+    } else if (name == "sirius_generate") {
+      // The generator shares the stream byte class, but its veto names it.
+      REQUIRE(policy.scans.at(0).source == byte_source_class::stream);
+      REQUIRE(policy.reason() == "sirius_generate: generator source has no CPU body");
     } else {
       REQUIRE(policy.scans.at(0).source == byte_source_class::sirius_owned_s3);
     }
   }
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
+TEST_CASE("Source policy marks a plan that holds a discard COPY",
+          "[transparent][policy][shared_context]")
+{
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
+  auto const policy_of = [&](std::string const& sql) {
+    auto plan = con.ExtractPlan(sql);
+    REQUIRE(plan);
+    return derive_plan_source_policy(*plan, *con.context);
+  };
+  auto const copy = std::string{"COPY (SELECT 42 AS i) TO '/dev/null' (FORMAT sirius_discard)"};
+
+  auto const top_level = policy_of(copy);
+  CHECK(top_level.discards_rows);
+  // The source vetoes are untouched: a discard COPY the GPU never ran stays on DuckDB.
+  CHECK(top_level.cpu_replay_permitted());
+  REQUIRE_NOTHROW(require_cpu_replay(top_level, "", "boom"));
+  REQUIRE_THROWS_WITH(
+    require_non_discard_cpu_replay(top_level, "boom"),
+    Catch::Matchers::ContainsSubstring("Sirius discard COPY failed (CPU replay disabled): boom"));
+
+  // Inside a WITH clause the statement is a SELECT; the plan still holds the COPY.
+  CHECK(policy_of("WITH copied AS (" + copy + ") SELECT * FROM copied").discards_rows);
+
+  auto const plain = policy_of("SELECT 42 AS i");
+  CHECK_FALSE(plain.discards_rows);
+  REQUIRE_NOTHROW(require_non_discard_cpu_replay(plain, "boom"));
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
