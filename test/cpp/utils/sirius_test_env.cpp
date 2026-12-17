@@ -17,6 +17,7 @@
 #include "sirius_test_env.hpp"
 
 #include "catch.hpp"
+#include "test_paths.hpp"
 #include "util/env_guard.hpp"
 
 #include <rmm/mr/cuda_async_managed_memory_resource.hpp>
@@ -38,8 +39,7 @@ std::filesystem::path integration_config_path()
   if (auto const* path = std::getenv("SIRIUS_TEST_INTEGRATION_CONFIG"); path && *path) {
     return std::filesystem::absolute(path);
   }
-  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "integration" /
-         "integration.yaml";
+  return test_project_root() / "test" / "cpp" / "integration" / "integration.yaml";
 }
 
 namespace {
