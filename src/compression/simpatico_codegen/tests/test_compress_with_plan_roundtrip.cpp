@@ -1220,10 +1220,10 @@ int main()
         auto const expected = std::make_unique<cudf::column>(column->view(), stream, mr);
         compressed_table ct;
         ct.columns.push_back(simpatico::store_column(column, stream, mr));
-        expect((column == nullptr) == adopted, std::string(name) + ": adoption");
+        expect((column == nullptr) == adopted, (std::string(name) + ": adoption").c_str());
         auto decoded = decompress(ct, stream, mr);
         expect(columns_equal_any(expected->view(), decoded->view().column(0), stream),
-               std::string(name) + ": round trip");
+               (std::string(name) + ": round trip").c_str());
       };
       check(std::move(make_int64_table(1, 4096, 3)->release()[0]), true, "store_int64");
       std::vector<std::string> values;

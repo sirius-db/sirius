@@ -64,6 +64,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -980,6 +981,11 @@ TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion r
   CHECK(digest(*input.batch) == input.expected);
 }
 
+// A grant exists only inside scoped_spill_release::run, so it cannot outlive the batch's lock.
+static_assert(!std::is_constructible_v<sirius::compression::scoped_spill_release,
+                                       cucascade::mutable_data_batch&>);
+static_assert(!std::is_move_constructible_v<sirius::compression::scoped_spill_release>);
+
 TEST_CASE("spill IO: a released batch whose write fails is rebuilt for its spiller",
           "[compression][spill][io]")
 {
@@ -991,13 +997,14 @@ TEST_CASE("spill IO: a released batch whose write fails is rebuilt for its spill
   scoped_disk_context install(context);
   direct_spill_input input(false);
 
-  auto mut           = input.batch->to_mutable();
-  auto const& source = *mut.get_data();
-  sirius::compression::scoped_spill_release release(mut);
-  REQUIRE_THROWS_AS(input.registry.convert<sirius::compressed_disk_representation>(
-                      source, env().disk, env().stream),
-                    sirius::compression::spill_source_released);
-  auto const restored = release.restored();
+  auto mut            = input.batch->to_mutable();
+  auto const& source  = *mut.get_data();
+  auto const restored = sirius::compression::scoped_spill_release::run(mut, [&](auto& release) {
+    REQUIRE_THROWS_AS(input.registry.convert<sirius::compressed_disk_representation>(
+                        source, env().disk, env().stream),
+                      sirius::compression::spill_source_released);
+    return release.restored();
+  });
   REQUIRE(restored != nullptr);
   CHECK(digest(restored->view()) == input.expected);
 }

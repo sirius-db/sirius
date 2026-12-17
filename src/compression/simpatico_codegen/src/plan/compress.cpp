@@ -770,6 +770,9 @@ std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& colu
   std::int64_t const chars_bytes =
     is_string ? cudf::strings_column_view(view).chars_size(stream) : 0;
 
+  // Declared before the wait, so the source's null mask, which the mask copy on `stream` reads,
+  // outlives it on every way out.
+  cudf::column::contents contents;
   struct stream_wait {
     ::cuda::stream_ref stream;
     bool waited{false};
@@ -797,7 +800,7 @@ std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& colu
 
   auto const type = view.type();
   auto const rows = view.size();
-  auto contents   = column->release();
+  contents        = column->release();
   column.reset();
   std::unique_ptr<compressed_representation> rep;
   if (is_string) {

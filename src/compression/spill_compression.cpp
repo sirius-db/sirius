@@ -879,32 +879,40 @@ column_encodes encode_columns_on_workers(
   };
   for (std::size_t k = 0; k < order.size(); ++k) {
     auto const i = order[k];
-    {
-      std::unique_lock lock(in_flight_mutex);
-      if (budget > 0) {
-        column_finished.wait(lock, [&] {
-          return in_flight_bytes == 0 || in_flight_bytes + column_bytes[i] <= budget;
-        });
-        in_flight_bytes += column_bytes[i];
-      }
-      if (reserve) {
-        // A finished column returns its memory and its reservation.
-        while ((reservations[i] = reserve(i)) == nullptr && encoding > 0) {
-          column_finished.wait(lock);
-        }
-        ++encoding;
-        encoding_columns::get().started(device);
-      }
-    }
+    // What column i acquired before it reached a worker, which owns it from then on.
+    bool budgeted = false, counted = false;
     try {
+      {
+        std::unique_lock lock(in_flight_mutex);
+        if (budget > 0) {
+          column_finished.wait(lock, [&] {
+            return in_flight_bytes == 0 || in_flight_bytes + column_bytes[i] <= budget;
+          });
+          in_flight_bytes += column_bytes[i];
+          budgeted = true;
+        }
+        if (reserve) {
+          // A finished column returns its memory and its reservation.
+          while ((reservations[i] = reserve(i)) == nullptr && encoding > 0) {
+            column_finished.wait(lock);
+          }
+          ++encoding;
+          counted = true;
+          encoding_columns::get().started(device);
+        }
+      }
       column_encode_pool().schedule([&encode_column, i] { encode_column(i); });
     } catch (...) {
-      // The columns no worker took fail here; the taken ones finish before the state they
-      // share goes.
+      // Column i and the rest fail here; the accepted ones finish before the state they share
+      // goes.
       auto const error = std::current_exception();
-      errors[i]        = error;
-      finish(i);
-      for (std::size_t rest = k + 1; rest < order.size(); ++rest) {
+      {
+        std::lock_guard lock(in_flight_mutex);
+        if (budgeted) { in_flight_bytes -= column_bytes[i]; }
+        if (counted) { --encoding; }
+      }
+      if (counted) { encoding_columns::get().finished(device); }
+      for (std::size_t rest = k; rest < order.size(); ++rest) {
         errors[order[rest]] = error;
         done.count_down();
       }

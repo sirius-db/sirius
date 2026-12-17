@@ -30,6 +30,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 /**
  * Spill compression: a GPU batch the downgrade executor moves to the host or disk
@@ -140,8 +141,8 @@ class spill_source_released : public std::runtime_error {
  * @brief Lets the spill of one GPU representation free its columns as they encode.
  *
  * The registered converters leave their source intact, as read-only batches and clone_to rely
- * on. The holder of @p batch's exclusive access grants this for the representation the batch
- * holds, for the lifetime of the object on the calling thread, and installs the conversion's
+ * on. The holder of a batch's exclusive access grants this for the representation the batch
+ * holds, for the duration of run() on the calling thread, and installs the conversion's
  * result in the batch itself: convert_to would show its probes the batch emptied by a failed
  * spill. Under the grant a spill takes the representation's table, after which released() is
  * true and the representation holds nothing. A failure after that throws, with a table rebuilt
@@ -150,7 +151,15 @@ class spill_source_released : public std::runtime_error {
  */
 class scoped_spill_release {
  public:
-  explicit scoped_spill_release(cucascade::mutable_data_batch& batch) noexcept;
+  /// Calls @p fn with a grant for the representation @p batch holds, which ends when @p fn
+  /// returns, so it cannot outlive the exclusive access @p batch stands for.
+  template <typename Fn>
+  static decltype(auto) run(cucascade::mutable_data_batch& batch, Fn&& fn)
+  {
+    scoped_spill_release grant(batch);
+    return std::forward<Fn>(fn)(grant);
+  }
+
   ~scoped_spill_release();
   scoped_spill_release(scoped_spill_release const&)            = delete;
   scoped_spill_release& operator=(scoped_spill_release const&) = delete;
@@ -172,6 +181,8 @@ class scoped_spill_release {
   void set_restored(std::unique_ptr<cudf::table> table) noexcept { _restored = std::move(table); }
 
  private:
+  explicit scoped_spill_release(cucascade::mutable_data_batch& batch) noexcept;
+
   cucascade::idata_representation const* _source;
   bool _released{false};
   std::unique_ptr<cudf::table> _restored;
@@ -185,7 +196,8 @@ class scoped_spill_release {
  */
 class lost_spill_representation : public cucascade::idata_representation {
  public:
-  lost_spill_representation(cucascade::memory::memory_space& space, std::string what)
+  lost_spill_representation(cucascade::memory::memory_space& space,
+                            std::string what = "the spill failed")
     : cucascade::idata_representation(space), _what(std::move(what))
   {
   }
@@ -199,6 +211,7 @@ class lost_spill_representation : public cucascade::idata_representation {
   }
 
   [[nodiscard]] std::string const& what() const noexcept { return _what; }
+  void set_what(std::string what) noexcept { _what = std::move(what); }
 
  private:
   std::string _what;

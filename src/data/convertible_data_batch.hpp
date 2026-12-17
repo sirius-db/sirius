@@ -26,6 +26,7 @@
 
 #include <cuda/stream>
 
+#include <absl/cleanup/cleanup.h>
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
@@ -270,35 +271,44 @@ class convertible_data_batch : public convertible_data {
     }
     auto const bytes   = data->get_size_in_bytes();
     auto const started = std::chrono::steady_clock::now();
+    auto& space        = data->get_memory_space();
+    // Made before the spill may free the batch's columns: every way out after that installs a
+    // readable representation, this one when nothing else got installed.
+    auto lost = std::make_unique<compression::lost_spill_representation>(space);
     // Holding the batch exclusively, the spill may free its columns as they encode. So the
     // result is installed here: until then the batch may hold nothing that convert_to's
     // completion probe could read.
-    compression::scoped_spill_release release(mut);
-    try {
-      auto converted =
-        sirius::converter_registry::get().convert<Compressed>(*data, reservation, stream);
-      stream.sync();
-      mut.set_data(std::move(converted));
-      return true;
-    } catch (std::exception const& e) {
-      if (!release.released()) {
-        SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
-        record_uncompressed_fallback(e, bytes, started);
-        return false;
+    return compression::scoped_spill_release::run(mut, [&](auto& release) -> bool {
+      absl::Cleanup const keep_readable = [&] {
+        if (release.released() && lost) { mut.set_data(std::move(lost)); }
+      };
+      try {
+        auto converted =
+          sirius::converter_registry::get().convert<Compressed>(*data, reservation, stream);
+        stream.sync();
+        mut.set_data(std::move(converted));
+        lost.reset();
+        return true;
+      } catch (std::exception const& e) {
+        if (!release.released()) {
+          SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
+          record_uncompressed_fallback(e, bytes, started);
+          return false;
+        }
+        if (auto table = release.restored()) {
+          SIRIUS_LOG_WARN("[spill_compression] {}; spilling the restored batch uncompressed",
+                          e.what());
+          mut.set_data(
+            std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream));
+          lost.reset();
+          record_uncompressed_fallback(e, bytes, started);
+          return false;
+        }
+        SIRIUS_LOG_ERROR("[spill_compression] batch lost: {}", e.what());
+        lost->set_what(e.what());
+        throw;
       }
-      auto& space = data->get_memory_space();
-      if (auto table = release.restored()) {
-        SIRIUS_LOG_WARN("[spill_compression] {}; spilling the restored batch uncompressed",
-                        e.what());
-        mut.set_data(
-          std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream));
-        record_uncompressed_fallback(e, bytes, started);
-        return false;
-      }
-      SIRIUS_LOG_ERROR("[spill_compression] batch lost: {}", e.what());
-      mut.set_data(std::make_unique<compression::lost_spill_representation>(space, e.what()));
-      throw;
-    }
+    });
   }
 
   /// Counts a batch spilled uncompressed after its compressed spill gave up with @p e. A decline
