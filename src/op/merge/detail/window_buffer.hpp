@@ -38,12 +38,26 @@ namespace sirius::op::merge::detail {
 /**
  * @brief Thrown by window_buffer::refill when one source row does not fit a STRING slot, also
  * after the slot was grown once. The slot stays grown, so calling refill again keeps doubling
- * it; consuming the rows the window still holds makes room too.
+ * it; consuming the rows the window still holds makes room too. A call that throws without
+ * having grown a slot (chars_growths() is unchanged) means no slot can grow: on an empty window
+ * the row never fits.
  */
 class window_row_too_large_error : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
+
+/**
+ * @brief Chars bytes a STRING slot of @p slot_bytes grows to after a row did not fit the window,
+ * or 0 when growing this slot cannot make the row fit.
+ *
+ * The slot doubles, up to 2^31 - 1 bytes with 4-byte offsets. A slot whose free chars
+ * (@p slot_bytes - @p used_bytes) already hold the longest string of one row, 2^31 - 1 bytes, is
+ * not the one that was short and stays as it is.
+ */
+[[nodiscard]] std::size_t grown_chars_bytes(std::size_t slot_bytes,
+                                            std::size_t used_bytes,
+                                            std::size_t offset_width) noexcept;
 
 /**
  * @brief Device window over one non-GPU run of a windowed merge.
@@ -137,10 +151,11 @@ class window_buffer {
    * read lock). Returns the reader result; fewer rows than asked for, with the source not
    * exhausted, means a STRING slot ran out of chars. If a single row does not fit a STRING slot,
    * doubles the chars of the active slot and retries once. The reader does not report which
-   * column was short, so every STRING column grows; the growth is allocated from the window's
-   * memory resource, whose out-of-memory error propagates. Blocks the host after a consume() that
-   * kept rows of a window with STRING columns, until that consume() has run on the device (the
-   * chars end is read back); work enqueued after that consume() is not waited for.
+   * column was short, so every STRING column that can be the short one grows
+   * (grown_chars_bytes); the growth is allocated from the window's memory resource, whose
+   * out-of-memory error propagates. Blocks the host after a consume() that kept rows of a window
+   * with STRING columns, until that consume() has run on the device (the chars end is read
+   * back); work enqueued after that consume() is not waited for.
    *
    * @param readers Row-range reader registry to dispatch through.
    * @param batch Read lock on the source batch, held by the caller for the duration of the call.
