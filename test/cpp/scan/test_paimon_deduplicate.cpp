@@ -300,14 +300,14 @@ TEST_CASE("Paimon Q15 resolves a repeated key before value filtering", "[paimon_
     merge_layout plan;
     plan.groups.emplace_back();
     std::vector<std::unique_ptr<cudf::table>> owners;
-    std::vector<decoded_merge_file> files;
     for (auto i : history) {
       auto const& write = writes.at(i);
       auto& owner       = owners.emplace_back(upload(write));
       auto n            = owner->num_rows();
-      plan.groups.front().runs.push_back({files.size()});
+      plan.groups.front().runs.push_back({plan.files.size()});
       plan.files.push_back({std::to_string(i), n, write.front().key, write.back().key});
     }
+    std::vector<decoded_merge_file> files;
     for (std::size_t i = 0; i < owners.size(); ++i) {
       auto view = owners[i]->view();
       // Key 2 moves from the first batch to the second on delete, then
