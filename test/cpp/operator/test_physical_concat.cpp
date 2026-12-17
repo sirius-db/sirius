@@ -25,8 +25,12 @@
 #include <op/sirius_physical_concat.hpp>
 #include <op/sirius_physical_hash_join.hpp>
 #include <op/sirius_physical_partition.hpp>
+#include <pipeline/sirius_pipeline.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -897,4 +901,570 @@ TEST_CASE("sirius_physical_concat execute is thread-safe with independent stream
     auto out_table = sirius::get_cudf_table_view(*thread_outputs[t][0]);
     REQUIRE(static_cast<std::size_t>(out_table.num_rows()) == rows_per_batch * batches_per_thread);
   }
+}
+
+//===----------------------------------------------------------------------===//
+// 5. Sized-batch forwarding, getters and forwarding counters
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+class concat_mock_pipeline : public sirius::pipeline::sirius_pipeline {
+ public:
+  explicit concat_mock_pipeline(const sirius::pipeline::pipeline_build_context& ctx)
+    : sirius_pipeline(ctx)
+  {
+  }
+
+  void set_finished(bool finished) { _finished.store(finished); }
+
+  bool is_pipeline_finished() const override { return _finished.load(); }
+
+ private:
+  std::atomic<bool> _finished{false};
+};
+
+uint64_t batch_bytes(const std::shared_ptr<data_batch>& batch)
+{
+  return static_cast<uint64_t>(batch->to_read_only().get_data()->get_size_in_bytes());
+}
+
+std::shared_ptr<data_batch> make_int_batch(memory_space& space, std::size_t rows, int32_t start)
+{
+  std::vector<int32_t> values(rows);
+  std::iota(values.begin(), values.end(), start);
+  return make_numeric_batch<int32_t>(space, values, cudf::type_id::INT32);
+}
+
+const std::vector<std::shared_ptr<data_batch>>& out_batches(const operator_data& data)
+{
+  return dynamic_cast<const pipelineable_operator_data&>(data).get_data_batches();
+}
+
+std::size_t log2_bucket(uint64_t bytes)
+{
+  return static_cast<std::size_t>(std::bit_width(std::max<uint64_t>(bytes, 1)) - 1);
+}
+
+/**
+ * @brief A CONCAT wired to one input repo and, optionally, a mock upstream pipeline whose first
+ * operator is `producer`. Heap-allocate it: the CONCAT keeps pointers into it.
+ */
+struct concat_harness {
+  hash_join_test_fixture fixture;
+  std::unique_ptr<sirius_physical_concat> concat;
+  std::unique_ptr<cucascade::shared_data_repository> repo;
+  duckdb::shared_ptr<concat_mock_pipeline> pipeline;
+  duckdb::unique_ptr<sirius_physical_operator> producer;
+  sirius::pipeline::sirius_pipeline_build_state build_state;
+
+  concat_harness(duckdb::JoinType join_type,
+                 bool is_build,
+                 uint64_t target_bytes,
+                 bool with_pipeline,
+                 bool pipeline_finished)
+  {
+    fixture = create_test_hash_join(join_type, {duckdb::LogicalType::INTEGER});
+    concat  = std::make_unique<sirius_physical_concat>(
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+      1000,
+      fixture.hash_join.get(),
+      is_build,
+      target_bytes);
+    repo = std::make_unique<cucascade::shared_data_repository>();
+
+    auto port          = std::make_unique<sirius_physical_operator::port>();
+    port->type         = MemoryBarrierType::FULL;
+    port->repo         = repo.get();
+    port->src_pipeline = nullptr;
+    if (with_pipeline) {
+      const sirius::pipeline::pipeline_build_context build_ctx{nullptr, true};
+      pipeline = duckdb::make_shared_ptr<concat_mock_pipeline>(build_ctx);
+      pipeline->set_finished(pipeline_finished);
+      producer = duckdb::make_uniq<sirius_physical_operator>(
+        SiriusPhysicalOperatorType::PROJECTION,
+        sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+        1000);
+      build_state.add_pipeline_operator(*pipeline, *producer);
+      port->src_pipeline = pipeline;
+    }
+    port->dest_pipeline = nullptr;
+    concat->add_port("input", std::move(port));
+  }
+
+  concat_harness(const concat_harness&)            = delete;
+  concat_harness& operator=(const concat_harness&) = delete;
+};
+
+// Row counts for a small batch, a batch of exactly the target size, and one above the target.
+constexpr std::size_t small_rows  = 100;
+constexpr std::size_t target_rows = 1000;
+constexpr std::size_t big_rows    = 2000;
+
+uint64_t target_bytes_for(memory_space& space)
+{
+  return batch_bytes(make_int_batch(space, target_rows, 0));
+}
+
+std::unique_ptr<concat_harness> make_harness(duckdb::JoinType join_type,
+                                             bool is_build,
+                                             uint64_t target_bytes,
+                                             bool with_pipeline     = false,
+                                             bool pipeline_finished = false)
+{
+  return std::make_unique<concat_harness>(
+    join_type, is_build, target_bytes, with_pipeline, pipeline_finished);
+}
+
+}  // namespace
+
+TEST_CASE("sirius_physical_concat getters reflect construction and overrides",
+          "[physical_concat][concat_forwarding]")
+{
+  SECTION("get_concat_batch_bytes returns the ctor value")
+  {
+    REQUIRE(make_harness(duckdb::JoinType::INNER, false, 12345)->concat->get_concat_batch_bytes() ==
+            12345);
+    REQUIRE(make_harness(duckdb::JoinType::INNER, true, 1)->concat->get_concat_batch_bytes() == 1);
+  }
+
+  SECTION("is_concat_all follows the ctor join-type table")
+  {
+    auto concat_all = [](duckdb::JoinType jt, bool is_build) {
+      return make_harness(jt, is_build, 1024)->concat->is_concat_all();
+    };
+    REQUIRE_FALSE(concat_all(duckdb::JoinType::INNER, true));
+    REQUIRE_FALSE(concat_all(duckdb::JoinType::INNER, false));
+    REQUIRE_FALSE(concat_all(duckdb::JoinType::MARK, true));
+    REQUIRE(concat_all(duckdb::JoinType::LEFT, true));
+    REQUIRE_FALSE(concat_all(duckdb::JoinType::LEFT, false));
+    REQUIRE(concat_all(duckdb::JoinType::SEMI, true));
+    REQUIRE(concat_all(duckdb::JoinType::ANTI, true));
+    REQUIRE(concat_all(duckdb::JoinType::RIGHT, false));
+    REQUIRE_FALSE(concat_all(duckdb::JoinType::RIGHT, true));
+    REQUIRE(concat_all(duckdb::JoinType::OUTER, false));
+  }
+
+  SECTION("is_concat_all reflects a set_concat_all override")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, true, 1024);
+    REQUIRE_FALSE(h->concat->is_concat_all());
+    h->concat->set_concat_all(true);
+    REQUIRE(h->concat->is_concat_all());
+    h->concat->set_concat_all(false);
+    REQUIRE_FALSE(h->concat->is_concat_all());
+  }
+
+  SECTION("forwarding is off by default and enabling is idempotent")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, false, 1024);
+    REQUIRE_FALSE(h->concat->is_sized_batch_forwarding_enabled());
+    h->concat->enable_sized_batch_forwarding();
+    REQUIRE(h->concat->is_sized_batch_forwarding_enabled());
+    h->concat->enable_sized_batch_forwarding();
+    REQUIRE(h->concat->is_sized_batch_forwarding_enabled());
+  }
+
+  SECTION("stats start at zero")
+  {
+    auto stats = make_harness(duckdb::JoinType::INNER, false, 1024)->concat->get_forwarding_stats();
+    REQUIRE(stats.forwarded_tasks == 0);
+    REQUIRE(stats.concat_tasks == 0);
+    REQUIRE(stats.concat_input_batches == 0);
+    REQUIRE(stats.bytes_copied == 0);
+    REQUIRE(stats.output_size_log2_histogram == std::array<uint64_t, 64>{});
+  }
+}
+
+TEST_CASE("sirius_physical_concat hint for a lone sized batch with upstream running",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+
+  SECTION("forwarding off: waits for more input, as before")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+    h->repo->add_data_batch(make_int_batch(*space, big_rows, 0), 0);
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    REQUIRE(hint->producer == h->producer.get());
+  }
+
+  SECTION("forwarding on: READY for a batch above the target")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+    h->repo->add_data_batch(make_int_batch(*space, big_rows, 0), 0);
+    h->concat->enable_sized_batch_forwarding();
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::READY);
+    REQUIRE(hint->producer == h->concat.get());
+  }
+
+  SECTION("forwarding on: READY for a batch of exactly the target")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+    h->repo->add_data_batch(make_int_batch(*space, target_rows, 0), 0);
+    h->concat->enable_sized_batch_forwarding();
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::READY);
+  }
+
+  SECTION("forwarding on: a lone small batch still waits")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+    h->repo->add_data_batch(make_int_batch(*space, small_rows, 0), 0);
+    h->concat->enable_sized_batch_forwarding();
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  }
+}
+
+TEST_CASE("sirius_physical_concat forwarding pops sized batches alone",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+  REQUIRE(3 * batch_bytes(make_int_batch(*space, small_rows, 0)) <= target);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, target);
+  h->concat->enable_sized_batch_forwarding();
+
+  SECTION("an exactly-target batch behind small ones is popped alone, the smalls are combined")
+  {
+    auto s1    = make_int_batch(*space, small_rows, 0);
+    auto s2    = make_int_batch(*space, small_rows, 100);
+    auto sized = make_int_batch(*space, target_rows, 200);
+    auto s3    = make_int_batch(*space, small_rows, 1200);
+    REQUIRE(batch_bytes(sized) == target);
+    std::set<uint64_t> small_ids{s1->get_batch_id(), s2->get_batch_id(), s3->get_batch_id()};
+    auto sized_id = sized->get_batch_id();
+    h->repo->add_data_batch(std::move(s1), 0);
+    h->repo->add_data_batch(std::move(s2), 0);
+    h->repo->add_data_batch(std::move(sized), 0);
+    h->repo->add_data_batch(std::move(s3), 0);
+
+    auto first = h->concat->get_next_task_input_data();
+    REQUIRE(first != nullptr);
+    REQUIRE(out_batches(*first).size() == 1);
+    REQUIRE(out_batches(*first)[0]->get_batch_id() == sized_id);
+
+    auto second = h->concat->get_next_task_input_data();
+    REQUIRE(second != nullptr);
+    std::set<uint64_t> got;
+    for (auto& b : out_batches(*second)) {
+      got.insert(b->get_batch_id());
+    }
+    REQUIRE(got == small_ids);
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+  }
+
+  SECTION("a sized batch first is popped alone, not combined with the following small")
+  {
+    auto big    = make_int_batch(*space, big_rows, 0);
+    auto s1     = make_int_batch(*space, small_rows, 2000);
+    auto big_id = big->get_batch_id();
+    auto s1_id  = s1->get_batch_id();
+    h->repo->add_data_batch(std::move(big), 0);
+    h->repo->add_data_batch(std::move(s1), 0);
+
+    auto first = h->concat->get_next_task_input_data();
+    REQUIRE(first != nullptr);
+    REQUIRE(out_batches(*first).size() == 1);
+    REQUIRE(out_batches(*first)[0]->get_batch_id() == big_id);
+
+    auto second = h->concat->get_next_task_input_data();
+    REQUIRE(second != nullptr);
+    REQUIRE(out_batches(*second).size() == 1);
+    REQUIRE(out_batches(*second)[0]->get_batch_id() == s1_id);
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+  }
+
+  SECTION("two exactly-target batches are not combined")
+  {
+    h->repo->add_data_batch(make_int_batch(*space, target_rows, 0), 0);
+    h->repo->add_data_batch(make_int_batch(*space, target_rows, 1000), 0);
+    for (int i = 0; i < 2; ++i) {
+      auto r = h->concat->get_next_task_input_data();
+      REQUIRE(r != nullptr);
+      REQUIRE(out_batches(*r).size() == 1);
+    }
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+  }
+
+  SECTION("small batches are combined up to the target")
+  {
+    constexpr int n = 12;
+    for (int i = 0; i < n; ++i) {
+      h->repo->add_data_batch(make_int_batch(*space, small_rows, i * 100), 0);
+    }
+    std::size_t total = 0;
+    bool any_multi    = false;
+    while (auto r = h->concat->get_next_task_input_data()) {
+      uint64_t group_bytes = 0;
+      for (auto& b : out_batches(*r)) {
+        group_bytes += batch_bytes(b);
+      }
+      REQUIRE(group_bytes <= target);
+      any_multi = any_multi || out_batches(*r).size() > 1;
+      total += out_batches(*r).size();
+    }
+    REQUIRE(any_multi);
+    REQUIRE(total == static_cast<std::size_t>(n));
+  }
+}
+
+TEST_CASE("sirius_physical_concat forwarding off keeps the cumulative grouping",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, target);
+  h->repo->add_data_batch(make_int_batch(*space, small_rows, 0), 0);
+  h->repo->add_data_batch(make_int_batch(*space, small_rows, 100), 0);
+  h->repo->add_data_batch(make_int_batch(*space, target_rows, 200), 0);
+  h->repo->add_data_batch(make_int_batch(*space, small_rows, 1200), 0);
+
+  std::vector<std::size_t> group_sizes;
+  while (auto r = h->concat->get_next_task_input_data()) {
+    group_sizes.push_back(out_batches(*r).size());
+  }
+  REQUIRE(group_sizes == std::vector<std::size_t>{2, 1, 1});
+}
+
+TEST_CASE("sirius_physical_concat forwarding end-of-input remainder is forwarded without a merge",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, target, true, true);
+  h->concat->enable_sized_batch_forwarding();
+  auto remainder      = make_int_batch(*space, small_rows, 0);
+  auto* remainder_raw = remainder.get();
+  h->repo->add_data_batch(remainder, 0);
+
+  auto hint = h->concat->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+
+  auto input = h->concat->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  REQUIRE(out_batches(*input).size() == 1);
+  auto output = h->concat->execute(*input, default_stream());
+  REQUIRE(out_batches(*output).size() == 1);
+  REQUIRE(out_batches(*output)[0].get() == remainder_raw);
+
+  auto stats = h->concat->get_forwarding_stats();
+  REQUIRE(stats.forwarded_tasks == 1);
+  REQUIRE(stats.concat_tasks == 0);
+  REQUIRE(stats.bytes_copied == 0);
+  REQUIRE_FALSE(h->concat->get_next_task_hint().has_value());
+}
+
+TEST_CASE("sirius_physical_concat concat_all wins over forwarding",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+
+  SECTION("ctor concat_all (LEFT build)")
+  {
+    auto h = make_harness(duckdb::JoinType::LEFT, true, target, true, false);
+    REQUIRE(h->concat->is_concat_all());
+    h->concat->enable_sized_batch_forwarding();
+    for (int i = 0; i < 3; ++i) {
+      h->repo->add_data_batch(make_int_batch(*space, big_rows, i * 2000), 0);
+    }
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+
+    h->pipeline->set_finished(true);
+    auto input = h->concat->get_next_task_input_data();
+    REQUIRE(input != nullptr);
+    REQUIRE(out_batches(*input).size() == 3);
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+  }
+
+  SECTION("set_concat_all(true) after enabling forwarding")
+  {
+    auto h = make_harness(duckdb::JoinType::INNER, true, target, true, false);
+    h->concat->enable_sized_batch_forwarding();
+    h->concat->set_concat_all(true);
+    for (int i = 0; i < 3; ++i) {
+      h->repo->add_data_batch(make_int_batch(*space, big_rows, i * 2000), 0);
+    }
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    auto input = h->concat->get_next_task_input_data();
+    REQUIRE(input != nullptr);
+    REQUIRE(out_batches(*input).size() == 3);
+  }
+}
+
+TEST_CASE("sirius_physical_concat forwarding counters advance with forwarding off",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, 1 << 20);
+  REQUIRE_FALSE(h->concat->is_sized_batch_forwarding_enabled());
+
+  auto single       = make_int_batch(*space, 500, 0);
+  auto single_bytes = batch_bytes(single);
+  auto out1         = h->concat->execute(partitioned_operator_data({single}, 0), default_stream());
+  REQUIRE(out_batches(*out1)[0].get() == single.get());
+
+  std::vector<std::shared_ptr<data_batch>> multi{make_int_batch(*space, 100, 0),
+                                                 make_int_batch(*space, 200, 100),
+                                                 make_int_batch(*space, 300, 300)};
+  uint64_t multi_bytes = 0;
+  for (auto& b : multi) {
+    multi_bytes += batch_bytes(b);
+  }
+  auto out2 = h->concat->execute(partitioned_operator_data(multi, 0), default_stream());
+  REQUIRE(out_batches(*out2).size() == 1);
+  auto merged_bytes = batch_bytes(out_batches(*out2)[0]);
+
+  auto stats = h->concat->get_forwarding_stats();
+  REQUIRE(stats.forwarded_tasks == 1);
+  REQUIRE(stats.concat_tasks == 1);
+  REQUIRE(stats.concat_input_batches == 3);
+  REQUIRE(stats.bytes_copied == multi_bytes);
+
+  std::array<uint64_t, 64> expected{};
+  expected[log2_bucket(single_bytes)]++;
+  expected[log2_bucket(merged_bytes)]++;
+  REQUIRE(stats.output_size_log2_histogram == expected);
+
+  REQUIRE(log2_bucket(0) == 0);
+  REQUIRE(log2_bucket(1) == 0);
+  REQUIRE(log2_bucket(2) == 1);
+  REQUIRE(log2_bucket(1023) == 9);
+  REQUIRE(log2_bucket(1024) == 10);
+
+  REQUIRE_NOTHROW(h->concat->finalize_operator());
+}
+
+TEST_CASE("sirius_physical_concat forwarding get_next_task_input_data is thread-safe",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, target);
+  h->concat->enable_sized_batch_forwarding();
+
+  constexpr int num_partitions            = 5;
+  constexpr int num_batches_per_partition = 20;
+  std::set<uint64_t> expected_ids;
+  std::set<uint64_t> sized_ids;
+  for (int p = 0; p < num_partitions; ++p) {
+    for (int b = 0; b < num_batches_per_partition; ++b) {
+      std::size_t rows = (b % 3 == 2) ? ((b % 2) ? big_rows : target_rows) : small_rows;
+      auto batch       = make_int_batch(
+        *space, rows, static_cast<int32_t>((p * num_batches_per_partition + b) * 2000));
+      expected_ids.insert(batch->get_batch_id());
+      if (rows != small_rows) { sized_ids.insert(batch->get_batch_id()); }
+      h->repo->add_data_batch(std::move(batch), static_cast<size_t>(p));
+    }
+  }
+
+  std::mutex m;
+  std::vector<uint64_t> collected;
+  bool sized_combined = false;
+  auto worker         = [&]() {
+    while (auto r = h->concat->get_next_task_input_data()) {
+      std::lock_guard<std::mutex> lg(m);
+      auto const& batches = out_batches(*r);
+      for (auto& b : batches) {
+        collected.push_back(b->get_batch_id());
+        if (batches.size() > 1 && sized_ids.count(b->get_batch_id())) { sized_combined = true; }
+      }
+    }
+  };
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back(worker);
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  REQUIRE_FALSE(sized_combined);
+  REQUIRE(collected.size() == expected_ids.size());
+  std::set<uint64_t> collected_set(collected.begin(), collected.end());
+  REQUIRE(collected_set == expected_ids);
+}
+
+TEST_CASE("sirius_physical_concat concurrent execute keeps exact counter totals",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, 1 << 20);
+
+  constexpr int num_threads      = 4;
+  constexpr int tasks_per_thread = 6;  // even tasks forward 1 batch, odd tasks merge 3
+  std::vector<std::vector<std::vector<std::shared_ptr<data_batch>>>> inputs(num_threads);
+  uint64_t expected_bytes_copied = 0;
+  for (int t = 0; t < num_threads; ++t) {
+    for (int k = 0; k < tasks_per_thread; ++k) {
+      std::vector<std::shared_ptr<data_batch>> task;
+      int const n = (k % 2 == 0) ? 1 : 3;
+      for (int b = 0; b < n; ++b) {
+        task.push_back(make_int_batch(*space, 200, (t * 100 + k * 10 + b) * 200));
+        if (n > 1) { expected_bytes_copied += batch_bytes(task.back()); }
+      }
+      inputs[t].push_back(std::move(task));
+    }
+  }
+
+  std::mutex error_mutex;
+  std::string error_msg;
+  auto worker = [&](int t) {
+    try {
+      for (auto& task : inputs[t]) {
+        auto out = h->concat->execute(partitioned_operator_data(task, 0), default_stream());
+        if (out_batches(*out).size() != 1) { throw std::runtime_error("unexpected output count"); }
+      }
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lg(error_mutex);
+      error_msg = e.what();
+    }
+  };
+  std::vector<std::thread> threads;
+  for (int t = 0; t < num_threads; ++t) {
+    threads.emplace_back(worker, t);
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  REQUIRE(error_msg.empty());
+
+  auto stats = h->concat->get_forwarding_stats();
+  REQUIRE(stats.forwarded_tasks == num_threads * tasks_per_thread / 2);
+  REQUIRE(stats.concat_tasks == num_threads * tasks_per_thread / 2);
+  REQUIRE(stats.concat_input_batches == 3 * num_threads * tasks_per_thread / 2);
+  REQUIRE(stats.bytes_copied == expected_bytes_copied);
+  uint64_t hist_total = 0;
+  for (auto v : stats.output_size_log2_histogram) {
+    hist_total += v;
+  }
+  REQUIRE(hist_total == num_threads * tasks_per_thread);
 }

@@ -17,11 +17,16 @@
 #include "op/sirius_physical_concat.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "log/logging.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 
 #include <nvtx3/nvtx3.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <string>
 
 namespace sirius {
 namespace op {
@@ -91,6 +96,19 @@ std::optional<task_creation_hint> sirius_physical_concat::get_next_task_hint()
                               &(port_ptr->src_pipeline->get_operators()[0].get())};
   }
 
+  // A sized batch is a complete output by itself, even when alone in its partition.
+  if (sized_forwarding_active_locked()) {
+    for (size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
+      for (auto& batch_id : port_ptr->repo->get_batch_ids(i)) {
+        auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
+        auto batch_ro   = batch_idle->to_read_only();
+        if (batch_ro.get_data()->get_size_in_bytes() >= _concat_batch_bytes) {
+          return task_creation_hint{TaskCreationHint::READY, this};
+        }
+      }
+    }
+  }
+
   // Source pipeline still running — check if there is enough data to fire a task early.
   // "Enough" means: for some partition, simulating get_next_task_input_data would pull a group
   // of batches AND there would still be at least one batch left in that partition afterward.
@@ -137,7 +155,19 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
   for (size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
     std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
     // get all the batch ids from the partition
-    auto batch_ids          = port_ptr->repo->get_batch_ids(i);
+    auto batch_ids = port_ptr->repo->get_batch_ids(i);
+    if (sized_forwarding_active_locked()) {
+      // Pop a sized (>= target) batch alone, skipping queued smaller ones: the HJ consumer has no
+      // ordered-delivery requirement on this path. The grouping below then sees only small batches.
+      for (auto& batch_id : batch_ids) {
+        auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
+        auto batch_ro   = batch_idle->to_read_only();
+        if (batch_ro.get_data()->get_size_in_bytes() >= _concat_batch_bytes) {
+          input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(batch_id, i));
+          return std::make_unique<partitioned_operator_data>(std::move(input_batch), i);
+        }
+      }
+    }
     size_t total_batch_size = 0;
     for (auto& batch_id : batch_ids) {
       auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
@@ -190,13 +220,30 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(1);
+  auto ro_bytes = [](const cucascade::read_only_data_batch& ro) -> uint64_t {
+    auto const* data = ro.get_data();
+    return data ? static_cast<uint64_t>(data->get_size_in_bytes()) : 0;
+  };
   if (input_batches.size() == 1) {
-    auto copy   = input_batches[0];
-    auto output = cucascade::data_batch::to_idle(std::move(copy));
+    auto const out_bytes = ro_bytes(input_batches[0]);
+    auto copy            = input_batches[0];
+    auto output          = cucascade::data_batch::to_idle(std::move(copy));
     output_batches.push_back(std::move(output));
+    _forwarded_tasks.fetch_add(1, std::memory_order_relaxed);
+    record_output_size(out_bytes);
   } else {
-    auto merged_batch = gpu_merge_impl::concat(input_batches, stream, *space, batch_telemetry());
+    uint64_t in_bytes = 0;
+    for (auto const& ro : input_batches) {
+      in_bytes += ro_bytes(ro);
+    }
+    auto merged_batch  = gpu_merge_impl::concat(input_batches, stream, *space, batch_telemetry());
+    uint64_t out_bytes = 0;
+    if (merged_batch) { out_bytes = ro_bytes(merged_batch->to_read_only()); }
     output_batches.push_back(std::move(merged_batch));
+    _concat_tasks.fetch_add(1, std::memory_order_relaxed);
+    _concat_input_batches.fetch_add(input_batches.size(), std::memory_order_relaxed);
+    _bytes_copied.fetch_add(in_bytes, std::memory_order_relaxed);
+    record_output_size(out_bytes);
   }
   return std::make_unique<partitioned_operator_data>(output_batches, partition_idx);
 }
@@ -234,6 +281,76 @@ void sirius_physical_concat::set_concat_all(bool concat_all)
 {
   std::lock_guard<std::mutex> lg(lock);
   _concat_all = concat_all;
+}
+
+bool sirius_physical_concat::is_concat_all() const
+{
+  // The base-class `lock` is not mutable and its header is outside this operator.
+  std::lock_guard<std::mutex> lg(const_cast<std::mutex&>(lock));
+  return _concat_all;
+}
+
+uint64_t sirius_physical_concat::get_concat_batch_bytes() const noexcept
+{
+  return _concat_batch_bytes;
+}
+
+void sirius_physical_concat::enable_sized_batch_forwarding()
+{
+  std::lock_guard<std::mutex> lg(lock);
+  _forward_sized_batches = true;
+}
+
+bool sirius_physical_concat::is_sized_batch_forwarding_enabled() const
+{
+  std::lock_guard<std::mutex> lg(const_cast<std::mutex&>(lock));
+  return _forward_sized_batches;
+}
+
+void sirius_physical_concat::record_output_size(uint64_t bytes) noexcept
+{
+  auto const bucket = static_cast<std::size_t>(std::bit_width(std::max<uint64_t>(bytes, 1)) - 1);
+  _output_size_log2_histogram[bucket].fetch_add(1, std::memory_order_relaxed);
+}
+
+sirius_physical_concat::forwarding_stats sirius_physical_concat::get_forwarding_stats()
+  const noexcept
+{
+  forwarding_stats stats{};
+  stats.forwarded_tasks      = _forwarded_tasks.load(std::memory_order_relaxed);
+  stats.concat_tasks         = _concat_tasks.load(std::memory_order_relaxed);
+  stats.concat_input_batches = _concat_input_batches.load(std::memory_order_relaxed);
+  stats.bytes_copied         = _bytes_copied.load(std::memory_order_relaxed);
+  for (std::size_t b = 0; b < stats.output_size_log2_histogram.size(); ++b) {
+    stats.output_size_log2_histogram[b] =
+      _output_size_log2_histogram[b].load(std::memory_order_relaxed);
+  }
+  return stats;
+}
+
+void sirius_physical_concat::on_finalize_operator()
+{
+  auto const stats = get_forwarding_stats();
+  std::string histogram;
+  for (std::size_t b = 0; b < stats.output_size_log2_histogram.size(); ++b) {
+    if (stats.output_size_log2_histogram[b] == 0) { continue; }
+    if (!histogram.empty()) { histogram += ' '; }
+    histogram +=
+      "2^" + std::to_string(b) + ":" + std::to_string(stats.output_size_log2_histogram[b]);
+  }
+  SIRIUS_LOG_DEBUG(
+    "CONCAT[{}] {}: forwarding={} concat_all={} target_bytes={} forwarded_tasks={} "
+    "concat_tasks={} concat_input_batches={} bytes_copied={} output_size_log2_hist=[{}]",
+    has_operator_id() ? static_cast<int64_t>(operator_id) : int64_t{-1},
+    _is_build ? "build" : "probe",
+    is_sized_batch_forwarding_enabled(),
+    is_concat_all(),
+    _concat_batch_bytes,
+    stats.forwarded_tasks,
+    stats.concat_tasks,
+    stats.concat_input_batches,
+    stats.bytes_copied,
+    histogram);
 }
 
 std::size_t sirius_physical_concat::no_history_peak_memory_estimate(

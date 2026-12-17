@@ -25,6 +25,10 @@
 #include "op/sirius_physical_top_n.hpp"
 #include "sirius_config.hpp"
 
+#include <array>
+#include <atomic>
+#include <cstdint>
+
 namespace sirius {
 namespace op {
 
@@ -69,15 +73,56 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   //! before the join so the hash join sees a single build batch.
   void set_concat_all(bool concat_all);
 
+  /// Final concat_all (ctor baseline + any set_concat_all override).
+  [[nodiscard]] bool is_concat_all() const;
+
+  /// Target output size (the ctor's concat_batch_bytes).
+  [[nodiscard]] uint64_t get_concat_batch_bytes() const noexcept;
+
+  /// Pop batches of at least the target size alone and report READY for them while upstream runs.
+  /// Call before any task is claimed. Idempotent. No effect while concat_all is true.
+  void enable_sized_batch_forwarding();
+
+  [[nodiscard]] bool is_sized_batch_forwarding_enabled() const;
+
+  /// Monotonic counters, maintained whether or not forwarding is enabled.
+  struct forwarding_stats {
+    uint64_t forwarded_tasks;       ///< 1-batch tasks → data_batch::to_idle (no payload copy)
+    uint64_t concat_tasks;          ///< tasks that ran gpu_merge_impl::concat
+    uint64_t concat_input_batches;  ///< inputs consumed by concat_tasks
+    uint64_t bytes_copied;          ///< sum of input bytes of concat_tasks
+    std::array<uint64_t, 64> output_size_log2_histogram;  ///< bucket = floor(log2(max(bytes,1)))
+  };
+
+  [[nodiscard]] forwarding_stats get_forwarding_stats() const noexcept;
+
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const op::input_stats& stats) const override;
 
+ protected:
+  void on_finalize_operator() override;
+
  private:
+  [[nodiscard]] bool sized_forwarding_active_locked() const noexcept
+  {
+    return _forward_sized_batches && !_concat_all;
+  }
+
+  void record_output_size(uint64_t bytes) noexcept;
+
   bool _is_build;
   bool _concat_all;
   uint64_t _concat_batch_bytes;
+  bool _forward_sized_batches = false;  ///< guarded by `lock`
   //! Non-owning. Captured at construction from the `downstream_join` ctor argument.
   sirius_physical_operator* _downstream_join = nullptr;
+
+  //! Lock-free: execute() runs concurrently and must not take `lock`.
+  std::atomic<uint64_t> _forwarded_tasks{0};
+  std::atomic<uint64_t> _concat_tasks{0};
+  std::atomic<uint64_t> _concat_input_batches{0};
+  std::atomic<uint64_t> _bytes_copied{0};
+  std::array<std::atomic<uint64_t>, 64> _output_size_log2_histogram{};
 };
 
 }  // namespace op
