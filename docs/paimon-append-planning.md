@@ -40,6 +40,8 @@ to the planner. Bind the preparation coordinator's wakeup before claiming
 groups. A temporary refusal leaves the cursor in place. Pass a successful
 group claim through the last use of its inputs and device outputs. Its
 release returns both credits and wakes a pending coordinator outside the lock.
+The coordinator stops new claims on cancellation. Retire claims outside
+its gate lock and drop both the bound plan and admission on rollback.
 
 These checks cover declared charges and the lifetime of the original HOST
 reservation. They do not redirect SDK allocations into that reservation,
