@@ -5,8 +5,11 @@
 #include "codegen/util/cuda_check.hpp"
 #include "decode/decode_session.hpp"
 #include "nvcomp_batched_codec.hpp"
+#include "util/host_observation.hpp"
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cuda/functional>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -99,6 +102,28 @@ __global__ void build_decode_tables_kernel(std::uint8_t const* __restrict__ fram
     base += total;
     __syncthreads();
   }
+}
+
+// One block writes the first chunk that did not decode to its size, or `num_chunks`: one with no
+// compressed bytes, which a frame whose header does not describe it gets, one nvcomp reports a
+// failure for, or one that decoded to other than its size.
+__global__ void first_failed_chunk_kernel(std::size_t const* comp_bytes,
+                                          std::size_t const* uncomp_bytes,
+                                          std::size_t const* actual,
+                                          nvcompStatus_t const* statuses,
+                                          std::size_t num_chunks,
+                                          std::uint64_t* first_failed)
+{
+  using reduce = cub::BlockReduce<std::uint64_t, kTableThreads>;
+  __shared__ typename reduce::TempStorage temp;
+  std::uint64_t first = num_chunks;
+  for (std::size_t i = threadIdx.x; i < num_chunks && first == num_chunks; i += kTableThreads) {
+    if (comp_bytes[i] == 0 || statuses[i] != nvcompSuccess || actual[i] != uncomp_bytes[i]) {
+      first = i;
+    }
+  }
+  auto const found = reduce(temp).Reduce(first, cuda::minimum<std::uint64_t>{});
+  if (threadIdx.x == 0) { *first_failed = found; }
 }
 
 }  // namespace
@@ -260,9 +285,9 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
     throw std::runtime_error("nvcomp batched: corrupt frame header");
   }
 
-  // One device allocation holds the per-chunk tables (comp ptrs/bytes, uncomp bytes/ptrs) plus the
-  // actual-size and status outputs some codecs require. Sub-regions at 8*num_chunks strides are
-  // 8-byte aligned, which is all nvcomp needs.
+  // One device allocation holds the per-chunk tables (comp ptrs/bytes, uncomp bytes/ptrs), the
+  // actual-size and status outputs, and the first chunk that failed. Sub-regions at 8*num_chunks
+  // strides are 8-byte aligned, which is all nvcomp needs.
   std::size_t const sz_ptr           = num_chunks * sizeof(void*);
   std::size_t const sz_size          = num_chunks * sizeof(std::size_t);
   std::size_t const sz_stat          = num_chunks * sizeof(nvcompStatus_t);
@@ -291,7 +316,6 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
                                                          static_cast<std::size_t*>(d_uncomp_bytes),
                                                          static_cast<void**>(d_uncomp_ptrs));
   throw_if_cuda_error(cudaGetLastError(), "chunk table kernel launch");
-  // We do not read the actual sizes or statuses back (verified upstream).
   void* const d_actual   = meta_base + off_actual;
   void* const d_statuses = meta_base + off_statuses;
 
@@ -311,6 +335,23 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
                              static_cast<nvcompStatus_t*>(d_statuses),
                              s),
         "decompress_async");
+
+  // The kernel writes the pinned slot in place; the frame holds it until the stream has drained.
+  auto const failed = pinned_completion_slot();
+  owner.check_on_completion([failed, num_chunks] {
+    if (*failed != num_chunks) {
+      throw std::runtime_error("nvcomp batched: chunk " + std::to_string(*failed) + " of " +
+                               std::to_string(num_chunks) + " did not decode to its size");
+    }
+  });
+  first_failed_chunk_kernel<<<1, kTableThreads, 0, s>>>(
+    static_cast<std::size_t const*>(d_comp_bytes),
+    static_cast<std::size_t const*>(d_uncomp_bytes),
+    static_cast<std::size_t const*>(d_actual),
+    static_cast<nvcompStatus_t const*>(d_statuses),
+    num_chunks,
+    failed.get());
+  throw_if_cuda_error(cudaGetLastError(), "chunk check kernel launch");
 }
 
 }  // namespace detail

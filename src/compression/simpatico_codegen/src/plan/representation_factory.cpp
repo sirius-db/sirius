@@ -203,12 +203,23 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
           channels[0]->size() != channels[1]->size()) {
         reject("alp_rd: invalid channel types or sizes");
       }
-      // The right-part bit width is the single metadata byte, written on `stream`.
+      // The right-part bit width is the single metadata byte, which an .hpln header also
+      // records; only a caller without the header's record reads it back.
       std::uint8_t right_bw = 0;
-      read_device_bytes_completed(
-        &right_bw, channels[3]->view().head<void>(), sizeof right_bw, stream);
+      if (auto const* m = std::get_if<leaf_meta::alp_rd>(&meta)) {
+        right_bw = m->right_bw;
+      } else {
+        read_device_bytes_completed(
+          &right_bw, channels[3]->view().head<void>(), sizeof right_bw, stream);
+      }
       auto const type = cudf::data_type{right == cudf::type_id::UINT64 ? cudf::type_id::FLOAT64
                                                                        : cudf::type_id::FLOAT32};
+      // The decode shifts the dictionary's 16-bit left parts by right_bw into a value as wide
+      // as the type.
+      int const total_bits = right == cudf::type_id::UINT64 ? 64 : 32;
+      if (right_bw < total_bits - 16 || right_bw >= total_bits) {
+        reject("alp_rd: right-part bit width out of range");
+      }
       auto const rows = channels[0]->size();
       return std::make_unique<alp_rd_compressed_representation>(type,
                                                                 rows,
@@ -274,8 +285,7 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
                                                              std::move(channels[0]),
                                                              std::move(channels[1]),
                                                              std::move(channels[2]),
-                                                             std::move(channels[3]),
-                                                             stream);
+                                                             std::move(channels[3]));
     }
     case OpId::Lz4:
       return make_simple_payload<lz4_compressed_representation, leaf_meta::lz4>(

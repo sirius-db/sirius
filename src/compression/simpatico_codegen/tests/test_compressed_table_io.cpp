@@ -426,6 +426,34 @@ void test_alp_rd_f64()
   io_roundtrip("alp_rd_f64", t->view(), "input -> alp_rd\n");
 }
 
+// ALP-RD whose right parts compress further: the node is no leaf, so its node record carries the
+// right-part bit width the rebuild would otherwise read back.
+void test_alp_rd_routed()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto t                    = make_f32_table(1, 4096, 41);
+  std::string const dsl =
+    "input -> alp_rd -> right_parts, dict_indices, dict, metadata, exceptions, "
+    "exception_positions\n"
+    "alp_rd.right_parts -> bitpack\n";
+  io_roundtrip("alp_rd_routed", t->view(), dsl);
+  auto const right_bw_of = [](simpatico::compressed_table const& table) {
+    auto const& nodes = table.columns.front().plan_tree->nodes;
+    auto const node =
+      std::find_if(nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "alp_rd"; });
+    expect(node != nodes.end(), "alp_rd routed: plan has no alp_rd node");
+    auto const* m = std::get_if<simpatico::leaf_meta::alp_rd>(&node->meta);
+    return m ? int{m->right_bw} : 0;
+  };
+  auto const ct = simpatico::compress_with_plan(
+    t->view(), dsl, stream, rmm::mr::get_current_device_resource_ref());
+  std::string error;
+  auto const reread = memory_reread("alp_rd routed", ct, error);
+  expect(error.empty(), ("alp_rd routed: read error: " + error).c_str());
+  expect(right_bw_of(ct) > 0 && right_bw_of(reread) == right_bw_of(ct),
+         "alp_rd routed: the node record carries the right-part bit width");
+}
+
 // Dictionary (STRING): variable channel set on a STRING column, exercising the
 // STRING column dtype tag and keys_offsets/keys_chars/indices channels.
 void test_dictionary()
@@ -842,6 +870,42 @@ void test_nvcomp_payload_compatibility()
       auto const expected = matches ? "unavailable with nvCOMP 6" : "incompatible payload format";
       expect(error.find(expected) != std::string::npos, "codec metadata compatibility error");
     }
+  }
+}
+
+// An nvCOMP frame whose header no longer describes its chunks gives them no bytes, which nvCOMP
+// decodes to nothing without an error. The decode's session fails once it completes instead.
+void test_nvcomp_corrupt_frame_fails_decode()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  auto t                    = make_int32_table(1, 300000, 7);
+  // Header words: the chunk count, the chunk size, then each chunk's compressed size.
+  std::pair<char const*, std::size_t> const corruptions[] = {{"a chunk count of 0", 0},
+                                                             {"chunk 1 of no bytes", 24}};
+  for (auto const& [what, offset] : corruptions) {
+    auto ct     = simpatico::compress_with_plan(t->view(), "input -> ans\n", stream, mr);
+    auto& nodes = ct.columns.front().plan_tree->nodes;
+    auto node   = std::find_if(
+      nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "ans" && n.rep; });
+    expect(node != nodes.end(), "corrupt nvcomp frame: plan has no ans leaf");
+    auto const* rep = dynamic_cast<simpatico::nvcomp_payload_rep const*>(node->rep.get());
+    expect(rep != nullptr && rep->payload_size() > offset + 8,
+           "corrupt nvcomp frame: the leaf holds a multi-chunk frame");
+    auto const intact =
+      simpatico::decompress_standalone_representation(node->rep.get(), stream, mr, nullptr);
+    expect(intact != nullptr && columns_equal_any(t->view().column(0), intact->view(), stream),
+           "corrupt nvcomp frame: the intact frame decodes");
+    cuda_check(
+      cudaMemsetAsync(static_cast<std::uint8_t*>(const_cast<void*>(rep->payload_data())) + offset,
+                      0,
+                      8,
+                      stream.get()));
+    expect(throws<std::runtime_error>([&] {
+             (void)simpatico::decompress_standalone_representation(
+               node->rep.get(), stream, mr, nullptr);
+           }),
+           (std::string("corrupt nvcomp frame: ") + what + " fails the decode").c_str());
   }
 }
 
@@ -1412,7 +1476,7 @@ void test_onpair_corrupt_metadata()
     auto const* dict_data    = dict->view().head<void>();
     auto const* lens_data    = lens->view().head<void>();
     auto rep                 = simpatico::onpair_compressed_representation::from_channels(
-      meta, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens), stream);
+      meta, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens));
     expect(rep->codes_buf.data() == codes_data && rep->sidecar_buf.data() == sidecar_data &&
              rep->dict_buf.data() == dict_data && rep->lens_nib_buf.data() == lens_data,
            "onpair reload transfers all channel allocations without copying");
@@ -1462,12 +1526,8 @@ void test_onpair_corrupt_metadata()
       auto metadata = good;
       metadata.w    = width;
       expect(throws<std::invalid_argument>([&] {
-               simpatico::onpair_compressed_representation::from_channels(metadata,
-                                                                          std::move(codes),
-                                                                          std::move(sidecar),
-                                                                          std::move(dict),
-                                                                          std::move(lens),
-                                                                          stream);
+               simpatico::onpair_compressed_representation::from_channels(
+                 metadata, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens));
              }),
              "onpair rejects a misaligned dictionary before reading it");
     }
@@ -1491,8 +1551,6 @@ void test_onpair_corrupt_metadata()
        m.uncompressed_size = 3;
      })},
     {"more codes than stored", with([](auto& m) { m.n_tokens += 100000; })},
-    {"stored size below the decoded size", with([](auto& m) { m.uncompressed_size = 8; })},
-    {"stored size above the decoded size", with([](auto& m) { m.uncompressed_size += 16; })},
   };
   for (auto const& [what, meta] : bad) {
     expect(throws<std::invalid_argument>([&] { rebuild(meta, channels[1].second); }),
@@ -1500,6 +1558,16 @@ void test_onpair_corrupt_metadata()
   }
   expect(throws<std::invalid_argument>([&] { rebuild(good, channels[1].second + 4); }),
          "an onpair sidecar of the wrong size is rejected");
+  // The rebuild reads nothing back, so a stored size the codes do not decode to fails the
+  // decode, once its session completes, rather than the rebuild.
+  for (std::uint64_t const size : {std::uint64_t{8}, good.uncompressed_size + 16}) {
+    auto const rep =
+      rebuild(with([&](auto& m) { m.uncompressed_size = size; }), channels[1].second);
+    expect(throws<std::runtime_error>([&] {
+             (void)simpatico::decompress_standalone_representation(rep.get(), stream, mr, nullptr);
+           }),
+           "an onpair stored size that differs from the decoded size fails the decode");
+  }
 
   // Every truncation of the header fails to read, before fetching a payload it cannot place.
   for (std::size_t n = 0; n < header.size(); ++n) {
@@ -1870,6 +1938,7 @@ int main()
     {"bitextract_f32", test_bitextract_f32},
     {"bitjoin_f32", test_bitjoin_f32},
     {"alp_rd_f64", test_alp_rd_f64},
+    {"alp_rd_routed", test_alp_rd_routed},
     {"dictionary", test_dictionary},
     {"dictionary_key_width_hint", test_dictionary_key_width_hint},
     {"multi_column", test_multi_column},
@@ -1883,6 +1952,7 @@ int main()
     {"error_bad_magic", test_error_bad_magic},
     {"error_bad_version", test_error_bad_version},
     {"nvcomp_payload_compatibility", test_nvcomp_payload_compatibility},
+    {"nvcomp_corrupt_frame", test_nvcomp_corrupt_frame_fails_decode},
     {"nvcomp_reconstruction_metadata", test_nvcomp_reconstruction_metadata},
     {"identity_string_roundtrip", test_identity_string_roundtrip},
     {"str_split_plan_shapes", test_str_split_plan_shapes_roundtrip},

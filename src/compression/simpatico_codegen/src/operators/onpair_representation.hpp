@@ -115,14 +115,14 @@ struct onpair_compressed_representation : standalone_compressed_representation {
   leaf_meta_v describe_meta() const override;
 
   /// Rebuilds a representation from its stored channels (in named_channels() order), checking
-  /// the sidecar's total against the stored size, read on @p stream.
+  /// their sizes against @p meta. Reads nothing back: the decode checks the sidecar's total
+  /// (see check_decoded_size).
   static std::unique_ptr<onpair_compressed_representation> from_channels(
     leaf_meta::onpair const& meta,
     std::unique_ptr<cudf::column> codes,
     std::unique_ptr<cudf::column> sidecar,
     std::unique_ptr<cudf::column> dict,
-    std::unique_ptr<cudf::column> lens,
-    ::cuda::stream_ref stream);
+    std::unique_ptr<cudf::column> lens);
 
   /// Decodes only the byte ranges [src[i], src[i] + dst[i + 1] - dst[i]) of the
   /// uncompressed bytes, to out + dst[i]: the n ranges ascend and do not overlap, and only
@@ -132,6 +132,11 @@ struct onpair_compressed_representation : standalone_compressed_representation {
                    std::size_t n,
                    std::uint8_t* out,
                    ::cuda::stream_ref stream) const;
+
+  /// Fails @p frame's session, once it completes, if the codes decode to other than the stored
+  /// size: the sidecar's last entry, copied back without waiting. The decode kernels keep
+  /// within the stored size either way.
+  void check_decoded_size(decode_frame& frame) const;
 
   /// BOOL8 per row: whether row r, the bytes [offsets[r], offsets[r + 1]) of INT32 or INT64
   /// @p offsets, equals one of @p literals. Compares codes and decodes nothing, so needs a

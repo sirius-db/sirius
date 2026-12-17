@@ -466,10 +466,11 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //     string-aligned.
 //
 // 18: a `dictionary` node records its key width hint, longest key and decoded chars, so
-//     neither the reader nor the small-dictionary decode reads key offsets back. A Bitpack
-//     leaf may carry a trailing `word_offsets` buffer, its chunks' word offsets. Every payload
-//     buffer starts at a multiple of payload_buffer_alignment, so a reader can use the payload
-//     in place.
+//     neither the reader nor the small-dictionary decode reads key offsets back. An `alp_rd`
+//     node records its right-part bit width, 0 when unknown, so its rebuild reads none back. A
+//     Bitpack leaf may carry a trailing `word_offsets` buffer, its chunks' word offsets. Every
+//     payload buffer starts at a multiple of payload_buffer_alignment, so a reader can use the
+//     payload in place.
 static constexpr std::uint8_t kVersion = 18;
 
 // Per-column validity record, written right after num_rows:
@@ -545,6 +546,10 @@ static void push_node(std::vector<std::uint8_t>& hdr, PlanNode const& node)
     push_le(hdr, node.dictionary_max_key_bytes);
     push_le(hdr, node.dictionary_decoded_chars);
   }
+  if (op_id_from_name(node.op) == OpId::AlpRd) {
+    auto const* m = std::get_if<leaf_meta::alp_rd>(&node.meta);
+    push_le(hdr, m ? m->right_bw : std::uint8_t{0});
+  }
 }
 
 // Inverse of push_node. output_paths mirror output_names as the node-local
@@ -597,6 +602,11 @@ static bool read_node(Reader& r, PlanNode& node)
     if (node.dictionary_key_width_hint < -1 || node.dictionary_max_key_bytes < -1 ||
         node.dictionary_decoded_chars < -1)
       return false;
+  }
+  if (op_id_from_name(node.op) == OpId::AlpRd) {
+    std::uint8_t right_bw;
+    if (!r.read_le(right_bw)) return false;
+    if (right_bw != 0) node.meta = leaf_meta::alp_rd{right_bw};
   }
   return true;
 }

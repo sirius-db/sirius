@@ -1238,6 +1238,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
                               static_cast<std::size_t>(survivors),
                               reinterpret_cast<std::uint8_t*>(destination),
                               frame.stream());
+    onpair_chars->check_decoded_size(frame);
   } else if (survivors > 0 && total_chars > 0) {
     launch_masked_char_copy(chars.head<void>(),
                             static_cast<std::int64_t const*>(source_offsets.data()),
