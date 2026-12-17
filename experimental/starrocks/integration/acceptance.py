@@ -61,7 +61,7 @@ def _inject(cluster, case, started):
 def exercise(cluster, case, queries, deadline, watchdog, observer):
     """A/B are independent sessions. C probes recovery after a fault."""
     monitor = None
-    trace = Trace()
+    trace = Trace(case=case, limits=cluster.limits)
     events = cluster.run / "events.log" if observer else None
     if not observer and (case in REASONS or case == CROSS):
         raise Blocked("fault cases require an observer before submission")
@@ -94,7 +94,7 @@ def exercise(cluster, case, queries, deadline, watchdog, observer):
             trace.read(events)
             if any(job.done() for job in jobs):
                 raise Blocked("client finished before fault injection")
-            if markers <= trace.markers:
+            if trace.ready_for(markers):
                 return
             time.sleep(0.05)
 
