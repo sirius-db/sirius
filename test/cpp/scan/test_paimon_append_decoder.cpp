@@ -250,7 +250,10 @@ TEST_CASE("Paimon append holds the next group until the previous output retires"
   output.reset();
   REQUIRE(f.lease.expired());
 
-  REQUIRE(read(1)->view().num_rows() == 2111);
+  auto const& path = f.split->files[1].path;
+  fs::resize_file(path, 12);
+  REQUIRE_THROWS_WITH(read(1), "Paimon file size or trailer mismatch");
+  REQUIRE(f.lease.expired());
 }
 
 // Request cancellation from inside cuDF materialization, after decode's entry checks.
