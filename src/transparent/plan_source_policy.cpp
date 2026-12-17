@@ -27,13 +27,52 @@
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
+#include <duckdb/parser/expression/function_expression.hpp>
+#include <duckdb/parser/expression/subquery_expression.hpp>
+#include <duckdb/parser/parsed_expression_iterator.hpp>
+#include <duckdb/parser/statement/copy_statement.hpp>
+#include <duckdb/parser/statement/select_statement.hpp>
+#include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/operator/logical_copy_to_file.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <stdexcept>
 
 namespace sirius::transparent {
+// When extension hooks are disabled, an eliminated scan leaves no physical trace.
+// Look only for explicit table functions in the statement we are about to rebind.
+bool contains_paimon_scan(duckdb::SQLStatement& statement)
+{
+  duckdb::QueryNode* root = nullptr;
+  if (statement.type == duckdb::StatementType::SELECT_STATEMENT) {
+    root = statement.Cast<duckdb::SelectStatement>().node.get();
+  } else if (statement.type == duckdb::StatementType::COPY_STATEMENT) {
+    root = statement.Cast<duckdb::CopyStatement>().info->select_statement.get();
+  }
+  if (!root) return false;
+  bool found = false;
+  std::function<void(duckdb::unique_ptr<duckdb::ParsedExpression>&)> visit =
+    [&](duckdb::unique_ptr<duckdb::ParsedExpression>& expr) {
+      if (!expr || found) return;
+      if (expr->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
+        auto& subquery = expr->Cast<duckdb::SubqueryExpression>().SubqueryMutable();
+        if (subquery && contains_paimon_scan(*subquery)) found = true;
+      }
+      duckdb::ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+    };
+  duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
+    *root, visit, [&](duckdb::TableRef& ref) {
+      if (ref.type != duckdb::TableReferenceType::TABLE_FUNCTION) return;
+      auto& fn = ref.Cast<duckdb::TableFunctionRef>().function;
+      if (fn && fn->GetExpressionClass() == duckdb::ExpressionClass::FUNCTION &&
+          fn->Cast<duckdb::FunctionExpression>().FunctionName() == "paimon_scan")
+        found = true;
+    });
+  return found;
+}
+
 bool contains_paimon_scan(duckdb::LogicalOperator const& plan)
 {
   if (plan.type == duckdb::LogicalOperatorType::LOGICAL_GET &&

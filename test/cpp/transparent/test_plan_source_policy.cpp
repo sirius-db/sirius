@@ -27,6 +27,7 @@
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
 #include "util/env_guard.hpp"
+#include "utils/dynamic_filter_test_utils.hpp"
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
 #include "utils/parquet_fixture_utils.hpp"
@@ -46,6 +47,7 @@
 #include <duckdb/main/settings.hpp>
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parallel/thread_context.hpp>
+#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <parquet_extension.hpp>
@@ -1390,6 +1392,23 @@ TEST_CASE("A Paimon name can only veto acceleration and cannot override sibling 
                     Catch::Matchers::ContainsSubstring("S3 CPU fallback is not supported"));
 }
 
+TEST_CASE("The replan veto only matches explicit Paimon table functions",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  auto contains = [](std::string const& sql) {
+    auto parser = duckdb::Parser::GetBuiltinParser();
+    parser.ParseQuery(sql);
+    REQUIRE(parser.statements.size() == 1);
+    return contains_paimon_scan(*parser.statements.front());
+  };
+  CHECK(contains("SELECT * FROM main.\"PaImOn_ScAn\"() WHERE FALSE"));
+  CHECK(contains("SELECT 1 WHERE EXISTS (SELECT * FROM paimon_scan())"));
+  CHECK(contains("WITH x AS (SELECT * FROM paimon_scan()) SELECT * FROM x"));
+  CHECK(contains("COPY (SELECT * FROM paimon_scan()) TO '/dev/null' (FORMAT sirius_discard)"));
+  CHECK_FALSE(contains("SELECT 'paimon_scan()', paimon_scan(1) FROM paimon_scan_backup()"));
+  CHECK_FALSE(contains("SELECT * FROM paimon_scan /* paimon_scan() */"));
+}
+
 TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
           "[integration][paimon_sql_policy]")
 {
@@ -1421,10 +1440,22 @@ TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
   // a second bind after the physical inventory becomes empty.
   auto const eliminated = "SELECT * FROM paimon_scan() WHERE FALSE";
   fixture.run_ok("SET enable_duckdb_fallback=false");
-  precedence_bind_count = 0;
-  CHECK(fixture.query_error(eliminated)
-          .find("Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
-  CHECK(precedence_bind_count == 1);
+  auto const copy = std::string{"COPY ("} + eliminated + ") TO '/dev/null' (FORMAT sirius_discard)";
+  auto const check_once = [&](std::string const& sql) {
+    CAPTURE(sql);
+    precedence_bind_count = 0;
+    CHECK(fixture.query_error(sql).find(
+            "Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  };
+  check_once(eliminated);
+  check_once(copy);
+  check_once("WITH copied AS (" + copy + ") SELECT * FROM copied");
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{*fixture.con, "extension"};
+    check_once(eliminated);
+    check_once(copy);
+  }
   fixture.run_ok("SET enable_duckdb_fallback=true");
   fixture.run_ok("SELECT 42");
 }

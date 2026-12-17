@@ -2553,6 +2553,9 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       Parser parser(context);
       parser.ParseQuery(current_query_sql);
       if (parser.statements.size() != 1) { return leave_to_duckdb(); }
+      if (sirius::transparent::contains_paimon_scan(*parser.statements[0])) {
+        throw NotImplementedException("Table function 'paimon_scan' is not supported in Sirius");
+      }
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
       if (!planner.plan) { throw ExecutorException("replan produced no logical plan"); }

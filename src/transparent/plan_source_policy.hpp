@@ -25,6 +25,7 @@ namespace duckdb {
 class ClientContext;
 class LogicalOperator;
 class PhysicalOperator;
+class SQLStatement;
 }  // namespace duckdb
 namespace sirius::transparent {
 enum class byte_source_class : uint8_t {
@@ -51,6 +52,7 @@ struct plan_source_policy {
   [[nodiscard]] std::string reason() const;
 };
 // A scan name can veto replanning. It never authenticates a provider or permits a native read.
+bool contains_paimon_scan(duckdb::SQLStatement&);
 bool contains_paimon_scan(duckdb::LogicalOperator const&);
 bool contains_paimon_scan(plan_source_policy const&);
 void require_bound_paimon_fallback(plan_source_policy const&,

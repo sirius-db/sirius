@@ -300,6 +300,14 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   } else {
     forget_parquet_scan_row_counts(plan);
   }
+  // COPY, including COPY in a CTE, can return CHANGED_ROWS and still run on the GPU.
+  // Remember the binding before DuckDB can eliminate it, independently of rewrite eligibility.
+  if (!left_to_duckdb && ctx->is_initialized() &&
+      (conn_state->has_bound_paimon() || contains_paimon_scan(plan))) {
+    conn_state->mark_bound_paimon();
+    conn_state->stage_cte_reader_proofs(nullptr);
+    return;
+  }
   // Only a statement that can reach the GPU is rewritten; anything else must get the plan DuckDB
   // makes alone. That takes a statement that returns rows, and not the second planning pass of a
   // query Sirius has already left to DuckDB. `INSERT ... SELECT` and `CREATE TABLE AS` return
@@ -310,11 +318,6 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   // After the statistics, which give Parquet scans the row counts one rewrite's size guard reads;
   // before the proofs, which describe the plan the built-in optimizers will receive. A query that
   // Sirius turns down later is planned again without the rewrites (`mark_plan_rewritten`).
-  if (headed_to_gpu && (conn_state->has_bound_paimon() || contains_paimon_scan(plan))) {
-    conn_state->mark_bound_paimon();
-    conn_state->stage_cte_reader_proofs(nullptr);
-    return;
-  }
   if (headed_to_gpu && rewrite_delim_ctes(input, plan)) { conn_state->mark_plan_rewritten(); }
   // DuckDB clears its delim-CTE restriction proof before this hook runs, and never sets it for
   // Parquet scans. Re-derive it before the built-in optimizers restructure the delim CTEs; the
