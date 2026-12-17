@@ -297,7 +297,7 @@ class planning_filesystem final : public paimon::FileSystem {
       file = table_ / "schema" / "schema-0";
     } else
       return unexpected();
-    PAIMON_ASSIGN_OR_RAISE(auto status, local_->GetFileStatus(file.string()));
+    PAIMON_ASSIGN_OR_RAISE(auto status, GetFileStatus(file.string()));
     out->emplace_back(status.GetPath(), status.IsDir());
     return Status::OK();
   }

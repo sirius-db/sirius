@@ -207,6 +207,173 @@ TEST_CASE("Paimon retains the reservation through the last consumer and releases
   p.env.reserve_pool = reserve;
   REQUIRE(p.run()->snapshot_id == 2);
 }
+
+TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before admission",
+          "[paimon_append_plan]")
+{
+  planner p;
+  auto const original = p.metadata;
+  int requests        = 0;
+  p.env.reserve_pool  = [&](uint64_t) -> std::shared_ptr<void> {
+    ++requests;
+    return {};
+  };
+  auto reject = [&](int32_t id = 0) {
+    refuses(paimon_refusal::unsupported, [&] { p.run({id}); });
+    REQUIRE(requests == 0);
+    p.metadata = original;
+  };
+  p.metadata.snapshot_id.reset();
+  reject(99);
+  p.metadata.snapshot_id.reset();
+  p.metadata.schema_json = "{}";
+  reject();
+  p.metadata.snapshot_id.reset();
+  p.metadata.options["scan.snapshot-id"] = "2";
+  reject();
+  p.metadata.path += "$ro";
+  reject();
+  p.metadata.path = (p.root.parent_path() / "sys" / "snapshots").string();
+  reject();
+  p.metadata.branch = "other";
+  reject();
+  for (auto const* key : {"branch", "scan.timestamp-millis", "__paimon.internal.read-optimized"}) {
+    CAPTURE(key);
+    p.metadata.options[key] = "1";
+    reject();
+  }
+  for (auto const& [key, value] :
+       std::map<std::string, std::string>{{"__paimon.internal.read-optimized", "true"},
+                                          {"scan.fallback-branch", "other"},
+                                          {"scan.mode", "latest"},
+                                          {"type", "format-table"},
+                                          {"deletion-vectors.enabled", "1"},
+                                          {"data-evolution.enabled", "true"}}) {
+    CAPTURE(key);
+    auto& schema = p.metadata.schema_json;
+    auto at      = schema.find('{', schema.find("\"options\""));
+    REQUIRE(at != std::string::npos);
+    schema.insert(at + 1, "\"" + key + "\":\"" + value + "\",");
+    reject();
+  }
+  auto& schema   = p.metadata.schema_json;
+  auto first_key = schema.find('[', schema.find("\"primaryKeys\""));
+  REQUIRE(first_key != std::string::npos);
+  schema.insert(first_key + 1, "\"id\"");
+  reject();
+  schema.replace(schema.find("amount"), 6, "id");
+  reject();
+}
+
+// Observe a real schema probe without unloading the SDK modules.
+struct planning_observation {
+  std::stop_source stop;
+  bool cancel_on_probe      = false;
+  bool io_after_stop        = false;
+  bool retired_with_modules = false;
+};
+
+struct observed_filesystem final : paimon::FileSystem {
+  using Status = paimon::Status;
+  std::shared_ptr<paimon::FileSystem> local;
+  std::weak_ptr<void> modules;
+  planning_observation& obs;
+
+  observed_filesystem(paimon_planning_environment const& env, planning_observation& state)
+    : local(env.filesystem), modules(env.modules), obs(state)
+  {
+  }
+  ~observed_filesystem() override
+  {
+    local.reset();
+    obs.retired_with_modules = !modules.expired();
+  }
+  paimon::Result<bool> Exists(std::string const& name) const override
+  {
+    obs.io_after_stop |= obs.stop.stop_requested();
+    auto result = local->Exists(name);
+    if (obs.cancel_on_probe && name.ends_with("/schema/schema-1")) obs.stop.request_stop();
+    return result;
+  }
+  paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& name) const override
+  {
+    obs.io_after_stop |= obs.stop.stop_requested();
+    return local->GetFileStatus(name);
+  }
+  paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& name) const override
+  {
+    obs.io_after_stop |= obs.stop.stop_requested();
+    return local->Open(name);
+  }
+  Status ListDir(std::string const&, std::vector<paimon::BasicFileStatus>*) const override
+  {
+    return Status::NotImplemented("list");
+  }
+  Status ListFileStatus(std::string const&, std::vector<paimon::FileStatus>*) const override
+  {
+    return Status::NotImplemented("list");
+  }
+  paimon::Result<std::unique_ptr<paimon::OutputStream>> Create(std::string const&,
+                                                               bool) const override
+  {
+    return Status::NotImplemented("write");
+  }
+  Status Mkdirs(std::string const&) const override { return Status::NotImplemented("write"); }
+  Status Rename(std::string const&, std::string const&) const override
+  {
+    return Status::NotImplemented("write");
+  }
+  Status Delete(std::string const&, bool) const override { return Status::NotImplemented("write"); }
+};
+
+TEST_CASE("Paimon retires the filesystem before modules on every planning exit",
+          "[paimon_append_plan]")
+{
+  planning_observation obs;
+  planner p;
+  auto modules     = std::weak_ptr<void>(p.env.modules);
+  p.env.filesystem = std::make_shared<observed_filesystem>(p.env, obs);
+  auto run         = [&] {
+    sirius::scan_manager::preparation_stop_token token(obs.stop.get_token());
+    return plan_paimon_append(p.metadata, {0}, std::move(p.env), token);
+  };
+  SECTION("empty")
+  {
+    p.metadata.snapshot_id.reset();
+    REQUIRE(run()->admission == paimon_append_plan::decision::empty);
+  }
+  SECTION("expired")
+  {
+    p.metadata.snapshot_id = 42;
+    REQUIRE_THROWS_WITH(run(), Catch::Matchers::ContainsSubstring("snapshot"));
+  }
+  SECTION("stop before planning or during the schema probe")
+  {
+    obs.cancel_on_probe = GENERATE(false, true);
+    if (!obs.cancel_on_probe) obs.stop.request_stop();
+    try {
+      run();
+      FAIL("stop ignored");
+    } catch (std::system_error const& e) {
+      REQUIRE(e.code() == std::errc::operation_canceled);
+    }
+    REQUIRE(obs.stop.stop_requested());
+    CHECK_FALSE(obs.io_after_stop);
+    planner reopened;
+    REQUIRE(reopened.run()->snapshot_id == 2);
+  }
+  SECTION("delayed consumer")
+  {
+    auto plan = run();
+    REQUIRE_FALSE(modules.expired());
+    REQUIRE_FALSE(obs.retired_with_modules);
+    REQUIRE(plan->splits.at(0).files.size() == 2);
+  }
+  CHECK(obs.retired_with_modules);
+  CHECK(modules.expired());
+  CHECK(p.retained.expired());
+}
+
 }  // namespace
 
 TEST_CASE("Paimon preserves corrupt input failures through later refusals and reopens",
