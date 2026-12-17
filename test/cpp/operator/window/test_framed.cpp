@@ -180,14 +180,22 @@ struct key_type {
   char const* name;
 };
 
+constexpr auto raw_temporal_inf = std::numeric_limits<std::int32_t>::max();
+
 // The SQL expression of the key from its raw INTEGER column `kraw`.
 std::string key_sql(key_kind kind)
 {
   switch (kind) {
     case key_kind::integer: return "kraw";
     case key_kind::decimal: return "CAST(kraw * 0.25 AS DECIMAL(9,2))";
-    case key_kind::date: return "DATE '1970-01-01' + kraw";
-    case key_kind::timestamp: return "TIMESTAMP '1970-01-01 00:00:00' + to_seconds(kraw)";
+    case key_kind::date:
+      return "CASE WHEN kraw = 2147483647 THEN DATE 'infinity' "
+             "WHEN kraw = -2147483647 THEN DATE '-infinity' "
+             "ELSE DATE '1970-01-01' + kraw END";
+    case key_kind::timestamp:
+      return "CASE WHEN kraw = 2147483647 THEN TIMESTAMP 'infinity' "
+             "WHEN kraw = -2147483647 THEN TIMESTAMP '-infinity' "
+             "ELSE TIMESTAMP '1970-01-01 00:00:00' + to_seconds(kraw) END";
   }
   return "";
 }
@@ -232,9 +240,18 @@ std::unique_ptr<cudf::column> key_column(key_kind kind,
     case key_kind::date:
       return column(raw, cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, stream, mr);
     case key_kind::timestamp: {
+      constexpr auto ts_inf = std::numeric_limits<std::int64_t>::max();
       std::vector<std::optional<std::int64_t>> micros;
       for (auto const& r : raw) {
-        micros.push_back(r ? std::optional{std::int64_t{*r} * 1'000'000} : std::nullopt);
+        if (!r) {
+          micros.push_back(std::nullopt);
+        } else if (*r == raw_temporal_inf) {
+          micros.push_back(ts_inf);
+        } else if (*r == -raw_temporal_inf) {
+          micros.push_back(-ts_inf);
+        } else {
+          micros.push_back(std::int64_t{*r} * 1'000'000);
+        }
       }
       return column(micros, cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, stream, mr);
     }
@@ -389,29 +406,46 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     std::int32_t k2;
     std::optional<std::int64_t> v;
   };
-  std::mt19937 rng(20261111);
-  auto const pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
-  std::vector<row> data;
-  for (int i = 0; i < 240; ++i) {
-    row r;
-    if (keyed && pick(0, 19) != 0) { r.g = pick(0, 6); }
-    if (keyed && i >= 236) { r.g = 100 + i; }  // Groups of one row.
-    if (pick(0, 9) != 0) { r.k = pick(-12, 12); }
-    r.k2 = pick(0, 2);
-    if (pick(0, 6) != 0) {
-      r.v = pick(0, 9) == 0 ? std::int64_t{pick(-9, 9)} << 50 : pick(-99, 99);
+  auto const make_data = [&](bool include_infinities) {
+    std::mt19937 rng(20261111);
+    auto const pick = [&](int lo, int hi) {
+      return std::uniform_int_distribution<int>(lo, hi)(rng);
+    };
+    std::vector<row> data;
+    for (int i = 0; i < 240; ++i) {
+      row r;
+      if (keyed && pick(0, 19) != 0) { r.g = pick(0, 6); }
+      if (keyed && i >= 236) { r.g = 100 + i; }  // Groups of one row.
+      if (pick(0, 9) != 0) {
+        auto const inf_draw = include_infinities ? pick(0, 11) : -1;
+        if (inf_draw == 0) {
+          r.k = -raw_temporal_inf;
+        } else if (inf_draw == 1) {
+          r.k = raw_temporal_inf;
+        } else {
+          r.k = pick(-12, 12);
+        }
+      }
+      r.k2 = pick(0, 2);
+      if (pick(0, 6) != 0) {
+        r.v = pick(0, 9) == 0 ? std::int64_t{pick(-9, 9)} << 50 : pick(-99, 99);
+      }
+      data.push_back(r);
     }
-    data.push_back(r);
-  }
-  // Sort on (g, k, k2) as the evaluator requires. The direction of the group key is free.
-  std::stable_sort(data.begin(), data.end(), [&](row const& a, row const& b) {
-    if (a.g != b.g) { return a.g < b.g; }  // nullopt sorts first.
-    if (a.k != b.k) {
-      if (!a.k || !b.k) { return !a.k == nulls_first; }
-      return descending ? *a.k > *b.k : *a.k < *b.k;
-    }
-    return a.k2 < b.k2;
-  });
+    // Sort on (g, k, k2) as the evaluator requires. The direction of the group key is free.
+    std::stable_sort(data.begin(), data.end(), [&](row const& a, row const& b) {
+      if (a.g != b.g) { return a.g < b.g; }  // nullopt sorts first.
+      if (a.k != b.k) {
+        if (!a.k || !b.k) { return !a.k == nulls_first; }
+        return descending ? *a.k > *b.k : *a.k < *b.k;
+      }
+      return a.k2 < b.k2;
+    });
+    return data;
+  };
+  // TODO(duckdb/duckdb#27751): Restore infinity draws for DuckDB comparisons once the pin
+  // includes the fix. DuckDB can truncate an infinity peer group in a PRECEDING end search.
+  auto const data = make_data(false);
 
   duckdb::DuckDB db(nullptr);
   duckdb::Connection con(db);
@@ -431,21 +465,23 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     REQUIRE_FALSE(con.Query(insert)->HasError());
   }
 
-  std::vector<std::optional<std::int32_t>> groups, keys;
-  std::vector<std::int32_t> keys2;
-  std::vector<std::optional<std::int64_t>> values;
-  for (auto const& r : data) {
-    groups.push_back(r.g);
-    keys.push_back(r.k);
-    keys2.push_back(r.k2);
-    values.push_back(r.v);
-  }
-  std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(column(groups, cudf::data_type{cudf::type_id::INT32}, stream, mr));
-  columns.push_back(key_column(key.kind, keys, stream, mr));
-  columns.push_back(column(keys2, cudf::data_type{cudf::type_id::INT32}, stream, mr));
-  columns.push_back(column(values, cudf::data_type{cudf::type_id::INT64}, stream, mr));
-  cudf::table input(std::move(columns));
+  auto const make_input = [&](std::vector<row> const& rows) {
+    std::vector<std::optional<std::int32_t>> groups, keys;
+    std::vector<std::int32_t> keys2;
+    std::vector<std::optional<std::int64_t>> values;
+    for (auto const& r : rows) {
+      groups.push_back(r.g);
+      keys.push_back(r.k);
+      keys2.push_back(r.k2);
+      values.push_back(r.v);
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(column(groups, cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    columns.push_back(key_column(key.kind, keys, stream, mr));
+    columns.push_back(column(keys2, cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    columns.push_back(column(values, cudf::data_type{cudf::type_id::INT64}, stream, mr));
+    return cudf::table(std::move(columns));
+  };
   auto const group_columns =
     keyed ? std::vector<cudf::size_type>{0} : std::vector<cudf::size_type>{};
 
@@ -480,6 +516,7 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     auto expected_rows = expected->Fetch();
     REQUIRE(expected_rows);
     REQUIRE(expected_rows->size() == data.size());
+    auto const input = make_input(data);
     auto result =
       evaluate_framed_window(input.view(), group_columns, order, aggregates, stream, mr);
     REQUIRE(result->num_columns() == static_cast<cudf::size_type>(aggregates.size()));
@@ -496,8 +533,10 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     // position, which is the evaluator's row order.
     run(order, comparison_frames(key.kind), "k" + direction, "k" + direction + ", pos");
 
-    // Check this frame by row membership. DuckDB v2.0.1 can seed its PRECEDING end-bound search
-    // from an uninitialized VALID_END slot and truncate an infinity peer group.
+    // Exercise temporal infinities against independent row membership.
+    auto const membership_data =
+      make_data(key.kind == key_kind::date || key.kind == key_kind::timestamp);
+    auto const input = make_input(membership_data);
     INFO("RANGE BETWEEN UNBOUNDED PRECEDING AND " << offset_sql(key.kind, 1) << " PRECEDING");
     auto const frame  = range(frame_unbounded{}, preceding_range(offset_units(key.kind, 1)));
     auto const result = evaluate_framed_window(input.view(),
@@ -514,13 +553,15 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     std::vector<std::optional<__int128_t>> sums;
     std::vector<std::optional<double>> averages;
     std::vector<std::optional<std::int64_t>> counts, row_counts, minima, maxima;
-    for (auto const& current : data) {
+    for (auto const& current : membership_data) {
       auto end = current.k;
-      if (end) { *end += descending ? 1 : -1; }
+      if (end && *end != -raw_temporal_inf && *end != raw_temporal_inf) {
+        *end += descending ? 1 : -1;
+      }
       std::int64_t count = 0, row_count = 0;
       __int128_t sum = 0;
       std::optional<std::int64_t> minimum, maximum;
-      for (auto const& candidate : data) {
+      for (auto const& candidate : membership_data) {
         if (candidate.g != current.g) { continue; }
         auto const& k       = candidate.k;
         bool const included = !end ? (!k || !nulls_first)

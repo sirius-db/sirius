@@ -36,8 +36,10 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <utility>
+#include <variant>
 
 namespace {
 bool has_window(std::string const& plan)
@@ -621,12 +623,13 @@ TEST_CASE_METHOD(
 
   // Verify directly on the executed engine's range index that both a partition group and a peer
   // run actually straddled a range cut under max_sort_partition_bytes=1024.
-  auto check_straddle = [&](std::string const& sql, bool expect_infinite_peer = false) {
+  auto check_straddle = [&](std::string const& sql, bool expect_negative_infinity = false) {
     INFO(sql);
     auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     REQUIRE(sirius_ctx != nullptr);
     duckdb::SiriusContext::StandaloneQueryScope scope(
       *sirius_ctx, *con->context, "window_straddle");
+    duckdb::unique_ptr<duckdb::QueryResult> result;
     sirius::test::with_initialized_engine(
       *con,
       sql,
@@ -656,15 +659,21 @@ TEST_CASE_METHOD(
           group_straddled |=
             sirius::op::same_window_group(spec, descs[i].last_key, descs[i + 1].first_key);
           auto const& last = descs[i].last_key;
-          peer_straddled |= (!expect_infinite_peer || last.back().is_temporal_infinity()) &&
-                            sirius::op::compare_window_keys(spec, last, descs[i + 1].first_key) ==
-                              std::strong_ordering::equal;
+          auto const& key  = last.back();
+          bool const matching_peer =
+            !expect_negative_infinity ||
+            (key.is_temporal_infinity() && std::get<__int128_t>(key.value) < 0);
+          peer_straddled |=
+            matching_peer && sirius::op::compare_window_keys(spec, last, descs[i + 1].first_key) ==
+                               std::strong_ordering::equal;
         }
         CHECK(group_straddled);
-        CHECK(peer_straddled);
+        REQUIRE(peer_straddled);
+        if (expect_negative_infinity) { result = engine.get_result(); }
       },
       scope.query_id());
     std::move(scope).finish();
+    return result;
   };
   check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w");
 
@@ -694,7 +703,7 @@ TEST_CASE_METHOD(
     duckdb::Appender appender(*con, duckdb::Identifier(attach_alias), "main", "wt");
     for (std::int32_t id = 0; id < 3000; ++id) {
       temporal_row row{id, id % 7, std::nullopt, std::nullopt, std::nullopt};
-      if (id % 5 != 0 && row.partition != 3) { row.value = id % 17; }
+      if (id % 5 != 0 && row.partition != 3) { row.value = id % 19; }
       if (id % 11 != 0) {
         row.date = id % 13 == 0 ? -temporal_inf : id % 17 == 0 ? temporal_inf : 10'957 + id % 3;
       }
@@ -742,7 +751,6 @@ TEST_CASE_METHOD(
 
   std::string const preceding_count =
     "count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)";
-  check_straddle("SELECT id," + preceding_count + " FROM wt", /*expect_infinite_peer=*/true);
 
   std::string const temporal_sql =
     "SELECT id,"
@@ -757,54 +765,91 @@ TEST_CASE_METHOD(
     "count(*) OVER (ORDER BY ts NULLS LAST RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND "
     "INTERVAL 20 SECOND FOLLOWING) FROM wt";
   std::array const ranges{
-    temporal_range{&temporal_row::date, range_aggregate::sum, -3, 2, true},
-    temporal_range{&temporal_row::date, range_aggregate::sum, -4, -1, true, true},
-    temporal_range{&temporal_row::date, range_aggregate::count_rows, 1, 2},
+    temporal_range{.key         = &temporal_row::date,
+                   .aggregate   = range_aggregate::sum,
+                   .start       = -3,
+                   .end         = 2,
+                   .partitioned = true},
+    temporal_range{.key         = &temporal_row::date,
+                   .aggregate   = range_aggregate::sum,
+                   .start       = -4,
+                   .end         = -1,
+                   .partitioned = true,
+                   .descending  = true},
     temporal_range{
-      &temporal_row::date, range_aggregate::count_rows, std::nullopt, -2, false, false, true},
-    temporal_range{&temporal_row::date, range_aggregate::sum, 2, 1, false, true},
-    temporal_range{&temporal_row::timestamp,
-                   range_aggregate::count_value,
-                   -50 * micros_per_second,
-                   -20 * micros_per_second},
-    temporal_range{&temporal_row::timestamp,
-                   range_aggregate::count_rows,
-                   10 * micros_per_second,
-                   20 * micros_per_second},
+      .key = &temporal_row::date, .aggregate = range_aggregate::count_rows, .start = 1, .end = 2},
+    temporal_range{.key         = &temporal_row::date,
+                   .aggregate   = range_aggregate::count_rows,
+                   .start       = std::nullopt,
+                   .end         = -2,
+                   .nulls_first = true},
+    temporal_range{.key        = &temporal_row::date,
+                   .aggregate  = range_aggregate::sum,
+                   .start      = 2,
+                   .end        = 1,
+                   .descending = true},
+    temporal_range{.key       = &temporal_row::timestamp,
+                   .aggregate = range_aggregate::count_value,
+                   .start     = -50 * micros_per_second,
+                   .end       = -20 * micros_per_second},
+    temporal_range{.key       = &temporal_row::timestamp,
+                   .aggregate = range_aggregate::count_rows,
+                   .start     = 10 * micros_per_second,
+                   .end       = 20 * micros_per_second},
   };
 
   // In the reported case, the frame for id 1014 includes 273 NULLs and 210 -infinity peers.
   REQUIRE(ranges[3].evaluate(temporal_rows[1014], temporal_rows) == 483);
 
-  INFO(temporal_sql);
-  REQUIRE(has_window(cpu_plan_text(temporal_sql)));
-  auto actual = run_on_path(temporal_sql, sirius::test::execution_path::gpu);
-  REQUIRE_FALSE(actual->HasError());
-  using duckdb::LogicalType;
-  duckdb::vector<LogicalType> const expected_types{LogicalType::INTEGER,
-                                                   LogicalType::HUGEINT,
-                                                   LogicalType::HUGEINT,
-                                                   LogicalType::BIGINT,
-                                                   LogicalType::BIGINT,
-                                                   LogicalType::HUGEINT,
-                                                   LogicalType::BIGINT,
-                                                   LogicalType::BIGINT};
-  REQUIRE(actual->GetTypes() == expected_types);
-  auto const rows = collect_rows(*actual, /*sort=*/false);
-  REQUIRE(rows.size() == temporal_rows.size());
-  std::vector<bool> seen(temporal_rows.size(), false);
-  for (auto const& row : rows) {
-    REQUIRE(row.size() == ranges.size() + 1);
-    auto const id = std::stoul(row.front());
-    CAPTURE(id);
-    REQUIRE(id < temporal_rows.size());
-    REQUIRE_FALSE(seen[id]);
-    seen[id] = true;
-    for (std::size_t column = 0; column < ranges.size(); ++column) {
-      CAPTURE(column);
-      auto const expected = ranges[column].evaluate(temporal_rows[id], temporal_rows);
-      CHECK(row[column + 1] == (expected ? std::to_string(*expected) : "NULL"));
+  // TODO: Compare these queries with DuckDB once the sirius pinned commit contains
+  // https://github.com/duckdb/duckdb/pull/27751
+  auto const check_temporal_result = [&](
+                                       duckdb::QueryResult& actual,
+                                       std::span<temporal_range const> frames,
+                                       duckdb::vector<duckdb::LogicalType> const& expected_types) {
+    REQUIRE_FALSE(actual.HasError());
+    REQUIRE(actual.GetTypes() == expected_types);
+    auto const rows = collect_rows(actual, /*sort=*/false);
+    REQUIRE(rows.size() == temporal_rows.size());
+    std::vector<bool> seen(temporal_rows.size(), false);
+    for (auto const& row : rows) {
+      REQUIRE(row.size() == frames.size() + 1);
+      auto const id = std::stoul(row.front());
+      CAPTURE(id);
+      REQUIRE(id < temporal_rows.size());
+      REQUIRE_FALSE(seen[id]);
+      seen[id] = true;
+      for (std::size_t column = 0; column < frames.size(); ++column) {
+        CAPTURE(column);
+        auto const expected = frames[column].evaluate(temporal_rows[id], temporal_rows);
+        CHECK(row[column + 1] == (expected ? std::to_string(*expected) : "NULL"));
+      }
     }
+  };
+
+  using duckdb::LogicalType;
+  {
+    auto const sql = "SELECT id," + preceding_count + " FROM wt";
+    INFO(sql);
+    auto actual = check_straddle(sql, /*expect_negative_infinity=*/true);
+    REQUIRE(actual != nullptr);
+    check_temporal_result(
+      *actual, std::span{ranges}.subspan<3, 1>(), {LogicalType::INTEGER, LogicalType::BIGINT});
+  }
+  {
+    INFO(temporal_sql);
+    REQUIRE(has_window(cpu_plan_text(temporal_sql)));
+    auto actual = run_on_path(temporal_sql, sirius::test::execution_path::gpu);
+    check_temporal_result(*actual,
+                          ranges,
+                          {LogicalType::INTEGER,
+                           LogicalType::HUGEINT,
+                           LogicalType::HUGEINT,
+                           LogicalType::BIGINT,
+                           LogicalType::BIGINT,
+                           LogicalType::HUGEINT,
+                           LogicalType::BIGINT,
+                           LogicalType::BIGINT});
   }
   // Detached ROWS paired with a closer sibling that partially fills the gap.
   compare_window(
