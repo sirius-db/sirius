@@ -3,6 +3,7 @@
 #include "op/scan/paimon/deletion_visibility.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <system_error>
 
@@ -108,7 +110,7 @@ struct device_group {
   rmm::cuda_stream stream;
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref();
 
-  owning_table_view upload(values const& ids)
+  std::unique_ptr<cudf::column> upload_column(values const& ids)
   {
     auto column = cudf::make_numeric_column(
       cudf::data_type{cudf::type_id::INT64}, ids.size(), cudf::mask_state::UNALLOCATED, stream, mr);
@@ -119,17 +121,22 @@ struct device_group {
                                    cudaMemcpyHostToDevice,
                                    stream.value()));
     stream.synchronize();
+    return column;
+  }
+
+  owning_table_view upload(values const& ids)
+  {
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(std::move(column));
+    columns.push_back(upload_column(ids));
     return owning_table_view{std::make_unique<cudf::table>(std::move(columns))};
   }
 
-  values download(owning_table_view result)
+  values download(owning_table_view const& result, int index = 0)
   {
     values ids(result.num_rows());
     if (!ids.empty())
       RMM_CUDA_TRY(cudaMemcpy(ids.data(),
-                              result.column(0).data<int64_t>(),
+                              result.column(index).data<int64_t>(),
                               ids.size() * sizeof(int64_t),
                               cudaMemcpyDeviceToHost));
     return ids;
@@ -155,6 +162,44 @@ TEST_CASE("Paimon deletion vectors preserve the schema of empty and fully delete
     REQUIRE(visible.n_columns() == 1);
     CHECK(visible.column(0).type().id() == cudf::type_id::INT64);
   }
+}
+
+TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread blocks",
+          "[scan][paimon_dv][paimon_dv_device]")
+{
+  device_group gpu;
+  // File positions 5, 260, 261 and 262 survive. The first five rows were pruned.
+  bitmap bits(33, 0xff);
+  bits.front() = 0xdf;
+  bits.back()  = 0x0f;
+  std::vector<file_deletions> files{{{"a", 263}, std::move(bits)}};
+  auto positions = original(files, {{0, 5, 258}});
+  values data(258);
+  std::iota(data.begin(), data.end(), int64_t{5});
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(gpu.upload_column(data));
+  std::iota(data.begin(), data.end(), int64_t{1000});
+  auto payload = gpu.upload_column(data);
+  payload->set_null_mask(
+    cudf::create_null_mask(258, cudf::mask_state::ALL_VALID, gpu.stream, gpu.mr), 1);
+  cudf::set_null_mask(payload->mutable_view().null_mask(), 256, 257, false, gpu.stream);
+  gpu.stream.synchronize();
+  columns.push_back(std::move(payload));
+  owning_table_view input{std::make_unique<cudf::table>(std::move(columns))};
+  auto result =
+    apply_deletion_vectors(std::move(input), positions, files, {33, 291}, gpu.stream, gpu.mr);
+  REQUIRE(result.n_columns() == 2);
+  REQUIRE(gpu.download(result) == values{5, 260, 261, 262});
+  auto out = result.column(1);
+  REQUIRE(out.offset() == 0);
+  REQUIRE(out.null_count() == 1);
+  cudf::bitmask_type valid{};
+  RMM_CUDA_TRY(cudaMemcpy(&valid, out.null_mask(), sizeof(valid), cudaMemcpyDeviceToHost));
+  CHECK((valid & 0xf) == 0xb);
+  auto actual = gpu.download(result, 1);
+  CHECK(actual[0] == 1000);
+  CHECK(actual[1] == 1255);
+  CHECK(actual[3] == 1257);
 }
 
 TEST_CASE("Paimon deletion vectors use file positions across skipped groups and mixed files",
