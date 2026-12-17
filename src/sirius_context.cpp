@@ -2516,6 +2516,19 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
                                                   prepared.physical_plan->Root(), context)
                                               : sirius::transparent::plan_source_policy{{}, false};
 
+  // Rebinding SQL or copying the table function can select a newer snapshot.
+  // Keep the original plan only when every source permits it.
+  if ((conn_state && conn_state->has_bound_paimon()) ||
+      sirius::transparent::contains_paimon_scan(source_policy)) {
+    sirius::transparent::require_bound_paimon_fallback(
+      source_policy, current_query_sql, duckdb_fallback_enabled(context));
+    if (conn_state && conn_state->plan_rewritten()) {
+      throw NotImplementedException("Cannot replay a rewritten Paimon plan");
+    }
+    record_transparent_fallback();
+    return RebindQueryInfo::DO_NOT_REBIND;
+  }
+
   if (!logical_plan) {
     if (current_query_sql.empty()) { return leave_to_duckdb(); }
     try {

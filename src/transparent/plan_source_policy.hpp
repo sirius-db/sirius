@@ -50,6 +50,12 @@ struct plan_source_policy {
   [[nodiscard]] bool reads_sirius_owned_s3() const noexcept;
   [[nodiscard]] std::string reason() const;
 };
+// A scan name can veto replanning. It never authenticates a provider or permits a native read.
+bool contains_paimon_scan(duckdb::LogicalOperator const&);
+bool contains_paimon_scan(plan_source_policy const&);
+void require_bound_paimon_fallback(plan_source_policy const&,
+                                   std::string const& sql,
+                                   bool fallback_enabled);
 plan_source_policy derive_plan_source_policy(duckdb::PhysicalOperator const&,
                                              duckdb::ClientContext&);
 plan_source_policy derive_plan_source_policy(duckdb::LogicalOperator const&,

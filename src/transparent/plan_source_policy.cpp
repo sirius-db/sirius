@@ -24,6 +24,7 @@
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/multi_file_list.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
+#include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
 #include <duckdb/planner/operator/logical_copy_to_file.hpp>
@@ -33,6 +34,34 @@
 #include <stdexcept>
 
 namespace sirius::transparent {
+bool contains_paimon_scan(duckdb::LogicalOperator const& plan)
+{
+  if (plan.type == duckdb::LogicalOperatorType::LOGICAL_GET &&
+      plan.Cast<duckdb::LogicalGet>().function.GetName() == "paimon_scan")
+    return true;
+  return std::any_of(plan.children.begin(), plan.children.end(), [](auto const& child) {
+    return contains_paimon_scan(*child);
+  });
+}
+
+bool contains_paimon_scan(plan_source_policy const& policy)
+{
+  return std::any_of(policy.scans.begin(), policy.scans.end(), [](auto const& scan) {
+    return duckdb::StringUtil::CIEquals(scan.function_name, "paimon_scan");
+  });
+}
+
+void require_bound_paimon_fallback(plan_source_policy const& policy,
+                                   std::string const& sql,
+                                   bool fallback_enabled)
+{
+  constexpr auto reason =
+    "GPU plan generation failed: Table function 'paimon_scan' is not supported in Sirius";
+  require_s3_cpu_replay(policy, sql, reason);
+  if (!fallback_enabled) throw duckdb::NotImplementedException(reason);
+  require_non_s3_cpu_replay(policy, reason);
+}
+
 bool plan_source_policy::cpu_replay_permitted() const noexcept
 {
   return discovery_complete && std::all_of(scans.begin(), scans.end(), [](auto const& scan) {
@@ -54,13 +83,16 @@ std::string plan_source_policy::reason() const
 }
 
 namespace {
-scan_source_policy classify(duckdb::BoundTableFunction const& function,
-                            duckdb::FunctionData const* bind,
-                            duckdb::ClientContext& context)
+void classify(plan_source_policy& policy,
+              duckdb::BoundTableFunction const& function,
+              duckdb::FunctionData const* bind,
+              duckdb::ClientContext& context)
 {
-  scan_source_policy result{
-    function.GetName().GetIdentifierName(), byte_source_class::unclassified, true, ""};
-  auto const* entry = planner::lookup_connector(function, bind, context);
+  // A failed inventory must not hide the scan name. With the optimizer off, this
+  // may be the only evidence that a query has a binding we cannot reconstruct.
+  auto& result         = policy.scans.emplace_back();
+  result.function_name = function.GetName().GetIdentifierName();
+  auto const* entry    = planner::lookup_connector(function, bind, context);
   if (entry) {
     result.source             = entry->byte_source;
     result.permits_cpu_replay = entry->permits_cpu_replay;
@@ -92,7 +124,6 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
       }
     }
   }
-  return result;
 }
 // Keep discovering siblings so an incomplete node cannot hide another source's S3 veto.
 template <class F>
@@ -115,7 +146,7 @@ void walk(duckdb::LogicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
       auto const& get = node.Cast<duckdb::LogicalGet>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      classify(policy, get.function, get.bind_data.get(), context);
     } else if (node.type == duckdb::LogicalOperatorType::LOGICAL_COPY_TO_FILE &&
                node.Cast<duckdb::LogicalCopyToFile>().function.name == op::kDiscardCopyFormat) {
       policy.discards_rows = true;
@@ -133,7 +164,7 @@ void walk(duckdb::PhysicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
       auto const& get = node.Cast<duckdb::PhysicalTableScan>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      classify(policy, get.function, get.bind_data.get(), context);
     } else if (node.type == duckdb::PhysicalOperatorType::COPY_TO_FILE &&
                node.Cast<duckdb::PhysicalCopyToFile>().function.name == op::kDiscardCopyFormat) {
       policy.discards_rows = true;

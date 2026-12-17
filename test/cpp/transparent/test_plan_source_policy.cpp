@@ -26,6 +26,7 @@
 #include "transparent/physical_sirius_execution.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "util/env_guard.hpp"
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
 #include "utils/parquet_fixture_utils.hpp"
@@ -371,6 +372,8 @@ TEST_CASE("Source policy treats failed node extraction as incomplete",
   REQUIRE_FALSE(policy.discovery_complete);
   REQUIRE_FALSE(policy.cpu_replay_permitted());
   REQUIRE(policy.reason().find("incomplete") != std::string::npos);
+  REQUIRE(policy.scans.size() == 1);
+  CHECK(policy.scans.front().function_name == "broken");
   REQUIRE(policy.discovery_error);
   std::string discovery_message = !bind.file_list ? "Missing bound file list"
                                   : non_standard  ? "non-standard exception"
@@ -1361,3 +1364,144 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
   check_runtime_failure_fallback("QueryBegin: transparent_execution");
 }
 #endif
+
+TEST_CASE("A Paimon name can only veto acceleration and cannot override sibling policies",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  plan_source_policy policy;
+  policy.scans.push_back({"paimon_scan_backup", byte_source_class::unclassified, true, ""});
+  CHECK_FALSE(contains_paimon_scan(policy));
+  policy.scans.push_back({"PaImOn_ScAn", byte_source_class::unclassified, true, ""});
+  REQUIRE(contains_paimon_scan(policy));
+  CHECK_NOTHROW(require_bound_paimon_fallback(policy, "", true));
+  CHECK_THROWS_AS(require_bound_paimon_fallback(policy, "", false),
+                  duckdb::NotImplementedException);
+
+  // A discard statement may stay on its original plan only before a GPU attempt.
+  policy.discards_rows = true;
+  CHECK_NOTHROW(require_bound_paimon_fallback(policy, "", true));
+  CHECK_THROWS_AS(require_non_discard_cpu_replay(policy, "failed"), duckdb::ExecutorException);
+
+  policy.scans.push_back({"stream", byte_source_class::stream, false, "no CPU body"});
+  CHECK_THROWS_WITH(require_bound_paimon_fallback(policy, "", true),
+                    Catch::Matchers::ContainsSubstring("stream: no CPU body"));
+  policy.scans.push_back({"remote", byte_source_class::sirius_owned_s3, false, "S3"});
+  CHECK_THROWS_WITH(require_bound_paimon_fallback(policy, "", false),
+                    Catch::Matchers::ContainsSubstring("S3 CPU fallback is not supported"));
+}
+
+TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
+          "[integration][paimon_sql_policy]")
+{
+  // This name-only stand-in may veto acceleration, but must never be trusted as a provider.
+  sirius::test::GpuExecutionFixture fixture;
+  duckdb::ExtensionLoader loader(*fixture.con->context->db, "incomplete_paimon");
+  loader.RegisterFunction(duckdb::TableFunction(
+    "paimon_scan",
+    {},
+    [](duckdb::ClientContext&, duckdb::TableFunctionInput&, duckdb::DataChunk&) {
+      FAIL("incomplete discovery must refuse execution");
+    },
+    bind_precedence_source));
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  for (bool optimize : {true, false}) {
+    CAPTURE(optimize);
+    fixture.run_ok(optimize ? "PRAGMA enable_optimizer" : "PRAGMA disable_optimizer");
+    precedence_non_standard = false;
+    precedence_bind_count   = 0;
+    precedence_replan_error = "generic";
+    CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("inventory extraction failed") !=
+          std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  }
+  fixture.run_ok("PRAGMA enable_optimizer");
+
+  // DuckDB removes this scan. Only the pre-optimization marker can prevent
+  // a second bind after the physical inventory becomes empty.
+  auto const eliminated = "SELECT * FROM paimon_scan() WHERE FALSE";
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  precedence_bind_count = 0;
+  CHECK(fixture.query_error(eliminated)
+          .find("Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+  CHECK(precedence_bind_count == 1);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  fixture.run_ok("SELECT 42");
+}
+
+// The integration tag borrows a DB that permits unsigned extensions. Keep this
+// signed-provider test isolated so it cannot change another test's trust settings.
+TEST_CASE("Bound Paimon joins keep their original rows or fail before execution",
+          "[.][paimon_signed_sql]")
+{
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::GpuExecutionFixture fixture;
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
+  REQUIRE_FALSE(
+    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
+  fixture.run_ok("SET autoinstall_known_extensions=false");
+  fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("LOAD paimon");
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  auto table = std::filesystem::path(__FILE__).parent_path().parent_path() /
+               "integration/data/paimon_conformance/warehouse/reference.db/append_basic";
+  auto scan = [&](int snapshot) {
+    return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+           ", snapshot_from_id=" + std::to_string(snapshot) + ") WHERE amount >= 5.00";
+  };
+  // Reusing either snapshot or swapping the scans changes this result.
+  auto join = "SELECT x.id*10+y.id AS id FROM (" + scan(1) + ") x CROSS JOIN (" + scan(2) + ") y";
+  auto rows = [&](std::string const& sql, std::vector<std::vector<std::string>> const& expected) {
+    CAPTURE(sql);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 1);
+    REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result) == expected);
+  };
+  rows(scan(1), {{"1"}, {"1"}});
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  std::vector<std::vector<std::string>> const expected{
+    {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto const prior = context->get_transparent_execution_stats();
+  auto denied      = con.Query(join);
+  REQUIRE(denied->HasError());
+  CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+  CHECK(denied->GetError().find("Table function 'paimon_scan' is not supported in Sirius") !=
+        std::string::npos);
+  CHECK(denied->RowCount() == 0);
+  CHECK_THROWS(denied->Fetch());
+  auto const refused = context->get_transparent_execution_stats();
+  CHECK(refused.executions == prior.executions);
+  CHECK(refused.runtime_fallbacks == prior.runtime_fallbacks);
+  CHECK(refused.fallback_replans == prior.fallback_replans);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  rows(scan(1), {{"1"}, {"1"}});
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  auto before = context->get_transparent_execution_stats();
+  rows(join, expected);
+  auto after = context->get_transparent_execution_stats();
+  CHECK(after.fallbacks == before.fallbacks + 1);
+  CHECK(after.fallback_replans == before.fallback_replans);
+  CHECK(after.executions == before.executions);
+  auto const swapped =
+    "SELECT x.id*10+y.id AS id FROM (" + scan(2) + ") x CROSS JOIN (" + scan(1) + ") y";
+  rows(swapped, {{"11"}, {"11"}, {"11"}, {"11"}, {"31"}, {"31"}});
+  auto missing = con.Query(scan(999));
+  REQUIRE(missing->HasError());
+  CHECK(missing->GetError().find("snapshot does not exist: 999") != std::string::npos);
+  CHECK(missing->RowCount() == 0);
+  rows(scan(1), {{"1"}, {"1"}});
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  fixture.run_ok("SET gpu_execution=false");
+  auto const forced = context->get_transparent_execution_stats();
+  rows(join, expected);
+  CHECK(context->get_transparent_execution_stats().executions == forced.executions);
+}
