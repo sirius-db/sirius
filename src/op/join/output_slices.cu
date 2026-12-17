@@ -24,6 +24,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_scalar.hpp>
 #include <rmm/device_uvector.hpp>
@@ -32,7 +34,9 @@
 #include <cuda_runtime_api.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
+#include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/scan.h>
 #include <thrust/transform_reduce.h>
 #include <thrust/transform_scan.h>
 
@@ -45,11 +49,14 @@ namespace sirius::op::join {
 
 namespace {
 
-//! One side's gather map, the bit count of each row of its table, and the bit count of the
-//! NULL row an index outside the table gathers.
+//! One side's gather map, the bit count of each row of its table (equal_row_bits for every row
+//! when row_bits is null) plus added_row_bits, and the bit count of the NULL row an index outside
+//! the table gathers.
 struct side_bits {
   cudf::size_type const* map      = nullptr;
   cudf::size_type const* row_bits = nullptr;
+  int64_t equal_row_bits          = 0;
+  int64_t added_row_bits          = 0;
   cudf::size_type num_rows        = 0;
   int64_t null_row_bits           = 0;
 
@@ -57,7 +64,9 @@ struct side_bits {
   {
     if (map == nullptr) { return 0; }
     auto const row = map[i];
-    return row >= 0 && row < num_rows ? static_cast<int64_t>(row_bits[row]) : null_row_bits;
+    if (row < 0 || row >= num_rows) { return null_row_bits; }
+    return added_row_bits +
+           (row_bits == nullptr ? equal_row_bits : static_cast<int64_t>(row_bits[row]));
   }
 };
 
@@ -70,6 +79,19 @@ struct output_row_bytes {
 
 struct widen {
   __device__ int64_t operator()(cudf::size_type bits) const { return static_cast<int64_t>(bits); }
+};
+
+//! Adds output row i's bytes to the total of the probe row it gathers.
+struct add_to_probe_row {
+  output_row_bytes bytes;
+  cudf::size_type const* probe_rows = nullptr;
+  int64_t* totals                   = nullptr;
+
+  __device__ void operator()(cudf::size_type i) const
+  {
+    atomicAdd(reinterpret_cast<unsigned long long*>(totals + probe_rows[i]),
+              static_cast<unsigned long long>(bytes(i)));
+  }
 };
 
 //! Total bits of @p table's rows.
@@ -88,18 +110,46 @@ int64_t total_bits(cudf::table_view const& table, ::cuda::stream_ref stream)
 
 //! A side's per-row bit counts and the bytes each slice copies from it whatever its rows.
 struct side_cost {
+  //! Null when every row has the same size, equal_row_bits.
   std::unique_ptr<cudf::column> row_bits;
-  int64_t null_row_bits = 0;
-  int64_t slice_bytes   = 0;
+  int64_t equal_row_bits = 0;
+  //! Bits every gathered row adds to its table row: a validity bit per column the gather makes
+  //! nullable.
+  int64_t added_row_bits   = 0;
+  cudf::size_type num_rows = 0;
+  int64_t null_row_bits    = 0;
+  int64_t slice_bytes      = 0;
+  //! Whether the side is gathered at all: it has a map and columns.
+  bool gathered = false;
 };
 
 //! Sizes @p table's rows, counting a DICTIONARY32 column by its codes and its keys once per slice.
+//! With @p gains_validity, the gather gives every column a validity mask.
 side_cost cost_of(cudf::table_view const& table,
                   cudf::column_view const* map,
-                  ::cuda::stream_ref stream)
+                  ::cuda::stream_ref stream,
+                  bool gains_validity = false)
 {
   side_cost cost;
   if (map == nullptr || table.num_columns() == 0) { return cost; }
+  cost.gathered = true;
+  cost.num_rows = table.num_rows();
+  if (gains_validity) {
+    cost.added_row_bits = std::count_if(
+      table.begin(), table.end(), [](cudf::column_view const& c) { return !c.nullable(); });
+  }
+  if (std::all_of(table.begin(), table.end(), [](cudf::column_view const& column) {
+        return cudf::is_fixed_width(column.type());
+      })) {
+    // What cudf::row_bit_count gives each row: the values, and a validity bit per nullable column.
+    // The NULL row an index outside the table gathers is nullable in every column.
+    for (auto const& column : table) {
+      auto const value_bits = 8 * static_cast<int64_t>(cudf::size_of(column.type()));
+      cost.equal_row_bits += value_bits + (column.nullable() ? 1 : 0);
+      cost.null_row_bits += value_bits + 1;
+    }
+    return cost;
+  }
   std::vector<cudf::column_view> per_row;
   per_row.reserve(table.num_columns());
   for (auto const& column : table) {
@@ -124,10 +174,12 @@ side_cost cost_of(cudf::table_view const& table,
 
 side_bits side_of(cudf::column_view const* map, side_cost const& cost)
 {
-  if (!cost.row_bits) { return {}; }
+  if (!cost.gathered) { return {}; }
   return {map->data<cudf::size_type>(),
-          cost.row_bits->view().data<cudf::size_type>(),
-          cost.row_bits->size(),
+          cost.row_bits ? cost.row_bits->view().data<cudf::size_type>() : nullptr,
+          cost.equal_row_bits,
+          cost.added_row_bits,
+          cost.num_rows,
           cost.null_row_bits};
 }
 
@@ -199,15 +251,30 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
                              ? std::max<int64_t>(target - key_bytes, 1)
                              : std::max<int64_t>(target / 2, 1);
   if (total <= per_slice) { return {num_rows}; }
+  return cut_running_totals(running_bytes, per_slice, stream);
+}
 
-  // Two consecutive slices hold more than per_slice bytes, so there are fewer than
-  // 2 * total / per_slice + 2 of them, and never more than there are rows.
+std::vector<cudf::size_type> cut_running_totals(cudf::device_span<int64_t const> running,
+                                                int64_t per_cut,
+                                                ::cuda::stream_ref stream)
+{
+  auto const num_rows = static_cast<cudf::size_type>(running.size());
+  if (num_rows == 0) { return {}; }
+  per_cut       = std::max<int64_t>(per_cut, 1);
+  int64_t total = 0;
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    &total, running.data() + num_rows - 1, sizeof(int64_t), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
+  if (total <= per_cut) { return {num_rows}; }
+
+  // Two consecutive pieces hold more than per_cut, so there are fewer than
+  // 2 * total / per_cut + 2 of them, and never more than there are rows.
   auto const capacity =
-    static_cast<cudf::size_type>(std::min<int64_t>(num_rows, 2 * (total / per_slice) + 2));
+    static_cast<cudf::size_type>(std::min<int64_t>(num_rows, 2 * (total / per_cut) + 2));
   rmm::device_uvector<cudf::size_type> ends(capacity, stream);
   rmm::device_scalar<cudf::size_type> num_ends(stream);
   greedy_slice_ends<<<1, 1, 0, stream.get()>>>(
-    running_bytes.data(), num_rows, per_slice, capacity, ends.data(), num_ends.data());
+    running.data(), num_rows, per_cut, capacity, ends.data(), num_ends.data());
   CUDF_CUDA_TRY(cudaGetLastError());
 
   auto const count = num_ends.value(stream);
@@ -219,8 +286,70 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
                                 stream.get()));
   stream.sync();
   CUDF_EXPECTS(!host_ends.empty() && host_ends.back() == num_rows,
-               "Output slices must cover every output row");
+               "Cuts of running totals must cover every row");
   return host_ends;
+}
+
+cudf::size_type fit_probe_rows(cudf::table_view const& probe,
+                               cudf::column_view const& probe_map,
+                               cudf::table_view const& other,
+                               cudf::column_view const& other_map,
+                               cudf::size_type num_probe_rows,
+                               std::size_t max_bytes,
+                               std::size_t slice_bytes,
+                               bool other_gains_validity,
+                               ::cuda::stream_ref stream)
+{
+  auto const num_pairs = probe_map.size();
+  if (num_pairs == 0 || num_probe_rows <= 1) { return num_probe_rows; }
+  auto const probe_cost = cost_of(probe, &probe_map, stream);
+  auto const other_cost = cost_of(other, &other_map, stream, other_gains_validity);
+  output_row_bytes const bytes{side_of(&probe_map, probe_cost), side_of(&other_map, other_cost)};
+  auto const target = static_cast<int64_t>(std::min<std::size_t>(
+    std::max<std::size_t>(max_bytes, 1), std::numeric_limits<int64_t>::max()));
+  auto const policy = rmm::exec_policy(stream, cudf::get_current_device_resource_ref());
+
+  auto const pairs = thrust::counting_iterator<cudf::size_type>(0);
+  auto const total = thrust::transform_reduce(
+    policy, pairs, pairs + num_pairs, bytes, int64_t{0}, thrust::plus<int64_t>{});
+
+  // Every output slice copies the dictionary keys, so the rows get what the copies leave.
+  int64_t row_target   = target;
+  auto const key_bytes = probe_cost.slice_bytes + other_cost.slice_bytes;
+  if (key_bytes > 0) {
+    if (key_bytes >= target) { return 1; }
+    // An unsliced output copies them once. A sliced one is cut as plan_output_slices cuts it,
+    // whose slices hold at most half the target, and less when the keys leave less. Each slice
+    // but the last holds more than that less the largest row, so r row bytes take at most
+    // r / room + 1 slices, and r + (r / room + 1) * key_bytes must fit in the target.
+    double rows_share = 1.0;
+    if (slice_bytes > 0) {
+      auto const slice_target = static_cast<int64_t>(
+        std::min<std::size_t>(slice_bytes, std::numeric_limits<int64_t>::max()));
+      // Keys that fill the slice target leave the rows half of it.
+      auto const per_slice   = key_bytes < slice_target
+                                 ? std::min(slice_target - key_bytes, slice_target / 2)
+                                 : slice_target / 2;
+      auto const largest_row = thrust::transform_reduce(
+        policy, pairs, pairs + num_pairs, bytes, int64_t{0}, thrust::maximum<int64_t>{});
+      auto const room = static_cast<double>(std::max<int64_t>(per_slice - largest_row, 1));
+      rows_share      = room / (room + static_cast<double>(key_bytes));
+    }
+    row_target = std::max<int64_t>(
+      static_cast<int64_t>(static_cast<double>(target - key_bytes) * rows_share), 1);
+  }
+  if (total <= row_target) { return num_probe_rows; }
+
+  rmm::device_uvector<int64_t> running(num_probe_rows, stream);
+  CUDF_CUDA_TRY(cudaMemsetAsync(running.data(), 0, running.size() * sizeof(int64_t), stream.get()));
+  thrust::for_each(policy,
+                   pairs,
+                   pairs + num_pairs,
+                   add_to_probe_row{bytes, probe_map.data<cudf::size_type>(), running.data()});
+  thrust::inclusive_scan(policy, running.begin(), running.end(), running.begin());
+  auto const fits = static_cast<cudf::size_type>(
+    thrust::upper_bound(policy, running.begin(), running.end(), row_target) - running.begin());
+  return std::max<cudf::size_type>(fits, 1);
 }
 
 }  // namespace sirius::op::join
