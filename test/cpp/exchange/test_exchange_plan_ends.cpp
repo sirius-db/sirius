@@ -16,6 +16,7 @@
 
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
+#include "exchange/stream_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
@@ -30,10 +31,12 @@
 #include <duckdb/main/prepared_statement_data.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -48,10 +51,46 @@ namespace {
 using namespace std::chrono_literals;
 using sirius::exchange::make_stream_id;
 using sirius::exchange::stream_id;
+using sirius::exchange::worker_t;
 using sirius::op::exchange_spec;
 using sirius::test::exchange_utils::frame_ring;
 using sirius::test::exchange_utils::loopback_hub;
 using plan = duckdb::unique_ptr<sirius::op::sirius_physical_operator>;
+
+struct gated_collector : sirius::op::sirius_physical_materialized_collector {
+  using sirius_physical_materialized_collector::sirius_physical_materialized_collector;
+  std::function<void()> before_collect;
+
+  void sink(sirius::op::operator_data const& input, ::cuda::stream_ref stream) override
+  {
+    if (before_collect) { before_collect(); }
+    sirius_physical_materialized_collector::sink(input, stream);
+  }
+};
+
+struct rejecting_receiver : sirius::exchange::inbound {
+  std::exception_ptr const rejection =
+    std::make_exception_ptr(std::runtime_error("injected exchange close failure"));
+  std::exception_ptr aborted;
+  int batches = 0;
+  int ends    = 0;
+  int errors  = 0;
+
+  void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
+  {
+    ++batches;
+  }
+  void on_end(worker_t) override
+  {
+    ++ends;
+    std::rethrow_exception(rejection);
+  }
+  void on_error(std::exception_ptr error) override
+  {
+    ++errors;
+    aborted = error;
+  }
+};
 
 struct exchange_plans {
   duckdb::Connection con         = sirius::test::g_integration_env->make_connection();
@@ -67,6 +106,7 @@ struct exchange_plans {
   std::shared_ptr<sirius::exchange::exchange_service> service =
     std::make_shared<sirius::exchange::exchange_service>(*fabric, send, recv, gpu, nullptr);
   duckdb::vector<duckdb::LogicalType> types{duckdb::LogicalType::INTEGER};
+  std::atomic<bool> execute_returned{false};
 
   plan values(bool empty)
   {
@@ -105,9 +145,12 @@ struct exchange_plans {
   // Each plan has its own execution window. Bound a lost kickoff or completion signal
   // without leaving a background execution accessing the window after test teardown.
   template <typename Check>
-  void run(plan root, Check check)
+  void run(plan root, Check check, std::exception_ptr expected_error = {})
   {
     duckdb::SiriusContext::StandaloneQueryScope window(runtime, context, "exchange_plan_ends");
+    auto completion = runtime.window_completion(window.query_id());
+    REQUIRE(completion);
+    CHECK_FALSE(completion->is_completed());
     {
       sirius::sirius_engine engine(context, window.query_id());
       engine.initialize(std::move(root));
@@ -122,11 +165,24 @@ struct exchange_plans {
               std::make_exception_ptr(std::runtime_error("exchange plan timed out")));
           }
         });
-        engine.execute();
+        execute_returned = false;
+        std::exception_ptr error;
+        try {
+          engine.execute();
+        } catch (...) {
+          if (!expected_error) { throw; }
+          error = std::current_exception();
+        }
+        execute_returned = true;
+        CHECK(error == expected_error);
       }
+      CHECK(completion->is_completed());
+      CHECK(completion->has_error() == static_cast<bool>(expected_error));
+      CHECK(completion->terminal_error() == expected_error);
       check(engine);
     }
-    std::move(window).finish();
+    auto retired = std::move(window).finish();
+    CHECK(retired.failure().has_value() == static_cast<bool>(expected_error));
   }
 
   void publish(plan root, std::size_t expected_tasks)
@@ -137,6 +193,12 @@ struct exchange_plans {
       CHECK(pipeline->is_query_terminal());
       CHECK(pipeline->is_pipeline_finished());
       CHECK(pipeline->get_tasks_completed() == expected_tasks);
+      // A late error cannot replace the outcome already observed by execute().
+      auto completion = runtime.window_completion(engine.query_id());
+      REQUIRE(completion);
+      completion->report_error("late sender failure");
+      CHECK_FALSE(completion->has_error());
+      CHECK_FALSE(completion->terminal_error());
     });
   }
 
@@ -148,15 +210,38 @@ struct exchange_plans {
     prepared->types = types;
     prepared->names.emplace_back("v");
     sirius::sirius_prepared_statement_data statement(std::move(prepared), std::move(input));
-    auto collector =
-      duckdb::make_uniq<sirius::op::sirius_physical_materialized_collector>(statement, context);
+    auto collector       = duckdb::make_uniq<gated_collector>(statement, context);
+    bool outcome_pending = false;
+    bool waiter_blocked  = false;
+    if (paired_tasks) {
+      REQUIRE(statement.sirius_physical_plan->children.size() == 1);
+      collector->before_collect = [&] {
+        auto producer = statement.sirius_physical_plan->children.front()->get_pipeline();
+        if (!producer) { throw std::runtime_error("paired exchange producer has no pipeline"); }
+        auto const id   = producer->get_query_id();
+        auto& lifecycle = runtime.get_query_lifecycle_registry();
+        // Hold this collector task until only its own work lease remains. A producer
+        // can set pipeline_finished before its completion epilogue has run.
+        auto const deadline = std::chrono::steady_clock::now() + 10s;
+        while (!producer->is_pipeline_finished() || lifecycle.activity(id).work != 1) {
+          if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("paired exchange producer did not drain");
+          }
+          std::this_thread::sleep_for(1ms);
+        }
+        auto completion = runtime.window_completion(id);
+        outcome_pending = completion && !completion->is_completed();
+        waiter_blocked  = !execute_returned.load();
+      };
+    }
     std::vector<std::int32_t> rows;
     run(std::move(collector), [&](sirius::sirius_engine& engine) {
       auto& receiver = *statement.sirius_physical_plan;
       REQUIRE(receiver.get_pipeline());
       CHECK(receiver.get_pipeline()->get_tasks_completed() == 1);
       if (paired_tasks.has_value()) {
-        REQUIRE(receiver.children.size() == 1);
+        CHECK(outcome_pending);
+        CHECK(waiter_blocked);
         auto const producer = receiver.children.front()->get_pipeline();
         REQUIRE(producer);
         CHECK_FALSE(producer->is_query_terminal());
@@ -176,6 +261,38 @@ struct exchange_plans {
     return rows;
   }
 };
+
+TEST_CASE_METHOD(exchange_plans,
+                 "a standalone exchange sink propagates a synchronous close failure",
+                 "[integration][exchange][plan_ends]")
+{
+  auto const zero_tasks = GENERATE(true, false);
+  CAPTURE(zero_tasks);
+  // Isolate the upstream stream from the output's query-wide abort.
+  auto const upstream = make_stream_id(1, 1);
+  auto const output   = make_stream_id(2, 1);
+  auto receiver       = std::make_shared<rejecting_receiver>();
+  service->attach(output, receiver);
+  if (zero_tasks) { service->close(upstream, 0); }
+  auto input = zero_tasks ? source(upstream, /*emit_empty_batch=*/false) : values(false);
+  run(
+    sink(output, std::move(input)),
+    [&](sirius::sirius_engine& engine) {
+      auto pipeline = engine.sirius_physical_plan->get_pipeline();
+      REQUIRE(pipeline);
+      CHECK(pipeline->get_tasks_created() == (zero_tasks ? 0 : 1));
+      CHECK(pipeline->get_tasks_completed() == (zero_tasks ? 0 : 1));
+      CHECK_FALSE(pipeline->is_pipeline_finished());
+      CHECK(pipeline->finalize_error() == receiver->rejection);
+    },
+    receiver->rejection);
+  CHECK(receiver->batches == (zero_tasks ? 0 : 1));
+  CHECK(receiver->ends == 1);
+  CHECK(receiver->errors == 1);
+  REQUIRE(receiver->aborted);
+  CHECK_THROWS_WITH(std::rethrow_exception(receiver->aborted),
+                    Catch::Matchers::ContainsSubstring("injected exchange close failure"));
+}
 
 TEST_CASE_METHOD(exchange_plans,
                  "independent exchange plans consume an already closed stream",
