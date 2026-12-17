@@ -132,6 +132,21 @@ def verify_host_input(root, manifest, client=None, source=None):
             raise ValueError(f"Host-pin input differs from S3: {rel}")
 
 
+def check_harness(source, harness, meta):
+    from validation import sha256
+    import duckdb
+
+    if any(
+        sha256(harness / name) != expected
+        for name, expected in meta["harness_sha256"].items()
+    ):
+        raise ValueError("Use the unmodified 26b5caba timing harness")
+    if sha256(source / "test/performance/queries.py") != sha256(harness / "queries.py"):
+        raise ValueError("Engine and timing harness queries differ")
+    if not meta["run"]["duckdb_source_commit"].startswith(duckdb.__git_revision__):
+        raise ValueError("DuckDB Python revision differs from the measured engine")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -198,19 +213,10 @@ def main(argv=None):
     source = args.source_dir.resolve()
     harness = (args.harness_dir or source / "test/tpch_performance").resolve()
     if args.harness_dir:
-        import duckdb
-
-        if any(
-            sha256(harness / name) != expected
-            for name, expected in meta["harness_sha256"].items()
-        ):
-            parser.error("Use the unmodified 26b5caba timing harness")
-        if sha256(source / "test/performance/queries.py") != sha256(
-            harness / "queries.py"
-        ):
-            parser.error("Engine and timing harness queries differ")
-        if not meta["run"]["duckdb_source_commit"].startswith(duckdb.__git_revision__):
-            parser.error("DuckDB Python revision differs from the measured engine")
+        try:
+            check_harness(source, harness, meta)
+        except ValueError as exc:
+            parser.error(str(exc))
     runner.QUERY_TIMEOUT_S = execution.get("query_timeout_s")
     if (
         subprocess.check_output(

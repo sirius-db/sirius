@@ -21,6 +21,19 @@ spec = importlib.util.spec_from_file_location("guide_recipe", GUIDE / "replay.py
 guide = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guide)
 
+PRESET = HERE / "pinned.yaml"
+
+
+def pinned_preset():
+    import yaml
+
+    base = yaml.safe_load(PRESET.read_text())
+    disk = base["sirius"]["memory"].get("disk", {})
+    if not disk.get("downgrade_root_dirs") or not disk.get("capacity_bytes"):
+        raise ValueError("The host-pin ablation requires a local NVMe spill tier")
+    return base
+
+
 STAGES = (
     ("all_off", False, False, False, False, False),
     ("build_probe", True, False, False, False, False),
@@ -104,6 +117,11 @@ def coverage_table(label):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, required=True)
+    parser.add_argument(
+        "--harness-dir",
+        type=Path,
+        help="Use the 13470d33 engine with the 26b5caba test/tpch_performance directory",
+    )
     parser.add_argument("--input", required=True, help="Same-region S3 provenance")
     parser.add_argument("--host-input", type=Path, required=True)
     parser.add_argument("--references", type=Path, required=True)
@@ -127,6 +145,12 @@ def main():
         help="Collect existing workers without repeating them",
     )
     args = parser.parse_args()
+    base = pinned_preset()
+    engine_commit = guide.PIN
+    if args.harness_dir:
+        study = HERE.parent / "device-spill-ablation/results/20261216-main13470d33"
+        meta = json.loads((study / "provenance.json").read_text())
+        engine_commit = meta["run"]["source_commit"]
     stages = selected_stages(
         args.order, args.all_on_uncompressed, args.compressed_pin_only
     )
@@ -134,6 +158,9 @@ def main():
         print(
             json.dumps(
                 dict(
+                    engine_commit=engine_commit,
+                    harness_commit=guide.PIN,
+                    disk=base["sirius"]["memory"]["disk"],
                     order=args.order,
                     all_on_uncompressed=args.all_on_uncompressed,
                     compressed_pin_only=args.compressed_pin_only,
@@ -155,6 +182,7 @@ def main():
     import yaml
     import supervisor as runner
     from checks import ec2_identity, verify_s3
+    from ktls_guard import snapshot
     from collect import (
         events,
         timings,
@@ -166,17 +194,21 @@ def main():
     from validation import validate_answer, sha256
 
     source = args.source_dir.resolve()
+    harness_dir = (args.harness_dir or source / "test/tpch_performance").resolve()
+    if args.harness_dir:
+        guide.check_harness(source, harness_dir, meta)
     assert (
         subprocess.check_output(
             ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
         ).strip()
-        == guide.PIN
+        == engine_commit
     )
     subprocess.run(
         ["git", "-C", str(source), "diff", "--exit-code", "HEAD"], check=True
     )
     identity = ec2_identity()
     assert identity["instanceType"] == "g7e.8xlarge"
+    ktls = snapshot()
     dataset = verify_s3(args.input, identity["region"])
     client = boto3.client("s3", region_name=identity["region"])
     objects, manifest_bytes, manifest = guide.inventory(client, args.input)
@@ -186,6 +218,7 @@ def main():
     save = runner.save
     save(root / "progress.json", dict(phase="verifying local pin input hashes"))
     host = args.host_input.resolve(strict=True)
+    storage = runner.storage_for(PRESET)
     if args.resume:
         prior = json.loads((root / "preflight.json").read_text())
         prior_plan = json.loads((root / "plan.json").read_text())
@@ -195,25 +228,29 @@ def main():
         assert (
             prior["input_hashes_verified"]
             and prior["ec2"]["instanceId"] == identity["instanceId"]
+            and prior["source_commit"] == engine_commit
+            and prior["base_config_sha256"] == sha256(PRESET)
         )
         assert (root / "dataset-manifest.json").read_bytes() == manifest_bytes
         assert json.loads((root / "input-inventory.json").read_text()) == objects
-    guide.verify_host_input(host, manifest)
-    base_path = (
-        GUIDE.parent / "results/guide-ktls-20261123/configs/cpu-budget-pinned.yaml"
-    )
-    base = yaml.safe_load(base_path.read_text())
+    guide.verify_host_input(host, manifest, client, args.input)
     native = source / "build/release/install/lib64/libsirius.so.0.0.0"
-    assert (
-        sha256(native)
-        == "090f552314d37196b6c0509a261a9656034a287e03524531dd7e1af3ccc79236"
+    extension = (
+        source / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
     )
+    if not args.harness_dir:
+        assert (
+            sha256(native)
+            == "090f552314d37196b6c0509a261a9656034a287e03524531dd7e1af3ccc79236"
+        )
     fixed = {
         p: sha256(p)
         for p in [
-            base_path,
+            PRESET,
             native,
-            source / "test/tpch_performance/performance_test.py",
+            extension,
+            harness_dir / "performance_test.py",
+            harness_dir / "queries.py",
         ]
     }
     for query in range(1, 23):
@@ -221,9 +258,7 @@ def main():
         provenance = json.loads((ref / "provenance.json").read_text())
         assert provenance["independent_cpu"]
         assert sha256(ref / "result.txt") == provenance["sha256"]
-        assert provenance["matching_sql_sha256"] == sha256(
-            source / "test/tpch_performance/queries.py"
-        )
+        assert provenance["matching_sql_sha256"] == sha256(harness_dir / "queries.py")
         if query in (3, 18):
             assert (ref / "expanded-ties.txt").is_file()
     plan_dir = source / "src/compression/simpatico_codegen/plans/tpch_sf1000"
@@ -232,7 +267,7 @@ def main():
         "lineitem": "288cd2b875e809bff33cea675eb5a6c676acbb81ffb5198d049b4e08ebcfb555",
         "orders": "eb4b3be1de77fc613f84ebd454897668d8494c5e01e346f9047b3eeb227e8aeb",
     }
-    (root / "base-config.yaml").write_bytes(base_path.read_bytes())
+    (root / "base-config.yaml").write_bytes(PRESET.read_bytes())
     (root / "dataset-manifest.json").write_bytes(manifest_bytes)
     save(root / "input-inventory.json", objects)
     save(
@@ -253,15 +288,19 @@ def main():
     save(
         root / ("resume-preflight.json" if args.resume else "preflight.json"),
         dict(
-            source_commit=guide.PIN,
+            source_commit=engine_commit,
+            harness_commit=guide.PIN,
+            harness_sha256=fixed[harness_dir / "performance_test.py"],
+            ktls=ktls,
             ec2=identity,
             dataset=dataset,
             input_hashes_verified=True,
             manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-            native_sha256=sha256(native),
-            base_config_sha256=sha256(base_path),
+            native_sha256=fixed[native],
+            extension_sha256=fixed[extension],
+            base_config_sha256=fixed[PRESET],
             plans_sha256=plan_hashes,
-            storage=runner.storage_for(base_path),
+            storage=storage,
             runtime_source_sha256={
                 str(p.relative_to(HERE.parent)): sha256(p)
                 for p in [
@@ -280,7 +319,7 @@ def main():
         HERE / "worker.py",
     )
     os.environ["SIRIUS_LOG_LEVEL"] = "info"
-    sys.path.insert(0, str(source / "test/tpch_performance"))
+    sys.path.insert(0, str(harness_dir))
     harness = importlib.import_module("performance_test")
     records, rows = [], []
     for stage in stages:
@@ -309,6 +348,7 @@ def main():
                 list(range(1, 23)),
                 config,
                 allow_pinned_suite=True,
+                harness_dir=harness_dir if args.harness_dir else None,
                 stage_timeout_s=600,
             )
         record["stage"] = stage
@@ -316,6 +356,15 @@ def main():
         save(root / "measurements.json", records)
         worker = Path(record["directory"])
         journal, values = events(worker), timings(worker)
+        if values:
+            assert [
+                e["enable_external_file_cache"]
+                for e in journal
+                if e["event"] == "duckdb_cache_policy"
+            ] == [False]
+            assert [
+                e["harness_sha256"] for e in journal if e["event"] == "worker_start"
+            ] == [fixed[harness_dir / "performance_test.py"]]
         cfg = verify_config(worker, config)
         pins = [e for e in journal if e["event"] == "pin_begin"]
         unpins = [e for e in journal if e["event"] == "unpin_end"]
@@ -387,9 +436,7 @@ def main():
             provenance["independent_cpu"]
             and sha256(ref / "result.txt") == provenance["sha256"]
         )
-        assert provenance["matching_sql_sha256"] == sha256(
-            source / "test/tpch_performance/queries.py"
-        )
+        assert provenance["matching_sql_sha256"] == sha256(harness_dir / "queries.py")
         row["answer"] = validate_answer(
             harness,
             ref / "result.txt",
@@ -433,7 +480,7 @@ def main():
     save(
         root / "summary.json",
         dict(
-            source_commit=guide.PIN,
+            source_commit=engine_commit,
             scale_factor=1000,
             protocol=(
                 "GB300 compressed pinning only"

@@ -57,7 +57,10 @@ best complete CPU-validated sums from SF100 through SF10000, both contributing
 iterations, exact config hashes and retained archive checksums. SF3000 cold is
 362.445844 s; hot sums are 371.765623 / 273.535501 s.
 
-The separate [SF1000 host-pin cumulative ablation](ablation/results/20261123/RESULTS.md)
+The [SF1000 host-pin ablation](ablation/README.md) enables a 900 GiB local NVMe
+spill tier for every stage, including `--compressed-pin-only`. Its
+[dedicated preset](ablation/pinned.yaml) leaves the regular hot and pinned runs
+unchanged. The [November 23 study](ablation/results/20261123/RESULTS.md)
 follows the corrected GB300 study's stage-level process lifecycle. It saves
 complete-stage sums, per-query results, exact configs and the earlier stages'
 host-pin allocation failures; failed stages are not assigned suite sums.

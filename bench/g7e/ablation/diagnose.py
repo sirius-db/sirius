@@ -15,6 +15,7 @@ sys.path.insert(0, str(GUIDE.parents[1] / "common"))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, required=True)
+    parser.add_argument("--harness-dir", type=Path)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--host-input", type=Path, required=True)
     args = parser.parse_args()
@@ -24,7 +25,9 @@ def main():
     from collect import answer, events, gpu_evidence
     from validation import validate_answer
 
-    sys.path.insert(0, str(args.source_dir / "test/tpch_performance"))
+    sys.path.insert(
+        0, str(args.harness_dir or args.source_dir / "test/tpch_performance")
+    )
     harness = importlib.import_module("performance_test")
 
     root = args.run.parent / "diagnostics"
@@ -62,7 +65,14 @@ def main():
         path = directory / "config.yaml"
         path.write_text(yaml.safe_dump(config, sort_keys=False))
         runner.ROOT = directory
-        record = runner.run_worker(1000, "pinned", [query], path, stage_timeout_s=180)
+        record = runner.run_worker(
+            1000,
+            "pinned",
+            [query],
+            path,
+            stage_timeout_s=180,
+            harness_dir=args.harness_dir,
+        )
         records.append(record)
         runner.save(root / "measurements.json", records)
         worker = Path(record["directory"])

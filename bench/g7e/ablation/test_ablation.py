@@ -1,7 +1,13 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
+import sys
 import unittest
+from unittest.mock import patch
+
+import yaml
 
 HERE = Path(__file__).resolve().parent
 
@@ -16,6 +22,66 @@ def read(name):
 
 
 class PinControls(unittest.TestCase):
+    def test_every_stage_adds_nvme_to_the_active_pinned_preset(self):
+        run = read("run")
+        base = run.pinned_preset()
+        regular = yaml.safe_load(
+            (run.GUIDE / "configs/cpu-budget-pinned.yaml").read_text()
+        )
+        disk = {
+            "disk_id": 0,
+            "capacity_bytes": "900Gi",
+            "downgrade_root_dirs": "/mnt/datasets/spill/sf1k-pinned-ablation",
+        }
+        self.assertNotIn("disk", regular["sirius"]["memory"])
+        regular["sirius"]["memory"]["disk"] = disk
+        self.assertEqual(base, regular)
+        for order in run.ORDERS:
+            for stage in run.selected_stages(order):
+                cfg = run.stage_config(base, stage)
+                self.assertEqual(cfg["sirius"]["memory"]["disk"], disk)
+        for flag in ("all_on_uncompressed", "compressed_pin_only"):
+            stage = run.selected_stages("build-first", **{flag: True})[0]
+            cfg = run.stage_config(base, stage)
+            self.assertEqual(cfg["sirius"]["memory"]["disk"], disk)
+
+    def test_refuse_disk_disabled_preset(self):
+        run = read("run")
+        with patch.object(run, "PRESET", run.GUIDE / "configs/cpu-budget-pinned.yaml"):
+            with self.assertRaisesRegex(ValueError, "NVMe"):
+                run.pinned_preset()
+
+    def test_standalone_dry_run_matches_nvme_protocol(self):
+        plan = json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    str(HERE / "run.py"),
+                    "--source-dir",
+                    "/engine",
+                    "--harness-dir",
+                    "/harness",
+                    "--input",
+                    "s3://example/tpch/",
+                    "--host-input",
+                    "/input",
+                    "--references",
+                    "/answers",
+                    "--output",
+                    "/output",
+                    "--compressed-pin-only",
+                    "--dry-run",
+                ],
+                text=True,
+            )
+        )
+        self.assertTrue(plan["engine_commit"].startswith("13470d33"))
+        self.assertTrue(plan["harness_commit"].startswith("26b5caba"))
+        self.assertEqual(plan["disk"]["capacity_bytes"], "900Gi")
+        self.assertEqual(plan["queries"], list(range(1, 23)))
+        self.assertEqual(plan["iterations"], 1)
+        self.assertEqual([s["label"] for s in plan["stages"]], ["compressed_pin_only"])
+
     def test_compressed_first_enables_only_the_requested_next_feature(self):
         run = read("run")
         stages = run.selected_stages("compressed-first")

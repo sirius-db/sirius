@@ -1,7 +1,12 @@
 # G7e SF1000 host-pin cumulative ablation
 
-New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
-runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+Every new G7e host-pinned ablation uses the [NVMe preset](pinned.yaml).
+It adds a 900 GiB disk tier to the active SF1000 LRU preset at 95% GPU usage.
+All stages keep spill compression enabled, including stages with uncompressed
+host pins. The [external file cache policy](../../README.md#external-file-cache-policy)
+keeps DuckDB's external file cache off for Sirius.
+
+## Historical runs
 
 The November 23 [BUILD_PROBE-first results](results/20261123/RESULTS.md) and
 [type-narrowing-first results](results/20261123-type-first/RESULTS.md) preserve
@@ -13,13 +18,14 @@ enables compressed host pins while explicitly disabling the other four switches.
 The [compressed-first cumulative results](results/20261123-compressed-first/RESULTS.md)
 start with compressed pinning and then add the other four features in turn.
 
-This supports the corrected cumulative orders from the
-[GB300 study](../../gb300/ablation/RESULTS.md#corrected-build_probe-first-comparison)
-on the existing G7e guide SF1000 host-pinned benchmark. The engine stays at main
-`26b5caba`; the [saved pinned preset](../results/guide-ktls-20261123/configs/cpu-budget-pinned.yaml)
-and `SET threads=24` remain fixed. GB300 and G7e have different GPUs, host memory,
-and engine revisions; their absolute timings are not a controlled hardware-only
-comparison.
+The November snapshots used `26b5caba` and the [original disk-disabled preset](../results/guide-ktls-20261123/configs/cpu-budget-pinned.yaml).
+They retain their original settings and timings. The current run uses
+`13470d33` with the same `26b5caba` timing harness and `SET threads=24`.
+
+## Stage selection
+
+The cumulative orders follow the
+[GB300 study](../../gb300/ablation/RESULTS.md#corrected-build_probe-first-comparison).
 
 The six stages start with all five features off, then cumulatively enable
 BUILD_PROBE admission, dynamic filtering, type narrowing, compressed host
@@ -64,27 +70,40 @@ grouped ordering without `--profile` or `--mode` overrides, so YAML is not
 rewritten. This stage-level lifecycle is specific to the ablation; the regular
 G7e hot/pinned reproducer still starts a fresh engine for each query pair.
 
-Every pin call explicitly states `compression=false` in stages 0–3. In stages
-4–5, only `lineitem` and `orders` use `compression=true` and the same checked
-Simpatico plans as GB300. All other tables remain uncompressed. SQL and native
-pin evidence are saved. The global pin-compression setting stays false to
-prevent accidental automatic compression.
+When compressed pinning is off, every pin call explicitly sets
+`compression=false`. When it is on, only `lineitem` and `orders` use
+`compression=true` with the checked Simpatico plans. The global pin-compression
+setting stays false. The runner records SQL and native pin evidence.
 
-The native engine cannot pin S3 inputs at this revision, so pin setup uses
-byte-identical SF1000 files previously staged from the same-region London S3
-bucket onto local NVMe. Before timing, the runner verifies the live bucket
-region, manifest/inventory, and every staged file SHA256. Host-pinned queries
-then read resident data. Any enabled spill path must resolve to local NVMe;
-the exact guide preset leaves disk spilling disabled. No EBS fallback is added.
+## Run the compressed-pinning-only case
+
+Stage a byte-identical SF1000 mirror from the instance's own S3 region on
+local NVMe. Load kTLS and prepare a writable spill directory on the instance
+store. Leave at least 900 GiB free **after** staging. The runner checks the
+spill mount, backing device model and free space before timing. It rejects
+EBS. It also verifies the bucket region, object inventory and every staged
+file's SHA256, reading the S3 object when the manifest only lists file sizes.
+Queries run against pinned host data.
+
+Use a built `13470d33` engine and a complete `26b5caba` timing harness directory.
+Run from the benchmark checkout with the engine's Pixi environment.
 
 ```bash
-pixi run --locked python bench/g7e/ablation/run.py \
-  --source-dir /path/to/built-sirius-26b5caba \
+mkdir -p /mnt/datasets/spill/sf1k-pinned-ablation
+ENGINE=/path/to/built-sirius-13470d33
+pixi run --locked --manifest-path "$ENGINE/pixi.toml" python "$PWD/bench/g7e/ablation/run.py" \
+  --source-dir "$ENGINE" \
+  --harness-dir /path/to/sirius-26b5caba/test/tpch_performance \
+  --compressed-pin-only \
   --input s3://same-region-bucket/datasets/tpch_sf1000_regenerated/ \
   --host-input /mnt/datasets/pinned-inputs/sf1000 \
   --references /path/to/independent-cpu-answers \
   --output /path/to/new-ablation-output
 ```
+
+Replace `--compressed-pin-only` with `--order compressed-first` to run all
+five cumulative stages. Omitting `--harness-dir` selects the older `26b5caba`
+engine with its own harness and the same active NVMe preset.
 
 `--dry-run` prints the selected protocol without AWS or GPU access. Real runs
 belong in detached tmux. Each stage has the GB300 study's 600-second wall limit,
@@ -94,10 +113,8 @@ Independent CPU checks follow all timed stages; Q3/Q18 permit legal LIMIT ties.
 The output includes exact source/effective YAMLs, session SQL, pin audits,
 events, answers, full native logs, Quent profiles, per-query CSV and stage sums.
 
-After an interrupted collection, `--resume` reuses every ended worker, including
-failed ones, rather than repeating timings. It checks the original verified
-dataset manifest and inventory, rechecks local data hashes, and verifies retained
-stage configs first. An
-existing live or unfinished worker is not silently restarted. Separate untimed
-path checks use `diagnose.py --source-dir <engine> --run <output>
---host-input <local-data>`; their timings never enter the stage sums.
+After an interruption, `--resume` reuses every ended worker, including failed
+ones. It checks the engine commit, preset hash, dataset manifest, inventory,
+local input hashes and retained stage configs. Use a new output directory
+when changing settings. For cumulative runs, `diagnose.py` runs separate
+untimed checks of the join and decode paths.

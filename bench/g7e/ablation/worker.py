@@ -37,7 +37,12 @@ def main():
     stage = next(p for p in config.parents if (p / "stage-spec.json").is_file())
     spec = json.loads((stage / "stage-spec.json").read_text())
     compressed = spec["compressed_pin"]
-    sys.path.insert(0, str(engine / "test/tpch_performance"))
+    harness_dir = (
+        sys.argv[sys.argv.index("--harness-dir") + 1]
+        if "--harness-dir" in sys.argv
+        else str(engine / "test/tpch_performance")
+    )
+    sys.path.insert(0, harness_dir)
     harness = importlib.import_module("performance_test")
     original_pin = harness.emit_pin
     harness.emit_pin = lambda *a, **kw: pin_policy(original_pin(*a, **kw), compressed)
