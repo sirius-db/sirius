@@ -23,6 +23,7 @@
 #include "scan_manager/native_reader_executor.hpp"
 #include "scan_manager/preparation_coordinator.hpp"
 #include "scan_manager/preparation_fixture.hpp"
+#include "sirius/exception.hpp"
 #include "utils/host_allocation_fault.hpp"
 
 #include <algorithm>
@@ -583,7 +584,7 @@ TEST_CASE("Cancellation racing with a deadline never publishes after recognition
       f.coordinator.request_stop(stop_reason::user_cancel);
     }
     REQUIRE(done.wait_for(1s) == std::future_status::ready);
-    CHECK_THROWS_AS(done.get(), duckdb::InterruptException);
+    CHECK_THROWS_AS(done.get(), sirius::query_interrupted);
     auto count = out->count();
     h->release();
     f.finish();
@@ -688,7 +689,7 @@ TEST_CASE("Cancellation or startup failure before run drains without starting jo
   c.drain();
   REQUIRE(done.wait_for(100ms) == std::future_status::ready);
   if (cancelled)
-    CHECK_THROWS_AS(done.get(), duckdb::InterruptException);
+    CHECK_THROWS_AS(done.get(), sirius::query_interrupted);
   else
     CHECK_THROWS_WITH(done.get(), "consumer startup injected");
   CHECK(c.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
@@ -976,7 +977,7 @@ TEST_CASE("Physical external users delay quiescence after success or cancellatio
   {
     f.coordinator.request_stop(stop_reason::user_cancel);
     REQUIRE(done.wait_for(1s) == std::future_status::ready);
-    CHECK_THROWS_AS(done.get(), duckdb::InterruptException);
+    CHECK_THROWS_AS(done.get(), sirius::query_interrupted);
   }
   CHECK(f.coordinator.snapshot().phase != preparation_coordinator::lifecycle::quiescent);
   CHECK_FALSE(f.coordinator.external_use());
@@ -1138,7 +1139,7 @@ TEST_CASE("Observed interruption stops claims and publication while owned work d
     if (interruption == point::constructing_input) blocked->release();
   }
   REQUIRE(done.wait_for(1s) == std::future_status::ready);
-  CHECK_THROWS_AS(done.get(), duckdb::InterruptException);
+  CHECK_THROWS_AS(done.get(), sirius::query_interrupted);
   CHECK_FALSE(f.coordinator.admit_unit({92, 2}, {}));
   CHECK_FALSE(f.coordinator.external_use());
   CHECK(claims == 1);
@@ -3037,8 +3038,8 @@ TEST_CASE("Reader stop intent distinguishes cancellation failure and normal comp
 {
   using domain   = preparation_coordinator::execution_domain;
   auto execution = GENERATE(domain::metadata_worker, domain::query_owner, domain::native_reader);
-  // User cancellation, reported failure, explicit EOS, GPU/LIMIT, predicate, cleanup intent.
-  auto trigger = GENERATE(0, 1, 2, 3, 4, 5);
+  // Explicit stop, failure, EOS, GPU/LIMIT, predicate, cleanup, core/legacy interrupts.
+  auto trigger = GENERATE(0, 1, 2, 3, 4, 5, 6, 7);
   native_reader_executor native(1, 1);
   fixture f(1, 1, 1ms, std::nullopt, &native);
   auto out      = std::make_shared<sink>();
@@ -3084,14 +3085,18 @@ TEST_CASE("Reader stop intent distinguishes cancellation failure and normal comp
       f.coordinator.wake_for_testing();
       break;
     case 5: f.coordinator.request_stop(stop_reason::failure_induced); break;
+    case 6: f.completion.report_error(std::make_exception_ptr(sirius::query_interrupted{})); break;
+    case 7: f.completion.report_error(std::make_exception_ptr(duckdb::InterruptException{})); break;
   }
   REQUIRE(notification.wait_for(1s) == std::future_status::ready);
   auto [reason, terminal_ready] = notification.get();
-  auto expected                 = trigger == 0 || trigger == 4   ? stop_reason::user_cancel
+  auto expected                 = trigger == 0 || trigger == 4 || trigger == 6 || trigger == 7
+                                    ? stop_reason::user_cancel
                                   : trigger == 1 || trigger == 5 ? stop_reason::failure_induced
                                                                  : stop_reason::normal_eos;
   CHECK(reason == expected);
-  CHECK(terminal_ready == (trigger == 0 || trigger == 1 || trigger == 4));
+  CHECK(terminal_ready ==
+        (trigger == 0 || trigger == 1 || trigger == 4 || trigger == 6 || trigger == 7));
   CHECK(token.stop_requested());
   CHECK(token.reason() == expected);
   // A child query clearing its own interrupt flag cannot clear the attempt's intent.
@@ -3105,8 +3110,10 @@ TEST_CASE("Reader stop intent distinguishes cancellation failure and normal comp
   f.finish();
   CHECK(out->count() == 0);
   CHECK(out->close_calls == 1);
-  if (trigger == 0 || trigger == 4)
+  if (trigger == 7)
     CHECK_THROWS_AS(terminal.get(), duckdb::InterruptException);
+  else if (trigger == 0 || trigger == 4 || trigger == 6)
+    CHECK_THROWS_AS(terminal.get(), sirius::query_interrupted);
   else if (trigger == 1 || trigger == 5)
     CHECK_THROWS_WITH(terminal.get(), "original execution failure");
   else {
@@ -3964,7 +3971,7 @@ TEST_CASE("async coalescer failure after EOS survives retirement",
   held->release();
   REQUIRE(done.wait_for(1s) == std::future_status::ready);
   if (earlier == 1)
-    CHECK_THROWS_AS(done.get(), duckdb::InterruptException);
+    CHECK_THROWS_AS(done.get(), sirius::query_interrupted);
   else
     CHECK_THROWS_WITH(done.get(),
                       earlier == 2 ? "earlier query failure" : "late range preparation failure");

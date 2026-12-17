@@ -6,6 +6,7 @@
  */
 
 #include <catch.hpp>
+#include <data/spill_io_stats.hpp>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/duck_table_entry.hpp>
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
@@ -330,10 +331,15 @@ TEST_CASE(kUnavailableChildCase, "[.][scan][native][checkpoint][integration]")
           *context, *fixture.con->context, "cleanup_failure");
         context->get_scan_manager().acquire_checkpoint_key(window.query_id(),
                                                            table.GetStorage().GetAttached());
+        // Even a failed window must drain process-wide spill counters with INFO disabled.
+        sirius::test::scoped_recording_log_sink logs("warn");
+        auto& stats = sirius::spill::io_stats::get();
+        stats.record_store(cucascade::memory::Tier::HOST, 1024, 1024, false);
         CHECK_THROWS_WITH(
           std::move(window).finish(),
           Catch::Matchers::ContainsSubstring("injected checkpoint cleanup failure"));
         CHECK(context->admission_counts().active_queries == 0);
+        CHECK(stats.snapshot() == sirius::spill::io_totals{});
       }
       CHECK(context->get_scan_manager().checkpoint_key_count() == 1);
     } else {

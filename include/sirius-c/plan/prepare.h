@@ -149,7 +149,20 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare_with(const sirius_context* co
 SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan* prepared)
   SIRIUS_C_NOEXCEPT;
 
-/** Consume *prepared, lower the plan synchronously and dispatch execution.
+/** Build the operators synchronously and dispatch the query to a worker thread.
+ *
+ * Start returns SIRIUS_INVALID_ARGUMENT for a missing required argument and leaves
+ * the plan intact. It returns SIRIUS_ALLOCATION_FAILURE if memory runs out and
+ * SIRIUS_INTERNAL_ERROR for other failures building or dispatching the query.
+ *
+ * @code{.c}
+ * sirius_execution *execution = NULL;
+ * sirius_status status = sirius_prepared_plan_start(&prepared, &execution, out_reader, NULL);
+ * if (status == SIRIUS_SUCCESS) {
+ *   sirius_execution_report report;
+ *   status = sirius_execution_wait(&execution, &report, NULL);
+ * }
+ * @endcode
  *
  * prepared, *prepared, out_execution and out_reader are required. After argument validation,
  * *prepared becomes NULL even if lowering or dispatch fails. On success *out_execution

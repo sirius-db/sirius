@@ -205,7 +205,7 @@ TEST_CASE("a sender's own batch numbers reach the receiver, and its end still co
           }
           g->changed.notify_all();
         },
-        [g](stream_id, worker_t from) {
+        [g](stream_id, worker_t from, sirius::exchange::input_estimate) {
           std::lock_guard lock{g->mutex};
           g->ended.insert(from);
           g->changed.notify_all();
@@ -854,11 +854,22 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
                                  credit_message{{1, 2, 3}},
                                  credit_message{},
                                  end_message{7, 12},
+                                 end_message{7, 12, {{9, 1ULL << 34}, {13, 17}}},
+                                 end_message{7, 12, {{9, 1ULL << 34}, {}, 0}},
+                                 end_message{7, 12, {{9, 1ULL << 34}, {}, (1ULL << 33) + 1}},
                                  error_message{"out of memory"},
                                  abort_message{3, "worker 1: out of memory"}};
   for (auto const& m : all) {
     CHECK(decode(encode(m)) == m);
   }
+  // An estimate says which of the three it is: all of the input, a projection of which the
+  // sender had read some rows, or the rows read with the planner's estimate for every worker.
+  CHECK(input_estimate{{9, 1}}.source() == input_source::measured);
+  CHECK(input_estimate{{9, 1}, {}, 0}.source() == input_source::projected);
+  CHECK(input_estimate{{9, 1}, {13, 17}}.source() == input_source::planner);
+  CHECK_FALSE(input_estimate{{9, 1}}.still_reading());
+  CHECK(input_estimate{{9, 1}, {}, 0}.still_reading());
+  CHECK(input_estimate{{9, 1}, {13, 17}}.still_reading());
   CHECK_THROWS_AS(decode(""), sirius::invalid_input_exception);
   CHECK_THROWS_AS(decode(std::string(1, '\x09')), sirius::invalid_input_exception);
   auto truncated = encode(end_message{1, 2});
@@ -880,9 +891,19 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
   auto credit = encode(credit_message{{1, 2, 3}});
   credit.pop_back();
   CHECK_THROWS_AS(decode(credit), sirius::invalid_input_exception);
+  auto sized_end = encode(end_message{7, 12, {{15, 3}, {}}});
+  sized_end.resize(encode(end_message{7, 12}).size());
+  CHECK_THROWS_AS(decode(sized_end), sirius::invalid_input_exception);
   auto ended = encode(end_message{7, 12});
   ended.push_back('\0');
   CHECK_THROWS_AS(decode(ended), sirius::invalid_input_exception);
+  // An end with an estimate closes with a byte that says whether observed rows follow: 1
+  // without the rows, and a value that is neither 0 nor 1.
+  auto promised   = encode(end_message{7, 12, {{15, 3}, {}}});
+  promised.back() = '\x01';
+  CHECK_THROWS_AS(decode(promised), sirius::invalid_input_exception);
+  promised.back() = '\x02';
+  CHECK_THROWS_AS(decode(promised), sirius::invalid_input_exception);
   // The kind and 7 of the query's 8 bytes.
   auto const aborted = encode(abort_message{3, ""}).substr(0, 8);
   CHECK_THROWS_AS(decode(aborted), sirius::invalid_input_exception);
