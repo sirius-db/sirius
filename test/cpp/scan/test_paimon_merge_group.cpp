@@ -18,20 +18,26 @@ TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_
   SECTION("no key order") { p.files[0].min_key.reset(); }
   SECTION("inverted bounds") { p.files[0].min_key = 5; }
   SECTION("duplicate identity") { p.files[3].path = "b"; }
+  SECTION("singleton with distinct endpoints") { p.files[2].max_key = 2; }
+  SECTION("too many distinct keys for the interval") { p.files[0].row_count = 4; }
   SECTION("missing rows") { p.files[3].row_count = 0; }
   SECTION("empty run") { runs[0].clear(); }
   SECTION("empty group") { runs.clear(); }
-  SECTION("same key split across groups") { p.files[4].min_key = 4; }
+  SECTION("disjoint groups out of order") { std::swap(p.groups[0], p.groups[1]); }
+  SECTION("same key split across groups") { p.files[4].min_key = p.files[4].max_key = 4; }
   SECTION("file order") { runs[0] = {3, 1}; }
-  SECTION("equal adjacent bounds within a run") { p.files[3].min_key = 2; }
+  SECTION("equal adjacent bounds within a run") { p.files[3].min_key = p.files[3].max_key = 2; }
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);
 }
 
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")
 {
   // Two runs, three files. Each decoded run may have several batches.
-  merge_layout p{{{"a", 1048576, 1, 2}, {"b", 1048576, 3, 4}, {"c", 2097152, 1, 4}},
-                 {{{{0, 1}, {2}}}}};
+  merge_layout p{
+    {{"a", 1048576, 1, 1048576},
+     {"b", 1048576, 1048577, 2097152},
+     {"c", 2097152, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()}},
+    {{{{0, 1}, {2}}}}};
   // Per row: two copies of (3 x int64 + int8) and winners (2 x int64 + int8),
   // with 11 validity bits. Four scalars each have data and validity storage.
   REQUIRE(deduplicate_workspace(p, 2) == 4194304ULL * 67 + 11 * 524288 + 2048);

@@ -9,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 namespace sirius::op::scan::paimon_parquet {
@@ -42,12 +41,16 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
     if (f.path.empty() || !paths.insert(f.path).second || f.row_count <= 0 || !f.min_key ||
         !f.max_key || *f.min_key > *f.max_key)
       throw std::invalid_argument("Invalid Paimon merge file");
+    // Strict keys must fit the inclusive interval, including at signed extrema.
+    auto span = uint64_t(*f.max_key) - uint64_t(*f.min_key);
+    if ((f.row_count == 1 && span != 0) || span < uint64_t(f.row_count - 1))
+      throw std::invalid_argument("Impossible Paimon key bounds");
     if (f.row_count > remaining) throw std::length_error("Paimon merge row limit");
     remaining -= f.row_count;
   }
 
   std::vector<bool> seen(files.size());
-  std::vector<std::pair<int64_t, int64_t>> ranges;
+  std::optional<int64_t> previous_group_end;
   for (auto const& group : plan.groups) {
     if (group.runs.empty()) throw std::invalid_argument("Empty Paimon merge group");
     if (group.runs.size() > max_runs) throw std::length_error("Paimon merge run limit");
@@ -68,14 +71,14 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
         hi       = std::max(hi, *f.max_key);
       }
     }
-    ranges.emplace_back(lo, hi);
+    // Outputs are concatenated in descriptor order. Sorting the bounds here
+    // would conceal a reversed group and produce an unordered result.
+    if (previous_group_end && lo <= *previous_group_end)
+      throw std::invalid_argument("Overlapping or reversed Paimon groups");
+    previous_group_end = hi;
   }
   if (std::find(seen.begin(), seen.end(), false) != seen.end())
     throw std::invalid_argument("Missing Paimon merge input");
-  std::sort(ranges.begin(), ranges.end());
-  for (std::size_t i = 1; i < ranges.size(); ++i)
-    if (ranges[i - 1].second >= ranges[i].first)
-      throw std::invalid_argument("Overlapping Paimon groups");
 }
 
 // Additional device columns beyond the retained decoder grant. Preflight

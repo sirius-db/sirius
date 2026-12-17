@@ -8,7 +8,6 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
 #include <cudf/stream_compaction.hpp>
-#include <cudf/version_config.hpp>
 
 #include <stdexcept>
 #include <system_error>
@@ -41,11 +40,7 @@ std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
   if (deduplicate_workspace(plan, max_runs) > workspace_bytes)
     throw std::length_error("Paimon MERGE workspace limit");
   require(files.size() == plan.files.size(), "Paimon MERGE file count");
-#if CUDF_VERSION_LT(26, 12, 0)
-  auto resources = mr;
-#else
   cudf::memory_resources resources{mr, mr};
-#endif
   auto pred = [&](cv lhs, auto const& rhs, op operation) {
     return cudf::binary_operation(
       lhs, rhs, operation, cudf::data_type{cudf::type_id::BOOL8}, stream, resources);

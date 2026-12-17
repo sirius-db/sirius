@@ -7,6 +7,7 @@
 #include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/error.hpp>
+#include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
@@ -108,14 +109,22 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
                                           {"c", {pieces[3]}},
                                           {"d", {pieces[4]}},
                                           {"e", {pieces[5]}}};
-    return deduplicate(p,
-                       files,
-                       3,
-                       budget,
-                       stream,
-                       mr,
-                       sirius::scan_manager::preparation_stop_token{stop.get_token()},
-                       &stats);
+    try {
+      auto result = deduplicate(p,
+                                files,
+                                3,
+                                budget,
+                                stream,
+                                mr,
+                                sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                                &stats);
+      REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+      return result;
+    } catch (...) {
+      if (cudaStreamSynchronize(stream.get()) != cudaSuccess)
+        throw std::runtime_error("failed to drain MERGE stream");
+      throw;
+    }
   };
   SECTION("all kinds with obsolete hit and negative winner")
   {
@@ -219,6 +228,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   SECTION("partial file")
   {
     p.files[0].row_count++;
+    p.files[0].max_key = 4;
     REQUIRE_THROWS_WITH(run(), "Paimon MERGE incomplete file");
   }
   SECTION("all deleted")
@@ -227,7 +237,34 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
       row.kind = 3;
     REQUIRE(run()->num_rows() == 0);
   }
-  SECTION("cancel")
+  SECTION("stop requested from the device allocator")
+  {
+    struct context {
+      rmm::device_async_resource_ref upstream;
+      std::stop_source& source;
+    } state{mr, stop};
+    rmm::mr::callback_memory_resource interrupt{
+      [](::cuda::stream_ref s, std::size_t n, std::size_t align, void* arg) -> void* {
+        auto& c = *static_cast<context*>(arg);
+        auto p  = c.upstream.allocate(s, n, align);
+        c.source.request_stop();
+        return p;
+      },
+      [](::cuda::stream_ref s, void* p, std::size_t n, std::size_t align, void* arg) {
+        static_cast<context*>(arg)->upstream.deallocate(s, p, n, align);
+      },
+      &state,
+      &state};
+    mr = rmm::device_async_resource_ref{interrupt};
+    REQUIRE_THROWS_AS(run(), std::system_error);
+    REQUIRE(stop.stop_requested());
+    REQUIRE(stats.runs == 99);
+    REQUIRE(tracker.get_bytes_counter().value == 0);
+    stop = std::stop_source{};
+    mr   = state.upstream;
+    REQUIRE(run()->num_rows() == 3);
+  }
+  SECTION("cancel before admission")
   {
     stop.request_stop();
     REQUIRE_THROWS_AS(run(), std::system_error);
