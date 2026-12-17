@@ -6,6 +6,12 @@ runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-fi
 The measured [results](RESULTS.md), exact totals, and per-query timings are
 saved alongside this runner.
 
+The [December 17 rerun](RESULTS_MAIN13470.md) repeats the compressed-pinning-first
+order on Sirius main `13470d33`, with the external DuckDB file cache off. Its
+[reproduction wrapper](reproduce_main13470.sh) checks the exact source and
+extension build, then runs all six stages and three untimed path diagnostics.
+Set `RUNTIME_ROOT` to the matching built checkout and `PIXI_BIN` if needed.
+
 This experiment uses the [GB300 pin config](../configs/pinned.yaml), the
 SF1000 Parquet dataset, one GPU in CDMM driver mode, and all 22 TPC-H queries.
 Each stage runs in a fresh process with per-query host pinning, `--profile hot`,

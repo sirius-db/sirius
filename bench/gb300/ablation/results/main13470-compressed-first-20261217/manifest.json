@@ -1,0 +1,95 @@
+{
+  "cpu_fallback": false,
+  "dataset": "/mnt/datasets/tpch_parquet_sf1000",
+  "date_utc": "2026-12-17",
+  "diagnostics": {
+    "build_probe": {
+      "exit_code": 0,
+      "path_log_count": 2
+    },
+    "dynamic_filter": {
+      "exit_code": 0,
+      "path_log_count": 2
+    },
+    "fused_decode": {
+      "exit_code": 0,
+      "path_log_count": 32
+    }
+  },
+  "duckdb_external_file_cache": false,
+  "engine_source_commit": "13470d33b90ec4f23063854fa9dd5f47139c513c",
+  "extension_sha256": "8da24f5aab2a5b7102e5db66a61eaf065d7e02b69744421211e42dd7de667e1f",
+  "gb300_pin_config_sha256": "b671547162bcdda552607662901c0cfdebf7f71c6a6bee5be0fe91b9d20fa191",
+  "iterations_per_query": 1,
+  "machine": "NVIDIA GB300; one GPU; CDMM driver mode; performance CPU governor",
+  "optimization_order": [
+    "compressed pinning",
+    "type narrowing",
+    "BUILD_PROBE admission",
+    "dynamic filters",
+    "fused filtering during decode"
+  ],
+  "pin_scope": "per-query",
+  "pin_tier": "host",
+  "profile": "hot",
+  "queries": "Q1-Q22",
+  "raw_output_directory_on_machine": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-main13470-host-pin-ablation-20261217",
+  "runner_base_commit": "653e99a643fc2a07a4a1d78648cf28650fa768e9",
+  "runtime_excludes": "pin and unpin",
+  "simpatico_plan_sha256": {
+    "lineitem": "288cd2b875e809bff33cea675eb5a6c676acbb81ffb5198d049b4e08ebcfb555",
+    "orders": "eb4b3be1de77fc613f84ebd454897668d8494c5e01e346f9047b3eeb227e8aeb"
+  },
+  "stage_audit": {
+    "stage21-all_off": {
+      "compressed_chunks": 0,
+      "exit_code": 0,
+      "explicit_compression_true_calls": 0,
+      "gpu_plan_replacements": 22,
+      "results_match_baseline_ignoring_tie_order": true
+    },
+    "stage22-compressed_pin": {
+      "compressed_chunks": 611,
+      "exit_code": 0,
+      "explicit_compression_true_calls": 29,
+      "gpu_plan_replacements": 22,
+      "results_match_baseline_ignoring_tie_order": true
+    },
+    "stage23-type_narrow": {
+      "compressed_chunks": 611,
+      "exit_code": 0,
+      "explicit_compression_true_calls": 29,
+      "gpu_plan_replacements": 22,
+      "results_match_baseline_ignoring_tie_order": true
+    },
+    "stage24-build_probe": {
+      "compressed_chunks": 611,
+      "exit_code": 0,
+      "explicit_compression_true_calls": 29,
+      "gpu_plan_replacements": 22,
+      "results_match_baseline_ignoring_tie_order": true
+    },
+    "stage25-dynamic_filter": {
+      "compressed_chunks": 611,
+      "exit_code": 0,
+      "explicit_compression_true_calls": 29,
+      "gpu_plan_replacements": 22,
+      "results_match_baseline_ignoring_tie_order": true
+    },
+    "stage26-fused_decode": {
+      "compressed_chunks": 611,
+      "exit_code": 0,
+      "explicit_compression_true_calls": 29,
+      "gpu_plan_replacements": 22,
+      "results_match_baseline_ignoring_tie_order": true
+    }
+  },
+  "stage_config_sha256": {
+    "stage21-all_off": "9f4a961d29832b71fdf60e8f29710b8bc4b4db70bc66562a80900b9b24fcf933",
+    "stage22-compressed_pin": "9f4a961d29832b71fdf60e8f29710b8bc4b4db70bc66562a80900b9b24fcf933",
+    "stage23-type_narrow": "ba986cd484b365d00c772a95e198d757be901fb78098701dc9b4c8d2e9d027bd",
+    "stage24-build_probe": "48d987a1a8aa9d82af4f7ae281e7b69e0a9903f5179fc2004699a1da168d8c93",
+    "stage25-dynamic_filter": "d8af34a2a53dd5796d21d9ab4dbed8a02d64ffc1969013946ab4d55393a48e61",
+    "stage26-fused_decode": "0d41a992a6348e6442e34a351a55c6c373fe0ce189e19e6177823af677820e0e"
+  }
+}

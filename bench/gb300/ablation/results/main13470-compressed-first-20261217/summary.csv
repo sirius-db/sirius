@@ -1,0 +1,7 @@
+stage,optimization_added,status,query_total_s,change_from_previous_s,change_from_previous_pct
+21,all_off,success,21.483802,,
+22,compressed_pin,success,11.639828,-9.843974,-45.820
+23,type_narrow,success,10.799707,-0.840121,-7.218
+24,build_probe,success,9.673647,-1.126060,-10.427
+25,dynamic_filter,success,8.189191,-1.484456,-15.345
+26,fused_decode,success,6.702971,-1.486220,-18.149

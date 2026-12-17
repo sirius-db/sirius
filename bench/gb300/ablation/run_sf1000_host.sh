@@ -3,6 +3,10 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+runtime_root="${RUNTIME_ROOT:-$repo}"
+runtime_root="$(cd "$runtime_root" && pwd)"
+harness="$repo/test/tpch_performance/performance_test.py"
+extension="$runtime_root/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
 dry_run=false
 comparison=false
 all_on_comparison=false
@@ -34,6 +38,10 @@ if [[ ! -d "$dataset" || ! -f "$config" ]]; then
   echo "SF1000 dataset or GB300 pin config missing" >&2
   exit 1
 fi
+if [[ "$dry_run" == false && ! -f "$extension" ]]; then
+  echo "Built Sirius extension missing: $extension" >&2
+  exit 1
+fi
 mode="$(awk -F '"' '/^CoherentGPUMemoryMode:/ {print $2}' /proc/driver/nvidia/params 2>/dev/null || true)"
 if [[ "$mode" != driver ]]; then
   echo "GB300 CDMM driver mode is required; found ${mode:-unknown}" >&2
@@ -62,12 +70,16 @@ if [[ "$dry_run" == false ]]; then
 fi
 
 unset SIRIUS_CONFIG_FILE SIRIUS_PRE_SQL SIRIUS_DISABLE
-cd "$repo"
-echo "Source: $(git rev-parse HEAD)"
+export SIRIUS_BUILD_PATH="$runtime_root/sirius-duckdb/build/release"
+cd "$runtime_root"
+echo "Source: $(git -C "$runtime_root" rev-parse HEAD)"
+echo "Runner: $(git -C "$repo" rev-parse HEAD)"
 echo "Dataset: $dataset"
 echo "Config: $config"
 echo "CDMM: $mode"
-echo "Extension SHA-256: $(sha256sum "$repo/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension" | cut -d ' ' -f 1)"
+if [[ -f "$extension" ]]; then
+  echo "Extension SHA-256: $(sha256sum "$extension" | cut -d ' ' -f 1)"
+fi
 echo "Output: $output"
 
 failed=0
@@ -118,7 +130,7 @@ for stage in "${stages[@]}"; do
   # An explicit per-table compression=true overrides the session's false
   # setting, so the allowlist must be empty for every uncompressed stage.
   export SIRIUS_PIN_COMPRESSION_TABLES="$stage_compression_tables"
-  command=("$pixi" run --locked python test/tpch_performance/performance_test.py
+  command=("$pixi" run --locked python "$harness"
     --input "$dataset" --scale-factor 1000 --engine gpu --profile hot
     --iterations 1 --queries 1-22 --config "$stage_dir/config.yaml" --pin host
     "$pin_option" --output "$stage_dir" --name "sf1000_host_ablation_stage${stage}")

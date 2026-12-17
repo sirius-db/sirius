@@ -23,6 +23,9 @@ else
   exit 2
 fi
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+runtime_root="${RUNTIME_ROOT:-$repo}"
+runtime_root="$(cd "$runtime_root" && pwd)"
+harness="$repo/test/tpch_performance/performance_test.py"
 output="$(cd "$output_arg" && pwd)"
 dataset="${DATASET_ROOT:-/mnt/datasets}/tpch_parquet_sf1000"
 if [[ -n "${PIXI_BIN:-}" ]]; then
@@ -37,7 +40,8 @@ fi
 mkdir -p "$output/diagnostics"
 export SIRIUS_PRE_SQL='SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;'
 export SIRIUS_LOG_LEVEL=debug
-cd "$repo"
+export SIRIUS_BUILD_PATH="$runtime_root/sirius-duckdb/build/release"
+cd "$runtime_root"
 
 for spec in "${specs[@]}"; do
   IFS=: read -r label stage query <<< "$spec"
@@ -62,7 +66,7 @@ for spec in "${specs[@]}"; do
   echo "Checking $label with Q$query"
   set +e
   timeout --signal=TERM --kill-after=30s 180s "$pixi" run --locked python \
-    test/tpch_performance/performance_test.py \
+    "$harness" \
     --input "$dataset" --scale-factor 1000 --engine gpu --profile hot \
     --iterations 1 --queries "$query" --config "$case_dir/config.yaml" \
     --pin host "$pin_option" --output "$case_dir" \
