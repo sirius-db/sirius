@@ -300,6 +300,7 @@ set(EXTENSION_SOURCES
     src/op/merge/gpu_merge_impl.cpp
     src/op/order/gpu_order_impl.cpp
     src/op/partition/gpu_partition_impl.cpp
+    src/op/partition/partition_execution_mode.cpp
     src/op/result/host_table_chunk_reader.cpp
     src/op/scan/cached_ranges.cpp
     src/op/scan/duckdb_insert_delta.cpp
@@ -701,6 +702,7 @@ set(TEST_SOURCES
     test/cpp/operator/aggregate/test_physical_grouped_aggregate_merge.cpp
     test/cpp/operator/test_crc32_partition_hash.cpp
     test/cpp/operator/test_gpu_partition_impl.cpp
+    test/cpp/operator/test_partition_execution_mode.cpp
     test/cpp/operator/test_host_table_chunk_reader.cpp
     test/cpp/operator/test_physical_concat.cpp
     test/cpp/operator/test_physical_sort_sample.cpp
