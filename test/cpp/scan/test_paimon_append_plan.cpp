@@ -1,15 +1,19 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
 #include "op/scan/paimon/paimon_append_plan.hpp"
+#include "op/scan/paimon/paimon_query_budget.hpp"
+#include "scan_manager/preparation_test_support.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
 #include <dlfcn.h>
 #include <paimon/fs/file_system_factory.h>
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stop_token>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -263,6 +267,114 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
   reject();
   schema.replace(schema.find("amount"), 6, "id");
   reject();
+}
+
+TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
+          "[paimon_append_plan]")
+{
+  constexpr uint64_t pool = 8 << 20;
+  using budget            = paimon_query_budget;
+  std::vector<budget::scan_limit> limits{{pool, 6, 8}, {pool, 6, 8}};
+  refuses(paimon_refusal::limit, [&] { budget(2 * pool + 11, 16, limits); });
+  refuses(paimon_refusal::limit, [&] { budget(2 * pool + 12, 15, limits); });
+  refuses(paimon_refusal::limit, [&] { budget(UINT64_MAX, 16, {{UINT64_MAX, 1, 1}}); });
+
+  budget query(2 * pool + 16, 20, limits);
+  REQUIRE(query.host_request(0) == pool + 10);
+  REQUIRE(query.host_request(1) == pool + 6);
+  namespace sm = sirius::scan_manager;
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = 2 * pool + 16;
+  auto gate            = std::make_shared<sm::preparation_gate>();
+  planner a, b;
+  a.env.reserve_pool = [query](uint64_t n) { return query.reserve_pool(0, n); };
+  b.env.reserve_pool = [query](uint64_t n) { return query.reserve_pool(1, n); };
+  std::shared_ptr<sm::preparation_admission> admission;
+  std::shared_ptr<paimon_append_plan const> probe, build;
+  auto request = [&](size_t slot, planner& scan, auto& plan) -> sm::preparation_request {
+    return {{{}, {query.host_request(slot)}, true},
+            [&](sm::preparation_ledger& ledger) { query.prepare(ledger); },
+            [&](auto grant) {
+              admission = std::move(grant);
+              plan      = scan.run();
+            },
+            [&]() noexcept { plan.reset(); }};
+  };
+  std::array requests{request(0, a, probe), request(1, b, build)};
+  auto const host = sm::memory_space_id(cucascade::memory::Tier::HOST, 0);
+  sm::preparation_ledger unadmitted(provider);
+  REQUIRE_THROWS_AS(query.prepare(unadmitted), std::logic_error);
+  REQUIRE_THROWS_AS(query.reserve_pool(0, pool), std::logic_error);
+  sm::test::test_reservation_provider second;
+  sm::preparation_ledger unrelated(second);
+  std::array envelope{sm::scan_envelope{{}, {64}, true}};
+  REQUIRE(unrelated.admit(envelope, host).deferred);
+  REQUIRE_THROWS_AS(query.prepare(unrelated), std::logic_error);
+  auto decision = sm::prepare_statement_resources(provider, requests, host, 1);
+  REQUIRE(decision.deferred);
+  REQUIRE(decision.c_requested == provider.grant_bytes);
+  REQUIRE(provider.seen->requests == 1);
+  REQUIRE(admission);
+  auto runtime = admission->consume();
+  REQUIRE(runtime->permits_in_flight() == 0);
+  REQUIRE(runtime->tracked_units() == 0);
+  REQUIRE(probe);
+  REQUIRE(build);
+  REQUIRE(probe->snapshot_id == 2);
+  REQUIRE(build->snapshot_id == 2);
+  refuses(paimon_refusal::pressure, [&] { a.run(); });
+  refuses(paimon_refusal::limit, [&] { query.reserve_pool(1, pool + 1); });
+  REQUIRE_THROWS_AS(query.reserve_group(0, 1, 1), std::logic_error);
+  query.bind_wakeup(sm::preparation_wakeup{gate});
+  auto first = query.reserve_group(0, 6, 8);
+  REQUIRE(first);
+  // Failure on either axis must not debit the other one.
+  REQUIRE_FALSE(query.reserve_group(0, 5, 4));
+  REQUIRE_FALSE(query.reserve_group(0, 4, 5));
+  auto spare = query.reserve_group(0, 4, 4);
+  REQUIRE(spare);
+  REQUIRE_FALSE(query.reserve_group(0, 1, 1));
+  auto other = query.reserve_group(1, 6, 8);
+  REQUIRE(other);
+  refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 7, 1); });
+  refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 1, 9); });
+
+  std::stop_source stop;
+  stop.request_stop();
+  try {
+    query.reserve_group(1, 1, 1, sirius::scan_manager::preparation_stop_token(stop.get_token()));
+    FAIL("cancelled claim reported as pressure");
+  } catch (std::system_error const& error) {
+    REQUIRE(error.code() == std::errc::operation_canceled);
+  }
+  auto delayed = first;
+  first.reset();
+  REQUIRE_FALSE(query.reserve_group(1, 4, 4));
+  CHECK(gate->wake_generation == 0);
+  // Return the original group before the smaller group that borrowed the surplus.
+  std::thread([held = std::move(delayed)]() mutable { held.reset(); }).join();
+  CHECK(gate->wake_generation == 1);
+  auto borrowed = query.reserve_group(1, 4, 4);
+  REQUIRE(borrowed);
+  REQUIRE_FALSE(query.reserve_group(0, 3, 1));
+  borrowed.reset();
+  CHECK(gate->wake_generation == 2);
+  REQUIRE(query.reserve_group(0, 6, 8));
+  spare.reset();
+  probe.reset();
+  REQUIRE(a.run()->snapshot_id == 2);
+
+  build.reset();
+  CHECK(runtime->permits_in_flight() == 0);
+  CHECK(provider.seen->allocations == 0);
+  runtime->close();
+  REQUIRE_THROWS_AS(query.prepare(*runtime), std::logic_error);
+  runtime.reset();
+  gate.reset();
+  CHECK(provider.outstanding() == 1);
+  std::thread([last = std::move(other)]() mutable { last.reset(); }).join();
+  CHECK(provider.outstanding() == 0);
+  REQUIRE_THROWS_AS(query.reserve_pool(0, pool), std::logic_error);
 }
 
 // Observe a real schema probe without unloading the SDK modules.

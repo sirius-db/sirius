@@ -264,6 +264,9 @@ class preparation_ledger {
   // Live temporary plus retained allocations held by this admitted input.
   uint64_t charged_bytes(w_permit const&) const;
   uint64_t granted_capacity() const;
+  // Keep an existing statement reservation alive across consume() and ledger
+  // teardown. This grants neither allocation rights nor an additional permit.
+  std::shared_ptr<void const> reservation_lifetime() const;
   uint32_t permits_in_flight() const;
   uint64_t bound_exceeded() const;
   uint64_t allocation_failures() const;

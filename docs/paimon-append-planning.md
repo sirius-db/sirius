@@ -26,6 +26,27 @@ separate accounting. Cancellation is cooperative at preparation and I/O
 boundaries. The SDK may finish work it already accepted. Only errors reported
 by the SDK or observed at the filesystem and pool boundaries are visible.
 
+## Share a query budget
+
+Create one `paimon_query_budget` per attempt with the total host and device
+limits and a slot for each participating scan. The host total includes all
+planning pools. Each scan keeps room for one maximum-sized group on both
+tiers. The constructor rejects a query that cannot make that much progress.
+Only the remaining capacity is shared.
+
+Use each slot's `host_request` once in the statement's retained envelope.
+Call `prepare` with the same ledger for all slots, then pass `reserve_pool`
+to the planner. Bind the preparation coordinator's wakeup before claiming
+groups. A temporary refusal leaves the cursor in place. Pass a successful
+group claim through the last use of its inputs and device outputs. Its
+release returns both credits and wakes a pending coordinator outside the lock.
+
+These checks cover declared charges and the lifetime of the original HOST
+reservation. They do not redirect SDK allocations into that reservation,
+allocate device memory or measure peak usage. The component tests exercise
+the protocol with two real plans and a test reservation provider. SQL and
+GPU consumers are separate integrations.
+
 ## Run the component tests
 
 Use the [source build prerequisites](README.md) and a Linux installation of

@@ -495,6 +495,13 @@ uint64_t preparation_ledger::charged_bytes(w_permit const& permit) const
   std::lock_guard lock(state_->mutex);
   return add(permit.state_->temporary, state_->units.at(permit.state_->key).retained);
 }
+std::shared_ptr<void const> preparation_ledger::reservation_lifetime() const
+{
+  if (!state_) return {};
+  std::lock_guard lock(state_->mutex);
+  if (state_->closed || !state_->grant) return {};
+  return state_->grant->handle;
+}
 uint64_t preparation_ledger::granted_capacity() const
 {
   return state_ && state_->grant ? state_->grant->bytes : 0;
