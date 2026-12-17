@@ -413,7 +413,8 @@ struct windowed_merger::impl {
           try {
             // window_buffer grows its STRING chars once per call and then reports a row that still
             // does not fit. With a tail in the buffer the tail is the window (truncated) and the
-            // refill waits until it is consumed; an empty buffer is grown until the row fits.
+            // refill waits until it is consumed; an empty buffer is grown until the row fits. That
+            // ends: only a slot that can be short of chars grows, up to what one row can hold.
             std::optional<cucascade::row_range_result> read;
             while (!read) {
               const auto growths_before = held.buffer->chars_growths();
