@@ -529,6 +529,40 @@ TEST_CASE("window_buffer grows the chars slots for a row that does not fit", "[w
   REQUIRE(window_to_host(window, fixture.stream) == rows.slice(6, 8));
 }
 
+TEST_CASE("window_buffer grows only a STRING slot that can be short of chars", "[window_buffer]")
+{
+  using sirius::op::merge::detail::grown_chars_bytes;
+  // The longest string of one row, and the most chars 4-byte offsets address.
+  constexpr std::size_t longest = std::numeric_limits<int32_t>::max();
+  constexpr std::size_t gib     = std::size_t{1} << 30;
+
+  // 4-byte offsets: the slot doubles, up to the limit.
+  REQUIRE(grown_chars_bytes(0, 0, 4) == 64);
+  REQUIRE(grown_chars_bytes(64, 60, 4) == 128);
+  REQUIRE(grown_chars_bytes(gib + 1, gib, 4) == longest);
+  REQUIRE(grown_chars_bytes(longest, 1, 4) == 0);
+  // An empty slot at the limit holds any row: it is not the one that was short.
+  REQUIRE(grown_chars_bytes(longest, 0, 4) == 0);
+
+  // 8-byte offsets: the slot grows only behind a tail that leaves less than the longest row.
+  REQUIRE(grown_chars_bytes(3 * gib, gib + 2, 8) == 6 * gib);
+  REQUIRE(grown_chars_bytes(3 * gib, gib + 1, 8) == 0);
+  REQUIRE(grown_chars_bytes(3 * gib, 0, 8) == 0);
+
+  // The growths of an empty 4-byte slot end at its limit: a row that still does not fit then
+  // fits no slot, and the window reports it.
+  std::size_t bytes = 0;
+  int growths       = 0;
+  while (auto const grown = grown_chars_bytes(bytes, 0, 4)) {
+    REQUIRE(grown > bytes);
+    bytes = grown;
+    ++growths;
+    REQUIRE(growths < 64);
+  }
+  REQUIRE(bytes == longest);
+  REQUIRE(growths == 26);
+}
+
 TEST_CASE("window_buffer matches a host model over 1000 consume/refill cycles", "[window_buffer]")
 {
   window_buffer_fixture fixture;

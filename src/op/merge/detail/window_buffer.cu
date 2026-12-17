@@ -47,6 +47,8 @@ namespace sirius::op::merge::detail {
 namespace {
 
 constexpr std::size_t max_int32_chars = std::numeric_limits<int32_t>::max();
+/// Longest string of one row: cudf holds a string's size in a size_type.
+constexpr std::size_t max_row_chars = std::numeric_limits<cudf::size_type>::max();
 /// Smallest chars allocation of a STRING slot, so a 0-byte estimate still has room to grow.
 constexpr std::size_t min_chars_bytes = 64;
 
@@ -220,6 +222,18 @@ void carry_string_tail(const column_slot& src,
 
 }  // anonymous namespace
 
+std::size_t grown_chars_bytes(std::size_t slot_bytes,
+                              std::size_t used_bytes,
+                              std::size_t offset_width) noexcept
+{
+  auto const free_bytes = slot_bytes > used_bytes ? slot_bytes - used_bytes : 0;
+  if (free_bytes >= max_row_chars) { return 0; }
+  auto bytes =
+    std::max(sirius::memory::saturating_mul(slot_bytes, std::size_t{2}), min_chars_bytes);
+  if (offset_width == sizeof(int32_t)) { bytes = std::min(bytes, max_int32_chars); }
+  return bytes > slot_bytes ? bytes : 0;
+}
+
 struct window_buffer::impl {
   std::vector<column_state> columns;
   std::size_t capacity{0};
@@ -307,11 +321,12 @@ struct window_buffer::impl {
     return dst;
   }
 
-  /// Doubles the chars of every STRING column in the active slot, keeping its bytes. The reader
-  /// reports neither the column that was short nor the bytes it needed, so the columns cannot be
-  /// grown one by one. The chars of the other slot hold nothing: they are freed before the new
-  /// ones are allocated, and consume() allocates them again at the new size when it next carries
-  /// a tail. Returns false if no column could grow.
+  /// Doubles the chars of the STRING columns in the active slot that can be short of chars
+  /// (grown_chars_bytes), keeping their bytes. The reader reports neither the column that was
+  /// short nor the bytes it needed, so every such column grows. The chars ends are exact here:
+  /// refill() resolved them. The chars of the other slot hold nothing: they are freed before the
+  /// new ones are allocated, and consume() allocates them again at the new size when it next
+  /// carries a tail. Returns false if no column could grow.
   bool grow_chars(::cuda::stream_ref stream)
   {
     std::vector<std::size_t> new_bytes(columns.size(), 0);
@@ -319,10 +334,9 @@ struct window_buffer::impl {
     for (std::size_t i = 0; i < columns.size(); ++i) {
       auto& col = columns[i];
       if (!col.is_string()) { continue; }
-      auto const old_bytes = col.slots[active].data.size();
-      auto bytes           = std::max(2 * old_bytes, min_chars_bytes);
-      if (col.offset_width == sizeof(int32_t)) { bytes = std::min(bytes, max_int32_chars); }
-      if (bytes <= old_bytes) { continue; }
+      auto const bytes =
+        grown_chars_bytes(col.slots[active].data.size(), col.chars_end, col.offset_width);
+      if (bytes == 0) { continue; }
       new_bytes[i]               = bytes;
       col.slots[1 - active].data = rmm::device_buffer{};
       any                        = true;
