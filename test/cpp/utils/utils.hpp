@@ -22,10 +22,12 @@
 
 #include <cudf/table/table.hpp>
 
+#include <cucascade/data/data_batch.hpp>
 #include <data/sirius_converter_registry.hpp>
 #include <duckdb.hpp>
 
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
@@ -87,5 +89,23 @@ inline duckdb::shared_ptr<duckdb::SiriusContext> get_sirius_context(
   REQUIRE(sirius_ctx != nullptr);
   return sirius_ctx;
 }
+
+namespace test {
+
+/**
+ * @brief Whether a thread that holds no lock on @p batch can lock it exclusively right now.
+ *
+ * Asks on a thread of its own and releases the lock at once. `data_batch::try_to_mutable()` is a
+ * `try_lock` on a `std::shared_mutex`, which is undefined on a thread that already owns the mutex
+ * in any mode, so a test that holds a read lock on the batch must not call it itself.
+ */
+[[nodiscard]] inline bool another_thread_can_lock_exclusively(
+  const std::shared_ptr<cucascade::data_batch>& batch)
+{
+  return std::async(std::launch::async, [&batch] { return batch->try_to_mutable().has_value(); })
+    .get();
+}
+
+}  // namespace test
 
 }  // namespace sirius

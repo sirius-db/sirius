@@ -83,6 +83,11 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 //! repositories not created from @p wirings (rank -1), go in descending `(operator_id, port_id)`,
 //! the reverse of the manager's order.
 //!
+//! A port's `port_residency_policy::downgrade_priority` comes before the rank: a repository with a
+//! higher priority goes before every repository with a lower one, and the rank orders repositories
+//! of equal priority. The default priority is 0, which a repository not created from @p wirings
+//! also has, so a query whose operators set none is ordered by rank alone.
+//!
 //! Call after `task_creator::prepare_for_query`: the producers' priorities are read here, on the
 //! calling thread. The function computes each consumer's rank once per call, holds only weak
 //! references to the pipelines and reads their atomic progress counters, so a spill sweep can

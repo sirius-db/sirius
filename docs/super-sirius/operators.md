@@ -938,10 +938,18 @@ whether its plan or its run failed: its only fallback reruns the SQL.
   output type is one BIGINT, not the schema it drops (`input_types()`).
 - **Streaming input.** `input_barrier_for` returns `PIPELINE` for any producer, so each batch is
   dropped as it arrives and the query's output never accumulates.
+- **Counts batches where they are.** `input_residency_policy` returns
+  `{.materialize_inputs_on_gpu = false}`: a batch that spilled while it waited is counted from
+  its metadata, not read back, whether it lies in host memory or on disk, compressed or not, or
+  on another GPU (see
+  [Input Residency and Downgrade Priority](memory-management.md#input-residency-and-downgrade-priority)).
+  The sink's repository keeps the default place in the downgrade sweep. The count row is
+  allocated in the task's GPU memory space, which the sink's task input records at
+  `prepare_for_processing`.
 - **`check_order`** is a validation mode. It is on only when the query's root is an ORDER BY
   whose keys are all plain output columns; otherwise the planner logs the reason at WARN and
-  leaves it off. Each batch is checked with `cudf::is_sorted`, and the first and last key rows of
-  each task are copied to the host. When the pipeline finishes (`on_finalize_operator` →
+  leaves it off. With it the input is materialized on the GPU: each batch is checked with
+  `cudf::is_sorted`, and the first and last key rows of each task are copied to the host. When the pipeline finishes (`on_finalize_operator` →
   `finish()`), the tasks are walked in position order and every seam is compared with a host
   comparator that follows cudf's row order. A violation fails the statement, after the summary
   line below is logged. A check that was left off does not: the statement succeeds, and only the
