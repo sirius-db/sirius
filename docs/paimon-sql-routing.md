@@ -1,0 +1,45 @@
+# Paimon SQL routing
+
+A second bind of `paimon_scan` can select a newer snapshot. When Sirius
+declines a local query containing this scan, it keeps DuckDB's original
+plan for the entire statement. A scan name can block acceleration. It
+does not establish the identity of the provider or grant permission to
+read files directly.
+
+| Session settings | Behavior for a bound Paimon scan |
+| --- | --- |
+| `gpu_execution=false` | DuckDB runs the query without Sirius interception. |
+| `gpu_execution=true`, `enable_duckdb_fallback=true` | Keep the original plan only if all sources allow CPU execution. |
+| `gpu_execution=true`, `enable_duckdb_fallback=false` | Refuse the query before execution. |
+
+These rules apply with or without the Paimon planning SDK. There is no
+separate Paimon switch. The current route does not authorize GPU reads.
+For example, a join cannot keep one input on the GPU and silently
+rebind the Paimon side. An incomplete source inventory or another input
+that forbids fallback can veto the entire query. A discard COPY may stay
+on DuckDB before any GPU attempt. A failed GPU discard cannot be replayed.
+
+With the extension optimizer enabled, Sirius records the scan before
+DuckDB can optimize it away. Otherwise the physical inventory and explicit
+table functions in the SQL being replanned provide the remaining checks.
+They cannot identify a scan hidden by a view or macro if optimization
+has already removed it.
+
+## Run the routing checks
+
+Use a GPU test environment and a separate build directory per configuration.
+Run the signed case in its own process with the matching Community extension
+already installed. The test disables extension installation and autoloading.
+
+```sh
+set -eu
+build=build/paimon-policy
+pixi run cmake --preset release -B "$build" -DSIRIUS_BUILD_TESTS=ON
+pixi run cmake --build "$build" --target sirius_unittest
+pixi run "$build/test/cpp/sirius_unittest" '[paimon_sql_policy]'
+pixi run "$build/test/cpp/sirius_unittest" '[paimon_signed_sql]'
+```
+
+The first filter selects three cases, including an integration check for
+an eliminated scan, COPY and a COPY inside a CTE. The second selects one
+signed SQL case. These tests check planning refusal and CPU results.
