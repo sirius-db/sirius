@@ -16,6 +16,8 @@
 
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
+#include "exchange/messages.hpp"
+#include "exchange/service_test_utils.hpp"
 #include "exchange/stream_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
@@ -40,6 +42,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -55,7 +58,15 @@ using sirius::exchange::worker_t;
 using sirius::op::exchange_spec;
 using sirius::test::exchange_utils::frame_ring;
 using sirius::test::exchange_utils::loopback_hub;
+using sirius::test::exchange_utils::what_of;
 using plan = duckdb::unique_ptr<sirius::op::sirius_physical_operator>;
+
+void check_error(char const* origin, std::exception_ptr actual, std::exception_ptr expected)
+{
+  INFO(origin << " got: " << (actual ? what_of(actual) : "success")
+              << ", expected: " << (expected ? what_of(expected) : "success"));
+  CHECK(actual == expected);
+}
 
 struct gated_collector : sirius::op::sirius_physical_materialized_collector {
   using sirius_physical_materialized_collector::sirius_physical_materialized_collector;
@@ -69,7 +80,7 @@ struct gated_collector : sirius::op::sirius_physical_materialized_collector {
 };
 
 struct rejecting_receiver : sirius::exchange::inbound {
-  std::exception_ptr const rejection =
+  std::exception_ptr rejection =
     std::make_exception_ptr(std::runtime_error("injected exchange close failure"));
   std::exception_ptr aborted;
   int batches = 0;
@@ -93,13 +104,15 @@ struct rejecting_receiver : sirius::exchange::inbound {
 };
 
 struct exchange_plans {
+  explicit exchange_plans(worker_t workers = 1) : hub(workers) {}
+
   duckdb::Connection con         = sirius::test::g_integration_env->make_connection();
   duckdb::ClientContext& context = *con.context;
   duckdb::SiriusContext& runtime =
     *context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   cucascade::memory::memory_space& gpu =
     *runtime.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
-  loopback_hub hub{1};
+  loopback_hub hub;
   frame_ring send{4, 64 << 10};
   frame_ring recv{8, 64 << 10};
   std::unique_ptr<sirius::exchange::fabric> fabric = hub.attach(0, send, recv);
@@ -120,10 +133,10 @@ struct exchange_plans {
       duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(rows->TakeCollection()));
   }
 
-  plan sink(stream_id stream, plan input)
+  plan sink(stream_id stream, plan input, exchange_spec::mode routing = exchange_spec::mode::gather)
   {
     auto out = duckdb::make_uniq<sirius::op::sirius_physical_exchange_sink>(
-      input->types, 0, service, stream, exchange_spec{.routing = exchange_spec::mode::gather});
+      input->types, 0, service, stream, exchange_spec{.routing = routing});
     out->children.push_back(std::move(input));
     return out;
   }
@@ -174,11 +187,11 @@ struct exchange_plans {
           error = std::current_exception();
         }
         execute_returned = true;
-        CHECK(error == expected_error);
+        check_error("execute", error, expected_error);
       }
       CHECK(completion->is_completed());
       CHECK(completion->has_error() == static_cast<bool>(expected_error));
-      CHECK(completion->terminal_error() == expected_error);
+      check_error("window", completion->terminal_error(), expected_error);
       check(engine);
     }
     auto retired = std::move(window).finish();
@@ -210,10 +223,10 @@ struct exchange_plans {
     prepared->types = types;
     prepared->names.emplace_back("v");
     sirius::sirius_prepared_statement_data statement(std::move(prepared), std::move(input));
-    auto collector       = duckdb::make_uniq<gated_collector>(statement, context);
-    bool outcome_pending = false;
-    bool waiter_blocked  = false;
-    if (paired_tasks) {
+    auto collector = duckdb::make_uniq<gated_collector>(statement, context);
+    std::atomic<bool> outcome_pending{false};
+    std::atomic<bool> waiter_blocked{false};
+    if (paired_tasks.has_value()) {
       REQUIRE(statement.sirius_physical_plan->children.size() == 1);
       collector->before_collect = [&] {
         auto producer = statement.sirius_physical_plan->children.front()->get_pipeline();
@@ -240,8 +253,8 @@ struct exchange_plans {
       REQUIRE(receiver.get_pipeline());
       CHECK(receiver.get_pipeline()->get_tasks_completed() == 1);
       if (paired_tasks.has_value()) {
-        CHECK(outcome_pending);
-        CHECK(waiter_blocked);
+        CHECK(outcome_pending.load());
+        CHECK(waiter_blocked.load());
         auto const producer = receiver.children.front()->get_pipeline();
         REQUIRE(producer);
         CHECK_FALSE(producer->is_query_terminal());
@@ -283,7 +296,7 @@ TEST_CASE_METHOD(exchange_plans,
       CHECK(pipeline->get_tasks_created() == (zero_tasks ? 0 : 1));
       CHECK(pipeline->get_tasks_completed() == (zero_tasks ? 0 : 1));
       CHECK_FALSE(pipeline->is_pipeline_finished());
-      CHECK(pipeline->finalize_error() == receiver->rejection);
+      check_error("finalize", pipeline->finalize_error(), receiver->rejection);
     },
     receiver->rejection);
   CHECK(receiver->batches == (zero_tasks ? 0 : 1));
@@ -292,6 +305,67 @@ TEST_CASE_METHOD(exchange_plans,
   REQUIRE(receiver->aborted);
   CHECK_THROWS_WITH(std::rethrow_exception(receiver->aborted),
                     Catch::Matchers::ContainsSubstring("injected exchange close failure"));
+}
+
+TEST_CASE("a broadcast sender attempts every close and reports its first failure",
+          "[integration][exchange][plan_ends]")
+{
+  using namespace sirius::exchange;
+  exchange_plans plans(2);
+  frame_ring send{4, 64 << 10};
+  frame_ring recv{8, 64 << 10};
+  auto peer         = plans.hub.attach(1, send, recv);
+  auto const output = make_stream_id(2, 1);
+  auto broadcast    = [&] {
+    return plans.sink(output, plans.values(true), exchange_spec::mode::broadcast);
+  };
+
+  SECTION("a non-standard local error does not skip the peer's close")
+  {
+    struct rejection {};
+    auto receiver       = std::make_shared<rejecting_receiver>();
+    receiver->rejection = std::make_exception_ptr(rejection{});
+    plans.service->attach(output, receiver);
+    plans.run(broadcast(), [](auto&) {}, receiver->rejection);
+    CHECK(receiver->errors == 1);
+
+    // Stop flushes queued notifications. An abort alone does not prove close was attempted.
+    plans.service->shutdown();
+    std::vector<fabric_notification> notes;
+    peer->poll(notes);
+    std::vector<message> messages;
+    for (auto const& note : notes) {
+      messages.push_back(decode(note.body));
+    }
+    CHECK(std::count(messages.begin(), messages.end(), message{end_message{output, 0}}) == 1);
+    auto const abort = message{abort_message{query_of(output), "unknown error"}};
+    CHECK(std::count(messages.begin(), messages.end(), abort) == 1);
+  }
+
+  SECTION("a second close failure cannot replace the local rejection")
+  {
+    struct fail_transport : rejecting_receiver {
+      explicit fail_transport(fabric& peer) : peer(peer) {}
+      fabric& peer;
+      // Both transport failure and query abort can call on_error.
+      std::counting_semaphore<2> failed{0};
+
+      void on_end(worker_t from) override
+      {
+        // Self-delivery runs on the sender thread. Make the transport thread fail
+        // before the sender advances to worker 1, whose close will then throw.
+        peer.notify(0, encode(error_message{"peer failed"}));
+        if (!failed.try_acquire_for(5s)) { throw std::runtime_error("peer failure timed out"); }
+        rejecting_receiver::on_end(from);
+      }
+      void on_error(std::exception_ptr) override { failed.release(); }
+    };
+    auto receiver = std::make_shared<fail_transport>(*peer);
+    plans.service->attach(output, receiver);
+    plans.run(broadcast(), [](auto&) {}, receiver->rejection);
+    CHECK_THROWS_WITH(plans.service->close(make_stream_id(3, 1), 1),
+                      Catch::Matchers::ContainsSubstring("peer failed"));
+  }
 }
 
 TEST_CASE_METHOD(exchange_plans,
