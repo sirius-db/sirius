@@ -72,6 +72,10 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] bool is_size_estimation_enabled() const { return _enable_size_estimation; }
   [[nodiscard]] std::vector<int> const& partition_keys() const { return _spec.key_columns; }
   [[nodiscard]] partition_spec const& specification() const { return _spec; }
+  /// Whether an output can combine rows from multiple input batches. execute() accepts one
+  /// input per task today. A partition that groups inputs (#2980) must report it before
+  /// publishing such output, since a partial aggregate key can then occur more than once.
+  [[nodiscard]] bool groups_input_batches() const noexcept { return false; }
 
   /// Fixed layouts need no consumer or negotiation. Also used by a bound exchange's transaction.
   void set_layout(partition_layout layout);

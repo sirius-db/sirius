@@ -125,10 +125,12 @@ std::unordered_set<int> sums_to_widen(cudf::table_view const& table,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr);
 
-/// Throws not_implemented_exception, falling back to DuckDB, unless every group's sum of
-/// DECIMAL128 partials stays below 2^127 in magnitude. With @p distinct_keys_per_batch each
-/// batch contributes at most its largest |v| to any group. Otherwise all its rows could belong
-/// to one group. Synchronizes @p stream once per checked column.
+/// Throws not_implemented_exception, falling back to DuckDB, unless every group's sum stays
+/// below 2^127 in magnitude. With @p distinct_keys_per_batch each batch contributes at most
+/// its largest |v| to any group. Otherwise all its rows could belong to one group.
+/// The bound includes only DECIMAL128 columns from @p partials
+/// (others are skipped). cuDF's SUM wraps where DuckDB raises an overflow error. Synchronizes
+/// @p stream once per checked column.
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr,

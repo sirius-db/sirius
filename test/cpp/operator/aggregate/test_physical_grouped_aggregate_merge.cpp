@@ -21,6 +21,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_partition.hpp"
+#include "operator/partition_test_utils.hpp"
 #include "sirius/exception.hpp"
 #include "utils/data_utils.hpp"
 #include "utils/test_validation_utility.hpp"
@@ -251,6 +252,8 @@ TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key"
   sirius_physical_grouped_aggregate_merge merge(local.get());
   auto partition = duckdb::make_uniq<sirius_physical_partition>(
     local->types, 2, partition_spec{local->get_output_grouping_indices(), {}, true});
+  auto& router = *partition;
+  router.set_fixed_layout(fixed_hash_layout(1));
 
   auto& space       = *get_default_gpu_space();
   auto const stream = default_stream();
@@ -263,13 +266,19 @@ TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key"
         value, numeric::scale_type{0}, true, stream, mr);
       columns.push_back(
         cudf::make_column_from_scalar(sum, static_cast<cudf::size_type>(keys.size()), stream, mr));
-      return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
-                                     space,
-                                     stream,
-                                     sirius::telemetry::batch_telemetry_info{});
+      auto input  = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                           space,
+                                           stream,
+                                           sirius::telemetry::batch_telemetry_info{});
+      auto routed = router.execute(pipelineable_operator_data({std::move(input)}), stream);
+      auto const& outputs =
+        dynamic_cast<pipelineable_operator_data const&>(*routed).get_data_batches();
+      REQUIRE(outputs.size() == 1);
+      return outputs.front();
     };
     std::vector<std::shared_ptr<data_batch>> batches(count);
     std::generate(batches.begin(), batches.end(), batch);
+    REQUIRE_FALSE(router.groups_input_batches());
     return merge.execute(pipelineable_operator_data(std::move(batches)), stream);
   };
 

@@ -712,11 +712,14 @@ void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> con
     if (!range) { throw_decimal128_sum_overflow(); }
     auto const max_abs =
       std::max(decimal128_magnitude(range->minimum), decimal128_magnitude(range->maximum));
-    auto const rows = static_cast<unsigned __int128>(distinct_keys_per_batch ? 1 : column.size());
-    if (decimal128_sum_may_overflow(rows, max_abs) || rows * max_abs > limit - bound) {
+    auto const rows = static_cast<unsigned __int128>(column.size());
+    // Only rows belonging to the same full grouping key can add to each other.
+    auto const rows_per_key = distinct_keys_per_batch ? 1 : rows;
+    if (decimal128_sum_may_overflow(rows_per_key, max_abs) ||
+        rows_per_key * max_abs > limit - bound) {
       throw_decimal128_sum_overflow();
     }
-    bound += rows * max_abs;
+    bound += rows_per_key * max_abs;
   }
 }
 
