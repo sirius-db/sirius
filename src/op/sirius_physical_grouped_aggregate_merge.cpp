@@ -136,14 +136,8 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> groups_p,
   std::size_t estimated_cardinality)
-  : sirius_physical_grouped_aggregate_merge(std::move(types),
-                                            std::move(expressions),
-                                            std::move(groups_p),
-                                            {},
-                                            {},
-                                            estimated_cardinality,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES)
+  : sirius_physical_grouped_aggregate_merge(
+      std::move(types), std::move(expressions), std::move(groups_p), {}, {}, estimated_cardinality)
 {
 }
 
@@ -160,9 +154,7 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
   duckdb::vector<std::unique_ptr<sirius::ast::node>> groups_p,
   duckdb::vector<duckdb::GroupingSet> grouping_sets_p,
   duckdb::vector<duckdb::unsafe_vector<std::size_t>> /*grouping_functions_p*/,
-  std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*group_validity*/,
-  duckdb::TupleDataValidityType /*distinct_validity*/)
+  std::size_t estimated_cardinality)
   : sirius_physical_partition_consumer_operator(
       SiriusPhysicalOperatorType::MERGE_GROUP_BY, std::move(types), estimated_cardinality),
     grouping_sets(std::move(grouping_sets_p))

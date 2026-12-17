@@ -63,8 +63,6 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
     duckdb::vector<duckdb::GroupingSet> grouping_sets,
     duckdb::vector<duckdb::unsafe_vector<duckdb::ProjectionIndex>> grouping_functions,
     std::size_t estimated_cardinality,
-    duckdb::TupleDataValidityType group_validity,
-    duckdb::TupleDataValidityType distinct_validity,
     std::vector<std::optional<std::uint64_t>> aggregate_input_max_abs = {});
 
   duckdb::vector<duckdb::GroupingSet> grouping_sets;

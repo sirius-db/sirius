@@ -521,10 +521,7 @@ TEST_CASE("DECIMAL128 SUM and AVG check for overflow when merging partial batche
       duckdb::vector<logical_type>{key, result}, std::move(aggregates), std::move(groups), 1);
   } else {
     merge = std::make_unique<sirius_physical_ungrouped_aggregate_merge>(
-      duckdb::vector<logical_type>{result},
-      std::move(aggregates),
-      1,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+      duckdb::vector<logical_type>{result}, std::move(aggregates), 1);
   }
 
   auto const stream  = cudf::get_default_stream();
