@@ -21,6 +21,7 @@
 #include "op/aggregate/average.hpp"
 #include "op/aggregate/stddev.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
+#include "op/sirius_physical_partition.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "telemetry/nvtx.hpp"
@@ -268,15 +269,26 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
-  // Fast path: single batch with no post-processing needed
-  if (input_batches.size() == 1 && partials_are_output() &&
+  // HASH_GROUP_BY emits one partial per full key (including the grouping set id). Each
+  // PARTITION input can therefore contribute at most one row to that key. An intervening
+  // exchange loses this guarantee.
+  auto const* partition = children.size() == 1
+                            ? dynamic_cast<sirius_physical_partition const*>(children[0].get())
+                            : nullptr;
+  auto const max_inputs = partition ? partition->max_input_batches_per_output() : 0;
+  bool const local_partials =
+    partition && partition->children.size() == 1 &&
+    partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
+
+  // A single combined batch still needs a merge.
+  bool const skip_merge = input_batches.size() == 1 && max_inputs <= 1;
+  if (skip_merge && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
     return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
   }
 
-  // Merge multiple batches, or use single batch directly if only one
   std::shared_ptr<::cucascade::data_batch> merged;
-  if (input_batches.size() == 1) {
+  if (skip_merge) {
     const auto clone_batch_id = sirius::get_next_batch_id();
     merged                    = input_batches[0].clone(
       clone_batch_id,
@@ -299,7 +311,10 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
         partials.push_back(get_cudf_table_view(batch).column(layout.partial_column(*sum_idx)));
       }
       require_decimal128_partial_sums_in_range(
-        partials, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        partials,
+        stream,
+        input_batches[0].get_memory_space()->get_default_allocator(),
+        local_partials ? max_inputs : 0);
     }
     merged =
       gpu_merge_impl::merge_grouped_aggregate(input_batches,
