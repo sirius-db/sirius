@@ -2084,10 +2084,17 @@ void wrap_join(sirius::op::sirius_physical_operator& join_op,
     join_op, /*child_idx=*/1, /*is_build=*/true, op_params, compressed_materialization_observer);
   bool probe_drives = false;
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    auto& hash_join         = join_op.Cast<sirius::op::sirius_physical_hash_join>();
-    bool const right_stream = op_params.stream_right_joins &&
-                              hash_join.join_type == duckdb::JoinType::RIGHT &&
-                              !hash_join.is_mixed_join();
+    auto& hash_join = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    // A streamed join that pads unmatched build rows may make its NULL probe columns from the
+    // probe's types, before any probe batch arrives, and those types do not hold a LIST or
+    // STRUCT column's children. A join that counts its build matches makes no probe columns.
+    bool const nested_probe =
+      std::ranges::any_of(hash_join.children[0]->types, [](sirius::logical_type const& type) {
+        return type.id() == sirius::type_id::LIST || type.id() == sirius::type_id::STRUCT;
+      });
+    bool const right_stream =
+      op_params.stream_right_joins && hash_join.join_type == duckdb::JoinType::RIGHT &&
+      !hash_join.is_mixed_join() && (hash_join.build_counts().has_value() || !nested_probe);
     hash_join.set_right_may_stream(right_stream);
     if (hash_join.build_counts() && !right_stream) {
       throw std::logic_error("a hash join counting its build matches must stream its probe");

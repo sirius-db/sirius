@@ -3569,6 +3569,27 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(build == MemoryBarrierType::FULL);
   }
 
+  SECTION("RIGHT join whose probe carries a LIST column does not stream")
+  {
+    // Its emit task could have to make the probe's NULL columns before any probe batch arrives,
+    // from types that do not hold a LIST column's element type.
+    scoped_file_removal const parquet{_db_path.path() + ".nested_left.parquet"};
+    REQUIRE_FALSE(con
+                    ->Query("COPY (SELECT id, [id] AS tags FROM big_left) TO '" + parquet.path +
+                            "' (FORMAT parquet)")
+                    ->HasError());
+    auto plan = generate_sirius_plan(*con,
+                                     "SELECT * FROM read_parquet('" + parquet.path +
+                                       "') l RIGHT JOIN small_right r ON l.id = r.rid",
+                                     keep_shape);
+    INFO(tree_to_string(plan.get()));
+    auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(join != nullptr);
+    auto const& hash_join = join->Cast<sirius::op::sirius_physical_hash_join>();
+    REQUIRE(hash_join.is_right_family());
+    CHECK_FALSE(hash_join.right_may_stream());
+  }
+
   SECTION(
     "RIGHT join on equalities with stream_right_joins off: the probe drives partition sizing "
     "and arrives whole")
