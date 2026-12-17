@@ -10,6 +10,7 @@
 #include <fstream>
 #include <sstream>
 #include <stop_token>
+#include <utility>
 
 namespace {
 using namespace sirius::op::scan;
@@ -239,6 +240,20 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     std::ofstream(copy / "snapshot/snapshot-2") << "{";
     auto failure = hard_failure();
     REQUIRE_FALSE(failure.empty());
+  }
+  SECTION("repeated stored keys cannot mask missing field types or options")
+  {
+    using replacement = std::pair<std::string, std::string>;
+    auto [from, to]   = GENERATE(replacement{R"("type": "BIGINT NOT NULL")", R"("id": 0)"},
+                               replacement{R"("bucket": "-1")", R"("file.format": "parquet")"});
+    CAPTURE(from);
+    auto stored = p.metadata.schema_json;
+    auto pos    = stored.find(from);
+    REQUIRE(pos != std::string::npos);
+    stored.replace(pos, from.size(), to);
+    std::ofstream(copy / "schema/schema-0") << stored;
+    auto failure = hard_failure();
+    CHECK_THAT(failure, Catch::Matchers::ContainsSubstring("Duplicate Paimon key"));
   }
   SECTION("truncated stored schema")
   {

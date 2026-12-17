@@ -437,6 +437,14 @@ class planning_filesystem final : public paimon::FileSystem {
       auto expected = parse(schema_json_);
       auto a        = yyjson_doc_get_root(actual.get());
       auto b        = yyjson_doc_get_root(expected.get());
+      // yyjson_equals assumes unique keys. A duplicate in storage could
+      // otherwise match the same bound key twice and hide a missing field.
+      auto unique = [](auto const&, auto*) {};
+      object(yyjson_obj_get(a, "options"), unique);
+      auto fields = yyjson_obj_get(a, "fields");
+      size_t i, n;
+      yyjson_val* field;
+      yyjson_arr_foreach(fields, i, n, field) { object(field, unique); }
       for (auto key :
            {"id", "version", "fields", "primaryKeys", "partitionKeys", "options", "highestFieldId"})
         if (!yyjson_equals(yyjson_obj_get(a, key), yyjson_obj_get(b, key)))
