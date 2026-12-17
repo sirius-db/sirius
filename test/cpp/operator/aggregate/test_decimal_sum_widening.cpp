@@ -382,6 +382,25 @@ TEST_CASE("decimal sum narrowing - a batch whose SUM could pass 128 bits falls b
                   sirius::not_implemented_exception);
 }
 
+TEST_CASE("decimal128 partial sums - a partition task can combine several local batches",
+          "[aggregate][decimal_sum_overflow]")
+{
+  constexpr auto value = __int128{1} << 125;
+  auto const combined  = d128({value, value, value, value});
+  auto const single    = d128({value});
+  auto const check = [](std::vector<cudf::column_view> const& partials, std::size_t max_inputs) {
+    sirius::op::require_decimal128_partial_sums_in_range(
+      partials, cudf::get_default_stream(), cudf::get_current_device_resource_ref(), max_inputs);
+  };
+  // With two inputs a key can occur twice in the combined batch, and just once in the
+  // singleton. Four contributions of 2^125 would overflow a single key.
+  CHECK_NOTHROW(check({combined->view(), single->view()}, 2));
+  CHECK_THROWS_AS(check({combined->view(), combined->view()}, 2),
+                  sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({combined->view()}, 4), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({combined->view()}, 0), sirius::not_implemented_exception);
+}
+
 TEST_CASE("decimal128 partial sums - the merge falls back unless the total stays below 2^127",
           "[aggregate][decimal_sum_overflow]")
 {

@@ -145,6 +145,13 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
                              std::to_string(this->get_operator_id()));
   }
 
+  // Publish the bound before any output leaves. A concurrent task or a retry with fewer
+  // inputs must not lower it for batches already on their way to the merge.
+  auto observed = _max_input_batches.load(std::memory_order_relaxed);
+  while (input_batches.size() > observed &&
+         !_max_input_batches.compare_exchange_weak(
+           observed, input_batches.size(), std::memory_order_release, std::memory_order_relaxed)) {}
+
   auto const count           = static_cast<int>(routing->placement->num_partitions());
   auto const& input_batch_ro = input_batches[0];
   auto* space                = input_batch_ro.get_memory_space();
