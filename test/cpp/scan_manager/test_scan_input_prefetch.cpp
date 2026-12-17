@@ -28,6 +28,7 @@
 #include "scan_manager/readahead_scan_manager.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "scan_manager/split_connector.hpp"
+#include "sirius/exception.hpp"
 
 #include <cudf/io/text/byte_range_info.hpp>
 
@@ -256,7 +257,7 @@ TEST_CASE("Deferred scan inputs dispose cache requests when publication is rejec
     std::stop_source stop;
     load_balancing_scan_batch_coalescer::drain_cached_provider(
       provider, connector, stop.get_token(), false, 0, 0, nullptr, false, false, nullptr, 0, gate);
-    CHECK_THROWS_AS(connector.get_next_split(), duckdb::InterruptException);
+    CHECK_THROWS_AS(connector.get_next_split(), sirius::query_interrupted);
     CHECK(gate->closed);
     CHECK(cache->generation_count(file.path.string()) == 0);
     CHECK(cache->claimed_bytes() == 0);

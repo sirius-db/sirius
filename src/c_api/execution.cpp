@@ -29,8 +29,9 @@ class discard_sink final : public op::sirius_physical_operator {
   discard_sink(duckdb::unique_ptr<op::sirius_physical_operator> input,
                std::shared_ptr<execution_counts> counts,
                batch_observer observe)
-    : sirius_physical_operator(
-        op::SiriusPhysicalOperatorType::DISCARD_SINK, input->types, input->estimated_cardinality),
+    : sirius_physical_operator(op::SiriusPhysicalOperatorType::C_API_DISCARD_SINK,
+                               input->types,
+                               input->estimated_cardinality),
       counts_(std::move(counts)),
       observe_(std::move(observe))
   {

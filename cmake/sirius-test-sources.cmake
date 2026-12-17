@@ -31,6 +31,9 @@ set(TEST_SOURCES
     test/cpp/scan/test_scan_contracts.cpp
     test/cpp/scan/test_scan_verdicts.cpp
     test/cpp/scan/test_certification_cost.cpp
+    test/cpp/scan/test_generator_distributions.cpp
+    test/cpp/scan/test_generator_strings.cpp
+    test/cpp/scan/test_generate_bind.cpp
     test/cpp/integration/test_transparent_verdicts.cpp
     test/cpp/compression/test_compression.cpp
     test/cpp/compression/test_decode_reservation.cpp
@@ -63,6 +66,7 @@ set(TEST_SOURCES
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
     test/cpp/data/test_spill_converter_ordering.cpp
+    test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
@@ -75,6 +79,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_distributed_session.cpp
     test/cpp/exchange/test_exchange_batch_io.cpp
     test/cpp/exchange/test_exchange_byte_ranges.cpp
+    test/cpp/exchange/test_exchange_channel.cpp
     test/cpp/exchange/test_exchange_collectives.cpp
     test/cpp/exchange/test_exchange_distribute_plan.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
@@ -82,6 +87,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_path.cpp
     test/cpp/exchange/test_exchange_plan_reuse.cpp
     test/cpp/exchange/test_exchange_query_windows.cpp
+    test/cpp/exchange/test_exchange_service_behavior.cpp
     test/cpp/exchange/test_exchange_transport.cpp
     test/cpp/exchange/test_exchange_wire.cpp
     test/cpp/exec/test_arrow_result_stream.cpp
@@ -163,6 +169,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
     test/cpp/integration/test_gpu_execution_string_constants.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
+    test/cpp/integration/test_gpu_execution_copy_discard.cpp
     test/cpp/integration/test_gpu_execution_decimal_avg.cpp
     test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
     test/cpp/integration/test_gpu_execution_decimal_integer_cast.cpp
@@ -334,13 +341,20 @@ set(TEST_SOURCES
     test/cpp/operator/test_sort_range_layout.cpp
     test/cpp/operator/test_sort_key_sample.cpp
     test/cpp/operator/test_physical_filter.cpp
+    test/cpp/operator/test_physical_generator.cpp
     test/cpp/operator/test_physical_gpu_values.cpp
     test/cpp/operator/test_output_order.cpp
     test/cpp/operator/test_physical_limit.cpp
+    test/cpp/operator/test_physical_discard_sink.cpp
     test/cpp/operator/test_physical_mark_join.cpp
     test/cpp/operator/test_physical_single_join.cpp
     test/cpp/operator/test_physical_mixed_filter_join.cpp
     test/cpp/operator/test_physical_merge_sort.cpp
+    test/cpp/operator/merge/test_kway_comparator.cpp
+    test/cpp/operator/merge/test_kway_corank.cpp
+    test/cpp/operator/merge/test_kway_tile_merge.cpp
+    test/cpp/operator/merge/test_kway_gather.cpp
+    test/cpp/operator/merge/test_bounded_kway_merge.cpp
     test/cpp/operator/test_physical_order.cpp
     test/cpp/operator/test_physical_partition.cpp
     test/cpp/operator/test_physical_projection.cpp
@@ -372,6 +386,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_delim_cte_rewrites.cpp
     test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
+    test/cpp/planner/test_generator_plan.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
     test/cpp/planner/test_describe_run_plan.cpp
     test/cpp/planner/test_one_worker_parity.cpp
@@ -384,6 +399,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_build_filter_evidence.cpp
     test/cpp/planner/test_narrow_outer_join_counts.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
+    test/cpp/planner/test_discard_copy_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
     test/cpp/planner/test_duckdb_host_reference_symbols.cpp
     test/cpp/planner/test_duckdb_host_static_symbol.cpp
@@ -485,6 +501,8 @@ set(TEST_SOURCES
     test/cpp/scan/test_scan_schema_normalization.cpp
     test/cpp/scan/test_stream_lineage_item5.cpp
     test/cpp/sirius_extension/test_sirius_read_parquet_cardinality.cpp
+    test/cpp/sirius_extension/test_sirius_generate.cpp
+    test/cpp/sirius_extension/test_discard_copy_function.cpp
     test/cpp/sql/test_sirius_sql_rewrite.cpp
     test/cpp/telemetry/test_telemetry_context.cpp
     test/cpp/vss/test_brute_force_search.cpp

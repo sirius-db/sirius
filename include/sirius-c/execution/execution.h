@@ -24,19 +24,42 @@ typedef struct sirius_execution_report {
   uint64_t batches;
 } sirius_execution_report;
 
-/** Consume *execution and block until the query finishes and retires.
+/** Wait for the query to finish and release its execution handle.
  *
- * execution, *execution and out_report are required. After argument validation, *execution
- * becomes NULL even if the query fails. out_report receives counts on success and is zeroed
- * on failure. If out_error is supplied, it receives an owned diagnostic on failure, or NULL.
+ * execution, *execution and out_report are required. If any is NULL, return
+ * SIRIUS_INVALID_ARGUMENT without consuming the handle. Otherwise, set *execution to NULL
+ * and block until the worker exits, even if the query fails.
+ *
+ * On SIRIUS_SUCCESS, *out_report contains the query's output row and batch counts.
+ * On failure, a supplied report is zeroed and optional out_error receives an owned
+ * diagnostic or NULL. Release the diagnostic with sirius_error_destroy(). Failures include:
+ * - SIRIUS_SOURCE_MISMATCH if the input changed, cannot be read or does not match the plan;
+ * - SIRIUS_ALLOCATION_FAILURE if the query runs out of memory;
+ * - SIRIUS_INTERNAL_ERROR for unexpected admission or execution failures.
+ *
+ * @code{.c}
+ * sirius_execution_report report;
+ * sirius_error *error = NULL;
+ * sirius_status status = sirius_execution_wait(&execution, &report, &error);
+ * if (status == SIRIUS_SUCCESS) { printf("%" PRIu64 " rows\n", report.rows); }
+ * sirius_error_destroy(error);
+ * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_execution_wait(sirius_execution** execution,
                                                   sirius_execution_report* out_report,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
-/** Release the execution, requesting cancellation and waiting for safe retirement if it is
- * still running. A NULL handle is allowed. Releasing the engine's last owner shuts it down;
- * an unrecoverable shutdown failure terminates the process.
+/** Release an execution without collecting a report or diagnostic.
+ *
+ * If the query is still running, request cancellation and block until the worker exits.
+ * Use sirius_execution_wait() to let the query finish and check its status. A NULL handle
+ * is allowed. A released handle must not be reused. Releasing the engine's last owner
+ * shuts it down. An unrecoverable shutdown failure terminates the process.
+ *
+ * @code{.c}
+ * sirius_execution_destroy(execution);
+ * execution = NULL;
+ * @endcode
  */
 SIRIUS_EXPORT void sirius_execution_destroy(sirius_execution* execution) SIRIUS_C_NOEXCEPT;
 
