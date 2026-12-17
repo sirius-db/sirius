@@ -74,6 +74,12 @@ src/**/telemetry/                   @sirius-db/sirius-telemetry
 **/CLAUDE.md                        @sirius-db/sirius-docs
 **/*.md                             @sirius-db/sirius-docs
 
+# ── Governance ----------------------------------------------------------------
+/GOVERNANCE.md                      @sirius-db/sirius-maintainers
+/CODE_OF_CONDUCT.md                 @sirius-db/sirius-maintainers
+/COLLABORATORS.md                   @sirius-db/sirius-maintainers
+/MAINTAINERS.md                     @sirius-db/sirius-maintainers
+
 # ── Language overlays (last-match-wins — these take precedence) ───────────────
 **/*.py                             @sirius-db/sirius-python
 **/*.rs                             @sirius-db/sirius-rust

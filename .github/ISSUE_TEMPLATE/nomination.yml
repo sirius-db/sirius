@@ -1,0 +1,104 @@
+name: Governance nomination
+description: Nominate yourself to become a Sirius Collaborator or Maintainer
+labels: ["governance", "nominate"]
+title: "nominate: @USERNAME for ROLE"
+body:
+  - type: markdown
+    attributes:
+      value: |
+          Please refer to our [GOVERNANCE.md](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md) doc for the nomination process and available roles.
+
+  - type: markdown
+    attributes:
+      value: |
+          ---
+          ### Nominee information
+          Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: Role
+      description: Please ensure the selected role is listed in the title
+      options:
+        - Collaborator (For current contributors)
+        - Maintainer (For current collaborators)
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: name
+    attributes:
+      label: Name
+      placeholder: "First and last name"
+    validations:
+      required: true
+
+  - type: input
+    id: nominee
+    attributes:
+      label: GitHub handle
+      placeholder: "@username"
+    validations:
+      required: true
+
+  - type: input
+    id: affiliation
+    attributes:
+      label: Affiliation
+      placeholder: "Which company or organization are you affiliated?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: connections
+    attributes:
+      label: Maintainer connections
+      description: "Please describe any existing maintainer relationships (same employer, personal relationship, etc.)"
+      placeholder: "..."
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+          ---
+          ### Supporting evidence
+
+  - type: textarea
+    id: work
+    attributes:
+      label: Representative work
+      description: Links to PRs, reviews, design discussions, or other contributions that support this nomination. For Maintainer nominations, favor reviews and design input over authored PRs alone.
+      placeholder: "https://github.com/sirius-db/sirius/issues?q=involves%3A%40me"
+    validations:
+      required: true
+
+  - type: textarea
+    id: assessment
+    attributes:
+      label: Self-assessment readiness and impact
+      description: "Why are you ready for this role? What would you bring to the Sirius community in this role?"
+      placeholder: "..."
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+        **DO NOT MODIFY BELOW - MAINTAINER USE ONLY**
+
+  - type: checkboxes
+    id: nomination-process
+    attributes:
+      label: Nomination process
+      description: For maintainers reviewing this nomination.
+      options:
+        - label: "A nomination is approved after seven calendar days with support from at least two maintainers other than the nominator, and no unresolved objections. Maintainers can show support by commenting on the nomination issue or adding a :thumbsup: reaction to the issue itself. Objections must be posted as comments on the nomination issue."
+          required: false
+        - label: "Maintainers should look for these signals: Collaborators - active contribution, quality of reviews and submitted PRs, and responsiveness to feedback. Maintainers - sustained contribution, sound judgment in review and design discussion, and reliability."
+          required: false
+        - label: "On approval, follow [collaborator](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md#becoming-a-collaborator) and [maintainer](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md#becoming-a-maintainer) approval process."
+          required: false
