@@ -133,7 +133,7 @@ std::unordered_set<int> sums_to_widen(cudf::table_view const& table,
 /// Throws not_implemented_exception, falling back to DuckDB, unless summing all of @p partials
 /// provably stays below 2^127: the bound is the sum of rows x max |v| over the DECIMAL128 columns
 /// (others are skipped). cuDF's SUM wraps where DuckDB raises an overflow error. Synchronizes
-/// @p stream once per checked column.
+/// @p stream once across all batches of the same SUM.
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr);

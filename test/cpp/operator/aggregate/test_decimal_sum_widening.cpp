@@ -403,7 +403,21 @@ TEST_CASE("decimal128 partial sums - the merge falls back unless the total stays
   // INT64 partials and empty or all-null columns cannot contribute.
   auto const int64_partials = i64({std::numeric_limits<int64_t>::max()});
   auto const empty          = cudf::make_empty_column(wide_integer_sum_type());
-  CHECK_NOTHROW(check({half->view(), int64_partials->view(), empty->view()}));
+  auto all_null             = d128({std::numeric_limits<__int128>::min()});
+  set_all_null(*all_null);
+  CHECK_NOTHROW(check({half->view(), int64_partials->view(), empty->view(), all_null->view()}));
+  CHECK_NOTHROW(check({empty->view(), all_null->view()}));
+
+  // The one-row slice contributes 2^126. The minimum in the longer batch determines whether
+  // the combined bound reaches 2^127. Null rows and unrelated columns must leave it unchanged.
+  auto const values      = d128({0, -(__int128{1} << 126)});
+  auto const sliced      = cudf::slice(values->view(), {1, 2})[0];
+  constexpr auto quarter = __int128{1} << 125;
+  auto const fits        = d128({-quarter + 1, 7});
+  auto const exceeds     = d128({-quarter, 7});
+  CHECK_NOTHROW(check({sliced, all_null->view(), fits->view()}));
+  CHECK_THROWS_AS(check({sliced, all_null->view(), exceeds->view()}),
+                  sirius::not_implemented_exception);
 }
 
 TEST_CASE("decimal sum narrowing - nulls, empty input and no candidates",
