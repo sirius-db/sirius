@@ -22,6 +22,7 @@
 #include <absl/cleanup/cleanup.h>
 
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <mutex>
 #include <new>
@@ -31,6 +32,19 @@
 
 using namespace sirius::exec;
 using namespace std::chrono_literals;
+
+namespace sirius::exec {
+struct bounded_thread_pool_test_access {
+  static bool all_parked(bounded_thread_pool& pool)
+  {
+    std::lock_guard lock(pool.mu_);
+    for (auto const& worker : pool.workers_) {
+      if (!worker.waiting) { return false; }
+    }
+    return true;
+  }
+};
+}  // namespace sirius::exec
 
 // =============================================================================
 // Bounded concurrency
@@ -81,6 +95,48 @@ TEST_CASE("bounded_thread_pool reserve and dispatch executes task", "[bounded_th
 
   pool.wait_all();
   REQUIRE(ran.load());
+}
+
+TEST_CASE("bounded_thread_pool reuses the last idle worker and wakes another for a burst",
+          "[bounded_thread_pool]")
+{
+  bounded_thread_pool pool(2, "test");
+  // wait_all() can return between releasing a slot and parking the worker.
+  auto wait_for_workers = [&] {
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (!bounded_thread_pool_test_access::all_parked(pool)) {
+      if (std::chrono::steady_clock::now() >= deadline) { return false; }
+      std::this_thread::yield();
+    }
+    return true;
+  };
+
+  REQUIRE(wait_for_workers());
+  std::thread::id first;
+  pool.dispatch(pool.reserve(), [&] { first = std::this_thread::get_id(); });
+  pool.wait_all();
+  REQUIRE(wait_for_workers());
+
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::promise<std::thread::id> second;
+  std::promise<std::thread::id> third;
+  absl::Cleanup unblock = [&] {
+    release.set_value();
+    pool.stop();
+  };
+  auto reused = second.get_future();
+  pool.dispatch(pool.reserve(), [&] {
+    second.set_value(std::this_thread::get_id());
+    gate.wait();
+  });
+  REQUIRE(reused.wait_for(5s) == std::future_status::ready);
+  CHECK(reused.get() == first);
+
+  auto other = third.get_future();
+  pool.dispatch(pool.reserve(), [&] { third.set_value(std::this_thread::get_id()); });
+  REQUIRE(other.wait_for(5s) == std::future_status::ready);
+  CHECK(other.get() != first);
 }
 
 TEST_CASE("bounded_thread_pool reserve blocks when at capacity", "[bounded_thread_pool]")

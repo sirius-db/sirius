@@ -323,6 +323,12 @@ One `gpu_pipeline_executor` exists per GPU device. It manages a thread pool for 
 
 Concurrency is managed via `exec::bounded_thread_pool`, which uses a two-phase `reserve() -> pool.dispatch(slot, fn)` model with RAII slot release.
 
+The task creator, GPU pipeline executors and downgrade executors each use their own pool.
+Each pool dequeues work in FIFO order. When a task arrives, the pool wakes the worker that
+most recently went idle, if one is available. This lets a chain of short tasks reuse the
+same worker. The worker checks the shared queue again when it wakes because another worker
+may have taken the task or cancellation may have removed it.
+
 ### Components
 
 | Component | Type | Purpose |
