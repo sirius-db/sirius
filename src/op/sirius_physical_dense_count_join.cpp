@@ -622,21 +622,31 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
              dense_admits(
                *layout, non_null_rows, total_rows, input_logical_bytes, _max_bins_bytes)) {
     chosen = strategy::DENSE;
-    dense_count_state state(*layout, stream, mr);
     SIRIUS_LOG_INFO(
       "[dense_count_join] dense path: keys in [{}, {}] (range {}, {}-bit slots), preserved "
-      "rows {} (null keys {}, {} passes), counted rows {} ({} passes)",
+      "rows {} (null keys {}), counted rows {}",
       min_max->first,
       min_max->second,
       layout->slots(),
       8 * layout->slot_bytes(),
       preserved_rows,
       preserved_null_keys,
-      state.accumulation_passes(preserved_rows),
-      counted_rows,
-      state.accumulation_passes(counted_rows));
-    state.accumulate_preserved(preserved_keys, stream);
-    state.accumulate_counted(counted_keys, counted_values, stream);
+      counted_rows);
+    dense_count_state state(*layout, stream, mr);
+    auto const windowed = [](std::vector<dense_count_launch> const& launches) {
+      return std::ranges::count_if(launches, [](dense_count_launch const& launch) {
+        return launch.window_slots != dense_count_launch::whole_domain;
+      });
+    };
+    auto const preserved_launches = state.accumulate_preserved(preserved_keys, stream);
+    auto const counted_launches   = state.accumulate_counted(counted_keys, counted_values, stream);
+    SIRIUS_LOG_INFO(
+      "[dense_count_join] accumulated preserved batches in {} launches ({} windowed), counted "
+      "batches in {} launches ({} windowed)",
+      preserved_launches.size(),
+      windowed(preserved_launches),
+      counted_launches.size(),
+      windowed(counted_launches));
     output = state.emit(key_type, semantics, preserved_null_keys, bounds, stream, mr);
   } else {
     chosen = strategy::SPARSE;

@@ -30,6 +30,8 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cub/block/block_reduce.cuh>
+
 #include <thrust/copy.h>
 #include <thrust/count.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -45,6 +47,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -67,7 +70,10 @@ constexpr int64_t k_contended_rows_per_slot = 8;
 // Every pass rereads the keys, so the gain shrinks with each one: over 1.48B rows into a 600 MB
 // histogram on a GB300, 5 passes took 34.3 ms, 8 took 43.3 ms and 10 took 52.0 ms against 59.8 ms
 // in one pass. A GPU with less HBM bandwidth per L2 byte breaks even sooner.
-constexpr std::size_t k_max_accumulation_passes = 8;
+constexpr std::size_t k_max_accumulation_windows = 8;
+// Distance between adjacent keys within which the second add lands on the 128-byte L2 line the
+// first one brought in, or the next one, for either slot width.
+constexpr uint64_t k_near_key_distance = 16;
 
 // Attribute of the current device, cached per thread; 0 when the query fails.
 template <cudaDeviceAttr Attr>
@@ -171,21 +177,18 @@ decltype(auto) dispatch_key_type(cudf::type_id id, std::string_view what, Fn&& f
 // The scope is explicit because cudf::detail::atomic_add leaves cuda::atomic_ref at its default
 // thread_scope_system, which would emit system-scoped atomics on this file's hottest instruction.
 //
-// A device-scope add must be written as a PTX red: this file is compiled with -rdc=true, under
-// which ptxas lowers both cuda::atomic_ref::fetch_add and an atomicAdd whose result is unused to
-// an ATOM that waits on the old value instead of a fire-and-forget RED. That costs nothing while
-// every add misses to HBM, but once the adds hit in L2 it does: 50.3 ms against 36.8 ms over
-// 1.48B rows into 120 MB windows of a 150M-slot histogram on a GB300. Requires a global @p slot.
+// A device-scope add is an atomicAdd whose result is unused, which ptxas lowers to a
+// fire-and-forget RED, but only without -rdc=true (sirius_whole_program_cuda_objects).
+// cuda::atomic_ref::fetch_add stays an ATOM that waits on the old value either way. That costs
+// nothing while every add misses to HBM, but once the adds hit in L2 it does: 50.3 ms against
+// 36.8 ms over 1.48B rows into 120 MB windows of a 150M-slot histogram on a GB300.
 template <cuda::thread_scope Scope, typename T>
   requires std::same_as<T, uint32_t> || std::same_as<T, uint64_t>
 __device__ __forceinline__ void bin_add(T* slot, T delta)
 {
   if constexpr (Scope == cuda::thread_scope_device) {
-    if constexpr (std::same_as<T, uint32_t>) {
-      asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" ::"l"(slot), "r"(delta) : "memory");
-    } else {
-      asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" ::"l"(slot), "l"(delta) : "memory");
-    }
+    using word = std::conditional_t<std::same_as<T, uint32_t>, unsigned int, unsigned long long>;
+    atomicAdd(reinterpret_cast<word*>(slot), static_cast<word>(delta));
   } else {
     cuda::atomic_ref<T, Scope>{*slot}.fetch_add(delta, cuda::memory_order_relaxed);
   }
@@ -456,16 +459,126 @@ void accumulate_impl(cudf::column_view const& keys,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-[[nodiscard]] int64_t total_rows(std::vector<cudf::column_view> const& keys)
+/// Where a batch's non-NULL keys lie and how ordered they are; see key_locality_kernel.
+struct key_locality {
+  long long min_key;
+  long long max_key;
+  /// Adjacent pairs of non-NULL keys at most k_near_key_distance apart.
+  unsigned long long near_pairs;
+};
+
+/** @brief Fold one batch's non-NULL keys into @p out, which starts at the identity.
+ *
+ * When most adjacent pairs are near, one pass over the whole histogram already hits in L2.
+ */
+template <typename KeyT>
+__global__ void key_locality_kernel(KeyT const* __restrict__ keys,
+                                    cudf::bitmask_type const* __restrict__ key_mask,
+                                    cudf::size_type key_mask_offset,
+                                    int64_t n,
+                                    key_locality* __restrict__ out)
 {
-  int64_t rows = 0;
-  for (auto const& col : keys) {
-    rows += col.size();
+  auto valid = [&](int64_t i) {
+    return key_mask == nullptr ||
+           cudf::bit_is_set(key_mask, key_mask_offset + static_cast<cudf::size_type>(i));
+  };
+  auto lo       = std::numeric_limits<long long>::max();
+  auto hi       = std::numeric_limits<long long>::min();
+  uint64_t near = 0;
+  // A run of consecutive keys per thread keeps more loads in flight than a single key does.
+  constexpr int64_t run = 8;
+  auto const stride     = static_cast<int64_t>(gridDim.x) * blockDim.x * run;
+  for (int64_t first = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * run;
+       first < n;
+       first += stride) {
+#pragma unroll
+    for (int64_t i = first; i < first + run; ++i) {
+      if (i >= n || !valid(i)) { continue; }
+      auto const key = static_cast<long long>(keys[i]);
+      lo             = min(lo, key);
+      hi             = max(hi, key);
+      if (i + 1 < n && valid(i + 1)) {
+        // Unsigned, so the distance between the two extremes of INT64 does not overflow.
+        auto const next     = static_cast<long long>(keys[i + 1]);
+        auto const distance = next >= key
+                                ? static_cast<uint64_t>(next) - static_cast<uint64_t>(key)
+                                : static_cast<uint64_t>(key) - static_cast<uint64_t>(next);
+        if (distance <= k_near_key_distance) { ++near; }
+      }
+    }
   }
-  return rows;
+  using reduce = cub::BlockReduce<long long, k_block_size>;
+  using count  = cub::BlockReduce<unsigned long long, k_block_size>;
+  __shared__ union {
+    typename reduce::TempStorage keys;
+    typename count::TempStorage pairs;
+  } temp;
+  auto const block_lo =
+    reduce(temp.keys).Reduce(lo, [](long long a, long long b) { return min(a, b); });
+  __syncthreads();
+  auto const block_hi =
+    reduce(temp.keys).Reduce(hi, [](long long a, long long b) { return max(a, b); });
+  __syncthreads();
+  auto const block_near = count(temp.pairs).Sum(static_cast<unsigned long long>(near));
+  if (threadIdx.x == 0) {
+    atomicMin(&out->min_key, block_lo);
+    atomicMax(&out->max_key, block_hi);
+    atomicAdd(&out->near_pairs, block_near);
+  }
 }
 
-/** @brief Accumulate every batch of one side, one pass per L2-sized window when that pays.
+/// The key_locality of each of @p batches' keys. Synchronizes @p stream.
+[[nodiscard]] std::vector<key_locality> batch_locality(std::vector<cudf::column_view> const& keys,
+                                                       std::vector<std::size_t> const& batches,
+                                                       ::cuda::stream_ref stream,
+                                                       rmm::device_async_resource_ref mr)
+{
+  std::vector<key_locality> host(
+    batches.size(),
+    key_locality{std::numeric_limits<long long>::max(), std::numeric_limits<long long>::min(), 0});
+  rmm::device_uvector<key_locality> device(host.size(), stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(device.data(),
+                                host.data(),
+                                host.size() * sizeof(key_locality),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  for (std::size_t k = 0; k < batches.size(); ++k) {
+    auto const& col = keys[batches[k]];
+    auto launch     = [&](auto key_tag) {
+      using KeyT       = decltype(key_tag);
+      auto const n     = static_cast<int64_t>(col.size());
+      auto const grid  = resident_grid_for(n, key_locality_kernel<KeyT>);
+      auto const* mask = col.null_count() > 0 ? col.null_mask() : nullptr;
+      key_locality_kernel<KeyT><<<grid, k_block_size, 0, stream.get()>>>(
+        col.template data<KeyT>(), mask, col.offset(), n, device.data() + k);
+    };
+    dispatch_key_type(col.type().id(), "key column", launch);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
+                                device.data(),
+                                host.size() * sizeof(key_locality),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  stream.sync();
+  return host;
+}
+
+/// L2-sized windows accumulating @p rows contributing rows into @p layout's histogram takes; 1
+/// when the histogram fits a window, is not contended, or would need more than the cap.
+[[nodiscard]] std::size_t window_count(dense_count_layout const& layout,
+                                       std::size_t window_bytes,
+                                       int64_t rows) noexcept
+{
+  auto const slots        = layout.slots();
+  auto const window_slots = window_bytes / layout.slot_bytes();
+  auto const contended    = rows >= k_contended_rows_per_slot * static_cast<int64_t>(slots);
+  if (!contended || window_slots == 0 || slots <= window_slots) { return 1; }
+  auto const windows = sirius::utils::ceil_div<std::size_t>(slots, window_slots);
+  return windows <= k_max_accumulation_windows ? windows : 1;
+}
+
+/** @brief Accumulate every batch of one side, one pass per L2-sized window where that pays.
  *
  * A histogram larger than L2 spends its atomics on HBM round trips. Restricting each pass to a
  * window of slots that fits in L2 lets the atomics hit in L2 at the cost of rereading the keys
@@ -474,15 +587,26 @@ void accumulate_impl(cudf::column_view const& keys,
  * window warmed by one batch is evicted before it is reused. TPC-H Q13 at SF1000 accumulates
  * 1.48B rows into 150M uint32 slots: on a GB300 (121 MB L2) its five windowed passes took 36.7 ms
  * against 63.5 ms in one pass.
+ *
+ * Only rows with a non-NULL key and COUNT argument count towards contention, and a batch with none
+ * is skipped. Windows only pay for scattered keys: a batch whose keys already hit in L2 in one
+ * pass, because they span no more than a window or mostly sit next to a near key (sorted or
+ * clustered input), takes one pass, and any other batch only takes the windows its keys reach.
+ * On an RTX PRO 6000, windowing every batch made sorted keys 9 -> 47 ms and batches of disjoint
+ * key ranges 4.9 -> 43 ms.
+ *
+ * @return The launches made, in order.
  */
 template <typename CountT>
-void accumulate_batches(std::vector<cudf::column_view> const& keys,
-                        std::vector<std::optional<cudf::column_view>> const& count_arguments,
-                        dense_count_layout const& layout,
-                        std::size_t passes,
-                        bool bounds_check,
-                        CountT* bins,
-                        ::cuda::stream_ref stream)
+std::vector<dense_count_launch> accumulate_batches(
+  std::vector<cudf::column_view> const& keys,
+  std::vector<std::optional<cudf::column_view>> const& count_arguments,
+  dense_count_layout const& layout,
+  std::size_t window_bytes,
+  bool bounds_check,
+  CountT* bins,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   if (!count_arguments.empty() && count_arguments.size() != keys.size()) {
     throw sirius::internal_exception(
@@ -490,20 +614,80 @@ void accumulate_batches(std::vector<cudf::column_view> const& keys,
       count_arguments.size(),
       keys.size());
   }
-  auto const window_slots = sirius::utils::ceil_div<uint64_t>(layout.slots(), passes);
-  for (std::size_t pass = 0; pass < passes; ++pass) {
-    auto const window =
-      passes == 1 ? slot_window{} : slot_window{pass * window_slots, window_slots};
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-      accumulate_impl(keys[i],
-                      count_arguments.empty() ? std::nullopt : count_arguments[i],
-                      layout,
-                      bounds_check,
-                      window,
-                      bins,
-                      stream);
+  auto argument = [&](std::size_t batch) {
+    return count_arguments.empty() ? std::nullopt : count_arguments[batch];
+  };
+
+  std::vector<std::size_t> batches;
+  int64_t rows = 0;
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    auto nulls = keys[i].null_count();
+    if (auto const& arg = argument(i)) { nulls = std::max(nulls, arg->null_count()); }
+    auto const contributing = static_cast<int64_t>(keys[i].size() - nulls);
+    if (contributing == 0) { continue; }
+    batches.push_back(i);
+    rows += contributing;
+  }
+
+  std::vector<dense_count_launch> launches;
+  auto const windows = window_count(layout, window_bytes, rows);
+  if (windows == 1) {
+    for (auto const batch : batches) {
+      launches.push_back({batch});
+    }
+  } else {
+    auto const slots = static_cast<int64_t>(layout.slots());
+    auto const window_slots =
+      static_cast<int64_t>(sirius::utils::ceil_div<std::size_t>(layout.slots(), windows));
+    auto const locality = batch_locality(keys, batches, stream, mr);
+    struct reach {
+      std::size_t batch;
+      int64_t first_window;
+      int64_t last_window;
+    };
+    std::vector<reach> windowed;
+    for (std::size_t k = 0; k < batches.size(); ++k) {
+      auto const& l = locality[k];
+      // Saturating, so a far out-of-domain key clamps instead of wrapping.
+      auto const lo =
+        std::clamp<__int128_t>(static_cast<__int128_t>(l.min_key) - layout.min_key(), 0, slots - 1);
+      auto const hi =
+        std::clamp<__int128_t>(static_cast<__int128_t>(l.max_key) - layout.min_key(), 0, slots - 1);
+      auto const out_of_domain = static_cast<__int128_t>(l.max_key) < layout.min_key() ||
+                                 static_cast<__int128_t>(l.min_key) - layout.min_key() >= slots;
+      if (out_of_domain) { continue; }
+      auto const pairs =
+        static_cast<uint64_t>(keys[batches[k]].size() - keys[batches[k]].null_count()) - 1;
+      auto const span = static_cast<int64_t>(hi - lo) + 1;
+      if (span <= window_slots || 2 * l.near_pairs >= pairs) {
+        launches.push_back({batches[k]});
+      } else {
+        windowed.push_back({batches[k],
+                            static_cast<int64_t>(lo) / window_slots,
+                            static_cast<int64_t>(hi) / window_slots});
+      }
+    }
+    for (int64_t w = 0; w < static_cast<int64_t>(windows); ++w) {
+      for (auto const& r : windowed) {
+        if (r.first_window <= w && w <= r.last_window) {
+          launches.push_back({r.batch,
+                              static_cast<uint64_t>(w * window_slots),
+                              static_cast<uint64_t>(window_slots)});
+        }
+      }
     }
   }
+
+  for (auto const& launch : launches) {
+    accumulate_impl(keys[launch.batch],
+                    argument(launch.batch),
+                    layout,
+                    bounds_check,
+                    slot_window{launch.window_lo, launch.window_slots},
+                    bins,
+                    stream);
+  }
+  return launches;
 }
 
 void write_null_group_row(cudf::column& key_col,
@@ -716,51 +900,44 @@ dense_count_state::dense_count_state(dense_count_layout const& layout,
             ? bins_variant{make_bins<uint64_t>(layout.slots(), stream, mr)}
             : bins_variant{make_bins<uint32_t>(layout.slots(), stream, mr)}),
     _window_bytes(
-      window_bytes.value_or(static_cast<std::size_t>(device_attribute<cudaDevAttrL2CacheSize>())))
+      window_bytes.value_or(static_cast<std::size_t>(device_attribute<cudaDevAttrL2CacheSize>()))),
+    _mr(mr)
 {
 }
 
-std::size_t dense_count_state::accumulation_passes(int64_t rows) const noexcept
+std::vector<dense_count_launch> dense_count_state::accumulate_preserved(
+  std::vector<cudf::column_view> const& keys, ::cuda::stream_ref stream)
 {
-  auto const slots        = _layout.slots();
-  auto const window_slots = _window_bytes / _layout.slot_bytes();
-  auto const contended    = rows >= k_contended_rows_per_slot * static_cast<int64_t>(slots);
-  if (!contended || window_slots == 0 || slots <= window_slots) { return 1; }
-  auto const passes = sirius::utils::ceil_div<std::size_t>(slots, window_slots);
-  return passes <= k_max_accumulation_passes ? passes : 1;
-}
-
-void dense_count_state::accumulate_preserved(std::vector<cudf::column_view> const& keys,
-                                             ::cuda::stream_ref stream)
-{
-  std::visit(
+  return std::visit(
     [&](auto& bins) {
       // No bounds check: the histogram is sized from these columns' global min/max.
-      accumulate_batches(keys,
-                         {},
-                         _layout,
-                         accumulation_passes(total_rows(keys)),
-                         /*bounds_check=*/false,
-                         bins.presence(),
-                         stream);
+      return accumulate_batches(keys,
+                                {},
+                                _layout,
+                                _window_bytes,
+                                /*bounds_check=*/false,
+                                bins.presence(),
+                                stream,
+                                _mr);
     },
     _bins);
 }
 
-void dense_count_state::accumulate_counted(
+std::vector<dense_count_launch> dense_count_state::accumulate_counted(
   std::vector<cudf::column_view> const& keys,
   std::vector<std::optional<cudf::column_view>> const& count_arguments,
   ::cuda::stream_ref stream)
 {
-  std::visit(
+  return std::visit(
     [&](auto& bins) {
-      accumulate_batches(keys,
-                         count_arguments,
-                         _layout,
-                         accumulation_passes(total_rows(keys)),
-                         /*bounds_check=*/true,
-                         bins.counts(),
-                         stream);
+      return accumulate_batches(keys,
+                                count_arguments,
+                                _layout,
+                                _window_bytes,
+                                /*bounds_check=*/true,
+                                bins.counts(),
+                                stream,
+                                _mr);
     },
     _bins);
 }
