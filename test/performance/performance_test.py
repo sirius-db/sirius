@@ -963,6 +963,11 @@ def time_query(
     benchmark="tpch",
 ):
     engine_label = "GPU/sirius" if use_gpu else "CPU/duckdb"
+    graph_query = False
+    if workload is not None:
+        from scale_bench import GRAPH_QUERIES
+
+        graph_query = qnum in GRAPH_QUERIES
     if use_gpu:
         log("  SET gpu_execution = true (GPU/sirius)")
         con.execute("SET gpu_execution = true;")
@@ -971,8 +976,10 @@ def time_query(
         # Label the query after GPU setup and before the timer, so Quent
         # telemetry names it (not `unnamed`) and the CALL is not part of
         # runtime_s. `sirius_set_query_label` applies to the next query, so it
-        # must sit immediately before the timed `con.execute` below.
-        set_query_label(con, query_telemetry_label(qnum, iteration, benchmark))
+        # must sit immediately before the timed `con.execute` below. Graph
+        # queries run intermediate statements first, so skip their label.
+        if not graph_query:
+            set_query_label(con, query_telemetry_label(qnum, iteration, benchmark))
     elif profile_path is not None:
         # DuckDB CPU profiling: emit a per-operator JSON profile for the next
         # query. 'detailed' mode includes the physical operator tree (with
@@ -990,12 +997,9 @@ def time_query(
     # executing the query and is not engine time. Both the DuckDB 1.5 and the v2 Python clients
     # support execute() + fetchall(); the v2 client has no Arrow export on execute() results.
     start = time.perf_counter()
-    if workload is not None:
-        from scale_bench import GRAPH_QUERIES
-
-        if qnum in GRAPH_QUERIES:
-            source_sql = workload.run_graph(con, qnum, use_gpu)
-            query_sql = workload.result_sql(qnum, result_format, source_sql)
+    if graph_query:
+        source_sql = workload.run_graph(con, qnum, use_gpu)
+        query_sql = workload.result_sql(qnum, result_format, source_sql)
     result = con.execute(query_sql)
     elapsed = time.perf_counter() - start
     rows = result.fetchall()
@@ -1067,8 +1071,7 @@ def _run_one(
 ):
     workload = getattr(writer, "workload", None)
     result_format = getattr(writer, "result_format", "rows")
-    # The plain TPC-H runner has no workload; the scale-bench runner builds one.
-    benchmark = "scale_bench" if workload is not None else "tpch"
+    benchmark = getattr(writer, "benchmark", "tpch")
     query_sql = query_texts[query_name(qnum)]
     if workload is not None and qnum in workload.query_metadata:
         query_sql = workload.result_sql(qnum, result_format, query_sql)
@@ -2871,6 +2874,7 @@ def _main(args, workload=None):
         writer.result_format = args.result_format
         writer.parquet_compression = args.parquet_compression
         writer.workload = workload
+        writer.benchmark = args.benchmark
         writer.writerow(["engine", "query", "iteration", "runtime_s"])
         f.flush()
         if precmd == "nsys":
