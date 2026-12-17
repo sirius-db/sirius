@@ -785,22 +785,32 @@ column_encodes encode_columns_on_workers(
       auto const stream          = *lane;
       bool const no_headroom     = reserve && reservations[i] == nullptr;
       bool attached              = false;
-      absl::Cleanup const detach = [&] {
-        if (attached) { gpu_mr.reset_stream_reservation(stream); }
+      std::size_t reserved_bytes = 0;
+      auto const detach_now      = [&] {
+        if (!attached) { return; }
+        attached = false;
+        // cuCascade updates the peak before allocation. A rejected request still contributes.
+        spill::io_stats::get().record_encode(reserved_bytes,
+                                             gpu_mr.get_peak_allocated_bytes(stream));
+        gpu_mr.reset_stream_reservation(stream);
       };
-      auto const column = cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}};
+      absl::Cleanup const detach = [&] { detach_now(); };
+      auto const column          = cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}};
       // Whether the column's plan came from the cache, or was chosen here and may go to it.
       bool reused = false, chosen = false;
       try {
         if (reservations[i] != nullptr) {
-          attached = gpu_mr.attach_reservation_to_tracker(stream, std::move(reservations[i]));
+          reserved_bytes = reservations[i]->size();
+          attached       = gpu_mr.attach_reservation_to_tracker(stream, std::move(reservations[i]));
           if (!attached) {
             throw compression::spill_compression_declined(
-              "the allocation tracker already holds a reservation");
+              "the allocation tracker already holds a reservation",
+              spill::encode_outcome::tracker_busy);
           }
         }
         if (no_headroom) {
-          throw compression::spill_compression_declined("no GPU headroom for the encode");
+          throw compression::spill_compression_declined("no GPU headroom for the encode",
+                                                        spill::encode_outcome::no_headroom);
         }
         if (plans[i].empty()) {
           nvtx_scoped_range plan_range{"spill_encode::plan"};
@@ -829,10 +839,7 @@ column_encodes encode_columns_on_workers(
         SIRIUS_LOG_DEBUG("[spill_compression] storing column {} as is: {}", i, e.what());
         store(i, stream);
       }
-      if (attached) {
-        gpu_mr.reset_stream_reservation(stream);
-        attached = false;
-      }
+      detach_now();
       nvtx_scoped_range stage_range{"spill_encode::stage"};
       auto const record = [&] {
         auto const error =
@@ -1017,7 +1024,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
     auto const type = view.column(i).type();
     if (!simpatico::has_serialization_tag(type)) {
       throw spill_compression_declined("column " + std::to_string(i) + " has type " +
-                                       std::to_string(static_cast<int>(type.id())) +
+                                         std::to_string(static_cast<int>(type.id())) +
                                          ", which the spill format cannot record",
                                        spill::encode_outcome::small_saving);
     }
@@ -1112,8 +1119,9 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
             return space.make_reservation_or_null(*largest);
           }) == nullptr) {
         throw spill_compression_declined("no GPU headroom for the encode of a " +
-                                         std::to_string(largest_column_bytes(column_bytes)) +
-                                         " byte column");
+                                           std::to_string(largest_column_bytes(column_bytes)) +
+                                           " byte column",
+                                         spill::encode_outcome::no_headroom);
       }
       reserve = [&](std::size_t i) -> std::unique_ptr<cucascade::memory::reservation> {
         auto const bytes = scaled_bytes(settings.encode_reserve_fraction, column_bytes[i]);

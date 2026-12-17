@@ -57,8 +57,8 @@ class ambient_device_resource {
 
  private:
   rmm::mr::statistics_resource_adaptor _stats{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::mr::cuda_memory_resource{}}};
-  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> _previous;
+    ::cuda::mr::any_resource<::cuda::mr::device_accessible>{rmm::mr::cuda_memory_resource{}}};
+  std::optional<::cuda::mr::any_resource<::cuda::mr::device_accessible>> _previous;
 };
 
 }  // namespace sirius::test

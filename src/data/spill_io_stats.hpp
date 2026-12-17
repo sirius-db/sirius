@@ -30,7 +30,8 @@ namespace sirius::spill {
 enum class encode_outcome : std::uint8_t {
   no_headroom,   ///< the encoder's GPU headroom, or its pinned staging, could not be reserved
   tracker_busy,  ///< the headroom was reserved, but the tracker already held a reservation
-  small_saving,  ///< the compressed form saved too little, no column compresses, or one cannot be recorded
+  small_saving,  ///< the compressed form saved too little, no column compresses, or one cannot be
+                 ///< recorded
 };
 
 /// A copy of the counters of io_stats.

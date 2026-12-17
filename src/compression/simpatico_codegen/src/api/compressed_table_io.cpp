@@ -302,9 +302,7 @@ class payload_slice_resource {
     return slice_ == other.slice_ && bytes_ == other.bytes_;
   }
 
-  friend void get_property(payload_slice_resource const&, ::cuda::mr::device_accessible) noexcept
-  {
-  }
+  friend void get_property(payload_slice_resource const&, ::cuda::mr::device_accessible) noexcept {}
 
  private:
   [[nodiscard]] void* take(std::size_t bytes) const
@@ -1342,7 +1340,7 @@ std::string parse_hpln_description(std::span<const std::uint8_t> header, hpln_de
     if (cr.validity.kind == validity_kind::mask) {
       col.validity_size           = cr.validity.size_bytes;
       col.validity_payload_offset = cr.validity.payload_offset;
-      out.payload_bytes += cr.validity.size_bytes;
+      out.payload_bytes += rmm::align_up(cr.validity.size_bytes, payload_buffer_alignment);
     }
 
     col.nodes.reserve(cr.tree.nodes.size());
@@ -1370,13 +1368,14 @@ std::string parse_hpln_description(std::span<const std::uint8_t> header, hpln_de
         auto& bd = ld.buffers[bi];
         leaf.buffers.push_back(hpln_buffer_range{
           std::move(bd.name), bd.type_tag, bd.size_bytes, cr.buf_offsets[li][bi]});
-        out.payload_bytes += bd.size_bytes;
+        out.payload_bytes += rmm::align_up(bd.size_bytes, payload_buffer_alignment);
       }
     }
   }
 
-  // The writer lays the buffers out back to back from offset 0, so the payload region of a
-  // header is the sum of its buffer sizes, and every buffer lies inside it. The chunk decoders
+  // The writer lays the buffers out from offset 0, each at the next multiple of
+  // payload_buffer_alignment, so the payload region of a header is the sum of its buffer sizes
+  // rounded up to that alignment, and every buffer lies inside it. The chunk decoders
   // add these offsets to the payload's base without a second check. Subtraction form, as in
   // read_compressed_table_from_memory: a corrupt offset cannot wrap.
   auto const in_payload = [&out](std::uint64_t offset, std::uint64_t size) {

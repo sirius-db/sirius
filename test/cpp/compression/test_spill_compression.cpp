@@ -715,8 +715,9 @@ TEST_CASE("spill compression: the spill counters report stored bytes and reloads
   // One store, compressed: its time is the host tier's and the compressed part's alike.
   CHECK(after.to_host_micros - before.to_host_micros ==
         after.compress_micros - before.compress_micros);
-  // The encode ran under its reservation and reported its peak demand.
-  CHECK(after.encodes - before.encodes == 1);
+  // The encode ran under its reservation and reported its peak demand: once per column under
+  // per-thread tracking.
+  CHECK(after.encodes - before.encodes >= 1);
   CHECK(after.encode_reserved_bytes > before.encode_reserved_bytes);
   CHECK(after.encode_peak_demand_bytes > before.encode_peak_demand_bytes);
 
@@ -754,14 +755,14 @@ TEST_CASE("spill compression: the spill counters report stored bytes and reloads
 
   SECTION("a batch that saves too little is counted as a fallback")
   {
-    std::mt19937_64 rng{7};
-    std::vector<std::int64_t> noise(1 << 18);
-    for (auto& v : noise) {
-      v = static_cast<std::int64_t>(rng());
+    // Too few rows for a dictionary: no column of the batch compresses.
+    std::vector<std::string> names;
+    for (int i = 0; i < 256; ++i) {
+      names.push_back("name" + std::to_string(i));
     }
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(
-      numeric_column(cudf::data_type{cudf::type_id::INT64}, noise, utils::default_stream()));
+    columns.push_back(utils::make_string_column(
+      names, utils::default_stream(), utils::get_resource_ref(*env().gpu)));
     auto raw             = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
     auto const raw_bytes = raw->to_read_only().get_data()->get_size_in_bytes();
     before               = stats.snapshot();
