@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   build:
+    outputs:
+      paimon-sha: ${{ steps.paimon.outputs.paimon_sha }}
     # Skips CI when `[skip ci]` is in the PR title
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]')
     env:
@@ -51,9 +53,11 @@ jobs:
               run-on-pr: ${{ case(github.event_name == 'pull_request', false, 'no-match') }}
       fail-fast: false
     runs-on: ${{ fromJSON(format('["self-hosted", "{0}", "{1}"]', matrix.cuda.runner, github.event_name == 'pull_request' && 'pr-cpu-xl' || 'cpu-xl')) }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
 
       - name: Init build submodules
         run: git submodule update --init --depth=1 --jobs 5 duckdb substrait cucascade sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
@@ -201,6 +205,26 @@ jobs:
             test_chunk_bitpack test_chunk_stored test_chunk_ans_blocks test_chunk_delta \
             test_chunk_dictionary test_chunk_str_split test_chunk_decode_equivalence
 
+      - name: Build stock Paimon SDK and SDK-enabled tests on affected changes
+        id: paimon
+        if: matrix.cuda.pixi-environment == 'default' && runner.arch == 'X64'
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files"
+            if ! grep -Eq '^(CMake|cmake/|pixi\.|duckdb$|cucascade$|substrait$|sirius-duckdb/(duckdb|extension-ci-tools)$|src/(op/scan/(arrow|paimon)|scan_manager)/|test/cpp/(unittest.cpp|utils/|integration/|scan/.*(arrow_import|paimon|memory.yaml))|test/scripts/.*paimon_sdk|\.github/workflows/test.yml)' "$RUNNER_TEMP/changed-files"; then
+              exit 0
+            fi
+          fi
+          bash test/scripts/paimon_sdk.sh build "$RUNNER_TEMP/paimon-build"
+
+      - name: Upload Paimon build evidence
+        if: always() && steps.paimon.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paimon-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paimon-build
+          if-no-files-found: ignore
+
       - name: Package build artifacts
         run: tar -cf build.tar build/release/ sirius-duckdb/build/release/
 
@@ -256,6 +280,15 @@ jobs:
       - name: Configure shared library lookup
         # Downloaded binaries may contain paths from a different build runner.
         run: echo "LD_LIBRARY_PATH=$PWD/build/release/install/lib:$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Execute SDK-enabled Paimon and Arrow tests
+        if: matrix.cuda.pixi-environment == 'default' && runner.arch == 'X64'
+        env:
+          RUNTIME_SHA: ${{ needs.build.outputs.paimon-sha }}
+        run: |
+          if [[ -n "$RUNTIME_SHA" || -e build/release/paimon-sdk-runtime.tar ]]; then
+            bash test/scripts/paimon_sdk.sh test build/release/test/cpp/log/paimon-sdk
+          fi
 
       - name: Import a Substrait plan from C through the static library
         run: |
@@ -538,16 +571,18 @@ jobs:
 
   test:
     runs-on: ubuntu-slim
-    needs: [test-run, test-benchmarks]
+    needs: [build, test-run, test-benchmarks]
     if: always()
     steps:
       - name: Test workflow ok
         if: >-
+          contains(fromJSON('["success", "skipped"]'), needs.build.result) &&
           contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) &&
           contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 0
       - name: Test workflow failed
         if: >-
+          !contains(fromJSON('["success", "skipped"]'), needs.build.result) ||
           !contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) ||
           !contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 1

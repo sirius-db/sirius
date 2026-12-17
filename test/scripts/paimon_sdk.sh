@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+# CPU build and GPU execution run in separate Test jobs using the same checkout.
+set -euo pipefail
+export PAIMON_REVISION=9520864cb8b222a671eda24cf6c56b48231d63e5
+phase=$1
+mkdir -p "$(dirname "$2")"
+REPORT_DIR=$(realpath -m "$2")
+mkdir "$REPORT_DIR"
+PAIMON_CI_ROOT=$(mktemp -d)
+trap 'rm -rf -- "$PAIMON_CI_ROOT"' EXIT
+bundle="$PWD/build/release/paimon-sdk-runtime.tar"
+
+if [[ "$phase" == build ]]; then
+  export CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)
+  git rev-parse HEAD > "$REPORT_DIR/sirius-revision.txt"
+  "$CXX" --version > "$REPORT_DIR/compiler.txt"
+  sdk_source="$PAIMON_CI_ROOT/source"
+  sdk_build="$PAIMON_CI_ROOT/sdk-build"
+  sdk_prefix="$PAIMON_CI_ROOT/install"
+  # Paimon's bundled dependency patch checks run lsdiff during configure.
+  sdk_tools="$PAIMON_CI_ROOT/tools"
+  patchutils="$PAIMON_CI_ROOT/patchutils.deb"
+  curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+    https://archive.ubuntu.com/ubuntu/pool/main/p/patchutils/patchutils_0.4.2-1build3_amd64.deb \
+    --output "$patchutils"
+  printf '%s  %s\n' 412c012d534db9c654bca7858f28962c58e9e8210062dfd0e429ea6f66b61339 "$patchutils" \
+    | sha256sum --check -
+  dpkg-deb --extract "$patchutils" "$sdk_tools"
+  export PATH="$sdk_tools/usr/bin:$PATH"
+  lsdiff --version | tee "$REPORT_DIR/lsdiff-version.txt"
+  git init "$sdk_source"
+  git -C "$sdk_source" fetch --depth=1 https://github.com/apache/paimon-cpp.git "$PAIMON_REVISION"
+  git -C "$sdk_source" checkout --detach FETCH_HEAD
+  test "$(git -C "$sdk_source" rev-parse HEAD)" = "$PAIMON_REVISION"
+  # The stock dependency recipes verify the archives against versions.txt.
+  grep -Fx 'PAIMON_ARROW_BUILD_VERSION=17.0.0' "$sdk_source/third_party/versions.txt"
+  cp "$sdk_source/third_party/versions.txt" "$REPORT_DIR/sdk-versions.txt"
+  # Allow the pinned pre-CMake-4 dependency recipes to configure under Pixi's CMake.
+  export CMAKE_POLICY_VERSION_MINIMUM=3.5
+  cmake -S "$sdk_source" -B "$sdk_build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$sdk_prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DPAIMON_DEPENDENCY_SOURCE=BUNDLED \
+    -DPAIMON_BUILD_SHARED=ON -DPAIMON_BUILD_STATIC=OFF -DPAIMON_BUILD_TESTS=OFF \
+    -DPAIMON_USE_CXX11_ABI=ON -DPAIMON_ENABLE_AVRO=ON -DPAIMON_ENABLE_ORC=OFF \
+    -DPAIMON_ENABLE_OSS=OFF -DPAIMON_ENABLE_S3=OFF -DPAIMON_ENABLE_REST=OFF \
+    2>&1 | tee "$REPORT_DIR/sdk-configure.log"
+  grep -Fx 'PAIMON_USE_CXX11_ABI:BOOL=ON' "$sdk_build/CMakeCache.txt"
+  cmake --build "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-build.log"
+  cmake --install "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-install.log"
+  sha256sum "$sdk_prefix/lib/"{libpaimon,libpaimon_local_file_system,libpaimon_avro_file_format,libpaimon_parquet_file_format}.so \
+    "$sdk_build/arrow_ep-install/include/arrow/c/abi.h" | tee "$REPORT_DIR/sdk.sha256"
+  export LD_LIBRARY_PATH="$sdk_prefix/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  sirius_build="$PAIMON_CI_ROOT/sirius-build"
+  sdk_lib="$PAIMON_CI_ROOT/install/lib"
+  cmake --preset release -B "$sirius_build" \
+    -DSIRIUS_DUCKDB_SOURCE_DIR="$PWD/duckdb" -DSIRIUS_TPCH_HAVOC=OFF \
+    -DCMAKE_CUDA_ARCHITECTURES:STRING=75 \
+    -DSIRIUS_BUILD_TESTS=ON -DSIRIUS_ENABLE_PAIMON_SDK:BOOL=ON -DPaimon_DIR="$sdk_lib/cmake/Paimon" \
+    2>&1 | tee "$REPORT_DIR/sirius-configure.log"
+  grep -Fx 'SIRIUS_ENABLE_PAIMON_SDK:BOOL=ON' "$sirius_build/CMakeCache.txt"
+  grep -Fx 'CMAKE_CUDA_ARCHITECTURES:STRING=75' "$sirius_build/CMakeCache.txt" \
+    | tee -a "$REPORT_DIR/build-revisions.txt"
+  cmake --build "$sirius_build" --target sirius_unittest 2>&1 | tee "$REPORT_DIR/sirius-build.log"
+  runtime="$PAIMON_CI_ROOT/runtime"
+  # The second runner gets these inputs from its checkout of the same revision.
+  git ls-files -z test/cpp/integration/data/paimon_conformance/warehouse |
+    xargs -0 sha256sum > "$PAIMON_CI_ROOT/fixtures.sha256"
+  sha256sum test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml >> "$PAIMON_CI_ROOT/fixtures.sha256"
+  mkdir -p "$runtime/bin" "$runtime/lib"
+  mv "$PAIMON_CI_ROOT/fixtures.sha256" "$runtime/"
+  cp "$PAIMON_CI_ROOT/sirius-build/test/cpp/sirius_unittest" "$runtime/bin/"
+  cp -L "$PAIMON_CI_ROOT/install/lib/"{libpaimon,libpaimon_local_file_system,libpaimon_avro_file_format,libpaimon_parquet_file_format}.so "$runtime/lib/"
+  (
+    cd "$runtime"
+    git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
+    printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
+    sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
+    cp runtime.sha256 "$REPORT_DIR/"
+    tar -cf "$bundle" bin lib sirius-revision.txt paimon-revision.txt runtime.sha256 fixtures.sha256
+  )
+  echo "paimon_sha=$(sha256sum "$bundle" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+elif [[ "$phase" == test ]]; then
+  runtime="$PAIMON_CI_ROOT/runtime"
+  mkdir "$runtime"
+  export SIRIUS_TEST_PROJECT_ROOT="$PWD" SIRIUS_TEST_SINGLE_GPU=1
+  printf '%s  %s\n' "$RUNTIME_SHA" "$bundle" | sha256sum --check -
+  tar -xf "$bundle" -C "$runtime"
+  sha256sum --check --quiet "$runtime/fixtures.sha256"
+  unset SIRIUS_TEST_SHARED_CONFIG_OVERRIDE SIRIUS_TEST_INTEGRATION_CONFIG
+  cp "$runtime/"{fixtures.sha256,runtime.sha256,sirius-revision.txt,paimon-revision.txt} "$REPORT_DIR/"
+  (
+    cd "$runtime"
+    sha256sum --check runtime.sha256
+  )
+  test "$(cat "$runtime/sirius-revision.txt")" = "$(git rev-parse HEAD)"
+  test "$(cat "$runtime/paimon-revision.txt")" = "$PAIMON_REVISION"
+
+  executable="$runtime/bin/sirius_unittest"
+  export SIRIUS_TEST_PAIMON_SDK_LIB_DIR="$runtime/lib"
+  export LD_LIBRARY_PATH="$runtime/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  ldd "$executable" > "$REPORT_DIR/sirius-loader.txt"
+  awk -v expected="$runtime/lib/libpaimon.so" '
+    $1 == "libpaimon.so" && $3 == expected { found = 1 }
+    /not found/ { missing = 1 }
+    END { exit !found || missing }
+  ' "$REPORT_DIR/sirius-loader.txt"
+  python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases" 2>&1 | tee "$REPORT_DIR/tests.log"
+  (
+    cd "$runtime"
+    sha256sum --check runtime.sha256
+  )
+else
+  exit 2
+fi

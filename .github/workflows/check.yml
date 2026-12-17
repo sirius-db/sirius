@@ -110,6 +110,7 @@ jobs:
         run: |
           pixi run --locked python3 -m unittest discover \
             -s test/cpp/integration/data/paimon_conformance -p 'test_*.py' -v
+          pixi run --locked python3 -m unittest discover -s test/scripts -p 'test_paimon_sdk_*.py' -v
 
       - run: |
           set -o pipefail
