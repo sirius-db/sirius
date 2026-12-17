@@ -1536,8 +1536,6 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute_windowed(
   }
   auto const output_bytes =
     output_batch && !final_pass ? sirius::get_batch_rows_and_bytes(*output_batch).bytes : 0;
-  // An intermediate run is read again by a later pass of this partition.
-  if (output_batch && !final_pass) { repo->add_data_batch(output_batch, partition); }
 
   // Batches read to the end leave the merger and its cursors here, and the repository at the
   // commit, which frees them.
@@ -1553,13 +1551,22 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute_windowed(
   }
   kept->merger->rebase_consumed();
 
-  // Commit: nothing from here on fails.
+  // Commit. Only its first step, adding an intermediate batch to the repository, can fail:
+  // nothing is committed then, and the retry replays as after any failure before the commit.
   std::vector<std::shared_ptr<cucascade::data_batch>> consumed_batches;
   consumed_batches.reserve(consumed_ids.size());
   commit_followup followup;
   {
     std::lock_guard<std::mutex> lg(_drain_mutex);
     auto& state = _partitions.at(partition);
+    if (output_batch && !final_pass) {
+      // An intermediate run is read again by a later pass of this partition: its batch enters
+      // the repository together with the run's record of it.
+      repo->add_data_batch(output_batch, partition);
+      state.pending_run.cursor.run.batch_ids.push_back(output_batch->get_batch_id());
+      state.pending_run.cursor.run.batch_rows.push_back(rows_out);
+      state.pending_run.batch_bytes.push_back(output_bytes);
+    }
     for (auto id : consumed_ids) {
       consumed_batches.push_back(repo->pop_data_batch_by_id(id, partition));
     }
@@ -1595,13 +1602,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute_windowed(
         run->batch_bytes.begin(),
         run->batch_bytes.begin() + static_cast<std::ptrdiff_t>(consumed_counts[i]));
     }
-    if (final_pass) {
-      if (output_batch) { ++state.next_chunk; }
-    } else if (output_batch) {
-      state.pending_run.cursor.run.batch_ids.push_back(output_batch->get_batch_id());
-      state.pending_run.cursor.run.batch_rows.push_back(rows_out);
-      state.pending_run.batch_bytes.push_back(output_bytes);
-    }
+    if (final_pass && output_batch) { ++state.next_chunk; }
     std::erase_if(state.runs, [](auto const& run) { return run.cursor.exhausted(); });
     auto const pass_in_progress = std::any_of(
       state.runs.begin(), state.runs.end(), [](auto const& run) { return run.in_pass; });
