@@ -1,0 +1,35 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "utils/test_paths.hpp"
+
+#include <dlfcn.h>
+
+namespace sirius::test {
+
+inline std::filesystem::path paimon_reference_db()
+{
+  return std::filesystem::canonical(
+    test_project_root() / "test/cpp/integration/data/paimon_conformance/warehouse/reference.db");
+}
+
+inline void load_paimon_modules()
+{
+  // The SDK registers factories on dlopen. They must stay loaded for the process lifetime.
+  static const bool loaded = [] {
+    auto const* dir = std::getenv("SIRIUS_TEST_PAIMON_SDK_LIB_DIR");
+    if ((dir && !std::filesystem::path(dir).is_absolute()) ||
+        (!dir && std::getenv("SIRIUS_TEST_PROJECT_ROOT"))) {
+      throw std::runtime_error("Expected an absolute SIRIUS_TEST_PAIMON_SDK_LIB_DIR");
+    }
+    for (std::filesystem::path module :
+         {SIRIUS_PAIMON_LOCAL_MODULE, SIRIUS_PAIMON_AVRO_MODULE, SIRIUS_PAIMON_PARQUET_MODULE}) {
+      if (dir) module = std::filesystem::path(dir) / module.filename();
+      if (!dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL)) throw std::runtime_error(dlerror());
+    }
+    return true;
+  }();
+  (void)loaded;
+}
+
+}  // namespace sirius::test
