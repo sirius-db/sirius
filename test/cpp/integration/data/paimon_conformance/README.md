@@ -158,8 +158,11 @@ weekly and on manual dispatch. The build job compiles the pinned stock SDK and
 archive, revisions and fixtures, then lists and executes each selected group.
 Keep the build and test checkouts at the same commit.
 
-To rerun from the build checkout with the SDK libraries on the loader path,
-one free GPU and a fresh report directory, run the following command.
+For a local SDK-enabled build in `build/release`, use the CMake options in
+[the build script](../../../../../test/scripts/paimon_sdk.sh). The CI build
+directory is `$PAIMON_CI_ROOT/sirius-build`. From the local build checkout,
+put the SDK libraries on the loader path, reserve one GPU and use a fresh
+report directory.
 
 ```bash
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
