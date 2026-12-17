@@ -154,9 +154,9 @@ struct build_probe_decision {
 /// Missing rows disable BUILD_PROBE including MARK joins. Right-family, mixed,
 /// and full-outer joins remain STANDARD because streaming would over-emit build rows, except a
 /// build-driven RIGHT join when `right_may_stream`: it tracks which build rows matched and emits
-/// the rest once per partition, so it is never broadcast. Left STANDARD, it is partitioned for its
-/// planned probe, which each partition folds whole: the build's rows times the planned row ratio
-/// at @p probe_row_bytes, the planned width of a probe row (0: the build's own width).
+/// the rest once per partition, so it is never broadcast. Left STANDARD, it keeps each build
+/// partition within cudf::size_type's row limit on average, as a kept build does: a join that
+/// counts its build matches folds each build partition whole.
 ///
 /// Broadcast candidacy: a build is replicate-worthy when it is below the small-table threshold, OR
 /// when it is below `max_broadcast_join_size` AND the probe side is large relative to the build
@@ -196,8 +196,7 @@ struct build_probe_decision {
   std::optional<uint64_t> resident_bytes = std::nullopt,
   bool kept_build_streaming              = false,
   bool correlated_mark                   = false,
-  bool right_may_stream                  = false,
-  uint64_t probe_row_bytes               = 0);
+  bool right_may_stream                  = false);
 
 /**
  * @brief Select never-probed build slots that can be reclaimed after the probe producer closes.
@@ -459,11 +458,11 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   }
 
   /// Whether the join preserves a side it can record matches for. A join that counts its build
-  /// matches does not: its STANDARD task takes each partition's two sides whole and emits final
-  /// counts.
+  /// matches records counts in place of bits, over a build its CONCAT folds per partition, so
+  /// each key's count comes out of one last step.
   [[nodiscard]] bool can_record_matches() const
   {
-    return !_build_counts && (records_probe_matches() || records_build_matches());
+    return records_probe_matches() || records_build_matches();
   }
 
   /// The rule behind records_probe_matches, for code that has no join yet.
@@ -872,13 +871,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! Lets a build-driven RIGHT join stream its probe through a resident build (BUILD_PROBE).
   [[nodiscard]] bool right_may_stream() const noexcept { return _right_may_stream; }
   void set_right_may_stream(bool value) noexcept { _right_may_stream = value; }
-  //! The planned width of a probe row. A RIGHT join that may stream decides before its probe is
-  //! measured, so when it is left STANDARD this sizes the probe partitions.
-  void set_planned_probe_row_bytes(uint64_t bytes) noexcept { _planned_probe_row_bytes = bytes; }
-  [[nodiscard]] uint64_t planned_probe_row_bytes() const noexcept
-  {
-    return _planned_probe_row_bytes;
-  }
 
   /// A RIGHT join fused with the COUNT above it that groups on the build key alone: it emits
   /// `[build key, BIGINT count]`, the count of a key with P build rows and M counted matches
@@ -940,8 +932,7 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::mutex _pending_probe_ranges_mutex;
   [[nodiscard]] bool has_pending_probe_ranges();
 
-  bool _right_may_stream            = false;
-  uint64_t _planned_probe_row_bytes = 0;
+  bool _right_may_stream = false;
   std::optional<build_count_spec> _build_counts;
   std::once_flag _probe_schema_once;
   std::unique_ptr<cudf::table> _probe_schema;
@@ -981,6 +972,17 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
                            cudf::device_span<cudf::size_type const> matched,
                            cucascade::memory::memory_space* space,
                            ::cuda::stream_ref stream);
+
+  /// A join that counts its build matches: adds a pair task's @p counts, one per row of build batch
+  /// @p batch_id, to the batch's counts, which the first call allocates in @p space.
+  void add_build_counts(std::uint64_t batch_id,
+                        rmm::device_uvector<std::int64_t> const& counts,
+                        cucascade::memory::memory_space* space,
+                        ::cuda::stream_ref stream);
+
+  /// A join that counts its build matches: its output columns, `[build key, count]`, without rows.
+  [[nodiscard]] std::unique_ptr<cudf::table> empty_count_table(
+    cudf::table_view const& build_view) const;
 
   /// Zero-row tables with the columns the batches of the probe side and of the build side arrive
   /// with, each taken from the first batch of its side a pair task joins. A last step pads the

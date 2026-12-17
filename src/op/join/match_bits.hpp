@@ -74,6 +74,10 @@ struct match_bits {
   std::size_t rows = 0;
   /// The GPU space `words` was allocated in.
   cucascade::memory::memory_space* space = nullptr;
+  /// A RIGHT join that counts its build matches keeps these instead of `words`: per build row, the
+  /// probe rows that matched it. Each pair task counts into an array of its own and adds it here
+  /// after its last allocation, so a retried pair is counted once.
+  std::unique_ptr<rmm::device_uvector<std::int64_t>> counts;
 };
 
 /**

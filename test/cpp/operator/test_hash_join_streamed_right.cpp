@@ -252,6 +252,16 @@ void size_as_build_probe(right_join_harness& h, std::size_t partitions)
   h.hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
 }
 
+/// Leaves the join STANDARD, as a build over its budgets does: one partition, pinned to a GPU, so
+/// the join pairs batches and records its build matches (or counts) across tasks.
+void size_as_standard(right_join_harness& h)
+{
+  REQUIRE_FALSE(h.hash_join->is_build_probe_mode());
+  h.hash_join->set_placement(
+    std::make_shared<const partition_placement>(partition_placement::round_robin(1, {0})));
+  REQUIRE(h.hash_join->records_matches());
+}
+
 /// The tasks one task-creation request makes: as task_creator's worker, which asks for input
 /// until the join has none.
 std::vector<std::unique_ptr<operator_data>> create_tasks(right_join_harness& h)
@@ -433,12 +443,17 @@ std::optional<collected> run_one_partition(std::optional<count_spec> const& coun
                                            bool probe_finishes_first,
                                            std::optional<std::size_t> failing_task = std::nullopt,
                                            std::size_t fail_at                     = 0,
-                                           task_end* ended                         = nullptr)
+                                           task_end* ended                         = nullptr,
+                                           bool standard                           = false)
 {
   failing_allocator allocator;
   auto h      = make_harness(counts);
   auto& space = *gpu_space();
-  size_as_build_probe(*h, 1);
+  if (standard) {
+    size_as_standard(*h);
+  } else {
+    size_as_build_probe(*h, 1);
+  }
   h->hash_join->push_data_batch_partitioned("build", make_batch({build}, space), 0);
   h->build_src_pipeline->finished = true;
   for (auto const& rows : probe) {
@@ -492,8 +507,12 @@ TEST_CASE(
              std::pair{std::vector<join_key>{}, k_probe});
   // The probe pipeline closes before the last probe task ends, or after it.
   bool const probe_finishes_first = GENERATE(true, false);
+  // BUILD_PROBE keeps the build's hash table; STANDARD pairs the build batch with the probe
+  // batches (a counting join's build is one batch per partition) and emits in a last step.
+  bool const standard = GENERATE(false, true);
 
-  auto const out = run_one_partition(spec, build, probe, probe_finishes_first);
+  auto const out =
+    run_one_partition(spec, build, probe, probe_finishes_first, std::nullopt, 0, nullptr, standard);
   REQUIRE(out.has_value());
   if (spec) {
     CHECK(out->counts == expected_counts(build, flatten(probe), *spec));
@@ -545,11 +564,14 @@ TEST_CASE(
   "nothing",
   "[hash_join][streamed_right]")
 {
-  // Tasks in order: the build with the first probe batch, two probe batches, the emit task; or,
-  // with no probe batch, the emit task of a never-probed build.
+  // BUILD_PROBE tasks in order: the build with the first probe batch, two probe batches, the emit
+  // task; or, with no probe batch, the emit task of a never-probed build. STANDARD: one pair task
+  // with the three probe batches, then the build batch's last step; or one task for a build with
+  // no probe batch.
+  bool const standard     = GENERATE(false, true);
   bool const never_probed = GENERATE(false, true);
   auto const probe        = never_probed ? std::vector<std::vector<probe_row>>{} : k_probe;
-  auto const tasks        = never_probed ? std::size_t{1} : std::size_t{4};
+  auto const tasks        = never_probed ? std::size_t{1} : (standard ? 2 : std::size_t{4});
   auto const spec         = GENERATE(std::optional<count_spec>{count_spec{0, 1, 0}},
                              std::optional<count_spec>{count_spec{0, std::nullopt, 1}},
                              std::optional<count_spec>{});
@@ -557,9 +579,10 @@ TEST_CASE(
   for (std::size_t task = 0; task < tasks; ++task) {
     std::size_t retried = 0;
     for (std::size_t fail_at = 0;; ++fail_at) {
-      auto ended     = task_end::clean;
-      auto const out = run_one_partition(spec, k_build, probe, true, task, fail_at, &ended);
-      INFO("task " << task << ", allocation " << fail_at);
+      auto ended = task_end::clean;
+      auto const out =
+        run_one_partition(spec, k_build, probe, true, task, fail_at, &ended, standard);
+      INFO("standard " << standard << ", task " << task << ", allocation " << fail_at);
       // Every allocation failure of a task is one the executor retries: none ends the query.
       REQUIRE(ended != task_end::failed);
       REQUIRE(out.has_value());
@@ -574,6 +597,41 @@ TEST_CASE(
     }
     CHECK(retried > 0);
   }
+}
+
+TEST_CASE(
+  "hash_join streamed RIGHT: a STANDARD counting join adds the counts of every pair task of its "
+  "build batch",
+  "[hash_join][streamed_right]")
+{
+  // Each probe batch arrives after the last pair task ran, so each one gets a pair task of its
+  // own, and the build batch's counts collect all three before its last step.
+  auto const spec = GENERATE(count_spec{0, 1, 0}, count_spec{0, std::nullopt, 1});
+  auto h          = make_harness(spec);
+  auto& space     = *gpu_space();
+  size_as_standard(*h);
+  h->hash_join->push_data_batch_partitioned("build", make_batch({k_build}, space), 0);
+  h->build_src_pipeline->finished = true;
+
+  collected out;
+  std::size_t pair_tasks = 0;
+  for (auto const& rows : k_probe) {
+    h->hash_join->push_data_batch_partitioned("default", probe_batch(rows, space), 0);
+    auto tasks = create_tasks(*h);
+    REQUIRE(tasks.size() == 1);
+    out.add(*run_task(*h, *tasks[0], nullptr, std::nullopt).first, true);
+    ++pair_tasks;
+    // A pair returns no row: the counts are not final before the probe side ends.
+    CHECK(out.counts.empty());
+  }
+  CHECK(pair_tasks == k_probe.size());
+  h->probe_src_pipeline->finished = true;
+  auto last_step                  = create_tasks(*h);
+  REQUIRE(last_step.size() == 1);
+  out.add(*run_task(*h, *last_step[0], nullptr, std::nullopt).first, true);
+  require_finished(*h);
+  std::ranges::sort(out.counts);
+  CHECK(out.counts == expected_counts(k_build, flatten(k_probe), spec));
 }
 
 TEST_CASE("hash_join streamed RIGHT: two partitions, each key counted in its own",

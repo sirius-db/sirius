@@ -50,6 +50,12 @@ void count_build_matches(rmm::device_uvector<std::int64_t>& counts,
                          cudf::size_type counted_offset,
                          ::cuda::stream_ref stream);
 
+/// Add `addend[i]` to `counts[i]` for every row, with an atomic add, so concurrent calls over one
+/// array are safe. Allocates nothing.
+void add_counts(rmm::device_uvector<std::int64_t>& counts,
+                rmm::device_uvector<std::int64_t> const& addend,
+                ::cuda::stream_ref stream);
+
 /// Replace each zero count by `unmatched_fill`.
 void fill_unmatched_counts(rmm::device_uvector<std::int64_t>& counts,
                            std::int64_t unmatched_fill,

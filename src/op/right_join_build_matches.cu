@@ -29,6 +29,8 @@
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
 
+#include <stdexcept>
+
 namespace sirius::op {
 
 namespace {
@@ -70,6 +72,15 @@ struct count_pair {
   }
 };
 
+struct add_count {
+  unsigned long long* counts;
+  std::int64_t const* addend;
+  __device__ void operator()(std::size_t i) const
+  {
+    if (addend[i] != 0) { atomicAdd(counts + i, static_cast<unsigned long long>(addend[i])); }
+  }
+};
+
 struct fill_zero {
   std::int64_t fill;
   __device__ std::int64_t operator()(std::int64_t count) const { return count == 0 ? fill : count; }
@@ -94,6 +105,20 @@ void count_build_matches(rmm::device_uvector<std::int64_t>& counts,
                                 build_rows.data(),
                                 counted_mask,
                                 counted_offset});
+}
+
+void add_counts(rmm::device_uvector<std::int64_t>& counts,
+                rmm::device_uvector<std::int64_t> const& addend,
+                ::cuda::stream_ref stream)
+{
+  if (counts.size() != addend.size()) {
+    throw std::logic_error("add_counts: the counts and the addend differ in length");
+  }
+  thrust::for_each_n(
+    rmm::exec_policy_nosync(stream),
+    thrust::counting_iterator<std::size_t>{0},
+    counts.size(),
+    add_count{reinterpret_cast<unsigned long long*>(counts.data()), addend.data()});
 }
 
 void fill_unmatched_counts(rmm::device_uvector<std::int64_t>& counts,

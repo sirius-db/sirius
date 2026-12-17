@@ -1916,8 +1916,9 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
   // A join that preserves a side it can record matches for (LEFT, ANTI, RIGHT, FULL OUTER, and a
   // RIGHT ANTI that keeps no build) pairs each probe batch with each build batch of its partition
   // and decides the unmatched rows itself, so both sides may stay in batches. A join that keeps
-  // its hash table asks for the whole build again when it picks that mode.
-  if (hash_join.can_record_matches()) { return false; }
+  // its hash table asks for the whole build again when it picks that mode. A join that counts its
+  // build matches emits one row per build key and batch, so a key's build rows must share a batch.
+  if (hash_join.can_record_matches()) { return is_build && hash_join.build_counts().has_value(); }
   switch (hash_join.join_type) {
     case duckdb::JoinType::LEFT:
     case duckdb::JoinType::SINGLE:
@@ -1931,10 +1932,7 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
       // A kept-build join folds its build into one hash table per partition and streams the probe.
       if (hash_join.kept_build_streaming()) { return is_build; }
       return !is_build;
-    case duckdb::JoinType::RIGHT:
-      // A join that counts its build matches emits one row per build key and task, so a key's
-      // build rows must share a task even when the join runs STANDARD.
-      return !is_build || hash_join.build_counts().has_value();
+    case duckdb::JoinType::RIGHT: return !is_build;
     case duckdb::JoinType::OUTER: return true;
     case duckdb::JoinType::INNER: return false;
     default:
@@ -2091,8 +2089,6 @@ void wrap_join(sirius::op::sirius_physical_operator& join_op,
                               hash_join.join_type == duckdb::JoinType::RIGHT &&
                               !hash_join.is_mixed_join();
     hash_join.set_right_may_stream(right_stream);
-    hash_join.set_planned_probe_row_bytes(sirius::planner::estimate_bytes_per_row(
-      hash_join.children[0]->types, op_params.avg_variable_column_bytes));
     if (hash_join.build_counts() && !right_stream) {
       throw std::logic_error("a hash join counting its build matches must stream its probe");
     }
