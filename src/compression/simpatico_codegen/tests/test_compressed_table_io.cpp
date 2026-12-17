@@ -909,6 +909,58 @@ void test_nvcomp_corrupt_frame_fails_decode()
   }
 }
 
+// The small-dictionary decode sizes its output from the stored longest key and decoded chars. One
+// that understates either only bounds the gather, and the decode fails once its session completes.
+void test_dictionary_stored_sizes_checked()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  std::vector<std::string> const keys{"A", "BB", "CCC", "DDDDDDDD", "EEEEEEEEEEEEEEEEEEEE"};
+  std::vector<std::string> values(5000);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    values[i] = keys[(i * 3 + i / 11) % keys.size()];
+  auto const input = make_strings_column(values, {}, stream);
+  auto ct          = simpatico::compress_with_plan(
+    cudf::table_view{{input->view()}}, "input -> dictionary\n", stream, mr);
+  auto& nodes = ct.columns.front().plan_tree->nodes;
+  auto node   = std::find_if(
+    nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "dictionary" && n.rep; });
+  expect(node != nodes.end(), "dictionary stored sizes: plan has no dictionary leaf");
+  auto* rep = dynamic_cast<simpatico::dictionary_compressed_representation*>(node->rep.get());
+  expect(rep != nullptr && rep->max_key_bytes == 20 && rep->decoded_chars > 0,
+         "dictionary stored sizes: the leaf stores its longest key and decoded chars");
+  auto const max_key_bytes = rep->max_key_bytes;
+  auto const decoded_chars = rep->decoded_chars;
+  auto const decode        = [&] {
+    return simpatico::decompress_standalone_representation(node->rep.get(), stream, mr, nullptr);
+  };
+  auto const intact = decode();
+  expect(intact != nullptr && strings_equal(input->view(), intact->view(), stream),
+         "dictionary stored sizes: the intact leaf decodes");
+
+  struct corruption {
+    char const* what;
+    std::int32_t max_key_bytes;
+    std::int64_t decoded_chars;
+  };
+  corruption const corruptions[] = {
+    {"a longest key below the real one", max_key_bytes - 1, decoded_chars},
+    {"decoded chars below the real count", max_key_bytes, decoded_chars - 7},
+    {"decoded chars above the real count", max_key_bytes, decoded_chars + 16},
+  };
+  for (auto const& c : corruptions) {
+    rep->max_key_bytes = c.max_key_bytes;
+    rep->decoded_chars = c.decoded_chars;
+    expect(throws<std::runtime_error>([&] { (void)decode(); }),
+           (std::string("dictionary stored sizes: ") + c.what + " fails the decode").c_str());
+  }
+  rep->max_key_bytes  = max_key_bytes;
+  rep->decoded_chars  = decoded_chars;
+  auto const restored = decode();
+  expect(restored != nullptr && strings_equal(input->view(), restored->view(), stream),
+         "dictionary stored sizes: the leaf decodes again with its real sizes");
+}
+
 // Reconstruction must preserve the format, and must guard callers that do not
 // come through the .hpln parser (e.g. the decode bridge).
 void test_nvcomp_reconstruction_metadata()
@@ -1953,6 +2005,7 @@ int main()
     {"error_bad_version", test_error_bad_version},
     {"nvcomp_payload_compatibility", test_nvcomp_payload_compatibility},
     {"nvcomp_corrupt_frame", test_nvcomp_corrupt_frame_fails_decode},
+    {"dictionary_stored_sizes", test_dictionary_stored_sizes_checked},
     {"nvcomp_reconstruction_metadata", test_nvcomp_reconstruction_metadata},
     {"identity_string_roundtrip", test_identity_string_roundtrip},
     {"str_split_plan_shapes", test_str_split_plan_shapes_roundtrip},

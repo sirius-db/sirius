@@ -888,6 +888,11 @@ void DecodeWalk::materialize(NodeId nid)
     }
   }
   auto rep = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  // The stored decoded chars count every encoded row, so they only bound a selection's survivors.
+  if (sel != nullptr) {
+    if (auto* const dictionary = dynamic_cast<dictionary_compressed_representation*>(rep.get()))
+      dictionary->decoded_chars_bound_only = true;
+  }
   if (auto* const split = dynamic_cast<str_split_compressed_representation*>(rep.get())) {
     store(key, split->release_strings(frame));
     return;

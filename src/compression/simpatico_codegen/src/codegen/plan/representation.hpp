@@ -245,6 +245,9 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   // The longest key in bytes and the chars a full decode writes, -1 when unknown.
   std::int32_t max_key_bytes = -1;
   std::int64_t decoded_chars = -1;
+  // Set when the indices are a subset of the encoded rows, so decoded_chars only bounds their
+  // chars.
+  bool decoded_chars_bound_only = false;
 
   /**
    * @brief Take ownership of an encoded dictionary and prepare its key-width metadata.
