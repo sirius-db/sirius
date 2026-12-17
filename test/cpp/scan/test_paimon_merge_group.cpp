@@ -1,0 +1,44 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "catch.hpp"
+#include "op/scan/paimon/merge_group.hpp"
+
+namespace {
+using namespace sirius::op::scan::paimon_parquet;
+
+TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_merge_group]")
+{
+  merge_layout p{{{"a", 3, 1, 3}, {"b", 2, 1, 2}, {"c", 1, 1, 1}, {"d", 1, 4, 4}, {"e", 1, 5, 5}},
+                 {{{{1, 3}, {0}, {2}}}, {{{4}}}}};
+  auto& runs = p.groups.front().runs;
+  REQUIRE(deduplicate_workspace(p, 3) > 0);
+  REQUIRE_THROWS_AS(deduplicate_workspace(p, 2), std::length_error);
+  SECTION("missing file") { p.groups.pop_back(); }
+  SECTION("repeated despite complete membership") { runs.push_back({0}); }
+  SECTION("wrong ordinal") { runs[1] = {9}; }
+  SECTION("no key order") { p.files[0].min_key.reset(); }
+  SECTION("inverted bounds") { p.files[0].min_key = 5; }
+  SECTION("duplicate identity") { p.files[3].path = "b"; }
+  SECTION("missing rows") { p.files[3].row_count = 0; }
+  SECTION("empty run") { runs[0].clear(); }
+  SECTION("empty group") { runs.clear(); }
+  SECTION("same key split across groups") { p.files[4].min_key = 4; }
+  SECTION("file order") { runs[0] = {3, 1}; }
+  SECTION("equal adjacent bounds within a run") { p.files[3].min_key = 2; }
+  REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);
+}
+
+TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")
+{
+  // Two runs, three files. Each decoded run may have several batches.
+  merge_layout p{{{"a", 1048576, 1, 2}, {"b", 1048576, 3, 4}, {"c", 2097152, 1, 4}},
+                 {{{{0, 1}, {2}}}}};
+  // Per row: two copies of (3 x int64 + int8) and winners (2 x int64 + int8),
+  // with 11 validity bits. Four scalars each have data and validity storage.
+  REQUIRE(deduplicate_workspace(p, 2) == 4194304ULL * 67 + 11 * 524288 + 2048);
+  REQUIRE(deduplicate_workspace(p, 2) > 64ULL * 1024 * 1024);
+  p.files[2].row_count = std::numeric_limits<int32_t>::max() - 2097152;
+  REQUIRE(deduplicate_workspace(p, 2) > 0);
+  ++p.files[2].row_count;
+  REQUIRE_THROWS_AS(deduplicate_workspace(p, 2), std::length_error);
+}
+}  // namespace

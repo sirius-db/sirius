@@ -31,6 +31,7 @@ target_sources(
           scan/host_keep_mask.cpp
           scan/key_range_pruning.cpp
           scan/owning_table_view.cpp
+          scan/paimon/deduplicate.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_byte_range.cpp
           scan/parquet_source_filter.cpp
