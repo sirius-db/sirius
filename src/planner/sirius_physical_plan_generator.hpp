@@ -27,6 +27,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "planner/delim_cte_proof.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -293,7 +294,7 @@ class sirius_physical_plan_generator {
 
   //! One key of the row order under which `plan_dedup` carries each group's row.
   struct dedup_order_key {
-    duckdb::idx_t column;                  //!< Child column of the key
+    std::size_t column;                    //!< Child column of the key
     sirius::ast::order_modifier modifier;  //!< Direction and NULL placement
   };
 
@@ -303,10 +304,10 @@ class sirius_physical_plan_generator {
   //! empty.
   static duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_dedup(
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
-    std::span<duckdb::idx_t const> key_columns,
-    std::span<duckdb::idx_t const> carried_columns,
+    std::span<std::size_t const> key_columns,
+    std::span<std::size_t const> carried_columns,
     std::span<dedup_order_key const> order,
-    duckdb::idx_t estimated_cardinality);
+    std::size_t estimated_cardinality);
 
   //! `plan_dedup` keyed on every column of @p child, in order, with nothing carried: the
   //! deduplication a distinct `UNION`, `EXCEPT` or `INTERSECT` applies to its result.
