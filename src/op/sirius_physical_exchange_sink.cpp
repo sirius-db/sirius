@@ -23,7 +23,6 @@
 #include "log/logging.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sort_equal_key_cut.hpp"
-#include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -369,11 +368,9 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
 
 void sirius_physical_exchange_sink::on_finalize_operator()
 {
-  // Abort notifies receivers, but a standalone sender has no paired source to fail its execution.
-  // Only standalone senders defer non-standard exceptions to try every target. A paired
-  // sink must propagate them directly rather than reduce them to a generic abort message.
-  auto const pipeline   = get_pipeline();
-  bool const standalone = pipeline && pipeline->is_query_terminal();
+  // A pre-closed streaming source can finalize this sink before set_pipeline() reaches it.
+  // The plan already has parent links, and only a root sink lacks a paired source to report errors.
+  bool const standalone = get_parent_op() == nullptr;
   std::exception_ptr first_error;
   auto const close_failed = [&](exchange::worker_t r, char const* reason) {
     if (standalone && !first_error) { first_error = std::current_exception(); }
@@ -397,6 +394,7 @@ void sirius_physical_exchange_sink::on_finalize_operator()
     } catch (std::exception const& e) {
       close_failed(r, e.what());
     } catch (...) {
+      // A paired sink must not replace a non-standard exception with a generic abort.
       if (!standalone) { throw; }
       close_failed(r, "unknown error");
     }
