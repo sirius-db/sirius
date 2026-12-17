@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_decoder.hpp"
+#include "op/scan/sirius_gpu_scan_operator_data.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -8,6 +9,8 @@
 
 #include <catch.hpp>
 #include <core_functions_extension.hpp>
+#include <cucascade/memory/memory_reservation_manager.hpp>
+#include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <duckdb.hpp>
 #include <parquet_extension.hpp>
 #include <utils/local_ioctx.hpp>
@@ -224,6 +227,56 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
     REQUIRE(f.opened == 2);
   }
   REQUIRE(f.lease.expired());
+}
+
+TEST_CASE("Paimon append releases file handles with a shared uring cache",
+          "[scan][paimon_append][paimon_cached_files]")
+{
+  fixture f;
+  f.write(64);
+  auto const seed = f.split->files.front();
+  // More distinct opens than a 1024-FD process can retain, even for one FD per file.
+  for (int i = 1; i < 1024; ++i) {
+    auto copy = seed;
+    copy.path = (f.dir / (std::to_string(i) + ".parquet")).string();
+    fs::copy_file(seed.path, copy.path);
+    f.split->files.push_back(std::move(copy));
+  }
+
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(2ULL << 30)
+    .set_reservation_fraction_per_gpu(0.75)
+    .set_per_numa_region_capacity(256ULL << 20)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(1.0);
+  cucascade::memory::memory_reservation_manager memory(builder.build());
+  auto ctx = sirius::test::make_test_local_ioctx();
+  cucascade::io::cache::config config;
+  config.mode = cucascade::io::cache::cache_mode::cucs;
+  config.apply_mode();
+  ctx->initialize_cache(memory, config, nullptr);
+  REQUIRE(ctx->uses_fs_cache());
+
+  // A generation can outlive the datasource and keep the underlying file open.
+  std::vector<std::weak_ptr<cucascade::io::io_object const>> opened;
+  for (std::size_t i = 0; i < f.split->files.size(); i += 2) {
+    INFO(i);
+    std::shared_ptr<prepared_group> group = f.open(i, ctx);
+    REQUIRE(group->sources.size() == 2);
+    for (auto const& source : group->sources) {
+      opened.push_back(source.datasource->get_io_object().weak_from_this());
+      REQUIRE_FALSE(opened.back().expired());
+    }
+    sirius::op::scan::scan_operator_input input(std::move(group), nullptr, 0, 0);
+  }
+  // Join reactor completions before checking, but keep the cache alive.
+  ctx->shutdown();
+  REQUIRE(ctx->uses_fs_cache());
+  REQUIRE(f.lease.expired());
+  REQUIRE(opened.size() == 1024);
+  for (auto const& handle : opened)
+    REQUIRE(handle.expired());
 }
 
 TEST_CASE("Paimon append waits for the previous output and reopens after a later file fails",
