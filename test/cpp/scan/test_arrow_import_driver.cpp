@@ -458,15 +458,18 @@ TEST_CASE("Qualified Arrow preserves independent cancellation before and during 
   if (during) {
     sirius::test::preparation::hold allocating;
     h.backing.seen->before_allocate = [&] { allocating.wait(); };
-    auto consuming                  = std::async(std::launch::async, [&] {
+    auto claim                      = h.driver->try_claim_split({});
+    REQUIRE(std::holds_alternative<sm::preparation_job>(claim));
+    auto consuming = std::async(std::launch::async, [&] {
       try {
-        (void)h.next(sm::preparation_stop_token{stop.get_token()});
+        (void)std::get<sm::preparation_job>(std::move(claim))
+          .run(sm::preparation_stop_token{stop.get_token()});
       } catch (...) {
         return std::current_exception();
       }
       return std::exception_ptr{};
     });
-    bool entered                    = allocating.await();
+    bool entered   = allocating.await();
     cancel();
     allocating.release();
     error = consuming.get();
@@ -2572,19 +2575,20 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   CHECK_FALSE(error_before_stop);
   CHECK(publications_before_stop == 1);
   CHECK(publications == 1);
-  CHECK(completion.has_error() == (read_fails || reason != sm::stop_reason::normal_eos));
+  bool const expect_error = read_fails || reason != sm::stop_reason::normal_eos;
+  CHECK(completion.has_error() == expect_error);
+  auto terminal = completion.terminal_error();
+  REQUIRE(static_cast<bool>(terminal) == expect_error);
   if (reason == sm::stop_reason::user_cancel)
-    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()), sirius::query_interrupted);
+    CHECK_THROWS_AS(std::rethrow_exception(terminal), sirius::query_interrupted);
   if (reason == sm::stop_reason::failure_induced)
-    CHECK_THROWS_WITH(std::rethrow_exception(completion.terminal_error()), "original failure");
+    CHECK_THROWS_WITH(std::rethrow_exception(terminal), "original failure");
   CHECK(failures == (push && read_fails ? 1 : 0));
   CHECK_FALSE(h.gate->active.load());
   CHECK(h.ledger->permits_in_flight() == 0);
   CHECK(h.ledger->tracked_units() == 0);
   CHECK(h.backing.seen->allocated_bytes == 0);
   if (reason == sm::stop_reason::normal_eos && read_fails) {
-    auto terminal = completion.terminal_error();
-    REQUIRE(terminal);
     if (push) {
       try {
         std::rethrow_exception(terminal);
