@@ -612,7 +612,7 @@ TEST_CASE("configuration resolver applies memory.disk.allow_gds", "[context_conf
     return std::get<cucascade::memory::disk_memory_space_config>(*disk).allow_gds;
   };
 
-  CHECK(disk_allow_gds(""));
+  CHECK_FALSE(disk_allow_gds(""));
   CHECK(disk_allow_gds(", allow_gds: true"));
   CHECK_FALSE(disk_allow_gds(", allow_gds: false"));
   REQUIRE_THROWS_WITH(disk_allow_gds(", allow_gds: maybe"),
@@ -641,7 +641,7 @@ TEST_CASE("configuration resolver applies space.disk[].allow_gds", "[context_con
     return std::get<cucascade::memory::disk_memory_space_config>(*disk).allow_gds;
   };
 
-  CHECK(disk_allow_gds(""));
+  CHECK_FALSE(disk_allow_gds(""));
   CHECK(disk_allow_gds(", allow_gds: true"));
   CHECK_FALSE(disk_allow_gds(", allow_gds: false"));
   REQUIRE_THROWS_WITH(disk_allow_gds(", allow_gds: maybe"),
