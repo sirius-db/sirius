@@ -38,8 +38,10 @@ TEST_CASE("Signed Paimon CPU scan delegates the bound snapshot",
   auto missing = connection.Query(prefix + ", snapshot_from_id=999)");
   REQUIRE(missing);
   REQUIRE(missing->HasError());
-  REQUIRE(missing->GetError().find("Paimon requested snapshot does not exist: 999") !=
-          std::string::npos);
+  REQUIRE(missing->GetErrorType() == duckdb::ExceptionType::BINDER);
+  auto const& error = missing->GetError();
+  REQUIRE(error.substr(0, error.find('\n')) ==
+          "Binder Error: Not exist: Paimon requested snapshot does not exist: 999");
   // Resolve latest on the same connection after the binder error.
   check_snapshot(prefix + ")", 2);
 }
