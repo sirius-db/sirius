@@ -114,11 +114,57 @@ investigated in [#3033](https://github.com/sirius-db/sirius/issues/3033), `ATTEM
 `query_id`, not the audit ID. Never combine retries. Emit one record per milestone for each unique
 initial instance, not for batch common, incremental scan ranges or duplicate deliveries.
 
-- Include full `instance` and `window` (local to CN and attempt). `accepted` means successful submission
-  with local `total` (`instances_number`); `rejected` has only `instance` and no report.
-  Record `reply`, `start` (measured `demand`, `occupied`), `end`, one final `report` with `cause`,
-  and safe `retired`. Hold the concurrent pair open through dispatch replies, not every short execution.
-- Targeted instances also use `build`, `built`, `waiting` and `sender_done`. For P6 record `occupied`
+### Submission and execution windows
+
+Correlate every member event by `(ATTEMPT, full instance ID)` on one CN. Successful submission
+does not imply admission, an open execution window or a successful dispatch reply. Do not wait for
+a window to reply or use a queue ticket as a window ID.
+
+| Member event | `window` and required evidence |
+| --- | --- |
+| `build`, `built`, `accepted` | Omit while unbound. `accepted` records successful submission and local `total` (`instances_number`). |
+| `reply` | Optional ID. Record actual dispatch response write after submission, even if before `start` or after `retired`. Required for success. |
+| `start`, `end` | Both required for execution, with the same ID. `start` binds it uniquely within the CN and attempt. |
+| `waiting`, `failed`, `sender_done` | Same ID, inside the execution interval. |
+| `stop`, `report`, `retired` | Same ID for a member that ran. If never admitted, omit or use null on `stop` and `report`; **explicit `window: null` on `retired`** is required. |
+| `rejected` | Only `instance`. Never submitted; no other member events or final report. |
+
+For a submitted member that never ran, the adapter must verify cancellation or expiry **for that
+instance** from the admission outcome and final cleanup, including that no permit was granted and
+no window opened. Only then emit `retired` with JSON `"window":null`. A missing field is unknown
+(BLOCKED), not proof. The runner holds recovery while it checks any outstanding final report,
+subject to the watchdog. A contradictory report fails even if it arrives in a later read.
+A `queued` gate, stop request or absent `start`/`end` is insufficient. Never emit execution events,
+execution usage or a permit return for this member. Record an actual `stop` if issued.
+Every accepted member still needs exactly one final `report` with `cause` and safe
+`retired`, in either order. For example, after a confirmed cancellation:
+
+```text
+1 A rpc-A report {"instance":"i3","cause":"cancelled"}
+1 A rpc-A retired {"instance":"i3","window":null}
+```
+
+`report.cause` is the reason reported to the FE, not the local interrupt that removed a waiter.
+When a fragment or peer fails, a queued sibling must have its own `stop` after the fault and
+before retirement, report `fragment_failed` or `peer_lost` respectively, and prove no window
+opened. Do not replace the original failure with `cancelled`. Direct cancellation and expiry
+use `cancelled` and `deadline`; a queue withdrawal need not involve a separate stop request.
+
+Use positive integer window IDs or their canonical decimal strings (`7` and `"7"` identify
+the same window). Symbolic IDs such as `"w-rx"` remain valid. Reject zero, signed or zero-padded
+numbers, empty IDs and surrounding whitespace. Early events or replies may carry an ID only if
+it matches the later actual window. It never proves execution. A fabricated ID on an unstarted
+member, partial interval, conflicting ID or successful report without execution fails validation.
+
+`total`, `start.demand` and `start.occupied` are separate positive integers. Measure execution
+demand (including dependencies) and actual occupancy, not client, queue or instance counts.
+Check the CN and occupancy before unblocking fault injection, not just at the final verdict.
+Occupancy cannot exceed the CN limit except for the existing single-slot downstream-first check.
+Hold the controlled concurrent pair open through both replies, not every short execution.
+
+### Scenario evidence
+
+- For P6 record the separate `build.occupied` snapshot (positive and below the CN limit)
   and the downstream `receiver` instance ID on the producer's `build`. An observed stream can supply
   the same pairing instead. P6 does not require batch delivery.
 - For `produced` and `consumed` include `edge`, full `sender` and `receiver` instance IDs and data
@@ -132,9 +178,13 @@ initial instance, not for batch common, incremental scan ranges or duplicate del
   Without this mapping, do not claim success. A sibling that completed successfully before the fault
   keeps its own successful report even if reported later. Flush the owner's `released` after cleanup and permit
   return, before waiting for C: the runner will not submit C on client failure alone.
-- P5: gate second arrivals until both `admitted`; record opposite `queued` placements. Independently
+- P5: record each owner's `admitted` between submission and execution. Gate second arrivals until
+  both admissions; record opposite `queued` placements. Independently
   establish both waiting dependencies before either deadline and emit `1 A ATTEMPT cycle {"other":"B_ATTEMPT"}`.
-  Queue markers alone cannot establish a cycle. Report each deadline, FE error and release at its owner.
+  Queue markers alone cannot establish a cycle. Record each deadline, running owner's `stop`,
+  FE error and real release at its owner. Each opposite waiter needs its own no-window retirement
+  and `deadline` report. Flush each release when it happens. The runner retains its position but
+  waits for both releases and all accepted A/B members to retire before submitting C.
 - Peer shutdown: emit `1 A ... streaming_with_2` with `endpoint` and `1 B ... local_only` before injection.
   Scope A/B lifecycle evidence to the survivor. Confirm `2 C ... new_endpoint` with a distinct `endpoint`
   used by C. Crash reporting and restart identity mapping need real adapter support. See `tests/test_acceptance.py`.
