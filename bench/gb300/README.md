@@ -6,6 +6,11 @@ runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-
 Use the [shared replay entry point](../README.md) with this hardware's
 [configs](configs/) and [selected results](results/README.md).
 
+The [main `13470d33` result summary](results/RESULTS_MAIN13470_MATCHED.md)
+combines the host- and GPU-memory sweeps with matched 21-query SF3000 totals
+that exclude Q18. It links the cold, hot, and host-pinned TPC-H reruns on the
+same build.
+
 ```bash
 bash bench/gb300/replay.sh 1000 cold --dry-run
 bash bench/gb300/replay.sh 1000 hot --dry-run

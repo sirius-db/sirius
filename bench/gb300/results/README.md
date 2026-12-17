@@ -3,6 +3,8 @@
 The [Sirius main `13470d33` reruns](RESULTS_MAIN13470_CACHEOFF.md) give a
 consistent-build cold, hot, and host-pinned snapshot with DuckDB's external
 file cache disabled. The selected historical results below remain separate.
+The [matching-build memory sweep summary](RESULTS_MAIN13470_MATCHED.md) shows
+both host and GPU budgets, excluding Q18 from every SF3000 row for comparison.
 
 ## Replay from this PR
 
