@@ -39,6 +39,7 @@
 #include <pipeline/repository_wiring.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -115,7 +116,8 @@ std::unique_ptr<reclaim_join_harness> make_reclaim_join_harness(duckdb::JoinType
       duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER, duckdb::LogicalType::BOOLEAN};
   } else if (join_type == duckdb::JoinType::SEMI || join_type == duckdb::JoinType::ANTI) {
     h->logical_join->types = {duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER};
-  } else if (join_type == duckdb::JoinType::RIGHT_SEMI) {
+  } else if (join_type == duckdb::JoinType::RIGHT_SEMI ||
+             join_type == duckdb::JoinType::RIGHT_ANTI) {
     h->logical_join->types = {duckdb::LogicalType::INTEGER};
   } else {
     h->logical_join->types = {
@@ -658,4 +660,322 @@ TEST_CASE("hash_join kept build allocates its match flags from the build's space
   // current resource.
   CHECK(allocator->get_total_allocated_bytes() - before >= rows + key_copy_bytes);
   CHECK(ambient.allocated_bytes() < 1024);
+}
+
+namespace {
+
+// A streamed RIGHT join over @p rows build keys and one probe batch, sized BUILD_PROBE with one
+// partition, both inputs delivered. It counts its build rows' matches when @p counting.
+std::unique_ptr<reclaim_join_harness> make_streamed_right_join(
+  cucascade::memory::memory_space& space, std::size_t rows, bool counting)
+{
+  auto h = make_reclaim_join_harness(duckdb::JoinType::RIGHT);
+  h->hash_join->set_right_may_stream(true);
+  if (counting) {
+    h->hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+  }
+  auto const strategy = h->hash_join->get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 1);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  h->hash_join->push_data_batch_partitioned("build", make_build_keys_batch(space, rows, false), 0);
+  h->hash_join->push_data_batch_partitioned(
+    "default",
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32),
+    0);
+  h->probe_src_pipeline->finished = true;
+  h->build_src_pipeline->finished = true;
+  return h;
+}
+
+}  // namespace
+
+// A streamed RIGHT join keeps a flag for each build row, or a count when it counts its matches,
+// as long as its table. They are leased with the table: the task that builds is not charged for
+// them, and the emit task that frees them and the table is not credited.
+TEST_CASE("hash_join streamed RIGHT leases its flags and counts with its table",
+          "[hash_join][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t mib         = std::size_t{1} << 20;
+  constexpr std::size_t rows        = std::size_t{1} << 16;
+  constexpr std::size_t table_bytes = rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
+
+  bool const counting             = GENERATE(false, true);
+  std::size_t const per_row_bytes = rows * (counting ? sizeof(std::int64_t) : sizeof(std::uint8_t));
+  CAPTURE(counting);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  auto h            = make_streamed_right_join(*space, rows, counting);
+
+  // The build-and-probe task, under a reservation attached to its thread as a pipeline task's is.
+  // Inputs stay alive past the measurements, so freeing them is not credited to a task.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const probe_input = h->hash_join->get_next_task_input_data();
+  REQUIRE(probe_input != nullptr);
+  REQUIRE(h->hash_join->execute(*probe_input, stream) != nullptr);
+  // Once its output is gone the task holds nothing: the flags or counts are leased.
+  CHECK(allocator->get_allocated_bytes(stream) == 0);
+  allocator->reset_stream_reservation(stream);
+
+  // The emit task. The bytes of the table and of the flags or counts leave the total while the
+  // task still holds its reservation, so they were not credited to it.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const emit_input = h->hash_join->get_next_task_input_data();
+  REQUIRE(emit_input != nullptr);
+  auto const before = allocator->get_total_allocated_bytes();
+  REQUIRE(h->hash_join->execute(*emit_input, stream) != nullptr);
+  CHECK(before - allocator->get_total_allocated_bytes() >= table_bytes + per_row_bytes);
+  allocator->reset_stream_reservation(stream);
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
+// A streamed RIGHT build that fails at its table, after its flags or counts were allocated, keeps
+// none of them: the failing task is left with what it held before, and the task that builds again
+// holds nothing of the build once its output is gone.
+TEST_CASE("hash_join streamed RIGHT keeps nothing of a build that fails",
+          "[hash_join][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t kib  = std::size_t{1} << 10;
+  constexpr std::size_t mib  = std::size_t{1} << 20;
+  constexpr std::size_t rows = std::size_t{1} << 16;
+
+  bool const counting             = GENERATE(false, true);
+  std::size_t const per_row_bytes = rows * (counting ? sizeof(std::int64_t) : sizeof(std::uint8_t));
+  CAPTURE(counting);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  auto h            = make_streamed_right_join(*space, rows, counting);
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const input = h->hash_join->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+
+  // The first task cannot go past its reservation, which has room for the flags or counts and
+  // not for the table, and holds an allocation of its own so that a free credited to it shows. A
+  // blocker leaves the space no room for the lease, so the build is charged to the task.
+  REQUIRE(allocator->attach_reservation_to_tracker(
+    stream,
+    space->make_reservation_or_null(per_row_bytes + 64 * kib),
+    std::make_unique<cucascade::memory::fail_reservation_limit_policy>()));
+  std::optional<rmm::device_buffer> own{
+    std::in_place, 16 * kib, stream, space->get_default_allocator()};
+  auto const held_by_first = allocator->get_allocated_bytes(stream);
+  auto const reservable    = space->get_max_memory() - allocator->get_total_allocated_bytes();
+  auto blocker             = space->make_reservation_or_null(reservable - 64 * kib);
+  REQUIRE(blocker != nullptr);
+  auto const before = allocator->get_total_allocated_bytes();
+
+  REQUIRE_THROWS(h->hash_join->execute(*input, stream));
+  CHECK(allocator->get_total_allocated_bytes() == before);
+  CHECK(allocator->get_allocated_bytes(stream) == held_by_first);
+  own.reset();
+  allocator->reset_stream_reservation(stream);
+  blocker.reset();
+
+  // The task that builds again has room for the lease, and holds an allocation of its own.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  own.emplace(16 * kib, stream, space->get_default_allocator());
+  auto const held_by_second = allocator->get_allocated_bytes(stream);
+  REQUIRE(h->hash_join->execute(*input, stream) != nullptr);
+  CHECK(allocator->get_allocated_bytes(stream) == held_by_second);
+  own.reset();
+  allocator->reset_stream_reservation(stream);
+
+  h->hash_join->on_finalize_operator();
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
+namespace {
+
+// A kept-build join over one partition, sized BUILD_PROBE, whose build CONCAT has split the
+// partition (see sirius_physical_concat::allow_build_split).
+std::unique_ptr<reclaim_join_harness> make_split_kept_build(duckdb::JoinType join_type)
+{
+  auto h = make_reclaim_join_harness(join_type);
+  h->hash_join->set_kept_build_streaming(true);
+  auto const strategy = h->hash_join->get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 1);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  h->hash_join->note_build_split();
+  return h;
+}
+
+std::shared_ptr<cucascade::data_batch> make_probe_batch(cucascade::memory::memory_space& space,
+                                                        std::vector<int32_t> const& keys)
+{
+  std::vector<int32_t> payload(keys.size(), 0);
+  return sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+    space, keys, payload, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32);
+}
+
+// Every batch of every output, as one column.
+std::vector<int32_t> output_rows(operator_data const& output)
+{
+  std::vector<int32_t> rows;
+  for (auto const& batch :
+       dynamic_cast<pipelineable_operator_data const&>(output).get_data_batches()) {
+    auto const ro   = batch->to_read_only();
+    auto const view = sirius::get_cudf_table_view(ro);
+    if (view.num_rows() == 0) { continue; }
+    auto const part = sirius::test::operator_utils::copy_column_to_host<int32_t>(view.column(0));
+    rows.insert(rows.end(), part.begin(), part.end());
+  }
+  return rows;
+}
+
+}  // namespace
+
+// A kept-build partition above the cuDF row limit arrives as several batches. The join builds it
+// once the build producer has finished, so no batch is missing, marks each chunk's rows against
+// every probe batch, and emits one batch per chunk.
+TEST_CASE("hash_join kept build of a split partition builds and emits each chunk",
+          "[hash_join][build_probe][kept_build]")
+{
+  auto const join_type = GENERATE(duckdb::JoinType::RIGHT_SEMI, duckdb::JoinType::RIGHT_ANTI);
+  bool const probed    = GENERATE(true, false);
+  CAPTURE(duckdb::JoinTypeToString(join_type), probed);
+  auto* space       = get_shared_mem_space();
+  auto const stream = sirius::test::operator_utils::default_stream();
+  auto h            = make_split_kept_build(join_type);
+
+  // Keys repeat across chunks: a probe row matches rows of several chunks.
+  for (auto const& keys : std::vector<std::vector<int32_t>>{{1, 2, 3}, {3, 4, 5}, {5, 6, 7}}) {
+    h->hash_join->push_data_batch_partitioned(
+      "build", make_numeric_batch<int32_t>(*space, keys, cudf::type_id::INT32), 0);
+  }
+  if (probed) {
+    h->hash_join->push_data_batch_partitioned("default", make_probe_batch(*space, {3, 6}), 0);
+    h->hash_join->push_data_batch_partitioned("default", make_probe_batch(*space, {1, 9}), 0);
+  }
+  // Until the build producer finishes, the split partition may still miss a batch: it is neither
+  // built nor emitted, even once the probe is done and a task creator asks for input regardless.
+  auto const early = h->hash_join->get_next_task_hint();
+  REQUIRE(early.has_value());
+  CHECK(early->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  h->probe_src_pipeline->finished = true;
+  CHECK(h->hash_join->get_next_task_input_data() == nullptr);
+  h->build_src_pipeline->finished = true;
+
+  std::vector<int32_t> emitted;
+  std::size_t emit_batches = 0;
+  for (int task = 0; task < 8; ++task) {
+    auto const hint = h->hash_join->get_next_task_hint();
+    if (!hint || hint->hint != TaskCreationHint::READY) { break; }
+    auto const input = h->hash_join->get_next_task_input_data();
+    REQUIRE(input != nullptr);
+    auto const output = h->hash_join->execute(*input, stream);
+    REQUIRE(output != nullptr);
+    auto const rows = output_rows(*output);
+    emitted.insert(emitted.end(), rows.begin(), rows.end());
+    auto const batches =
+      dynamic_cast<pipelineable_operator_data const&>(*output).get_data_batches().size();
+    if (batches > 1) { emit_batches = batches; }
+  }
+  std::sort(emitted.begin(), emitted.end());
+
+  std::vector<int32_t> expected;
+  if (join_type == duckdb::JoinType::RIGHT_SEMI) {
+    if (probed) { expected = {1, 3, 3, 6}; }
+  } else {
+    expected = probed ? std::vector<int32_t>{2, 4, 5, 5, 7}
+                      : std::vector<int32_t>{1, 2, 3, 3, 4, 5, 5, 6, 7};
+  }
+  CHECK(emitted == expected);
+  // A never-probed RIGHT_SEMI partition is dropped without an emit task.
+  CHECK(emit_batches == (join_type == duckdb::JoinType::RIGHT_SEMI && !probed ? 0 : 3));
+  CHECK(h->hash_join->all_ports_empty());
+}
+
+// A kept build that fails on a later chunk keeps the chunks it built, as leased state of the slot.
+// The task runs again and builds only the rest.
+TEST_CASE("hash_join kept build of a split partition resumes after a chunk fails",
+          "[hash_join][build_probe][kept_build][held_gpu_state]")
+{
+  constexpr std::size_t kib         = std::size_t{1} << 10;
+  constexpr std::size_t mib         = std::size_t{1} << 20;
+  constexpr std::size_t first_rows  = std::size_t{1} << 16;
+  constexpr std::size_t second_rows = std::size_t{1} << 20;
+
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+
+  auto h = make_split_kept_build(duckdb::JoinType::RIGHT_ANTI);
+  h->hash_join->push_data_batch_partitioned(
+    "build", make_build_keys_batch(*space, first_rows, false), 0);
+  h->hash_join->push_data_batch_partitioned(
+    "build", make_build_keys_batch(*space, second_rows, false), 0);
+  h->hash_join->push_data_batch_partitioned("default", make_probe_batch(*space, {1, 2, 3}), 0);
+  h->build_src_pipeline->finished = true;
+  h->probe_src_pipeline->finished = true;
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const input = h->hash_join->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+
+  // The first attempt cannot go past its small reservation. A blocker leaves the space room to
+  // lease the flags of the first chunk, a byte a row, and not those of the second, which are then
+  // charged to the task, which cannot pay for them.
+  REQUIRE(allocator->attach_reservation_to_tracker(
+    stream,
+    space->make_reservation_or_null(64 * kib),
+    std::make_unique<cucascade::memory::fail_reservation_limit_policy>()));
+  auto const reservable = space->get_max_memory() - allocator->get_total_allocated_bytes();
+  auto blocker          = space->make_reservation_or_null(reservable - 64 * kib - 256 * kib);
+  REQUIRE(blocker != nullptr);
+  auto const before_first = allocator->get_total_allocated_bytes();
+  REQUIRE_THROWS(h->hash_join->execute(*input, stream));
+  // The first chunk's flags stay with the slot, and nothing of the second.
+  auto const kept_first = allocator->get_total_allocated_bytes() - before_first;
+  CHECK(kept_first >= first_rows);
+  CHECK(kept_first < second_rows);
+  CHECK(allocator->get_allocated_bytes(stream) == 0);
+  allocator->reset_stream_reservation(stream);
+  blocker.reset();
+
+  // The task runs again and allocates the second chunk's flags only.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  auto const before_second = allocator->get_total_allocated_bytes();
+  REQUIRE(h->hash_join->execute(*input, stream) != nullptr);
+  auto const kept_second = allocator->get_total_allocated_bytes() - before_second;
+  CHECK(kept_second >= second_rows);
+  CHECK(kept_second < second_rows + first_rows);
+  allocator->reset_stream_reservation(stream);
+
+  // RIGHT_ANTI emits every build row but the probe's keys, in each chunk.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(64 * mib)));
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const emit_input = h->hash_join->get_next_task_input_data();
+  REQUIRE(emit_input != nullptr);
+  auto const output = h->hash_join->execute(*emit_input, stream);
+  REQUIRE(output != nullptr);
+  CHECK(output_rows(*output).size() == first_rows + second_rows - 6);
+  allocator->reset_stream_reservation(stream);
+
+  h->hash_join->on_finalize_operator();
+  CHECK(allocator->get_total_reserved_bytes() == 0);
 }

@@ -22,6 +22,7 @@
 #include "sirius_config.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 namespace sirius {
@@ -74,6 +75,13 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   //! Whether each partition is released as one group once the source pipeline finishes.
   [[nodiscard]] bool concat_all() const { return _concat_all; }
 
+  //! With `concat_all`, lets a partition above `max_chunk_rows` rows leave as several batches of
+  //! at most that many rows each (a batch above it alone stays whole) instead of failing at the
+  //! cuDF row-count limit. Only for a consumer that takes a partition as several batches.
+  //! `before_split` runs before the first batch of a split partition is pushed. Set it before the
+  //! first claim; `max_chunk_rows` is below that limit only in tests.
+  void allow_build_split(std::function<void()> before_split, std::size_t max_chunk_rows);
+
   /**
    * @brief Whether this operator will push no further batch for one output partition
    *
@@ -99,7 +107,8 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
    * pipeline finishes. Finishing the pipeline also releases an under-threshold tail. When
    * `_concat_all` is set, the complete partition becomes one group after the pipeline finishes.
    * Known row counts also bound each group by the cuDF row-count limit; a complete partition
-   * above that limit is rejected before any batches are claimed or transferred.
+   * above that limit is rejected before any batches are claimed or transferred, unless
+   * `allow_build_split` was called: `execute` then packs it into row-bounded batches.
    *
    * The caller must hold the operator mutex `lock`. The plan remains valid while the lock is held
    * because consumers remove batches under the same lock and producers only append batches.
@@ -117,6 +126,9 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   bool _input_claimed = false;
   bool _concat_all;
   uint64_t _concat_batch_bytes;
+  //! Set by allow_build_split; empty when a partition must leave as one batch.
+  std::function<void()> _before_split;
+  std::size_t _max_chunk_rows = 0;
   //! Per partition: groups claimed by get_next_task_input_data whose output sink has not pushed.
   std::vector<std::size_t> _unsunk_groups;
 };

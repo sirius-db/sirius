@@ -1230,6 +1230,67 @@ TEST_CASE("an empty sizing side installs a single-partition placement", "[physic
   CHECK_FALSE(partitioned.get_preferred_device_id().has_value());
 }
 
+TEST_CASE("a build-driven RIGHT join whose build finishes empty does not fold its probe",
+          "[physical_partition][physical_concat]")
+{
+  auto* space  = get_shared_mem_space();
+  auto fixture = create_test_hash_join(duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER});
+  fixture.hash_join->set_active_gpu_ids({space->get_device_id()});
+  fixture.hash_join->set_right_may_stream(true);
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition build(
+    types, 4, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, true));
+  sirius_physical_partition probe(
+    types, 9, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, false));
+  // As the planner makes them for a RIGHT join: the probe folds whole, the build does not.
+  sirius_physical_concat build_concat(types, 4, false);
+  sirius_physical_concat probe_concat(types, 9, true);
+  size_t next_id = 100;
+  number_operator_tree(build, next_id);
+  number_operator_tree(probe, next_id);
+  number_operator_tree(build_concat, next_id);
+  number_operator_tree(probe_concat, next_id);
+  build.add_next_port_after_sink({&build_concat, "input"});
+  probe.add_next_port_after_sink({&probe_concat, "input"});
+
+  auto finished_build_source = create_unfinished_source_pipeline();
+  finished_build_source.pipeline->set_finished(true);
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  auto attach = [](sirius_physical_operator& op,
+                   cucascade::shared_data_repository& repo,
+                   std::shared_ptr<mock_gpu_pipeline> source) {
+    auto port          = std::make_unique<sirius_physical_operator::port>();
+    port->type         = MemoryBarrierType::FULL;
+    port->repo         = &repo;
+    port->src_pipeline = std::move(source);
+    op.add_port("default", std::move(port));
+  };
+  attach(build, build_repo, finished_build_source.pipeline);
+  attach(probe, probe_repo, nullptr);
+
+  bind_partition_inputs(*fixture.hash_join, build, probe, &build_concat, false, &probe_concat);
+  CHECK_FALSE(probe.get_next_task_hint().has_value());
+  CHECK_FALSE(fixture.hash_join->is_build_probe_mode());
+  CHECK(*fixture.hash_join->placement() == partition_placement::unpinned(1));
+  CHECK_FALSE(probe_concat.concat_all());
+
+  // The lone partition holds a probe over the cuDF row limit: it leaves in groups, where a folded
+  // partition would throw before the join could drop it.
+  cucascade::shared_data_repository concat_repo;
+  attach_concat_port(probe_concat, concat_repo);
+  auto first  = make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max() - 1);
+  auto second = make_host_metadata_batch(2);
+  concat_repo.add_data_batch(first, 0);
+  concat_repo.add_data_batch(second, 0);
+  std::unique_ptr<operator_data> group;
+  REQUIRE_NOTHROW(group = probe_concat.get_next_task_input_data());
+  REQUIRE(group != nullptr);
+  CHECK(dynamic_cast<pipelineable_operator_data&>(*group).get_data_batches() ==
+        std::vector<std::shared_ptr<data_batch>>{first});
+}
+
 //===----------------------------------------------------------------------===//
 // 4. Multithreading tests
 //===----------------------------------------------------------------------===//
@@ -1795,4 +1856,168 @@ TEST_CASE("sirius_physical_concat counts compressed batches at their decoded siz
   auto hint = concat_op.get_next_task_hint();
   REQUIRE(hint.has_value());
   CHECK(hint->hint == TaskCreationHint::READY);
+}
+
+TEST_CASE("CONCAT that may split claims a complete partition above the row-count limit",
+          "[physical_concat]")
+{
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_concat concat(types, 0, true);
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(3)));
+  concat.allow_build_split([] {},
+                           static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()));
+  cucascade::shared_data_repository repo;
+  // Metadata-only payloads: the claim must not execute them.
+  std::vector<std::shared_ptr<data_batch>> batches{
+    make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max()),
+    make_host_metadata_batch(1)};
+  attach_concat_port(concat, repo);
+  for (auto const& batch : batches) {
+    repo.add_data_batch(batch, 2);
+  }
+  auto input = concat.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  CHECK(repo.total_size() == 0);
+  CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches() == batches);
+  CHECK_THROWS_AS(concat.allow_build_split([] {}, 1), std::logic_error);
+}
+
+TEST_CASE("CONCAT that may split packs a partition into row-bounded batches", "[physical_concat]")
+{
+  auto* space = get_shared_mem_space();
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_concat concat(types, 0, true);
+  concat.operator_id = 0;  // Its split is logged by id.
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  sirius_physical_concat downstream(types, 0, false);
+  cucascade::shared_data_repository downstream_repo;
+  attach_concat_port(downstream, downstream_repo);
+  concat.add_next_port_after_sink({&downstream, "input"});
+  int splits                      = 0;
+  std::size_t delivered_at_notice = 0;
+  concat.allow_build_split(
+    [&] {
+      ++splits;
+      delivered_at_notice = downstream_repo.total_size();
+    },
+    5);
+
+  // 3 + 2 rows fill a batch; 7 rows exceed the bound alone and stay whole; 1 row is left.
+  std::vector<std::shared_ptr<data_batch>> batches;
+  for (auto const& values :
+       std::vector<std::vector<int32_t>>{{1, 2, 3}, {4, 5}, {6, 7, 8, 9, 10, 11, 12}, {13}}) {
+    batches.push_back(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+  }
+  auto const whole_batch = batches[2];
+  cucascade::shared_data_repository repo;
+  auto input = claim_concat_input(concat, repo, batches, 0);
+  input->prepare_for_processing(space, default_stream());
+  auto output         = concat.execute(*input, default_stream());
+  auto const& outputs = dynamic_cast<partitioned_operator_data const&>(*output).get_data_batches();
+  REQUIRE(outputs.size() == 3);
+  std::vector<std::vector<int32_t>> rows;
+  for (auto const& batch : outputs) {
+    auto const ro = batch->to_read_only();
+    rows.push_back(copy_column_to_host<int32_t>(sirius::get_cudf_table_view(ro).column(0)));
+  }
+  CHECK(rows == std::vector<std::vector<int32_t>>{{1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11, 12}, {13}});
+  CHECK(outputs[1] == whole_batch);
+
+  // The consumer is told before the first batch of the split partition reaches it.
+  concat.sink(*output, default_stream());
+  CHECK(splits == 1);
+  CHECK(delivered_at_notice == 0);
+  CHECK(downstream_repo.total_size() == 3);
+  // A partition that leaves as one batch is no split.
+  concat.sink(unpinned_partition({make_int32_batch(*space, 2)}, 0), default_stream());
+  CHECK(splits == 1);
+}
+
+TEST_CASE("CONCAT that may split forwards batches at the row-count limit unread",
+          "[physical_concat]")
+{
+  auto* space = get_shared_mem_space();
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_concat concat(types, 0, true);
+  concat.operator_id = 0;  // Its split is logged by id.
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  concat.allow_build_split([] {},
+                           static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()));
+  auto owner         = make_int32_batch(*space, 1);
+  auto const ro      = owner->to_read_only();
+  auto const pointer = sirius::get_cudf_table_view(ro).column(0).data<int32_t>();
+  cudf::column_view column(cudf::data_type{cudf::type_id::INT32},
+                           std::numeric_limits<cudf::size_type>::max(),
+                           pointer,
+                           nullptr,
+                           0);
+  auto repr = std::make_unique<cucascade::gpu_table_representation>(
+    cudf::table_view{{column}}, owner, sizeof(int32_t), *space, default_stream());
+  auto large = data_batch::make(sirius::get_next_batch_id(), std::move(repr));
+  auto small = make_int32_batch(*space, 1);
+  // The synthetic large view must never be read: a split this size forwards each batch alone.
+  auto input  = unpinned_partition({large, small}, 0);
+  auto output = concat.execute(input, default_stream());
+  CHECK(dynamic_cast<partitioned_operator_data&>(*output).get_data_batches() ==
+        std::vector<std::shared_ptr<data_batch>>{large, small});
+}
+
+TEST_CASE("only a kept-build join lets its build CONCAT split a partition above the row limit",
+          "[physical_partition][physical_concat]")
+{
+  bool const kept_build = GENERATE(false, true);
+  CAPTURE(kept_build);
+  auto* space = get_shared_mem_space();
+  auto fixture =
+    create_test_hash_join(kept_build ? duckdb::JoinType::RIGHT_SEMI : duckdb::JoinType::SEMI,
+                          {duckdb::LogicalType::INTEGER});
+  fixture.hash_join->set_kept_build_streaming(kept_build);
+  fixture.hash_join->set_active_gpu_ids({space->get_device_id()});
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition build(
+    types, 4, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, true));
+  sirius_physical_partition probe(
+    types, 9, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, false));
+  sirius_physical_concat build_concat(types, 4, false);
+  build.add_next_port_after_sink({&build_concat, "input"});
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  auto attach = [](sirius_physical_operator& op, cucascade::shared_data_repository& repo) {
+    auto port  = std::make_unique<sirius_physical_operator::port>();
+    port->type = MemoryBarrierType::FULL;
+    port->repo = &repo;
+    op.add_port("default", std::move(port));
+  };
+  attach(build, build_repo);
+  attach(probe, probe_repo);
+  build_repo.add_data_batch(make_int32_batch(*space, 4), 0);
+  probe_repo.add_data_batch(make_int32_batch(*space, 9), 0);
+  size_t id = 100;
+  number_operator_tree(build, id);
+  number_operator_tree(probe, id);
+  bind_partition_inputs(*fixture.hash_join, build, probe, &build_concat);
+  REQUIRE(build.get_next_task_input_data() != nullptr);
+  REQUIRE(fixture.hash_join->is_build_probe_mode());
+  REQUIRE(build_concat.concat_all());
+
+  // Metadata-only payloads, over the limit together: the claim must not execute them.
+  cucascade::shared_data_repository concat_repo;
+  attach_concat_port(build_concat, concat_repo);
+  concat_repo.add_data_batch(make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max()),
+                             0);
+  concat_repo.add_data_batch(make_host_metadata_batch(1), 0);
+  if (kept_build) {
+    auto claim = build_concat.get_next_task_input_data();
+    REQUIRE(claim != nullptr);
+    CHECK(dynamic_cast<pipelineable_operator_data&>(*claim).get_data_batches().size() == 2);
+  } else {
+    CHECK_THROWS_AS(build_concat.get_next_task_input_data(), std::overflow_error);
+  }
 }
