@@ -27,6 +27,7 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/cross_join_slicing.hpp"
 #include "op/join/gather_map.hpp"
+#include "op/join/index_buffer.hpp"
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
@@ -462,11 +463,10 @@ cudf::table_view sirius_physical_nested_loop_join::select_left_output(
   return left.select(sel);
 }
 
-static std::unique_ptr<cudf::column> scatter_bool(
-  std::unique_ptr<cudf::column> column,
-  const rmm::device_uvector<cudf::size_type>& indices,
-  bool value,
-  ::cuda::stream_ref stream)
+static std::unique_ptr<cudf::column> scatter_bool(std::unique_ptr<cudf::column> column,
+                                                  cudf::device_span<cudf::size_type const> indices,
+                                                  bool value,
+                                                  ::cuda::stream_ref stream)
 {
   if (indices.size() == 0) { return column; }
   cudf::numeric_scalar<bool> scalar(value, true, stream);
@@ -486,8 +486,8 @@ static std::unique_ptr<cudf::column> scatter_bool(
 /// stay valid because selection drops columns only. @p telemetry_info links the emitted batch into
 /// the query's telemetry lineage.
 static std::unique_ptr<operator_data> resolve_mark_join_result(
-  const rmm::device_uvector<cudf::size_type>& true_indices,
-  const rmm::device_uvector<cudf::size_type>& maybe_indices,
+  cudf::device_span<cudf::size_type const> true_indices,
+  cudf::device_span<cudf::size_type const> maybe_indices,
   const cudf::table_view& left_view,
   cucascade::memory::memory_space& space,
   ::cuda::stream_ref stream,
@@ -820,9 +820,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
 
     const cudf::ast::expression& predicate = fold_logical_and(cond_terms, and_chain);
 
-    std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-              std::unique_ptr<rmm::device_uvector<cudf::size_type>>>
-      join_result;
+    join::index_pair join_result;
 
     switch (join_type) {
       case duckdb::JoinType::INNER:
@@ -918,10 +916,8 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
                                  duckdb::JoinTypeToString(join_type));
     }
 
-    std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices =
-      std::move(join_result.first);
-    std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices =
-      std::move(join_result.second);
+    auto left_indices                = std::move(join_result.first);
+    auto right_indices               = std::move(join_result.second);
     cudf::column_view left_map_view  = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
     cudf::column_view right_map_view = join::as_gather_map(*right_indices, "NESTED_LOOP_JOIN");
     auto left_out_of_bounds =

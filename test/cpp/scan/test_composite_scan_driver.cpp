@@ -21,6 +21,7 @@
 #include "scan_manager/preparation_identity.hpp"
 #include "scan_manager/preparation_slot.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "sirius/exception.hpp"
 
 #include <cudf/column/column_factories.hpp>
 
@@ -619,7 +620,7 @@ TEST_CASE("Composite discovery preserves coordinator stop outcomes",
     REQUIRE(f.completion.has_error());
     if (expected == outcome::user_cancel) {
       CHECK_THROWS_AS(std::rethrow_exception(f.completion.terminal_error()),
-                      duckdb::InterruptException);
+                      sirius::query_interrupted);
     } else {
       CHECK(f.completion.terminal_error() == (discovery_fails ? discovery_error : original_error));
     }

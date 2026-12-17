@@ -76,9 +76,9 @@ publication separates them for LIMIT's one-batch claims.
 | WINDOW, REPLICATE | `NO_ORDER` |
 | HASH_JOIN, NESTED_LOOP_JOIN, DENSE_COUNT_JOIN | `NO_ORDER` |
 | HASH_GROUP_BY, UNGROUPED_AGGREGATE, MERGE_GROUP_BY, MERGE_AGGREGATE | `NO_ORDER` |
-| GPU_SCAN, UNORDERED_STREAMING_LIMIT | `NO_ORDER` |
+| GPU_SCAN, GENERATOR, UNORDERED_STREAMING_LIMIT | `NO_ORDER` |
 | PROJECTION, FILTER, DYNAMIC_FILTER, BUILD_FILTER, STREAMING_LIMIT | `INSERTION_ORDER` |
-| PASSTHROUGH_SINK, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
+| PASSTHROUGH_SINK, DISCARD_SINK, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
 | TABLE_SCAN, COLUMN_DATA_SCAN (including CTE_SCAN), GPU_VALUES | `INSERTION_ORDER` |
 | DUMMY_SCAN, EMPTY_RESULT | `INSERTION_ORDER` |
 | STREAMING_SOURCE, STREAMING_SINK (all routing modes) | `NO_ORDER` |
@@ -236,6 +236,35 @@ Key design facts:
   bypasses routing entirely. `no_history_peak_memory_estimate()` stays 0 for N = 1. For N > 1 it is 2× the input
   for hash (hash_partition holds a reordered copy + slices) and N× the input for broadcast (the
   original + N−1 clones stay resident until each repository drains).
+
+### `sirius_physical_generator` — `GENERATOR`
+**Files:** `src/op/sirius_physical_generator.hpp`, `src/op/scan/generator/`
+
+The source behind the `sirius_generate` table function: synthetic rows produced on the GPU, for
+benchmarks and tests that need input without a file.
+
+```sql
+SELECT k, s FROM sirius_generate(
+  num_batches := 8, rows_per_batch := 1000000, seed := 42,
+  columns := [{name: 'k', type: 'BIGINT', dist: 'uniform', p1: 0, p2: 1000000, null_fraction: 0.0},
+              {name: 's', type: 'VARCHAR', dist: 'uniform', p1: 3, p2: 9, null_fraction: 0.1}]);
+```
+
+- **Columns.** Types are INTEGER, BIGINT, DOUBLE and VARCHAR; distributions are `uniform`,
+  `normal`, `zipf`, `few_distinct`, `sequential` and `sequential_desc`. What `p1`, `p2`,
+  `cardinality` and `null_fraction` mean for each is in `generator_spec.hpp`. The bind rejects a
+  spec the kernels would not accept.
+- **Deterministic.** Every value is a hash of `(seed, batch, row, column)`, so a batch depends
+  only on the spec and its index: it can be generated in any order, on any GPU, and again after
+  an out-of-memory retry.
+- **One task per batch.** Like GPU_VALUES the operator is an input-free source. Each task input
+  is an `input_free_operator_data` whose sequence number is the batch index.
+- **Only referenced columns are generated.** A column keeps the values it has in the full spec.
+- **No CPU body.** The table function throws when DuckDB executes it, and its scan contract
+  forbids a CPU replay, so a query that reads it runs on the GPU or fails. Sirius takes it in a
+  `SELECT`, or a `COPY` in `FORMAT sirius_discard` or to per-thread Parquet files; any other
+  statement (`CREATE TABLE AS`, `INSERT`, a `COPY` to another format) stays on DuckDB and fails
+  with an error that says so.
 
 ### `sirius_physical_dummy_scan` — `DUMMY_SCAN`
 **File:** `src/op/sirius_physical_dummy_scan.hpp`
@@ -527,7 +556,7 @@ Aggregate without GROUP BY (e.g., `SELECT COUNT(*), SUM(x) FROM t`).
 - **COUNT(DISTINCT) handling:** each batch reduces the column to a one-row LIST with `COLLECT_SET` (NULLs excluded), `MERGE_AGGREGATE` unions the lists with `MERGE_SETS` and counts the elements. Other DISTINCT aggregates fall back to the CPU at plan time.
 - **`list()` handling:** NULL input values are included. `list()` with `ORDER BY`, `DISTINCT`, or nested input values falls back to DuckDB.
 - **AVG handling:** Decomposed into SUM + COUNT and finalized on-device. `make_avg_column()` divides the single-row merged sum/count columns with `cudf::binary_operation` — DECIMAL output divides directly in fixed point to preserve precision; DOUBLE output goes through `average_as_double()` (`op/aggregate/average.cu`). A DECIMAL sum there is divided as DuckDB divides it, the unscaled integer sum over `count * P`, where P is 10^scale rounded to DOUBLE the way DuckDB rounds it. Rounding the scaled sum, the sum, the count or `count * P` to one FLOAT64 first would make equal averages over different counts differ in the last bit, so the sum and count are each split into two DOUBLEs, `count * P` is kept as two DOUBLEs, and the quotient is formed in double-double and rounded once. Its relative error before that rounding stays below 2^-102 across the DECIMAL128 sum and INT64 count range, so the result is correctly rounded except for quotients that close to a midpoint between two DOUBLEs. DuckDB's own `long double` (or DOUBLE, for DECIMAL inputs of width 4 or less) quotient can still differ in the last bit where it is not correctly rounded. Other sums are cast to FLOAT64 and divided. This keeps AVG off the host `long double` path, avoiding both the device→host sync and the precision loss of decimal round-trips. The denominator is the count of *non-null* values (matching SUM, which skips NULLs), computed with a NULL-excluding COUNT reduction; when the column has no NULLs the row count is used directly.
-- **DECIMAL overflow handling:** a DECIMAL32/DECIMAL64 SUM or AVG input is reduced over DECIMAL128 only when the batch could overflow its storage width, i.e. when `rows × max|value|` can exceed 2^31-1 or 2^63-1 (`sums_to_widen`). The magnitude bound comes from base-table statistics resolved at plan time (`planner::resolve_sum_input_bounds`) when the input is a scan column that reaches the aggregate unchanged, otherwise from a per-batch `cudf::minmax` scan (`sums_needing_widening`). A batch that cannot overflow is reduced at the input width and only its one-row partial is widened. Conversely, a DECIMAL128 SUM or AVG input whose batch provably sums within 64 bits (`rows × max|value|` ≤ 2^63-1, `decimal_sums_to_narrow`) is reduced over DECIMAL64 at the same scale and its one-row partial is cast back to DECIMAL128, so the merge sees the same types and combines the partials at 128 bits.
+- **DECIMAL overflow handling:** a DECIMAL32/DECIMAL64 SUM or AVG input is reduced over DECIMAL128 only when the batch could overflow its storage width, i.e. when `rows × max|value|` can exceed 2^31-1 or 2^63-1 (`sums_to_widen`). The magnitude bound comes from base-table statistics resolved at plan time (`planner::resolve_sum_input_bounds`) when the input is a scan column that reaches the aggregate unchanged, otherwise from a per-batch `cudf::minmax` scan (`sums_needing_widening`). A batch that cannot overflow is reduced at the input width and only its one-row partial is widened. Conversely, a DECIMAL128 SUM or AVG input whose batch provably sums within 64 bits (`rows × max|value|` ≤ 2^63-1, `decimal_sums_to_narrow`) is reduced over DECIMAL64 at the same scale and its one-row partial is cast back to DECIMAL128, so the merge sees the same types and combines the partials at 128 bits. For SUM and AVG over DECIMAL128 inputs (HUGEINT or DECIMAL with precision above 18), the merge checks the partial sums before adding them. The check copies one-row partials directly and uses `cudf::minmax` for longer batches. All batches of a given SUM share a single host readback and stream wait. If their magnitudes could exceed the signed 128-bit range, Sirius falls back to DuckDB.
 - **Integer SUM/AVG overflow handling:** DuckDB accumulates `sum` and `avg` over INTEGER and BIGINT in 128 bits and returns HUGEINT for SUM (`is_wide_integer_sum`), unless its statistics proved the total fits INT64 and planned `sum_no_overflow`, which keeps the plain INT64 path. On the GPU HUGEINT is carried as DECIMAL128 with scale 0. Each batch sums the INTEGER or BIGINT input in 128 bits in a single pass (`wide_integer_sum`, a CUB reduction over INT32/INT64 that skips NULLs). That needs no magnitude scan and no widening copy, so it reads the input once like the INT64 reduction it replaces. The one-row partial is an exact DECIMAL128 with scale 0 (`wide_integer_sum_type()`), so the merge cannot overflow. After the merge, AVG divides the 128-bit sum with `average_as_double()` as a DECIMAL with scale 0 (P = 1), so it is rounded once from the exact quotient; DuckDB divides in `long double`, so the last bit can still differ where its quotient is not correctly rounded. An aggregate whose result is HUGEINT (`AggregateSlot::returns_hugeint`) is finalized to DECIMAL128 (`to_hugeint_carrier`): an INT64 sum, from `sum_no_overflow`, a narrower input, or a grouped partial that stayed INT64, is widened, and a DECIMAL128 one passes through. So a total past BIGINT, and DuckDB's `SUM(x) / COUNT(x)` rewrite of AVG (ClickBench Q03's `AVG(UserID)`), stay on the GPU with exact results. A SUM over a HUGEINT input takes the decimal SUM path.
 
 ### `sirius_physical_grouped_aggregate` — `HASH_GROUP_BY`
@@ -542,7 +571,7 @@ Hash-based GROUP BY.
 - **COUNT(DISTINCT):** Implemented via `COLLECT_SET` aggregation with struct column synthesis
 - **FILTER clause:** Same plan-time mask-to-null lowering and CPU-fallback rules as UNGROUPED_AGGREGATE above; group keys are never masked, so groups whose every row fails the filter still appear.
 - **Grouping sets with STDDEV_SAMP:** Subtotals merge count/mean/M2 states with `MERGE_M2` before the final cross-batch merge and stddev finalization. The partial schema includes the set id and `GROUPING()` columns before the expanded aggregate carriers. An empty grand total carries a valid zero-count state and finalizes to NULL; the set id keeps duplicate grouping sets distinct.
-- **DECIMAL overflow handling:** the same gate as the ungrouped aggregate (`sums_to_widen`): a DECIMAL32/DECIMAL64 SUM whose batch could overflow is widened to the next decimal width before `cudf::groupby`; a SUM proven safe runs at the input width and its per-group result is cast afterwards, so the merge sees one type either way. The plan-time bounds arrive in `cudf_aggregate_input_max_abs`. A DECIMAL128 SUM that provably fits 64 bits in the batch is computed over DECIMAL64 and cast back the same way (`decimal_sums_to_narrow`).
+- **DECIMAL overflow handling:** the same gate as the ungrouped aggregate (`sums_to_widen`): a DECIMAL32/DECIMAL64 SUM whose batch could overflow is widened to the next decimal width before `cudf::groupby`; a SUM proven safe runs at the input width and its per-group result is cast afterwards, so the merge sees one type either way. The plan-time bounds arrive in `cudf_aggregate_input_max_abs`. A DECIMAL128 SUM that provably fits 64 bits in the batch is computed over DECIMAL64 and cast back the same way (`decimal_sums_to_narrow`). As in the ungrouped aggregate, the merge checks SUM and AVG over DECIMAL128 inputs for 128-bit overflow before adding partials.
 - **Integer SUM/AVG overflow handling:** a wide integer SUM over BIGINT (see the ungrouped aggregate; flagged in `cudf_aggregate_is_wide_integer_sum`) is gated the same way. A batch that could overflow INT64 produces a DECIMAL128 per-group partial with scale 0. While the previous batch had at most 64K groups (`split_wide_sum_max_groups`), it sums the high and low 32-bit halves of each value as two INT64 SUMs and combines them (`split_int64_halves`, `combine_int64_halves`); otherwise it groups over DECIMAL128 directly. A batch proven safe stays INT64 and is not widened, so high-cardinality GROUP BYs keep INT64 partials. `gpu_merge_impl::merge_grouped_aggregate()` therefore sees INT64 or DECIMAL128 partials per batch. Once any batch carries DECIMAL128 it widens the rest, and it also widens all-INT64 partials whose total magnitude reaches 2^62 (`partial_sums_may_overflow`). Otherwise it merges in INT64. The planner records DECIMAL128 as the alternate carrier of those columns on HASH_GROUP_BY and PARTITION (`wide_integer_sum_partial_types`, `set_alternate_physical_types`), so the task-level output-type check accepts either width. The merge's post-processing widens INT64 SUM results to HUGEINT's DECIMAL128 carrier (`to_hugeint_carrier`), passes DECIMAL128 through, and finalizes AVG with `average_as_double()`. A SUM or AVG over a HUGEINT input falls back to DuckDB when its total could pass 2^127, which cuDF would wrap: per batch when rows x max |v| could (`decimal_sums_to_narrow`), and at the merge when the partials' bound could (`require_decimal128_partial_sums_in_range`).
 - **FIRST:** each `FIRST` is a carried column, not a cuDF request. The local batch is `[keys..., partials..., carried...]`: one `MIN` over row positions rides the same `cudf::groupby()` call and every carried column is gathered at its result, so all of them come from one row of each group. Under an `ORDER BY` (`first(v ORDER BY t)`, `last(v ORDER BY t)` decoded as a `first` under the reversed order, or a `DISTINCT ON` under an `ORDER BY`) the order-key columns follow the `FIRST` columns in the carried block, the `MIN` runs over each row's rank in `cudf::sorted_order` of those keys, and the minimum rank is mapped back to its row through the sort permutation; the merge ranks the partials again on the carried keys. With carried columns, at least one key, no cuDF request and no `ORDER BY` (an unordered all-`FIRST` list, including `SELECT DISTINCT ON (k)` with carried columns), `local_grouped_aggregate()` and the merge run `cudf::distinct` on `[keys..., carried...]` instead. A `FIRST` over several grouping sets or beside `GROUPING()` is refused by `create_plan(LogicalAggregate&)`
 - **Sorted-key path:** a batch without a COLLECT_SET request whose single fixed-width, null-free key is verified ascending (`keys_ascending()`) is grouped with `cudf::sorted::YES` (run detection and segmented reductions instead of hashing). Unsorted batches keep the hash path. See [Sorted-Key Grouped Aggregation](optimizations.md#sorted-key-grouped-aggregation).
@@ -572,21 +601,21 @@ have run.
 ### `sirius_physical_window` — `WINDOW`
 **File:** `src/op/sirius_physical_window.hpp`
 
-Evaluates the window functions of one stage, one batch per task, and publishes the input's payload columns followed by the results. The planner splits a `LogicalWindow` into stages and emits `PROJECTION (hidden key and argument columns) → WINDOW` for each. Every input batch must hold all rows of the partitions it contains. The operator has three modes, held as a variant, and `input_exchange()` tells the planner which exchange to put under it:
+Evaluates the window functions of one stage and publishes the input's payload columns followed by the results. The planner splits a `LogicalWindow` into stages and emits `PROJECTION (hidden key and argument columns) → WINDOW` for each. The operator has four modes, held as a variant, and `input_exchange()` tells the planner which exchange to put under it:
 
 | Mode | Functions | `input_exchange()` | Input built by |
 |---|---|---|---|
 | Whole partition | aggregates whose frame is the whole partition, with or without `ORDER BY` | `hash` | `build_window_exchange`: `PARTITION (hash, FULL) → CONCAT`, one bucket per batch |
 | Ranking | `rank`, `dense_rank`, `row_number` | `hash` | as above |
 | Running | `SUM`, `COUNT`, `COUNT(*)`, `MIN`, `MAX` over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (no string `MIN` or `MAX`), with or without `PARTITION BY` | `hash` | as above; each bucket is sorted inside the task |
-| Framed | aggregates over any other `ROWS` frame or a `RANGE` frame bounded by `CURRENT ROW`, and the running aggregates the running mode does not take, with `PARTITION BY` and `ORDER BY` | `sorted` | `build_window_sort_exchange`: the distributed sort below, one merged range per batch |
+| Framed | aggregates over any other `ROWS` frame or any `RANGE` frame (`UNBOUNDED`, `CURRENT ROW`, or constant non-negative offsets), and the running aggregates the running mode does not take, with `ORDER BY` and with or without `PARTITION BY` | `sorted_full_key` (`sorted` when opted into partition-key cuts) | `build_window_sort_exchange` + `WINDOW_GHOST_SLICE`: full-key sort fused with `WINDOW_INDEX`, then parallel ghost slicing into positioned partitions |
 
-The framed input is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SORT_PARTITION → MERGE_SORT` on the partition keys (`ASC NULLS FIRST`, chosen only in `build_window_sort_exchange`) followed by the window order keys, with the range boundaries computed on the partition keys only (`boundary_key_count`) and equal-key splitting disabled (`split_equal_keys::no`). A partition therefore lands whole in one range, also when it is larger than the target range size.
+The default framed input is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SORT_PARTITION → MERGE_SORT → WINDOW_INDEX → WINDOW_GHOST_SLICE` on the partition keys (`ASC NULLS FIRST`, if any) followed by the window order keys, cutting ranges on the full key with equal-key splitting enabled (`split_equal_keys::yes`). Window groups and equal-key peer runs may therefore span arbitrarily many sorted ranges, and unpartitioned framed windows (`OVER (ORDER BY ...)`) distribute across ranges the same way.
 
-- `WINDOW` sources its own pipeline above the `MERGE_SORT` sink. `input_barrier_for` returns `PIPELINE` for that port, because a merged range depends on no other range and can be windowed as soon as it is published. The hash modes keep the FULL barrier.
-- Custom `get_next_task_input_data()`: pops one batch from any repository partition, so bucket and range indices with gaps are drained. It relies on `MERGE_SORT` publishing each range as exactly one batch.
-- Partition and order keys are compared in their carriers. Arguments are restored to their logical types before evaluation.
-- A partition must fit one batch: fewer than 2^31 rows, and within GPU memory. Range sizing is only as good as the sort's sample, so a skewed or oversized range fails in `MERGE_SORT` through its ordinary OOM handling before the window runs.
+- `MERGE_SORT` and `WINDOW_INDEX` fuse into one pipeline (`MERGE_SORT::is_sink()` is false when parented by `WINDOW_INDEX`). As each non-empty range is merged on GPU, `WINDOW_INDEX` gathers its first and last full keys into a host `window_range_index` (`src/op/window/range_index.hpp`) and forwards the positioned batch into `WINDOW_GHOST_SLICE`'s `ORDERED` repository.
+- Across a `FULL` barrier, `WINDOW_GHOST_SLICE` finalizes the range descriptors once, inverts per-primary ghost envelopes into per-source-batch slice plans (`build_source_ghost_plans`), and schedules one independent task per sorted batch `b`. Each task prepares `b` once on its home GPU, routes `b` to `(partition_idx = b, position = b)` in `WINDOW`'s repository, and slices only the active partition/order/argument columns needed by neighbour primaries `p != b` into `(partition_idx = p, position = b)` (skipping unreachable gap batches for `RANGE` frames and dropping sparse slices that trim empty on GPU).
+- Across a second `FULL` barrier, each `WINDOW` task drains one partition `p` (`window_framed_task_data`: `pre_ghosts ++ primary ++ post_ghosts`) through standard `prepare_for_processing`, concatenates active columns in source order, evaluates `evaluate_framed_window` over `[cursor_offset, cursor_offset + cursor_rows)`, and pairs the results zero-copy with `primary`'s payload columns. A partition whose concatenated input and ghosts exceed `2^31 - 1` rows or GPU memory capacity fails cleanly.
+- Partition and order keys are compared in their carriers, except a `RANGE` offset's order key and aggregate arguments, which are restored to their logical types.
 
 ### Whole-partition window evaluator
 **File:** `src/op/window/whole_partition.hpp`, `src/op/window/whole_partition.cpp`
@@ -596,7 +625,7 @@ The framed input is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SORT_PARTI
 ### Framed window evaluator
 **File:** `src/op/window/frame.hpp`, `src/op/window/framed.hpp`, `src/op/window/framed.cpp`
 
-The evaluator is split in two. `plan_framed_window()` is a host-only function of the input column types, the partition and order columns and the aggregates. It does all validation (throwing `std::invalid_argument`, so a planner can decline) and returns a `framed_window_plan`: the value columns to prepare (casts to the sum type, NaN to NULL, NaN flags), the deduplicated cuDF rolling requests grouped by frame with each frame's execution strategy, and a recipe per output (a request as is, `sum / count`, or a NaN-restoring float extremum). `evaluate_framed_window(plan, table)` only executes it. `evaluate_framed_window()` computes `SUM`, `AVG`, `COUNT`, `COUNT(*)`, `MIN` and `MAX` over a `ROWS` or `RANGE` frame (`window_frame`) of one table that is already sorted on the partition columns and the order keys. It neither sorts nor reorders: the results are in the input row order. Each aggregate has its own frame, and aggregates that read the same prepared column over the same frame share one cuDF rolling aggregation (so `SUM(x)` and `AVG(x)` share the sum). `ROWS` frames run `cudf::grouped_rolling_window`. A `RANGE` frame whose endpoints are only `UNBOUNDED` and `CURRENT ROW`, with one order key or several, runs `cudf::grouped_range_rolling_window` over the peers of each row. A `RANGE` frame with an offset endpoint needs exactly one order key: `cudf::make_range_windows` computes the per-row windows and `cudf::rolling_window` evaluates them. SQL planning declines `RANGE` offsets for now, so only direct callers of the evaluator reach that path. A frame whose start lies after its end (e.g. `ROWS 3 PRECEDING AND 5 PRECEDING`) is empty: for `ROWS` the evaluator bypasses cuDF, which rejects such bounds, and returns zero for `COUNT` and `COUNT(*)` and NULL for `SUM`, `AVG`, `MIN` and `MAX`; for `RANGE` it clamps windows that would end before they start. `RANGE` offsets are host integers in the order key's unit and must fit that type. A `SUM` over `DECIMAL128` values is checked against `DECIMAL(38)` only after the frame was summed, so a frame sum that wraps its 128 bit accumulator is not detected; the window planner declines a framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits for that reason. Shared typing (`window_sum_type`, `window_result_type`, `check_decimal_sum_fits`) lives in `src/op/window/aggregate_types.hpp`. The parts of a plan both aggregate evaluators share (`window_aggregate_plan`: value columns, requests and output recipes, with the builder, value preparation and output assembly) live in `src/op/window/aggregate_plan.hpp`. A floating point `MIN` or `MAX` plans an extremum over the argument with NaN replaced by NULL and a `MAX` over its NaN flags. At execution the argument is checked for NaN once (`make_nan_free_argument`): without NaN the extremum reads the argument as it is and the flag request does not run, and with NaN `restore_nan` puts NaN back from the flags. A framed `WINDOW` runs it on each merged range of its sorted input.
+The evaluator is split in two. `plan_framed_window()` is a host-only function of the input column types, the partition and order columns and the aggregates. It does all validation (throwing `std::invalid_argument`, so a planner can decline) and returns a `framed_window_plan`: the value columns to prepare (casts to the sum type, NaN to NULL, NaN flags), the deduplicated cuDF rolling requests grouped by frame with each frame's execution strategy, and a recipe per output (a request as is, `sum / count`, or a NaN-restoring float extremum). `evaluate_framed_window(plan, table)` only executes it. `evaluate_framed_window()` computes `SUM`, `AVG`, `COUNT`, `COUNT(*)`, `MIN` and `MAX` over a `ROWS` or `RANGE` frame (`window_frame`) of one table that is already sorted on the partition columns and the order keys. It neither sorts nor reorders: the results are in the input row order. Each aggregate has its own frame, and aggregates that read the same prepared column over the same frame share one cuDF rolling aggregation (so `SUM(x)` and `AVG(x)` share the sum). `ROWS` frames run `cudf::grouped_rolling_window`. A `RANGE` frame whose endpoints are only `UNBOUNDED` and `CURRENT ROW`, with one order key or several, runs `cudf::grouped_range_rolling_window` over the peers of each row. A `RANGE` frame with an offset endpoint needs exactly one order key: `cudf::make_range_windows` computes the per-row windows (preserving temporal `+/-infinity` peers across offsets and reversed bounds) and `cudf::rolling_window` evaluates them. SQL planning translates constant non-negative `RANGE` offsets via DuckDB's `WindowRangeBoundary` / `WindowRangeCast` metadata when the widened order key and offset match Sirius's native signed integer, decimal (including cross-scale alignment), `DATE`, or `TIMESTAMP` (`_S`, `_MS`, `_US`, `_NS`, with `months == 0`) representation. `evaluate_framed_window` also accepts an optional `[cursor_offset, cursor_offset + cursor_rows)` slice so cross-batch window tasks compact raw request results to the primary cursor before output finalization. A frame whose start lies after its end (e.g. `ROWS 3 PRECEDING AND 5 PRECEDING`) is empty: for `ROWS` the evaluator bypasses cuDF, which rejects such bounds, and returns zero for `COUNT` and `COUNT(*)` and NULL for `SUM`, `AVG`, `MIN` and `MAX`; for `RANGE` it clamps windows that would end before they start. `RANGE` offsets are host integers in the order key's unit and must fit that type. A `SUM` over `DECIMAL128` values is checked against `DECIMAL(38)` only after the frame was summed, so a frame sum that wraps its 128 bit accumulator is not detected; the window planner declines a framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits for that reason. Shared typing (`window_sum_type`, `window_result_type`, `check_decimal_sum_fits`) lives in `src/op/window/aggregate_types.hpp`. The parts of a plan both aggregate evaluators share (`window_aggregate_plan`: value columns, requests and output recipes, with the builder, value preparation and output assembly) live in `src/op/window/aggregate_plan.hpp`. A floating point `MIN` or `MAX` plans an extremum over the argument with NaN replaced by NULL and a `MAX` over its NaN flags. At execution the argument is checked for NaN once (`make_nan_free_argument`): without NaN the extremum reads the argument as it is and the flag request does not run, and with NaN `restore_nan` puts NaN back from the flags. A framed `WINDOW` runs it on each merged range of its sorted input.
 
 ### Ranking window evaluator
 **File:** `src/op/window/ranking.hpp`, `src/op/window/ranking.cpp`
@@ -624,6 +653,29 @@ Complex join keys are materialized into columns before this description is const
 - **Order-preserving hash partition:** a `HASH` partition whose single fixed-width, non-floating-point key is ascending uses a stable partition (`src/op/partition/gpu_partition_impl.cpp`), so rows keep their input order within each partition and sorted partials stay sorted for the merge; any other input uses `cudf::hash_partition`. Both assign rows by MurmurHash3 row hash modulo the partition count, so a key lands in one partition whichever path a batch takes. See [Order-Preserving Partition and Sorted Merge](optimizations.md#order-preserving-partition-and-sorted-merge).
 - **Fixed layout:** `set_fixed_layout()` supplies the destination count/placement without a sizing
   consumer. Conflicting changes to an installed layout are rejected.
+- **Hash partition memory:** the reordered temporary is cloned one column at a time into all
+  destination partitions. Each temporary column is released after its copies are submitted on
+  the same CUDA stream. The original input remains read-only and available for an ordinary
+  operator retry if allocation fails. For size-preserving columns, the cloning phase needs
+  approximately `2N + L` live payload bytes including the input, where `N` is the input size and
+  `L` is its largest column, instead of `3N`. Hashing workspace, casts, dictionary decoding,
+  output representation changes, and allocation overhead can raise the overall peak.
+- **Cold reservation estimate:** for fixed-width columns with a known hash layout, no actual
+  key casts, no alternate carriers, and no order-preservation request, reserve the larger of
+  the cloning peak (approximately `N + L`, capped at `2N`) and the hashing peak (the reordered
+  table plus cuDF's row-index arrays and partition histograms). Allow a third row-index array
+  for nullable/wide-column gathering or fallback scatter. Infer row count and the largest column
+  from input bytes and physical column widths, allowing for a validity mask and buffer alignment.
+  Hashing workspace uses the full partition count and is not capped at `2N`, since row indices
+  can exceed the payload for narrow schemas. Match cuDF's dispatch using the execution GPU's
+  shared-memory limit: when the partition count is at least that limit divided by the row-index
+  width, omit the two per-block histograms used only by the shared-memory path. If the device
+  limit cannot be queried, retain the larger estimate. Variable-width columns, representation
+  changes, unresolved layouts, and the order-preserving path retain the `2N` fallback.
+  Forwarding layouts need no partition workspace.
+  Resident input is already accounted for; the executor adds input materialization separately
+  when needed. This is a cold-start payload heuristic, not an upper bound on cuDF scratch;
+  measured execution history and allocation-failure retry floors still apply.
 - **Adaptive layout:** explicitly bound input policies resolve count, placement, and consumer
   execution requirements once through `partition_exchange`, before any input claim. PARTITION
   contains no join/groupby type dispatch or sibling-role discovery. A bound input that is not the
@@ -692,18 +744,29 @@ plan, a sort whose rows are exchanged between workers and that is left at 0 take
 because workers weight their samples by this budget (`set_cross_worker_boundaries()`). A sort that
 stays on worker 0 still waits for all its input.
 
+The boundary task writes what it chooses into the sort's range layout (`sort_range_layout`,
+`src/op/sort_range_layout.hpp`): the partition count, the boundary rows, the equal-key fractions
+and the sizing statistics, and in a distributed sort the range exchange's boundaries and, for
+each, the fraction of the rows equal to it that go to the lower worker. The planner
+hands the same layout (`range_layout()`) to the operators that cut rows by it, SORT_PARTITION and
+the range EXCHANGE_SINK, so neither holds this operator. The layout is `ready()` once the
+partitions are set. From then on the partition count, the equal-key fractions, the sizing
+statistics and the exchange boundaries do not change. The input batch count still rises as this
+operator passes the remaining batches through, and SORT_PARTITION frees the boundary rows when its
+pipeline ends.
+
 Without a cross-worker hook, boundary computation is one task that takes one batch, and follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`. A distributed sort has a hook and differs: see the two-task path below.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
 - The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore excludes the task from the pipeline's memory history (`operator_data::exclude_from_memory_history()`): `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task's peak is not recorded, so the later one-batch tasks are not sized by it.
 - `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate. It also caps expected rows per range at half cuDF's column limit. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
-- For an `ORDER BY`, each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The policy is a required constructor argument (`split_equal_keys`), with no default: the `ORDER BY` planner passes `yes` and the framed-window input passes `no`. Repeated boundary keys are retained whenever fractions are present, because their fractions can identify different cuts within the same key. A cross-worker hook is asked for the same split (`request::split_equal_keys`): `sample_all_gather_boundaries` returns fractions for this worker's `SORT_PARTITION` boundaries, taken from the part of the global sample inside its range, and gives the range exchange's boundaries their own fractions, so a key with many rows is also cut between workers.
+- With equal-key splitting enabled (`split_equal_keys::yes`, passed by `ORDER BY` and default full-key framed windows; explicit partition-key framed cuts pass `no`), each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The policy is a required constructor argument (`split_equal_keys`), with no default. Repeated boundary keys are retained whenever fractions are present, because their fractions can identify different cuts within the same key. A cross-worker hook is asked for the same split (`request::split_equal_keys`): `sample_all_gather_boundaries` returns fractions for this worker's `SORT_PARTITION` boundaries, taken from the part of the global sample inside its range, and gives the range exchange's boundaries their own fractions, so a key with many rows is also cut between workers.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
 
 `set_boundary_key_count(n)` restricts the boundaries to the first `n` sort keys; by default all keys are used. A prefix shorter than the sort key requires `split_equal_keys::no` and is rejected otherwise. With a prefix, the boundary table holds only those columns.
 
-With splitting disabled (prefix or not) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases. A framed `WINDOW` disables splitting and cuts ranges on its partition keys.
+With splitting disabled (prefix or not, such as a framed `WINDOW` opted into partition-key cuts) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases.
 
 With a cross-worker hook (a distributed sort) the boundary work is two tasks, so that no GPU worker thread waits for another worker: `NOT_DONE → SHARING → SHARED → SCHEDULED → DONE`.
 - The first task (`SHARING`) merges the kept key rows and gives the hook this worker's sample (`share()`). It ends in `SHARED` without waiting for the other workers.
@@ -714,14 +777,16 @@ With a cross-worker hook (a distributed sort) the boundary work is two tasks, so
   - the summaries that landed in host memory, which are copied back to the GPU. With the non-default `per_stream_reservation: true` this copy is left out: the converter makes it on its own stream, outside the task's reservation, and reserving for it would take the room it needs.
   - the merged sample, when more than one worker sent a summary. One summary is used as it is.
   - the range exchange's boundaries. The exchange takes one row fewer than there are workers, so a sample with fewer rows gives a row more than once, and the estimate counts the copies.
-  - this worker's own boundaries, when it keeps more than one partition. A worker with no input keeps one.
+  - this worker's own boundaries, when it keeps more than one partition. With equal-key splitting, sizing and reservation both use the count of `size_own_sort_ranges()`, and boundaries that share a sampled key hold it once.
 - A summary that the second task copied back from host memory is freed on the converter's stream, not on the task's. If the task fails, `make()` waits for the task's stream before it lets the copy go, and rethrows the failure unchanged.
 - A sharing that failed (a peer's error, the time limit) fails the query when the task creator asks for the second task: `get_next_task_input_data()` throws the hook's error (`throw_if_failed()`), so no task is made and the error waits for no GPU memory.
 
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`
 
-Range-partitions data according to boundaries computed by SORT_SAMPLE. Links to the sample operator via `_sample_op`.
+Range-partitions data according to the sort's range layout, which SORT_SAMPLE's boundary task
+writes. The planner sets the layout (`set_range_layout()`); the operator holds no reference to
+SORT_SAMPLE. It frees the layout's boundary rows when its pipeline ends.
 With a positive equal-key fraction, it cuts within matching rows in each sorted batch. A fixed
 hash of the batch ID supplies a reproducible rounding offset, spreading small batches across
 ranges. With no positive fractions, it uses the existing lower-bound cut. Splitting requires
@@ -746,9 +811,53 @@ Merges pre-sorted partitions using `gpu_merge_impl::merge_order_by()` (multi-way
 - Tracks `_current_partition_index` under a mutex and uses the range index as the merged output batch position.
   In a distributed plan the position travels with the batch through the gather to worker 0
   (see "Order through the final gather" in [distributed-sirius.md](distributed-sirius.md)).
-- Publishes each range as exactly one batch. A framed `WINDOW` above it evaluates one batch per task and depends on this.
+- Publishes each range as exactly one positioned batch, which framed window stages above it rely on. When directly under `WINDOW_INDEX`, `MERGE_SORT::is_sink()` is false so both operators fuse into one pipeline.
 
-The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in one place, `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp`, for both a query `ORDER BY` and the input of a framed window. Its `sort_exchange_options` cannot be constructed without an `split_equal_keys` policy: a query `ORDER BY` enables splitting and a framed window disables it.
+The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`.
+
+#### Bounded k-way merge kernel
+
+**Files:** `src/op/merge/bounded_kway_merge.hpp`, `src/op/merge/detail/kway_*`
+
+`merge::bounded_kway_merge()` merges up to `kMaxKwayMergeInputs` (4096) sorted *windows*, each a
+row range of one sorted run, and emits only the rows whose place in the output is already final.
+MERGE_SORT does not call it; it merges with `gpu_merge_impl::merge_order_by()`.
+
+1. **Safe bound.** A window is *truncated* when its run has unread rows beyond it. The call emits
+   `target = min(max_rows, r_safe, Σ window rows)` rows, where `r_safe` is the smallest, over the
+   truncated windows, of the rank of the window's last row in the combined order, plus one
+   (`detail::safe_target()`). Every emitted row therefore orders at or before every unread row.
+2. **Co-rank.** `detail::corank_split()` finds, for an output rank `r`, how many rows of each
+   window are among the first `r` rows of the merged order. It is evaluated at every tile boundary
+   (`detail::bounded_merge_tile_rows()`) and at `target`.
+3. **Tile merge.** `detail::tile_merge()` merges each tile independently and writes an
+   `(input, row)` gather map of `target` entries. A tile is split into sub-tiles, one thread
+   each with a tournament tree in shared memory (`detail::tile_merge_launch_shape()`).
+4. **Gather.** `detail::gather_kway()` copies the selected rows of all columns, with null masks
+   and STRING data, into the output table. The null counts, the STRING sizes and the consumed
+   counts come back to the host in one read.
+
+The co-ranks at `target` are the rows consumed from each window, returned beside the output.
+
+The kernel never materializes the `k × n` window rows, and it breaks ties by window index and
+then row, so the result matches a stable merge. Nested key types are not supported. A window's
+`null_count()` may be an upper bound: the kernel reads the masks.
+
+A single fixed-width key column (integers, BOOL8, floating point, timestamps, durations,
+decimals) is compared through `kway_fixed_key_device_view<T>`: one load of the storage type and
+one unsigned compare of the normalised value, with the generic comparator's order, ties included.
+Every other key uses the generic comparator. The tests switch the specialised paths off through
+`detail::kway_tuning`; the engine always runs the defaults, and no switch changes a result.
+
+### `sirius_physical_window_index` — `WINDOW_INDEX`
+**File:** `src/op/sirius_physical_window_index.hpp`
+
+Fused sink above `MERGE_SORT` for full-key framed windows. While each non-empty merged range is resident on GPU, gathers its first and last full keys (`partition_columns ++ order.columns`, widening any key column whose logical type is required for `RANGE` offset arithmetic), records a `window_range_descriptor` (`position`, `rows`, `bytes`, `first_key`, `last_key`) in the shared `window_range_index`, and forwards the positioned batch unchanged into the downstream `ORDERED` repository. Retries overwrite the same position entry idempotently before downstream `FULL`-barrier finalization.
+
+### `sirius_physical_window_ghost_slice` — `WINDOW_GHOST_SLICE`
+**File:** `src/op/sirius_physical_window_ghost_slice.hpp`
+
+Standalone source/sink stage between `WINDOW_INDEX` and `WINDOW` for full-key framed windows. Finalizes `window_range_index` after the upstream `FULL` barrier, computes per-source-batch outgoing ghost slice plans (`build_source_ghost_plans`), and processes each sorted range `b` once in parallel: forwards `b` to `(partition_idx = b, position = b)` and materializes trimmed active-column ghost batches for any neighbour primary `p != b` at `(partition_idx = p, position = b)`.
 
 ### `sirius_physical_grouped_aggregate_merge` — `MERGE_GROUP_BY`
 **File:** `src/op/sirius_physical_grouped_aggregate_merge.hpp`
@@ -801,6 +910,45 @@ Final sink that materializes query results into a `ColumnDataCollection`. The GP
 The materialized collector builds local collections in parallel. For positioned input, it combines
 them by ascending position in `get_result()`, independently of task completion order.
 
+### `sirius_physical_discard_sink` — `DISCARD_SINK`
+**Files:** `src/op/sirius_physical_discard_sink.hpp`, `src/op/discard_copy_function.hpp`
+
+Runs a query without returning or keeping its rows. It exists for benchmarks and validation, and
+is reached only through the `sirius_discard` COPY format:
+
+```sql
+COPY (SELECT ... ORDER BY k) TO '/dev/null' (FORMAT sirius_discard);
+COPY (SELECT ... ORDER BY k) TO 'ignored' (FORMAT sirius_discard, check_order true);
+```
+
+The path is never opened. The result is COPY's: one BIGINT row, the row count. With
+`gpu_execution = false`, or for a query Sirius does not plan, DuckDB's copy function for the
+format counts and drops the rows on the CPU. A COPY that fails while it runs on the GPU is not
+replayed there, whatever `enable_duckdb_fallback` says: the statement fails, as a Parquet export
+does, so a failed GPU run never returns DuckDB's count. The rule follows the plan, not the
+statement type, so it also covers a discard COPY inside a `WITH` clause, where the statement is
+a SELECT. `gpu_execution()` never answers a statement that holds a discard COPY from DuckDB,
+whether its plan or its run failed: its only fallback reruns the SQL.
+
+- **Plan.** `query → DISCARD_SINK → UNGROUPED_AGGREGATE(SUM) → MERGE_AGGREGATE → PROJECTION`. The
+  sink emits one row per task (the task's row count, at the input's position), so its declared
+  output type is one BIGINT, not the schema it drops (`input_types()`).
+- **Streaming input.** `input_barrier_for` returns `PIPELINE` for any producer, so each batch is
+  dropped as it arrives and the query's output never accumulates.
+- **`check_order`** is a validation mode. It is on only when the query's root is an ORDER BY
+  whose keys are all plain output columns; otherwise the planner logs the reason at WARN and
+  leaves it off. Each batch is checked with `cudf::is_sorted`, and the first and last key rows of
+  each task are copied to the host. When the pipeline finishes (`on_finalize_operator` →
+  `finish()`), the tasks are walked in position order and every seam is compared with a host
+  comparator that follows cudf's row order. A violation fails the statement, after the summary
+  line below is logged. A check that was left off does not: the statement succeeds, and only the
+  WARN and `order_checked=0` say that nothing was compared.
+- `finish()` logs `[discard_sink] rows=… bytes=… order_violations=… order_checked=…
+  ranges_checked=…` at INFO, once.
+- **Distributed.** The sink keeps its input's placement: each worker drops and counts the rows it
+  holds, and the partial sums of the counts are gathered to worker 0. With `check_order` each
+  worker checks its own rows; the seam between two workers' ranges is not compared.
+
 ### `sirius_physical_empty_result` — `EMPTY_RESULT`
 **File:** `src/op/sirius_physical_empty_result.hpp`
 
@@ -814,6 +962,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 |----------|----------|-----------|
 | GPU_SCAN | Scan | Unified GPU scan source served by `sirius_scan_manager` via a per-format `gpu_ingestible` |
 | STREAMING_SOURCE | Scan | Exchange-input source; drains an `exec::batch_stream` |
+| GENERATOR | Scan | `sirius_generate`: synthetic batches generated on the GPU, one per task |
 | DUMMY_SCAN | Scan | Generates 1 row |
 | COLUMN_DATA_SCAN | Scan | Constant rows; replaced by GPU_VALUES at plan time |
 | FILTER | Relational | `expression_evaluator::select()` |
@@ -844,3 +993,4 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | RESULT_COLLECTOR | Result | Final result materialization |
 | EMPTY_RESULT | Result | Empty result set |
 | STREAMING_SINK | Result | Terminal operator of a streaming fragment |
+| DISCARD_SINK | Result | Counts and drops each batch (`FORMAT sirius_discard`); optional `cudf::is_sorted` order check |

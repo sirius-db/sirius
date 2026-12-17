@@ -20,6 +20,8 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
+#include "op/sort_range_layout.hpp"
+#include "pipeline/data_size_estimator.hpp"
 #include "sirius_config.hpp"
 
 #include <cudf/column/column.hpp>
@@ -53,30 +55,35 @@ enum class split_equal_keys : uint8_t { no, yes };
 
 class sirius_physical_sort_sample : public sirius_physical_operator {
  public:
-  struct range_sample_stats {
-    bool complete_input               = false;
-    std::size_t sample_batches        = 0;
-    std::size_t sample_rows           = 0;
-    std::size_t sample_key_rows       = 0;
-    std::size_t sample_stride         = 1;
-    std::size_t sample_bytes          = 0;
-    std::size_t estimated_total_bytes = 0;
-    std::string_view est_source       = "planner";
-    std::size_t target_range_bytes    = 0;
-    std::size_t num_ranges            = 1;
-    // Unset if counting failed with an error the task would retry on.
-    std::optional<std::size_t> repeated_boundaries = 0;
-    bool split_equal_keys                          = false;
-    std::size_t split_boundaries                   = 0;
-  };
+  using range_sample_stats = sort_range_layout::stats;
+
+  /**
+   * @brief Where the boundary task puts the partitions it chooses.
+   *
+   * The planner hands it to the operators that cut rows by it: SORT_PARTITION and, in a
+   * distributed sort, the range EXCHANGE_SINK. They read the layout, not this operator.
+   *
+   * Only tests use the forwarding accessors. get_input_batch_count() reads an atomic counter
+   * and get_num_partitions() returns 1 until the layout is ready. Both are safe at any time.
+   *
+   * Wait for ready() before reading get_range_sample_stats() or get_equal_key_fractions().
+   * Tests that keep the boundary task from running can also inspect the defaults (initial
+   * statistics and empty fractions), including between the two tasks of a cross-worker sort.
+   * Call get_partition_boundaries() only after ready(), with more than one partition and
+   * before SORT_PARTITION releases the boundary rows.
+   */
+  [[nodiscard]] std::shared_ptr<sort_range_layout> const& range_layout() const noexcept
+  {
+    return _layout;
+  }
 
   [[nodiscard]] range_sample_stats const& get_range_sample_stats() const noexcept
   {
-    return _range_stats;
+    return _layout->sample_stats();
   }
   [[nodiscard]] std::uint64_t get_input_batch_count() const noexcept
   {
-    return _input_batches.load(std::memory_order_relaxed);
+    return _layout->input_batches();
   }
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
   {
@@ -119,6 +126,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Input bytes to see before the boundaries are chosen; 0 waits for all the input. Input that
   //! ends first is used whole.
   [[nodiscard]] uint64_t sort_sample_bytes() const noexcept { return _sort_sample_bytes; }
+  //! Set while planning: a distributed plan's description gives every worker's sample one size.
+  void set_sort_sample_bytes(uint64_t bytes) noexcept { _sort_sample_bytes = bytes; }
   //! Max partition bytes, or 0 to size partitions from the GPU memory fraction.
   [[nodiscard]] size_t max_partition_bytes_override() const noexcept
   {
@@ -213,23 +222,28 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //!
   //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
   //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
-  const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
+  //! Boundaries that share one sampled key can share its row: see get_boundary_rows().
+  const cudf::table& get_partition_boundaries() const { return *_layout->partition_boundaries(); }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
-    return _equal_key_fractions;
+    return _layout->equal_key_fractions();
+  }
+  //! For each of the P-1 boundaries, the row of get_partition_boundaries() that is its key. Empty
+  //! when that table holds one row for each boundary in order.
+  [[nodiscard]] std::vector<cudf::size_type> const& get_boundary_rows() const noexcept
+  {
+    return _layout->boundary_rows();
   }
 
   //! Get the computed number of partitions
-  size_t get_num_partitions() const { return _num_partitions; }
+  size_t get_num_partitions() const { return _layout->num_partitions(); }
 
-  //! Whether boundaries have been computed
+  //! Whether the boundary work is done (BoundaryState::DONE). The layout is ready by then. What
+  //! waits for the boundaries reads the layout's ready(), not this: only tests call it.
   bool boundaries_computed() const
   {
     return _boundary_state.load(std::memory_order_acquire) == BoundaryState::DONE;
   }
-
-  //! Release the partition boundaries table to free GPU memory
-  void clear_partition_boundaries() { _partition_boundaries.reset(); }
 
   //! Boundaries come from @p hook instead of this operator's sample alone. Set while planning.
   //! The processes weight their samples by sort_sample_bytes(), so a sort left at 0 takes
@@ -343,17 +357,21 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     bool upstream_finished = false;
     bool complete_input    = false;
     //! Projected bytes of the whole input, while upstream is still running.
-    std::optional<std::size_t> projected_bytes;
+    std::optional<pipeline::data_size_estimate> projection;
   };
   //! Whether the boundary task may start on @p input: the input has ended, or a batch waits and
   //! key rows of sort_sample_bytes() of input were added. At 0 it waits for the end of the input.
   [[nodiscard]] bool boundary_input_ready(port const& input) const;
 
   struct range_sizing {
+    std::size_t estimated_total_rows  = 0;
     std::size_t num_parts             = 1;
     std::size_t target_range_bytes    = 0;
     std::size_t estimated_total_bytes = 0;
     std::string_view est_source       = "observed";
+    //! Whether the estimate is the planner's cardinality, which covers every worker of a
+    //! distributed sort, scaled by the rows read.
+    bool from_planner = false;
   };
   //! The number of ranges for the input @p summary describes.
   [[nodiscard]] range_sizing size_ranges(sample_summary const& summary,
@@ -402,15 +420,14 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! See key_sample().
   std::shared_ptr<sort_key_sample> _key_sample = std::make_shared<sort_key_sample>();
 
-  //! Partition boundary rows (P-1 rows containing sort key column values)
-  std::unique_ptr<cudf::table> _partition_boundaries;
-  std::vector<double> _equal_key_fractions;
-  op::split_equal_keys _split_equal_keys;
+  //! See range_layout().
+  std::shared_ptr<sort_range_layout> _layout = std::make_shared<sort_range_layout>();
 
-  //! Number of partitions computed from the sample
-  size_t _num_partitions = 1;
-  range_sample_stats _range_stats;
-  std::atomic<std::uint64_t> _input_batches{0};
+  //! What share_sample() learned of this process's sample, kept for the task that makes the
+  //! boundaries.
+  range_sample_stats _shared_sample_stats;
+
+  op::split_equal_keys _split_equal_keys;
 
   //! Number of leading sort keys used for range boundaries; unset means all keys.
   std::optional<std::size_t> _boundary_key_count;

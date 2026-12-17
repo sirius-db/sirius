@@ -62,11 +62,10 @@ bool readable_type(sirius::logical_type const& type)
   }
 }
 
-void validate(bound_parquet_scan const& scan, bound_scan_planning const& planning)
+}  // namespace
+
+void validate_bound_parquet_scan(bound_parquet_scan const& scan)
 {
-  if (!planning.read_views) {
-    throw invalid_input_exception("bound scan has no read-view registry");
-  }
   if (scan.columns.empty()) { throw invalid_input_exception("bound scan declares no column"); }
   std::unordered_set<std::string> names;
   for (std::size_t c = 0; c < scan.columns.size(); ++c) {
@@ -107,7 +106,7 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
     if (!paths.insert(file.path).second) {
       throw invalid_input_exception(which + " repeats the path of an earlier file");
     }
-    if (file.path.front() != '/' || file.path.find("://") != std::string::npos) {
+    if (file.path.front() != '/') {
       throw not_implemented_exception("bound scan reads absolute local paths only");
     }
     auto ranges = file.ranges;
@@ -128,12 +127,9 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
       previous_end = start + length;
     }
   }
-  if (scan.files.empty()) { return; }
-  auto const& provenance = planning.provenance;
-  if (provenance.window_id ? *provenance.window_id == 0 : provenance.finalize_generation == 0) {
-    throw invalid_input_exception("bound scan has no planning generation or window");
-  }
 }
+
+namespace {
 
 void append_field(std::string& text, std::string_view value)
 {
@@ -202,6 +198,7 @@ std::unique_ptr<op::scan::parquet_ingestible_table_info> table_info_of(
   for (auto const& column : scan.columns) {
     info->names.push_back(column.name);
     info->returned_types.push_back(column.type);
+    info->declared_nullable.push_back(column.nullable);
   }
   for (auto const& file : scan.files) {
     info->resolved_file_paths.push_back(file.path);
@@ -230,7 +227,15 @@ duckdb::unique_ptr<op::sirius_physical_operator> make_bound_parquet_scan(
   duckdb::SiriusContext* runtime)
 {
   using namespace op::scan;
-  validate(description, planning);
+  if (!planning.read_views) {
+    throw invalid_input_exception("bound scan has no read-view registry");
+  }
+  validate_bound_parquet_scan(description);
+  auto const& provenance = planning.provenance;
+  if (!description.files.empty() &&
+      (provenance.window_id ? *provenance.window_id == 0 : provenance.finalize_generation == 0)) {
+    throw invalid_input_exception("bound scan has no planning generation or window");
+  }
 
   gpu_scan_leaf_spec spec;
   for (auto const position : description.output) {

@@ -14,11 +14,17 @@
  * limitations under the License.
  */
 
+#include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_ghost_slice.hpp"
+#include "op/window/range_index.hpp"
+#include "sirius_engine.hpp"
+
 #include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -26,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace {
 bool has_window(std::string const& plan)
@@ -508,12 +515,12 @@ TEST_CASE_METHOD(WindowFixture,
     "UNBOUNDED FOLLOWING) FROM w");
 }
 
-TEST_CASE_METHOD(WindowFixture,
-                 "framed SQL windows never split a partition between sort ranges",
-                 "[integration][gpu_execution][window_sql][window_framed]")
+TEST_CASE_METHOD(
+  WindowFixture,
+  "framed SQL windows span sort ranges across straddled groups, peers and unpartitioned inputs",
+  "[integration][gpu_execution][window_sql][window_framed]")
 {
-  // Tiny ranges cut the input into many, so a partition split between two would give wrong
-  // running totals. One partition larger than the target still lands whole in one range.
+  // Tiny sort ranges force partitions and peer runs across range cuts.
   run_ok("SET max_sort_partition_bytes=1024");
   run_ok("SET sort_sample_bytes=1024");
   compare_window(
@@ -527,11 +534,119 @@ TEST_CASE_METHOD(WindowFixture,
   compare_window(
     "SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 "
     "FOLLOWING) FROM w");
-  // An outer ORDER BY on a heavy key splits its equal rows between ranges. The sort under the
-  // window does not, though both are built by the same code.
   compare_window(
     "SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 "
     "FOLLOWING) FROM w ORDER BY id<10,id");
+
+  // Unpartitioned framed windows, displaced frames, overlapping siblings, and NULL peers.
+  compare_window(
+    "SELECT id,sum(v) OVER (ORDER BY id),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING),"
+    "avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),"
+    "max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w",
+    {4});
+  compare_window(
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST),"
+    "count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST),"
+    "min(v) OVER (ORDER BY q NULLS LAST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w");
+
+  // Verify directly on the executed engine's range index that both a partition group and a peer
+  // run actually straddled a range cut under max_sort_partition_bytes=1024.
+  auto check_straddle = [&](std::string const& sql, bool expect_peer_straddle) {
+    auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    REQUIRE(sirius_ctx != nullptr);
+    duckdb::SiriusContext::StandaloneQueryScope scope(
+      *sirius_ctx, *con->context, "window_straddle");
+    sirius::test::with_initialized_engine(
+      *con,
+      sql,
+      [&](sirius::sirius_engine& engine) {
+        sirius::op::sirius_physical_window const* found              = nullptr;
+        sirius::op::sirius_physical_window_ghost_slice const* slicer = nullptr;
+        for (auto const& pipe : engine.new_scheduled) {
+          for (auto const& op_ref : pipe->get_operators()) {
+            if (op_ref.get().type == sirius::op::SiriusPhysicalOperatorType::WINDOW) {
+              found = &op_ref.get().Cast<sirius::op::sirius_physical_window>();
+            } else if (op_ref.get().type ==
+                       sirius::op::SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE) {
+              slicer = &op_ref.get().Cast<sirius::op::sirius_physical_window_ghost_slice>();
+            }
+          }
+        }
+        REQUIRE(found != nullptr);
+        REQUIRE(slicer != nullptr);
+        engine.execute();
+        REQUIRE(slicer->range_index() != nullptr);
+        auto const descs = slicer->range_index()->descriptors();
+        REQUIRE(descs.size() > 1);
+        sirius::op::window_key_spec const spec{found->partition_columns(), found->order()};
+        bool group_straddled = false;
+        bool peer_straddled  = false;
+        for (std::size_t i = 0; i + 1 < descs.size(); ++i) {
+          group_straddled |=
+            sirius::op::same_window_group(spec, descs[i].last_key, descs[i + 1].first_key);
+          peer_straddled |=
+            (sirius::op::compare_window_keys(spec, descs[i].last_key, descs[i + 1].first_key) ==
+             std::strong_ordering::equal);
+        }
+        CHECK(group_straddled);
+        if (expect_peer_straddle) { CHECK(peer_straddled); }
+      },
+      scope.query_id());
+    std::move(scope).finish();
+  };
+  check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w",
+                 /*expect_peer_straddle=*/true);
+
+  // Constant-offset RANGE and detached ROWS across tiny sort ranges (integers, decimals including
+  // scale mismatches, dates, timestamps, 0 offsets, reversed bounds, ASC/DESC, NULLS FIRST/LAST,
+  // and sibling frames partially filling gaps).
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 2 "
+    "FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST RANGE BETWEEN 5 PRECEDING AND 2 "
+    "PRECEDING),"
+    "count(*) OVER (PARTITION BY p ORDER BY q ASC NULLS LAST RANGE BETWEEN 0 PRECEDING AND 0 "
+    "FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 4 "
+    "PRECEDING) FROM w");
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 1.50 PRECEDING AND 0.75 FOLLOWING),"
+    "avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) "
+    "FROM w",
+    {2});
+  run_ok(
+    "CREATE TABLE wt AS SELECT id, p, v, "
+    "CASE WHEN q IS NULL THEN NULL WHEN id%11=0 THEN DATE 'infinity' "
+    "WHEN id%13=0 THEN DATE '-infinity' ELSE DATE '2000-01-01' + q END dt, "
+    "CASE WHEN id%9=0 THEN NULL WHEN id%11=0 THEN TIMESTAMP 'infinity' "
+    "WHEN id%13=0 THEN TIMESTAMP '-infinity' "
+    "ELSE TIMESTAMP '2020-01-01 00:00:00' + to_seconds(id * 10) END ts "
+    "FROM w");
+  run_ok("CHECKPOINT");
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt DESC RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND "
+    "INTERVAL 1 DAY PRECEDING),"
+    "count(*) OVER (ORDER BY dt RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING),"
+    "count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 "
+    "PRECEDING),"
+    "sum(v) OVER (ORDER BY dt DESC NULLS LAST RANGE BETWEEN 2 FOLLOWING AND 1 FOLLOWING),"
+    "count(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND INTERVAL 20 SECOND "
+    "PRECEDING),"
+    "count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND INTERVAL 20 SECOND "
+    "FOLLOWING) FROM wt");
+  // Detached ROWS paired with a closer sibling that partially fills the gap.
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 30 PRECEDING),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 30 FOLLOWING AND 40 FOLLOWING) FROM w");
+
   run_ok("RESET max_sort_partition_bytes");
   run_ok("RESET sort_sample_bytes");
 }
@@ -540,15 +655,14 @@ TEST_CASE_METHOD(WindowFixture,
                  "unsupported SQL window semantics retain CPU fallback",
                  "[integration][gpu_execution][window_sql]")
 {
-  expect_plan_fallback_matches_cpu("SELECT id,sum(v) OVER (ORDER BY id) FROM w");
   expect_plan_fallback_matches_cpu(
-    "SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w");
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) "
+    "FROM w");
   expect_plan_fallback_matches_cpu(
-    "SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w");
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' + to_days(q) RANGE "
+    "BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM w");
   expect_plan_fallback_matches_cpu(
-    "SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w");
-  expect_plan_fallback_matches_cpu(
-    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) "
     "FROM w");
   expect_plan_fallback_matches_cpu(
     "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT "
@@ -571,6 +685,9 @@ TEST_CASE_METHOD(WindowFixture,
   REQUIRE(std::filesystem::exists(database));
   run_ok("ATTACH IF NOT EXISTS '" + database.string() + "' AS tpcds (READ_ONLY)");
   run_ok("USE tpcds");
+  // The fixture cuts the hash partitions of its small table to 1 KiB. A hash join also cuts its
+  // output to that size, so these queries would run on batches of a few rows.
+  run_ok("RESET hash_partition_bytes");
 
   std::ifstream file(root / "data/tpcds_queries" / (std::to_string(number) + ".sql"));
   REQUIRE(file.good());
@@ -678,6 +795,7 @@ TEST_CASE("SQL windows on two GPUs", "[integration][window_sql][multi_gpu]")
   run_ok("CHECKPOINT");
   run_ok("SET disabled_optimizers='window_self_join'");
   run_ok("SET hash_partition_bytes=1024");
+  run_ok("SET max_sort_partition_bytes=2048");
   for (std::string const sql :
        {"SELECT id,count(*) OVER (PARTITION BY p),count(v) OVER (PARTITION BY p),"
         "min(v) OVER (PARTITION BY p),max(v) OVER (PARTITION BY p),sum(v) OVER (PARTITION BY p) "
@@ -697,7 +815,14 @@ TEST_CASE("SQL windows on two GPUs", "[integration][window_sql][multi_gpu]")
         "SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING "
         "AND 1 FOLLOWING),"
         "max(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM "
-        "w"}) {
+        "w",
+        "SELECT id,sum(v) OVER (ORDER BY id),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING),"
+        "count(*) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w",
+        "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v RANGE BETWEEN 3 PRECEDING AND 1 "
+        "PRECEDING),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 50 PRECEDING AND 40 PRECEDING),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w"}) {
     INFO(sql);
     run_ok("SET gpu_execution=false");
     auto cpu = sirius::test::collect_rows(*run_ok(sql));

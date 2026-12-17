@@ -101,7 +101,8 @@ TEST_CASE("build_sort_exchange builds the distributed sort chain", "[planner][so
     CHECK(root->types.size() == 3);
     auto& partition = root->children[0]->Cast<sirius::op::sirius_physical_sort_partition>();
     auto& sample    = partition.children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
-    CHECK(partition.get_sample_op() == &sample);
+    REQUIRE(sample.range_layout() != nullptr);
+    CHECK(partition.range_layout() == sample.range_layout());
     CHECK(sample.boundary_key_count() == 2);
     CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
     auto& key_sample = *sample.children[0];

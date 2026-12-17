@@ -15,6 +15,8 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
+#include "../scan/key_range_footer_fixtures.hpp"
+#include "c_api/prepare_internal.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
@@ -39,6 +41,7 @@
 #include <cucascade/data/data_repository.hpp>
 #include <duckdb.hpp>
 #include <duckdb/common/string_util.hpp>
+#include <duckdb/common/types/blob.hpp>
 
 #include <algorithm>
 #include <array>
@@ -46,6 +49,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -541,6 +545,51 @@ TEST_CASE("bound scan: only declared footer fields need a type", "[bound_scan]")
   CHECK(result.validation.test(static_cast<std::size_t>(scan::later_check::schema_per_file)));
 }
 
+TEST_CASE("bound scan: a required field is checked by its on-disk index", "[bound_scan]")
+{
+  // The footer as cuDF returns it for `required int64 id; repeated group g { int32 a; }`: g is
+  // rewritten as a list whose struct node is appended after the four on-disk nodes.
+  pq::FileMetaData footer;
+  auto root                   = footer_field("schema", pq::Type::UNDEFINED);
+  root.num_children           = 2;
+  root.children_idx           = {1, 2};
+  auto id                     = footer_field("id", pq::Type::INT64);
+  id.repetition_type          = pq::FieldRepetitionType::REQUIRED;
+  auto group                  = footer_field("g", pq::Type::UNDEFINED);
+  group.num_children          = 1;
+  group.children_idx          = {4};
+  group.converted_type        = pq::ConvertedType::LIST;
+  auto leaf                   = footer_field("a", pq::Type::INT32);
+  auto list_struct            = footer_field("struct_node", pq::Type::UNDEFINED);
+  list_struct.repetition_type = pq::FieldRepetitionType::REQUIRED;
+  list_struct.num_children    = 1;
+  list_struct.children_idx    = {3};
+  footer.schema               = {root, id, group, leaf, list_struct};
+
+  std::array<std::string, 1> names{"id"};
+  std::array<duckdb::LogicalType, 1> types{duckdb::LogicalType::BIGINT};
+  std::array<uint8_t, 1> required{0};
+  SECTION("REQUIRED on disk")
+  {
+    std::array<uint8_t, 4> on_disk{0, 1, 0, 0};
+    auto result = scan::check_declared_parquet_schema(footer, names, types, {}, required, on_disk);
+    INFO(result.text);
+    CHECK(result.approved);
+  }
+  SECTION("OPTIONAL on disk")
+  {
+    std::array<uint8_t, 4> on_disk{0, 0, 0, 0};
+    auto result = scan::check_declared_parquet_schema(footer, names, types, {}, required, on_disk);
+    CHECK_FALSE(result.approved);
+    CHECK_THAT(result.text, Catch::Matchers::ContainsSubstring("does not mark it REQUIRED"));
+  }
+  SECTION("no raw repetition read")
+  {
+    auto result = scan::check_declared_parquet_schema(footer, names, types, {}, required, {});
+    CHECK_FALSE(result.approved);
+  }
+}
+
 TEST_CASE("bound scan: an untypable declared field is a classified refusal", "[bound_scan]")
 {
   auto footer = declared_footer(wide_decimal());
@@ -675,6 +724,65 @@ TEST_CASE_METHOD(bound_scan_fixture,
   REQUIRE(control.values == expected);
   std::sort(actual.begin(), actual.end());
   CHECK(actual == control.values);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: opening a file enforces declared nullability",
+                 "[bound_scan][prepare][integration]")
+{
+  const bool required = GENERATE(false, true);
+  CAPTURE(required);
+  const auto path = [&] {
+    // DuckDB propagates a constant's nonnull statistics into REQUIRED Parquet fields.
+    std::optional<sirius::test::scoped_sirius_setting> statistics;
+    if (!required) {
+      statistics.emplace(*con, "disabled_optimizers", std::string_view{"statistics_propagation"});
+    }
+    return write(required ? "required" : "optional_no_nulls", "SELECT 17::BIGINT AS id");
+  }();
+  auto footer =
+    ok("SELECT repetition_type FROM parquet_schema(" + sql_literal(path) + ") WHERE name = 'id'");
+  REQUIRE(cpu_rows(*footer) == rows{{required ? "REQUIRED" : "OPTIONAL"}});
+
+  auto desc                = ids(path);
+  desc.columns[0].nullable = false;
+  if (required) {
+    matches(std::move(desc), {{"17"}});
+  } else {
+    schema_refused(std::move(desc));
+  }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a repeated group does not hide a required field",
+                 "[bound_scan][prepare][integration]")
+{
+  // cuDF appends a schema node for the unannotated repeated group before `k`.
+  const bool required = GENERATE(false, true);
+  CAPTURE(required);
+  namespace fixtures = sirius::test::key_range_fixtures;
+  const auto encoded =
+    required ? fixtures::repeated_group_before_key : fixtures::repeated_group_before_optional_key;
+  duckdb::string_t const base64(encoded.data(), static_cast<std::uint32_t>(encoded.size()));
+  std::vector<char> bytes(duckdb::Blob::FromBase64Size(base64));
+  duckdb::Blob::FromBase64(
+    base64, reinterpret_cast<duckdb::data_ptr_t>(bytes.data()), bytes.size());
+  const auto path = scratch.file(required ? "required_k.parquet" : "optional_k.parquet");
+  std::ofstream(path, std::ios::binary).write(bytes.data(), bytes.size());
+
+  planner::bound_parquet_scan desc{
+    {{path, {}}}, {{"k", logical_type::make(type_id::INTEGER), false}}, {0}};
+  auto& manager = runtime->get_scan_manager();
+  if (required) {
+    CHECK_NOTHROW(
+      sirius::c_api::verify_parquet_files(desc, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
+    matches(std::move(desc), {{"10"}, {"20"}, {"30"}});
+  } else {
+    CHECK_THROWS_WITH(
+      sirius::c_api::verify_parquet_files(desc, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE),
+      Catch::Matchers::ContainsSubstring("does not mark it REQUIRED"));
+    schema_refused(std::move(desc));
+  }
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
