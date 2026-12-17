@@ -52,7 +52,13 @@ requires an existing byte-verified local mirror; see the detailed instructions.
 
 ## Results
 
-The [guide result snapshot](results/guide-ktls-20261123/README.md) contains the
+The [December 16 guide results](results/guide-ktls-20261216/README.md) cover
+13 cold, hot and host-pinned configurations on `13470d33` at 95% GPU usage.
+The snapshot includes all 550 validated timings, 25 complete Q1–Q22 sums,
+the measured presets and a comparison with November. SF10000 cold and hot
+had best complete sums of 1,532.735593 s and 1,620.053409 s.
+
+The [November 23 guide results](results/guide-ktls-20261123/README.md) contain the
 best complete CPU-validated sums from SF100 through SF10000, both contributing
 iterations, exact config hashes and retained archive checksums. SF3000 cold is
 362.445844 s; hot sums are 371.765623 / 273.535501 s.

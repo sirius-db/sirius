@@ -236,16 +236,48 @@ class Recipes(unittest.TestCase):
         self.assertFalse((HERE.parent / "configs").exists())
         self.assertEqual(
             {p.name for p in (HERE.parent / "results").iterdir()},
-            {"guide-ktls-20261123"},
+            {"guide-ktls-20261123", "guide-ktls-20261216"},
         )
 
     def test_selected_results_match_all_22_rows_and_exact_config_hashes(self):
-        snapshot = HERE.parent / "results/guide-ktls-20261123"
+        for date in ("20261123", "20261216"):
+            with self.subTest(date=date):
+                self.check_selected_results(
+                    HERE.parent / "results" / f"guide-ktls-{date}"
+                )
+
+    def check_selected_results(self, snapshot):
         manifest = json.loads((snapshot / "manifest.json").read_text())
         with (snapshot / "per-query.csv").open() as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual(len(rows), 550)
+        self.assertEqual(len(manifest["selected"]), 13)
+        with (snapshot / "iteration-sums.csv").open() as stream:
+            passes = list(csv.DictReader(stream))
+        self.assertEqual(len(passes), 25)
+        for entry in passes:
+            values = [
+                r
+                for r in rows
+                if all(
+                    r[k] == entry[k] for k in ("scale_factor", "profile", "iteration")
+                )
+            ]
+            self.assertEqual(len(values), 22)
+            self.assertEqual({int(r["query"]) for r in values}, set(range(1, 23)))
+            self.assertAlmostEqual(
+                sum(float(r["seconds"]) for r in values), float(entry["sum_s"])
+            )
         for cell in manifest["selected"]:
+            self.assertEqual(
+                cell["sum_s"],
+                min(
+                    float(entry["sum_s"])
+                    for entry in passes
+                    if int(entry["scale_factor"]) == cell["scale_factor"]
+                    and entry["profile"] == cell["profile"]
+                ),
+            )
             selected = [
                 r
                 for r in rows

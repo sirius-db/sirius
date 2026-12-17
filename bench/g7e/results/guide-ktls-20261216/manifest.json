@@ -1,0 +1,237 @@
+{
+  "archives": {
+    "g7e8-london-main13470d33-usage95-matrix-20261216-results.tar.gz": {
+      "bytes": 858139076,
+      "payloads": 13378,
+      "sha256": "ee40128483ae3779caa4b5e014877ff237da6a853cc9d8d6ed4b9af18f4bbd7d"
+    }
+  },
+  "binaries_sha256": {
+    "libsirius.so.0.0.0": "87e469873aece08ddfaf421b40275766a5efa1adc8a55d8b9da853189f780c9b",
+    "sirius.duckdb_extension": "7ae35b21ee679f3fb5dfe389797b35cef15dd88e011fe844d84e07b0d959e5b3"
+  },
+  "dataset_manifests": {
+    "100": {
+      "parquet_files": 14,
+      "sha256": "c6b2bc985ecab3cfdcc85b19970ccf1aa072299aca696303c5d36cb523106e73"
+    },
+    "1000": {
+      "parquet_files": 90,
+      "sha256": "1a13f82eb48b6743e7eca2e82a31659a673e6da37fbdd863b9bfaae3348fa1d3"
+    },
+    "10000": {
+      "parquet_files": 868,
+      "sha256": "18eeeaf6bf3611bb89087c70aeaf3157a94b85cced29a328de7b75685bae9412"
+    },
+    "300": {
+      "parquet_files": 31,
+      "sha256": "4b808dec5d0fdae4b195f3af301739d42efe5c1b5321264b961c8e19ca3d19f1"
+    },
+    "3000": {
+      "parquet_files": 263,
+      "sha256": "6df572160c18a99fe9317c146c6d8bbd602cac01fcddde738228034ce4d53834"
+    }
+  },
+  "date_timezone": "America/Chicago",
+  "enable_external_file_cache": false,
+  "engine_commit": "13470d33b90ec4f23063854fa9dd5f47139c513c",
+  "hardware": "g7e.8xlarge",
+  "harness_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "harness_sha256": {
+    "parquet_output.py": "ab07fe91b3d3e86d683853410696b6167489501c5159b31e607171171c50d1d5",
+    "performance_test.py": "ad4af1a647e08a063959f63acaee2d42024e7d348c7603b6c4ffbc1ee52be44e",
+    "queries.py": "c9ae5a51870ced2e1f7aec82eb58517536fa66615c94ba1d3e3953d6b41d0e8b",
+    "tpch_pin_columns.py": "3a8f64241345f22aa1761c0efc43d86cce2624766d6b5bfb394d8f38b50339fc"
+  },
+  "query_timeout_s": 1800,
+  "region": "eu-west-2",
+  "result_date": "2026-12-16",
+  "runner_commit": "5df2bd8c7c2d4c561da3be03031e00d51f4154a9",
+  "selected": [
+    {
+      "config_sha256": "066761955ae2162e48653283c8063dc403fc76bd30f18c2952caa2243c6cb676",
+      "configuration": "configs/cpu-budget-cold.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "cold",
+      "scale_factor": 100,
+      "session_sha256": "a6d7e9768e62e7fc2d9209b65e3b677c1b74654d2f2f03838473586c3ceb3414",
+      "session_sql": "sf100-300.sql",
+      "source_summary_sha256": "918d54e670b15c25111e73ec08369e5426a92c7527c2548daac10d6aeec1361f",
+      "sql_threads": null,
+      "sum_s": 40.772834
+    },
+    {
+      "config_sha256": "30fcee36edab5c309f885ec7bd59f8c8dd767cca032d306135e5f371df3ccd8c",
+      "configuration": "configs/cpu-budget-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "hot",
+      "scale_factor": 100,
+      "session_sha256": "a6d7e9768e62e7fc2d9209b65e3b677c1b74654d2f2f03838473586c3ceb3414",
+      "session_sql": "sf100-300.sql",
+      "source_summary_sha256": "1f1d3108f7b562a145d6df42e738341a60669822eaa0c3eb2ef262871f95e73f",
+      "sql_threads": null,
+      "sum_s": 10.553914
+    },
+    {
+      "config_sha256": "30fcee36edab5c309f885ec7bd59f8c8dd767cca032d306135e5f371df3ccd8c",
+      "configuration": "configs/cpu-budget-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "pinned",
+      "scale_factor": 100,
+      "session_sha256": "a6d7e9768e62e7fc2d9209b65e3b677c1b74654d2f2f03838473586c3ceb3414",
+      "session_sql": "sf100-300.sql",
+      "source_summary_sha256": "30f3fd47d11f4d0c44f0ba1b11923bb84ef5823dec22c0f1de3cb131c9382050",
+      "sql_threads": null,
+      "sum_s": 2.555111
+    },
+    {
+      "config_sha256": "066761955ae2162e48653283c8063dc403fc76bd30f18c2952caa2243c6cb676",
+      "configuration": "configs/cpu-budget-cold.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "cold",
+      "scale_factor": 300,
+      "session_sha256": "a6d7e9768e62e7fc2d9209b65e3b677c1b74654d2f2f03838473586c3ceb3414",
+      "session_sql": "sf100-300.sql",
+      "source_summary_sha256": "c2a1fbb9ea61f779d4712c5b3cfdf72b3e3c721813eacf348d1381d40c6ae7e9",
+      "sql_threads": null,
+      "sum_s": 58.229192
+    },
+    {
+      "config_sha256": "30fcee36edab5c309f885ec7bd59f8c8dd767cca032d306135e5f371df3ccd8c",
+      "configuration": "configs/cpu-budget-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "hot",
+      "scale_factor": 300,
+      "session_sha256": "a6d7e9768e62e7fc2d9209b65e3b677c1b74654d2f2f03838473586c3ceb3414",
+      "session_sql": "sf100-300.sql",
+      "source_summary_sha256": "a7cac97af30e94f013c7312d2318a2401a48d33bf2c484b538fe693264d8893d",
+      "sql_threads": null,
+      "sum_s": 18.303706
+    },
+    {
+      "config_sha256": "30fcee36edab5c309f885ec7bd59f8c8dd767cca032d306135e5f371df3ccd8c",
+      "configuration": "configs/cpu-budget-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "pinned",
+      "scale_factor": 300,
+      "session_sha256": "a6d7e9768e62e7fc2d9209b65e3b677c1b74654d2f2f03838473586c3ceb3414",
+      "session_sql": "sf100-300.sql",
+      "source_summary_sha256": "56c5b26449b230ce97a33965277247f10470a9b8dd844afec54cdccf6fae4ca6",
+      "sql_threads": null,
+      "sum_s": 7.149986
+    },
+    {
+      "config_sha256": "066761955ae2162e48653283c8063dc403fc76bd30f18c2952caa2243c6cb676",
+      "configuration": "configs/cpu-budget-cold.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "cold",
+      "scale_factor": 1000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "e04ac548732012de137e4b79ff9adfd85f3eeac957c3769fa02bf0305918580a",
+      "sql_threads": 24,
+      "sum_s": 127.236905
+    },
+    {
+      "config_sha256": "30fcee36edab5c309f885ec7bd59f8c8dd767cca032d306135e5f371df3ccd8c",
+      "configuration": "configs/cpu-budget-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "hot",
+      "scale_factor": 1000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "91b4cb392607af2aa7e189c7f8277b11a9ea4e6787c873b79f657c1f5c2947b8",
+      "sql_threads": 24,
+      "sum_s": 46.849995
+    },
+    {
+      "config_sha256": "30fcee36edab5c309f885ec7bd59f8c8dd767cca032d306135e5f371df3ccd8c",
+      "configuration": "configs/cpu-budget-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": false,
+      "iteration": 2,
+      "profile": "pinned",
+      "scale_factor": 1000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "44f6e99f2cfac2ba9d340faa0929d5abe0dbf876289bc9b06dbfa78f6c9385f6",
+      "sql_threads": 24,
+      "sum_s": 24.798952
+    },
+    {
+      "config_sha256": "bc22b0ac094d01aec7581810dc2fd739fd4be62f9f1922681f28f31a55b069cf",
+      "configuration": "configs/balanced-cold.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": true,
+      "iteration": 1,
+      "profile": "cold",
+      "scale_factor": 3000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "108eddb446bbbc5b29b79f387398bb15c571bea6c8ef7d2d748e62d96818ef83",
+      "sql_threads": 24,
+      "sum_s": 359.512951
+    },
+    {
+      "config_sha256": "79b951b06bf8e1b3f2056e8c8aac22274a7b75b18612efc85ed4f45a053a35af",
+      "configuration": "configs/balanced-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": true,
+      "iteration": 2,
+      "profile": "hot",
+      "scale_factor": 3000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "27cfde0573f27ba82b073f5c40c58fe8594ecefeaa1a0ec6c8a555b54e419e1e",
+      "sql_threads": 24,
+      "sum_s": 276.126321
+    },
+    {
+      "config_sha256": "bc22b0ac094d01aec7581810dc2fd739fd4be62f9f1922681f28f31a55b069cf",
+      "configuration": "configs/balanced-cold.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": true,
+      "iteration": 2,
+      "profile": "cold",
+      "scale_factor": 10000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "fb2a1e98a27a8fce1c4f8d3b730ff1cb2a80b829c42254afbcef4b42d4ebbb50",
+      "sql_threads": 24,
+      "sum_s": 1532.735593
+    },
+    {
+      "config_sha256": "79b951b06bf8e1b3f2056e8c8aac22274a7b75b18612efc85ed4f45a053a35af",
+      "configuration": "configs/balanced-hot.yaml",
+      "correct_queries": 22,
+      "disk_spill_enabled": true,
+      "iteration": 2,
+      "profile": "hot",
+      "scale_factor": 10000,
+      "session_sha256": "3729a1c4b75fbaee7de1f120d5daca66832ab105cfb7e5a3a24fd4cd1df96635",
+      "session_sql": "sf1000-10000.sql",
+      "source_summary_sha256": "e07f79aaf1bbb97b1e1846067223258b1c63cb7d0969408cb37ce1813e1c8333",
+      "sql_threads": 24,
+      "sum_s": 1620.053409
+    }
+  ],
+  "selection": "Lowest complete validated Q1-Q22 iteration sum for each scale and profile",
+  "validated_timings": 550,
+  "worker_count": 374
+}
