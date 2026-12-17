@@ -43,6 +43,7 @@
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <api/chunk_decode.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
@@ -1137,7 +1138,17 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
   windowed_task_plan plan)
 {
   auto const partition = plan.partition;
-  auto const num_runs  = plan.cursors.size();
+  // plan_windowed_task() marked the partition in flight. Unless the input is returned that is
+  // undone, or the partition would wait for a task nobody runs.
+  absl::Cleanup release_partition = [this, partition] {
+    std::lock_guard<std::mutex> lg(_drain_mutex);
+    if (auto const it = _partitions.find(partition); it != _partitions.end()) {
+      it->second.task_runs.clear();
+      it->second.task_buffered.clear();
+      it->second.in_flight = false;
+    }
+  };
+  auto const num_runs = plan.cursors.size();
   std::unordered_map<int, std::size_t> device_bytes;
   std::size_t fallback_bytes   = 0;
   std::size_t compressed_runs  = 0;
@@ -1150,75 +1161,66 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
   // Per run and device, the largest batch the run has on that GPU and reads without a
   // conversion there. No reader crosses devices, so a task on another GPU converts it whole.
   std::vector<merge::run_gpu_batch> gpu_batches;
-  try {
-    for (std::size_t r = 0; r < num_runs; ++r) {
-      // The largest batch of the run that may be converted whole to the GPU tier on any device.
-      // The converted batches of different runs are on the GPU at once, so the runs add up.
-      std::size_t run_fallback_bytes = 0;
-      bool any_compressed            = false;
-      bool all_in_place              = !plan.batches[r].empty();
-      std::unordered_map<int, std::size_t> run_gpu_bytes;
-      auto const on_own_device = [&run_gpu_bytes](int device, std::size_t bytes) {
-        auto& largest = run_gpu_bytes[device];
-        largest       = std::max(largest, bytes);
-      };
-      for (std::size_t b = 0; b < plan.batches[r].size(); ++b) {
-        auto const& batch  = plan.batches[r][b];
-        auto const bytes   = plan.batch_bytes[r][b];
-        auto const current = b == plan.cursors[r].batch;
-        // A batch that cannot be read-locked right now is being moved between tiers. What it
-        // will be when the task reads it is not known: it may have no reader.
-        auto const ro    = batch->try_to_read_only();
-        auto const* data = ro.has_value() ? ro->get_data() : nullptr;
-        if (data == nullptr) {
-          run_fallback_bytes = std::max(run_fallback_bytes, bytes);
-          if (current) { buffered[r] = true; }
-          all_in_place = false;
+  for (std::size_t r = 0; r < num_runs; ++r) {
+    // The largest batch of the run that may be converted whole to the GPU tier on any device.
+    // The converted batches of different runs are on the GPU at once, so the runs add up.
+    std::size_t run_fallback_bytes = 0;
+    bool any_compressed            = false;
+    bool all_in_place              = !plan.batches[r].empty();
+    std::unordered_map<int, std::size_t> run_gpu_bytes;
+    auto const on_own_device = [&run_gpu_bytes](int device, std::size_t bytes) {
+      auto& largest = run_gpu_bytes[device];
+      largest       = std::max(largest, bytes);
+    };
+    for (std::size_t b = 0; b < plan.batches[r].size(); ++b) {
+      auto const& batch  = plan.batches[r][b];
+      auto const bytes   = plan.batch_bytes[r][b];
+      auto const current = b == plan.cursors[r].batch;
+      // A batch that cannot be read-locked right now is being moved between tiers. What it
+      // will be when the task reads it is not known: it may have no reader.
+      auto const ro    = batch->try_to_read_only();
+      auto const* data = ro.has_value() ? ro->get_data() : nullptr;
+      if (data == nullptr) {
+        run_fallback_bytes = std::max(run_fallback_bytes, bytes);
+        if (current) { buffered[r] = true; }
+        all_in_place = false;
+        continue;
+      }
+      auto* space = ro->get_memory_space();
+      auto const on_gpu =
+        space != nullptr && ro->get_current_tier() == cucascade::memory::Tier::GPU;
+      if (on_gpu) {
+        device_bytes[space->get_device_id()] += bytes;
+        // Only an uncompressed table is sliced in place; a compressed device batch is read
+        // into a window buffer like the batches of the other tiers.
+        if (dynamic_cast<const cucascade::gpu_table_representation*>(data) != nullptr) {
+          on_own_device(space->get_device_id(), bytes);
+          if (!in_place_device[r].has_value()) { in_place_device[r] = space->get_device_id(); }
+          all_in_place = all_in_place && *in_place_device[r] == space->get_device_id();
           continue;
         }
-        auto* space = ro->get_memory_space();
-        auto const on_gpu =
-          space != nullptr && ro->get_current_tier() == cucascade::memory::Tier::GPU;
-        if (on_gpu) {
-          device_bytes[space->get_device_id()] += bytes;
-          // Only an uncompressed table is sliced in place; a compressed device batch is read
-          // into a window buffer like the batches of the other tiers.
-          if (dynamic_cast<const cucascade::gpu_table_representation*>(data) != nullptr) {
-            on_own_device(space->get_device_id(), bytes);
-            if (!in_place_device[r].has_value()) { in_place_device[r] = space->get_device_id(); }
-            all_in_place = all_in_place && *in_place_device[r] == space->get_device_id();
-            continue;
-          }
-        }
-        all_in_place = false;
-        if (current) { buffered[r] = true; }
-        // No reader for the representation, or one that refuses this batch's plan: the merger
-        // decodes the whole batch to the GPU. A compressed device batch that has a reader is
-        // read by rows on its own GPU only.
-        if (!has_row_range_reader(*data) ||
-            !reads_by_row_range(batch->get_batch_id(), *data, plan.fetch_cols)) {
-          run_fallback_bytes = std::max(run_fallback_bytes, bytes);
-        } else if (on_gpu) {
-          on_own_device(space->get_device_id(), bytes);
-        }
-        any_compressed = any_compressed ||
-                         dynamic_cast<const simpatico_compressed_representation*>(data) != nullptr;
       }
-      for (auto const& [device, bytes] : run_gpu_bytes) {
-        gpu_batches.push_back({.run = r, .device_id = device, .bytes = bytes});
+      all_in_place = false;
+      if (current) { buffered[r] = true; }
+      // No reader for the representation, or one that refuses this batch's plan: the merger
+      // decodes the whole batch to the GPU. A compressed device batch that has a reader is
+      // read by rows on its own GPU only.
+      if (!has_row_range_reader(*data) ||
+          !reads_by_row_range(batch->get_batch_id(), *data, plan.fetch_cols)) {
+        run_fallback_bytes = std::max(run_fallback_bytes, bytes);
+      } else if (on_gpu) {
+        on_own_device(space->get_device_id(), bytes);
       }
-      fallback_bytes = sirius::memory::saturating_add(fallback_bytes, run_fallback_bytes);
-      if (any_compressed) { ++compressed_runs; }
-      if (plan.kept_buffer[r] && buffered[r]) { ++kept_buffer_runs; }
-      if (!all_in_place) { in_place_device[r].reset(); }
+      any_compressed =
+        any_compressed || dynamic_cast<const simpatico_compressed_representation*>(data) != nullptr;
     }
-  } catch (...) {
-    std::lock_guard<std::mutex> lg(_drain_mutex);
-    auto& state = _partitions.at(partition);
-    state.task_runs.clear();
-    state.task_buffered.clear();
-    state.in_flight = false;
-    throw;
+    for (auto const& [device, bytes] : run_gpu_bytes) {
+      gpu_batches.push_back({.run = r, .device_id = device, .bytes = bytes});
+    }
+    fallback_bytes = sirius::memory::saturating_add(fallback_bytes, run_fallback_bytes);
+    if (any_compressed) { ++compressed_runs; }
+    if (plan.kept_buffer[r] && buffered[r]) { ++kept_buffer_runs; }
+    if (!all_in_place) { in_place_device[r].reset(); }
   }
 
   // On another device the kept merger, and every row it buffered, would be thrown away.
@@ -1294,6 +1296,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
     plan.config.window_rows,
     plan.config.effective_round_rows(),
     input->get_estimated_size_in_bytes());
+  std::move(release_partition).Cancel();
   return input;
 }
 
