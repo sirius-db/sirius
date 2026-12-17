@@ -816,7 +816,7 @@ of the GPU's NUMA node, that takes one slot of the arena and blocks in one synch
 arena lives
 outside RMM for the life of the process; `SiriusContext::initialize` reserves it
 (`reserve_cufile_arenas`) before the GPU memory pools claim the device, for cuFile scans
-and for spills to a DISK space on a GDS mount.
+and for spills to a DISK space with `allow_gds: true` on a GDS mount.
 
 A device read is cut on the submitting thread into 4 KiB-aligned segments of at most
 `lane_bytes` (8 MiB); the destinations of one request that lie within
