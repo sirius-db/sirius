@@ -128,3 +128,17 @@ TEST_CASE_METHOD(NarrowingPushdownFixture,
   // An input the projection also returns.
   compare_on_and_off(0, "s1 * s2 as e, s2", ", max(s2)");
 }
+
+TEST_CASE_METHOD(NarrowingPushdownFixture,
+                 "gpu_execution a join retaining only one percent of the input",
+                 "[integration][gpu_execution][narrowing_expression_pushdown]")
+{
+  // Spread ten keys over the full range so a min/max filter cannot prune most inputs.
+  auto const sparse = sirius::test::sql_literal(dir.file("sparse.parquet"));
+  run_ok(
+    "COPY (SELECT (111 * i)::BIGINT AS even_k, (i % 7)::INTEGER AS g "
+    "FROM range(10) t(i)) TO " +
+    sparse + " (FORMAT parquet)");
+  run_ok("CREATE OR REPLACE VIEW evens AS FROM read_parquet(" + sparse + ")");
+  compare_on_and_off(0, "s1 * (1 - s2) - s3 * s4 as e");
+}

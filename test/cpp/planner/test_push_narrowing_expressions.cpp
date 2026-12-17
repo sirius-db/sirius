@@ -35,6 +35,7 @@
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -132,7 +133,8 @@ struct pushdown_fixture {
 
   /// DuckDB's optimized plan for @p sql, as Sirius gets it (bindings, not yet resolved), rewritten;
   /// @p moved gets the number of moved expressions.
-  duckdb::unique_ptr<duckdb::LogicalOperator> rewritten(std::string const& sql, std::size_t& moved)
+  duckdb::unique_ptr<duckdb::LogicalOperator> rewritten(
+    std::string const& sql, std::size_t& moved, std::optional<std::size_t> join_rows = std::nullopt)
   {
     duckdb::unique_ptr<duckdb::LogicalOperator> plan;
     con.context->RunFunctionInTransaction([&] {
@@ -141,7 +143,19 @@ struct pushdown_fixture {
       duckdb::Planner planner(*con.context);
       planner.CreatePlan(std::move(parser.statements[0]));
       duckdb::Optimizer optimizer(*planner.binder, *con.context);
-      plan  = optimizer.Optimize(std::move(planner.plan));
+      plan = optimizer.Optimize(std::move(planner.plan));
+      if (join_rows) {
+        // Keep the cutoff independent of DuckDB's estimates and choice of build side.
+        auto* join = plan.get();
+        while (join->children.size() == 1) {
+          join = join->children[0].get();
+        }
+        REQUIRE(join->type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+        join->SetEstimatedCardinality(*join_rows);
+        for (auto& input : join->children) {
+          input->SetEstimatedCardinality(4000);
+        }
+      }
       moved = sirius::transparent::push_narrowing_expressions(*plan, *planner.binder);
       // The rewritten plan still resolves: every binding it reads exists below it, with its type.
       plan->ResolveOperatorTypes();
@@ -168,6 +182,50 @@ constexpr char const* q9_amount = "l_extendedprice * (1 - l_discount) - l_tax * 
 constexpr char const* q9_amount_double = "f_extendedprice * (1 - f_discount) - f_tax * f_quantity";
 
 }  // namespace
+
+TEST_CASE_METHOD(pushdown_fixture,
+                 "pushdown limits extra evaluations on selective joins",
+                 "[planner][push_narrowing_expressions]")
+{
+  std::size_t moved = 0;
+  for (auto rows : {0, 40, 799, 800}) {
+    CAPTURE(rows);
+    (void)rewritten(yearly_sum(q9_amount), moved, rows);
+    CHECK(moved == (rows >= 800 ? 1 : 0));
+  }
+}
+
+TEST_CASE_METHOD(pushdown_fixture,
+                 "repeated references count once for width and must have a single consumer",
+                 "[planner][push_narrowing_expressions]")
+{
+  expect_same_rows(1, yearly_sum("f_extendedprice * f_discount + f_extendedprice"));
+  expect_same_rows(0, yearly_sum("f_extendedprice * f_extendedprice"));
+  expect_same_rows(0,
+                   yearly_sum("f_extendedprice * f_discount + f_extendedprice",
+                              ", f_extendedprice * f_tax as other",
+                              "join",
+                              ", max(other)"));
+}
+
+TEST_CASE_METHOD(pushdown_fixture,
+                 "independent products in a wide projection move together",
+                 "[planner][push_narrowing_expressions]")
+{
+  constexpr std::size_t products = 64;
+  std::string columns            = "SELECT i AS k";
+  std::string sql                = "SELECT ";
+  for (std::size_t i = 0; i < products; ++i) {
+    auto const suffix = std::to_string(i);
+    columns += ", (i + 1)::DOUBLE AS a" + suffix + ", (i + 2)::DOUBLE AS b" + suffix;
+    if (i != 0) { sql += ", "; }
+    sql += "a" + suffix + " * b" + suffix;
+  }
+  parquet_table("wide", columns + " FROM range(500) t(i)");
+  std::size_t moved = 0;
+  (void)rewritten(sql + " FROM wide JOIN orders ON k = o_orderkey", moved);
+  CHECK(moved == products);
+}
 
 TEST_CASE_METHOD(pushdown_fixture,
                  "a DECIMAL expression narrower than its inputs is computed below the inner join",

@@ -19,6 +19,7 @@
 #include <duckdb/common/types.hpp>
 #include <duckdb/common/types/decimal.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
+#include <duckdb/planner/column_binding_map.hpp>
 #include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
@@ -110,44 +111,23 @@ bool movable(duckdb::Expression const& expr)
   }
 }
 
-std::vector<duckdb::ColumnBinding> columns_of(duckdb::Expression& expr)
+using reference_counts = duckdb::column_binding_map_t<std::size_t>;
+
+void count_references(duckdb::Expression const& expr, reference_counts& counts)
 {
-  std::vector<duckdb::ColumnBinding> columns;
   duckdb::ExpressionIterator::VisitExpression<duckdb::BoundColumnRefExpression>(
-    expr, [&](duckdb::BoundColumnRefExpression const& column) {
-      if (std::find(columns.begin(), columns.end(), column.Binding()) == columns.end()) {
-        columns.push_back(column.Binding());
-      }
-    });
-  return columns;
+    expr, [&](auto const& column) { ++counts[column.Binding()]; });
 }
 
-class reference_counter : public duckdb::LogicalOperatorVisitor {
- public:
-  explicit reference_counter(duckdb::ColumnBinding binding) : _binding(binding) {}
-
-  void count_in(duckdb::LogicalOperator& op)
-  {
-    EnumerateExpressions(
-      op, [this](duckdb::unique_ptr<duckdb::Expression>* expr) { VisitExpression(expr); });
-  }
-
-  void count_in(duckdb::unique_ptr<duckdb::Expression>& expr) { VisitExpression(&expr); }
-
-  [[nodiscard]] std::size_t count() const { return _count; }
-
- protected:
-  duckdb::unique_ptr<duckdb::Expression> VisitReplace(
-    duckdb::BoundColumnRefExpression& expr, duckdb::unique_ptr<duckdb::Expression>*) override
-  {
-    if (expr.Binding() == _binding) { ++_count; }
-    return nullptr;
-  }
-
- private:
-  duckdb::ColumnBinding _binding;
-  std::size_t _count = 0;
-};
+// Moving arithmetic below a selective join can multiply the work even when it saves bytes.
+// Limit that increase to five times the estimated evaluations above the join.
+bool too_selective(duckdb::LogicalOperator const& join, duckdb::LogicalOperator const& input)
+{
+  constexpr double min_kept_share = 0.20;
+  return join.has_estimated_cardinality && input.has_estimated_cardinality &&
+         static_cast<double>(join.estimated_cardinality) <
+           min_kept_share * static_cast<double>(input.estimated_cardinality);
+}
 
 std::size_t width_of(duckdb::LogicalType const& type)
 {
@@ -165,18 +145,30 @@ std::size_t push_below(duckdb::LogicalProjection& projection, duckdb::Binder& bi
   auto& join = projection.children[0]->Cast<duckdb::LogicalComparisonJoin>();
   if (join.join_type != duckdb::JoinType::INNER) { return 0; }
 
+  // Count uses once, including references in join conditions. Repeated uses within a
+  // single expression are fine, but any other consumer needs the original column.
+  reference_counts uses;
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    join, [&](auto const* expr) { count_references(**expr, uses); });
+  std::vector<reference_counts> inputs(projection.expressions.size());
+  for (std::size_t k = 0; k < projection.expressions.size(); ++k) {
+    count_references(*projection.expressions[k], inputs[k]);
+    for (auto const& [binding, count] : inputs[k]) {
+      uses[binding] += count;
+    }
+  }
+
   std::size_t moved = 0;
   for (std::size_t side = 0; side < 2; ++side) {
-    auto& child         = join.children[side];
+    auto& child = join.children[side];
+    if (too_selective(join, *child)) { continue; }
     auto const bindings = child->GetColumnBindings();
     child->ResolveOperatorTypes();
-    auto const types = child->types;
-    auto const position_of =
-      [&](duckdb::ColumnBinding const& binding) -> std::optional<std::size_t> {
-      auto const it = std::find(bindings.begin(), bindings.end(), binding);
-      if (it == bindings.end()) { return std::nullopt; }
-      return static_cast<std::size_t>(it - bindings.begin());
-    };
+    auto const& types = child->types;
+    duckdb::column_binding_map_t<std::size_t> positions;
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+      positions.emplace(bindings[i], i);
+    }
 
     // The child columns that stop being needed, and the projection's expressions that move.
     std::vector<bool> dropped(bindings.size(), false);
@@ -187,30 +179,20 @@ std::size_t push_below(duckdb::LogicalProjection& projection, duckdb::Binder& bi
           expr->IsVolatile() || !movable(*expr)) {
         continue;
       }
-      auto const inputs = columns_of(*expr);
-      if (inputs.empty()) { continue; }
+      if (inputs[k].empty()) { continue; }
       std::size_t input_width = 0;
       bool only_here          = true;
-      for (auto const& input : inputs) {
-        auto const position = position_of(input);
-        if (!position || dropped[*position]) {
+      for (auto const& [binding, count] : inputs[k]) {
+        auto const pos = positions.find(binding);
+        if (pos == positions.end() || uses.at(binding) != count) {
           only_here = false;
           break;
         }
-        reference_counter in_expr(input);
-        in_expr.count_in(expr);
-        reference_counter elsewhere(input);
-        elsewhere.count_in(projection);
-        elsewhere.count_in(join);
-        if (elsewhere.count() != in_expr.count()) {
-          only_here = false;
-          break;
-        }
-        input_width += width_of(types[*position]);
+        input_width += width_of(types[pos->second]);
       }
       if (!only_here || width_of(expr->GetReturnType()) >= input_width) { continue; }
-      for (auto const& input : inputs) {
-        dropped[*position_of(input)] = true;
+      for (auto const& input : inputs[k]) {
+        dropped[positions.at(input.first)] = true;
       }
       moving.push_back(k);
     }
@@ -256,8 +238,9 @@ std::size_t push_below(duckdb::LogicalProjection& projection, duckdb::Binder& bi
     child = std::move(lower);
 
     // The projection redefines every binding, so nothing above it references the child's.
-    replacer.stop_operator = child.get();
-    replacer.VisitOperator(projection);
+    replacer.BuildIndex();
+    replacer.VisitOperatorBindings(join);
+    replacer.VisitOperatorBindings(projection);
     moved += moving.size();
   }
   if (moved > 0) { projection.ResolveOperatorTypes(); }
