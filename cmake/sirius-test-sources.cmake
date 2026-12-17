@@ -66,6 +66,7 @@ set(TEST_SOURCES
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
     test/cpp/data/test_spill_converter_ordering.cpp
+    test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
@@ -78,6 +79,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_distributed_session.cpp
     test/cpp/exchange/test_exchange_batch_io.cpp
     test/cpp/exchange/test_exchange_byte_ranges.cpp
+    test/cpp/exchange/test_exchange_channel.cpp
     test/cpp/exchange/test_exchange_collectives.cpp
     test/cpp/exchange/test_exchange_distribute_plan.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
@@ -85,6 +87,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_path.cpp
     test/cpp/exchange/test_exchange_plan_reuse.cpp
     test/cpp/exchange/test_exchange_query_windows.cpp
+    test/cpp/exchange/test_exchange_service_behavior.cpp
     test/cpp/exchange/test_exchange_transport.cpp
     test/cpp/exchange/test_exchange_wire.cpp
     test/cpp/exec/test_arrow_result_stream.cpp

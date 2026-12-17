@@ -650,6 +650,93 @@ TEST_CASE("spill compression: a compressed host batch moves to disk without a de
   CHECK_FALSE(fs::exists(path));
 }
 
+TEST_CASE("spill compression: the spill counters report stored bytes and reloads",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto& stats             = sirius::spill::io_stats::get();
+  auto batch              = gpu_batch(compressible_table());
+  auto const device_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+
+  auto before = stats.snapshot();
+  move_to(batch, env().host);
+  auto const host_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+  auto after            = stats.snapshot();
+  CHECK(after.to_host_batches - before.to_host_batches == 1);
+  CHECK(after.to_host_source_bytes - before.to_host_source_bytes == device_bytes);
+  CHECK(after.to_host_stored_bytes - before.to_host_stored_bytes == host_bytes);
+  CHECK(after.compressed_batches - before.compressed_batches == 1);
+  CHECK(after.compressed_input_bytes - before.compressed_input_bytes == device_bytes);
+  CHECK(after.compressed_output_bytes - before.compressed_output_bytes == host_bytes);
+  // One store, compressed: its time is the host tier's and the compressed part's alike.
+  CHECK(after.to_host_micros - before.to_host_micros ==
+        after.compress_micros - before.compress_micros);
+  // The encode ran under its reservation and reported its peak demand.
+  CHECK(after.encodes - before.encodes == 1);
+  CHECK(after.encode_reserved_bytes > before.encode_reserved_bytes);
+  CHECK(after.encode_peak_demand_bytes > before.encode_peak_demand_bytes);
+
+  // Already compressed: written out as is, which is not another compressed batch.
+  before = after;
+  move_to(batch, env().disk);
+  auto const file_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+  after                 = stats.snapshot();
+  CHECK(file_bytes > host_bytes);  // the header travels with the payload
+  CHECK(after.to_disk_batches - before.to_disk_batches == 1);
+  CHECK(after.to_disk_source_bytes - before.to_disk_source_bytes == host_bytes);
+  CHECK(after.to_disk_stored_bytes - before.to_disk_stored_bytes == file_bytes);
+  CHECK(after.compressed_batches == before.compressed_batches);
+
+  before = after;
+  move_to(batch, env().gpu);
+  after = stats.snapshot();
+  CHECK(after.from_disk_batches - before.from_disk_batches == 1);
+  CHECK(after.from_disk_stored_bytes - before.from_disk_stored_bytes == file_bytes);
+  CHECK(after.from_disk_device_bytes - before.from_disk_device_bytes == device_bytes);
+  CHECK(after.from_disk_compressed_batches - before.from_disk_compressed_batches == 1);
+  CHECK(after.from_disk_compressed_stored_bytes - before.from_disk_compressed_stored_bytes ==
+        file_bytes);
+  CHECK(after.from_host_batches == before.from_host_batches);
+
+  // A GPU batch written straight to disk compressed counts the file, not its device size.
+  before = after;
+  move_to(batch, env().disk);
+  after                   = stats.snapshot();
+  auto const direct_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+  CHECK(direct_bytes < device_bytes);
+  CHECK(after.to_disk_source_bytes - before.to_disk_source_bytes == device_bytes);
+  CHECK(after.to_disk_stored_bytes - before.to_disk_stored_bytes == direct_bytes);
+  CHECK(after.compressed_batches - before.compressed_batches == 1);
+
+  SECTION("a batch that saves too little is counted as a fallback")
+  {
+    std::mt19937_64 rng{7};
+    std::vector<std::int64_t> noise(1 << 18);
+    for (auto& v : noise) {
+      v = static_cast<std::int64_t>(rng());
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      numeric_column(cudf::data_type{cudf::type_id::INT64}, noise, utils::default_stream()));
+    auto raw             = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    auto const raw_bytes = raw->to_read_only().get_data()->get_size_in_bytes();
+    before               = stats.snapshot();
+    move_to(raw, env().host);
+    after = stats.snapshot();
+    CHECK(holds<cucascade::host_data_representation>(*raw));
+    CHECK(after.declined_small_saving - before.declined_small_saving == 1);
+    CHECK(after.uncompressed_fallback_bytes - before.uncompressed_fallback_bytes == raw_bytes);
+    CHECK(after.compressed_batches == before.compressed_batches);
+    CHECK(after.to_host_stored_bytes - before.to_host_stored_bytes ==
+          raw->to_read_only().get_data()->get_size_in_bytes());
+    // The uncompressed store is timed too, and its time holds the attempt that was given up.
+    CHECK(after.compress_micros == before.compress_micros);
+    CHECK(after.to_host_micros - before.to_host_micros >=
+          after.fallback_micros - before.fallback_micros);
+  }
+}
+
 TEST_CASE("spill compression: batches spill uncompressed when it does not apply",
           "[compression][spill]")
 {
@@ -790,6 +877,7 @@ TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion r
   context->write_completion = failure;
   scoped_disk_context install(context);
   direct_spill_input input(via_host);
+  auto const before = sirius::spill::io_stats::get().snapshot();
 
   if (failure == context_type::completion::short_count) {
     REQUIRE_THROWS_WITH(input.to_disk(),
@@ -797,6 +885,11 @@ TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion r
   } else {
     REQUIRE_THROWS_WITH(input.to_disk(), "injected spill write failure");
   }
+  // The GPU batch encoded and its write failed: a failure of the store, not of the encoder.
+  // Writing out a batch that is already compressed is no compression attempt, so none is counted.
+  auto const after = sirius::spill::io_stats::get().snapshot();
+  CHECK(after.compressed_store_failed - before.compressed_store_failed == (via_host ? 0u : 1u));
+  CHECK(after.encode_failed == before.encode_failed);
   auto const observed = context->observed();
   CHECK(observed.calls == 1);
   CHECK(observed.requested_bytes > 0);

@@ -30,6 +30,7 @@
 #include "compression/device_compressed_blob.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "data/spill_io_stats.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/scan_output_operator_data.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -437,6 +438,8 @@ TEST_CASE("lock_or_prepare_batch host to GPU keeps move semantics", "[batch_lock
     mut.convert_to<cucascade::host_data_representation>(registry, f.host0, stream);
   }
   stream.synchronize();
+  auto const host_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+  auto const before     = sirius::spill::io_stats::get().snapshot();
 
   auto prepared = sirius::pipeline::lock_and_prepare_batch(batch, f.gpu0, stream);
   REQUIRE(prepared.has_value());
@@ -445,6 +448,15 @@ TEST_CASE("lock_or_prepare_batch host to GPU keeps move semantics", "[batch_lock
   // read-locked by the returned accessor (no clone was made).
   REQUIRE(std::holds_alternative<sirius::pipeline::lock_to_existing_batch>(*prepared));
   auto lock = std::get<sirius::pipeline::lock_to_existing_batch>(*prepared);
+
+  // The upgrade is counted as one read from host, in the bytes the host tier held.
+  auto const after = sirius::spill::io_stats::get().snapshot();
+  CHECK(after.from_host_batches - before.from_host_batches == 1);
+  CHECK(after.from_host_stored_bytes - before.from_host_stored_bytes == host_bytes);
+  CHECK(after.from_host_device_bytes - before.from_host_device_bytes ==
+        lock.ro_lock.get_data()->get_size_in_bytes());
+  CHECK(after.from_host_compressed_batches == before.from_host_compressed_batches);
+  CHECK(after.from_disk_batches == before.from_disk_batches);
 
   REQUIRE(lock.ro_lock.get_batch_id() == source_id);
   REQUIRE(lock.ro_lock.get_current_tier() == cucascade::memory::Tier::GPU);

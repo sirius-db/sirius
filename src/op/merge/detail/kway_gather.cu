@@ -15,6 +15,7 @@
  */
 
 #include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 
 #include <cudf/column/column.hpp>
@@ -37,7 +38,6 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
@@ -241,7 +241,7 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
 }
 
 template <typename Storage>
-rmm::device_buffer gather_fixed_values(std::span<const cudf::table_view> windows,
+column_data_buffer gather_fixed_values(std::span<const cudf::table_view> windows,
                                        cudf::size_type column,
                                        gather_map map,
                                        cudf::size_type rows,
@@ -259,17 +259,17 @@ rmm::device_buffer gather_fixed_values(std::span<const cudf::table_view> windows
   }
   auto const d_sources = cudf::detail::make_device_uvector_async(sources, stream, temp_mr);
 
-  rmm::device_buffer values{static_cast<std::size_t>(rows) * sizeof(Storage), stream, mr};
+  auto values = make_fixed_width_column_buffer<Storage>(static_cast<std::size_t>(rows), stream, mr);
   auto const begin = cuda::counting_iterator<cudf::size_type>{0};
   thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
                     begin,
                     begin + rows,
-                    static_cast<Storage*>(values.data()),
+                    reinterpret_cast<Storage*>(values.data()),
                     copy_fixed_fn<Storage>{map, d_sources.data()});
   return values;
 }
 
-rmm::device_buffer gather_fixed_width(std::span<const cudf::table_view> windows,
+column_data_buffer gather_fixed_width(std::span<const cudf::table_view> windows,
                                       cudf::size_type column,
                                       gather_map map,
                                       cudf::size_type rows,
@@ -299,7 +299,7 @@ rmm::device_buffer gather_fixed_width(std::span<const cudf::table_view> windows,
 /// column, are still on the device.
 struct pending_column {
   gathered_validity validity;
-  rmm::device_buffer values;                                  ///< Fixed-width only.
+  column_data_buffer values;                                  ///< Fixed-width only.
   std::optional<rmm::device_uvector<string_source>> sources;  ///< STRING only.
   std::unique_ptr<cudf::column> offsets;                      ///< STRING only: int32 offsets.
 };
@@ -345,7 +345,7 @@ pending_column start_strings(std::span<const cudf::table_view> windows,
   }
   pending_column pending{
     gather_validity(windows, column, map, rows, valid_count, staging, stream, mr),
-    rmm::device_buffer{},
+    make_column_data_buffer(0, stream, mr),
     cudf::detail::make_device_uvector_async(sources, stream, temp_mr),
     cudf::make_numeric_column(
       cudf::data_type{cudf::type_id::INT32}, rows + 1, cudf::mask_state::UNALLOCATED, stream, mr)};
@@ -368,14 +368,15 @@ pending_column start_strings(std::span<const cudf::table_view> windows,
 
 /// The chars of a STRING column through cudf's batched copy.
 template <typename PairIterator>
-rmm::device_uvector<char> gather_chars_batched(cudf::column_view const& offsets,
-                                               std::int64_t chars_bytes,
-                                               PairIterator pairs,
-                                               cudf::size_type rows,
-                                               ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+auto gather_chars_batched(cudf::column_view const& offsets,
+                          std::int64_t chars_bytes,
+                          PairIterator pairs,
+                          cudf::size_type rows,
+                          ::cuda::stream_ref stream,
+                          rmm::device_async_resource_ref mr)
 {
-  return cudf::strings::detail::make_chars_buffer(offsets, chars_bytes, pairs, rows, stream, mr);
+  return strings_data_buffer(
+    cudf::strings::detail::make_chars_buffer(offsets, chars_bytes, pairs, rows, stream, mr));
 }
 
 /// Gathers the chars of a STRING column once its chars size is on the host. A column of short
@@ -406,22 +407,24 @@ std::pair<std::unique_ptr<cudf::column>, bool> finish_strings(pending_column&& p
   auto const short_strings = chars_bytes < threshold &&
                              chars_bytes <= kShortStringAverageBytes * rows &&
                              pending.offsets->type().id() == cudf::type_id::INT32;
-  rmm::device_uvector<char> chars(0, stream, mr);
+  auto chars = short_strings ? strings_data_buffer(make_typed_column_buffer<char>(
+                                 static_cast<std::size_t>(chars_bytes), stream, mr))
+                             : gather_chars_batched(
+                                 pending.offsets->view(), chars_bytes, pairs, rows, stream, mr);
   if (short_strings) {
-    chars            = rmm::device_uvector<char>(static_cast<std::size_t>(chars_bytes), stream, mr);
     auto const begin = cuda::counting_iterator<cudf::size_type>{0};
     thrust::for_each(
       rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
       begin,
       begin + rows,
-      copy_short_strings_fn<decltype(pairs)>{
-        pairs, pending.offsets->view().data<std::int32_t>(), chars.data(), too_long});
-  } else {
-    chars = gather_chars_batched(pending.offsets->view(), chars_bytes, pairs, rows, stream, mr);
+      copy_short_strings_fn<decltype(pairs)>{pairs,
+                                             pending.offsets->view().data<std::int32_t>(),
+                                             static_cast<char*>(chars.data()),
+                                             too_long});
   }
   return {cudf::make_strings_column(rows,
                                     std::move(pending.offsets),
-                                    chars.release(),
+                                    std::move(chars),
                                     null_count,
                                     std::move(pending.validity.mask)),
           short_strings};
@@ -444,7 +447,7 @@ std::unique_ptr<cudf::column> regather_strings(std::unique_ptr<cudf::column> col
     contents.children.front()->view(), chars_bytes, string_pairs(pending, map), rows, stream, mr);
   return cudf::make_strings_column(rows,
                                    std::move(contents.children.front()),
-                                   chars.release(),
+                                   std::move(chars),
                                    null_count,
                                    std::move(*contents.null_mask));
 }

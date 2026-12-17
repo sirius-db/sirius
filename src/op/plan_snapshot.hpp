@@ -54,7 +54,14 @@ class plan_snapshot {
     std::int32_t max_rows;
     std::size_t max_bytes;
   };
-  using display_params = std::variant<std::monostate, replicate_params>;
+  struct dense_count_join_params {
+    std::size_t preserved_key_idx;
+    std::size_t counted_key_idx;
+    //! COUNT(col) input column; nullopt means COUNT(*).
+    std::optional<std::size_t> counted_value_idx;
+    std::uint64_t max_bins_bytes;
+  };
+  using display_params = std::variant<std::monostate, replicate_params, dense_count_join_params>;
 
   class node {
    public:

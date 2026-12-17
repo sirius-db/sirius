@@ -274,6 +274,11 @@ created a task.
 - **Ordered,** nothing is released until every sender has ended. Then everything goes out as one
   task, by worker and then batch number. Worker i holds the i-th range of the sort order, so this
   is the global order once each worker's batches are numbered in that worker's order (below).
+- **Waiting batches can spill.** Arrivals wait in the repository of that port, where the downgrade
+  executor moves them to host or disk like any port's batches. An ordered gather keeps each batch
+  there at partition = sender worker, position = batch number. A spill moves a batch in place, so
+  both survive it, and the release reads them back from the repository in that order. The one
+  task of an ordered gather brings every spilled batch back to the GPU at once.
 - **Under `MERGE_AGGREGATE` or `MERGE_TOP_N`** the source ends its own pipeline, as a partial
   aggregate would, so the merge runs once over every worker's partials.
 - **A stream that brings nothing** still hands on one empty batch, shaped like the stream's
@@ -303,9 +308,9 @@ sink sorts by. The ordered gather keeps it the same way:
   (`transport::send(..., number)`), in place of the transport's count of sends. The number rides
   in the frame notifications that already name the batch, so the wire format is unchanged, and
   the end of stream still carries how many batches were sent.
-- Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) until
-  every sender has ended. A remote sender still holds an outgoing batch while waiting for queue
-  space and while the transport stages its frames.
+- Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) in its
+  port's repository until every sender has ended. A remote sender still holds an outgoing batch
+  while waiting for queue space and while the transport stages its frames.
 
 A position names one batch: two batches at one position, a position sent twice, or a stream that
 mixes batches with and without positions fails the query rather than guess an order. Output
@@ -353,19 +358,76 @@ It is used three ways:
   that fraction of a batch's rows equal to an exchange boundary to the lower worker
   (`set_exchange_boundaries()`), so each worker's range of the global sample is its equal share of
   it, and may start or end inside the rows of one key, or inside one sample row. Every cut is
-  placed by its rank in the sample, not at the sample row its boundary was picked from: an
-  exchange boundary at i / workers of the sample, a worker's own boundaries evenly between the two
-  ends of its range. When the sample has fewer rows than there are workers, several boundaries
-  are one row, and their ranks still give every worker an equal share; a worker whose range
-  starts inside a row counts only its part of that row. A key the sample holds once is cut before
-  its first row, with no fraction, when each part of the range has `fine_rows_per_range` sample
-  rows: a batch is then not searched a second time for the rows equal to it.
+  placed within its key's run in the sample. The exchange puts boundary i at i / workers
+  of the sample. Several exchange boundaries can fall within one key, and the receiver
+  counts only the fraction of that key routed to it. For a finely sampled exchange, a
+  boundary on a singleton key can snap to the beginning of that key's run.
   An equal share of the sample is an equal share of the rows when the workers read about the same
   amount. A summary is not sized by what its worker read: it has 1024 rows once the worker's
   sample reached `sort_sample_bytes`, or 32 for each range the worker asked for if that is more.
   So a sample row of a worker that read more stands for more of the input.
   Rows equal on every sort key can go to either side of a boundary, so the result is still
   sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
+
+  For a sort that splits equal keys, each sender includes the bytes and rows its input
+  represents in the sample stream's end marker. Each receiver sizes merge partitions for
+  its expected share of those totals using its own byte target, even when its scan was empty.
+  It also keeps at least the partition count for its own input because disjoint key
+  ranges can send all of that input back to it. Query-wide planner estimates, including scan
+  projections derived from planner cardinality, count once across workers. The planner
+  estimates of the workers still reading need not agree, since a scan projection carries the
+  ratio each worker measured below the sort. What the estimates expect together is their
+  mean. The rows of it beyond those the workers counted are shared among the workers still
+  reading in proportion to their own estimates, and each share is taken at that worker's own
+  row width. So one sender with wide rows does not size every receiver, and a sender with
+  narrow rows, which has read more of them when a sample is cut off by bytes, does not hide
+  it. Where a worker's own estimate is above that mean, the difference counts as that
+  worker's own rows too: a worker that holds most of the rows looks the same as one whose
+  filter passes more of them, and the exchange can send it all of its rows back. An equal
+  share is taken of that mean, or of the plan's own rows if those are more: every worker
+  knows them from its plan (`request::plan_rows`), and a projection can be low on every
+  worker but one. The plan's rows do not change what a worker's own estimate adds to its
+  own input.
+
+  A receiver sizes and places its merge cuts using the sender summaries whenever the cluster
+  could exceed the row limit or its byte target. Within its key interval, it finds each
+  key's occurrences on every sender. Each occurrence represents an equal share of that
+  sender's rows and bytes. The receiver pools the contributions for equal keys and counts
+  the fraction it receives at each end of the interval.
+
+  A sender with a local runtime projection reports its observed row count separately.
+  The receiver subtracts the rows already read from the largest cluster estimate. Each
+  unfinished sender gets twice its equal share of the remaining rows, capped at the remaining
+  total (`uncounted_rows_share()`). For each key, the receiver adds the contributions from all
+  unfinished senders before dividing the weight among the key's occurrences. With eight
+  equally sized inputs and samples, a key sampled 64 times on each sender gets the same
+  weight as 512 distinct sample rows together.
+
+  The two-share margin avoids sizing every worker for the whole sort. The row budget per
+  partition is half of cuDF's row limit. A receiver that gets more than four shares can
+  still exceed that limit and fail in the merge.
+
+  For bytes, the receiver carries each sender's contribution to the plan-adjusted total into the
+  key interval receiving its data. A higher sender-specific projection also counts. It expresses
+  both amounts in partitions at the applicable limit and cuts at equal intervals of that
+  accumulated weight. Thus a dense set of keys can receive several cuts even if it occupies
+  only a small fraction of the sample. The row and byte constraints can dominate at different
+  keys. The cuts first account for each sender's measured or locally projected rows and
+  bytes. The planner can add up to `max_estimated_sort_ranges` partitions for load those
+  cuts do not cover. Estimated rows get that allowance first, even if measured bytes
+  already filled the receiver's sample-based byte cap. Estimated bytes can use the rest
+  up to the byte cap. Beyond the rows, a worker keeps at most one
+  partition for each row of its part of the global sample, as a sort without the split
+  does, and two when its part is shorter than that
+  (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,
+  which differ in their fractions. Such a key is held once: the boundaries name its row
+  (`sort_boundaries::rows`), and SORT_PARTITION searches each batch for the distinct keys
+  only.
+
+  Every distributed `ORDER BY` splits equal keys (`wrap_order_by()`). Framed windows normally
+  split on the full key, but can also keep equal keys together by cutting on the partition
+  keys alone. In either mode, `distribute_plan()` rejects `WINDOW` before visiting its sort.
+  Only sorts that split equal keys reach the distributed boundary hook.
 
   The boundary work is two tasks, and neither takes a batch:
 
@@ -614,12 +676,17 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   numbers the exchanges' streams. So one connection per process runs distributed queries; another
   connection's distributed query is refused until that one closes. With `max_concurrent_queries`
   above 1, other connections can run local queries alongside it (#2378).
-- **Unspillable buffers:** an unordered `EXCHANGE_SOURCE` queues arrivals in its port's
-  repository, where they spill like any port's batches. Arrivals before the port is wired, an
-  ordered gather's batches, and batches held for a stream not yet attached stay outside any
-  repository and cannot spill. Exchange sinks' sends block once a worker's queued sends exceed
-  1 GiB (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over
-  it.
+- **Unspillable buffers:** an `EXCHANGE_SOURCE` keeps arrivals in its port's repository, where
+  they spill like any port's batches. It binds that repository when the query sets its pipeline,
+  before any task is asked of it, and moves there what arrived earlier. Until then those
+  arrivals, and batches held for a stream not yet attached, stay outside any repository and
+  cannot spill. Exchange sinks' sends block once a worker's queued sends exceed 1 GiB
+  (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over it.
+- **Spill order of an ordered gather:** the source's port is a PIPELINE barrier, which the spill
+  order (`pipeline::make_spill_order`) ranks as an input in use. So the downgrade executor
+  reaches an ordered gather's waiting batches after the repositories whose consumers still wait
+  for a producer, although nothing takes those batches until every sender has ended.
+  [Issue #3106](https://github.com/sirius-db/sirius/issues/3106) tracks this spill order.
 - **Blocking collectives:** a Bloom merge blocks a GPU worker thread until every worker's
   contribution arrives (#2375). `SORT_SAMPLE` no longer does.
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
@@ -673,7 +740,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order; spilled while it waits, against DuckDB's order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs and on a key with many rows, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the description check, a worker whose planning fails |

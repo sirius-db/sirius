@@ -72,12 +72,13 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] bool is_size_estimation_enabled() const { return _enable_size_estimation; }
   [[nodiscard]] std::vector<int> const& partition_keys() const { return _spec.key_columns; }
   [[nodiscard]] partition_spec const& specification() const { return _spec; }
-  /// Whether a task of this partition hashed several input batches into its output batches. Such
-  /// an output holds rows of each input: a key that every input batch holds once (the partials of
-  /// an aggregate) can repeat in it. Set before the first such output leaves.
-  [[nodiscard]] bool groups_input_batches() const noexcept
+
+  /// Upper bound on how many input batches can contribute to any one output so far.
+  /// Zero means no task has run. One task produces each output, even when it hashes several
+  /// inputs together (#2980).
+  [[nodiscard]] std::size_t max_input_batches_per_output() const noexcept
   {
-    return _grouped_input.load(std::memory_order_acquire);
+    return _max_input_batches.load(std::memory_order_acquire);
   }
 
   /// Fixed layouts need no consumer or negotiation. Also used by a bound exchange's transaction.
@@ -130,11 +131,11 @@ class sirius_physical_partition : public sirius_physical_operator {
   std::atomic<uint64_t> _hash_tasks{0};
   std::atomic<uint64_t> _hash_input_batches{0};
   std::atomic<uint64_t> _hash_output_batches{0};
-  std::atomic<bool> _grouped_input{false};
   /// claim_input_group()'s copy of the input queue's batch IDs and where its next walk starts:
   /// every batch before that one is claimed. Under `lock`.
   std::vector<uint64_t> _claim_ids;
   std::size_t _claim_next{0};
+  std::atomic<std::size_t> _max_input_batches{0};
 };
 
 }  // namespace sirius::op

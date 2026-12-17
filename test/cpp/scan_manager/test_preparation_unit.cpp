@@ -19,6 +19,7 @@
 #include "pipeline/completion_handler.hpp"
 #include "scan_manager/preparation.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "sirius/exception.hpp"
 #include "utils/host_allocation_fault.hpp"
 
 #include <cudf/io/parquet_schema.hpp>
@@ -488,4 +489,15 @@ TEST_CASE("Delete result validation rejects invalid positions and releases its r
                   std::invalid_argument);
   CHECK(ledger.charged_bytes({1, 1}) == 0);
   CHECK(provider.seen->allocated_bytes == 0);
+}
+
+TEST_CASE("Preparation gate interruption closes publication with a Sirius exception",
+          "[scan_preparation][preparation_unit][interrupt]")
+{
+  sirius::scan_manager::preparation_gate gate;
+  gate.interrupted = [] { return true; };
+  std::lock_guard lock(gate.mutex);
+  CHECK_THROWS_AS(gate.check_interrupted(), sirius::query_interrupted);
+  CHECK(gate.closed);
+  CHECK(gate.wake_generation == 1);
 }

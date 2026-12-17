@@ -229,7 +229,7 @@ The builtin cucascade fast converter submits an entire batch's GPU→HOST copies
 
 ### Spill Compression
 
-**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`
+**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`, `src/data/spill_io_stats.hpp`
 
 With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills:
 
@@ -250,6 +250,64 @@ after the last owner is destroyed. Compression gates, uncompressed fallback and 
 OOM decoding are unchanged.
 
 The compressed host representation decodes with the converter `pin_table` already uses. Each column's plan follows from its type and a prefix sample: fixed-width columns up to 8 GiB are bitpacked (bitpack's encode scratch holds a column at full width as 2^31 32-bit words at most; larger ones are stored as is). Integer-valued columns up to 64 bits (integers, decimals, chrono types) copy a 64K-row prefix to the host and estimate the size of bitpack, delta → bitpack and delta → rle → bitpack from per-1024-value-chunk bit widths; a delta plan is used when it is estimated at least 10% smaller, which is the case for sorted join and group keys, especially those with repeats. The choice is made per batch, not cached: it costs about a millisecond per column. Strings are dictionary-encoded when a sample has few distinct values and otherwise split into ans-coded chars and delta → bitpack offsets, anything else is stored as is. The encode allocates from the GPU pool the batch is being evicted from, so it runs under a reservation of `spill_encode_reserve_fraction` of the batch's size, attached to the allocation tracker for the encode's duration. Under per-thread tracking the reservation covers the column-parallel encode on the stream pool; under per-stream tracking it covers only the downgrade stream, so the encode runs on that stream alone. The batch spills uncompressed when the reservation is not grantable, when every column's plan stores it as is (the encode would only copy the batch), or when the compressed form exceeds `spill_max_compressed_fraction` of the batch. A spilled compressed batch reports its compressed size from `get_size_in_bytes()`, so code that sizes GPU work from waiting batches (the PARTITION operator's partition count, CONCAT's `concat_batch_bytes` grouping) uses `get_uncompressed_data_size_in_bytes()`, the size the task will decode to. Decoding back to the GPU reserves the batch's uncompressed size, and a decode that runs out of device memory or streams throws `rmm::out_of_memory`, which the executor reschedules like any other OOM.
+
+**Counters.** The downgrade executor's request lines count the bytes a downgrade frees in the
+tier it relieves, which for a batch stored compressed is not what reaches the host pool or the
+disk. `sirius::spill::io_stats` (`src/data/spill_io_stats.hpp`) counts both directions in
+stored bytes: batches moved to host and to disk (source and stored bytes, so a compressed file
+counts as its file size, and the time the stores took), GPU batches stored compressed (input
+and output bytes), attempts to fall back to an uncompressed write (no headroom, a busy
+allocation tracker, too small a saving, a failed encode, a failed store of the compressed
+form), what the encodes reserved and their peak demand, batches the exchange received
+into host memory, and whole batches converted back to the GPU from host and from disk (stored
+and decoded bytes). `SiriusContext` resets the counters at the end of each execution window
+(a query, a `pin_table`, a streaming fragment), even when cleanup fails. It formats and logs
+one `[spill_io]` line only when INFO is enabled and at least one counter is nonzero. The
+counters are process-wide. When queries overlap or database instances share a process, each
+line includes traffic from all of them since the previous window ended. The counters cover
+the conversions of `convertible_data_batch::convert`, the conversion to the GPU in
+`lock_and_prepare_batch`, the exchange's landings in host memory (`incoming_batch::seal`) and
+the copies to the GPU an all-gather makes of the tables it holds off the GPU
+(`pending_all_gather::tables`). A scan's decode of pinned data, the memory prefetcher and the
+conversion to a HOST space in `lock_and_prepare_batch` are not counted.
+
+What the fields of the line mean:
+
+- `to_host_*` and `to_disk_*` are the stores of the downgrade path. The executor's
+  `request done` lines count what a downgrade frees in the tier it relieves, so their byte
+  sums compare with `to_host_source_bytes` and `to_disk_source_bytes`, as long as every
+  conversion succeeded: a queued task whose conversion throws part-way is credited nothing by
+  the executor, and the batches it had already moved are counted here. The batch counts
+  compare only for batches spilled from a data repository. A queued pipeline task is one batch
+  per target tier in the executor's lines, however many of its batches moved, and one per batch
+  here.
+- `exchange_to_host_*` are the batches a distributed worker received into host memory because
+  no GPU reservation was free. No downgrade stored them.
+- `from_host_*` counts every host batch that `lock_and_prepare_batch` or an all-gather brings
+  to the GPU. That is the read-back of `to_host_*` and `exchange_to_host_*`, and also host
+  batches that nothing counted when they were made (a vector search result, a scan's batch
+  held in host memory, the conversion to a HOST space in `lock_and_prepare_batch`).
+  `from_host_batches` can therefore exceed `to_host_batches` plus `exchange_to_host_batches`.
+- `to_host_stored_bytes` is the data size of the stored representation. The host pool holds
+  more, because it rounds every batch up to whole blocks
+  (`fixed_size_host_memory_resource::get_block_size()`).
+- `to_host_micros` and `to_disk_micros` time every store, compressed or not, with an attempt at
+  compression that was given up. `compress_micros` is their part for batches stored compressed.
+- `uncompressed_fallback_bytes` counts the source bytes each time Sirius falls back to an
+  uncompressed write. If that write fails and the retry also falls back, the same batch
+  counts twice. Use `to_host_stored_bytes` and `to_disk_stored_bytes` for bytes successfully
+  stored in each tier.
+- `encode_failed` counts the attempts in which the encoder threw. `compressed_store_failed`
+  counts the batches that encoded and whose compressed form could not be stored: the host
+  blocks, the copy to them or the file write failed. Each is counted where it happens, and the
+  batch then takes the uncompressed path, like one the encoder declined.
+- `encodes` counts every attempt that got a reservation, including declines and failures.
+  `encode_reserved_bytes` sums the reservations. `encode_peak_demand_bytes` sums the peak
+  demand of each attempt. cuCascade measures live bytes plus the next allocation request
+  before it knows whether the request will succeed. A rejected request can therefore raise
+  the peak and count the attempt in `encodes_over_reservation` even if actual GPU usage
+  stayed within the reservation. Setting `compression.spill_encode_reserve_fraction` to
+  zero disables reservations and leaves these four counters at zero.
 
 ### Candidate Selection Strategy
 

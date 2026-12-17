@@ -412,11 +412,17 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
       // scan source, all_ports_empty() is split_connector::is_closed() (closed
       // AND drained); port-less sources are trivially exhausted. limit_exhausted
       // keeps its early exit: it finishes without draining the source.
-      bool source_exhausted =
-        !source || (source->is_source_pipeline_finished() && source->all_ports_empty());
-      if (limit_exhausted || (source_exhausted && first_node->is_source_pipeline_finished() &&
-                              first_node->all_ports_empty())) {
-        if (tasks_created.load() == tasks_completed.load()) {
+      auto const drained = [&] {
+        bool const source_exhausted =
+          !source || (source->is_source_pipeline_finished() && source->all_ports_empty());
+        return source_exhausted && first_node->is_source_pipeline_finished() &&
+               first_node->all_ports_empty();
+      };
+      // A task can queue more work for its operator (a hash join's probe ranges) before it counts
+      // as completed. Emptiness seen before the counters balance may predate that work, so it is
+      // checked again once they do.
+      if (limit_exhausted || drained()) {
+        if (tasks_created.load() == tasks_completed.load() && (limit_exhausted || drained())) {
           try {
             for (auto& op : get_operators()) {
               op.get().finalize_operator();
