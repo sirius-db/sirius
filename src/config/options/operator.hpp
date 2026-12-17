@@ -296,11 +296,6 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_exists_from_aggregate)
       .describe("drop a correlated EXISTS covered by an aggregate subquery")
       .build();
-  config_option<bool> enable_late_dimension_join =
-    option<bool>("enable_late_dimension_join")
-      .fallback(defaults().enable_late_dimension_join)
-      .describe("join a small lookup table after the aggregation")
-      .build();
   config_option<bool> enable_narrowing_expression_pushdown =
     option<bool>("enable_narrowing_expression_pushdown")
       .fallback(defaults().enable_narrowing_expression_pushdown)
@@ -404,7 +399,6 @@ struct operator_options : block_base<operator_options> {
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,
       enable_exists_from_aggregate,
-      enable_late_dimension_join,
       enable_narrowing_expression_pushdown,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,

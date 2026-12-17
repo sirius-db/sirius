@@ -453,10 +453,6 @@ struct operator_params {
   /// reads, and keep the outer rows that have a group. See `answer_exists_from_aggregate`.
   bool enable_exists_from_aggregate = config::DEFAULT_ENABLE_EXISTS_FROM_AGGREGATE;
 
-  /// Join a lookup table whose columns are only GROUP BY keys after the aggregation. See
-  /// `join_dimensions_after_aggregate`.
-  bool enable_late_dimension_join = false;
-
   /// Compute a projection's expression below the inner join under it when that narrows the rows.
   /// See `push_narrowing_expressions`.
   bool enable_narrowing_expression_pushdown = true;
