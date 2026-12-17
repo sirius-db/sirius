@@ -26,7 +26,8 @@ extern "C" {
  */
 typedef struct sirius_bindings sirius_bindings;
 /** Immutable options for one preparation. They change how a plan is checked, never what it
- * computes. Ownership and thread safety are those of sirius_bindings.
+ * computes. They also select how output batches are delivered. Ownership and thread safety are
+ * those of sirius_bindings.
  */
 typedef struct sirius_prepare_options sirius_prepare_options;
 /** A plan bound to an engine. Retains the engine and the plan, so it stays valid after the
@@ -44,6 +45,10 @@ enum {
   SIRIUS_SOURCE_CHECK_AT_OPEN    = 0, /**< Check each file only when execution opens it. */
   SIRIUS_SOURCE_CHECK_AT_PREPARE = 1  /**< Also check every bound file during preparation. */
 };
+
+/** Delivery policy for the plan's local output. */
+typedef uint32_t sirius_output_delivery;
+enum { SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW = 0, SIRIUS_OUTPUT_DISCARD = 1 };
 
 /** Use the context's local runtime to select GPUs when execution starts.
  * out_bindings must not be NULL. On success, release *out_bindings with
@@ -76,6 +81,15 @@ SIRIUS_EXPORT sirius_status sirius_prepare_options_create(sirius_source_check so
                                                           sirius_prepare_options** out_options,
                                                           sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** Create options with the given source check and output delivery policy.
+ * Unknown values return SIRIUS_INVALID_ARGUMENT.
+ */
+SIRIUS_EXPORT sirius_status
+sirius_prepare_options_create_with_output_delivery(sirius_source_check source_check,
+                                                   sirius_output_delivery delivery,
+                                                   sirius_prepare_options** out_options,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+
 /** Release options. A NULL handle is allowed. A released handle must not be reused.
  * @code{.c}
  * sirius_prepare_options_destroy(options);
@@ -165,10 +179,11 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  * }
  * @endcode
  *
- * prepared, *prepared and out_execution are required. Pass NULL for out_stream to run
- * without materializing host results. After argument validation, *prepared becomes NULL
- * even if lowering or dispatch fails. On success *out_execution owns the execution.
- * If requested, *out_stream receives an Arrow C stream combining all admitted GPUs
+ * prepared, *prepared and out_execution are required. Materialized host delivery also
+ * requires out_stream. Discard delivery leaves out_stream empty if supplied.
+ * After argument validation, *prepared becomes NULL even if lowering or dispatch fails.
+ * On success *out_execution owns the execution. With materialized delivery,
+ * *out_stream receives an Arrow C stream combining all admitted GPUs
  * without guaranteed row order. Use it from one thread at a time, independently of
  * the execution. The output slot must not contain a live stream. On failure it is cleared.
  *

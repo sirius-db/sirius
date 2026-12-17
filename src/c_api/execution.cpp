@@ -191,6 +191,12 @@ sirius_status sirius::c_api::start_observing_batches(
       return fail(
         SIRIUS_INVALID_ARGUMENT, "A prepared plan and an execution output are required", error);
     }
+    const bool materialize =
+      (*prepared)->root.delivery == planner::output_delivery::materialized_host_arrow;
+    if (materialize && !out_stream) {
+      return fail(
+        SIRIUS_INVALID_ARGUMENT, "Materialized delivery requires an output stream", error);
+    }
     std::unique_ptr<sirius_prepared_plan> plan(std::exchange(*prepared, nullptr));
     auto options =
       std::make_shared<const operator_params>(plan->engine->get_config().get_operator_params());
@@ -198,7 +204,7 @@ sirius_status sirius::c_api::start_observing_batches(
     auto execution               = std::make_unique<sirius_execution>();
     execution->runtime           = plan->engine;
     execution->result            = std::make_shared<arrow_result_state>();
-    execution->result->accepting = out_stream != nullptr;
+    execution->result->accepting = materialize;
     auto graph                   = planner::lower_prepared_plan(plan->root,
                                               *options,
                                               *plan->engine,
@@ -206,7 +212,7 @@ sirius_status sirius::c_api::start_observing_batches(
                                               std::move(observe),
                                               std::move(allocate));
     std::unique_ptr<stream_state> reader;
-    if (out_stream) {
+    if (materialize) {
       reader = std::make_unique<stream_state>(
         plan->engine, execution->result, plan::acquire(plan->plan->root.get()));
     }
@@ -240,7 +246,7 @@ sirius_status sirius::c_api::start_observing_batches(
         }
         state->result->finish(std::move(outcome));
       });
-    if (out_stream) {
+    if (materialize) {
       *out_stream = {get_schema, get_next, get_last_error, release_stream, reader.release()};
     }
     *out_execution = execution.release();

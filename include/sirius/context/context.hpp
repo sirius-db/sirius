@@ -160,8 +160,11 @@ class Context {
       bindings_handle, sirius_bindings_destroy};
 
     sirius_prepare_options* options_handle = nullptr;
-    status                                 = sirius_prepare_options_create(
-      static_cast<sirius_source_check>(options.check_), &options_handle, &diagnostic);
+    status                                 = sirius_prepare_options_create_with_output_delivery(
+      static_cast<sirius_source_check>(options.check_),
+      static_cast<sirius_output_delivery>(options.delivery_),
+      &options_handle,
+      &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     std::unique_ptr<sirius_prepare_options, decltype(&sirius_prepare_options_destroy)>
       owned_options{options_handle, sirius_prepare_options_destroy};

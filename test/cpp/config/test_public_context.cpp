@@ -392,7 +392,9 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     return std::optional<sirius::Schema>(std::move(*created));
   }();
 
-  auto prepare = [&](const std::filesystem::path& path, bool filter_rows) {
+  auto prepare = [&](const std::filesystem::path& path,
+                     bool filter_rows,
+                     sirius::PrepareOptions options = sirius::PrepareOptions::defaults()) {
     auto scan = sirius::Relation::scan_parquet(path.native(), *schema);
     REQUIRE(scan);
     if (filter_rows) {
@@ -419,7 +421,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     REQUIRE(collector);
     auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
-    auto prepared = plan->prepare(**context, sirius::Bindings::local());
+    auto prepared = plan->prepare_with(**context, sirius::Bindings::local(), options);
     REQUIRE(prepared);
     return std::move(*prepared);
   };
@@ -544,6 +546,20 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     CHECK(stream.release == nullptr);
     CHECK(array.length > 0);
     array.release(&array);
+  }
+
+  SECTION("discard delivery returns counts without a reader")
+  {
+    auto options =
+      sirius::PrepareOptions::defaults().with_output_delivery(sirius::OutputDelivery::discard);
+    auto prepared = prepare(fixture, true, options);
+    auto started  = std::move(prepared).start();
+    REQUIRE(started);
+    CHECK_FALSE(started->output);
+    auto report = std::move(started->execution).wait();
+    REQUIRE(report);
+    CHECK(report->rows == 1);
+    CHECK(report->batches == 1);
   }
 
   SECTION("dropping the reader still lets the query finish")

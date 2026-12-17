@@ -227,7 +227,10 @@ returns row and batch counts on success. The execution retains the engine after 
 handle is destroyed.
 
 Pass a pointer to a caller-owned [ArrowArrayStream](https://arrow.apache.org/docs/format/CStreamInterface.html)
-to receive the host result across the admitted GPUs, or pass NULL to skip materialization.
+to receive the host result across the admitted GPUs with the default delivery policy.
+To skip Arrow conversion and still get counts, select `SIRIUS_OUTPUT_DISCARD` with
+`sirius_prepare_options_create_with_output_delivery()` before preparation. Discard delivery
+produces no stream, whether or not an output pointer is supplied.
 The schema is available immediately. Reads wait for execution to finish and return
 buffered batches. A successful read with a NULL array release callback marks end of output.
 

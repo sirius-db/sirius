@@ -18,7 +18,10 @@ struct prepared_filter {
   std::unique_ptr<const ast::node> predicate;
 };
 
+enum class output_delivery { materialized_host_arrow, discard };
+
 struct prepared_output {
+  output_delivery delivery;
   const sirius_plan_node& plan_node;
   std::unique_ptr<const prepared_node> input;
 };

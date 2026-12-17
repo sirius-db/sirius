@@ -122,13 +122,18 @@ auto make_local_bindings()
 
 auto prepare_c_scan(const sirius_context& context,
                     bool filter_rows                  = false,
-                    const std::filesystem::path& path = parquet_fixture)
+                    const std::filesystem::path& path = parquet_fixture,
+                    sirius_output_delivery delivery   = SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW)
 {
-  auto plan                      = make_c_scan_plan(path.native(), filter_rows);
-  auto bindings                  = make_local_bindings();
-  sirius_prepared_plan* prepared = nullptr;
-  REQUIRE(sirius_context_prepare(&context, plan.get(), bindings.get(), &prepared, nullptr) ==
-          SIRIUS_SUCCESS);
+  auto plan                       = make_c_scan_plan(path.native(), filter_rows);
+  auto bindings                   = make_local_bindings();
+  sirius_prepared_plan* prepared  = nullptr;
+  sirius_prepare_options* options = nullptr;
+  REQUIRE(sirius_prepare_options_create_with_output_delivery(
+            SIRIUS_SOURCE_CHECK_AT_OPEN, delivery, &options, nullptr) == SIRIUS_SUCCESS);
+  auto owned_options = own<sirius_prepare_options_destroy>(options);
+  REQUIRE(sirius_context_prepare_with(
+            &context, plan.get(), bindings.get(), options, &prepared, nullptr) == SIRIUS_SUCCESS);
   return own<sirius_prepared_plan_destroy>(prepared);
 }
 
@@ -194,6 +199,11 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
   auto* slot    = prepared.get();
   ArrowArrayStream reader{};
   CHECK(sirius_prepared_plan_start(&slot, nullptr, &reader, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  REQUIRE(slot == prepared.get());
+  sirius_execution* missing_reader = nullptr;
+  CHECK(sirius_prepared_plan_start(&slot, &missing_reader, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(missing_reader == nullptr);
   REQUIRE(slot == prepared.get());
 
   // Simulate an operator-construction failure after argument validation.
@@ -466,8 +476,14 @@ TEST_CASE("public host output reports allocation failure to the reader and execu
 TEST_CASE("public execution counts without materializing host results",
           "[public_context][isolated_context][start]")
 {
-  auto context  = make_c_context();
-  auto prepared = prepare_c_scan(*context);
+  const bool release_early = GENERATE(false, true);
+  CAPTURE(release_early);
+  auto context = make_c_context();
+  auto prepared =
+    prepare_c_scan(*context,
+                   false,
+                   parquet_fixture,
+                   release_early ? SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW : SIRIUS_OUTPUT_DISCARD);
   std::atomic<bool> allocator_called{false};
   auto allocate = [&](std::size_t) -> void* {
     allocator_called.store(true);
@@ -475,8 +491,6 @@ TEST_CASE("public execution counts without materializing host results",
   };
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
-  const bool release_early  = GENERATE(false, true);
-  CAPTURE(release_early);
   ArrowArrayStream stream{};
   std::promise<void> entered;
   std::promise<void> resume;
@@ -486,8 +500,8 @@ TEST_CASE("public execution counts without materializing host results",
     std::call_once(first, [&] { entered.set_value(); });
     gate.wait();
   };
-  const auto status = sirius::c_api::start_observing_batches(
-    &slot, &started, release_early ? &stream : nullptr, nullptr, observe, allocate);
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, &stream, nullptr, observe, allocate);
   prepared.reset(slot);
   auto execution = own<sirius_execution_destroy>(started);
   REQUIRE(status == SIRIUS_SUCCESS);

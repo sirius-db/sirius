@@ -43,6 +43,12 @@ enum class SourceCheck : sirius_source_check {
   at_prepare = SIRIUS_SOURCE_CHECK_AT_PREPARE,
 };
 
+/// Delivery policy for the plan's local output.
+enum class OutputDelivery : sirius_output_delivery {
+  materialized_host_arrow = SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW,
+  discard                 = SIRIUS_OUTPUT_DISCARD
+};
+
 /// Options for one preparation. They change how a plan is checked, never what it computes.
 /// Values may be copied between threads.
 /// @code{.cpp}
@@ -50,7 +56,7 @@ enum class SourceCheck : sirius_source_check {
 /// @endcode
 class PrepareOptions {
  public:
-  /// Return the default options: sources are checked at open.
+  /// Check sources at open and materialize host Arrow output.
   /// @code{.cpp}
   /// auto options = sirius::PrepareOptions::defaults();
   /// @endcode
@@ -62,16 +68,24 @@ class PrepareOptions {
   /// @endcode
   [[nodiscard]] constexpr PrepareOptions with_source_check(SourceCheck check) const noexcept
   {
-    return PrepareOptions{check};
+    auto options   = *this;
+    options.check_ = check;
+    return options;
+  }
+
+  /// Return a copy with the given result delivery policy.
+  [[nodiscard]] constexpr PrepareOptions with_output_delivery(
+    OutputDelivery delivery) const noexcept
+  {
+    auto options      = *this;
+    options.delivery_ = delivery;
+    return options;
   }
 
  private:
-  explicit constexpr PrepareOptions(SourceCheck check = SourceCheck::at_open) noexcept
-    : check_(check)
-  {
-  }
-
-  SourceCheck check_;
+  constexpr PrepareOptions() noexcept = default;
+  SourceCheck check_                  = SourceCheck::at_open;
+  OutputDelivery delivery_            = OutputDelivery::materialized_host_arrow;
   friend class Context;
 };
 
