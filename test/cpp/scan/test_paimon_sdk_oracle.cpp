@@ -150,7 +150,7 @@ std::vector<row> read_fixture(std::string const& table,
 }
 }  // namespace
 
-TEST_CASE("Paimon SDK append batches survive reader close at the bound snapshot",
+TEST_CASE("Paimon SDK copies append rows at the bound snapshot before closing the reader",
           "[paimon_sdk_oracle]")
 {
   int snapshot = GENERATE(1, 2);

@@ -22,7 +22,7 @@ PLAN_CASES = {
 }
 
 ORACLE_CASES = {
-    "Paimon SDK append batches survive reader close at the bound snapshot",
+    "Paimon SDK copies append rows at the bound snapshot before closing the reader",
     "Paimon SDK optimized PK planning omits a live row at the same snapshot",
 }
 
@@ -51,18 +51,30 @@ def unique_names(names):
     return set(names)
 
 
+def check_structure(root, children):
+    for node in root.iter():
+        allowed = children.get(node.tag, ())
+        if any(item.tag not in allowed for item in node):
+            raise ValueError(f"unexpected Catch2 child in {node.tag}")
+
+
 def read_discovery(discovery_path, selector, minimum, required):
     discovery = ET.parse(discovery_path).getroot()
     if discovery.tag != "MatchingTests":
         raise ValueError("unexpected Catch2 discovery report")
+    check_structure(
+        discovery,
+        {
+            "MatchingTests": {"TestCase"},
+            "TestCase": {"Name", "Tags", "ClassName", "SourceInfo"},
+            "SourceInfo": {"File", "Line"},
+        },
+    )
     cases = discovery.findall("TestCase")
-    if len(discovery) != len(cases) or any(
+    if any(
         len(case.findall("Name")) != 1
         or len(case.findall("Tags")) != 1
         or selector not in (case.findtext("Tags") or "")
-        or any(
-            item.tag not in {"Name", "Tags", "ClassName", "SourceInfo"} for item in case
-        )
         for case in cases
     ):
         raise ValueError(f"discovery returned a case outside {selector}")
@@ -85,12 +97,19 @@ def verify_execution(execution_path, selector, discovered):
         execution.tag != "Catch2TestRun"
         or execution.get("filters") != selector
         or execution.get("xml-format-version") != "3"
-        or any(
-            item.tag not in {"TestCase", "OverallResults", "OverallResultsCases"}
-            for item in execution
-        )
     ):
         raise ValueError("unexpected Catch2 execution report")
+    body = {"Expression", "Section", "Info", "Warning"}
+    check_structure(
+        execution,
+        {
+            "Catch2TestRun": {"TestCase", "OverallResults", "OverallResultsCases"},
+            "TestCase": body | {"OverallResult"},
+            "Section": body | {"OverallResults"},
+            "OverallResult": {"StdOut", "StdErr"},
+            "Expression": {"Original", "Expanded"},
+        },
+    )
     cases = execution.findall("TestCase")
     if any(selector not in case.get("tags", "") for case in cases):
         raise ValueError(f"execution returned a case outside {selector}")
@@ -130,28 +149,13 @@ def verify_execution(execution_path, selector, discovered):
         count += len(expressions)
         for section in case.iter("Section"):
             results = section.findall("OverallResults")
-            if len(results) != 1 or any(
-                results[0].get(key) != value
-                for key, value in (
-                    ("failures", "0"),
-                    ("expectedFailures", "0"),
-                    ("skipped", "false"),
-                )
-            ):
-                raise ValueError("missing, skipped or failed section")
-        if any(
-            node.tag
-            in {
-                "TestCase",
-                "OverallResultsCases",
-                "Failure",
-                "Exception",
-                "FatalErrorCondition",
-                "Skip",
-            }
-            for node in list(case.iter())[1:]
-        ):
-            raise ValueError("contradictory Catch2 case report")
+            if len(results) != 1 or results[0].attrib != {
+                "successes": str(len(section.findall(".//Expression"))),
+                "failures": "0",
+                "expectedFailures": "0",
+                "skipped": "false",
+            }:
+                raise ValueError("inconsistent Catch2 section summary")
     if assertions[0].attrib != {**expected, "successes": str(count)}:
         raise ValueError("inconsistent Catch2 assertion summary")
     return len(executed)

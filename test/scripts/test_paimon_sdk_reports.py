@@ -87,6 +87,30 @@ class PaimonSdkReportsTest(unittest.TestCase):
             with self.subTest(xml=bad), self.assertRaises(ValueError):
                 self.verify(discovery=bad)
 
+    def test_nested_evidence(self):
+        section = '<Section name="input"><OverallResults successes="0" failures="0" expectedFailures="0" skipped="false"/></Section>'
+        valid = EXECUTION.replace("<Expression", section + "<Expression")
+        self.assertEqual(1, self.verify(execution=valid))
+        for bad in (
+            valid.replace('successes="0"', 'successes="77"'),
+            valid.replace(
+                "</Section>", '<OverallResult success="false" skips="4"/></Section>'
+            ),
+            valid.replace(
+                ASSERTIONS, ASSERTIONS[:-2] + "><TestCase/></OverallResults>"
+            ),
+            valid.replace("<Expression", "<StdErr><Expression").replace(
+                "<OverallResult success=", "</StdErr><OverallResult success="
+            ),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(execution=bad)
+        for bad in ("<SourceInfo><TestCase/></SourceInfo>", "<Tags><TestCase/></Tags>"):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(
+                    discovery=DISCOVERY.replace("</TestCase>", bad + "</TestCase>")
+                )
+
     def test_missing_totals_and_truncated_output(self):
         with self.assertRaises(ValueError):
             self.verify(

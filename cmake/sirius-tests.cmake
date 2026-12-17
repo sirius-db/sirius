@@ -23,7 +23,7 @@ add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK
    AND NOT TARGET Paimon::paimon_shared)
   find_package(Paimon CONFIG REQUIRED)
-  target_link_libraries(sirius_unittest Paimon::paimon_shared ${CMAKE_DL_LIBS})
+  target_link_libraries(sirius_unittest Paimon::paimon_shared)
   target_compile_definitions(
     sirius_unittest
     PRIVATE
