@@ -312,8 +312,8 @@ fn translate_file_scan(
             reason: "scan row layout is not exactly its destination tuple",
         });
     }
-    let paths = ctx.scan_ranges.for_node(node.node_id);
-    if paths.is_empty() {
+    let files = ctx.scan_ranges.for_node(node.node_id);
+    if files.is_empty() {
         return Err(TranslateError::UnsupportedScanRange {
             node_id: node.node_id,
             reason: "no parquet ranges were assigned to this scan on this instance",
@@ -333,12 +333,18 @@ fn translate_file_scan(
         rel_type: Some(rel::RelType::Read(Box::new(ReadRel {
             base_schema: Some(ctx.desc.named_struct(tuple_id)?),
             read_type: Some(ReadType::LocalFiles(LocalFiles {
-                items: paths
+                // `(0, 0)` reads the whole file; a byte range is never encoded that way.
+                items: files
                     .iter()
-                    .map(|path| FileOrFiles {
-                        path_type: Some(PathType::UriFile(path.clone())),
-                        file_format: Some(FileFormat::Parquet(ParquetReadOptions {})),
-                        ..Default::default()
+                    .map(|file| {
+                        let (start, length) = file.range.unwrap_or((0, 0));
+                        FileOrFiles {
+                            path_type: Some(PathType::UriFile(file.path.clone())),
+                            file_format: Some(FileFormat::Parquet(ParquetReadOptions {})),
+                            start,
+                            length,
+                            ..Default::default()
+                        }
                     })
                     .collect(),
                 ..Default::default()
@@ -1827,6 +1833,8 @@ mod tests {
 
     use substrait::proto::{Plan, PlanRel, RelRoot, plan_rel};
 
+    use crate::scan_ranges::ScanFile;
+
     #[test]
     fn scan_with_conjunct_projection_and_limit() {
         let mut scan = scan(0);
@@ -1842,6 +1850,40 @@ mod tests {
         let fetch = text.find("Fetch").unwrap();
         let project = text.find("Project").unwrap();
         assert!(project < fetch && fetch < filter, "{text}");
+    }
+
+    #[test]
+    fn scan_reads_byte_ranges_as_local_files_start_and_length() {
+        let ranges = ScanRanges::from_files([(
+            0,
+            vec![
+                ScanFile {
+                    path: "/data/t.parquet".to_string(),
+                    range: Some((0, 30)),
+                },
+                ScanFile {
+                    path: "/data/t.parquet".to_string(),
+                    range: Some((50, 10)),
+                },
+                ScanFile {
+                    path: "/data/u.parquet".to_string(),
+                    range: None,
+                },
+            ],
+        )]);
+        let (translated, _) = translate(vec![scan(0)], &ranges).unwrap();
+        let Some(rel::RelType::Read(read)) = &translated.rel.rel_type else {
+            panic!("expected a read: {:?}", translated.rel);
+        };
+        let Some(ReadType::LocalFiles(files)) = &read.read_type else {
+            panic!("expected local files: {read:?}");
+        };
+        let items: Vec<(u64, u64)> = files
+            .items
+            .iter()
+            .map(|item| (item.start, item.length))
+            .collect();
+        assert_eq!(items, [(0, 30), (50, 10), (0, 0)]);
     }
 
     #[test]
