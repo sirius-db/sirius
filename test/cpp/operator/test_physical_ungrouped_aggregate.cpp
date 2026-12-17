@@ -209,15 +209,9 @@ TEMPLATE_TEST_CASE("sirius_physical_ungrouped_aggregate computes SUM/MIN/MAX/COU
   auto merge_aggregates = make_aggregates(merge_types);
 
   sirius_physical_ungrouped_aggregate local_op(
-    sirius::from_duckdb_vec(local_types),
-    translate_expressions(std::move(local_aggregates)),
-    0,
-    duckdb::TupleDataValidityType::CANNOT_HAVE_NULL_VALUES);
+    sirius::from_duckdb_vec(local_types), translate_expressions(std::move(local_aggregates)), 0);
   sirius_physical_ungrouped_aggregate_merge merge_op(
-    sirius::from_duckdb_vec(merge_types),
-    translate_expressions(std::move(merge_aggregates)),
-    0,
-    duckdb::TupleDataValidityType::CANNOT_HAVE_NULL_VALUES);
+    sirius::from_duckdb_vec(merge_types), translate_expressions(std::move(merge_aggregates)), 0);
 
   auto local_out1 = local_op.execute(pipelineable_operator_data({b1}), cudf::get_default_stream());
   auto local_out2 = local_op.execute(pipelineable_operator_data({b2}), cudf::get_default_stream());
@@ -343,15 +337,9 @@ TEMPLATE_TEST_CASE("sirius_physical_ungrouped_aggregate resolves AVG in merge",
   auto merge_aggregates = make_avg_aggregates(merge_types);
 
   sirius_physical_ungrouped_aggregate local_op(
-    sirius::from_duckdb_vec(local_types),
-    translate_expressions(std::move(local_aggregates)),
-    0,
-    duckdb::TupleDataValidityType::CANNOT_HAVE_NULL_VALUES);
+    sirius::from_duckdb_vec(local_types), translate_expressions(std::move(local_aggregates)), 0);
   sirius_physical_ungrouped_aggregate_merge merge_op(
-    sirius::from_duckdb_vec(merge_types),
-    translate_expressions(std::move(merge_aggregates)),
-    0,
-    duckdb::TupleDataValidityType::CANNOT_HAVE_NULL_VALUES);
+    sirius::from_duckdb_vec(merge_types), translate_expressions(std::move(merge_aggregates)), 0);
 
   auto local_out1 = local_op.execute(pipelineable_operator_data({b1}), cudf::get_default_stream());
   auto local_out2 = local_op.execute(pipelineable_operator_data({b2}), cudf::get_default_stream());
@@ -403,10 +391,8 @@ TEST_CASE("stddev_samp ungrouped partials merge before finalization",
   REQUIRE(space);
   auto defs = sirius::test::create_aggregate_expressions<gpu_type_traits<double>>(
     {}, {"stddev_samp", "avg"}, {0, 0});
-  sirius_physical_ungrouped_aggregate local(std::move(defs.output_types),
-                                            std::move(defs.aggregates),
-                                            1,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  sirius_physical_ungrouped_aggregate local(
+    std::move(defs.output_types), std::move(defs.aggregates), 1);
   sirius_physical_ungrouped_aggregate_merge merge(&local);
   REQUIRE(local.get_local_output_types().size() == 3);
   REQUIRE(local.get_local_output_types()[0].id() == sirius::type_id::STRUCT);
@@ -467,10 +453,8 @@ TEST_CASE("FIRST skips empty partials and preserves a real NULL",
   auto scenario = GENERATE(0, 1, 2, 3, 4, 5, 6, 7);
   auto defs     = sirius::test::create_aggregate_expressions<gpu_type_traits<int64_t>>(
     {}, {"first", "count"}, {0, 0});
-  sirius_physical_ungrouped_aggregate local(std::move(defs.output_types),
-                                            std::move(defs.aggregates),
-                                            1,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  sirius_physical_ungrouped_aggregate local(
+    std::move(defs.output_types), std::move(defs.aggregates), 1);
   sirius_physical_ungrouped_aggregate_merge merge(&local);
   auto empty = make_numeric_batch_with_nulls<int64_t>(*space, {}, {}, cudf::type_id::INT64);
   auto value = make_numeric_batch_with_nulls<int64_t>(*space, {42}, {true}, cudf::type_id::INT64);
@@ -529,10 +513,8 @@ TEMPLATE_TEST_CASE("Empty scalar aggregates reserve memory for every partial res
                                         AggregateType::DISTINCT);
     defs.aggregates[0] = sirius::ast::from_duckdb(expression);
   }
-  sirius_physical_ungrouped_aggregate local(std::move(defs.output_types),
-                                            std::move(defs.aggregates),
-                                            1,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  sirius_physical_ungrouped_aggregate local(
+    std::move(defs.output_types), std::move(defs.aggregates), 1);
   auto manager = sirius::test::operator_utils::initialize_memory_manager();
   auto* space  = manager->get_memory_space(Tier::GPU, 0);
   REQUIRE(space);
