@@ -185,23 +185,52 @@ void collect_hash_joins(sirius::op::sirius_physical_operator* root,
   }
 }
 
-// Requires that a join ran over several partitions, with both inputs in several batches and the
-// build of a partition in several batches or in one, as @p several_build_batches says.
-void require_ran_over_partitions(sirius::test::task_counts const& tasks, bool several_build_batches)
+// The number of partitions @p sql 's join has that hold rows on both sides. The task events carry
+// no partition, so this runs the query once more with each side of a partition merged into one
+// batch: a CONCAT then runs one task per partition that holds rows. The number of partitions comes
+// from hash_partition_bytes and the size of the join's input, which concat_batch_bytes does not
+// change, so it holds for a run of @p sql with small batches under the same other settings.
+std::size_t partitions_with_whole_sides(duckdb::Connection& con, std::string const& sql)
+{
+  sirius::test::scoped_sirius_setting const whole_sides(
+    con, "concat_batch_bytes", kLargeBatchBytes);
+  auto const publisher =
+    sirius::test::get_registered_sirius_context(con)->get_query_event_publisher();
+  REQUIRE(publisher != nullptr);
+  REQUIRE_FALSE(con.Query("SET gpu_execution = true")->HasError());
+  sirius::test::task_count_recorder recorder(*publisher);
+  auto const result = con.Query(sql);
+  REQUIRE(result);
+  REQUIRE_FALSE(result->HasError());
+  return recorder.finish().fewest(SiriusPhysicalOperatorType::CONCAT);
+}
+
+// Requires that a join ran over @p partitions partitions, at least kMinPartitions, with both
+// inputs in several batches and the build of a partition in several batches or in one, as
+// @p several_build_batches says. @p partitions comes from partitions_with_whole_sides.
+void require_ran_over_partitions(sirius::test::task_counts const& tasks,
+                                 bool several_build_batches,
+                                 std::size_t partitions)
 {
   auto const join_tasks = tasks.total(SiriusPhysicalOperatorType::HASH_JOIN);
+  CAPTURE(partitions,
+          tasks.fewest(SiriusPhysicalOperatorType::CONCAT),
+          tasks.most(SiriusPhysicalOperatorType::CONCAT),
+          join_tasks);
+  REQUIRE(partitions >= kMinPartitions);
   // A PARTITION runs one task per batch of its input.
   REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::PARTITION) >= 2);
-  // A CONCAT emits at least one batch per partition, and the join runs at least one task per
-  // partition.
-  REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::CONCAT) >= kMinPartitions);
-  REQUIRE(join_tasks >= kMinPartitions);
-  // A CONCAT runs one task per batch it emits. With one batch per side of a partition, the join
-  // runs one task per partition. With several, it pairs each probe batch with every build batch of
-  // its partition and adds a last step, so it runs more tasks than either input has batches.
+  // A CONCAT runs one task per batch it emits. With one batch per side of a partition, each
+  // CONCAT emits one batch per partition and the join runs one task per partition. With several,
+  // each CONCAT emits more batches than there are partitions; the join pairs each probe batch with
+  // every build batch of its partition and adds a last step, so it runs more tasks than either
+  // input has batches.
   if (several_build_batches) {
+    REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::CONCAT) > partitions);
     REQUIRE(join_tasks > tasks.most(SiriusPhysicalOperatorType::CONCAT));
   } else {
+    REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::CONCAT) == partitions);
+    REQUIRE(join_tasks >= partitions);
     REQUIRE(join_tasks <= tasks.most(SiriusPhysicalOperatorType::CONCAT));
   }
 }
@@ -247,12 +276,13 @@ class PartitionedOuterJoinFixture : public sirius::test::GpuExecutionFixture {
                                bool several_build_batches)
   {
     require_join_type(query, join_type);
+    auto const partitions = partitions_with_whole_sides(*con, query);
     auto const publisher =
       sirius::test::get_registered_sirius_context(*con)->get_query_event_publisher();
     REQUIRE(publisher != nullptr);
     sirius::test::task_count_recorder recorder(*publisher);
     compare_gpu_vs_cpu(query);
-    require_ran_over_partitions(recorder.finish(), several_build_batches);
+    require_ran_over_partitions(recorder.finish(), several_build_batches, partitions);
   }
 
   // Requires that Sirius plans @p query as one hash join that records the matches of its build
@@ -577,7 +607,8 @@ TEST_CASE(
         join_case{both + "FULL OUTER JOIN build_dup b ON p.k = b.k", true}}) {
     INFO(sql);
     run_ok("SET gpu_execution = false");
-    auto const cpu = sirius::test::collect_rows(*run_ok(sql));
+    auto const cpu        = sirius::test::collect_rows(*run_ok(sql));
+    auto const partitions = records_build ? std::size_t{0} : partitions_with_whole_sides(*con, sql);
     run_ok("SET gpu_execution = true");
     auto const before = sirius::test::get_transparent_execution_stats(*con);
     sirius::test::task_count_recorder recorder(*publisher);
@@ -589,7 +620,7 @@ TEST_CASE(
     if (records_build) {
       require_recorded_build(recorder.finish(), 1);
     } else {
-      require_ran_over_partitions(recorder.finish(), several_build_batches);
+      require_ran_over_partitions(recorder.finish(), several_build_batches, partitions);
     }
   }
 }

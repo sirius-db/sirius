@@ -29,10 +29,14 @@ namespace sirius::op {
 // Incremental batch-pair scheduling shared by hash and nested loop joins.
 //
 // Under a partial barrier the build and probe batches for a partition arrive progressively. For a
-// partition we must join every build batch against every probe batch. The upstream concat operator
-// folds whichever side must be seen whole (LEFT/SEMI/ANTI and NLJ MARK -> build; RIGHT-family ->
-// probe; OUTER -> both) down to a single batch, so this per-partition cross product is correct for
-// every join type (see docs/super-sirius/operators.md). This structure tracks, per partition, the
+// partition we must join every build batch against every probe batch. For a nested loop join, and
+// for a hash join that records no matches, the upstream concat operator folds whichever side must
+// be seen whole (LEFT/SEMI/ANTI and NLJ MARK -> build; RIGHT-family -> probe; OUTER -> both) down
+// to a single batch, so this per-partition cross product is correct for every join type (see
+// docs/super-sirius/operators.md). A hash join that records matches (LEFT, ANTI, RIGHT, FULL OUTER,
+// and a RIGHT ANTI that keeps no build) leaves both sides in batches: the cross product finds the
+// matched rows, join::match_tracker follows which pairs have finished, and a last-step task
+// returns the unmatched rows of a preserved batch. This structure tracks, per partition, the
 // batch IDs discovered on each side and which (probe,build) pairs have already been scheduled, so
 // scheduling tolerates the ID lists growing across calls and each batch is freed once it can no
 // longer be needed. probe = "default"/left, build = "build"/right.

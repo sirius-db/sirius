@@ -426,7 +426,9 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// RIGHT_SEMI / RIGHT_ANTI keep build rows. A kept-build join builds one hash table per partition
   /// on the build side, streams every probe batch through it while OR-ing per-build-row matched
   /// flags, and emits the matched (SEMI) or unmatched (ANTI) build rows once its probe is done.
-  /// Otherwise the probe side is folded whole per partition. Set by the planner before wrapping.
+  /// Otherwise a RIGHT_SEMI folds its probe side whole per partition, and a RIGHT_ANTI leaves both
+  /// sides in batches and records its build matches (see records_build_matches). Set by the planner
+  /// before wrapping.
   void set_kept_build_streaming(bool enabled) noexcept { _kept_build_streaming = enabled; }
   [[nodiscard]] bool kept_build_streaming() const noexcept
   {
