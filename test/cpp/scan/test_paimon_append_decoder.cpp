@@ -226,7 +226,7 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
   REQUIRE(f.lease.expired());
 }
 
-TEST_CASE("Paimon append holds the next group until the previous output retires",
+TEST_CASE("Paimon append waits for the previous output and reopens after a later file fails",
           "[scan][paimon_append]")
 {
   fixture f;
@@ -251,8 +251,17 @@ TEST_CASE("Paimon append holds the next group until the previous output retires"
   REQUIRE(f.lease.expired());
 
   auto const& path = f.split->files[1].path;
+  fs::copy_file(path, path + ".original");
   fs::resize_file(path, 12);
   REQUIRE_THROWS_WITH(read(1), "Paimon file size or trailer mismatch");
+  REQUIRE(f.lease.expired());
+
+  fs::rename(path + ".original", path);
+  for (size_t i = 0; i < f.split->files.size(); ++i) {
+    auto reopened = read(i);
+    REQUIRE(reopened->source().first_file == i);
+    REQUIRE(reopened->view().num_rows() == f.split->files[i].row_count);
+  }
   REQUIRE(f.lease.expired());
 }
 
