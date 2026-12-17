@@ -27,6 +27,12 @@ fn nodes(params: &mut TExecPlanFragmentParams) -> &mut Vec<TPlanNode> {
         .nodes
 }
 
+fn collector_input(plan: &Plan) -> PlanNode {
+    let root = plan.root();
+    assert_eq!(root.kind(), PlanNodeKind::ArrowResultCollector);
+    root.input().unwrap()
+}
+
 // Compare the builder descriptions to also check predicate operand order without
 // coupling the fixture to a specific version of the diagnostic text format.
 fn assert_integer_filter(
@@ -43,14 +49,21 @@ fn assert_integer_filter(
         .unwrap()
         .compare(op, &Expression::literal_int64(literal).unwrap())
         .unwrap();
-    let expected = Plan::from_root(&scan.filter(&pred).unwrap()).unwrap();
+    let expected = Plan::from_root(
+        &scan
+            .filter(&pred)
+            .unwrap()
+            .arrow_result_collector()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(plan.describe(), expected.describe());
 }
 
 #[test]
 fn replay_fe_scan_and_filter() {
     let plan = build_sirius_plan(&decode(IDS)).unwrap();
-    let root = plan.root();
+    let root = collector_input(&plan);
     assert_eq!(root.kind(), PlanNodeKind::Filter);
     assert_eq!(root.input().unwrap().kind(), PlanNodeKind::ParquetScan);
     let schema = root.schema();
@@ -109,7 +122,7 @@ fn bare_scan_preserves_schema_and_accepts_implicit_full_output() {
     let mut params = decode(SCORES);
     nodes(&mut params)[0].conjuncts = None;
     params.fragment.as_mut().unwrap().output_exprs = None;
-    let root = build_sirius_plan(&params).unwrap().root();
+    let root = collector_input(&build_sirius_plan(&params).unwrap());
     assert_eq!(root.kind(), PlanNodeKind::ParquetScan);
     assert!(root.input().is_none());
     assert_eq!(root.schema().field_count(), 2);
@@ -126,8 +139,11 @@ fn select_over_scan_scopes_each_predicate_to_its_input() {
     select.conjuncts.as_mut().unwrap()[0].nodes[0].opcode = Some(TExprOpcode::NE);
     nodes(&mut params).insert(0, select);
     let plan = build_sirius_plan(&params).unwrap();
-    assert_eq!(plan.root().kind(), PlanNodeKind::Filter);
-    assert_eq!(plan.root().input().unwrap().kind(), PlanNodeKind::Filter);
+    assert_eq!(collector_input(&plan).kind(), PlanNodeKind::Filter);
+    assert_eq!(
+        collector_input(&plan).input().unwrap().kind(),
+        PlanNodeKind::Filter
+    );
 }
 
 #[test]
@@ -213,7 +229,7 @@ fn boolean_column_and_literal_obey_builder_comparison_rules() {
     predicate[2].bool_literal = Some(TBoolLiteral::new(true));
     predicate[0].opcode = Some(TExprOpcode::EQ);
     let plan = build_sirius_plan(&params).unwrap();
-    assert_eq!(plan.root().kind(), PlanNodeKind::Filter);
+    assert_eq!(collector_input(&plan).kind(), PlanNodeKind::Filter);
     nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes[0].opcode = Some(TExprOpcode::GT);
     assert!(matches!(
         build_sirius_plan(&params),

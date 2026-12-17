@@ -66,7 +66,7 @@ impl<'a> FragmentConverter<'a> {
             .ok_or_else(|| TranslateError::malformed("missing plan"))?;
         let relation = self.convert_nodes(&plan.nodes)?;
         relation.check_output(fragment.output_exprs.as_deref())?;
-        Ok(Plan::from_root(&relation.root)?)
+        Ok(Plan::from_root(&relation.root.arrow_result_collector()?)?)
     }
 
     fn check_result_sink(fragment: &TPlanFragment) -> TranslationResult<()> {

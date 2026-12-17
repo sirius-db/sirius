@@ -184,7 +184,8 @@ impl Context {
 
     /// Bind a plan using the default [`SourceCheck::AtOpen`] policy.
     ///
-    /// Currently supports local Parquet scans and supported filters. Preparation
+    /// The root must be an explicit [`PlanNode::arrow_result_collector`](crate::PlanNode::arrow_result_collector)
+    /// over a supported local Parquet scan or filter. Preparation
     /// resolves relative paths against the working directory, checks engine support,
     /// and binds expressions. It does not build operators or admit the query. S3
     /// execution is unsupported. The prepared plan retains its plan and engine.
@@ -379,9 +380,9 @@ impl BatchReader {
     ///
     /// # Errors
     ///
-    /// Failed queries expose no partial output. Reads return the same terminal
-    /// native error as [`Execution::wait`], including on repeated reads. Invalid
-    /// Arrow exports return [`ExecutionError::Internal`].
+    /// Failed queries expose no partial output. Repeated reads preserve the stream diagnostic.
+    /// [`Execution::wait`] returns the full native status when the Arrow stream
+    /// reports a generic failure. Invalid exports return [`ExecutionError::Internal`].
     pub fn next_batch(&mut self) -> Result<Option<RecordBatch>, ExecutionError> {
         Ok(self.inner.next_batch()?)
     }

@@ -9,7 +9,7 @@ use sirius::{
     Field, Plan, PlanNode, PrepareOptions, Schema, SourceCheck, StartedExecution,
 };
 
-fn fixture_plan() -> Plan {
+fn fixture_scan() -> PlanNode {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../test/cpp/config/data/host_arrow_result.parquet");
     let schema = Schema::new(&[
@@ -25,7 +25,11 @@ fn fixture_plan() -> Plan {
         },
     ])
     .unwrap();
-    Plan::from_root(&PlanNode::scan_parquet(fixture, &schema).unwrap()).unwrap()
+    PlanNode::scan_parquet(fixture, &schema).unwrap()
+}
+
+fn fixture_plan() -> Plan {
+    Plan::from_root(&fixture_scan().arrow_result_collector().unwrap()).unwrap()
 }
 
 #[test]
@@ -140,15 +144,14 @@ fn source_errors_and_empty_results() -> Result<(), Box<dyn std::error::Error>> {
         nullable: true,
     }])?;
     let dir = tempfile::tempdir()?;
-    let missing = Plan::from_root(&PlanNode::scan_parquet(
-        dir.path().join("missing.parquet"),
-        &schema,
-    )?)?;
+    let missing = Plan::from_root(
+        &PlanNode::scan_parquet(dir.path().join("missing.parquet"), &schema)?
+            .arrow_result_collector()?,
+    )?;
     let options = PrepareOptions::default().with_source_check(SourceCheck::AtPrepare);
-    let remote = Plan::from_root(&PlanNode::scan_parquet(
-        "s3://bucket/data.parquet",
-        &schema,
-    )?)?;
+    let remote = Plan::from_root(
+        &PlanNode::scan_parquet("s3://bucket/data.parquet", &schema)?.arrow_result_collector()?,
+    )?;
     assert!(matches!(
         remote.prepare(&mut context, Bindings::local()),
         Err(ExecutionError::Unsupported(_))
@@ -174,11 +177,11 @@ fn source_errors_and_empty_results() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(reader);
 
-    let input = fixture_plan().root();
+    let input = fixture_scan();
     let predicate = input
         .column(0)?
         .compare(Comparison::Greater, &Expression::literal_int64(i64::MAX)?)?;
-    let empty = Plan::from_root(&input.filter(&predicate)?)?;
+    let empty = Plan::from_root(&input.filter(&predicate)?.arrow_result_collector()?)?;
     let StartedExecution {
         execution,
         mut reader,

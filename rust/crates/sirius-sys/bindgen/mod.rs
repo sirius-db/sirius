@@ -24,9 +24,9 @@ pub fn run(manifest: &Path) {
         .allowlist_var("SIRIUS_.*")
         .allowlist_var("ARROW_FLAG_.*")
         // Preserve the handwritten opaque handles' thread-safety and pinning markers.
-        .blocklist_type("sirius_(context_config|context_config_builder|error|schema|expression|plan_node|plan|context|bindings|prepare_options|prepared_plan|execution|batch_reader)")
+        .blocklist_type("sirius_(context_config|context_config_builder|error|schema|expression|plan_node|plan|context|bindings|prepare_options|prepared_plan|execution)")
         .raw_line(
-            "use super::{sirius_context_config, sirius_context_config_builder, sirius_error, sirius_schema, sirius_expression, sirius_plan_node, sirius_plan, sirius_context, sirius_bindings, sirius_prepare_options, sirius_prepared_plan, sirius_execution, sirius_batch_reader};",
+            "use super::{sirius_context_config, sirius_context_config_builder, sirius_error, sirius_schema, sirius_expression, sirius_plan_node, sirius_plan, sirius_context, sirius_bindings, sirius_prepare_options, sirius_prepared_plan, sirius_execution};",
         )
         .derive_copy(false)
         .derive_debug(false)

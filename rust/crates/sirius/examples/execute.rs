@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nullable: true,
     }])?;
     let scan = PlanNode::scan_parquet("data.parquet", &schema)?;
-    let plan = Plan::from_root(&scan)?;
+    let plan = Plan::from_root(&scan.arrow_result_collector()?)?;
     let prepared = context.prepare(&plan, Bindings::local())?;
     let StartedExecution {
         execution,

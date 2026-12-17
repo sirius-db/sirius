@@ -9,8 +9,10 @@ use crate::c_api;
 use arrow_array::{
     StructArray,
     ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi},
+    ffi_stream::FFI_ArrowArrayStream,
 };
 use std::{
+    ffi::CStr,
     ptr::{self, NonNull},
     sync::Arc,
 };
@@ -57,12 +59,6 @@ owner!(
     /// A running query. Dropping it cancels and waits for safe retirement.
     pub Execution, c_api::sirius_execution, c_api::sirius_execution_destroy
 );
-owner!(
-    ReaderHandle,
-    c_api::sirius_batch_reader,
-    c_api::sirius_batch_reader_destroy
-);
-
 impl Bindings {
     /// Select GPUs through the context's local runtime when execution starts.
     pub fn local() -> Result<Self, Error> {
@@ -131,20 +127,20 @@ impl PreparedPlan {
         Plan(NonNull::new(plan).expect("Sirius prepared plan has no plan"))
     }
 
-    fn start_raw(self, materialize: bool) -> Result<(Execution, Option<ReaderHandle>), Error> {
+    fn start_raw(self, materialize: bool) -> Result<(Execution, FFI_ArrowArrayStream), Error> {
         // Keep local RAII owners for every output and for a handle not consumed
         // by a failed validation. C clears the input after successful validation.
         let mut prepared = self.0.as_ptr();
         std::mem::forget(self);
         let mut execution = ptr::null_mut();
-        let mut reader = ptr::null_mut();
+        let mut stream = FFI_ArrowArrayStream::empty();
         // SAFETY: prepared is uniquely owned, outputs are empty and exclusive.
         let result = checked(|error| unsafe {
             c_api::sirius_prepared_plan_start(
                 &mut prepared,
                 &mut execution,
                 if materialize {
-                    &mut reader
+                    (&mut stream as *mut FFI_ArrowArrayStream).cast()
                 } else {
                     ptr::null_mut()
                 },
@@ -153,19 +149,18 @@ impl PreparedPlan {
         });
         let _unconsumed = NonNull::new(prepared).map(PreparedPlan);
         let execution = NonNull::new(execution).map(Execution);
-        let reader = NonNull::new(reader).map(ReaderHandle);
         result?;
         Ok((
             execution.expect("Sirius start succeeded without execution"),
-            reader,
+            stream,
         ))
     }
 
     /// Consume this plan, build operators, and dispatch with one materialized
     /// host reader. Admission and query failures surface when reading or waiting.
     pub fn start(self) -> Result<(Execution, BatchReader), Error> {
-        let (execution, reader) = self.start_raw(true)?;
-        let reader = BatchReader::new(reader.expect("Sirius start succeeded without reader"))?;
+        let (execution, stream) = self.start_raw(true)?;
+        let reader = BatchReader::new(stream)?;
         Ok((execution, reader))
     }
 
@@ -206,10 +201,34 @@ fn arrow_error(error: arrow_schema::ArrowError) -> Error {
     }
 }
 
+// The Sirius Arrow stream returns errno and borrows its diagnostic until the next call.
+fn check_stream(stream: &mut FFI_ArrowArrayStream, errno: i32) -> Result<(), Error> {
+    if errno == 0 {
+        return Ok(());
+    }
+    // SAFETY: the stream is live and exclusively borrowed. Copy the optional
+    // NUL-terminated diagnostic before another callback can invalidate it.
+    let message = unsafe {
+        let diagnostic = stream
+            .get_last_error()
+            .and_then(|get| NonNull::new(get(stream).cast_mut()));
+        diagnostic.map(|s| CStr::from_ptr(s.as_ptr()).to_string_lossy().into_owned())
+    }
+    .unwrap_or_else(|| std::io::Error::from_raw_os_error(errno).to_string());
+    let status = match errno {
+        libc::ECANCELED => c_api::SIRIUS_CANCELLED,
+        libc::ENOMEM => c_api::SIRIUS_ALLOCATION_FAILURE,
+        libc::EIO => c_api::SIRIUS_SOURCE_MISMATCH,
+        libc::EINVAL => c_api::SIRIUS_INVALID_ARGUMENT,
+        _ => c_api::SIRIUS_INTERNAL_ERROR,
+    };
+    Err(Error { status, message })
+}
+
 /// One materialized host output. Owns its schema and retains the engine even at
 /// end of output. Dropping it discards unread output without cancelling execution.
 pub struct BatchReader {
-    handle: ReaderHandle,
+    stream: FFI_ArrowArrayStream,
     schema: FFI_ArrowSchema,
     schema_ref: SchemaRef,
 }
@@ -223,21 +242,15 @@ impl std::fmt::Debug for BatchReader {
 }
 
 impl BatchReader {
-    fn new(handle: ReaderHandle) -> Result<Self, Error> {
+    fn new(mut stream: FFI_ArrowArrayStream) -> Result<Self, Error> {
         let mut schema = FFI_ArrowSchema::empty();
-        // SAFETY: Arrow's repr(C) schema matches the public Arrow C Data ABI.
-        // The slot is empty and writable. Its Drop releases any exported schema,
-        // including on conversion failure; handle remains live throughout.
-        checked(|error| unsafe {
-            c_api::sirius_batch_reader_get_schema(
-                handle.0.as_ptr(),
-                (&mut schema as *mut FFI_ArrowSchema).cast(),
-                error,
-            )
-        })?;
+        // SAFETY: Sirius initialized the stream and the output is empty. Both
+        // Arrow owners release their own resources if schema import fails.
+        let status = unsafe { stream.get_schema().unwrap()(&mut stream, &mut schema) };
+        check_stream(&mut stream, status)?;
         let schema_ref = Arc::new(arrow_schema::Schema::try_from(&schema).map_err(arrow_error)?);
         Ok(Self {
-            handle,
+            stream,
             schema,
             schema_ref,
         })
@@ -253,15 +266,9 @@ impl BatchReader {
     /// batches, and repeated reads preserve the native terminal error.
     pub fn next_batch(&mut self) -> Result<Option<RecordBatch>, Error> {
         let mut array = FFI_ArrowArray::empty();
-        // SAFETY: Arrow's repr(C) array matches the public Arrow C Data ABI.
-        // self is exclusively borrowed and the output slot is empty and writable.
-        checked(|error| unsafe {
-            c_api::sirius_batch_reader_next(
-                self.handle.0.as_ptr(),
-                (&mut array as *mut FFI_ArrowArray).cast(),
-                error,
-            )
-        })?;
+        // SAFETY: the live stream is exclusively borrowed and the output is empty.
+        let status = unsafe { self.stream.get_next().unwrap()(&mut self.stream, &mut array) };
+        check_stream(&mut self.stream, status)?;
         if array.is_released() {
             return Ok(None);
         }
@@ -279,6 +286,8 @@ impl BatchReader {
 
 // Check the layouts used by the FFI output-pointer casts on every target.
 const _: () = {
+    assert!(size_of::<FFI_ArrowArrayStream>() == size_of::<c_api::ArrowArrayStream>());
+    assert!(align_of::<FFI_ArrowArrayStream>() == align_of::<c_api::ArrowArrayStream>());
     assert!(size_of::<FFI_ArrowArray>() == size_of::<c_api::ArrowArray>());
     assert!(align_of::<FFI_ArrowArray>() == align_of::<c_api::ArrowArray>());
     assert!(size_of::<FFI_ArrowSchema>() == size_of::<c_api::ArrowSchema>());

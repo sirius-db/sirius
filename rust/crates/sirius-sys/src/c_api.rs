@@ -108,14 +108,6 @@ pub struct SiriusExecution {
 }
 pub use SiriusExecution as sirius_execution;
 
-/// Opaque owned batch reader handle.
-#[repr(C)]
-pub struct SiriusBatchReader {
-    _private: [u8; 0],
-    _marker: PhantomData<(*mut u8, PhantomPinned)>,
-}
-pub use SiriusBatchReader as sirius_batch_reader;
-
 #[allow(non_camel_case_types)]
 mod generated {
     include!("generated.rs");
@@ -146,8 +138,7 @@ pub use generated::{
 
 pub use generated::{
     ARROW_FLAG_DICTIONARY_ORDERED, ARROW_FLAG_MAP_KEYS_SORTED, ARROW_FLAG_NULLABLE, ArrowArray,
-    ArrowSchema, SIRIUS_SOURCE_CHECK_AT_OPEN, SIRIUS_SOURCE_CHECK_AT_PREPARE,
-    sirius_batch_reader_destroy, sirius_batch_reader_get_schema, sirius_batch_reader_next,
+    ArrowArrayStream, ArrowSchema, SIRIUS_SOURCE_CHECK_AT_OPEN, SIRIUS_SOURCE_CHECK_AT_PREPARE,
     sirius_bindings_destroy, sirius_bindings_local, sirius_context_create, sirius_context_destroy,
     sirius_context_prepare, sirius_context_prepare_with, sirius_execution_destroy,
     sirius_execution_report, sirius_execution_wait, sirius_prepare_options_create,

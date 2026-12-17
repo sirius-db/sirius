@@ -17,7 +17,7 @@ default = ["substrait-import"]
 substrait-import = []
 
 # Owning execution handles and zero-copy host Arrow result import.
-execution = ["dep:arrow-array", "dep:arrow-schema"]
+execution = ["dep:arrow-array", "dep:arrow-schema", "dep:libc"]
 
 # Link a bundled `libsirius.a` instead of `libsirius.so`; the C++ runtime is
 # linked separately. Point SIRIUS_BUILD_DIR at the build tree with that archive.
@@ -36,6 +36,7 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [dependencies]
+libc = { version = "0.2", optional = true }
 arrow-array = { version = "60.1", features = ["ffi"], optional = true }
 arrow-schema = { version = "60", optional = true }
 
