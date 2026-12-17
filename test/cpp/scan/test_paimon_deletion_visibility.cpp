@@ -1,0 +1,179 @@
+/* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
+#include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/deletion_visibility.hpp"
+
+#include <cudf/column/column_factories.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/error.hpp>
+
+#include <catch.hpp>
+
+#include <system_error>
+
+namespace {
+using namespace sirius::op::scan;
+using namespace sirius::op::scan::paimon_parquet;
+using bitmap = std::vector<uint8_t>;
+
+row_lineage original(std::vector<file_deletions> const& files,
+                     std::vector<lineage_domain::file_run> runs)
+{
+  auto domain = std::make_shared<lineage_domain>();
+  for (auto const& file : files)
+    domain->files.push_back(file.source);
+  domain->file_runs = std::move(runs);
+  return {row_position_state::identity, std::move(domain)};
+}
+
+TEST_CASE("Paimon deletion vectors require a decision for each original file",
+          "[scan][paimon_dv][paimon_dv_host]")
+{
+  std::vector<file_deletions> files{{{"a", 9}, bitmap{0, 1}}, {{"b", 9}, no_deletions{}}};
+  auto positions = original(files, {{0, 6, 3}, {1, 0, 2}});
+  auto measure   = [&] { return measure_deletion_masks(positions, 5, files); };
+  auto charge    = measure();
+  CHECK(charge.host == 2);
+  CHECK(charge.device == 7);
+  files[1].mask = bitmap{1, 0};
+  charge        = measure();
+  CHECK(charge.host == 4);
+  CHECK(charge.device == 9);
+
+  SECTION("file identity and row count")
+  {
+    std::swap(files[0], files[1]);
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
+    std::swap(files[0], files[1]);
+    files[0].source.rows = 10;
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
+    files.pop_back();
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
+  }
+  SECTION("missing, short, long and out-of-range masks")
+  {
+    for (auto const& bits : {bitmap{}, bitmap{1}, bitmap{0, 1, 0}, bitmap{0, 2}}) {
+      files[1].mask = bits;
+      CHECK_THROWS_AS(measure(), std::invalid_argument);
+    }
+  }
+  SECTION("invalid physical runs")
+  {
+    for (int64_t start : {5, 6, 8}) {
+      positions = original(files, {{0, 6, 2}, {0, start, 2}, {1, 0, 1}});
+      CHECK_THROWS_AS(measure(), std::invalid_argument);
+    }
+    positions = original(files, {{0, 0, 2}, {1, 2, 2}});
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
+    positions = row_lineage{row_position_state::runs, positions.domain(), {{0, 2}}};
+    CHECK_THROWS_AS(measure_deletion_masks(positions, 2, files), std::invalid_argument);
+  }
+  SECTION("cancellation and reuse")
+  {
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK_THROWS_AS(measure_deletion_masks(positions, 5, files, stop.get_token()),
+                    std::system_error);
+    files[0].mask = bitmap{0, 0};
+    files[1].mask = no_deletions{};
+    CHECK(measure().device == 0);
+    CHECK(measure().host == 2);
+    files[0].mask = no_deletions{};
+    CHECK(measure().host == 0);
+    CHECK(measure().device == 0);
+  }
+}
+
+using values = std::vector<int64_t>;
+struct device_group {
+  rmm::cuda_stream stream;
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref();
+
+  owning_table_view upload(values const& ids)
+  {
+    auto column = cudf::make_numeric_column(
+      cudf::data_type{cudf::type_id::INT64}, ids.size(), cudf::mask_state::UNALLOCATED, stream, mr);
+    RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<int64_t>(),
+                                 ids.data(),
+                                 ids.size() * sizeof(int64_t),
+                                 cudaMemcpyHostToDevice,
+                                 stream.value()));
+    stream.synchronize();
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(column));
+    return owning_table_view{std::make_unique<cudf::table>(std::move(columns))};
+  }
+
+  values download(owning_table_view result)
+  {
+    values ids(result.num_rows());
+    if (!ids.empty())
+      RMM_CUDA_TRY(cudaMemcpy(ids.data(),
+                              result.column(0).data<int64_t>(),
+                              ids.size() * sizeof(int64_t),
+                              cudaMemcpyDeviceToHost));
+    return ids;
+  }
+};
+
+TEST_CASE("Paimon deletion vectors use file positions across skipped groups and mixed files",
+          "[scan][paimon_dv][paimon_dv_device]")
+{
+  device_group gpu;
+  // a[7,8,12,17,19] are deleted. a[12] was skipped by the decoder.
+  std::vector<file_deletions> files{
+    {{"a", 21}, bitmap{0x80, 0x11, 0x0a}}, {{"b", 8}, no_deletions{}}, {{"c", 9}, bitmap{1, 1}}};
+  auto positions = original(files, {{0, 6, 3}, {0, 16, 4}, {1, 0, 2}, {2, 0, 2}, {2, 8, 1}});
+  values ids{6, 7, 8, 16, 17, 18, 19, 100, 101, 200, 201, 208};
+  auto run = [&](deletion_mask_bytes budget) {
+    return apply_deletion_vectors(gpu.upload(ids), positions, files, budget, gpu.stream, gpu.mr);
+  };
+  CHECK_THROWS_AS(run({4, 17}), std::length_error);
+  CHECK_THROWS_AS(run({5, 16}), std::length_error);
+  for (auto stage : {detail::read_checkpoint::COPY, detail::read_checkpoint::PAYLOAD_GATHER}) {
+    detail::read_retirement_test_hooks hooks(stage);
+    REQUIRE_THROWS_AS(run({5, 17}), rmm::out_of_memory);
+    CHECK(hooks.checkpoint_reached);
+    CHECK_FALSE(hooks.retained.has_value());
+  }
+  {
+    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY, true);
+    CHECK_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
+    CHECK(hooks.retained.has_value());
+  }
+  CHECK(gpu.download(run({5, 17})) == values{6, 16, 18, 100, 101, 201});
+  files[0].mask = bitmap{0, 0, 0};
+  files[2].mask = no_deletions{};
+  detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY);
+  auto input  = gpu.upload(ids);
+  auto before = input.column(0).data<int64_t>();
+  auto out = apply_deletion_vectors(std::move(input), positions, files, {3, 0}, gpu.stream, gpu.mr);
+  CHECK(out.column(0).data<int64_t>() == before);
+  CHECK_FALSE(hooks.checkpoint_reached);
+}
+
+TEST_CASE("Paimon deletion vectors hide the old file across reinsertion and reread",
+          "[scan][paimon_dv][paimon_dv_device]")
+{
+  device_group gpu;
+  // Original customer values in physical order. Key 2 returns in a new file
+  // at row zero with value 78007. Its obsolete value 78002 must stay hidden.
+  values original_rows{78002, 102727, 134707, 93106, 102728, 134708, 93107};
+  values updated{102728, 134708, 93107};
+  std::vector<file_deletions> files{{{"base", 4}, bitmap{0x0f}}, {{"updates", 3}, no_deletions{}}};
+  auto run = [&](row_lineage const& positions) {
+    return gpu.download(apply_deletion_vectors(
+      gpu.upload(original_rows), positions, files, {1, 9}, gpu.stream, gpu.mr));
+  };
+  auto four = original(files, {{0, 0, 4}, {1, 0, 3}});
+  CHECK(run(four) == updated);
+  files.push_back({{"reinsert", 1}, no_deletions{}});
+  original_rows.push_back(78007);
+  auto six = original(files, {{0, 0, 4}, {1, 0, 3}, {2, 0, 1}});
+  CHECK_THROWS_AS(run(four), std::invalid_argument);
+  CHECK(run(six) == values{102728, 134708, 93107, 78007});
+  files.pop_back();
+  original_rows.pop_back();
+  CHECK(run(four) == updated);
+}
+}  // namespace
