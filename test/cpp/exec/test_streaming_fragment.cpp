@@ -33,6 +33,7 @@
 #include <cudf/unary.hpp>
 
 #include <catch.hpp>
+#include <cucascade/utils/cleanup_utils.hpp>
 #include <data/data_batch_utils.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
@@ -47,15 +48,20 @@
 #include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
+#include <utils/transparent_execution_test_utils.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -127,8 +133,14 @@ struct fragment_fixture {
 //! that fails inside a hand-bracketed window would leave the slot held and self-deadlock in the
 //! test's `Rollback`, so the scope's destructor backstop is what lets a failing assertion fail.
 //! streaming_fragment tests must not open one of these around build() or run(): run() opens
-//! its own window, and build() takes the slot to generate the plan.
+//! its own window, and build() takes shared planning access on the same connection.
 using query_window = duckdb::SiriusContext::StandaloneQueryScope;
+
+void execute_sql(duckdb::Connection& con, const std::string& statement)
+{
+  auto result = con.Query(statement);
+  if (result->HasError()) result->ThrowError();
+}
 
 //! Every INTEGER value sitting in an output stream, draining it. Row counts alone would not
 //! catch a hop that corrupted, dropped or duplicated values.
@@ -1331,7 +1343,7 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 // ============================================================================
-// FRAG-12: run() guards: a stale plan, an open input, and a window already held on this thread
+// FRAG-12: a stale plan, an open input, and a window already held on this connection
 // ============================================================================
 
 TEST_CASE_METHOD(fragment_fixture,
@@ -1387,7 +1399,7 @@ TEST_CASE_METHOD(fragment_fixture,
       REQUIRE(drain_values(receiver, 1) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
     }
 
-    SECTION("build() inside a window already held on this thread throws")
+    SECTION("build() inside a window already held on this connection throws")
     {
       auto fragment = make_leaf();
       {
@@ -1406,7 +1418,7 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 // ============================================================================
-// FRAG-13: runs on two connections from two threads serialize on the slot
+// FRAG-13: runs on two connections from two threads
 // ============================================================================
 
 TEST_CASE_METHOD(fragment_fixture,
@@ -1461,6 +1473,200 @@ TEST_CASE_METHOD(fragment_fixture,
     con->Rollback();
     throw;
   }
+}
+
+TEST_CASE("FRAG-19: build on a second connection while a fragment runs with spare capacity",
+          "[isolated_context][streaming_fragment]")
+{
+  using namespace std::chrono_literals;
+  sirius::test::scratch_dir scratch{"fragment_planning"};
+  auto const config = scratch.path() / "two_queries.yaml";
+  std::ofstream(config) << R"(sirius:
+  max_concurrent_queries: 2
+  topology: {num_gpus: 1}
+  space:
+    gpu: [{device_id: 0, memory_capacity: 2Gi}]
+    host: [{numa_id: 0, memory_capacity: 4Gi}]
+)";
+  auto db = sirius::test::open_sirius_db((scratch.path() / "fragment.db").c_str(), config);
+  duckdb::Connection a(*db), b(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(a);
+  REQUIRE(runtime.get() == sirius::test::get_registered_sirius_context(b).get());
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 2);
+  REQUIRE(catalog_for(*a.context).get() != catalog_for(*b.context).get());
+  execute_sql(a, "CREATE TABLE keys AS SELECT range::INTEGER AS i FROM range(1000)");
+  execute_sql(a, "CHECKPOINT");
+  execute_sql(a, "SET sirius_test_sync_native_checkpoint=true");
+
+  // Stage distinct inputs on their own connections before either receiver starts.
+  auto stage = [](duckdb::Connection& con, const char* query) {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(query);
+    spec.outputs     = {0};
+    auto sender      = std::make_unique<streaming_fragment>(*con.context, std::move(spec));
+    con.BeginTransaction();
+    sender->build();
+    sender->run();
+    con.Commit();
+    return sender;
+  };
+  auto left     = stage(a, "SELECT a FROM (VALUES (11), (12), (12), (13)) t(a)");
+  auto right    = stage(b, "SELECT a FROM (VALUES (91), (92), (93)) t(a)");
+  auto receiver = [&](duckdb::Connection& con, streaming_fragment& sender, const char* query) {
+    fragment_spec spec;
+    spec.inputs[0]   = stream_input_spec{{"a"}, sender.sink_types(), {0}};
+    spec.outputs     = {1};
+    spec.plan_source = [&, query](duckdb::ClientContext& ctx) {
+      execute_sql(
+        con,
+        "CREATE OR REPLACE VIEW main.sirius_stream_0 AS SELECT * FROM sirius_stream_source(0)");
+      // Unlike sql_plan_source, don't temporarily rewrite the DB-wide optimizer mask.
+      auto plan = sirius::test::extract_logical_plan_sirius_order(ctx, query);
+      return bound_plan{std::move(plan.logical_plan), nullptr};
+    };
+    return std::make_unique<streaming_fragment>(*con.context, std::move(spec));
+  };
+  auto first  = receiver(a, *left, "SELECT s.a FROM sirius_stream_0 s JOIN keys k ON s.a=k.i");
+  auto second = receiver(b, *right, "SELECT a FROM sirius_stream_0");
+  a.BeginTransaction();
+  first->build();
+  a.Commit();
+  first->relay_from(*left, 0, 0, 0);
+
+  // Hold A at its native scan until B has built and committed on its own connection.
+  std::promise<void> prepared, release;
+  auto ready  = prepared.get_future();
+  auto resume = release.get_future();
+  query_admission::counts lowering;
+  auto counters = runtime->physical_counters();
+  cucascade::utils::on_scope_exit reset{[&]() noexcept {
+    runtime->native_checkpoint_hook_for_testing = {};
+    counters->after_lowering_for_testing        = {};
+  }};
+  counters->after_lowering_for_testing        = [&] { lowering = runtime->admission_counts(); };
+  runtime->native_checkpoint_hook_for_testing = [&](auto& ctx, auto phase, auto) {
+    if (&ctx != a.context.get() || phase != "native_prepared") return;
+    prepared.set_value();
+    // Unwind A immediately if B requests exclusive access, so the regression cannot deadlock.
+    auto const deadline = std::chrono::steady_clock::now() + 30s;
+    while (resume.wait_for(1ms) != std::future_status::ready) {
+      if (runtime->admission_counts().maintenance_waiters)
+        throw std::runtime_error("fragment build queued for maintenance during execution");
+      if (std::chrono::steady_clock::now() >= deadline)
+        throw std::runtime_error("fragment planning rendezvous timed out");
+    }
+  };
+  a.BeginTransaction();
+  auto running = std::async(std::launch::async, [&] { first->run(); });
+  {
+    cucascade::utils::on_scope_exit unblock{[&]() noexcept { release.set_value(); }};
+    auto const deadline = std::chrono::steady_clock::now() + 20s;
+    while (ready.wait_for(1ms) != std::future_status::ready) {
+      if (running.wait_for(0ms) == std::future_status::ready) {
+        REQUIRE_NOTHROW(running.get());
+        FAIL("first fragment finished without reaching native_prepared");
+      }
+      if (std::chrono::steady_clock::now() >= deadline)
+        FAIL("timed out waiting for native_prepared");
+    }
+    auto const before = runtime->admission_counts();
+    REQUIRE(before.active_queries == 1);
+    REQUIRE(before.queued_queries == 0);
+    REQUIRE(before.writers == 0);
+    REQUIRE(before.maintenance_waiters == 0);
+    b.BeginTransaction();
+    second->build();
+    b.Commit();
+    auto const after = runtime->admission_counts();
+    CHECK(lowering.active_queries == 1);
+    CHECK(lowering.planners == 1);
+    CHECK(lowering.maintenance_waiters == 0);
+    CHECK_FALSE(lowering.maintenance_active);
+    CHECK(after.active_queries == 1);
+    CHECK(after.planners == 0);
+    CHECK(after.completed_queries == before.completed_queries);
+  }
+  running.get();
+  a.Commit();
+
+  // Run B separately: neither receiver should see the other connection's stream 0.
+  second->relay_from(*right, 0, 0, 0);
+  b.BeginTransaction();
+  second->run();
+  b.Commit();
+  CHECK(drain_values(*first, 1) == std::vector<std::int32_t>{11, 12, 12, 13});
+  CHECK(drain_values(*second, 1) == std::vector<std::int32_t>{91, 92, 93});
+  CHECK(runtime->get_query_lifecycle_registry().size() == 0);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(catalog_for(*a.context)->declared_streams().empty());
+  CHECK(catalog_for(*b.context)->declared_streams().empty());
+}
+
+TEST_CASE("FRAG-20: unpin waits for fragment planning and invalidates the built plan",
+          "[isolated_context][streaming_fragment][pin_registry_epoch]")
+{
+  using namespace std::chrono_literals;
+  sirius::test::scratch_dir scratch{"fragment_unpin"};
+  auto db = sirius::test::open_sirius_db((scratch.path() / "fragment.db").c_str(),
+                                         sirius::test::integration_config_path());
+  duckdb::Connection con(*db), unpinner(*db);
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  auto& scans  = runtime->get_scan_manager();
+  execute_sql(con, "CREATE TABLE keys AS SELECT range::INTEGER AS i FROM range(1000)");
+  execute_sql(con, "CHECKPOINT");
+  execute_sql(con, "CALL pin_table(format='duckdb', name='keys', tier='gpu')");
+  execute_sql(unpinner, "SET gpu_execution=false");
+  // Even unpinning an absent name advances the epoch. Verify the entry itself too.
+  auto pinned = [&] {
+    bool found = false;
+    scans.visit_pinned_entries([&](auto name, const auto&) {
+      found = name == "keys";
+      return !found;
+    });
+    return found;
+  };
+  REQUIRE(pinned());
+  auto const pinned_epoch = scans.pin_registry_epoch();
+
+  fragment_spec spec;
+  spec.plan_source = sirius::test::sql_plan_source("SELECT i FROM keys WHERE i < 4");
+  spec.outputs     = {0};
+  streaming_fragment stale(*con.context, spec);
+  con.BeginTransaction();
+  {
+    auto counters = runtime->physical_counters();
+    query_admission::counts waiting;
+    cucascade::utils::on_scope_exit reset{
+      [&]() noexcept { counters->after_lowering_for_testing = {}; }};
+    std::future<void> unpin;
+    counters->after_lowering_for_testing = [&] {
+      // Observe the waiter inside create_plan(), but join only after build releases its permit.
+      unpin =
+        std::async(std::launch::async, [&] { execute_sql(unpinner, "CALL unpin_table('keys')"); });
+      auto const deadline = std::chrono::steady_clock::now() + 10s;
+      do {
+        waiting = runtime->admission_counts();
+      } while (!waiting.maintenance_waiters && unpin.wait_for(1ms) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < deadline);
+    };
+    stale.build();
+    REQUIRE(unpin.valid());
+    if (unpin.wait_for(10s) != std::future_status::ready) unpinner.Interrupt();
+    unpin.get();
+    CHECK(waiting.planners == 1);
+    CHECK(waiting.active_queries == 0);
+    CHECK(waiting.writers == 0);
+    CHECK(waiting.maintenance_waiters == 1);
+    CHECK_FALSE(waiting.maintenance_active);
+  }
+  REQUIRE_FALSE(pinned());
+  REQUIRE(scans.pin_registry_epoch() > pinned_epoch);
+  REQUIRE_THROWS_WITH(stale.run(), ContainsSubstring("pinned or unpinned"));
+  streaming_fragment fresh(*con.context, std::move(spec));
+  fresh.build();
+  fresh.run();
+  con.Commit();
+  CHECK(drain_values(fresh, 0) == std::vector<std::int32_t>{0, 1, 2, 3});
 }
 
 TEST_CASE_METHOD(fragment_fixture,
