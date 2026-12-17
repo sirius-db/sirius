@@ -35,8 +35,9 @@ enum class Comparison : sirius_comparison {
 /// bool is_scan = scan->kind() == sirius::PlanNodeKind::parquet_scan;
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
-  parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
-  filter       = SIRIUS_NODE_FILTER
+  parquet_scan           = SIRIUS_NODE_PARQUET_SCAN,
+  filter                 = SIRIUS_NODE_FILTER,
+  arrow_result_collector = SIRIUS_NODE_ARROW_RESULT_COLLECTOR
 };
 
 /** @brief A typed expression retaining its input scope and children.
@@ -230,6 +231,16 @@ class PlanNode {
     sirius_plan_node* result = nullptr;
     sirius_error* diagnostic = nullptr;
     const auto status        = sirius_plan_filter(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Add the terminal node required by prepare(). The collector retains this input.
+  [[nodiscard]] std::expected<PlanNode, Error> arrow_result_collector() const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_arrow_result_collector(handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
   }

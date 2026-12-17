@@ -1,5 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
-#include "c_api/host_arrow_export.hpp"
+#include "output/host_arrow_export.hpp"
 
 #include "sirius/exception.hpp"
 
@@ -15,7 +15,7 @@
 #include <new>
 #include <vector>
 
-namespace sirius::c_api {
+namespace sirius::output {
 namespace {
 
 using host_buffer = std::unique_ptr<void, decltype(&std::free)>;
@@ -114,4 +114,4 @@ owned_arrow_array export_host_arrow(const cudf::table_view& table,
   return result;
 }
 
-}  // namespace sirius::c_api
+}  // namespace sirius::output

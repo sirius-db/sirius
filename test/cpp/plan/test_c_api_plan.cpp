@@ -340,6 +340,32 @@ TEST_CASE("C plan construction owns schemas and paths without opening sources", 
   CHECK(std::string(observed.name, observed.name_size) == "id");
 }
 
+TEST_CASE("C Arrow result collectors retain their input and must be terminal", "[public_plan]")
+{
+  auto fields           = schema();
+  auto input            = scan(fields.get());
+  const auto* input_ref = input.get();
+  sirius_plan_node* raw = nullptr;
+  REQUIRE(sirius_plan_arrow_result_collector(input.get(), &raw, nullptr) == SIRIUS_SUCCESS);
+  node_handle collector(raw, sirius_plan_node_release);
+  input.reset();
+
+  CHECK(sirius_plan_node_get_kind(collector.get()) == SIRIUS_NODE_ARROW_RESULT_COLLECTOR);
+  CHECK(sirius_plan_node_schema(collector.get()) == fields.get());
+  CHECK(sirius_plan_node_input(collector.get()) == input_ref);
+  auto query = plan(collector.get());
+  CHECK(std::string_view(sirius_plan_describe(query.get())).starts_with("ArrowResultCollector\n"));
+
+  sirius_plan_node* invalid = nullptr;
+  CHECK(sirius_plan_arrow_result_collector(collector.get(), &invalid, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(invalid == nullptr);
+  auto predicate = truth();
+  CHECK(sirius_plan_filter(collector.get(), predicate.get(), &invalid, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(invalid == nullptr);
+}
+
 TEST_CASE("Plan descriptions escape literal path bytes", "[public_plan]")
 {
   auto fields            = schema();

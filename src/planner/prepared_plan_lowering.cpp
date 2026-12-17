@@ -4,6 +4,7 @@
 #include "expression/ast/utils.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "planner/prepared_plan.hpp"
+#include "sirius/exception.hpp"
 #include "transparent/read_view_registry.hpp"
 
 #include <variant>
@@ -43,25 +44,47 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
                    filter,
                    lower_node(
                      *filter.input, options, runtime, read_views, provenance, next_scan_id));
+               },
+               [](const prepared_arrow_result_collector&)
+                 -> duckdb::unique_ptr<op::sirius_physical_operator> {
+                 throw internal_exception("Arrow result collector must be the prepared root");
                }},
     node.binding);
 }
 
-}  // namespace
-
-duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_plan(const prepared_node& root,
-                                                                     const operator_params& options,
-                                                                     duckdb::SiriusContext& runtime)
+duckdb::unique_ptr<op::sirius_physical_arrow_result_collector> lower_arrow_result_collector(
+  const prepared_arrow_result_collector& collector,
+  const operator_params& options,
+  duckdb::SiriusContext& runtime,
+  std::shared_ptr<output::arrow_result_state> result,
+  op::arrow_batch_observer observe,
+  output::host_buffer_allocator allocate)
 {
   auto provenance                  = standalone_scan_contract_provenance();
   provenance.host_export_available = false;
   uint64_t next_scan_id            = 0;
-  return lower_node(root,
-                    options,
-                    runtime,
-                    std::make_shared<transparent::read_view_registry>(),
-                    provenance,
-                    next_scan_id);
+  const auto read_views            = std::make_shared<transparent::read_view_registry>();
+  auto input = lower_node(*collector.input, options, runtime, read_views, provenance, next_scan_id);
+  return duckdb::make_uniq<op::sirius_physical_arrow_result_collector>(
+    std::move(input), std::move(result), std::move(observe), std::move(allocate));
+}
+
+}  // namespace
+
+duckdb::unique_ptr<op::sirius_physical_arrow_result_collector> lower_prepared_plan(
+  const prepared_node& root,
+  const operator_params& options,
+  duckdb::SiriusContext& runtime,
+  std::shared_ptr<output::arrow_result_state> result,
+  op::arrow_batch_observer observe,
+  output::host_buffer_allocator allocate)
+{
+  const auto* collector = std::get_if<prepared_arrow_result_collector>(&root.binding);
+  if (!collector) {
+    throw internal_exception("Prepared plan root is missing an Arrow result collector");
+  }
+  return lower_arrow_result_collector(
+    *collector, options, runtime, std::move(result), std::move(observe), std::move(allocate));
 }
 
 }  // namespace sirius::planner

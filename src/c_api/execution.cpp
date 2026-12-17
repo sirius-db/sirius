@@ -3,22 +3,16 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/execution_internal.hpp"
 #include "c_api/prepare_internal.hpp"
-#include "data/data_batch_utils.hpp"
-#include "pipeline/sirius_meta_pipeline.hpp"
-#include "pipeline/sirius_pipeline.hpp"
+#include "op/sirius_physical_arrow_result_collector.hpp"
+#include "output/arrow_result_state.hpp"
 #include "planner/prepared_plan_lowering.hpp"
-#include "sirius/exception.hpp"
 #include "sirius_engine.hpp"
 
 #include <duckdb/common/exception.hpp>
 
-#include <atomic>
 #include <cerrno>
-#include <condition_variable>
 #include <exception>
-#include <list>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -27,87 +21,8 @@
 namespace sirius::c_api {
 namespace {
 
-using execution_outcome =
-  std::variant<std::monostate, transparent::failure_cause, std::exception_ptr>;
-
-struct materialized_result {
-  using batches_type = std::list<owned_arrow_array>;
-
-  std::mutex mutex;
-  std::condition_variable ready;
-  batches_type batches;
-  bool accepting = true;
-  std::optional<execution_outcome> outcome;
-  std::atomic<uint64_t> rows{0};
-  std::atomic<uint64_t> batch_count{0};
-
-  class export_permit {
-   public:
-    explicit export_permit(std::unique_lock<std::mutex> lock, materialized_result& result)
-      : lock_(std::move(lock)), result_(result)
-    {
-      lock_.unlock();
-    }
-    export_permit(export_permit&&) noexcept   = default;
-    export_permit& operator=(export_permit&&) = delete;
-
-    void publish(owned_arrow_array batch)
-    {
-      // Allocate the queue node before taking the lock. Splicing cannot allocate.
-      batches_type ready_batch;
-      ready_batch.push_back(std::move(batch));
-      lock_.lock();
-      if (result_.accepting) result_.batches.splice(result_.batches.end(), ready_batch);
-      lock_.unlock();
-    }
-
-    // A host allocation failure matters only while the stream still accepts output.
-    [[nodiscard]] bool failure_is_observable()
-    {
-      lock_.lock();
-      const bool observable = result_.accepting;
-      lock_.unlock();
-      return observable;
-    }
-
-   private:
-    std::unique_lock<std::mutex> lock_;
-    materialized_result& result_;
-  };
-
-  [[nodiscard]] std::optional<export_permit> try_export(std::stop_token stop)
-  {
-    std::unique_lock lock(mutex);
-    if (!accepting) return std::nullopt;
-    if (stop.stop_requested()) {
-      // An attached stream must never see a successful result with a skipped batch.
-      lock.unlock();
-      throw duckdb::InterruptException();
-    }
-    return export_permit(std::move(lock), *this);
-  }
-
-  void close_reader() noexcept
-  {
-    batches_type unread;
-    {
-      std::lock_guard lock(mutex);
-      accepting = false;
-      unread.swap(batches);
-    }
-  }
-
-  void finish(execution_outcome terminal) noexcept
-  {
-    batches_type abandoned;
-    {
-      std::lock_guard lock(mutex);
-      if (!std::holds_alternative<std::monostate>(terminal)) abandoned.swap(batches);
-      outcome.emplace(std::move(terminal));
-    }
-    ready.notify_all();
-  }
-};
+using output::arrow_execution_outcome;
+using output::arrow_result_state;
 
 struct exported_schema {
   explicit exported_schema(const sirius_schema& schema) : fields(schema.fields.size())
@@ -134,78 +49,6 @@ struct exported_schema {
   std::vector<ArrowSchema*> children;
 };
 
-class host_arrow_sink final : public op::sirius_physical_operator {
- public:
-  host_arrow_sink(duckdb::unique_ptr<op::sirius_physical_operator> input,
-                  std::shared_ptr<materialized_result> result,
-                  batch_observer observe,
-                  host_buffer_allocator allocate)
-    : sirius_physical_operator(op::SiriusPhysicalOperatorType::HOST_ARROW_SINK,
-                               input->types,
-                               input->estimated_cardinality),
-      result_(std::move(result)),
-      observe_(std::move(observe)),
-      allocate_(std::move(allocate))
-  {
-    children.push_back(std::move(input));
-  }
-
-  void set_stop_token(std::stop_token stop) noexcept { stop_ = std::move(stop); }
-
-  bool is_sink() const override { return true; }
-  OrderPreservationType output_order_preservation() const override
-  {
-    return OrderPreservationType::NO_ORDER;
-  }
-
-  void build_pipelines(pipeline::sirius_pipeline& current,
-                       pipeline::sirius_meta_pipeline& meta_pipeline) override
-  {
-    meta_pipeline.get_state().add_pipeline_operator(current, *this);
-    meta_pipeline.create_child_meta_pipeline(current, *this).build(*children.front());
-  }
-
-  std::unique_ptr<op::operator_data> execute(const op::operator_data& data,
-                                             ::cuda::stream_ref) override
-  {
-    const auto& input = dynamic_cast<const op::pipelineable_operator_data&>(data);
-    return input.forward_with_read_only_locks(input.get_position());
-  }
-
-  void sink(const op::operator_data& data, ::cuda::stream_ref stream) override
-  {
-    const auto& input = dynamic_cast<const op::pipelineable_operator_data&>(data);
-    uint64_t rows     = 0;
-    uint64_t batches  = 0;
-    for (const auto& batch : input.get_read_only_batches()) {
-      const auto* data = batch.get_data();
-      if (!data) throw internal_exception("Host Arrow output batch has no data representation");
-      const auto& gpu  = data->cast<cucascade::gpu_table_representation>();
-      const auto table = gpu.get_table_view();
-      if (observe_) observe_(batch, stream, stop_);
-      if (table.num_rows() == 0) continue;
-      rows += table.num_rows();
-      ++batches;
-      if (auto permit = result_->try_export(stop_)) {
-        gpu.wait_for_writer(stream);
-        try {
-          permit->publish(export_host_arrow(table, stream, allocate_));
-        } catch (const std::bad_alloc&) {
-          if (permit->failure_is_observable()) throw;
-        }
-      }
-    }
-    result_->rows.fetch_add(rows, std::memory_order_relaxed);
-    result_->batch_count.fetch_add(batches, std::memory_order_relaxed);
-  }
-
- private:
-  std::shared_ptr<materialized_result> result_;
-  batch_observer observe_;
-  host_buffer_allocator allocate_;
-  std::stop_token stop_;
-};
-
 sirius_status execution_status(transparent::late_failure_cause cause)
 {
   using enum transparent::late_failure_cause;
@@ -220,7 +63,7 @@ sirius_status execution_status(transparent::late_failure_cause cause)
   }
 }
 
-sirius_status result_status(const execution_outcome& outcome, sirius_error** error)
+sirius_status result_status(const arrow_execution_outcome& outcome, sirius_error** error)
 {
   if (const auto* exception = std::get_if<std::exception_ptr>(&outcome)) {
     try {
@@ -237,7 +80,7 @@ sirius_status result_status(const execution_outcome& outcome, sirius_error** err
 
 struct stream_state {
   std::shared_ptr<duckdb::SiriusContext> runtime;
-  std::shared_ptr<materialized_result> result;
+  std::shared_ptr<arrow_result_state> result;
   plan::owner<sirius_schema> schema;
   sirius_error* error = nullptr;
 
@@ -323,17 +166,18 @@ void release_stream(ArrowArrayStream* stream) noexcept
 
 struct sirius_execution {
   std::shared_ptr<duckdb::SiriusContext> runtime;
-  std::shared_ptr<sirius::c_api::materialized_result> result;
+  std::shared_ptr<sirius::output::arrow_result_state> result;
   // Destroyed first. Its destructor requests stop and joins before the worker's state is freed.
   std::jthread worker;
 };
 
-sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prepared,
-                                                     sirius_execution** out_execution,
-                                                     ArrowArrayStream* out_stream,
-                                                     sirius_error** error,
-                                                     batch_observer observe,
-                                                     host_buffer_allocator allocate) noexcept
+sirius_status sirius::c_api::start_observing_batches(
+  sirius_prepared_plan** prepared,
+  sirius_execution** out_execution,
+  ArrowArrayStream* out_stream,
+  sirius_error** error,
+  op::arrow_batch_observer observe,
+  output::host_buffer_allocator allocate) noexcept
 {
   using namespace sirius;
   using namespace sirius::c_api;
@@ -347,25 +191,28 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
     std::unique_ptr<sirius_prepared_plan> plan(std::exchange(*prepared, nullptr));
     auto options =
       std::make_shared<const operator_params>(plan->engine->get_config().get_operator_params());
-    auto lowered = planner::lower_prepared_plan(*plan->root, *options, *plan->engine);
 
     auto execution               = std::make_unique<sirius_execution>();
     execution->runtime           = plan->engine;
-    execution->result            = std::make_shared<materialized_result>();
+    execution->result            = std::make_shared<arrow_result_state>();
     execution->result->accepting = out_stream != nullptr;
+    auto graph                   = planner::lower_prepared_plan(*plan->root,
+                                              *options,
+                                              *plan->engine,
+                                              execution->result,
+                                              std::move(observe),
+                                              std::move(allocate));
     std::unique_ptr<stream_state> reader;
     if (out_stream) {
       reader = std::make_unique<stream_state>(
         plan->engine, execution->result, plan::acquire(plan->plan->root->schema.get()));
     }
-    auto graph = duckdb::make_uniq<host_arrow_sink>(
-      std::move(lowered), execution->result, std::move(observe), std::move(allocate));
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
                                            .fuse_merges      = false};
     execution->worker =
       std::jthread([state = execution.get(), graph = std::move(graph), inputs = std::move(inputs)](
                      std::stop_token stop) mutable {
-        execution_outcome outcome;
+        arrow_execution_outcome outcome;
         try {
           auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*state->runtime, [stop] {
                           return stop.stop_requested();

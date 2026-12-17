@@ -142,21 +142,21 @@ process-wide settings.
 
 Construct plans without a context, a GPU, or any file or network access. The initial subset
 supports Boolean and Int64 fields, a Parquet scan of a local file or an S3 object with an
-explicit schema, typed column references and literals, comparisons, and filters. Each factory
-returns a complete immutable object or an error. Schema names and column types are checked
-during construction. Field names are case-sensitive. Preparation checks engine
-support. The scan verifies each file's schema at open. An opt-in mode also
-verifies it during preparation.
+explicit schema, typed column references and literals, comparisons, filters, and an Arrow result
+collector. Each factory returns a complete immutable object or an error. Schema names and column
+types are checked during construction. Field names are case-sensitive. Preparation checks engine
+support. The scan verifies each file's schema at open. An opt-in mode also verifies it during
+preparation.
 
 ```text
-ParquetScan(schema, location) → Filter(predicate) → Plan
+ParquetScan(schema, location) → Filter(predicate) → ArrowResultCollector → Plan
 predicate = comparison(column, literal)
 ```
 
 Use sirius_schema_create(), sirius_plan_scan_parquet(), sirius_expression_column(),
 sirius_expression_literal_int64(), sirius_expression_compare(), sirius_plan_filter(),
-and sirius_plan_from_root() to build a scan with an integer predicate. See the
-[complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
+sirius_plan_arrow_result_collector(), and sirius_plan_from_root() to build an executable plan. See
+the [complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
 for error handling and ownership cleanup.
 
 Use sirius_plan_from_substrait() to construct the same owned plan handle from
@@ -213,6 +213,8 @@ construction operations return SIRIUS_INVALID_ARGUMENT.
 
 sirius_context_prepare() checks that a context can run a plan and binds it, using
 bindings from sirius_bindings_local(). The local runtime selects GPUs when execution starts.
+The plan root must be an explicit Arrow result collector. To prepare an imported Substrait plan,
+pass its root to sirius_plan_arrow_result_collector() and create a new plan from that collector.
 Preparation opens no files unless sirius_context_prepare_with() asks for an early source check.
 `<sirius-c/plan/prepare.h>` documents each function.
 

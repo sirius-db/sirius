@@ -100,9 +100,9 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
 
 /** Check that the engine can run a plan and bind its resources.
  *
- * Preparation currently supports a Parquet scan of a local file with optional filters; S3
- * sources are unsupported. It resolves relative scan paths against the working directory
- * and binds filter predicates to engine expressions. A filter predicate that expands to
+ * The plan root must be an explicit Arrow result collector. Its input can be a local
+ * Parquet scan with optional filters. Preparation resolves relative scan paths against the working
+ * directory and binds filter predicates to engine expressions. A filter predicate that expands to
  * more than 100,000 expression nodes after duplicating shared operands is unsupported.
  * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
@@ -117,7 +117,8 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
  * handle. On success, release *out_prepared with sirius_prepared_plan_destroy(). Failures
  * return:
  * - SIRIUS_INVALID_ARGUMENT if a required argument is NULL;
- * - SIRIUS_UNSUPPORTED if the plan has a node, source or expression this engine cannot run;
+ * - SIRIUS_UNSUPPORTED if the plan lacks an Arrow result collector at the root or has a node,
+ *   source or expression this engine cannot run;
  * - SIRIUS_BINDING_MISMATCH if a resource cannot be bound;
  * - SIRIUS_SOURCE_MISMATCH if a checked file cannot be read or does not match the plan;
  * - SIRIUS_ALLOCATION_FAILURE if memory runs out;

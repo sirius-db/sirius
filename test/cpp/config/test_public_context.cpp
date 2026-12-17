@@ -185,7 +185,16 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     REQUIRE(predicate);
     auto filter = scan->filter(*predicate);
     REQUIRE(filter);
-    auto plan = sirius::Plan::from_root(*filter);
+    auto incomplete = sirius::Plan::from_root(*filter);
+    REQUIRE(incomplete);
+    auto missing_terminal = (*context)->prepare(*incomplete, sirius::Bindings::local());
+    REQUIRE_FALSE(missing_terminal);
+    CHECK(missing_terminal.error().code == sirius::ErrorCode::unsupported);
+    CHECK(missing_terminal.error().message.find("Arrow result collector") != std::string::npos);
+
+    auto collector = filter->arrow_result_collector();
+    REQUIRE(collector);
+    auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
 
     auto first  = (*context)->prepare(*plan, sirius::Bindings::local());
@@ -211,7 +220,10 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     std::thread([owned = std::move(prepared)] {}).join();
     return plan;
   }();
-  CHECK(retained.root().kind() == sirius::PlanNodeKind::filter);
+  CHECK(retained.root().kind() == sirius::PlanNodeKind::arrow_result_collector);
+  const auto child = retained.root().input();
+  REQUIRE(child);
+  CHECK(child->kind() == sirius::PlanNodeKind::filter);
   check_default_allocators();
   CHECK(sirius::Context::create(*config));
   check_default_allocators();
@@ -247,7 +259,9 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
     REQUIRE(schema);
     auto scan = sirius::PlanNode::scan_parquet(path, *schema);
     REQUIRE(scan);
-    auto plan = sirius::Plan::from_root(*scan);
+    auto collector = scan->arrow_result_collector();
+    REQUIRE(collector);
+    auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
     return *plan;
   };
@@ -311,7 +325,9 @@ TEST_CASE("public prepare bounds expanded filter expressions",
   const auto leaves = GENERATE(50'000u, 50'001u);
   auto filter       = scan->filter(expression(expression, leaves));
   REQUIRE(filter);
-  auto plan = sirius::Plan::from_root(*filter);
+  auto collector = filter->arrow_result_collector();
+  REQUIRE(collector);
+  auto plan = sirius::Plan::from_root(*collector);
   REQUIRE(plan);
   auto description = plan->describe();
   REQUIRE(description);
@@ -391,7 +407,9 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
       REQUIRE(nested);
       scan = std::move(nested);
     }
-    auto plan = sirius::Plan::from_root(*scan);
+    auto collector = scan->arrow_result_collector();
+    REQUIRE(collector);
+    auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
     auto prepared = plan->prepare(**context, sirius::Bindings::local());
     REQUIRE(prepared);
@@ -564,7 +582,9 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     REQUIRE(no_rows);
     auto filter = input->filter(*no_rows);
     REQUIRE(filter);
-    auto plan = sirius::Plan::from_root(*filter);
+    auto collector = filter->arrow_result_collector();
+    REQUIRE(collector);
+    auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
     auto prepared = plan->prepare(**context, sirius::Bindings::local());
     REQUIRE(prepared);
@@ -625,7 +645,9 @@ TEST_CASE("public host Arrow output preserves values and nulls",
   REQUIRE(schema);
   auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
   REQUIRE(scan);
-  auto plan = sirius::Plan::from_root(*scan);
+  auto collector = scan->arrow_result_collector();
+  REQUIRE(collector);
+  auto plan = sirius::Plan::from_root(*collector);
   REQUIRE(plan);
   auto prepared = plan->prepare(**context, sirius::Bindings::local());
   REQUIRE(prepared);
@@ -693,7 +715,9 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
   REQUIRE(schema);
   auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
   REQUIRE(scan);
-  auto plan = sirius::Plan::from_root(*scan);
+  auto collector = scan->arrow_result_collector();
+  REQUIRE(collector);
+  auto plan = sirius::Plan::from_root(*collector);
   REQUIRE(plan);
 
   sirius::test::scoped_recording_log_sink logs("info");
