@@ -124,7 +124,7 @@ void io_roundtrip(char const* label,
     file.seekg(4);
     char version = 0;
     file.read(&version, 1);
-    expect(version == 17, "file version is independent of codec and nvCOMP build");
+    expect(version == 18, "file version is independent of codec and nvCOMP build");
   }
 
   // Metadata survives.
@@ -302,9 +302,9 @@ void test_nested_metadata_rle_scale()
                "bitpack.chunk_count.values -> rle -> runs, values\n");
 }
 
-// 1c. A re-read table has no Bitpack word offsets; keep_bitpack_word_offsets recomputes the
-//     encoder's for a rep owning its metadata, skips one whose chunk_count is tail-routed, and
-//     the decode reads them correctly.
+// 1c. A re-read table keeps the encoder's Bitpack word offsets. Without them,
+//     keep_bitpack_word_offsets recomputes the encoder's for a rep owning its metadata, skips one
+//     whose chunk_count is tail-routed, and the decode reads them correctly.
 void test_keep_bitpack_word_offsets()
 {
   ::cuda::stream_ref stream = cudf::get_default_stream();
@@ -316,7 +316,7 @@ void test_keep_bitpack_word_offsets()
     expect(node != nodes.end(), "keep offsets: plan has no bitpack node");
     auto const* rep = dynamic_cast<simpatico::codegen_fused_representation const*>(node->rep.get());
     expect(rep != nullptr, "keep offsets: root is not a fused rep");
-    return &rep->word_offsets;
+    return const_cast<rmm::device_buffer*>(&rep->word_offsets);
   };
   auto t = make_int32_table(1, 300000, 5);
   for (bool routed : {false, true}) {
@@ -328,7 +328,9 @@ void test_keep_bitpack_word_offsets()
     std::string rerr;
     auto ct2 = memory_reread("keep offsets", ct, rerr);
     expect(rerr.empty(), ("keep offsets: read error: " + rerr).c_str());
-    expect(offsets_of(ct2)->size() == 0, "keep offsets: a re-read rep has offsets");
+    expect(offsets_of(ct2)->size() == offsets_of(ct)->size(),
+           "keep offsets: a re-read rep lost its offsets");
+    *offsets_of(ct2)      = rmm::device_buffer{0, stream, mr};
     auto const kept_bytes = simpatico::keep_bitpack_word_offsets(ct2, stream, mr);
     auto const* kept      = offsets_of(ct2);
     expect(kept_bytes.size() == 1 && kept_bytes[0] == kept->size(),
@@ -446,7 +448,8 @@ void test_dictionary_key_width_hint()
       values[i] = keys[(i * 5 + i / 7) % keys.size()];
     return make_strings_column(values, {}, stream);
   };
-  // 65536 distinct six-byte keys, one per row, give 65537 offsets: one past the reader's bound.
+  // 65536 distinct six-byte keys, one per row, give 65537 offsets: one past the bound the reader
+  // had when it read the keys back. The hint now travels in the header.
   std::vector<std::string> many_keys(65536);
   for (std::size_t i = 0; i < many_keys.size(); ++i) {
     auto const digits = std::to_string(i);
@@ -481,7 +484,7 @@ void test_dictionary_key_width_hint()
      make_strings_column(many_keys, {}, stream),
      identity_offsets_plan,
      6,
-     -1},
+     6},
   };
   auto hint_of = [](simpatico::compressed_table const& table) {
     auto const& nodes = table.columns.front().plan_tree->nodes;
@@ -797,7 +800,7 @@ void test_nvcomp_payload_compatibility()
       bool const matches     = format == (NVCOMP_VER_MAJOR >= 6 ? 6 : 5);
       bool const unavailable = cascaded && NVCOMP_VER_MAJOR >= 6;
       if (matches && !unavailable) continue;
-      std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 17};
+      std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 18};
       auto append = [&](std::uint64_t value, int bytes) {
         for (int i = 0; i < bytes; ++i)
           header.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
@@ -1297,7 +1300,7 @@ void test_oversized_leaf_rejected_before_allocation()
   auto const stream = cudf::get_default_stream();
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   for (auto const bytes : {std::uint64_t{1} << 31, std::uint64_t{1} << 32}) {
-    std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 17};
+    std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 18};
     auto append = [&](std::uint64_t value, int width) {
       for (int i = 0; i < width; ++i)
         header.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
