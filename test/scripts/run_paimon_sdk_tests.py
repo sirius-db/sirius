@@ -5,6 +5,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import xml.etree.ElementTree as ET
 
@@ -58,6 +59,16 @@ def check_structure(root, children):
             raise ValueError(f"unexpected Catch2 child in {node.tag}")
 
 
+def matches_group(tags, selector):
+    tokens = re.findall(r"\[[^\[\]]+\]", tags)
+    return (
+        "".join(tokens) == tags
+        and len(tokens) == len(set(tokens))
+        and selector in tokens
+        and not any(tag.startswith("[.") for tag in tokens)
+    )
+
+
 def read_discovery(discovery_path, selector, minimum, required):
     discovery = ET.parse(discovery_path).getroot()
     if discovery.tag != "MatchingTests":
@@ -74,7 +85,7 @@ def read_discovery(discovery_path, selector, minimum, required):
     if any(
         len(case.findall("Name")) != 1
         or len(case.findall("Tags")) != 1
-        or selector not in (case.findtext("Tags") or "")
+        or not matches_group(case.findtext("Tags") or "", selector)
         for case in cases
     ):
         raise ValueError(f"discovery returned a case outside {selector}")
@@ -111,7 +122,7 @@ def verify_execution(execution_path, selector, discovered):
         },
     )
     cases = execution.findall("TestCase")
-    if any(selector not in case.get("tags", "") for case in cases):
+    if any(not matches_group(case.get("tags", ""), selector) for case in cases):
         raise ValueError(f"execution returned a case outside {selector}")
     executed = unique_names([case.get("name") for case in cases])
     if executed != discovered:

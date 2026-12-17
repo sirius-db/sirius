@@ -20,7 +20,8 @@ set_target_properties(
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Stock SDK tests can run independently of the native planner.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND SIRIUS_ENABLE_PAIMON_SDK
    AND NOT TARGET Paimon::paimon_shared)
   find_package(Paimon CONFIG REQUIRED)
   target_link_libraries(sirius_unittest Paimon::paimon_shared)

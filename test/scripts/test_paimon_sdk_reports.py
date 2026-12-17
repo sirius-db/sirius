@@ -38,6 +38,15 @@ class PaimonSdkReportsTest(unittest.TestCase):
     def test_matching_pass(self):
         self.assertEqual(1, self.verify(required={"planner"}))
 
+    def test_bad_group_tokens(self):
+        for tags in ("[planner]junk", "[planner][planner]", "[.][planner]"):
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                self.verify(discovery=DISCOVERY.replace("[planner]", tags))
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                self.verify(
+                    execution=EXECUTION.replace('tags="[planner]"', f'tags="{tags}"')
+                )
+
     def test_required_case_cannot_be_replaced(self):
         with self.assertRaisesRegex(ValueError, "required Catch2 cases"):
             self.verify(required={"other reader"})
