@@ -86,32 +86,6 @@ the ordered field IDs, file and row-group identities, completed device work
 and consuming GPU scan tasks. Missing counters must remain unknown. Only
 explicit CPU delegation with no GPU work qualifies as the negative control.
 
-### Stock SDK controls on Linux
-
-The [Integration workflow](../../../../../.github/workflows/integration.yml)
-uses the repository Pixi lock and runs alongside Test on relevant pull requests,
-weekly and on manual dispatch. The build job compiles the pinned stock SDK and
-`sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`. The GPU job verifies the
-archive, revisions and fixtures, then lists and executes each selected group.
-Keep the build and test checkouts at the same commit.
-
-To rerun from the build checkout with the SDK libraries on the loader path,
-one free GPU and a fresh report directory, run the following command.
-
-```bash
-SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
-  build/release/test/cpp/sirius_unittest build/paimon-sdk-reports --stock-controls
-```
-
-This checks copied append rows and a known PK filtering discrepancy against
-the committed answers, plus the shared Arrow driver suite. Neither control
-qualifies a SQL GPU route. Omit `--stock-controls` on a checkout with the
-native planner to require the planning tests as well. The CI script chooses
-this mode from the source tree, independently of binary discovery. For a
-relocated build, set `SIRIUS_TEST_PROJECT_ROOT` and
-`SIRIUS_TEST_PAIMON_SDK_LIB_DIR` to the absolute checkout and SDK library
-directories on the test machine.
-
 ### SDK-to-Arrow reference replay
 
 The reference route checker has a CPU replay suite. It compiles the live C++ checker
