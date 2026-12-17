@@ -16,7 +16,7 @@
 
 #include "scan_manager/preparation.hpp"
 
-#include "duckdb/common/exception.hpp"
+#include "sirius/exception.hpp"
 
 namespace sirius::scan_manager {
 void preparation_gate::callback_use::activate_under_gate(
@@ -40,7 +40,7 @@ void preparation_gate::check_interrupted()
   if (interrupted && interrupted()) {
     closed = true;
     notify_under_lock();
-    throw duckdb::InterruptException();
+    throw query_interrupted();
   }
 }
 void preparation_failure::validate() const

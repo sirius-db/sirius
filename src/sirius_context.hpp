@@ -841,7 +841,7 @@ class SiriusContext : public ClientContextState {
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
-    using ActiveQuery::finish;
+    RetiredQuery finish() &&;
     using ActiveQuery::query_id;
     using ActiveQuery::report_failure;
     [[nodiscard]] bool non_rollbackable_state() const;
