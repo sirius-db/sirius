@@ -108,7 +108,7 @@ fn factory<T>(
 macro_rules! immutable_handle {
     ($(#[$attr:meta])* $name:ident, $raw:ty, $retain:path, $release:path) => {
         $(#[$attr])*
-        pub struct $name(NonNull<$raw>);
+        pub struct $name(pub(super) NonNull<$raw>);
 
         impl Clone for $name {
             fn clone(&self) -> Self {
@@ -215,6 +215,9 @@ impl ConfigBuilderHandle {
 }
 
 pub mod plan;
+
+#[cfg(all(feature = "execution", not(sirius_embedded_engine)))]
+pub mod execution;
 
 #[cfg(all(test, not(miri)))]
 mod tests {
