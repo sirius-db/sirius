@@ -17,9 +17,9 @@ from run_e2e import runtime_expectations, verify_build_revisions
 
 
 RUNNER = Path(__file__).with_name("run_e2e.py")
-XML = """<Catch2TestRun catch2-version="3.16.1" xml-format-version="3">
-<TestCase name="Paimon E2E append snapshot GPU"><OverallResult success="true" skips="0"/></TestCase>
-<TestCase name="Paimon E2E forced CPU rejects GPU qualification"><OverallResult success="true" skips="0"/></TestCase>
+XML = """<Catch2TestRun catch2-version="3.16.1" xml-format-version="3" filters="[paimon_e2e]">
+<TestCase name="Paimon E2E append snapshot GPU" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="Paimon E2E forced CPU rejects GPU qualification" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>
 <OverallResults successes="8" failures="0" expectedFailures="0" skips="0"/>
 <OverallResultsCases successes="2" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -44,7 +44,14 @@ class E2ERunnerTests(unittest.TestCase):
         extra=(),
         env=None,
         selector="[paimon_e2e]",
-        discovery=None,
+        discovery=(
+            "<MatchingTests>"
+            "<TestCase><Name>Paimon E2E append snapshot GPU</Name>"
+            "<Tags>[.][isolated_context][paimon_e2e]</Tags></TestCase>"
+            "<TestCase><Name>Paimon E2E forced CPU rejects GPU qualification</Name>"
+            "<Tags>[.][isolated_context][paimon_e2e]</Tags></TestCase>"
+            "</MatchingTests>"
+        ),
         runner=RUNNER,
     ):
         self.binary.write_text(
@@ -133,10 +140,11 @@ class E2ERunnerTests(unittest.TestCase):
     def test_signed_cpu_always_discovers_and_never_credits_gpu(self):
         name = "Signed Paimon CPU scan delegates the bound snapshot"
         found = (
-            f"<MatchingTests><TestCase><Name>{name}</Name></TestCase></MatchingTests>"
+            f"<MatchingTests><TestCase><Name>{name}</Name>"
+            "<Tags>[.][isolated_context][paimon_signed_cpu]</Tags></TestCase></MatchingTests>"
         )
-        ran = f"""<Catch2TestRun xml-format-version="3">
-<TestCase name="{name}"><OverallResult success="true" skips="0"/></TestCase>
+        ran = f"""<Catch2TestRun xml-format-version="3" filters="[paimon_signed_cpu]">
+<TestCase name="{name}" tags="[.][isolated_context][paimon_signed_cpu]"><OverallResult success="true" skips="0"/></TestCase>
 <OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -218,11 +226,12 @@ class E2ERunnerTests(unittest.TestCase):
     def test_history_requires_named_discovery_and_execution(self):
         name = "Paimon E2E binds a retained historical snapshot"
         discovery = (
-            f"<MatchingTests><TestCase><Name>{name}</Name></TestCase></MatchingTests>"
+            f"<MatchingTests><TestCase><Name>{name}</Name>"
+            "<Tags>[.][isolated_context][paimon_e2e_history]</Tags></TestCase></MatchingTests>"
         )
         execution = (
-            '<Catch2TestRun xml-format-version="3">'
-            f'<TestCase name="{name}"><OverallResult success="true" skips="0"/></TestCase>'
+            '<Catch2TestRun xml-format-version="3" filters="[paimon_e2e_history]">'
+            f'<TestCase name="{name}" tags="[.][isolated_context][paimon_e2e_history]"><OverallResult success="true" skips="0"/></TestCase>'
             '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
             '<OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>'
             "</Catch2TestRun>"
@@ -230,6 +239,20 @@ class E2ERunnerTests(unittest.TestCase):
         for found, ran, expected, phase in (
             (discovery, execution, 0, None),
             ("<MatchingTests/>", execution, 1, "discovery"),
+            (
+                discovery.replace("[paimon_e2e_history]", "[paimon_e2e]"),
+                execution,
+                1,
+                "discovery",
+            ),
+            (
+                discovery.replace("</Tags>", "</Tags><Tags>[other]</Tags>"),
+                execution,
+                1,
+                "discovery",
+            ),
+            (discovery.replace("[.]", ""), execution, 1, "discovery"),
+            (discovery, execution.replace("[isolated_context]", ""), 1, "execution"),
             (
                 discovery.replace("</TestCase>", "<TestCase/></TestCase>"),
                 execution,
@@ -452,6 +475,7 @@ class E2ERunnerTests(unittest.TestCase):
         pin_file.write_text(json.dumps(pins))
         extra = ("--input-receipt", str(pin_file))
         report = self.invoke(extra=extra, env=env, expected=1)
+        self.assertEqual(len(report["discovery"]["cases"]), 2)
         self.assertIn("sql.log", report["error"])
         self.assertEqual(report["process"]["exit_status"], 0)
         (self.attempt / "report.json").unlink()
@@ -642,6 +666,13 @@ class E2ERunnerTests(unittest.TestCase):
     def test_wrong_duplicate_missing_or_skipped_case_cannot_pass(self):
         bad = [
             XML.replace("append snapshot GPU", "unrelated query"),
+            XML.replace('filters="[paimon_e2e]"', 'filters="[paimon_e2e_history]"'),
+            XML.replace('tags="[.][isolated_context][paimon_e2e]"', "", 1),
+            XML.replace(
+                "[isolated_context][paimon_e2e]",
+                "[isolated_context][paimon_e2e_history]",
+                1,
+            ),
             XML.replace(
                 "Paimon E2E forced CPU rejects GPU qualification",
                 "Paimon E2E append snapshot GPU",

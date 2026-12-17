@@ -30,6 +30,7 @@ CASES = {
     "Paimon E2E append snapshot GPU",
     "Paimon E2E forced CPU rejects GPU qualification",
 }
+SIGNED_CPU_SELECTOR = "[paimon_signed_cpu]"
 SIGNED_CPU_CASES = {"Signed Paimon CPU scan delegates the bound snapshot"}
 HISTORY_CASES = {"Paimon E2E binds a retained historical snapshot"}
 
@@ -343,7 +344,15 @@ def check_xml_structure(root, allowed, phase):
                 )
 
 
-def verify_discovery(raw, expected):
+def check_tags(tags, selector, phase):
+    # These opt-in tests must stay out of ordinary shards and run in isolation.
+    if not re.fullmatch(r"(?:\[[^\[\]]+\])+", tags) or not all(
+        tag in tags for tag in ("[.]", "[isolated_context]", selector)
+    ):
+        raise ValueError(f"Unexpected E2E {phase} tags for {selector}: {tags}")
+
+
+def verify_discovery(raw, expected, selector):
     root = ET.fromstring(raw)
     check_xml_structure(
         root,
@@ -359,6 +368,10 @@ def verify_discovery(raw, expected):
         fields = case.findall("Name")
         if len(fields) != 1 or not fields[0].text:
             raise ValueError("Expected one case name in E2E discovery")
+        tags = case.findall("Tags")
+        if len(tags) != 1:
+            raise ValueError("Expected one tag list in E2E discovery")
+        check_tags(tags[0].text or "", selector, "discovery")
         names.append(fields[0].text)
     if (
         root.tag != "MatchingTests"
@@ -369,10 +382,12 @@ def verify_discovery(raw, expected):
     return names
 
 
-def verify_xml(raw, expected=CASES):
+def verify_xml(raw, expected, selector):
     root = ET.fromstring(raw)
     if root.tag != "Catch2TestRun" or root.get("xml-format-version") != "3":
         raise ValueError("Expected Catch2 XML format 3")
+    if root.get("filters") != selector:
+        raise ValueError(f"Expected E2E execution filter {selector}")
     # These fixed cases have no sections. Without --success, the XML
     # reporter omits passing expressions, so any expression is unexpected.
     check_xml_structure(
@@ -389,6 +404,7 @@ def verify_xml(raw, expected=CASES):
     if len(names) != len(expected) or set(names) != expected:
         raise ValueError(f"Incomplete or unexpected E2E case execution: {names}")
     for case in cases:
+        check_tags(case.get("tags", ""), selector, "execution")
         results = case.findall("OverallResult")
         if len(results) != 1 or results[0].attrib != {"success": "true", "skips": "0"}:
             raise ValueError("E2E case failed, skipped or lacks a complete result")
@@ -605,7 +621,7 @@ def main(argv=None):
     signed_cpu = args.group == "signed-cpu"
     if signed_cpu:
         selector, expected_cases, evidence_names = (
-            "[paimon_signed_cpu]",
+            SIGNED_CPU_SELECTOR,
             SIGNED_CPU_CASES,
             (),
         )
@@ -684,7 +700,7 @@ def main(argv=None):
             raise ValueError("Test binary SHA256 mismatch")
         if require_identity:
             expected_images = runtime_expectations(report["inputs"], binary)
-        if args.discover or signed_cpu:
+        if args.discover or signed_cpu or args.input_receipt is not None:
             discovery = directory / "discovery"
             discovery.mkdir()
             xml = discovery / "tests.xml"
@@ -714,7 +730,9 @@ def main(argv=None):
             with regular_reader(xml) as stream:
                 raw_xml = stream.read()
             discovery_report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
-            discovery_report["cases"] = verify_discovery(raw_xml, expected_cases)
+            discovery_report["cases"] = verify_discovery(
+                raw_xml, expected_cases, selector
+            )
         command = [
             str(binary),
             selector,
@@ -733,7 +751,7 @@ def main(argv=None):
             raise ValueError("Test binary changed during execution")
         with regular_reader(directory / "tests.xml") as stream:
             raw_xml = stream.read()
-        report["cases"] = verify_xml(raw_xml, expected_cases)
+        report["cases"] = verify_xml(raw_xml, expected_cases, selector)
         if (
             signed_cpu
             and signed_inputs(args.provider_sha256) != report["signed_inputs"]

@@ -134,7 +134,14 @@ SIRIUS_DISABLE=1 pixi run --locked python3 "$corpus/run_e2e.py" \
   --output build/paimon-signed-cpu
 ```
 
-Discovery is mandatory. The launcher pins the writer manifest independently of
+The existing Test workflow checks the reader recipe against the built DuckDB CLI
+and verifies this hidden case in the host's Catch2 XML on the default Linux x64
+builder. This checks registration only. Executing the signed test still requires
+the installed extension above.
+
+Discovery is mandatory for the signed control and all runs with an input
+receipt. The launcher checks the selected group, hidden and isolation tags,
+case names and execution filter. The launcher pins the writer manifest independently of
 the selected warehouse. Update that digest only after reviewing a regenerated
 corpus. The test loads by name with signature verification on,
 checks the physical scan and callback module, and verifies that the result
@@ -148,7 +155,8 @@ forced-CPU rejection, GPU reference, historical GPU case and direct decode
 
 ### SDK-to-Arrow reference and forced-CPU pair
 
-These Catch2 cases depend on the [binding and execution integration](https://github.com/sirius-db/sirius/issues/2212).
+This historical control cannot qualify [direct Parquet execution](https://github.com/sirius-db/sirius/issues/2213).
+It requires a build with the older [binding and execution integration](https://github.com/sirius-db/sirius/issues/2212).
 The positive and historical cases require an installed execution path that emits
 the SDK reader, Arrow import, EOF and cleanup records. Enabling SDK compilation
 alone cannot supply those records. The launcher reports the reference result
