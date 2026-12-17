@@ -39,7 +39,14 @@ class PaimonSdkReportsTest(unittest.TestCase):
         self.assertEqual(1, self.verify(required={"planner"}))
 
     def test_bad_group_tokens(self):
-        for tags in ("[planner]junk", "[planner][planner]", "[.][planner]"):
+        for tags in (
+            "[planner]junk",
+            "[planner][planner]",
+            "[.][planner]",
+            "[planner][PLANNER]",
+            "[planner][ ]",
+            "[planner][!benchmark]",
+        ):
             with self.subTest(tags=tags), self.assertRaises(ValueError):
                 self.verify(discovery=DISCOVERY.replace("[planner]", tags))
             with self.subTest(tags=tags), self.assertRaises(ValueError):

@@ -63,9 +63,9 @@ def matches_group(tags, selector):
     tokens = re.findall(r"\[[^\[\]]+\]", tags)
     return (
         "".join(tokens) == tags
-        and len(tokens) == len(set(tokens))
+        and len(tokens) == len({token.casefold() for token in tokens})
         and selector in tokens
-        and not any(tag.startswith("[.") for tag in tokens)
+        and all(tag[1].isalnum() for tag in tokens)
     )
 
 
