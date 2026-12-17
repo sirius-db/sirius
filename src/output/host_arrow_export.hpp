@@ -13,7 +13,7 @@ namespace cudf {
 class table_view;
 }
 
-namespace sirius::c_api {
+namespace sirius::output {
 
 struct release_arrow_array {
   void operator()(ArrowArray* array) const noexcept
@@ -31,4 +31,4 @@ owned_arrow_array export_host_arrow(const cudf::table_view& table,
                                     ::cuda::stream_ref stream,
                                     const host_buffer_allocator& allocate);
 
-}  // namespace sirius::c_api
+}  // namespace sirius::output

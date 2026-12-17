@@ -67,6 +67,7 @@ const _: () = {
 pub type sirius_plan_node_kind = u32;
 pub const SIRIUS_NODE_PARQUET_SCAN: _bindgen_ty_3 = 1;
 pub const SIRIUS_NODE_FILTER: _bindgen_ty_3 = 2;
+pub const SIRIUS_NODE_ARROW_RESULT_COLLECTOR: _bindgen_ty_3 = 3;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
@@ -313,6 +314,15 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Create the terminal node for local Arrow results, preserving the input schema.
+ Prepare requires this node at the root. input must be a nonterminal node.
+ The collector retains its input. Passing NULL for out_stream at start collects
+ the execution report without exporting Arrow batches.*/
+    pub fn sirius_plan_arrow_result_collector(
+        input: *const sirius_plan_node,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Return the expression result type; zero for NULL.
  ```c
  sirius_data_type type = sirius_expression_type(predicate);
@@ -332,8 +342,8 @@ unsafe extern "C" {
     pub fn sirius_plan_node_get_kind(
         node: *const sirius_plan_node,
     ) -> sirius_plan_node_kind;
-    /** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
- owned by node. Retain it before releasing node if it is needed independently.
+    /** Borrow the input of a filter or Arrow result collector; NULL for a scan or NULL node. The
+ returned node is owned by node. Retain it before releasing node if it is needed independently.
  ```c
  sirius_plan_node *input = sirius_plan_node_input(filtered);
  ```*/

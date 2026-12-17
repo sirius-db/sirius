@@ -105,8 +105,11 @@ auto make_c_scan_plan(std::string_view path, bool filter_rows = false)
     REQUIRE(sirius_plan_filter(input, predicate, &filter, nullptr) == SIRIUS_SUCCESS);
     root.reset(filter);
   }
+  sirius_plan_node* terminal = nullptr;
+  REQUIRE(sirius_plan_arrow_result_collector(root.get(), &terminal, nullptr) == SIRIUS_SUCCESS);
+  auto collector    = own<sirius_plan_node_release>(terminal);
   sirius_plan* plan = nullptr;
-  REQUIRE(sirius_plan_from_root(root.get(), &plan, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_plan_from_root(collector.get(), &plan, nullptr) == SIRIUS_SUCCESS);
   return own<sirius_plan_release>(plan);
 }
 
@@ -162,8 +165,11 @@ TEST_CASE("public prepare rejects a filter expression outside the engine AST ran
   sirius_plan_node* filter_handle = nullptr;
   REQUIRE(sirius_plan_filter(scan.get(), &predicate, &filter_handle, nullptr) == SIRIUS_SUCCESS);
   const plan::owner<sirius_plan_node> filter(filter_handle);
+  sirius_plan_node* terminal = nullptr;
+  REQUIRE(sirius_plan_arrow_result_collector(filter.get(), &terminal, nullptr) == SIRIUS_SUCCESS);
+  auto collector           = own<sirius_plan_node_release>(terminal);
   sirius_plan* plan_handle = nullptr;
-  REQUIRE(sirius_plan_from_root(filter.get(), &plan_handle, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_plan_from_root(collector.get(), &plan_handle, nullptr) == SIRIUS_SUCCESS);
   const plan::owner<sirius_plan> query(plan_handle);
 
   sirius_prepared_plan* prepared = nullptr;
@@ -191,10 +197,14 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
   REQUIRE(slot == prepared.get());
 
   // Simulate an operator-construction failure after argument validation.
-  auto description = std::get<sirius::planner::bound_parquet_scan>(prepared->root->binding);
+  using namespace sirius::planner;
+  const auto& original       = std::get<prepared_arrow_result_collector>(prepared->root->binding);
+  auto description           = std::get<bound_parquet_scan>(original.input->binding);
   description.output.front() = description.columns.size();
-  prepared->root             = std::make_unique<sirius::planner::prepared_node>(
-    sirius::planner::prepared_node{prepared->root->plan_node, std::move(description)});
+  auto input                 = std::make_unique<prepared_node>(
+    prepared_node{original.input->plan_node, std::move(description)});
+  prepared->root = std::make_unique<prepared_node>(
+    prepared_node{prepared->root->plan_node, prepared_arrow_result_collector{std::move(input)}});
 
   slot                        = prepared.release();
   sirius_execution* execution = nullptr;
@@ -766,7 +776,7 @@ TEST_CASE("host Arrow export preserves sliced column values and validity",
 
   auto slice = cudf::slice(column->view(), {1, 5}, stream).front();
   REQUIRE(slice.offset() == 1);
-  auto batch = sirius::c_api::export_host_arrow(cudf::table_view{{slice}}, stream, {});
+  auto batch = sirius::output::export_host_arrow(cudf::table_view{{slice}}, stream, {});
   REQUIRE(batch->n_children == 1);
   const auto& result = *batch->children[0];
   CHECK(result.offset == 0);

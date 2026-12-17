@@ -116,8 +116,8 @@ class Context {
    *         - ErrorCode::internal_error if the engine has failed and can no longer run
    *           plans, or on an unexpected failure.
    *
-   * Preparation currently supports a Parquet scan of a local file with optional filters; S3
-   * sources are unsupported. It resolves relative scan paths against the working directory,
+   * The plan root must be an explicit Arrow result collector over a local Parquet scan
+   * with optional filters. Preparation resolves relative scan paths against the working directory,
    * and never changes the plan, opens files, builds operators or admits a query. The same as
    * prepare_with() with PrepareOptions::defaults().
    *
