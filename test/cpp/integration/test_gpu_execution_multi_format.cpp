@@ -4168,6 +4168,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   auto const pinned   = GENERATE(false, true);
   // Optimizer call after which the table is replaced: 1 is the original bind, 2 the replan.
   auto const replaced_after = GENERATE(0u, 1u, 2u);
+  auto const shadowed       = GENERATE(false, true);
   sirius::test::scratch_dir scratch{"iceberg_table_replacement"};
   // Keep the snapshot ID and data file, but change the UUID and omit the deletes.
   auto const directory =
@@ -4180,7 +4181,18 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
       REQUIRE(yyjson_mut_set_str(yyjson_mut_obj_get(current, "manifest-list"), listing));
     });
 
-  CAPTURE(fallback, pinned, replaced_after);
+  CAPTURE(fallback, pinned, replaced_after, shadowed);
+  // This database macro accepts the bound UUID but drops it when forwarding the call.
+  if (shadowed) {
+    auto created = con->Query(
+      "CREATE MACRO iceberg_metadata(p, snapshot_from_id := NULL, expected_table_uuid := NULL) "
+      "AS TABLE SELECT * FROM system.main.iceberg_metadata(p, "
+      "snapshot_from_id := snapshot_from_id)");
+    REQUIRE_FALSE(created->HasError());
+  }
+  absl::Cleanup drop = [&] {
+    if (shadowed) con->Query("DROP MACRO TABLE iceberg_metadata");
+  };
   auto const scan  = pinned ? pinned_scan(scratch.path().string())
                             : "iceberg_scan(" + scratch.file_literal("") + ")";
   auto const query = "SELECT fruit, count FROM " + scan + " ORDER BY count";
@@ -4202,6 +4214,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   if (replaced_after == 2) check_missing_evidence(before, after);
   if (replaced_after == 0) {
     sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
+    CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
     REQUIRE_FALSE(result->HasError());
     CHECK(collect_rows(*result) == original_rows);
     return;
@@ -4215,6 +4228,11 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     CHECK(result->GetError().find(rebind_differs ? "selector_unproven" : "Table UUID mismatch") !=
           std::string::npos);
   }
+  // Only a fresh bind against the replacement should see all five rows.
+  expect_iceberg_rows(
+    query,
+    gpu_route::gpu,
+    {{"apple", "1"}, {"banana", "2"}, {"cherry", "3"}, {"date", "4"}, {"elderberry", "5"}});
 }
 
 TEST_CASE_METHOD(GPUExecutionIcebergFixture,
@@ -5504,29 +5522,78 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
   fs::remove(damaged);
 }
 
-TEST_CASE_METHOD(GPUExecutionIcebergFixture,
-                 "Iceberg declines a delete lookup without UUID verification",
-                 "[integration][iceberg][verdict][iceberg_table_replacement]")
+TEST_CASE_METHOD(GPUExecutionIcebergDVFixture,
+                 "Iceberg delete discovery ignores database macros",
+                 "[integration][iceberg][transparent][iceberg_macro_shadowing]")
 {
-  // Expose the older signature on both connections. A retry without the UUID would succeed.
-  auto created = con->Query(
-    "CREATE MACRO iceberg_metadata(p, snapshot_from_id := NULL) AS TABLE "
-    "SELECT * FROM system.iceberg_metadata(p, snapshot_from_id := snapshot_from_id)");
-  REQUIRE_FALSE(created->HasError());
-  absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE iceberg_metadata"); };
-  REQUIRE(delete_file_count(
-            v2_path, ", snapshot_from_id = " + std::to_string(current_snapshot_id(v2_path))) == 1);
+  auto const check_positions = [&](std::string const& path) {
+    expect_iceberg_rows("SELECT fruit, count FROM " + pinned_scan(path),
+                        gpu_route::gpu,
+                        {{"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}});
+  };
+  auto const check_regions = [&] {
+    // Only region A loses id 1. Moving that delete to B would keep the row count unchanged.
+    auto const path = equality_fixture("iceberg_v2_eq_partitioned");
+    expect_equality_rows("SELECT id, region, v FROM " + pinned_scan(path),
+                         {{"1", "B", "30"}, {"3", "A", "50"}, {"3", "B", "60"}},
+                         2);
+  };
 
-  auto const before = sirius::test::get_transparent_execution_stats(*con);
-  auto const query  = "SELECT fruit, count FROM " + pinned_scan(v2_path);
-  expect_iceberg_rows(
-    query, gpu_route::plan_fallback, {{"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}});
-  check_missing_evidence(before, sirius::test::get_transparent_execution_stats(*con));
-  sirius::test::scoped_sirius_setting no_fallback{*con, "enable_duckdb_fallback", false};
-  auto result = con->Query(query);
-  REQUIRE(result->HasError());
-  CHECK(result->GetError().find(
-          "Macro iceberg_metadata() does not support the supplied arguments") != std::string::npos);
+  SECTION("a two-argument iceberg_metadata macro still applies to user SQL")
+  {
+    auto const args = ", snapshot_from_id = " + std::to_string(current_snapshot_id(v2_path));
+    REQUIRE(delete_file_count(v2_path, args) == 1);
+    auto created = con->Query(
+      "CREATE MACRO iceberg_metadata(p, snapshot_from_id := NULL) AS TABLE "
+      "SELECT * FROM system.main.iceberg_metadata(p, snapshot_from_id := snapshot_from_id) "
+      "WHERE content = 'DATA'");
+    REQUIRE_FALSE(created->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE iceberg_metadata"); };
+    CHECK(delete_file_count(v2_path, args) == 0);
+    check_positions(v2_path);
+  }
+
+  SECTION("iceberg_manifests cannot move position deletes to another spec")
+  {
+    auto created = con->Query(
+      "CREATE MACRO iceberg_manifests(p, snapshot_from_id := NULL) AS TABLE "
+      "SELECT path, CASE WHEN content = 1 THEN 99 ELSE partition_spec_id END AS partition_spec_id "
+      "FROM system.main.iceberg_manifests(p, snapshot_from_id := snapshot_from_id)");
+    REQUIRE_FALSE(created->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE iceberg_manifests"); };
+    check_positions(v2_path);
+  }
+
+  SECTION("lower cannot disguise a Puffin deletion vector as Parquet")
+  {
+    REQUIRE_FALSE(con->Query("CREATE MACRO lower(s) AS 'parquet'")->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO lower"); };
+    check_positions(dv_path);
+  }
+
+  SECTION("read_avro cannot move an equality delete to another partition")
+  {
+    auto created = con->Query(R"(
+      CREATE MACRO read_avro(p) AS TABLE
+      SELECT * REPLACE (struct_update(data_file, "partition" :=
+        CASE WHEN data_file.content = 2 THEN {'region': 'B'} ELSE data_file."partition" END
+      ) AS data_file) FROM system.main.read_avro(p)
+    )");
+    REQUIRE_FALSE(created->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE read_avro"); };
+    check_regions();
+  }
+
+  SECTION("avro_metadata cannot turn a partition-scoped equality delete into a global one")
+  {
+    auto created = con->Query(
+      "CREATE MACRO avro_metadata(p) AS TABLE "
+      "SELECT key, CASE WHEN key = 'partition-spec' THEN '[]' ELSE value END AS value "
+      "FROM system.main.avro_metadata(p)");
+    REQUIRE_FALSE(created->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE avro_metadata"); };
+    check_regions();
+  }
 }
 
 TEST_CASE_METHOD(GPUExecutionIcebergFixture,

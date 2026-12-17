@@ -305,6 +305,10 @@ failures, and typed planning refusals retain their own outcomes.
 
 **Table identity on the delete lookup.** The same path or catalog name can point to another table with the same snapshot ID between binding the scan and looking up deletes. Sirius passes the bound table UUID as `expected_table_uuid` and the selected snapshot ID as `snapshot_from_id` to `iceberg_metadata()`. The Iceberg extension verifies the UUID against the metadata it uses to list the entries. A mismatch, an expired snapshot, or an extension that lacks [UUID verification](https://github.com/duckdb/duckdb-iceberg/pull/1729) causes Sirius to decline the GPU scan. The usual [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) applies.
 
+The internal connection can see database macros. Sirius qualifies metadata functions with
+`system.main.` so that a same-named macro cannot bypass the UUID check or change which deletes
+apply. User SQL follows DuckDB's usual name resolution.
+
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
 **Row lineage.** Iceberg V3 exposes `_row_id` and `_last_updated_sequence_number` as virtual columns
