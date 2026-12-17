@@ -36,16 +36,16 @@ struct fixture {
   int opened{};
   int stop_on{};
   bool pressure{};
-  auto open(std::size_t first = 0)
+  auto open(std::size_t first                         = 0,
+            std::shared_ptr<cucascade::io::ioctx> ctx = sirius::test::make_test_local_ioctx())
   {
-    auto ctx = sirius::test::make_test_local_ioctx();
     return prepare(
       split,
       first,
       42,
       limits,
       [&](group_size const& g) -> std::shared_ptr<void const> {
-        if (pressure) return {};
+        if (pressure || !lease.expired()) return {};
         auto token = std::make_shared<group_size>(g);
         lease      = token;
         return token;
@@ -224,6 +224,33 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
     REQUIRE(f.opened == 2);
   }
   REQUIRE(f.lease.expired());
+}
+
+TEST_CASE("Paimon append holds the next group until the previous output retires",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  f.write(2111);
+  f.limits.files = 1;
+  auto ctx       = sirius::test::make_test_local_ioctx();
+  rmm::cuda_stream stream;
+  auto read = [&](size_t first) {
+    return decode(f.open(first, ctx), stream, cudf::get_current_device_resource_ref(), {});
+  };
+  auto output = read(0);
+  REQUIRE(output->view().num_rows() == 5000);
+  try {
+    read(1);
+    FAIL("Second group bypassed the single live grant");
+  } catch (std::system_error const& e) {
+    REQUIRE(e.code() == std::errc::resource_unavailable_try_again);
+  }
+  REQUIRE(f.opened == 1);
+  output.reset();
+  REQUIRE(f.lease.expired());
+
+  REQUIRE(read(1)->view().num_rows() == 2111);
 }
 
 // Request cancellation from inside cuDF materialization, after decode's entry checks.
