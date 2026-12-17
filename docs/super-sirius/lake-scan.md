@@ -1,12 +1,11 @@
 # Lake Scan Request
 
-A lake scan request is a complete declaration of one scan handed to Sirius by a host that has
-already planned it: the files, their byte ranges, the declared columns and, for Iceberg, the
-delete files that apply to each data file. It tells Sirius exactly what to read, so that Sirius
-does not have to resolve the table again.
+A lake scan request is an engine-internal contract for a scan the host has already planned.
+It records the files, their byte ranges, the declared columns and, for Iceberg, the delete
+files that apply to each data file. Resolving the table again could select a different snapshot.
 
-The request is defined in `src/op/scan/lake/`. Nothing reads one yet: this page describes the
-value, how it is checked and what its checks report.
+The code in `src/op/scan/lake/` builds and validates requests without opening files.
+No reader consumes a request, and no SQL, FFI or public plan API accepts one.
 
 ## The request
 
@@ -32,7 +31,7 @@ Checks happen in two phases, and each refusal says in which one it arose.
 | Phase | Where | What |
 |---|---|---|
 | construction | `request_builder` | The request is well formed: bounds of the grammar, required fields, the schema, byte ranges, duplicates, delete references and the declared delete state. A refusal here is `invalid`. |
-| validation | `lake::validate`, `lake::validate_statement` | This build serves the request: versions, the profile, column types, delete kinds and the limits of one request and of one statement. A refusal here is `unsupported`. |
+| validation | `lake::validate`, `lake::validate_statement` | `validate` checks versions, profile, column types, missing-column policies, delete kinds and per-request limits. `validate_statement` checks only aggregate counts and bytes. A refusal here is `unsupported`. |
 
 A builder call that refuses its argument leaves the argument untouched and the builder usable.
 It copies accepted values, so that modifying the caller's arguments cannot change the built
@@ -40,9 +39,11 @@ request.
 The byte ranges of a file are sorted and adjacent ranges are merged; an empty list, an empty
 range, overlapping ranges and a range that ends beyond the declared size are refused.
 
-`lake::lake_capabilities` says what the build reads. Its defaults serve whole and ranged
-`parquet_files` only; the Iceberg profile and position deletes are off until their readers
-exist. Equality deletes and deletion vectors are always refused.
+With the default `lake::lake_capabilities`, `lake::validate` accepts only `parquet_files`
+requests for whole files or byte ranges. The Iceberg profile and position deletes require
+separate flags. A file with both byte ranges and position deletes also requires
+`ranged_position_deletes`. The validator rejects equality deletes and deletion vectors
+regardless of the flags.
 
 ## Three kinds of limit
 
