@@ -18,8 +18,8 @@ DISCOVERY = "<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags>
 ASSERTIONS = (
     '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
 )
-EXECUTION = f"""<Catch2TestRun>
-<TestCase name="planner" tags="[planner]"><OverallResult success="true" skips="0"/></TestCase>
+EXECUTION = f"""<Catch2TestRun filters="[planner]" xml-format-version="3">
+<TestCase name="planner" tags="[planner]"><Expression success="true"/><OverallResult success="true" skips="0"/></TestCase>
 {ASSERTIONS}
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -68,6 +68,24 @@ class PaimonSdkReportsTest(unittest.TestCase):
                             'success="true" skips="0"', bad_outcome
                         )
                     )
+
+    def test_conflicting_xml(self):
+        for bad in (
+            EXECUTION.replace('success="true"/>', 'success="false"/>'),
+            EXECUTION.replace("</TestCase>", '<TestCase name="foreign"/></TestCase>'),
+            EXECUTION.replace("</TestCase>", "<Section/></TestCase>"),
+            EXECUTION.replace('filters="[planner]"', 'filters="[other]"'),
+            EXECUTION.replace('successes="1"', 'successes="2"', 1),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(execution=bad)
+        for bad in (
+            DISCOVERY.replace("</Name>", "</Name><Name>incorrect</Name>"),
+            DISCOVERY.replace("</Tags>", "</Tags><Tags>[other]</Tags>"),
+            DISCOVERY.replace("</TestCase>", "<TestCase/></TestCase>"),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(discovery=bad)
 
     def test_missing_totals_and_truncated_output(self):
         with self.assertRaises(ValueError):
@@ -123,6 +141,10 @@ if mode == "arrow-short" and tag == "[arrow_driver]":
 if mode == "missing" and not listing:
     names = names[1:]
 doc = ET.Element("MatchingTests" if listing else "Catch2TestRun")
+if not listing:
+    assert "--success" in sys.argv
+    doc.set("xml-format-version", "3")
+    doc.set("filters", tag if mode != "wrong-filter" else "[other]")
 tags = "[other]" + tag + "[more]"
 if mode == "tag-wrong":
     tags = "[unrelated]"
@@ -139,6 +161,10 @@ for name in names:
         ET.SubElement(node, "Tags").text = tags
     else:
         node = ET.SubElement(doc, "TestCase", name=name, tags=tags)
+        if mode != "vacant" or name != names[0]:
+            ET.SubElement(node, "Expression", success="true")
+        if mode == "contradiction":
+            ET.SubElement(node, "Failure")
         ET.SubElement(node, "OverallResult", success="true", skips=str(int(mode=="skip")))
 if not listing:
     totals = dict(successes=str(len(names)), failures="0", expectedFailures="0", skips="0")
@@ -192,6 +218,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
         for mode in (
             "ok",
             "empty",
+            "vacant",
+            "wrong-filter",
+            "contradiction",
             "omit",
             "missing",
             "skip",

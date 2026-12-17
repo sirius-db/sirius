@@ -1,20 +1,12 @@
 #!/usr/bin/env bash
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
-# CPU build and GPU execution run in separate Test jobs using the same checkout.
+# CPU build and GPU execution run in separate Integration jobs using the same checkout.
 set -euo pipefail
-export PAIMON_REVISION=9520864cb8b222a671eda24cf6c56b48231d63e5
 phase=$1
-mkdir -p "$(dirname "$2")"
-REPORT_DIR=$(realpath -m "$2")
-mkdir "$REPORT_DIR"
-PAIMON_CI_ROOT=$(mktemp -d)
-trap 'rm -rf -- "$PAIMON_CI_ROOT"' EXIT
-bundle="$PWD/build/release/paimon-sdk-runtime.tar"
+bundle="$PAIMON_CI_ROOT/paimon-sdk-runtime.tar"
+: "${REPORT_DIR:?}" "${PAIMON_REVISION:?}"
 
 if [[ "$phase" == build ]]; then
-  export CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)
-  git rev-parse HEAD > "$REPORT_DIR/sirius-revision.txt"
-  "$CXX" --version > "$REPORT_DIR/compiler.txt"
   sdk_source="$PAIMON_CI_ROOT/source"
   sdk_build="$PAIMON_CI_ROOT/sdk-build"
   sdk_prefix="$PAIMON_CI_ROOT/install"
@@ -83,7 +75,7 @@ if [[ "$phase" == build ]]; then
 elif [[ "$phase" == test ]]; then
   runtime="$PAIMON_CI_ROOT/runtime"
   mkdir "$runtime"
-  export SIRIUS_TEST_PROJECT_ROOT="$PWD" SIRIUS_TEST_SINGLE_GPU=1
+  [[ "$RUNTIME_SHA" =~ ^[a-f0-9]{64}$ ]]
   printf '%s  %s\n' "$RUNTIME_SHA" "$bundle" | sha256sum --check -
   tar -xf "$bundle" -C "$runtime"
   sha256sum --check --quiet "$runtime/fixtures.sha256"
@@ -105,7 +97,14 @@ elif [[ "$phase" == test ]]; then
     /not found/ { missing = 1 }
     END { exit !found || missing }
   ' "$REPORT_DIR/sirius-loader.txt"
-  python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases" 2>&1 | tee "$REPORT_DIR/tests.log"
+  # The stock controls are independently buildable before the optional
+  # planner lands. Never infer the required groups from the binary listing.
+  args=()
+  if [[ ! -e cmake/sirius-paimon.cmake && ! -e src/op/scan/paimon/paimon_append_plan.cpp && ! -e test/cpp/scan/test_paimon_append_plan.cpp ]]; then
+    args+=(--stock-controls)
+  fi
+  python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases" "${args[@]}" \
+    2>&1 | tee "$REPORT_DIR/tests.log"
   (
     cd "$runtime"
     sha256sum --check runtime.sha256

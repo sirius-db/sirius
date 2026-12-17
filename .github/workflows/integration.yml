@@ -1,0 +1,206 @@
+name: Integration
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/integration.yml"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - "cmake/**"
+      - "cucascade"
+      - "duckdb"
+      - "pixi.toml"
+      - "pixi.lock"
+      - "sirius-duckdb/duckdb"
+      - "sirius-duckdb/extension-ci-tools"
+      - "substrait"
+      - "src/op/scan/arrow/**"
+      - "src/op/scan/paimon/**"
+      - "src/scan_manager/**"
+      - "test/cpp/unittest.cpp"
+      - "test/cpp/scan/memory.yaml"
+      - "test/cpp/integration/integration*.yaml"
+      - "test/cpp/scan/*paimon*"
+      - "test/cpp/scan/test_arrow_import_*.cpp"
+      - "test/cpp/integration/*paimon*"
+      - "test/cpp/integration/data/paimon_conformance/**"
+      - "test/cpp/utils/sirius_test_env.*"
+      - "test/cpp/utils/test_paths.hpp"
+      - "test/scripts/*paimon_sdk*"
+  # Exercise the default branch weekly without rebuilding the SDK on every push.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PAIMON_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
+  GIT_LFS_SKIP_SMUDGE: "1"
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'sirius-db/sirius' &&
+      (github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]'))
+    outputs:
+      runtime-sha: ${{ steps.package.outputs.paimon_sha }}
+    name: Build SDK-on (Linux x64, CUDA 13)
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-cpu-xl' || 'cpu-xl' }}"]
+    timeout-minutes: 90
+    env:
+      # CPU runners have no driver to advertise the locked Pixi CUDA platform.
+      CONDA_OVERRIDE_CUDA: "13"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: sccache
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize build submodules
+        run: git submodule update --init --depth=1 --jobs 5 duckdb substrait cucascade sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          cache: false
+          locked: true
+          pixi-version: v0.84.2
+          environments: default
+          activate-environment: default
+
+      - name: Check the result validator and initialize build paths
+        run: |
+          ci_root=$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")
+          REPORT_DIR="$ci_root/results"
+          mkdir "$REPORT_DIR"
+          {
+            echo "PAIMON_CI_ROOT=$ci_root"
+            echo "REPORT_DIR=$REPORT_DIR"
+          } >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+          {
+            printf 'Sirius %s\n' "$(git rev-parse HEAD)"
+            printf 'Paimon %s\n' "$PAIMON_REVISION"
+            "$CXX" --version
+          } | tee "$REPORT_DIR/build-revisions.txt"
+
+      - name: Configure sccache backend
+        run: |
+          if [[ -n "${SCCACHE_BUCKET:-}" ]]; then
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          fi
+          echo "SCCACHE_S3_KEY_PREFIX=sirius" >> "$GITHUB_ENV"
+          # The SDK source and both build directories get a fresh path for each job.
+          echo "SCCACHE_BASEDIRS=${SCCACHE_BASEDIRS:+$SCCACHE_BASEDIRS:}$PAIMON_CI_ROOT" >> "$GITHUB_ENV"
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        id: sccache
+        with:
+          version: v0.21.0
+
+      - name: Build and package SDK-enabled Sirius
+        id: package
+        run: bash test/scripts/paimon_sdk.sh build
+
+      - name: Upload the test runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paimon-sdk-runtime
+          path: ${{ env.PAIMON_CI_ROOT }}/paimon-sdk-runtime.tar
+          if-no-files-found: error
+          # Failed-job reruns reuse the build. Full reruns publish a fresh bundle.
+          overwrite: true
+          retention-days: 1
+
+      - name: Record sccache statistics
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats | tee "$REPORT_DIR/sccache-stats.txt"
+
+      - name: Upload build evidence
+        if: always() && env.REPORT_DIR != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paimon-sdk-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORT_DIR }}
+          if-no-files-found: error
+          retention-days: 14
+
+  sdk-on:
+    name: SDK-on (Linux x64, CUDA 13)
+    needs: build
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-gpu-t4' || 'gpu-t4' }}"]
+    timeout-minutes: 20
+    env:
+      SIRIUS_TEST_SINGLE_GPU: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize runtime paths
+        run: |
+          ci_root=$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")
+          mkdir "$ci_root/results"
+          {
+            echo "PAIMON_CI_ROOT=$ci_root"
+            echo "REPORT_DIR=$ci_root/results"
+          } >> "$GITHUB_ENV"
+          nvidia-smi | tee "$ci_root/results/nvidia-smi.txt"
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          cache: false
+          locked: true
+          pixi-version: v0.84.2
+          environments: default
+          activate-environment: default
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: paimon-sdk-runtime
+          path: ${{ env.PAIMON_CI_ROOT }}
+
+      - name: Verify and run Paimon-enabled Sirius tests
+        env:
+          SIRIUS_TEST_PROJECT_ROOT: ${{ github.workspace }}
+          RUNTIME_SHA: ${{ needs.build.outputs.runtime-sha }}
+        run: bash test/scripts/paimon_sdk.sh test
+
+      - name: Upload verification evidence
+        if: always() && env.REPORT_DIR != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paimon-sdk-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORT_DIR }}
+          if-no-files-found: error
+          retention-days: 14
+
+  integration:
+    needs: [build, sdk-on]
+    if: >-
+      always() && github.repository == 'sirius-db/sirius' &&
+      (github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]'))
+    runs-on: ubuntu-slim
+    steps:
+      - name: Require the build and test jobs to succeed
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.sdk-on.result }}
+        run: |
+          echo "Paimon SDK build $BUILD_RESULT, tests $TEST_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$BUILD_RESULT" == success && "$TEST_RESULT" == success ]]

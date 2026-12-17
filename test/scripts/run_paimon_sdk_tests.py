@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 PLAN_CASES = {
     "Paimon checks empty bindings and rejects unsupported inputs before admission",
+    "Paimon protects progress and shares spare capacity across two scans",
     "Paimon retires the filesystem before modules on every planning exit",
     "Paimon plans bound and historical append snapshots without authorizing direct reads",
     "Paimon preserves an empty binding and never replaces an expired snapshot",
@@ -41,7 +42,11 @@ GROUPS = {
 
 
 def unique_names(names):
-    if not all(n and n.strip() for n in names) or len(names) != len(set(names)):
+    if (
+        not names
+        or not all(n and n.strip() for n in names)
+        or len(names) != len(set(names))
+    ):
         raise ValueError("missing or duplicate Catch2 case names")
     return set(names)
 
@@ -51,7 +56,15 @@ def read_discovery(discovery_path, selector, minimum, required):
     if discovery.tag != "MatchingTests":
         raise ValueError("unexpected Catch2 discovery report")
     cases = discovery.findall("TestCase")
-    if any(selector not in (case.findtext("Tags") or "") for case in cases):
+    if len(discovery) != len(cases) or any(
+        len(case.findall("Name")) != 1
+        or len(case.findall("Tags")) != 1
+        or selector not in (case.findtext("Tags") or "")
+        or any(
+            item.tag not in {"Name", "Tags", "ClassName", "SourceInfo"} for item in case
+        )
+        for case in cases
+    ):
         raise ValueError(f"discovery returned a case outside {selector}")
     discovered = unique_names([case.findtext("Name") for case in cases])
     if len(discovered) < minimum:
@@ -68,7 +81,15 @@ def read_discovery(discovery_path, selector, minimum, required):
 
 def verify_execution(execution_path, selector, discovered):
     execution = ET.parse(execution_path).getroot()
-    if execution.tag != "Catch2TestRun":
+    if (
+        execution.tag != "Catch2TestRun"
+        or execution.get("filters") != selector
+        or execution.get("xml-format-version") != "3"
+        or any(
+            item.tag not in {"TestCase", "OverallResults", "OverallResultsCases"}
+            for item in execution
+        )
+    ):
         raise ValueError("unexpected Catch2 execution report")
     cases = execution.findall("TestCase")
     if any(selector not in case.get("tags", "") for case in cases):
@@ -91,24 +112,48 @@ def verify_execution(execution_path, selector, discovered):
     assertions = execution.findall("OverallResults")
     if len(assertions) != 1:
         raise ValueError("expected one Catch2 assertion summary")
-    counts = assertions[0].attrib
-    passes = counts.get("successes", "")
-    if (
-        not passes.isdecimal()
-        or int(passes) < 1
-        or any(
-            counts.get(key) != "0" for key in ("failures", "expectedFailures", "skips")
-        )
-    ):
-        raise ValueError("Catch2 did not report all assertions as passed without skips")
+    # --success lets us check each case even when an input-only SECTION
+    # leaves its assertions to the surrounding test body.
+    count = 0
     for case in cases:
         outcomes = case.findall("OverallResult")
-        if (
-            len(outcomes) != 1
-            or outcomes[0].get("success") != "true"
-            or outcomes[0].get("skips") != "0"
-        ):
+        if len(outcomes) != 1 or outcomes[0].attrib != {
+            "success": "true",
+            "skips": "0",
+        }:
             raise ValueError(f"case did not pass without skips: {case.get('name')}")
+        expressions = case.findall(".//Expression")
+        if not expressions or any(
+            node.get("success") != "true" for node in expressions
+        ):
+            raise ValueError(f"missing or failed assertions: {case.get('name')}")
+        count += len(expressions)
+        for section in case.iter("Section"):
+            results = section.findall("OverallResults")
+            if len(results) != 1 or any(
+                results[0].get(key) != value
+                for key, value in (
+                    ("failures", "0"),
+                    ("expectedFailures", "0"),
+                    ("skipped", "false"),
+                )
+            ):
+                raise ValueError("missing, skipped or failed section")
+        if any(
+            node.tag
+            in {
+                "TestCase",
+                "OverallResultsCases",
+                "Failure",
+                "Exception",
+                "FatalErrorCondition",
+                "Skip",
+            }
+            for node in list(case.iter())[1:]
+        ):
+            raise ValueError("contradictory Catch2 case report")
+    if assertions[0].attrib != {**expected, "successes": str(count)}:
+        raise ValueError("inconsistent Catch2 assertion summary")
     return len(executed)
 
 
@@ -116,10 +161,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("reports", type=Path)
+    parser.add_argument(
+        "--stock-controls",
+        action="store_true",
+        help="Test only the stock SDK and shared Arrow when native planning is absent",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     for group, (selector, minimum, required) in GROUPS.items():
-        output = args.reports / group
+        if group == "plan" and args.stock_controls:
+            print("plan: NOT RUN (stock controls only)", flush=True)
+            continue
+        output = args.reports.resolve() / group
         output.mkdir(parents=True)
         env = {**os.environ, "SIRIUS_TEST_LOG_DIR": str(output)}
         command = [
@@ -136,10 +189,16 @@ def main():
             [*command, "--list-tests", "--out", str(discovery)], env=env, check=True
         )
         discovered = read_discovery(discovery, selector, minimum, required)
-        subprocess.run([*command, "--out", str(execution)], env=env, check=True)
+        subprocess.run(
+            [*command, "--success", "--out", str(execution)], env=env, check=True
+        )
         count = verify_execution(execution, selector, discovered)
         print(f"{group}: {count} cases passed", flush=True)
-    message = "All Paimon SDK-on groups passed"
+    message = (
+        "Stock SDK and Arrow passed. Native planning NOT RUN."
+        if args.stock_controls
+        else "All Paimon SDK-on groups passed"
+    )
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as stream:
             stream.write(f"- {message}\n")
