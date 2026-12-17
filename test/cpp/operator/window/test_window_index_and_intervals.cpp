@@ -1688,6 +1688,7 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
   auto const mr = space.get_default_allocator();
 
   constexpr cudf::size_type rows = 4096;
+  auto const contained_rows      = GENERATE(1, 65536);
   auto const i32                 = cudf::data_type{cudf::type_id::INT32};
   auto const integer             = sirius::logical_type::make(sirius::type_id::INTEGER);
   auto const bigint              = sirius::logical_type::make(sirius::type_id::BIGINT);
@@ -1699,7 +1700,8 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
   auto const displaced = select_displaced_window_frame(plan);
   REQUIRE(displaced);
   auto const index                = std::make_shared<window_range_index>();
-  constexpr cudf::size_type total = 2 * rows + 4;
+  auto const crossing_start       = 3 + contained_rows;
+  auto const total                = 2 * rows + crossing_start;
   sirius_physical_window_index index_op(types, total, {{0}, order}, {}, index, plan);
   stage route(types, total, plan, index, *displaced, stage::phase::route);
   stage reply(types, total, plan, index, *displaced, stage::phase::reply);
@@ -1743,14 +1745,16 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
 
   std::vector<std::optional<std::int32_t>> group{0, 0, 0, 1};
   std::vector<std::optional<std::int32_t>> key{100, 100, 110, 5};
+  group.resize(crossing_start, 1);
+  key.resize(crossing_start, 5);
   group.resize(total, 2);
-  key.resize(rows + 4, std::nullopt);
+  key.resize(rows + crossing_start, std::nullopt);
   key.resize(total, std::numeric_limits<std::int32_t>::min() + 5);
   std::vector<std::optional<std::int32_t>> id;
   for (cudf::size_type row = 0; row < total; ++row) {
     id.emplace_back(row);
   }
-  std::array<cudf::size_type, 4> const cuts{0, 2, rows + 4, total};
+  std::array<cudf::size_type, 4> const cuts{0, 2, rows + crossing_start, total};
   for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
     auto const make = [&](std::vector<std::optional<std::int32_t>> const& column) {
       return make_nullable_i32(
@@ -1775,10 +1779,12 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
   auto owner1 = reply.get_next_task_input_data();
   REQUIRE(owner1);
   auto const& spans = index->fragments().batches[1];
-  REQUIRE(spans.contained_end - spans.contained_begin == 1);
+  REQUIRE(spans.contained_end - spans.contained_begin == contained_rows);
   REQUIRE(spans.fragment_end - spans.fragment_begin == 2);
   auto& workspace = dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*owner1);
-  workspace.set_workspace_reservation(128 * 1024);
+  REQUIRE(workspace.estimated_workspace_bytes());
+  CHECK(*workspace.estimated_workspace_bytes() < 256 * 1024);
+  workspace.set_workspace_reservation(44 * 1024);
   REQUIRE_THROWS_AS(execute(reply, *owner1), rmm::out_of_memory);
   REQUIRE(replies.published == 1);
   auto const first_slots = replies.get_positions(2);
@@ -1824,7 +1830,7 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
     auto const ids     = copy_column_to_host<std::int32_t>(table.column(2), stream);
     auto const counts  = copy_column_to_host<std::int64_t>(table.column(3), stream);
     for (std::size_t i = 0; i < ids.size(); ++i) {
-      auto const expected = ids[i] >= 4 ? rows : ids[i] == 2 ? 2 : 0;
+      auto const expected = ids[i] >= crossing_start ? rows : ids[i] == 2 ? 2 : 0;
       CHECK(counts[i] == expected);
       ++checked;
     }
@@ -1959,19 +1965,43 @@ TEST_CASE("A hot displaced endpoint streams spillable chunks and replays split r
     CHECK(device_payload_bytes(requests, 0) < request_bytes);
     auto hot = reply.get_next_task_input_data();
     REQUIRE(hot);
-    if (split) {
-      dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*hot).set_workspace_reservation(
-        (ordinal ? 32 : 128) * 1024);
-    }
+    auto& workspace = dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*hot);
+    if (split) { workspace.set_workspace_reservation((ordinal ? 32 : 44) * 1024); }
     CHECK(requests.get_positions(0).size() == requests_to_owner);
     REQUIRE_THROWS_AS(execute(reply, *hot, gpu1, true), rmm::out_of_memory);
     CHECK(requests.get_positions(0).size() == requests_to_owner - (split && !ordinal ? 0 : 1));
-    execute(reply, *hot, gpu1, true);
+    if (!ordinal && !split) {
+      rmm::cuda_set_device_raii device(rmm::cuda_device_id{gpu1.get_device_id()});
+      auto stream = gpu1.acquire_stream();
+      hot->prepare_for_processing(&gpu1, stream);
+      auto* allocator = gpu1.get_memory_resource_of<tier::GPU>();
+      REQUIRE(workspace.estimated_workspace_bytes());
+      auto const reserved = *workspace.estimated_workspace_bytes();
+      auto arena          = gpu1.make_reservation(reserved);
+      REQUIRE(arena);
+      auto attachment = allocator->override_reservation(
+        stream,
+        std::move(arena),
+        std::make_unique<cucascade::memory::fail_reservation_limit_policy>());
+      workspace.set_workspace_reservation(reserved);
+      auto output = reply.execute(*hot, stream);
+      // Published replies outlive their scan and staging. Their data remains in this arena.
+      CHECK(allocator->get_allocated_bytes(stream) > rows * sizeof(std::int64_t));
+      CHECK(allocator->get_peak_allocated_bytes(stream) <= reserved);
+      reply.sink(*output, stream);
+    } else {
+      execute(reply, *hot, gpu1, true);
+    }
     CHECK(requests.get_positions(0).empty());
     auto const before_replay = reply.transfers();
     execute(reply, *hot, gpu1, true);
     CHECK(reply.transfers().routed_bytes == before_replay.routed_bytes);
     while (auto input = reply.get_next_task_input_data()) {
+      if (!ordinal) {
+        CHECK(
+          dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*input).estimated_workspace_bytes() ==
+          0);
+      }
       if (split && ordinal && !clipped) {
         dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*input).set_workspace_reservation(32 *
                                                                                               1024);

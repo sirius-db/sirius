@@ -14,6 +14,7 @@ target_sources(
           window/range_index.cpp
           window/ranking.cpp
           window/whole_partition.cpp
+          window/workspace.cpp
           merge/gpu_merge_impl.cpp
           merge/bounded_kway_merge.cu
           merge/detail/kway_comparator.cu

@@ -231,9 +231,6 @@ struct window_ordinal_request {
   frame_row_offset offset,
   window_endpoint_side side);
 
-// Keep a conservative allowance for RANGE lookup until workspace sizing is revised.
-inline constexpr std::size_t window_range_lookup_bytes_per_row = 24;
-
 /**
  * @brief Thread-safe host index populated by `WINDOW_INDEX` and finalized after the FULL barrier.
  */

@@ -18,9 +18,11 @@
 
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
+#include "log/logging.hpp"
 #include "op/key_preparation.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
 #include "op/window/range_cut.hpp"
+#include "op/window/workspace.hpp"
 #include "pipeline/gpu_task_workspace.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
@@ -166,14 +168,32 @@ std::size_t state_row_bytes(framed_window_plan const& plan, std::span<std::size_
   return bytes;
 }
 
-std::size_t reply_workspace_bytes(std::size_t rows, std::size_t state_bytes, bool ordinal)
+std::size_t ordinal_reply_workspace_bytes(std::size_t rows, std::size_t state_bytes)
+{ return memory::saturating_mul(rows, memory::saturating_mul(state_bytes, 3)); }
+
+// Describe the two boundary groups in the scan's coordinates after removing the contained span.
+void trim_reply_owner(window_range_descriptor& owner, window_batch_fragments const& spans)
 {
-  // ROWS needs only the owned state slice and carry/cast scratch. RANGE also uses
-  // lookup indices and carry selection.
-  return memory::saturating_mul(
-    rows,
-    memory::saturating_add(ordinal ? 0 : window_range_lookup_bytes_per_row,
-                           memory::saturating_mul(state_bytes, 3)));
+  if (spans.contained_begin == spans.contained_end) { return; }
+  auto const original_rows = owner.rows;
+  owner.rows -= spans.contained_end - spans.contained_begin;
+  owner.boundary_states.first_group_end =
+    spans.contained_begin == 0 ? owner.rows : spans.contained_begin;
+  owner.boundary_states.last_group_begin =
+    spans.contained_end == original_rows ? 0 : spans.contained_begin;
+}
+
+std::span<window_key_value const> reply_carry(window_group_carries const& carries,
+                                              window_endpoint_side side)
+{ return side == window_endpoint_side::prefix ? carries.preceding : carries.following; }
+
+bool has_reply_carry_predicate(window_range_descriptor const& owner,
+                               window_endpoint_side side,
+                               std::span<window_key_value const> carry)
+{
+  if (carry.empty()) { return false; }
+  return side == window_endpoint_side::prefix ? owner.boundary_states.first_group_end != owner.rows
+                                              : owner.boundary_states.last_group_begin != 0;
 }
 
 std::size_t route_workspace_bytes(window_range_descriptor const& range, bool scalar_range)
@@ -304,11 +324,22 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::get_next_task_in
   }
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   std::size_t max_request_workspace = 0;
-  auto const state_bytes            = state_row_bytes(_plan, _plan.frames[_frame.index].requests);
+  std::size_t published_bytes       = 0;
+  auto const& frame_requests        = _plan.frames[_frame.index].requests;
   bool const ordinal                = std::holds_alternative<frame_row_offset>(_frame.finite);
   auto const* finite    = std::get_if<framed_window_plan::range_endpoint>(&_frame.finite);
   auto const* fragments = finite ? &_ranges->fragments() : nullptr;
-  for (auto const position : positions) {
+  bool const has_requests = _mode == phase::reply && positions.back() > ranges.size();
+  std::optional<window_range_descriptor> owner;
+  if (has_requests && finite && !local_range) {
+    owner = ranges[b];
+    trim_reply_owner(*owner, fragments->batches[b]);
+  }
+  auto const carry =
+    owner ? reply_carry(_carries->at(b), _frame.side) : std::span<window_key_value const>{};
+  auto const carry_predicate = owner && has_reply_carry_predicate(*owner, _frame.side, carry);
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    auto const position  = positions[i];
     auto const partition = _mode == phase::route ? 0 : b;
     if (_mode == phase::reply && position > ranges.size()) {
       // Leave requests visible to the spill manager until the owner needs each chunk.
@@ -320,11 +351,32 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::get_next_task_in
       if (finite && source == b) {
         auto const* fragment = window_fragment_at(*fragments, source, begin);
         if (!fragment) { throw internal_exception("Same-batch RANGE request outside its span"); }
-        rows = fragment->end - begin;
+        auto end = fragment->end;
+        if (i + 1 < positions.size()) {
+          auto const next = decode_window_endpoint_slot(ranges.size(), positions[i + 1]);
+          // ROUTE sends disjoint, ordered source slices to an owner. The next slice from
+          // this source bounds the self descriptor without reading its device length.
+          if (next.batch == source) { end = std::min(end, next.row); }
+        }
+        rows = end - begin;
       }
-      auto const workspace =
-        memory::saturating_add(stats.bytes, reply_workspace_bytes(rows, state_bytes, ordinal));
-      max_request_workspace = std::max(max_request_workspace, workspace);
+      if (finite) {
+        auto const staged =
+          source == b
+            ? window_allocation_bytes(sizeof(cudf::size_type))
+            : window_workspace_column{ranges[source].first_key.back().type, true}.bytes(rows);
+        auto const chunk =
+          estimate_range_reply(_plan, frame_requests, carry, carry_predicate, rows);
+        auto const live = memory::saturating_add(
+          published_bytes, std::max(staged, window_allocation_bytes(stats.bytes)));
+        max_request_workspace =
+          std::max(max_request_workspace, memory::saturating_add(live, chunk.peak));
+        published_bytes = memory::saturating_add(published_bytes, chunk.output);
+      } else {
+        auto const workspace = memory::saturating_add(
+          stats.bytes, ordinal_reply_workspace_bytes(rows, state_row_bytes(_plan, frame_requests)));
+        max_request_workspace = std::max(max_request_workspace, workspace);
+      }
       continue;
     }
     auto batch = port->repo->pop_data_batch_by_position(position, partition);
@@ -335,15 +387,43 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::get_next_task_in
   if (local_range) {
     workspace = 0;
   } else if (_mode == phase::reply) {
-    if (max_request_workspace != 0) {
+    if (!has_requests) {
+      workspace = 0;
+    } else if (finite) {
+      auto const& span  = fragments->batches[b];
+      auto const layout = describe_window_workspace(_plan, types, *batches.front(), ranges[b].rows);
+      auto const compact = span.contained_begin > 0 && span.contained_end < ranges[b].rows &&
+                               span.contained_begin != span.contained_end
+                             ? layout.compacted_bytes(owner->rows)
+                             : 0;
+      auto const backing = memory::saturating_add(layout.restoration_bytes, compact);
+      auto const scan =
+        estimate_window_scan(_plan, frame_requests, layout, owner->rows, _frame.side);
+      auto const replying =
+        memory::saturating_add(window_allocation_bytes(sizeof(cudf::size_type)),
+                               memory::saturating_add(scan.retained, max_request_workspace));
+      workspace = memory::saturating_add(backing, std::max(scan.peak, replying));
+      SIRIUS_LOG_TRACE(
+        "Window RANGE reply admission owner {} rows {} crossing {} restored {} compacted {} "
+        "scan peak {} retained {} published {} request peak {} workspace {}",
+        b,
+        ranges[b].rows,
+        owner->rows,
+        layout.restoration_bytes,
+        compact,
+        scan.peak,
+        scan.retained,
+        published_bytes,
+        max_request_workspace,
+        *workspace);
+    } else {
       // Allow for restored or reversed keys and arguments and two scan state columns.
+      auto const state_bytes = state_row_bytes(_plan, frame_requests);
       auto const scan = memory::saturating_add(
         memory::saturating_mul(ranges[b].bytes, 2),
         memory::saturating_mul(ranges[b].rows,
                                memory::saturating_add(16, memory::saturating_mul(state_bytes, 2))));
       workspace = memory::saturating_add(scan, max_request_workspace);
-    } else {
-      workspace = 0;
     }
   } else if (_ghost_plans.empty()) {
     // Key restoration and the descriptor table are live before the lookup begins.
@@ -531,16 +611,23 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
           cudf::slice(active, {0, local_begin, local_end, active.num_rows()}, stream), stream, mr);
         reply_input = fragments->view();
       }
-      owner.rows                             = reply_input.num_rows();
-      owner.boundary_states.first_group_end  = local_begin == 0 ? owner.rows : local_begin;
-      owner.boundary_states.last_group_begin = local_end == active.num_rows() ? 0 : local_begin;
+      trim_reply_owner(owner, fragment_index->batches[b]);
     }
     auto const scan_position = [&](cudf::size_type row) {
       return row < local_begin ? row : row - (local_end - local_begin);
     };
-    auto const values = detail::prepare_window_values(_plan, reply_input, stream, mr);
-    auto const scan =
-      scan_window_request_states(_plan, reply_input, values, requests, _frame.side, stream, mr);
+    auto const scan = [&] {
+      auto const values = detail::prepare_window_values(_plan, reply_input, stream, mr);
+      return scan_window_request_states(
+        _plan, reply_input, values, requests, _frame.side, stream, mr);
+    }();
+    auto const carry           = reply_carry(_carries->at(b), _frame.side);
+    auto const carry_predicate = has_reply_carry_predicate(owner, _frame.side, carry);
+    auto const arena_bytes     = [&space, stream] {
+      return space.get_memory_resource_of<cucascade::memory::Tier::GPU>()->get_allocated_bytes(
+        stream);
+    };
+    SIRIUS_LOG_TRACE("Window reply owner {} scan retained arena {}", b, arena_bytes());
     std::optional<rmm::device_scalar<cudf::size_type>> routed_miss;
     if (!ordinal) {
       routed_miss.emplace(stream, mr);
@@ -572,12 +659,28 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
       }
       auto& batch_rows         = input.batch_rows->at(i);
       auto const request_bytes = request_batch.get_data()->get_size_in_bytes();
+      auto const budget        = input.available_workspace(space, stream);
       if (batch_rows == 0) {
-        auto const workspace =
-          reply_workspace_bytes(rows, state_row_bytes(_plan, requests), ordinal);
-        batch_rows =
-          window_range_batch_rows(input.available_workspace(space, stream), workspace, rows);
+        if (ordinal) {
+          auto const workspace =
+            ordinal_reply_workspace_bytes(rows, state_row_bytes(_plan, requests));
+          batch_rows = window_range_batch_rows(budget, workspace, rows);
+        } else {
+          batch_rows = fit_window_lookup_chunk(budget, rows, [&](std::size_t count) {
+            return estimate_range_reply(_plan, requests, carry, carry_predicate, count).peak;
+          });
+        }
       }
+      SIRIUS_LOG_TRACE(
+        "Window reply owner {} request {} rows {} chunk rows {} staged bytes {} "
+        "arena {} available {}",
+        b,
+        position,
+        rows,
+        batch_rows,
+        request_bytes,
+        arena_bytes(),
+        budget);
       auto const publish_reply = [&](std::unique_ptr<cudf::table> reply, cudf::size_type offset) {
         request_batch.record_reader_event(stream);
         auto const bytes = reply->alloc_size();
@@ -588,6 +691,11 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
         // give each partial reply its own slot across retries.
         auto const reply_slot = chunk_slot(ranges.size(), b, offset);
         if (publish(outgoing, reply_slot, requester)) {
+          SIRIUS_LOG_TRACE("Window reply owner {} published slot {} bytes {} arena {}",
+                           b,
+                           reply_slot,
+                           bytes,
+                           arena_bytes());
           _routed_bytes.fetch_add(bytes, std::memory_order_relaxed);
           _payloads.fetch_add(1, std::memory_order_relaxed);
           if (requester != b) { _remote_payloads.fetch_add(1, std::memory_order_relaxed); }
