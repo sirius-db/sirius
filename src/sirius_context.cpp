@@ -1064,6 +1064,16 @@ SiriusContext::StandaloneQueryScope::injections() const
   return registration().completion->injections;
 }
 
+SiriusContext::RetiredQuery SiriusContext::StandaloneQueryScope::finish() &&
+{
+  try {
+    return std::move(static_cast<ActiveQuery&>(*this)).finish();
+  } catch (sirius::query_interrupted const&) {
+    // Cleanup can rethrow the original cancellation after a later reader close failure.
+    throw InterruptException();
+  }
+}
+
 SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
 {
   auto& window = registration();

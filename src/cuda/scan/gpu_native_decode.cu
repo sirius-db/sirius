@@ -402,11 +402,8 @@ column_data_buffer decode_column_data(gpu_column_decode_input const& col,
   // Refuse non-fixed-width types up front — `cudf::size_of` itself throws on
   // strings/lists/structs, so the diagnostic must fire before we call it.
   //
-  // This is NOT a catch-all for DuckDB → cudf type narrowing. A HUGEINT that
-  // upstream maps to INT64 still satisfies `is_fixed_width`; the resulting
-  // 8-byte stride would mismatch the 16-byte segment layout. The viability
-  // walker upstream is responsible for refusing those columns; this throw
-  // only catches the obvious cases (variable-width types).
+  // The upstream viability walker must also check that the cuDF stride
+  // matches the DuckDB segment layout. A narrowed type can still be fixed-width.
   if (!cudf::is_fixed_width(col.out_type)) {
     throw std::runtime_error(
       "gpu_decode_table: viability invariant violated — non-fixed-width type id " +
