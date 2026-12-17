@@ -9,6 +9,7 @@
 
 #include <catch.hpp>
 
+#include <limits>
 #include <optional>
 #include <system_error>
 
@@ -69,10 +70,21 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
       positions = original(files, {{0, 6, 2}, {0, start, 2}, {1, 0, 1}});
       CHECK_THROWS_AS(measure(), std::invalid_argument);
     }
+    positions = original(files, {{0, 6, 3}, {1, std::numeric_limits<int64_t>::max(), 2}});
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
     positions = original(files, {{0, 0, 2}, {1, 2, 2}});
     CHECK_THROWS_AS(measure(), std::invalid_argument);
     positions = row_lineage{row_position_state::runs, positions.domain(), {{0, 2}}};
     CHECK_THROWS_AS(measure_deletion_masks(positions, 2, files), std::invalid_argument);
+  }
+  SECTION("all row groups pruned")
+  {
+    positions  = original(files, {});
+    auto empty = measure_deletion_masks(positions, 0, files);
+    CHECK(empty.host == 4);
+    CHECK(empty.device == 0);
+    files.back().mask = bitmap{0, 2};
+    CHECK_THROWS_AS(measure_deletion_masks(positions, 0, files), std::invalid_argument);
   }
   SECTION("cancellation and reuse")
   {
@@ -99,11 +111,12 @@ struct device_group {
   {
     auto column = cudf::make_numeric_column(
       cudf::data_type{cudf::type_id::INT64}, ids.size(), cudf::mask_state::UNALLOCATED, stream, mr);
-    RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<int64_t>(),
-                                 ids.data(),
-                                 ids.size() * sizeof(int64_t),
-                                 cudaMemcpyHostToDevice,
-                                 stream.value()));
+    if (!ids.empty())
+      RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<int64_t>(),
+                                   ids.data(),
+                                   ids.size() * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice,
+                                   stream.value()));
     stream.synchronize();
     std::vector<std::unique_ptr<cudf::column>> columns;
     columns.push_back(std::move(column));
@@ -121,6 +134,27 @@ struct device_group {
     return ids;
   }
 };
+
+TEST_CASE("Paimon deletion vectors preserve the schema of empty and fully deleted batches",
+          "[scan][paimon_dv][paimon_dv_device]")
+{
+  device_group gpu;
+  for (int64_t rows : {0, 1, 256, 257}) {
+    CAPTURE(rows);
+    // The first seven rows were pruned. Only the decoded rows need a launch.
+    int64_t const total = 7 + rows;
+    bitmap bits((total + 7) / 8, 0xff);
+    if (total % 8) bits.back() = (1u << (total % 8)) - 1;
+    std::vector<file_deletions> files{{{"a", total}, std::move(bits)}};
+    auto positions = rows ? original(files, {{0, 7, rows}}) : original(files, {});
+    auto budget    = measure_deletion_masks(positions, rows, files);
+    auto visible   = apply_deletion_vectors(
+      gpu.upload(values(rows, 7)), positions, files, budget, gpu.stream, gpu.mr);
+    CHECK(visible.num_rows() == 0);
+    REQUIRE(visible.n_columns() == 1);
+    CHECK(visible.column(0).type().id() == cudf::type_id::INT64);
+  }
+}
 
 TEST_CASE("Paimon deletion vectors use file positions across skipped groups and mixed files",
           "[scan][paimon_dv][paimon_dv_device]")
