@@ -184,10 +184,12 @@ TEST_CASE("Paimon retains the reservation through the last consumer and releases
   REQUIRE(delayed->splits.at(0).files.size() == 2);
   delayed.reset();
   REQUIRE(p.retained.expired());
+  bool available = GENERATE(true, false);
+  CAPTURE(available);
   std::stop_source stop;
   auto reserve       = p.env.reserve_pool;
   p.env.reserve_pool = [&](uint64_t bytes) {
-    auto claim = reserve(bytes);
+    auto claim = available ? reserve(bytes) : std::shared_ptr<void>{};
     stop.request_stop();
     return claim;
   };

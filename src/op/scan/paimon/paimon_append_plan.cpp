@@ -507,6 +507,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   if (!env.limits.max_pool_bytes)
     throw paimon_planning_error(paimon_refusal::limit, "Zero Paimon planning pool");
   auto claim = env.reserve_pool(env.limits.max_pool_bytes);
+  check_stop(stop);
   if (!claim)
     throw paimon_planning_error(paimon_refusal::pressure, "Paimon planning pool unavailable");
   auto owner        = std::make_shared<paimon_plan_owner>();
