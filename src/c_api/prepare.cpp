@@ -77,9 +77,9 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
 
 std::unique_ptr<const prepared_node> bind_root(const sirius_plan_node& root)
 {
-  const auto* collector = std::get_if<plan::arrow_result_collector>(&root.value);
+  const auto* collector = std::get_if<plan::output>(&root.value);
   if (!collector) {
-    throw prepare_failure(SIRIUS_UNSUPPORTED, "Plan root must be an Arrow result collector");
+    throw prepare_failure(SIRIUS_UNSUPPORTED, "Plan root must be an output terminal");
   }
   for (const auto& field : root.schema->fields) {
     arrow_format(field.type);

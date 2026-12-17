@@ -106,7 +106,7 @@ auto make_c_scan_plan(std::string_view path, bool filter_rows = false)
     root.reset(filter);
   }
   sirius_plan_node* terminal = nullptr;
-  REQUIRE(sirius_plan_arrow_result_collector(root.get(), &terminal, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_plan_output(root.get(), "result", 6, &terminal, nullptr) == SIRIUS_SUCCESS);
   auto collector    = own<sirius_plan_node_release>(terminal);
   sirius_plan* plan = nullptr;
   REQUIRE(sirius_plan_from_root(collector.get(), &plan, nullptr) == SIRIUS_SUCCESS);
@@ -166,7 +166,7 @@ TEST_CASE("public prepare rejects a filter expression outside the engine AST ran
   REQUIRE(sirius_plan_filter(scan.get(), &predicate, &filter_handle, nullptr) == SIRIUS_SUCCESS);
   const plan::owner<sirius_plan_node> filter(filter_handle);
   sirius_plan_node* terminal = nullptr;
-  REQUIRE(sirius_plan_arrow_result_collector(filter.get(), &terminal, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_plan_output(filter.get(), "result", 6, &terminal, nullptr) == SIRIUS_SUCCESS);
   auto collector           = own<sirius_plan_node_release>(terminal);
   sirius_plan* plan_handle = nullptr;
   REQUIRE(sirius_plan_from_root(collector.get(), &plan_handle, nullptr) == SIRIUS_SUCCESS);

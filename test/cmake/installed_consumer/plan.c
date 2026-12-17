@@ -23,7 +23,7 @@ int plan_example(void)
   if (status != SIRIUS_SUCCESS) goto cleanup;
   status = sirius_plan_filter(scan, predicate, &filtered, &error);
   if (status != SIRIUS_SUCCESS) goto cleanup;
-  status = sirius_plan_arrow_result_collector(filtered, &collector, &error);
+  status = sirius_plan_output(filtered, "result", 6, &collector, &error);
   if (status != SIRIUS_SUCCESS) goto cleanup;
   status = sirius_plan_from_root(collector, &plan, &error);
   if (status == SIRIUS_SUCCESS) puts(sirius_plan_describe(plan));

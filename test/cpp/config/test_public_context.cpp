@@ -190,9 +190,9 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     auto missing_terminal = (*context)->prepare(*incomplete, sirius::Bindings::local());
     REQUIRE_FALSE(missing_terminal);
     CHECK(missing_terminal.error().code == sirius::ErrorCode::unsupported);
-    CHECK(missing_terminal.error().message.find("Arrow result collector") != std::string::npos);
+    CHECK(missing_terminal.error().message.find("output terminal") != std::string::npos);
 
-    auto collector = filter->arrow_result_collector();
+    auto collector = filter->output("result");
     REQUIRE(collector);
     auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
@@ -220,7 +220,7 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     std::thread([owned = std::move(prepared)] {}).join();
     return plan;
   }();
-  CHECK(retained.root().kind() == sirius::PlanNodeKind::arrow_result_collector);
+  CHECK(retained.root().kind() == sirius::PlanNodeKind::output);
   const auto child = retained.root().input();
   REQUIRE(child);
   CHECK(child->kind() == sirius::PlanNodeKind::filter);
@@ -259,7 +259,7 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
     REQUIRE(schema);
     auto scan = sirius::PlanNode::scan_parquet(path, *schema);
     REQUIRE(scan);
-    auto collector = scan->arrow_result_collector();
+    auto collector = scan->output("result");
     REQUIRE(collector);
     auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
@@ -325,7 +325,7 @@ TEST_CASE("public prepare bounds expanded filter expressions",
   const auto leaves = GENERATE(50'000u, 50'001u);
   auto filter       = scan->filter(expression(expression, leaves));
   REQUIRE(filter);
-  auto collector = filter->arrow_result_collector();
+  auto collector = filter->output("result");
   REQUIRE(collector);
   auto plan = sirius::Plan::from_root(*collector);
   REQUIRE(plan);
@@ -407,7 +407,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
       REQUIRE(nested);
       scan = std::move(nested);
     }
-    auto collector = scan->arrow_result_collector();
+    auto collector = scan->output("result");
     REQUIRE(collector);
     auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
@@ -582,7 +582,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     REQUIRE(no_rows);
     auto filter = input->filter(*no_rows);
     REQUIRE(filter);
-    auto collector = filter->arrow_result_collector();
+    auto collector = filter->output("result");
     REQUIRE(collector);
     auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
@@ -645,7 +645,7 @@ TEST_CASE("public host Arrow output preserves values and nulls",
   REQUIRE(schema);
   auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
   REQUIRE(scan);
-  auto collector = scan->arrow_result_collector();
+  auto collector = scan->output("result");
   REQUIRE(collector);
   auto plan = sirius::Plan::from_root(*collector);
   REQUIRE(plan);
@@ -715,7 +715,7 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
   REQUIRE(schema);
   auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
   REQUIRE(scan);
-  auto collector = scan->arrow_result_collector();
+  auto collector = scan->output("result");
   REQUIRE(collector);
   auto plan = sirius::Plan::from_root(*collector);
   REQUIRE(plan);

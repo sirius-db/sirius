@@ -25,7 +25,8 @@ using output::arrow_execution_outcome;
 using output::arrow_result_state;
 
 struct exported_schema {
-  explicit exported_schema(const sirius_schema& schema) : fields(schema.fields.size())
+  exported_schema(const sirius_schema& schema, std::string_view output_name)
+    : name(output_name), fields(schema.fields.size())
   {
     children.reserve(fields.size());
     for (std::size_t i = 0; i < fields.size(); ++i) {
@@ -45,6 +46,7 @@ struct exported_schema {
     }
   }
 
+  std::string name;
   std::vector<ArrowSchema> fields;
   std::vector<ArrowSchema*> children;
 };
@@ -81,7 +83,7 @@ sirius_status result_status(const arrow_execution_outcome& outcome, sirius_error
 struct stream_state {
   std::shared_ptr<duckdb::SiriusContext> runtime;
   std::shared_ptr<arrow_result_state> result;
-  plan::owner<sirius_schema> schema;
+  plan::owner<sirius_plan_node> output;
   sirius_error* error = nullptr;
 
   ~stream_state()
@@ -112,12 +114,13 @@ int read_stream(ArrowArrayStream* stream, T* out, F read) noexcept
 int get_schema(ArrowArrayStream* stream, ArrowSchema* out) noexcept
 {
   return read_stream(stream, out, [&](stream_state& state) {
-    auto schema     = std::make_unique<exported_schema>(*state.schema);
-    out->format     = "+s";
-    out->name       = "result";
-    out->n_children = static_cast<int64_t>(schema->children.size());
-    out->children   = schema->children.data();
-    out->release    = [](ArrowSchema* value) {
+    const auto& name = std::get<plan::output>(state.output->value).name;
+    auto schema      = std::make_unique<exported_schema>(*state.output->schema, name);
+    out->format      = "+s";
+    out->name        = schema->name.c_str();
+    out->n_children  = static_cast<int64_t>(schema->children.size());
+    out->children    = schema->children.data();
+    out->release     = [](ArrowSchema* value) {
       auto schema =
         std::unique_ptr<exported_schema>(static_cast<exported_schema*>(value->private_data));
       for (auto& child : schema->fields) {
@@ -205,7 +208,7 @@ sirius_status sirius::c_api::start_observing_batches(
     std::unique_ptr<stream_state> reader;
     if (out_stream) {
       reader = std::make_unique<stream_state>(
-        plan->engine, execution->result, plan::acquire(plan->plan->root->schema.get()));
+        plan->engine, execution->result, plan::acquire(plan->plan->root.get()));
     }
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
                                            .fuse_merges      = false};

@@ -143,8 +143,8 @@ std::string describe(const sirius_plan_node& root)
     } else if (const auto* value = std::get_if<filter>(&node->value)) {
       result += "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")\n";
       node = value->input.get();
-    } else if (const auto* collector = std::get_if<arrow_result_collector>(&node->value)) {
-      result += "ArrowResultCollector\n";
+    } else if (const auto* collector = std::get_if<output>(&node->value)) {
+      result += "Output(name=" + quoted(collector->name) + ")\n";
       node = collector->input.get();
     } else {
       throw sirius::not_implemented_exception("Plan description does not support this plan node");
@@ -298,7 +298,7 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input && predicate, "Filter input or predicate is NULL");
-    require(!std::holds_alternative<arrow_result_collector>(input->value),
+    require(!std::holds_alternative<output>(input->value),
             "Filter input must be a nonterminal node");
     require(predicate->type == SIRIUS_TYPE_BOOLEAN, "Filter predicate is not Boolean");
     require(!predicate->scope || predicate->scope.get() == input,
@@ -308,17 +308,21 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
       acquire(input->schema.get()), filter{acquire(input), acquire(predicate)}, input->depth + 1);
   });
 }
-sirius_status sirius_plan_arrow_result_collector(const sirius_plan_node* input,
-                                                 sirius_plan_node** out_node,
-                                                 sirius_error** out_error) noexcept
+sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                 const char* name,
+                                 size_t name_size,
+                                 sirius_plan_node** out_node,
+                                 sirius_error** out_error) noexcept
 {
   return create(out_node, out_error, [&] {
-    require(input != nullptr, "Arrow result collector input is NULL");
-    require(!std::holds_alternative<arrow_result_collector>(input->value),
-            "Arrow result collector input must be a nonterminal node");
+    require(input != nullptr, "Output input is NULL");
+    require(!std::holds_alternative<output>(input->value),
+            "Output input must be a nonterminal node");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
+    auto label = bytes(name, name_size);
+    require(is_valid_utf8(label), "Output name is not UTF-8");
     return new sirius_plan_node(
-      acquire(input->schema.get()), arrow_result_collector{acquire(input)}, input->depth + 1);
+      acquire(input->schema.get()), output{std::move(label), acquire(input)}, input->depth + 1);
   });
 }
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
@@ -334,18 +338,14 @@ sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) no
   if (!node) { return 0; }
   if (std::holds_alternative<parquet_scan>(node->value)) { return SIRIUS_NODE_PARQUET_SCAN; }
   if (std::holds_alternative<filter>(node->value)) { return SIRIUS_NODE_FILTER; }
-  if (std::holds_alternative<arrow_result_collector>(node->value)) {
-    return SIRIUS_NODE_ARROW_RESULT_COLLECTOR;
-  }
+  if (std::holds_alternative<output>(node->value)) { return SIRIUS_NODE_OUTPUT; }
   return 0;
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {
   if (node) {
     if (auto value = std::get_if<filter>(&node->value)) { return value->input.get(); }
-    if (auto collector = std::get_if<arrow_result_collector>(&node->value)) {
-      return collector->input.get();
-    }
+    if (auto collector = std::get_if<output>(&node->value)) { return collector->input.get(); }
   }
   return nullptr;
 }

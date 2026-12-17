@@ -136,10 +136,10 @@ impl PlanNode {
     }
 
     /// Attach a terminal collector for local Arrow results.
-    pub fn arrow_result_collector(&self) -> Result<Self, Error> {
+    pub fn output(&self, name: &str) -> Result<Self, Error> {
         // SAFETY: self stays live while the collector retains its input.
         factory(|out, err| unsafe {
-            c_api::sirius_plan_arrow_result_collector(self.0.as_ptr(), out, err)
+            c_api::sirius_plan_output(self.0.as_ptr(), name.as_ptr().cast(), name.len(), out, err)
         })
         .map(Self)
     }

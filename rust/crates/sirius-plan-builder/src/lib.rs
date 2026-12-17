@@ -336,7 +336,7 @@ pub enum PlanNodeKind {
     /// A predicate applied to one input node.
     Filter,
     /// Terminal collector for local Arrow results.
-    ArrowResultCollector,
+    Output,
 }
 
 impl PlanNode {
@@ -459,11 +459,8 @@ impl PlanNode {
             .map_err(PlanError::from)
     }
     /// Attach a terminal collector for local Arrow results. The collector retains its input.
-    pub fn arrow_result_collector(&self) -> Result<Self, PlanError> {
-        self.0
-            .arrow_result_collector()
-            .map(Self)
-            .map_err(PlanError::from)
+    pub fn output(&self, name: &str) -> Result<Self, PlanError> {
+        self.0.output(name).map(Self).map_err(PlanError::from)
     }
     /// Return the physical operator represented by this node.
     ///
@@ -487,7 +484,7 @@ impl PlanNode {
         match self.0.kind() {
             ffi::SIRIUS_NODE_PARQUET_SCAN => PlanNodeKind::ParquetScan,
             ffi::SIRIUS_NODE_FILTER => PlanNodeKind::Filter,
-            ffi::SIRIUS_NODE_ARROW_RESULT_COLLECTOR => PlanNodeKind::ArrowResultCollector,
+            ffi::SIRIUS_NODE_OUTPUT => PlanNodeKind::Output,
             _ => unreachable!("unexpected node in a plan constructed by these bindings"),
         }
     }
