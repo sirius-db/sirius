@@ -207,8 +207,7 @@ input. Once all n destinations have copied or concatenated column *c*, it resets
 stream-ordered. The cuCascade `reservation_aware_resource_adaptor` passes the free straight through
 to `rmm::mr::cuda_async_memory_resource`, which calls `cudaFreeAsync` on the task stream. The block
 cannot be reused by another stream until that stream's earlier kernels are done. The precondition
-is that the reordered columns are only read on the task stream. The allocator analysis is in
-`.ai-helper/implementation/phase-01/allocator/stream-ordering.md`. If a custom GPU memory resource
+is that the reordered columns are only read on the task stream. If a custom GPU memory resource
 that is not stream-ordered is ever configured, this needs rechecking. The byte accounting is
 decremented at host time, so the budget can run ahead of the pool. At worst that is an OOM, which
 goes to the normal OOM path, not a corruption.
