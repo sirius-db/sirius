@@ -2690,11 +2690,24 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         std::max(_hash_partition_bytes, min_probe_range_bytes.load(std::memory_order_relaxed));
       auto const probe_out = probe_full.select(probe_cols);
       auto const other_out = other_full.select(other_cols);
+      // A LEFT join pads unmatched rows with NULLs, so its gather gives every build column a
+      // validity mask, adding a bit per row to each column that had none.
+      bool const other_gains_validity  = join_type == duckdb::JoinType::LEFT;
+      std::size_t added_validity_bytes = 0;
+      if (other_gains_validity) {
+        auto const added_bits =
+          std::count_if(other_out.begin(), other_out.end(), [](auto const& column) {
+            return !column.nullable();
+          });
+        added_validity_bytes = static_cast<std::size_t>(added_bits + 7) / 8;
+      }
       // A range task's rows were planned by the first task of its batch.
       if (!probe_range) {
-        auto const pair_bytes = memory::saturating_add(join::average_row_bytes(probe_out, stream),
-                                                       join::average_row_bytes(other_out, stream)) +
-                                2 * sizeof(cudf::size_type);
+        auto const pair_bytes =
+          memory::saturating_add(memory::saturating_add(join::average_row_bytes(probe_out, stream),
+                                                        join::average_row_bytes(other_out, stream)),
+                                 added_validity_bytes) +
+          2 * sizeof(cudf::size_type);
         pairs_per_range =
           std::clamp<std::size_t>(range_bytes / pair_bytes, 1, k_max_pairs_per_probe_range);
       }
@@ -2705,20 +2718,31 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         auto const probe_max = join::max_row_bytes(probe_out, stream);
         auto const other_max = join::max_row_bytes(other_out, stream);
         std::optional<std::size_t> pair_bound;
-        if (probe_max && other_max) { pair_bound = memory::saturating_add(*probe_max, *other_max); }
+        if (probe_max && other_max) {
+          pair_bound = memory::saturating_add(memory::saturating_add(*probe_max, *other_max),
+                                              added_validity_bytes);
+        }
         fit = [probe_out,
                other_out,
                range_bytes,
                pair_bound,
                slice_bytes = _hash_partition_bytes,
+               other_gains_validity,
                stream](
                 cudf::column_view probe_map, cudf::column_view other_map, cudf::size_type rows) {
           if (pair_bound && memory::saturating_mul(static_cast<std::size_t>(probe_map.size()),
                                                    *pair_bound) <= range_bytes) {
             return rows;
           }
-          return join::fit_probe_rows(
-            probe_out, probe_map, other_out, other_map, rows, range_bytes, slice_bytes, stream);
+          return join::fit_probe_rows(probe_out,
+                                      probe_map,
+                                      other_out,
+                                      other_map,
+                                      rows,
+                                      range_bytes,
+                                      slice_bytes,
+                                      other_gains_validity,
+                                      stream);
         };
       }
     }

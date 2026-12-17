@@ -50,11 +50,13 @@ namespace sirius::op::join {
 namespace {
 
 //! One side's gather map, the bit count of each row of its table (equal_row_bits for every row
-//! when row_bits is null), and the bit count of the NULL row an index outside the table gathers.
+//! when row_bits is null) plus added_row_bits, and the bit count of the NULL row an index outside
+//! the table gathers.
 struct side_bits {
   cudf::size_type const* map      = nullptr;
   cudf::size_type const* row_bits = nullptr;
   int64_t equal_row_bits          = 0;
+  int64_t added_row_bits          = 0;
   cudf::size_type num_rows        = 0;
   int64_t null_row_bits           = 0;
 
@@ -63,7 +65,8 @@ struct side_bits {
     if (map == nullptr) { return 0; }
     auto const row = map[i];
     if (row < 0 || row >= num_rows) { return null_row_bits; }
-    return row_bits == nullptr ? equal_row_bits : static_cast<int64_t>(row_bits[row]);
+    return added_row_bits +
+           (row_bits == nullptr ? equal_row_bits : static_cast<int64_t>(row_bits[row]));
   }
 };
 
@@ -109,7 +112,10 @@ int64_t total_bits(cudf::table_view const& table, ::cuda::stream_ref stream)
 struct side_cost {
   //! Null when every row has the same size, equal_row_bits.
   std::unique_ptr<cudf::column> row_bits;
-  int64_t equal_row_bits   = 0;
+  int64_t equal_row_bits = 0;
+  //! Bits every gathered row adds to its table row: a validity bit per column the gather makes
+  //! nullable.
+  int64_t added_row_bits   = 0;
   cudf::size_type num_rows = 0;
   int64_t null_row_bits    = 0;
   int64_t slice_bytes      = 0;
@@ -118,14 +124,20 @@ struct side_cost {
 };
 
 //! Sizes @p table's rows, counting a DICTIONARY32 column by its codes and its keys once per slice.
+//! With @p gains_validity, the gather gives every column a validity mask.
 side_cost cost_of(cudf::table_view const& table,
                   cudf::column_view const* map,
-                  ::cuda::stream_ref stream)
+                  ::cuda::stream_ref stream,
+                  bool gains_validity = false)
 {
   side_cost cost;
   if (map == nullptr || table.num_columns() == 0) { return cost; }
   cost.gathered = true;
   cost.num_rows = table.num_rows();
+  if (gains_validity) {
+    cost.added_row_bits = std::count_if(
+      table.begin(), table.end(), [](cudf::column_view const& c) { return !c.nullable(); });
+  }
   if (std::all_of(table.begin(), table.end(), [](cudf::column_view const& column) {
         return cudf::is_fixed_width(column.type());
       })) {
@@ -166,6 +178,7 @@ side_bits side_of(cudf::column_view const* map, side_cost const& cost)
   return {map->data<cudf::size_type>(),
           cost.row_bits ? cost.row_bits->view().data<cudf::size_type>() : nullptr,
           cost.equal_row_bits,
+          cost.added_row_bits,
           cost.num_rows,
           cost.null_row_bits};
 }
@@ -284,12 +297,13 @@ cudf::size_type fit_probe_rows(cudf::table_view const& probe,
                                cudf::size_type num_probe_rows,
                                std::size_t max_bytes,
                                std::size_t slice_bytes,
+                               bool other_gains_validity,
                                ::cuda::stream_ref stream)
 {
   auto const num_pairs = probe_map.size();
   if (num_pairs == 0 || num_probe_rows <= 1) { return num_probe_rows; }
   auto const probe_cost = cost_of(probe, &probe_map, stream);
-  auto const other_cost = cost_of(other, &other_map, stream);
+  auto const other_cost = cost_of(other, &other_map, stream, other_gains_validity);
   output_row_bytes const bytes{side_of(&probe_map, probe_cost), side_of(&other_map, other_cost)};
   auto const target = static_cast<int64_t>(std::min<std::size_t>(
     std::max<std::size_t>(max_bytes, 1), std::numeric_limits<int64_t>::max()));
@@ -305,14 +319,17 @@ cudf::size_type fit_probe_rows(cudf::table_view const& probe,
   if (key_bytes > 0) {
     if (key_bytes >= target) { return 1; }
     // An unsliced output copies them once. A sliced one is cut as plan_output_slices cuts it,
-    // whose slices hold at most the smaller of the target less the keys and half the target.
-    // Each slice but the last holds more than that less the largest row, so r row bytes take at
-    // most r / room + 1 slices, and r + (r / room + 1) * key_bytes must fit in the target.
+    // whose slices hold at most half the target, and less when the keys leave less. Each slice
+    // but the last holds more than that less the largest row, so r row bytes take at most
+    // r / room + 1 slices, and r + (r / room + 1) * key_bytes must fit in the target.
     double rows_share = 1.0;
     if (slice_bytes > 0) {
       auto const slice_target = static_cast<int64_t>(
         std::min<std::size_t>(slice_bytes, std::numeric_limits<int64_t>::max()));
-      auto const per_slice   = std::min(slice_target - key_bytes, slice_target / 2);
+      // Keys that fill the slice target leave the rows half of it.
+      auto const per_slice   = key_bytes < slice_target
+                                 ? std::min(slice_target - key_bytes, slice_target / 2)
+                                 : slice_target / 2;
       auto const largest_row = thrust::transform_reduce(
         policy, pairs, pairs + num_pairs, bytes, int64_t{0}, thrust::maximum<int64_t>{});
       auto const room = static_cast<double>(std::max<int64_t>(per_slice - largest_row, 1));

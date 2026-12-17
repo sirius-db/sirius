@@ -77,6 +77,8 @@ namespace sirius::op::join {
  * The output counts the dictionary keys each of its slices copies: the slices plan_output_slices
  * cuts it into at @p slice_bytes, or one when @p slice_bytes is zero.
  *
+ * @param other_gains_validity Whether gathering @p other gives each of its columns a validity
+ *                             mask, as a LEFT join's NULL-padding gather does.
  * @param stream CUDA stream for the device work; synchronized before returning.
  */
 [[nodiscard]] cudf::size_type fit_probe_rows(cudf::table_view const& probe,
@@ -86,6 +88,7 @@ namespace sirius::op::join {
                                              cudf::size_type num_probe_rows,
                                              std::size_t max_bytes,
                                              std::size_t slice_bytes,
+                                             bool other_gains_validity,
                                              ::cuda::stream_ref stream);
 
 }  // namespace sirius::op::join

@@ -70,28 +70,25 @@ struct join_fixture {
   duckdb::unique_ptr<sirius_physical_hash_join> hash_join;
 };
 
-//! `left.key = right.key` with left {key INTEGER, payload VARCHAR} and right {key INTEGER, value
-//! INTEGER}. INNER and LEFT output every left and right column; SEMI outputs the left columns.
-join_fixture make_join(duckdb::JoinType join_type, uint64_t hash_partition_bytes)
+//! `left.key = right.key` over the first column of each side, outputting every left column and,
+//! unless SEMI, every right column.
+join_fixture make_typed_join(duckdb::JoinType join_type,
+                             uint64_t hash_partition_bytes,
+                             duckdb::vector<duckdb::LogicalType> const& left_types,
+                             duckdb::vector<duckdb::LogicalType> const& right_types)
 {
   join_fixture f;
   f.logical_join        = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(join_type);
-  f.logical_join->types = {duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR};
+  f.logical_join->types = left_types;
   if (join_type != duckdb::JoinType::SEMI) {
-    f.logical_join->types.push_back(duckdb::LogicalType::INTEGER);
-    f.logical_join->types.push_back(duckdb::LogicalType::INTEGER);
+    f.logical_join->types.insert(
+      f.logical_join->types.end(), right_types.begin(), right_types.end());
   }
 
   auto left_child = duckdb::make_uniq<test_physical_operator>(
-    SiriusPhysicalOperatorType::PROJECTION,
-    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
-                                                                duckdb::LogicalType::VARCHAR}),
-    0);
+    SiriusPhysicalOperatorType::PROJECTION, sirius::from_duckdb_vec(left_types), 0);
   auto right_child = duckdb::make_uniq<test_physical_operator>(
-    SiriusPhysicalOperatorType::PROJECTION,
-    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
-                                                                duckdb::LogicalType::INTEGER}),
-    0);
+    SiriusPhysicalOperatorType::PROJECTION, sirius::from_duckdb_vec(right_types), 0);
 
   duckdb::vector<duckdb::JoinCondition> conditions;
   conditions.emplace_back(
@@ -116,6 +113,16 @@ join_fixture make_join(duckdb::JoinType join_type, uint64_t hash_partition_bytes
   f.hash_join->children[0]->operator_id = 1;
   f.hash_join->children[1]->operator_id = 2;
   return f;
+}
+
+//! `left.key = right.key` with left {key INTEGER, payload VARCHAR} and right {key INTEGER, value
+//! INTEGER}. INNER and LEFT output every left and right column; SEMI outputs the left columns.
+join_fixture make_join(duckdb::JoinType join_type, uint64_t hash_partition_bytes)
+{
+  return make_typed_join(join_type,
+                         hash_partition_bytes,
+                         {duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR},
+                         {duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER});
 }
 
 //! @p left_keys with payload "left row <i> ..." unless @p left_payloads gives them, and
@@ -608,7 +615,7 @@ TEST_CASE("fit_probe_rows keeps the leading probe rows whose output fits",
   auto const build     = sirius::get_cudf_table_view(*build_batch);
   auto const fit       = [&](std::size_t max_bytes) {
     return sirius::op::join::fit_probe_rows(
-      probe, probe_map, build, build_map, 4, max_bytes, 0, default_stream());
+      probe, probe_map, build, build_map, 4, max_bytes, 0, false, default_stream());
   };
   // Each output row takes 1,000 characters, a string offset and an INTEGER: 1,008 bytes, so each
   // probe row's two take 2,016.
@@ -819,18 +826,26 @@ TEST_CASE("wide probe rows diluted by many unmatched rows still split at the def
   }
 }
 
-TEST_CASE("a task's output counts the dictionary keys each of its slices copies",
-          "[physical_hash_join][hash_join_probe_ranges]")
+namespace {
+
+constexpr uint64_t task_target = 256ULL << 20;
+
+struct task_bytes_output {
+  std::size_t num_tasks  = 0;
+  std::size_t total_rows = 0;
+};
+
+//! Joins @p num_probe_rows probe rows, each matching 100 build rows, whose payload is a dictionary
+//! over @p num_keys distinct 1 KiB strings, gathering output in 512 KiB batches. Checks that each
+//! task holds at most task_target bytes: three INTEGERs and a code per row, and each distinct copy
+//! of the keys.
+task_bytes_output run_dictionary_join(std::size_t num_probe_rows, std::size_t num_keys)
 {
-  // 49,152 probe rows each match 100 build rows: 4,915,200 output rows of 16 bytes (three
-  // INTEGERs and a dictionary code), 75 MiB. Gathered in 512 KiB batches, each also copying the
-  // 384 keys of 1 KiB, a single task would hold about 304 MiB.
-  constexpr uint64_t target = 256ULL << 20;
-  auto& space               = *get_default_gpu_space();
-  auto const stream         = default_stream();
-  std::vector<std::string> payloads(49'152);
+  auto& space       = *get_default_gpu_space();
+  auto const stream = default_stream();
+  std::vector<std::string> payloads(num_probe_rows);
   for (std::size_t i = 0; i < payloads.size(); ++i) {
-    payloads[i] = std::to_string(i % 384);
+    payloads[i] = std::to_string(i % num_keys);
     payloads[i].resize(1024, 'x');
   }
   auto const strings = make_string_batch(space, payloads);
@@ -858,10 +873,9 @@ TEST_CASE("a task's output counts the dictionary keys each of its slices copies"
 
   auto join   = make_join(duckdb::JoinType::INNER, 512ULL << 10);
   auto output = join.hash_join->execute(pipelineable_operator_data({left, right}), stream);
-  std::size_t num_tasks  = 0;
-  std::size_t total_rows = 0;
+  task_bytes_output result;
   while (output) {
-    ++num_tasks;
+    ++result.num_tasks;
     std::size_t bytes = 0;
     std::set<char const*> key_buffers;
     for (auto const& batch :
@@ -874,16 +888,81 @@ TEST_CASE("a task's output counts the dictionary keys each of its slices copies"
         bytes += key_strings.chars_size(stream) + (keys.size() + 1) * sizeof(int32_t);
       }
       bytes += static_cast<std::size_t>(view.num_rows()) * 4 * sizeof(int32_t);
-      total_rows += view.num_rows();
+      result.total_rows += view.num_rows();
     }
-    INFO("task " << num_tasks << ": " << key_buffers.size() << " key copies");
-    CHECK(bytes <= target);
+    INFO("task " << result.num_tasks << ": " << key_buffers.size() << " key copies");
+    CHECK(bytes <= task_target);
+    auto next = join.hash_join->next_probe_range_task();
+    if (!next) { break; }
+    output = join.hash_join->execute(*next, stream);
+  }
+  return result;
+}
+
+}  // namespace
+
+TEST_CASE("a task's output counts the dictionary keys each of its slices copies",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // 4,915,200 output rows of 16 bytes, 75 MiB. Each 512 KiB batch also copies the 384 keys of
+  // 1 KiB, so a single task would hold about 304 MiB.
+  auto const output = run_dictionary_join(49'152, 384);
+  CHECK(output.num_tasks > 1);
+  CHECK(output.total_rows == 4'915'200);
+}
+
+TEST_CASE("dictionary keys larger than an output slice leave the rows half of each slice",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // The 512 keys of 1 KiB exceed a 512 KiB slice, so each slice holds 256 KiB of rows: the 51,200
+  // output rows of 16 bytes take four slices and fit in one task.
+  auto const output = run_dictionary_join(512, 512);
+  CHECK(output.num_tasks == 1);
+  CHECK(output.total_rows == 51'200);
+}
+
+TEST_CASE("a LEFT join's task counts the validity masks its NULL padding adds",
+          "[physical_hash_join][hash_join_probe_ranges]")
+{
+  // 1,850,000 probe rows match none of the 2 build rows. The output takes an INTEGER per side and
+  // 128 TINYINTs, 136 bytes per row, plus the validity masks the NULL padding gives the 129 build
+  // columns: about 281 MiB, more than one task's 256 MiB.
+  constexpr std::size_t num_probe_rows = 1'850'000;
+  constexpr int num_tinyints           = 128;
+  auto& space                          = *get_default_gpu_space();
+  auto const stream                    = default_stream();
+  duckdb::vector<duckdb::LogicalType> right_types{duckdb::LogicalType::INTEGER};
+  std::vector<std::shared_ptr<cucascade::data_batch>> right_columns{
+    make_numeric_batch<int32_t>(space, {0, 0}, cudf::type_id::INT32)};
+  for (int i = 0; i < num_tinyints; ++i) {
+    right_types.push_back(duckdb::LogicalType::TINYINT);
+    right_columns.push_back(make_numeric_batch<int8_t>(space, {1, 2}, cudf::type_id::INT8));
+  }
+  auto const right = concatenate_batches_horizontal(right_columns, space);
+  auto const left  = make_numeric_batch<int32_t>(
+    space, std::vector<int32_t>(num_probe_rows, 1), cudf::type_id::INT32);
+
+  auto join = make_typed_join(
+    duckdb::JoinType::LEFT, task_target, {duckdb::LogicalType::INTEGER}, right_types);
+  auto output = join.hash_join->execute(pipelineable_operator_data({left, right}), stream);
+  std::size_t num_tasks  = 0;
+  std::size_t total_rows = 0;
+  while (output) {
+    ++num_tasks;
+    std::size_t bytes = 0;
+    for (auto const& batch :
+         dynamic_cast<pipelineable_operator_data&>(*output).get_data_batches()) {
+      total_rows += sirius::get_cudf_table_view(*batch).num_rows();
+      bytes += batch->to_read_only().get_data()->get_size_in_bytes();
+    }
+    INFO("task " << num_tasks);
+    CHECK(bytes <= task_target);
     auto next = join.hash_join->next_probe_range_task();
     if (!next) { break; }
     output = join.hash_join->execute(*next, stream);
   }
   CHECK(num_tasks > 1);
-  CHECK(total_rows == 4'915'200);
+  CHECK(total_rows == num_probe_rows);
 }
 
 TEST_CASE("an INNER join probing with its right side pairs the rows of each side correctly",
