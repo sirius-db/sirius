@@ -4,7 +4,7 @@
 //! Convert Sirius telemetry output into a `.quent-browser` file.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -115,20 +115,15 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 fn write_metadata(metadata: &Value, path: Option<&Path>) -> io::Result<()> {
-    fn write_json(mut writer: impl Write, metadata: &Value) -> io::Result<()> {
-        serde_json::to_writer_pretty(&mut writer, metadata)?;
-        writeln!(writer)
-    }
-
     match path {
-        None => write_json(io::stdout().lock(), metadata),
+        None => serde_json::to_writer(io::stdout().lock(), metadata)?,
         Some(path) => {
             let parent = parent_dir(path);
             fs::create_dir_all(parent)?;
             let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            write_json(file.as_file_mut(), metadata)?;
+            serde_json::to_writer(file.as_file_mut(), metadata)?;
             file.persist(path).map_err(|err| err.error)?;
-            Ok(())
         }
     }
+    Ok(())
 }
