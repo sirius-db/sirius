@@ -329,6 +329,9 @@ jobs:
           pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
             --manifest-path experimental/starrocks/Cargo.toml -p starrocks-plan-translator \
             --features native-plan --test native_plan
+          pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo clippy --locked \
+            --manifest-path experimental/starrocks/Cargo.toml -p starrocks-plan-translator \
+            --features native-plan --all-targets -- -D warnings
 
       - name: Scan smoke in no-export hosts (as linked)
         id: smoke

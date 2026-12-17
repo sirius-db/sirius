@@ -24,11 +24,14 @@ pub(super) fn data_type(ty: &TTypeDesc) -> TranslationResult<DataType> {
 
 impl RowLayout {
     pub(super) fn native_slot_index(&self, node: &TExprNode) -> TranslationResult<usize> {
-        if node.node_type != TExprNodeType::SLOT_REF || node.num_children != 0 {
+        if node.node_type != TExprNodeType::SLOT_REF {
             return Err(TranslateError::UnsupportedExpression {
                 node_type: node.node_type,
                 reason: "expected a direct column reference",
             });
+        }
+        if node.num_children != 0 {
+            return Err(TranslateError::malformed("slot reference has children"));
         }
         let slot = node
             .slot_ref
@@ -75,12 +78,39 @@ impl<'a> ExpressionConverter<'a> {
                     let op = Self::comparison(node)?;
                     let left = operands.pop().ok_or_else(missing)?;
                     let right = operands.pop().ok_or_else(missing)?;
+                    if left.data_type() != right.data_type() {
+                        return Err(TranslateError::malformed(
+                            "comparison operands have different types",
+                        )
+                        .into());
+                    }
+                    if left.data_type() == DataType::Boolean
+                        && !matches!(op, Comparison::Equal | Comparison::NotEqual)
+                    {
+                        return Err(TranslateError::UnsupportedExpression {
+                            node_type: node.node_type,
+                            reason: "Boolean values support only = and !=",
+                        }
+                        .into());
+                    }
                     left.compare(op, &right)?
+                }
+                (
+                    TExprNodeType::BINARY_PRED
+                    | TExprNodeType::INT_LITERAL
+                    | TExprNodeType::BOOL_LITERAL
+                    | TExprNodeType::SLOT_REF,
+                    _,
+                ) => {
+                    return Err(TranslateError::malformed(
+                        "invalid child count for native expression",
+                    )
+                    .into());
                 }
                 _ => {
                     return Err(TranslateError::UnsupportedExpression {
                         node_type: node.node_type,
-                        reason: "unsupported native expression or arity",
+                        reason: "unsupported native expression",
                     }
                     .into());
                 }
@@ -107,6 +137,9 @@ impl<'a> ExpressionConverter<'a> {
             Some(TExprOpcode::LE) => Ok(Comparison::LessEqual),
             Some(TExprOpcode::GT) => Ok(Comparison::Greater),
             Some(TExprOpcode::GE) => Ok(Comparison::GreaterEqual),
+            None => Err(TranslateError::malformed(
+                "comparison is missing its opcode",
+            )),
             _ => Err(TranslateError::UnsupportedExpression {
                 node_type: node.node_type,
                 reason: "unsupported comparison opcode",

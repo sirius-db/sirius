@@ -24,6 +24,23 @@ pub enum NativePlanError {
     Builder(#[from] PlanError),
 }
 
+impl NativePlanError {
+    /// Whether the converter encountered an unsupported StarRocks feature.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(
+            self,
+            Self::Fragment(
+                TranslateError::UnsupportedPlanNode { .. }
+                    | TranslateError::UnsupportedExpression { .. }
+                    | TranslateError::UnsupportedType { .. }
+                    | TranslateError::UnsupportedScanRange { .. }
+                    | TranslateError::UnsupportedSink { .. }
+                    | TranslateError::UnsupportedProjection(_)
+            )
+        )
+    }
+}
+
 type Result<T> = std::result::Result<T, NativePlanError>;
 type NativeDescriptors = DescriptorTable<(DataType, bool)>;
 
@@ -80,9 +97,10 @@ impl<'a> FragmentConverter<'a> {
                     || result.is_binary_row == Some(true)
             })
         {
-            return Err(TranslateError::malformed(
-                "native plans require a MySQL text result sink",
-            ));
+            return Err(TranslateError::UnsupportedSink {
+                sink_type: sink.type_,
+                reason: "native plans require a MySQL text result sink",
+            });
         }
         Ok(())
     }
@@ -94,22 +112,31 @@ impl ConvertedRelation {
         let schema = self.root.schema();
         if let Some(output) = output {
             if output.len() != layout.len() {
-                return Err(
-                    TranslateError::malformed("output projection changes the scan width").into(),
-                );
+                return Err(TranslateError::UnsupportedProjection(
+                    "output width differs from the scan",
+                )
+                .into());
             }
             for (index, expr) in output.iter().enumerate() {
+                if expr.nodes.is_empty() {
+                    return Err(TranslateError::malformed("empty output expression").into());
+                }
                 let [slot] = expr.nodes.as_slice() else {
-                    return Err(TranslateError::malformed(
-                        "computed output projection is unsupported",
+                    return Err(TranslateError::UnsupportedProjection(
+                        "native plans support only direct column outputs",
                     )
                     .into());
                 };
-                if layout.native_slot_index(slot)? != index
-                    || data_type(&slot.type_)? != schema.field(index)?.data_type
-                {
+                let source = layout.native_slot_index(slot)?;
+                if data_type(&slot.type_)? != schema.field(source)?.data_type {
                     return Err(TranslateError::malformed(
-                        "output must preserve scan column order and types",
+                        "output slot type disagrees with its descriptor",
+                    )
+                    .into());
+                }
+                if source != index {
+                    return Err(TranslateError::UnsupportedProjection(
+                        "output must preserve scan column order",
                     )
                     .into());
                 }

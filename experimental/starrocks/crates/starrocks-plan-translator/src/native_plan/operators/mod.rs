@@ -25,7 +25,11 @@ trait ConvertOperator: Sized {
 
     fn convert(self, node: &TPlanNode) -> Result<ConvertedRelation> {
         if node.num_children != Self::CHILDREN {
-            return Err(unsupported(node, "invalid child count for native operator").into());
+            return Err(TranslateError::malformed(format!(
+                "invalid child count for {:?} at node {}",
+                node.node_type, node.node_id
+            ))
+            .into());
         }
         self.build(node)
     }
@@ -35,27 +39,33 @@ trait ConvertOperator: Sized {
 
 impl FragmentConverter<'_> {
     pub(super) fn convert_nodes(&self, nodes: &[TPlanNode]) -> Result<ConvertedRelation> {
-        // Visit children first. The supported operators form a unary chain, so
-        // at each step there is at most one translated child.
-        let mut child = None;
-        for node in nodes.iter().rev() {
-            child = Some(match node.node_type {
+        // Inspect ancestors first so an unsupported join is identified before its
+        // second scan can be mistaken for a disconnected child.
+        let (scan, filters) = nodes
+            .split_last()
+            .ok_or_else(|| TranslateError::malformed("empty plan"))?;
+        for node in filters {
+            match node.node_type {
+                TPlanNodeType::SELECT_NODE => (),
                 TPlanNodeType::FILE_SCAN_NODE => {
-                    if child.is_some() {
-                        return Err(unsupported(node, "unexpected input to FILE_SCAN_NODE").into());
-                    }
-                    FileScan { fragment: self }.convert(node)?
-                }
-                TPlanNodeType::SELECT_NODE => {
-                    let input = child
-                        .take()
-                        .ok_or_else(|| unsupported(node, "SELECT requires exactly one input"))?;
-                    Select { input }.convert(node)?
+                    return Err(
+                        TranslateError::malformed("unexpected input to FILE_SCAN_NODE").into(),
+                    );
                 }
                 _ => return Err(unsupported(node, "unsupported native plan operator").into()),
-            });
+            }
         }
-        child.ok_or_else(|| TranslateError::malformed("empty plan").into())
+        let mut relation = match scan.node_type {
+            TPlanNodeType::FILE_SCAN_NODE => FileScan { fragment: self }.convert(scan)?,
+            TPlanNodeType::SELECT_NODE => {
+                return Err(TranslateError::malformed("SELECT requires exactly one input").into());
+            }
+            _ => return Err(unsupported(scan, "unsupported native plan operator").into()),
+        };
+        for node in filters.iter().rev() {
+            relation = Select { input: relation }.convert(node)?;
+        }
+        Ok(relation)
     }
 }
 

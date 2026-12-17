@@ -46,6 +46,7 @@ impl ConvertOperator for FileScan<'_> {
             .collect::<TranslationResult<Vec<_>>>()?;
         let schema = Schema::new(&fields)?;
         let assignment = FileAssignment {
+            node_id: scan.node_id,
             desc,
             tuple: tuple_id,
             slot_ids: &ids,
@@ -79,70 +80,96 @@ impl ConvertOperator for FileScan<'_> {
 // passthrough expressions, file size, overlaps and complete coverage. Verify that
 // this particular scan also preserves the file column order and types.
 struct FileAssignment<'a> {
+    node_id: i32,
     desc: &'a NativeDescriptors,
     tuple: i32,
     slot_ids: &'a [i32],
 }
 
 impl FileAssignment<'_> {
+    fn unsupported(&self, reason: &'static str) -> TranslateError {
+        TranslateError::UnsupportedScanRange {
+            node_id: self.node_id,
+            reason,
+        }
+    }
+
     fn check(&self, ranges: &[TScanRangeParams]) -> TranslationResult<()> {
         for range in ranges.iter().filter(|range| range.empty != Some(true)) {
-            let broker =
-                range.scan_range.broker_scan_range.as_ref().ok_or_else(|| {
-                    TranslateError::malformed("expected a FILES() broker scan range")
-                })?;
+            let broker = range
+                .scan_range
+                .broker_scan_range
+                .as_ref()
+                .ok_or_else(|| self.unsupported("expected a FILES() broker scan range"))?;
             let mapping = &broker.params;
-            if mapping.dest_tuple_id != self.tuple
-                || mapping.src_slot_ids.len() != self.slot_ids.len()
+            if mapping.dest_tuple_id != self.tuple {
+                return Err(TranslateError::malformed(
+                    "file assignment targets a different tuple than its scan",
+                ));
+            }
+            if mapping.src_slot_ids.len() != self.slot_ids.len()
                 || broker.ranges.iter().any(|file| {
                     file.num_of_columns_from_file.is_some_and(|count| {
                         usize::try_from(count).ok() != Some(self.slot_ids.len())
                     })
                 })
             {
-                return Err(TranslateError::malformed(
-                    "file assignment does not match the scan tuple and column count",
-                ));
+                return Err(self.unsupported("file assignment must preserve the scan column count"));
             }
             for (dest, src) in self.slot_ids.iter().zip(&mapping.src_slot_ids) {
                 let dest_slot = self.desc.slot(self.tuple, *dest)?;
                 let src_slot = self.desc.slot(mapping.src_tuple_id, *src)?;
+                let passthrough = mapping
+                    .dest_sid_to_src_sid_without_trans
+                    .as_ref()
+                    .and_then(|slots| slots.get(dest));
                 if let Some(exprs) = &mapping.expr_of_dest_slot {
-                    let bound = exprs
-                        .get(dest)
-                        .and_then(|expr| match expr.nodes.as_slice() {
-                            [node]
-                                if node.node_type == TExprNodeType::SLOT_REF
-                                    && node.num_children == 0 =>
-                            {
-                                node.slot_ref.as_ref()
-                            }
-                            _ => None,
-                        });
-                    if !bound.is_some_and(|slot| {
-                        slot.tuple_id == mapping.src_tuple_id && slot.slot_id == *src
+                    let expr = exprs.get(dest).ok_or_else(|| {
+                        self.unsupported("scan column requires a default or non-positional mapping")
+                    })?;
+                    let [node] = expr.nodes.as_slice() else {
+                        if expr.nodes.is_empty() {
+                            return Err(TranslateError::malformed("empty scan column expression"));
+                        }
+                        return Err(self.unsupported("computed scan column mapping"));
+                    };
+                    if node.node_type != TExprNodeType::SLOT_REF {
+                        return Err(self.unsupported("computed scan column mapping"));
+                    }
+                    let bound = node
+                        .slot_ref
+                        .as_ref()
+                        .filter(|_| node.num_children == 0)
+                        .ok_or_else(|| {
+                            TranslateError::malformed("invalid slot reference in scan mapping")
+                        })?;
+                    self.desc.slot(bound.tuple_id, bound.slot_id)?;
+                    if passthrough.is_some_and(|id| {
+                        *id != bound.slot_id || bound.tuple_id != mapping.src_tuple_id
                     }) {
                         return Err(TranslateError::malformed(
-                            "scan column must directly reference its assigned file slot",
+                            "scan passthrough mapping contradicts its slot expression",
+                        ));
+                    }
+                    if bound.tuple_id != mapping.src_tuple_id || bound.slot_id != *src {
+                        return Err(self.unsupported(
+                            "scan column order differs from the assigned file slots",
                         ));
                     }
                 }
-                if mapping
-                    .dest_sid_to_src_sid_without_trans
-                    .as_ref()
-                    .and_then(|slots| slots.get(dest))
-                    .is_some_and(|id| id != src)
-                {
-                    return Err(TranslateError::malformed(
-                        "scan passthrough mapping disagrees with the assigned file slot",
-                    ));
+                if let Some(id) = passthrough {
+                    self.desc.slot(mapping.src_tuple_id, *id)?;
+                    if id != src {
+                        return Err(
+                            self.unsupported("scan passthrough reorders the assigned file slots")
+                        );
+                    }
                 }
                 if dest_slot.col_name != src_slot.col_name
                     || dest_slot.slot_type.map(|v| v.0) != src_slot.slot_type.map(|v| v.0)
                 {
-                    return Err(TranslateError::malformed(
-                        "scan column mapping changes the file column order or type",
-                    ));
+                    return Err(self
+                        .unsupported("scan column mapping changes the file column order or type"));
                 }
             }
         }

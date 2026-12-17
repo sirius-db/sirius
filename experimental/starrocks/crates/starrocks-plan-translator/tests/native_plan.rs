@@ -1,10 +1,11 @@
 //! Replay real, resolved FE assignments without creating an engine context.
 
 use sirius::{Comparison, DataType, Expression, Field, Plan, PlanNode, PlanNodeKind, Schema};
-use starrocks_plan_translator::build_sirius_plan;
+use starrocks_plan_translator::{NativePlanError, TranslateError, build_sirius_plan};
 use starrocks_thrift::exprs::{TBoolLiteral, TExprNodeType};
 use starrocks_thrift::internal_service::TExecPlanFragmentParams;
 use starrocks_thrift::opcodes::TExprOpcode;
+use starrocks_thrift::plan_nodes::TBrokerScanRange;
 use starrocks_thrift::plan_nodes::{TPlanNode, TPlanNodeType};
 use thrift::protocol::{TBinaryInputProtocol, TSerializable};
 
@@ -25,6 +26,20 @@ fn nodes(params: &mut TExecPlanFragmentParams) -> &mut Vec<TPlanNode> {
         .as_mut()
         .unwrap()
         .nodes
+}
+
+fn broker(params: &mut TExecPlanFragmentParams) -> &mut TBrokerScanRange {
+    params
+        .params
+        .as_mut()
+        .unwrap()
+        .per_node_scan_ranges
+        .get_mut(&0)
+        .unwrap()[0]
+        .scan_range
+        .broker_scan_range
+        .as_mut()
+        .unwrap()
 }
 
 // Compare the builder descriptions to also check predicate operand order without
@@ -133,18 +148,7 @@ fn select_over_scan_scopes_each_predicate_to_its_input() {
 #[test]
 fn refuses_partial_file_even_when_it_is_the_only_assignment() {
     let mut params = decode(IDS);
-    let range = &mut params
-        .params
-        .as_mut()
-        .unwrap()
-        .per_node_scan_ranges
-        .get_mut(&0)
-        .unwrap()[0]
-        .scan_range
-        .broker_scan_range
-        .as_mut()
-        .unwrap()
-        .ranges[0];
+    let range = &mut broker(&mut params).ranges[0];
     range.start_offset = 1;
     range.size -= 1;
     assert!(
@@ -185,12 +189,9 @@ fn refuses_cast_limit_and_changed_output() {
         .as_mut()
         .unwrap()
         .swap(0, 1);
-    assert!(
-        build_sirius_plan(&reordered)
-            .unwrap_err()
-            .to_string()
-            .contains("order")
-    );
+    let err = build_sirius_plan(&reordered).unwrap_err();
+    assert!(err.is_unsupported());
+    assert!(err.to_string().contains("order"));
 }
 
 #[test]
@@ -206,19 +207,35 @@ fn boolean_column_and_literal_obey_builder_comparison_rules() {
         .nodes[0]
         .clone();
     let predicate = &mut nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes;
+    let integer_literal = predicate[2].clone();
     predicate[1] = active.clone();
     predicate[2].type_ = active.type_;
     predicate[2].node_type = TExprNodeType::BOOL_LITERAL;
     predicate[2].int_literal = None;
     predicate[2].bool_literal = Some(TBoolLiteral::new(true));
-    predicate[0].opcode = Some(TExprOpcode::EQ);
-    let plan = build_sirius_plan(&params).unwrap();
-    assert_eq!(plan.root().kind(), PlanNodeKind::Filter);
-    nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes[0].opcode = Some(TExprOpcode::GT);
-    assert!(matches!(
-        build_sirius_plan(&params),
-        Err(starrocks_plan_translator::NativePlanError::Builder(_))
-    ));
+    for op in [TExprOpcode::EQ, TExprOpcode::NE] {
+        nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes[0].opcode = Some(op);
+        assert_eq!(
+            build_sirius_plan(&params).unwrap().root().kind(),
+            PlanNodeKind::Filter
+        );
+    }
+    for op in [
+        TExprOpcode::LT,
+        TExprOpcode::LE,
+        TExprOpcode::GT,
+        TExprOpcode::GE,
+    ] {
+        nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes[0].opcode = Some(op);
+        let err = build_sirius_plan(&params).unwrap_err();
+        assert!(err.is_unsupported());
+        assert!(matches!(
+            err,
+            NativePlanError::Fragment(TranslateError::UnsupportedExpression { .. })
+        ));
+    }
+    nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes[2] = integer_literal;
+    assert!(!build_sirius_plan(&params).unwrap_err().is_unsupported());
 }
 
 #[test]
@@ -255,12 +272,9 @@ fn traversal_rejects_disconnected_scans_and_missing_select_input() {
     select.node_type = TPlanNodeType::SELECT_NODE;
     select.num_children = 1;
     select.file_scan_node = None;
-    assert!(
-        build_sirius_plan(&params)
-            .unwrap_err()
-            .to_string()
-            .contains("exactly one input")
-    );
+    let err = build_sirius_plan(&params).unwrap_err();
+    assert!(!err.is_unsupported());
+    assert!(err.to_string().contains("exactly one input"));
 }
 
 #[test]
@@ -286,4 +300,115 @@ fn operators_reject_incorrect_declared_child_counts() {
             .to_string()
             .contains("child count")
     );
+}
+
+#[test]
+fn literal_left_comparison_preserves_operand_order() {
+    let mut params = decode(IDS);
+    let predicate = &mut nodes(&mut params)[0].conjuncts.as_mut().unwrap()[0].nodes;
+    predicate.swap(1, 2);
+    predicate[0].opcode = Some(TExprOpcode::LT);
+    let plan = build_sirius_plan(&params).unwrap();
+    let scan =
+        PlanNode::scan_parquet("/tmp/sirius-2838/ids.parquet", &plan.root().schema()).unwrap();
+    let pred = Expression::literal_int64(10)
+        .unwrap()
+        .compare(Comparison::Less, &scan.column(0).unwrap())
+        .unwrap();
+    let expected = Plan::from_root(&scan.filter(&pred).unwrap()).unwrap();
+    assert_eq!(plan.describe(), expected.describe());
+}
+
+#[test]
+fn output_errors_distinguish_unsupported_shapes_from_missing_payloads() {
+    let mut params = decode(IDS);
+    let predicate = nodes(&mut params)[0].conjuncts.as_ref().unwrap()[0].clone();
+    params.fragment.as_mut().unwrap().output_exprs = Some(vec![predicate]);
+    let err = build_sirius_plan(&params).unwrap_err();
+    assert!(err.is_unsupported());
+    assert_eq!(
+        err.to_string(),
+        "unsupported output projection: native plans support only direct column outputs"
+    );
+
+    let mut params = decode(IDS);
+    params
+        .fragment
+        .as_mut()
+        .unwrap()
+        .output_exprs
+        .as_mut()
+        .unwrap()[0]
+        .nodes[0]
+        .slot_ref = None;
+    assert!(!build_sirius_plan(&params).unwrap_err().is_unsupported());
+    let mut params = decode(IDS);
+    params
+        .fragment
+        .as_mut()
+        .unwrap()
+        .output_sink
+        .as_mut()
+        .unwrap()
+        .result_sink
+        .as_mut()
+        .unwrap()
+        .is_binary_row = Some(true);
+    assert!(build_sirius_plan(&params).unwrap_err().is_unsupported());
+    params.fragment.as_mut().unwrap().output_sink = None;
+    assert!(!build_sirius_plan(&params).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn scan_errors_distinguish_projection_from_contradictory_metadata() {
+    let mut params = decode(SCORES);
+    let mapping = &mut broker(&mut params).params;
+    mapping.src_slot_ids.swap(0, 1);
+    assert!(build_sirius_plan(&params).unwrap_err().is_unsupported());
+
+    let mut params = decode(SCORES);
+    let mapping = &mut broker(&mut params).params;
+    let (&dest, expr) = mapping
+        .expr_of_dest_slot
+        .as_ref()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    let source = expr.nodes[0].slot_ref.as_ref().unwrap().slot_id;
+    let other = *mapping
+        .src_slot_ids
+        .iter()
+        .find(|id| **id != source)
+        .unwrap();
+    mapping
+        .dest_sid_to_src_sid_without_trans
+        .get_or_insert_with(Default::default)
+        .insert(dest, other);
+    let err = build_sirius_plan(&params).unwrap_err();
+    assert!(!err.is_unsupported());
+    assert!(err.to_string().contains("contradicts"));
+
+    let mut params = decode(IDS);
+    broker(&mut params).ranges[0].start_offset = -1;
+    assert!(!build_sirius_plan(&params).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn valid_branching_operator_reports_unsupported_before_visiting_its_scans() {
+    let mut params = decode(IDS);
+    let scan = nodes(&mut params)[0].clone();
+    let mut join = scan.clone();
+    join.node_type = TPlanNodeType::HASH_JOIN_NODE;
+    join.num_children = 2;
+    *nodes(&mut params) = vec![join, scan.clone(), scan];
+    let err = build_sirius_plan(&params).unwrap_err();
+    assert!(err.is_unsupported());
+    assert!(matches!(
+        err,
+        NativePlanError::Fragment(TranslateError::UnsupportedPlanNode {
+            node_type: TPlanNodeType::HASH_JOIN_NODE,
+            ..
+        })
+    ));
 }
