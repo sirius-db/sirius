@@ -24,12 +24,14 @@
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
 #include "op/sirius_physical_result_collector.hpp"
+#include "op/sirius_physical_streaming_source.hpp"
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 #include "sirius_interface.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
+#include <cucascade/data/data_repository.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 
 #include <algorithm>
@@ -279,27 +281,44 @@ TEST_CASE_METHOD(exchange_plans,
                  "a standalone exchange sink propagates a synchronous close failure",
                  "[integration][exchange][plan_ends]")
 {
-  auto const zero_tasks = GENERATE(true, false);
-  CAPTURE(zero_tasks);
-  // Isolate the upstream stream from the output's query-wide abort.
-  auto const upstream = make_stream_id(1, 1);
-  auto const output   = make_stream_id(2, 1);
-  auto receiver       = std::make_shared<rejecting_receiver>();
+  auto const output = make_stream_id(2, 1);
+  auto receiver     = std::make_shared<rejecting_receiver>();
   service->attach(output, receiver);
-  if (zero_tasks) { service->close(upstream, 0); }
-  auto input = zero_tasks ? source(upstream, /*emit_empty_batch=*/false) : values(false);
-  run(
-    sink(output, std::move(input)),
-    [&](sirius::sirius_engine& engine) {
-      auto pipeline = engine.sirius_physical_plan->get_pipeline();
-      REQUIRE(pipeline);
-      CHECK(pipeline->get_tasks_created() == (zero_tasks ? 0 : 1));
-      CHECK(pipeline->get_tasks_completed() == (zero_tasks ? 0 : 1));
-      CHECK_FALSE(pipeline->is_pipeline_finished());
-      check_error("finalize", pipeline->finalize_error(), receiver->rejection);
-    },
-    receiver->rejection);
-  CHECK(receiver->batches == (zero_tasks ? 0 : 1));
+  auto check_rejection = [&](plan input, std::size_t expected_tasks) {
+    // A pre-closed stream can fail startup before the sink is bound to its pipeline.
+    auto* head = input.get();
+    run(
+      sink(output, std::move(input)),
+      [&](sirius::sirius_engine&) {
+        auto pipeline = head->get_pipeline();
+        REQUIRE(pipeline);
+        CHECK(pipeline->get_tasks_created() == expected_tasks);
+        CHECK(pipeline->get_tasks_completed() == expected_tasks);
+        CHECK_FALSE(pipeline->is_pipeline_finished());
+        check_error("finalize", pipeline->finalize_error(), receiver->rejection);
+      },
+      receiver->rejection);
+    CHECK(receiver->batches == expected_tasks);
+  };
+
+  SECTION("the last GPU task closes the sink") { check_rejection(values(false), 1); }
+  SECTION("the task creator observes exchange EOS without creating a task")
+  {
+    // Isolate the upstream stream from the output's query-wide abort.
+    auto const upstream = make_stream_id(1, 1);
+    service->close(upstream, 0);
+    check_rejection(source(upstream, /*emit_empty_batch=*/false), 0);
+  }
+  SECTION("an empty streaming source reaches EOS during pipeline binding")
+  {
+    auto input = duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(
+      sirius::from_duckdb_vec(types),
+      0,
+      std::make_shared<cucascade::shared_data_repository>(),
+      std::set<sirius::exec::sender_id_t>{0});
+    input->close_input(0);
+    check_rejection(std::move(input), 0);
+  }
   CHECK(receiver->ends == 1);
   CHECK(receiver->errors == 1);
   REQUIRE(receiver->aborted);
