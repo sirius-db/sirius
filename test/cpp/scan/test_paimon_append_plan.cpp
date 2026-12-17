@@ -2,10 +2,10 @@
 #include "catch.hpp"
 #include "op/scan/paimon/paimon_append_plan.hpp"
 #include "op/scan/paimon/paimon_query_budget.hpp"
+#include "scan/paimon_test_inputs.hpp"
 #include "scan_manager/preparation_test_support.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
-#include <dlfcn.h>
 #include <paimon/fs/file_system_factory.h>
 
 #include <array>
@@ -21,7 +21,7 @@ namespace {
 using namespace sirius::op::scan;
 namespace fs = std::filesystem;
 struct planner {
-  fs::path root = fs::path(SIRIUS_PAIMON_TEST_DATA) / "append_basic";
+  fs::path root = sirius::test::paimon_reference_db() / "append_basic";
   paimon_read_metadata metadata{root.string(), "main", {}, 0, 2, {}};
   std::weak_ptr<void> retained;
   paimon_planning_environment env{std::make_shared<int>(1),
@@ -36,14 +36,7 @@ struct planner {
                                   }};
   planner()
   {
-    static const bool loaded = [] {
-      for (auto lib :
-           {SIRIUS_PAIMON_LOCAL_MODULE, SIRIUS_PAIMON_AVRO_MODULE, SIRIUS_PAIMON_PARQUET_MODULE}) {
-        if (!dlopen(lib, RTLD_NOW | RTLD_LOCAL)) throw std::runtime_error(dlerror());
-      }
-      return true;
-    }();
-    (void)loaded;
+    sirius::test::load_paimon_modules();
     std::ifstream file(root / "schema/schema-0");
     REQUIRE(file.good());
     std::ostringstream json;
