@@ -265,10 +265,10 @@ void streaming_fragment::build()
 
     duckdb::unique_ptr<op::sirius_physical_operator> subtree;
     {
-      // create_plan reads the pinned-table registry, which only the slot keeps stable. run()
-      // opens the window and compares this epoch to detect a stale plan.
+      // Shared planning excludes pin changes without draining unrelated execution windows.
+      // run() rechecks the epoch for changes between planning and execution.
       duckdb::SiriusContext::SlotGuard plan_slot(
-        sirius_ctx, _context, sirius::exec::query_admission::access::maintenance);
+        sirius_ctx, _context, sirius::exec::query_admission::access::planning);
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
@@ -301,8 +301,7 @@ void streaming_fragment::run()
       throw sirius::invalid_input_exception("streaming_fragment: already running");
     default: throw sirius::invalid_input_exception("streaming_fragment: already run");
   }
-  // Waiting on an open input would hold the query window, and so every other query on this
-  // engine, until another thread closed it.
+  // Waiting on an open input could hold the last query slot needed by its producer.
   for (auto id : _session.input_streams()) {
     if (!_session.input_closed(id)) {
       throw sirius::invalid_input_exception(
