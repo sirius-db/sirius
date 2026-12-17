@@ -51,6 +51,23 @@ TEST_CASE("Paimon charges both runs even when very few keys overlap", "[paimon_m
   REQUIRE(deduplicate_workspace(p, 2) == (2 * 4 + 4 + 3) * 512 + 2048);
 }
 
+TEST_CASE("Paimon budgets reinsert runs and compacted output separately", "[paimon_merge_group]")
+{
+  constexpr uint64_t grant = 64ULL * 1024 * 1024;
+  merge_layout p{{{"a", 939222, 1, 939222}, {"b", 10000, 1, 10000}, {"c", 100, 1, 100}},
+                 {{{{0}, {1}, {2}}}}};
+  REQUIRE(deduplicate_workspace(p, 3) <= grant);
+  p.files = {{"a", 1398102, 1, 4194304}, {"b", 1398101, 2, 4194302}, {"c", 1398101, 3, 4194303}};
+  REQUIRE(deduplicate_workspace(p, 3) > grant);
+
+  // Even a single compacted run needs winners, predicates and output.
+  // At row 33 the wide data buffers cross a 256-byte boundary.
+  merge_layout compacted{{{"a", 33, 1, 33}}, {{{{0}}}}};
+  REQUIRE(deduplicate_workspace(compacted, 1) == 4 * (768 + 512) + 2048);
+  compacted.files[0] = {"a", 2500000, 1, 2500000};
+  REQUIRE(deduplicate_workspace(compacted, 1) > grant);
+}
+
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")
 {
   // Two runs, three files. Each decoded run may have several batches.
