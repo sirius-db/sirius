@@ -366,12 +366,13 @@ TEST_CASE("public execution filters the expected values",
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
   REQUIRE(status == SIRIUS_SUCCESS);
-  started = execution.release();
-  sirius_execution_report report{};
-  const auto outcome = sirius_execution_wait(&started, &report, nullptr);
+  started                         = execution.release();
+  sirius_execution_report* report = nullptr;
+  const auto outcome              = sirius_execution_wait(&started, &report, nullptr);
+  auto owned_report               = own<sirius_execution_report_destroy>(report);
   execution.reset(started);
   REQUIRE(outcome == SIRIUS_SUCCESS);
-  CHECK(report.rows == 2);
+  CHECK(sirius_execution_report_rows(report) == 2);
   std::ranges::sort(values);
   CHECK(values == std::vector<int64_t>{2, 3});
 }
@@ -429,12 +430,14 @@ TEST_CASE("public execution reports a malformed Parquet footer as a source misma
   auto owned_reader = own<release_reader>(&reader);
   REQUIRE(status == SIRIUS_SUCCESS);
 
-  started = execution.release();
-  sirius_execution_report report{};
-  const auto result = sirius_execution_wait(&started, &report, &error);
+  started                         = execution.release();
+  sirius_execution_report* report = nullptr;
+  const auto result               = sirius_execution_wait(&started, &report, &error);
+  auto owned_report               = own<sirius_execution_report_destroy>(report);
   execution.reset(started);
   diagnostic.reset(error);
   CHECK(result == SIRIUS_SOURCE_MISMATCH);
+  CHECK(report == nullptr);
   REQUIRE(diagnostic);
   CHECK(
     std::string_view(sirius_error_message(diagnostic.get())).find("invalid compact field type") !=
@@ -471,16 +474,16 @@ TEST_CASE("public host output reports allocation failure to the reader and execu
   const char* reader_error = reader.get_last_error(&reader);
   CHECK(allocator_called.load() == fail_buffer);
 
-  started = execution.release();
-  sirius_execution_report report{1, 1};
+  started                  = execution.release();
+  auto* report             = reinterpret_cast<sirius_execution_report*>(&started);
   sirius_error* wait_error = nullptr;
   const auto wait_status   = sirius_execution_wait(&started, &report, &wait_error);
+  auto owned_report        = own<sirius_execution_report_destroy>(report);
   execution.reset(started);
   auto owned_wait_error = own<sirius_error_destroy>(wait_error);
   CHECK(wait_status == SIRIUS_ALLOCATION_FAILURE);
   CHECK(started == nullptr);
-  CHECK(report.rows == 0);
-  CHECK(report.batches == 0);
+  CHECK(report == nullptr);
   REQUIRE(reader_error != nullptr);
   REQUIRE(wait_error != nullptr);
   CHECK(std::string_view(reader_error) == std::string_view(sirius_error_message(wait_error)));
@@ -524,13 +527,14 @@ TEST_CASE("public execution counts without materializing host results",
   CHECK(had_stream == release_early);
   REQUIRE(ready == std::future_status::ready);
   CHECK(stream.release == nullptr);
-  started = execution.release();
-  sirius_execution_report report{};
-  const auto result = sirius_execution_wait(&started, &report, nullptr);
+  started                         = execution.release();
+  sirius_execution_report* report = nullptr;
+  const auto result               = sirius_execution_wait(&started, &report, nullptr);
+  auto owned_report               = own<sirius_execution_report_destroy>(report);
   execution.reset(started);
   CHECK(result == SIRIUS_SUCCESS);
-  CHECK(report.rows == 3);
-  CHECK(report.batches > 0);
+  CHECK(sirius_execution_report_rows(report) == 3);
+  CHECK(sirius_execution_report_batches(report) > 0);
   CHECK_FALSE(allocator_called.load());
 }
 
@@ -672,13 +676,14 @@ TEST_CASE("public host reader drains multiple batches and discards them after fa
   for (size_t i = 0; i < values.size(); ++i)
     CHECK(values[i] == static_cast<int64_t>(i));
 
-  started = execution.release();
-  sirius_execution_report report{};
-  const auto outcome = sirius_execution_wait(&started, &report, nullptr);
+  started                         = execution.release();
+  sirius_execution_report* report = nullptr;
+  const auto outcome              = sirius_execution_wait(&started, &report, nullptr);
+  auto owned_report               = own<sirius_execution_report_destroy>(report);
   execution.reset(started);
   REQUIRE(outcome == SIRIUS_SUCCESS);
-  CHECK(report.rows == values.size());
-  CHECK(report.batches == batches);
+  CHECK(sirius_execution_report_rows(report) == values.size());
+  CHECK(sirius_execution_report_batches(report) == batches);
 }
 
 TEST_CASE("the C99 SDK can read an Arrow batch", "[public_context][isolated_context][start]")
@@ -729,13 +734,14 @@ TEST_CASE("closing the public stream discards an in-flight host allocation failu
   owned_stream.reset();
   close_completed.set_value();
 
-  started = execution.release();
-  sirius_execution_report report{};
-  const auto outcome = sirius_execution_wait(&started, &report, nullptr);
+  started                         = execution.release();
+  sirius_execution_report* report = nullptr;
+  const auto outcome              = sirius_execution_wait(&started, &report, nullptr);
+  auto owned_report               = own<sirius_execution_report_destroy>(report);
   execution.reset(started);
   REQUIRE(outcome == SIRIUS_SUCCESS);
-  CHECK(report.rows == 3);
-  CHECK(report.batches > 0);
+  CHECK(sirius_execution_report_rows(report) == 3);
+  CHECK(sirius_execution_report_batches(report) > 0);
 }
 
 TEST_CASE("a public stream preserves cancellation when diagnostic allocation fails",

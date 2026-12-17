@@ -365,10 +365,9 @@ TEST_CASE("public start and wait reject missing handles", "[public_context][star
   CHECK(error != nullptr);
   sirius_error_destroy(error);
 
-  sirius_execution_report report{1, 1};
+  auto* report = reinterpret_cast<sirius_execution_report*>(&execution);
   CHECK(sirius_execution_wait(&execution, &report, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(report.rows == 0);
-  CHECK(report.batches == 0);
+  CHECK(report == nullptr);
   sirius_execution_destroy(nullptr);
 }
 
@@ -415,7 +414,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
       REQUIRE(nested);
       scan = std::move(nested);
     }
-    auto collector = scan->output("result");
+    auto collector = scan->output("orders");
     REQUIRE(collector);
     auto plan = sirius::Plan::from_root(*collector);
     REQUIRE(plan);
@@ -443,6 +442,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
                                                                         release_schema);
     REQUIRE(output_schema.n_children == 1);
     CHECK(std::string_view(output_schema.format) == "+s");
+    CHECK(std::string_view(output_schema.name) == "orders");
     CHECK(std::string_view(output_schema.children[0]->name) == "count");
     CHECK(std::string_view(output_schema.children[0]->format) == "l");
     CHECK((output_schema.children[0]->flags & ARROW_FLAG_NULLABLE) != 0);
@@ -450,8 +450,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto report = std::move(started->execution).wait();
     INFO((report ? "" : report.error().message));
     REQUIRE(report);
-    CHECK(report->rows == 1);
-    CHECK(report->batches > 0);
+    CHECK(report->rows() == 1);
+    CHECK(report->batches() > 0);
     auto reused = std::move(started->execution).wait();
     REQUIRE_FALSE(reused);
     CHECK(reused.error().code == sirius::ErrorCode::invalid_argument);
@@ -488,6 +488,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     // Moved-out children own what they need after parent release and engine shutdown.
     auto replacement = sirius::Context::create(*config);
     REQUIRE(replacement);
+    CHECK(report->output_name() == "orders");
+    CHECK(report->rows() == 1);
     CHECK(static_cast<const int64_t*>(column.buffers[1])[column.offset] == 2);
     CHECK(std::string_view(field.name) == "count");
   }
@@ -517,7 +519,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto report = std::move(recovered->execution).wait();
     INFO((report ? "" : report.error().message));
     REQUIRE(report);
-    CHECK(report->rows == 3);
+    CHECK(report->rows() == 3);
   }
 
   SECTION("transfer the result to an Arrow stream consumer")
@@ -558,8 +560,9 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     CHECK_FALSE(started->output);
     auto report = std::move(started->execution).wait();
     REQUIRE(report);
-    CHECK(report->rows == 1);
-    CHECK(report->batches == 1);
+    CHECK(report->rows() == 1);
+    CHECK(report->batches() == 1);
+    CHECK(report->output_name() == "orders");
   }
 
   SECTION("dropping the reader still lets the query finish")
@@ -572,8 +575,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto report = std::move(started->execution).wait();
     INFO((report ? "" : report.error().message));
     REQUIRE(report);
-    CHECK(report->rows == 3);
-    CHECK(report->batches > 0);
+    CHECK(report->rows() == 3);
+    CHECK(report->batches() > 0);
   }
 
   SECTION("starting reads a relative source from the directory where it was prepared")
@@ -595,7 +598,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto report = std::move(started->execution).wait();
     INFO((report ? "" : report.error().message));
     REQUIRE(report);
-    CHECK(report->rows == 3);
+    CHECK(report->rows() == 3);
   }
 
   SECTION("an empty result still exports a schema")
@@ -626,8 +629,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     CHECK_FALSE(read->has_value());
     auto report = std::move(started->execution).wait();
     REQUIRE(report);
-    CHECK(report->rows == 0);
-    CHECK(report->batches == 0);
+    CHECK(report->rows() == 0);
+    CHECK(report->batches() == 0);
   }
 
   SECTION("dropping the execution leaves the reader safe to use")
@@ -712,7 +715,7 @@ TEST_CASE("public host Arrow output preserves values and nulls",
   CHECK(actual == expected);
   auto report = std::move(started->execution).wait();
   REQUIRE(report);
-  CHECK(report->rows == 3);
+  CHECK(report->rows() == 3);
 }
 
 #if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_INFO
@@ -756,7 +759,7 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
   REQUIRE(started->output);
   auto report = std::move(started->execution).wait();
   REQUIRE(report);
-  CHECK(report->rows == 3);
+  CHECK(report->rows() == 3);
 
   const auto records = logs.records();
   REQUIRE(std::ranges::count_if(records, allocation) == 1);

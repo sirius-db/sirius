@@ -13,6 +13,8 @@
 #include <cerrno>
 #include <exception>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -210,9 +212,16 @@ sirius_status sirius_batch_reader_into_arrow_stream(sirius_batch_reader** reader
   });
 }
 
+struct sirius_execution_report {
+  std::string output_name;
+  uint64_t rows    = 0;
+  uint64_t batches = 0;
+};
+
 struct sirius_execution {
   std::shared_ptr<duckdb::SiriusContext> runtime;
   std::shared_ptr<sirius::output::arrow_result_state> result;
+  std::unique_ptr<sirius_execution_report> report;
   // Destroyed first. Its destructor requests stop and joins before the worker's state is freed.
   std::jthread worker;
 };
@@ -244,6 +253,8 @@ sirius_status sirius::c_api::start_observing_batches(
       std::make_shared<const operator_params>(plan->engine->get_config().get_operator_params());
 
     auto execution               = std::make_unique<sirius_execution>();
+    const auto& output           = std::get<plan::output>(plan->root.plan_node.value);
+    execution->report            = std::make_unique<sirius_execution_report>(output.name);
     execution->runtime           = plan->engine;
     execution->result            = std::make_shared<arrow_result_state>();
     execution->result->accepting = materialize;
@@ -303,11 +314,11 @@ sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
 }
 
 sirius_status sirius_execution_wait(sirius_execution** execution,
-                                    sirius_execution_report* out_report,
+                                    sirius_execution_report** out_report,
                                     sirius_error** error) noexcept
 {
   using namespace sirius::c_api;
-  if (out_report) *out_report = {};
+  if (out_report) *out_report = nullptr;
   return invoke(error, [&] {
     if (!execution || !*execution || !out_report) {
       return fail(SIRIUS_INVALID_ARGUMENT, "An execution and report output are required", error);
@@ -316,10 +327,28 @@ sirius_status sirius_execution_wait(sirius_execution** execution,
     state->worker.join();
     const auto status = result_status(*state->result->outcome, error);
     if (status != SIRIUS_SUCCESS) return status;
-    *out_report = {state->result->rows.load(std::memory_order_relaxed),
-                   state->result->batch_count.load(std::memory_order_relaxed)};
+    state->report->rows    = state->result->rows.load(std::memory_order_relaxed);
+    state->report->batches = state->result->batch_count.load(std::memory_order_relaxed);
+    *out_report            = state->report.release();
     return sirius_status{SIRIUS_SUCCESS};
   });
 }
 
 void sirius_execution_destroy(sirius_execution* execution) noexcept { delete execution; }
+
+const char* sirius_execution_report_output_name(const sirius_execution_report* report) noexcept
+{
+  return report ? report->output_name.c_str() : nullptr;
+}
+
+uint64_t sirius_execution_report_rows(const sirius_execution_report* report) noexcept
+{
+  return report ? report->rows : 0;
+}
+
+uint64_t sirius_execution_report_batches(const sirius_execution_report* report) noexcept
+{
+  return report ? report->batches : 0;
+}
+
+void sirius_execution_report_destroy(sirius_execution_report* report) noexcept { delete report; }

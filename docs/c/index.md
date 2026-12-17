@@ -223,8 +223,8 @@ Preparation opens no files unless sirius_context_prepare_with() asks for an earl
 `sirius_prepared_plan_start()` consumes a prepared plan, lowers it and dispatches a native
 execution. A lowering or dispatch failure is returned by start. Admission, file-open and
 query failures are returned by `sirius_execution_wait()`, which consumes the execution and
-returns row and batch counts on success. The execution retains the engine after its context
-handle is destroyed.
+returns an owned report with the output name, rows and nonempty batch counts on success.
+The execution retains the engine after its context handle is destroyed.
 
 With the default materialized delivery, start returns one `sirius_batch_reader` across the
 admitted GPUs. Read batches with `sirius_batch_reader_next()` for typed Sirius errors,
@@ -254,8 +254,9 @@ if (status == SIRIUS_SUCCESS &&
     if (message) fprintf(stderr, "%s\n", message);
   }
   stream.release(&stream);
-  sirius_execution_report report;
+  sirius_execution_report *report = NULL;
   status = sirius_execution_wait(&execution, &report, NULL);
+  sirius_execution_report_destroy(report);
 }
 sirius_batch_reader_destroy(reader);
 sirius_execution_destroy(execution);

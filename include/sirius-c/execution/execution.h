@@ -53,13 +53,24 @@ sirius_batch_reader_into_arrow_stream(sirius_batch_reader** reader,
  */
 SIRIUS_EXPORT void sirius_batch_reader_destroy(sirius_batch_reader* reader) SIRIUS_C_NOEXCEPT;
 
-/** Counts of rows and nonempty batches in the single logical result across admitted GPUs.
- * Counts are available even when the caller skips or drops the host stream.
- */
-typedef struct sirius_execution_report {
-  uint64_t rows;
-  uint64_t batches;
-} sirius_execution_report;
+/** Immutable report for a successful execution. Owns its output name and counts. */
+typedef struct sirius_execution_report sirius_execution_report;
+
+/** Borrow the terminal name until the report is destroyed, or return NULL for a NULL report. */
+SIRIUS_EXPORT const char* sirius_execution_report_output_name(const sirius_execution_report* report)
+  SIRIUS_C_NOEXCEPT;
+
+/** Return the number of rows produced by the terminal, including for discard delivery. */
+SIRIUS_EXPORT uint64_t sirius_execution_report_rows(const sirius_execution_report* report)
+  SIRIUS_C_NOEXCEPT;
+
+/** Return the number of nonempty batches produced by the terminal. */
+SIRIUS_EXPORT uint64_t sirius_execution_report_batches(const sirius_execution_report* report)
+  SIRIUS_C_NOEXCEPT;
+
+/** Destroy a report. A NULL handle is allowed. */
+SIRIUS_EXPORT void sirius_execution_report_destroy(sirius_execution_report* report)
+  SIRIUS_C_NOEXCEPT;
 
 /** Wait for the query to finish and release its execution handle.
  *
@@ -67,23 +78,28 @@ typedef struct sirius_execution_report {
  * SIRIUS_INVALID_ARGUMENT without consuming the handle. Otherwise, set *execution to NULL
  * and block until the worker exits, even if the query fails.
  *
- * On SIRIUS_SUCCESS, *out_report contains the query's output row and batch counts.
- * On failure, a supplied report is zeroed and optional out_error receives an owned
- * diagnostic or NULL. Release the diagnostic with sirius_error_destroy(). Failures include:
+ * On SIRIUS_SUCCESS, *out_report owns the report. The report can outlive the execution and
+ * the engine. On failure, a supplied report slot is cleared and optional out_error receives
+ * an owned diagnostic or NULL. Release the diagnostic with sirius_error_destroy().
+ * Failures include:
  * - SIRIUS_SOURCE_MISMATCH if the input changed, cannot be read or does not match the plan;
  * - SIRIUS_ALLOCATION_FAILURE if the query runs out of memory;
+ * - SIRIUS_CANCELLED if cancellation was the terminal outcome;
  * - SIRIUS_INTERNAL_ERROR for unexpected admission or execution failures.
  *
  * @code{.c}
- * sirius_execution_report report;
+ * sirius_execution_report *report = NULL;
  * sirius_error *error = NULL;
  * sirius_status status = sirius_execution_wait(&execution, &report, &error);
- * if (status == SIRIUS_SUCCESS) { printf("%" PRIu64 " rows\n", report.rows); }
+ * if (status == SIRIUS_SUCCESS) {
+ *   printf("%" PRIu64 " rows\n", sirius_execution_report_rows(report));
+ * }
+ * sirius_execution_report_destroy(report);
  * sirius_error_destroy(error);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_execution_wait(sirius_execution** execution,
-                                                  sirius_execution_report* out_report,
+                                                  sirius_execution_report** out_report,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
 /** Release an execution without collecting a report or diagnostic.

@@ -11,14 +11,42 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace sirius {
 
-/// Counts of rows and nonempty batches in the single result of a successful execution.
-struct ExecutionReport {
-  std::uint64_t rows;
-  std::uint64_t batches;
+/// Report for a successful execution. Can outlive the engine.
+class ExecutionReport {
+ public:
+  ExecutionReport(ExecutionReport&&) noexcept            = default;
+  ExecutionReport& operator=(ExecutionReport&&) noexcept = default;
+
+  /// Borrow the terminal name for the lifetime of this report.
+  [[nodiscard]] std::string_view output_name() const noexcept
+  {
+    const auto* name = sirius_execution_report_output_name(handle_.get());
+    return name ? std::string_view{name} : std::string_view{};
+  }
+  [[nodiscard]] std::uint64_t rows() const noexcept
+  {
+    return sirius_execution_report_rows(handle_.get());
+  }
+  [[nodiscard]] std::uint64_t batches() const noexcept
+  {
+    return sirius_execution_report_batches(handle_.get());
+  }
+
+ private:
+  explicit ExecutionReport(sirius_execution_report* report) noexcept : handle_(report) {}
+  struct Release {
+    void operator()(sirius_execution_report* report) const noexcept
+    {
+      sirius_execution_report_destroy(report);
+    }
+  };
+  std::unique_ptr<sirius_execution_report, Release> handle_;
+  friend class Execution;
 };
 
 /// A running plan. Move-only. It may be transferred between threads and must be used by one
@@ -34,13 +62,13 @@ class Execution {
   /// Consume the execution and block until it finishes and retires.
   [[nodiscard]] std::expected<ExecutionReport, Error> wait() && noexcept
   {
-    auto* execution = handle_.release();
-    sirius_execution_report report{};
-    sirius_error* error = nullptr;
-    const auto status   = sirius_execution_wait(&execution, &report, &error);
+    auto* execution                 = handle_.release();
+    sirius_execution_report* report = nullptr;
+    sirius_error* error             = nullptr;
+    const auto status               = sirius_execution_wait(&execution, &report, &error);
     handle_.reset(execution);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
-    return ExecutionReport{report.rows, report.batches};
+    return ExecutionReport(report);
   }
 
  private:
