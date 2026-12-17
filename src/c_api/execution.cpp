@@ -243,8 +243,7 @@ sirius_status sirius::c_api::start_observing_batches(
       return fail(
         SIRIUS_INVALID_ARGUMENT, "A prepared plan and an execution output are required", error);
     }
-    const bool materialize =
-      (*prepared)->root.delivery == planner::output_delivery::materialized_host_arrow;
+    const bool materialize = (*prepared)->root.delivery == SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW;
     if (materialize && !out_reader) {
       return fail(SIRIUS_INVALID_ARGUMENT, "Materialized delivery requires a reader output", error);
     }

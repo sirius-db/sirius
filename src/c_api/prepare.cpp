@@ -85,10 +85,7 @@ prepared_output bind_root(const sirius_plan_node& root, sirius_output_delivery d
   for (const auto& field : root.schema->fields) {
     arrow_format(field.type);
   }
-  const auto mode = delivery == SIRIUS_OUTPUT_DISCARD
-                      ? planner::output_delivery::discard
-                      : planner::output_delivery::materialized_host_arrow;
-  return {mode, root, bind_node(*collector->input)};
+  return {delivery, root, bind_node(*collector->input)};
 }
 
 }  // namespace
