@@ -9,6 +9,7 @@
 
 #include <catch.hpp>
 
+#include <optional>
 #include <system_error>
 
 namespace {
@@ -47,7 +48,12 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     std::swap(files[0], files[1]);
     files[0].source.rows = 10;
     CHECK_THROWS_AS(measure(), std::invalid_argument);
-    files.pop_back();
+  }
+  SECTION("extra or missing decision with unchanged input")
+  {
+    files.push_back({{"c", 9}, no_deletions{}});
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
+    files.resize(1);
     CHECK_THROWS_AS(measure(), std::invalid_argument);
   }
   SECTION("missing, short, long and out-of-range masks")
@@ -136,10 +142,29 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
     CHECK(hooks.checkpoint_reached);
     CHECK_FALSE(hooks.retained.has_value());
   }
-  {
-    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY, true);
+  // Both exceptional cleanup and normal completion must retain unjoined reads.
+  for (auto stage :
+       {std::optional{detail::read_checkpoint::COPY}, std::optional<detail::read_checkpoint>{}}) {
+    detail::read_retirement_test_hooks hooks(stage, true);
     CHECK_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
     CHECK(hooks.retained.has_value());
+  }
+  {
+    // Cancel after the gather has been submitted, through the actual reader event.
+    struct cancel_on_read {
+      owning_table_view owner;
+      std::stop_source stop;
+      void record_reader_event(::cuda::stream_ref) const { stop.request_stop(); }
+    };
+    std::stop_source stop;
+    auto data = gpu.upload(ids);
+    auto view = data.view();
+    owning_table_view input{cancel_on_read{std::move(data), stop}, view};
+    CHECK_THROWS_AS(
+      apply_deletion_vectors(
+        std::move(input), positions, files, {5, 17}, gpu.stream, gpu.mr, stop.get_token()),
+      std::system_error);
+    CHECK(stop.stop_requested());
   }
   CHECK(gpu.download(run({5, 17})) == values{6, 16, 18, 100, 101, 201});
   files[0].mask = bitmap{0, 0, 0};
