@@ -346,8 +346,9 @@ def check_xml_structure(root, allowed, phase):
 
 def check_tags(tags, selector, phase):
     # These opt-in tests must stay out of ordinary shards and run in isolation.
-    if not re.fullmatch(r"(?:\[[^\[\]]+\])+", tags) or not all(
-        tag in tags for tag in ("[.]", "[isolated_context]", selector)
+    tokens = re.findall(r"\[[^\[\]]+\]", tags)
+    if "".join(tokens) != tags or sorted(tokens) != sorted(
+        ("[.]", "[isolated_context]", selector)
     ):
         raise ValueError(f"Unexpected E2E {phase} tags for {selector}: {tags}")
 

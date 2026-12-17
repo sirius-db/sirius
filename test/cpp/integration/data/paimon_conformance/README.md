@@ -9,11 +9,6 @@ acceptance of the native GPU path.
 
 ## Pinned source build
 
-The source recipe below is historical. Both current DuckDB gitlinks point
-to `8d78114e90`. The recipe targets `d54cbbe3df`, so its compatibility check
-stops before downloading anything. A matching, requalified recipe is needed
-for this build. The CPU harness and route replay below work independently.
-
 The optional native suite builds `paimon.duckdb_extension` from source before
 reading the corpus. It needs no hosted Paimon binary or community installation.
 `source-build.json` pins the extension, native reader and DuckDB source archives
@@ -140,10 +135,11 @@ builder. This checks registration only. Executing the signed test still requires
 the installed extension above.
 
 Discovery is mandatory for the signed control and all runs with an input
-receipt. The launcher checks the selected group, hidden and isolation tags,
-case names and execution filter. The launcher pins the writer manifest independently of
-the selected warehouse. Update that digest only after reviewing a regenerated
-corpus. The test loads by name with signature verification on,
+receipt. The fixed cases must carry exactly the selected group, hidden and
+isolation tags. The launcher checks case names and the execution filter.
+The signed control pins the writer manifest independently of the selected
+warehouse. Update that digest only after reviewing a regenerated corpus.
+The test loads by name with signature verification on,
 checks the physical scan and callback module, and verifies that the result
 collector uses the original plan. Swapping the observed read columns must fail
 even with unchanged names and rows. Snapshot 1 must yield three typed rows, including a duplicate and a NULL.

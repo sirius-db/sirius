@@ -239,6 +239,15 @@ class E2ERunnerTests(unittest.TestCase):
         for found, ran, expected, phase in (
             (discovery, execution, 0, None),
             ("<MatchingTests/>", execution, 1, "discovery"),
+            (discovery.replace("[.]", "[.][.]"), execution, 1, "discovery"),
+            (discovery.replace("[.]", "[.][paimon_e2e]"), execution, 1, "discovery"),
+            (discovery, execution.replace("[.]", "[.][paimon_e2e]"), 1, "execution"),
+            (
+                discovery,
+                execution.replace("[.][isolated_context]", "[isolated_context][.]"),
+                0,
+                None,
+            ),
             (
                 discovery.replace("[paimon_e2e_history]", "[paimon_e2e]"),
                 execution,
