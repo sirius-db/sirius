@@ -45,6 +45,7 @@
 
 #include "log/logging.hpp"
 #include "mgpu_test_utils.hpp"
+#include "utils/log_test_utils.hpp"
 
 #include <cuda_runtime.h>
 
@@ -52,12 +53,15 @@
 #include <duckdb.hpp>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <regex>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -782,6 +786,171 @@ TEST_CASE("physical_hash_join - broadcast BUILD_PROBE publishes dynamic filters 
   // Broadcast engaged AND the publisher ran (exactly one GPU won the publication race).
   REQUIRE(log_dir_contains(log_dir.path(), "[broadcast]"));
   REQUIRE(log_dir_contains(log_dir.path(), "dynamic filter"));
+
+  fs::remove_all(tmp, ec);
+}
+
+//===----------------------------------------------------------------------===//
+// Partition coalescing (enable_partition_coalesce = true) on two GPUs.
+//   - Broadcast BUILD_PROBE: the replicated build and the local probe passthrough
+//     both stay REGULAR, results match OFF.
+//   - STANDARD hash routing (n >= 2): both sides COALESCE; groups are claimed
+//     from one memory space (tier + device) so they never span GPUs, each task
+//     still emits n partition-indexed outputs consumed by the unchanged
+//     `partition_idx % num_gpus` placement, and results match OFF.
+// Per-side modes come from the layout-freeze debug line captured by a recording
+// sink. Both cases are 2-GPU-gated and skip on single-GPU hosts.
+//===----------------------------------------------------------------------===//
+namespace {
+
+struct frozen_partition_side {
+  std::string side;  // "build" | "probe"
+  std::string mode;  // "REGULAR" | "COALESCE"
+  uint64_t n;
+  bool broadcast;
+};
+
+std::vector<frozen_partition_side> frozen_sides(sirius::test::recording_log_sink const& sink)
+{
+  static std::regex const frozen_re(
+    R"(sirius_physical_partition -?\d+ \((build|probe) side\) frozen mode=(\w+) n=(\d+) broadcast=(\w+))");
+  std::vector<frozen_partition_side> out;
+  for (auto const& rec : sink.records()) {
+    std::smatch m;
+    if (std::regex_search(rec.message, m, frozen_re)) {
+      out.push_back({m[1], m[2], std::stoull(m[3]), m[4] == "true" || m[4] == "1"});
+    }
+  }
+  return out;
+}
+
+void exec_ok(duckdb::Connection& con, std::string const& sql)
+{
+  auto r = con.Query(sql);
+  REQUIRE(r);
+  if (r->HasError()) { UNSCOPED_INFO(sql << ": " << r->GetError()); }
+  REQUIRE_FALSE(r->HasError());
+}
+
+// Run `query` with coalescing OFF then ON (both against the CPU oracle, so ON matches OFF) and
+// return the frozen sides seen with coalescing ON. OFF must be REGULAR on every side.
+std::vector<frozen_partition_side> run_coalesce_off_on(duckdb::Connection& con,
+                                                       std::string const& query)
+{
+  std::vector<frozen_partition_side> on_sides;
+  for (bool enabled : {false, true}) {
+    exec_ok(con, std::string("SET enable_partition_coalesce = ") + (enabled ? "true" : "false"));
+    sirius::test::scoped_recording_log_sink sink("debug");
+    require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+    auto sides = frozen_sides(sink.sink());
+    REQUIRE(sides.size() == 2);
+    if (!enabled) {
+      for (auto const& s : sides) {
+        CHECK(s.mode == "REGULAR");
+      }
+    } else {
+      on_sides = sides;
+    }
+  }
+  exec_ok(con, "RESET enable_partition_coalesce");
+  return on_sides;
+}
+
+}  // namespace
+
+TEST_CASE("physical_hash_join - broadcast BUILD_PROBE stays REGULAR with partition coalescing",
+          "[mgpu][operator-mgpu][hash_join][build_probe][broadcast][gpu_execution]"
+          "[partition_coalesce]")
+{
+  if (!require_two_gpus()) return;
+
+  auto tmp = make_tmp("broadcast-coalesce");
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  auto build_dir = tmp / "build";
+  auto probe_dir = tmp / "probe";
+  generate_small_build_side(build_dir);  // << small_table_bytes => broadcast BUILD_PROBE
+  generate_large_probe_side(probe_dir);
+
+  mgpu_env_params params{};
+  params.cache   = "none";
+  auto yaml_path = tmp / "broadcast-coalesce.yaml";
+  write_mgpu_yaml(yaml_path, params);
+  scoped_mgpu_env env(yaml_path);
+
+  auto inner_query = "SELECT probe.k, probe.v, build.v AS build_v FROM read_parquet('" +
+                     parquet_glob(probe_dir) + "') AS probe JOIN read_parquet('" +
+                     parquet_glob(build_dir) +
+                     "') AS build ON probe.k = build.k ORDER BY probe.k, probe.v LIMIT 100";
+
+  auto con   = env.make_connection();
+  auto sides = run_coalesce_off_on(con, inner_query);
+  for (auto const& s : sides) {
+    INFO("side=" << s.side << " n=" << s.n << " broadcast=" << s.broadcast);
+    // Broadcast build (replicated + concat_all) and local probe passthrough: both REGULAR.
+    CHECK(s.broadcast);
+    CHECK(s.mode == "REGULAR");
+  }
+
+  fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("physical_hash_join - hash-partitioned join coalesces per device on two GPUs",
+          "[mgpu][operator-mgpu][hash_join][gpu_execution][partition_coalesce]")
+{
+  if (!require_two_gpus()) return;
+
+  auto tmp = make_tmp("mixed-coalesce");
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  auto left_dir  = tmp / "left";
+  auto right_dir = tmp / "right";
+  generate_large_probe_side(left_dir);
+  generate_large_probe_side(right_dir);
+
+  mgpu_env_params params{};
+  params.cache                      = "none";
+  params.hash_partition_bytes       = 1'000'000;
+  params.max_build_hash_table_bytes = 1'000'000;  // no BUILD_PROBE: STANDARD/MIXED hash routing
+  params.concat_batch_bytes         = 8'000'000;  // group bound: several scan batches per group
+  params.scan_task_batch_size       = 2'000'000;
+  auto yaml_path                    = tmp / "mixed-coalesce.yaml";
+  write_mgpu_yaml(yaml_path, params);
+  scoped_mgpu_env env(yaml_path);
+
+  auto inner_query = "SELECT l.k, COUNT(*) AS n, SUM(r.v) AS sv FROM read_parquet('" +
+                     parquet_glob(left_dir) + "') AS l JOIN read_parquet('" +
+                     parquet_glob(right_dir) +
+                     "') AS r ON l.k = r.k GROUP BY l.k ORDER BY l.k LIMIT 50";
+
+  std::map<int, size_t> tasks_per_gpu;
+  std::vector<frozen_partition_side> sides;
+  {
+    auto con = env.make_connection();
+    exec_ok(con, "SET max_broadcast_join_size = 0");
+    sides = run_coalesce_off_on(con, inner_query);
+    exec_ok(con, "RESET max_broadcast_join_size");
+    env.get_task_scheduler(con).visit_executors(
+      [&](int device_id, const sirius::pipeline::gpu_pipeline_executor& exec) {
+        tasks_per_gpu[device_id] = exec.get_metrics().tasks_executed;
+      });
+  }
+
+  for (auto const& s : sides) {
+    INFO("side=" << s.side << " n=" << s.n << " broadcast=" << s.broadcast);
+    REQUIRE(s.n >= 2);
+    CHECK_FALSE(s.broadcast);
+    CHECK(s.mode == "COALESCE");
+  }
+  // Partition placement is preserved: partitions still spread over both GPUs.
+  REQUIRE(tasks_per_gpu.count(0));
+  REQUIRE(tasks_per_gpu.count(1));
+  CHECK(tasks_per_gpu.at(0) >= 1);
+  CHECK(tasks_per_gpu.at(1) >= 1);
 
   fs::remove_all(tmp, ec);
 }
