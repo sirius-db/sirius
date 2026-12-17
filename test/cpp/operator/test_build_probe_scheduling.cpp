@@ -533,10 +533,15 @@ TEST_CASE("compute_hash_join_partition_strategy - lone STANDARD partition follow
           "[hash_join][build_probe][partition_placement][unit]")
 {
   for (int num_gpus : {1, 4}) {
-    for (auto join_type :
-         {duckdb::JoinType::INNER, duckdb::JoinType::OUTER, duckdb::JoinType::RIGHT}) {
+    // The joins that record no matches (see the next test): each task builds what it needs.
+    for (auto join_type : {duckdb::JoinType::INNER,
+                           duckdb::JoinType::SEMI,
+                           duckdb::JoinType::MARK,
+                           duckdb::JoinType::SINGLE,
+                           duckdb::JoinType::RIGHT_SEMI}) {
+      CAPTURE(num_gpus, duckdb::JoinTypeToString(join_type));
       // An unfoldable build stays STANDARD; right-family joins are probe-driven.
-      bool const build_driven = join_type != duckdb::JoinType::RIGHT;
+      bool const build_driven = join_type != duckdb::JoinType::RIGHT_SEMI;
       auto const s            = strategy(1024 * 1024, build_driven, false, num_gpus, join_type);
       REQUIRE(s.num_partitions == 1);
       REQUIRE_FALSE(s.build_probe);
@@ -548,6 +553,34 @@ TEST_CASE("compute_hash_join_partition_strategy - lone STANDARD partition follow
     auto const mixed = strategy(
       1024 * 1024, true, true, num_gpus, duckdb::JoinType::INNER, HASH_JOIN_MODE::MIXED_JOIN);
     CHECK_FALSE(mixed.placement.any_pinned());
+  }
+}
+
+// A join that preserves a side records, on one GPU, which rows of each of that side's batches
+// matched, across the tasks of the batch. Its lone partition is therefore pinned.
+TEST_CASE(
+  "compute_hash_join_partition_strategy - lone partition of a join that records matches "
+  "is pinned",
+  "[hash_join][build_probe][partition_placement][unit]")
+{
+  for (int num_gpus : {1, 4}) {
+    for (auto join_type : {duckdb::JoinType::LEFT,
+                           duckdb::JoinType::ANTI,
+                           duckdb::JoinType::RIGHT,
+                           duckdb::JoinType::RIGHT_ANTI,
+                           duckdb::JoinType::OUTER}) {
+      CAPTURE(num_gpus, duckdb::JoinTypeToString(join_type));
+      // An unfoldable build stays STANDARD; right-family joins are probe-driven.
+      bool const build_driven =
+        join_type != duckdb::JoinType::RIGHT && join_type != duckdb::JoinType::RIGHT_ANTI;
+      auto const s = strategy(1024 * 1024, build_driven, false, num_gpus, join_type);
+      REQUIRE(s.num_partitions == 1);
+      REQUIRE_FALSE(s.build_probe);
+      REQUIRE_FALSE(s.broadcast);
+      sirius::op::partitioned_operator_data input({}, 0, s.placement);
+      CHECK(input.get_partition_idx() == std::optional<std::size_t>{0});
+      CHECK(input.get_preferred_device_id().has_value());
+    }
   }
 }
 
@@ -1402,8 +1435,19 @@ TEST_CASE("refresh_cross_schedule takes an unfolded RIGHT probe partition that h
     CHECK(f.hash_join->get_next_task_input_data() == nullptr);
     CHECK(probe_repo.total_size() == 0);
   }
-  SECTION("with a build batch the probe must still be folded")
+  SECTION("with a build batch the probe stays in batches: the join records its build matches")
   {
+    REQUIRE(f.hash_join->records_matches());
+    build_repo.add_data_batch(batch());
+    REQUIRE_NOTHROW(f.hash_join->refresh_cross_schedule());
+  }
+  SECTION("with a build batch a join that counts its build matches still needs the probe folded")
+  {
+    f.hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+    REQUIRE_FALSE(f.hash_join->records_matches());
     build_repo.add_data_batch(batch());
     REQUIRE_THROWS_WITH(f.hash_join->refresh_cross_schedule(),
                         Catch::Matchers::ContainsSubstring("single concat-folded probe batch"));

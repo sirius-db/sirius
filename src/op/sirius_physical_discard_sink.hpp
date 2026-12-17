@@ -77,6 +77,11 @@ class sirius_physical_discard_sink : public sirius_physical_operator {
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
+  //! Input batches are counted where they are, so a batch that spilled while it waited is not read
+  //! back; only the order check needs them on the GPU.
+  [[nodiscard]] port_residency_policy input_residency_policy(
+    std::string_view port_id) const override;
+
   //! Wraps the task input so that it remembers the GPU memory space the task runs in, which is
   //! where the count row goes when no input batch is on the GPU.
   std::unique_ptr<operator_data> get_next_task_input_data() override;

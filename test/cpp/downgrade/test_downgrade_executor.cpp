@@ -22,6 +22,10 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "memory/multiple_blocks_allocation_accessor.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
+#include "op/sirius_physical_operator.hpp"
+#include "pipeline/repository_wiring.hpp"
+#include "pipeline/sirius_pipeline.hpp"
+#include "utils/test_physical_operator.hpp"
 // data utilities
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
@@ -48,7 +52,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -858,6 +864,165 @@ TEST_CASE("request_free_memory partial fulfillment returns actual bytes freed",
   // Should get only the one batch's worth
   REQUIRE(freed == batch_size);
   REQUIRE(get_batch_tier(*batch) == cucascade::memory::Tier::HOST);
+
+  executor.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Downgrade priority: order of the tier-1 repository sweep
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// An operator whose input port asks for a downgrade priority.
+class priority_test_operator : public sirius::op::test_physical_operator {
+ public:
+  explicit priority_test_operator(std::int32_t priority) : _priority(priority) {}
+
+  sirius::op::port_residency_policy input_residency_policy(
+    std::string_view /*port_id*/) const override
+  {
+    return {.downgrade_priority = _priority};
+  }
+
+ private:
+  std::int32_t _priority;
+};
+
+/// One query's plan: per priority given, a producer streaming into a consumer whose input port
+/// asks for that priority and whose repository holds one GPU batch. Wired and ordered as
+/// sirius_engine does it: materialize_repository_wiring, then make_spill_order registered for
+/// the query. The consumers streaming their input tie on rank, so without a priority the sweep
+/// takes them last to first.
+struct priority_test_query {
+  std::deque<sirius::op::test_physical_operator> sinks;
+  std::deque<priority_test_operator> consumers;
+  sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>> pipelines;
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;  ///< One per consumer
+
+  priority_test_query(sirius::data::data_repository_manager_registry& registry,
+                      sirius::query_id_t query_id,
+                      cucascade::memory::memory_space& gpu_space,
+                      const std::vector<std::int32_t>& priorities)
+  {
+    auto& repo_mgr = *registry.create_for_query(query_id);
+    std::vector<sirius::pipeline::repository_wiring> wirings;
+    for (auto const priority : priorities) {
+      auto& producer_sink = sinks.emplace_back();
+      auto& consumer_sink = sinks.emplace_back();
+      auto& consumer      = consumers.emplace_back(priority);
+      auto producer       = add_pipeline(producer_sink, nullptr);
+      auto destination    = add_pipeline(consumer_sink, &consumer);
+      wirings.push_back({std::string_view{"default"},
+                         sirius::op::MemoryBarrierType::PIPELINE,
+                         &producer_sink,
+                         producer,
+                         destination});
+    }
+    sirius::pipeline::assign_operator_ids(pipelines);
+    sirius::pipeline::materialize_repository_wiring(wirings, repo_mgr);
+    for (auto& consumer : consumers) {
+      batches.push_back(make_gpu_batch(gpu_space));
+      consumer.get_port("default")->repo->add_data_batch(batches.back());
+    }
+    registry.set_spill_order(
+      query_id,
+      std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+        sirius::pipeline::make_spill_order(wirings, repo_mgr)));
+  }
+
+ private:
+  std::shared_ptr<sirius::pipeline::sirius_pipeline> add_pipeline(
+    sirius::op::sirius_physical_operator& sink, sirius::op::sirius_physical_operator* first_op)
+  {
+    auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(build_ctx);
+    sirius::pipeline::sirius_pipeline_build_state build_state;
+    build_state.set_pipeline_sink(*pipeline, &sink, /*pipeline_idx=*/0);
+    if (first_op != nullptr) { build_state.add_pipeline_operator(*pipeline, *first_op); }
+    pipeline->set_pipeline_id(pipelines.size());
+    pipelines.push_back(pipeline);
+    return pipeline;
+  }
+};
+
+/// Builds a query with one consumer per entry of @p priorities, then asks the executor for one
+/// batch's bytes at a time and requires that the consumers' repositories are spilled in
+/// @p expected_order (indices into @p priorities) while every other one stays on the GPU.
+void require_sweep_order(const std::vector<std::int32_t>& priorities,
+                         const std::vector<size_t>& expected_order)
+{
+  auto mem_mgr    = make_test_memory_manager();
+  auto* gpu_space = get_gpu_space(*mem_mgr);
+  REQUIRE(gpu_space != nullptr);
+
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(kTestQueryId);
+  sirius::data::data_repository_manager_registry repo_registry;
+  priority_test_query query(repo_registry, kTestQueryId, *gpu_space, priorities);
+  const size_t one_batch_bytes = get_batch_size(*query.batches.front());
+
+  auto executor = make_test_executor(lifecycle, repo_registry, gpu_space, *mem_mgr);
+  executor.start();
+
+  std::vector<bool> spilled(priorities.size(), false);
+  for (auto const next : expected_order) {
+    REQUIRE(executor.request_free_memory_and_wait(one_batch_bytes) == one_batch_bytes);
+    spilled[next] = true;
+    for (size_t i = 0; i < priorities.size(); ++i) {
+      CAPTURE(next, i);
+      REQUIRE(get_batch_tier(*query.batches[i]) ==
+              (spilled[i] ? cucascade::memory::Tier::HOST : cucascade::memory::Tier::GPU));
+    }
+  }
+
+  executor.stop();
+}
+
+}  // namespace
+
+TEST_CASE("tier-1 sweep orders repositories by downgrade priority, then by the spill order",
+          "[downgrade_executor][downgrade_priority]")
+{
+  SECTION("equal priorities: the spill order alone") { require_sweep_order({0, 0, 0}, {2, 1, 0}); }
+  SECTION("a higher-priority repository is spilled first")
+  {
+    require_sweep_order({100, 0, 0}, {0, 2, 1});
+  }
+  SECTION("repositories with equal priority keep the spill order between them")
+  {
+    require_sweep_order({100, 100, 0}, {1, 0, 2});
+  }
+  SECTION("a negative-priority repository is visited after the default ones")
+  {
+    require_sweep_order({0, 0, -5}, {1, 0, 2});
+  }
+}
+
+TEST_CASE("downgrade priority does not reorder repositories across queries",
+          "[downgrade_executor][downgrade_priority]")
+{
+  auto mem_mgr    = make_test_memory_manager();
+  auto* gpu_space = get_gpu_space(*mem_mgr);
+  REQUIRE(gpu_space != nullptr);
+
+  const auto older_query = sirius::make_query_id(1);
+  const auto newer_query = sirius::make_query_id(2);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(older_query);
+  lifecycle.open_query(newer_query);
+  sirius::data::data_repository_manager_registry repo_registry;
+  priority_test_query older_high(repo_registry, older_query, *gpu_space, {100});
+  priority_test_query newer_low(repo_registry, newer_query, *gpu_space, {-5});
+  const size_t one_batch_bytes = get_batch_size(*older_high.batches.front());
+
+  auto executor = make_test_executor(lifecycle, repo_registry, gpu_space, *mem_mgr);
+  executor.start();
+
+  // Newest query first, whatever the priorities say.
+  REQUIRE(executor.request_free_memory_and_wait(one_batch_bytes) == one_batch_bytes);
+  REQUIRE(get_batch_tier(*newer_low.batches.front()) == cucascade::memory::Tier::HOST);
+  REQUIRE(get_batch_tier(*older_high.batches.front()) == cucascade::memory::Tier::GPU);
 
   executor.stop();
 }
