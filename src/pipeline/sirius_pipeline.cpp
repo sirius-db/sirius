@@ -276,8 +276,10 @@ bool sirius_pipeline::is_query_terminal() const
 {
   auto s = get_sink();
   if (!s) { return false; }
+  // A root exchange ends the sender's query. A paired sink must still wake its local source.
   return s->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR ||
          s->type == op::SiriusPhysicalOperatorType::STREAMING_SINK ||
+         (s->type == op::SiriusPhysicalOperatorType::EXCHANGE_SINK && !s->get_parent_op()) ||
          s->type == op::SiriusPhysicalOperatorType::ARROW_RESULT_COLLECTOR ||
          s->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE;
 }
