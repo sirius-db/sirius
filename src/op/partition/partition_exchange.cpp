@@ -42,10 +42,12 @@ char const* mode_name(partition_mode mode)
 partition_exchange::partition_exchange(std::vector<sirius_physical_partition*> inputs,
                                        std::size_t sizing_input,
                                        bool requires_all_inputs,
-                                       choose_layouts choose)
+                                       choose_layouts choose,
+                                       bool may_defer)
   : _inputs(std::move(inputs)),
     _sizing_input(sizing_input),
     _requires_all_inputs(requires_all_inputs),
+    _may_defer(may_defer),
     _choose(std::move(choose))
 {
   if (_inputs.empty() || sizing_input >= _inputs.size() || !_choose) {
@@ -62,10 +64,11 @@ partition_exchange::partition_exchange(std::vector<sirius_physical_partition*> i
 void partition_exchange::bind(std::vector<sirius_physical_partition*> inputs,
                               std::size_t sizing_input,
                               bool requires_all_inputs,
-                              choose_layouts choose)
+                              choose_layouts choose,
+                              bool may_defer)
 {
   auto state = std::shared_ptr<partition_exchange>(new partition_exchange(
-    std::move(inputs), sizing_input, requires_all_inputs, std::move(choose)));
+    std::move(inputs), sizing_input, requires_all_inputs, std::move(choose), may_defer));
   for (auto* input : state->_inputs) {
     input->set_exchange(state);
   }
@@ -77,6 +80,11 @@ std::optional<task_creation_hint> partition_exchange::hint() { return prepare_im
 std::optional<task_creation_hint> partition_exchange::prepare_impl(bool resolve)
 {
   std::lock_guard guard(_mutex);
+  return prepare_locked(resolve);
+}
+
+std::optional<task_creation_hint> partition_exchange::prepare_locked(bool resolve)
+{
   if (_resolved) { return std::nullopt; }
   if (_requires_all_inputs) {
     for (auto* input : _inputs) {
@@ -101,12 +109,25 @@ std::optional<task_creation_hint> partition_exchange::prepare_impl(bool resolve)
   // Completion can change while obtaining the hint. Decide emptiness after that observation;
   // otherwise a producer finishing empty between the two polls could select a whole-build mode.
   auto const empty = driver.input_complete() && driver.input_empty();
-  if (!resolve && !empty) { return task_creation_hint{TaskCreationHint::READY, &driver}; }
+  // Task creation stops at a null claim. A policy that may still need another producer
+  // must direct the hint walk there now, before it spends the last request on the driver.
+  if (!resolve && !empty && !_may_defer) {
+    return task_creation_hint{TaskCreationHint::READY, &driver};
+  }
   std::vector<partition_input_stats> stats;
   for (auto* input : _inputs) {
+    auto const complete = input->input_complete();
     stats.push_back(input->input_statistics(_inputs.size() == 1));
+    stats.back().complete = complete;
   }
-  auto layouts = _choose(stats, empty);
+  auto choice = _choose(stats, empty);
+  if (!choice) {
+    if (_requires_all_inputs) { throw std::logic_error("partition policy deferred twice"); }
+    _requires_all_inputs = true;
+    // A producer may have finished during measurement. Recheck it under the same lock.
+    return prepare_locked(resolve);
+  }
+  auto& layouts = *choice;
   if (layouts.size() != _inputs.size()) {
     throw std::logic_error("partition policy must resolve every bound input");
   }
@@ -129,6 +150,8 @@ std::optional<task_creation_hint> partition_exchange::prepare_impl(bool resolve)
     _inputs[i]->set_layout(std::move(layouts[i]));
   }
   _resolved = true;
+  // Keep the original build-first nomination even when a hint negotiated the layout.
+  if (!resolve && !empty) { return task_creation_hint{TaskCreationHint::READY, &driver}; }
   return std::nullopt;
 }
 
