@@ -133,8 +133,9 @@ Use sirius_context_create() with a built configuration and release the result
 with sirius_context_destroy(). Hardware discovery and resource allocation happen
 at creation. Only one active Sirius engine per process is supported, including
 other Sirius integrations. Before creating another engine, destroy the context and
-all of its prepared plans, executions, and Arrow streams, including streams that
-have reached end of output. The last owner shuts down the engine on the releasing thread.
+all of its prepared plans, executions, native batch readers, and Arrow streams. Destroy
+readers and release streams even after they reach end of output. The last owner shuts down
+the engine on the releasing thread.
 Exported Arrow batches own independent host memory. See sirius_context for other
 process-wide settings.
 

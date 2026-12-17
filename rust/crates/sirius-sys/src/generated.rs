@@ -317,8 +317,8 @@ unsafe extern "C" {
     /** Create a named local output terminal, preserving the input schema. The name is copied
  and must be nonempty UTF-8 without embedded NUL bytes.
  Prepare requires this node at the root. input must be a nonterminal node.
- The collector retains its input. Passing NULL for out_stream at start collects
- the execution report without exporting Arrow batches.*/
+ The terminal retains its input. For counts-only execution, select SIRIUS_OUTPUT_DISCARD
+ with sirius_prepare_options_create_with_output_delivery() before preparing the plan.*/
     pub fn sirius_plan_output(
         input: *const sirius_plan_node,
         name: *const ::core::ffi::c_char,

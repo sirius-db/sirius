@@ -172,10 +172,13 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  *
  * @code{.c}
  * sirius_execution *execution = NULL;
- * sirius_status status = sirius_prepared_plan_start(&prepared, &execution, out_reader, NULL);
+ * sirius_batch_reader *reader = NULL;
+ * sirius_status status = sirius_prepared_plan_start(&prepared, &execution, &reader, NULL);
  * if (status == SIRIUS_SUCCESS) {
- *   sirius_execution_report report;
+ *   sirius_execution_report *report = NULL;
  *   status = sirius_execution_wait(&execution, &report, NULL);
+ *   sirius_execution_report_destroy(report);
+ *   sirius_batch_reader_destroy(reader);
  * }
  * @endcode
  *
