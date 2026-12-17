@@ -16,14 +16,19 @@
 
 #pragma once
 
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <absl/functional/function_ref.h>
+
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,6 +37,10 @@ class ClientContext;
 class LogicalAggregate;
 class LogicalGet;
 }  // namespace duckdb
+
+namespace sirius::op::scan {
+struct bound_read_identity;
+}  // namespace sirius::op::scan
 
 /// A tree of inner joins, cross products, filters and projections over leaves is the product of
 /// its leaves filtered by the conjunction of every predicate in it, whatever the join order.
@@ -104,6 +113,58 @@ std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::
 /// or column cannot be expressed over the leaves.
 bool flatten(duckdb::LogicalOperator& op, flat_tree& tree, key_source* keys);
 
+/**
+ * @brief Captured source identity of one @c duckdb::LogicalGet for comparing or grouping scans
+ *        under @c same_source without recapturing bound read views.
+ *
+ * Produced by @c capture_scan_source from @c sirius::op::scan::capture_bound_read_view and used by
+ * planner rewrite passes such as @c share_scans_with_scalar_subqueries to hash and group scans
+ * reading the same source view in linear time.
+ */
+struct scan_source {
+  duckdb::Identifier function_name;                    ///< Bound table function name
+  duckdb::vector<duckdb::LogicalType> returned_types;  ///< Output column types of the scan
+  duckdb::vector<duckdb::Identifier> names;            ///< Output column names of the scan
+  std::shared_ptr<sirius::op::scan::bound_read_identity const>
+    identity;                                            ///< Stable bound read identity and hash
+  bool selector_evidence_required = false;               ///< Whether selector evidence is required
+  std::optional<std::string> logical_selector_evidence;  ///< Evaluated logical selector evidence
+
+  /**
+   * @brief Return a hash derived from @c identity's read-view fingerprint.
+   *
+   * @return Hash value consistent with @c operator==.
+   */
+  [[nodiscard]] std::size_t hash() const noexcept;
+
+  /**
+   * @brief Compare two captured @c scan_source values under @c same_source semantics.
+   *
+   * Checks table function name, output types and names, bound read-view fingerprint, and
+   * @c sirius::op::scan::same_selector equivalence.
+   *
+   * @param other Captured scan source to compare against.
+   * @return True if both sources read the same view of the same underlying source.
+   */
+  [[nodiscard]] bool operator==(scan_source const& other) const;
+};
+
+/**
+ * @brief Capture the @c scan_source identity of @p scan via
+ *        @c sirius::op::scan::capture_bound_read_view.
+ *
+ * Returns @c std::nullopt when @p scan can never match any source under @c same_source: sampled
+ * scans (@c TABLESAMPLE), unverified or uncapturable table functions, or connectors that require
+ * logical selector evidence but produced none.
+ *
+ * @param context DuckDB client context of the query being planned.
+ * @param scan    Logical table scan whose source identity is captured.
+ * @return The captured @c scan_source, or @c std::nullopt if @p scan is ineligible or cannot be
+ *         captured.
+ */
+[[nodiscard]] std::optional<scan_source> capture_scan_source(duckdb::ClientContext& context,
+                                                             duckdb::LogicalGet const& scan);
+
 /// Whether two scans read the same view of the same source, including what selects its rows (two
 /// Iceberg snapshots of the same files are different sources; a sampled scan draws rows at random
 /// and never matches).
@@ -115,6 +176,12 @@ bool same_source(duckdb::ClientContext& context,
 bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
+
+/// Visit every expression attached to a lambda node that `ExpressionIterator::EnumerateChildren`
+/// skips: a `BoundLambdaExpression`'s body and captures, or a lambda function's bind-data body.
+/// Stops early and returns false as soon as @p visit returns false.
+[[nodiscard]] bool visit_lambda_children(duckdb::Expression const& expression,
+                                         absl::FunctionRef<bool(duckdb::Expression const&)> visit);
 
 /// Whether @p a and @p b are the same expression: equal (`Expression::Equals`) and holding no
 /// declined constant:
