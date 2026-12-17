@@ -80,9 +80,7 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
     duckdb::vector<std::unique_ptr<sirius::ast::node>> groups,
     duckdb::vector<duckdb::GroupingSet> grouping_sets,
     duckdb::vector<duckdb::unsafe_vector<std::size_t>> grouping_functions,
-    std::size_t estimated_cardinality,
-    duckdb::TupleDataValidityType group_validity,
-    duckdb::TupleDataValidityType distinct_validity);
+    std::size_t estimated_cardinality);
 
   duckdb::vector<duckdb::GroupingSet> grouping_sets;
 

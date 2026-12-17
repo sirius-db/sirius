@@ -2937,10 +2937,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_discard_copy(
   aggregates.push_back(std::make_unique<sirius::ast::node>(
     sirius::ast::aggregate{sirius::aggregate_id::sum, std::move(count), hugeint, false, {}}));
   auto sum = duckdb::make_uniq<sirius::op::sirius_physical_ungrouped_aggregate>(
-    duckdb::vector<sirius::logical_type>{hugeint},
-    std::move(aggregates),
-    1,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+    duckdb::vector<sirius::logical_type>{hugeint}, std::move(aggregates), 1);
   sum->children.push_back(std::move(sink));
 
   // COPY returns a BIGINT, and 0 for a query without rows, where the SUM is NULL.
