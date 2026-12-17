@@ -28,6 +28,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace sirius {
 namespace op {
@@ -107,6 +110,22 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   {
     return _forward_sized_batches && !_concat_all;
   }
+
+  //! First batch of at least `_concat_batch_bytes`, scanning partitions in order, as
+  //! {partition, batch_id}. Uses non-blocking reads: a batch another reader holds is skipped.
+  //! Caller holds `lock`; meaningful only when `sized_forwarding_active_locked()`.
+  [[nodiscard]] std::optional<std::pair<size_t, uint64_t>> find_sized_batch_locked() const;
+
+  //! The group the cumulative grouping would pull from `partition_idx` (in repo order, stopping
+  //! before the batch that overflows the target; an oversized first batch is pulled alone).
+  //! `complete` is true when at least one batch stays queued after the pull. Caller holds `lock`.
+  struct small_group {
+    std::vector<uint64_t> batch_ids;
+    bool complete = false;
+  };
+  [[nodiscard]] small_group plan_small_group_locked(size_t partition_idx) const;
+
+  [[nodiscard]] port* single_port_locked() const;
 
   void record_output_size(uint64_t bytes) noexcept;
 

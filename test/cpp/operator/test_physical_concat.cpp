@@ -1468,3 +1468,256 @@ TEST_CASE("sirius_physical_concat concurrent execute keeps exact counter totals"
   }
   REQUIRE(hist_total == num_threads * tasks_per_thread);
 }
+
+namespace {
+
+std::size_t partition_of(const operator_data& data)
+{
+  return dynamic_cast<const partitioned_operator_data&>(data).get_partition_idx();
+}
+
+}  // namespace
+
+TEST_CASE("sirius_physical_concat claim agrees with the READY hint across partitions",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+  REQUIRE(2 * batch_bytes(make_int_batch(*space, small_rows, 0)) < target);
+
+  // Upstream running. Partition 0: two small batches, total < target (an incomplete group).
+  // Partition 1: one batch above the target.
+  auto h         = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+  auto s1        = make_int_batch(*space, small_rows, 0);
+  auto s2        = make_int_batch(*space, small_rows, 100);
+  auto big       = make_int_batch(*space, big_rows, 200);
+  auto s1_id     = s1->get_batch_id();
+  auto s2_id     = s2->get_batch_id();
+  auto big_id    = big->get_batch_id();
+  auto small_ids = std::set<uint64_t>{s1_id, s2_id};
+  h->repo->add_data_batch(std::move(s1), 0);
+  h->repo->add_data_batch(std::move(s2), 0);
+  h->repo->add_data_batch(std::move(big), 1);
+
+  SECTION("forwarding on: hint READY, claim pops partition 1's sized batch alone")
+  {
+    h->concat->enable_sized_batch_forwarding();
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::READY);
+
+    auto claim = h->concat->get_next_task_input_data();
+    REQUIRE(claim != nullptr);
+    REQUIRE(partition_of(*claim) == 1);
+    REQUIRE(out_batches(*claim).size() == 1);
+    REQUIRE(out_batches(*claim)[0]->get_batch_id() == big_id);
+
+    // Partition 0 is untouched, and its incomplete group is not flushed while upstream runs.
+    auto p0 = h->repo->get_batch_ids(0);
+    REQUIRE(std::set<uint64_t>(p0.begin(), p0.end()) == small_ids);
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+    hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+
+    // End of input: the remainder is flushed by the end-of-input grouping.
+    h->pipeline->set_finished(true);
+    auto rest = h->concat->get_next_task_input_data();
+    REQUIRE(rest != nullptr);
+    REQUIRE(partition_of(*rest) == 0);
+    std::set<uint64_t> got;
+    for (auto& b : out_batches(*rest)) {
+      got.insert(b->get_batch_id());
+    }
+    REQUIRE(got == small_ids);
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+  }
+
+  SECTION("forwarding off: phase 1 baseline (hint waits, claim walks partitions in order)")
+  {
+    auto hint = h->concat->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    REQUIRE(hint->producer == h->producer.get());
+
+    auto first = h->concat->get_next_task_input_data();
+    REQUIRE(first != nullptr);
+    REQUIRE(partition_of(*first) == 0);
+    std::set<uint64_t> got;
+    for (auto& b : out_batches(*first)) {
+      got.insert(b->get_batch_id());
+    }
+    REQUIRE(got == small_ids);
+
+    auto second = h->concat->get_next_task_input_data();
+    REQUIRE(second != nullptr);
+    REQUIRE(partition_of(*second) == 1);
+    REQUIRE(out_batches(*second).size() == 1);
+    REQUIRE(out_batches(*second)[0]->get_batch_id() == big_id);
+    REQUIRE(h->concat->get_next_task_input_data() == nullptr);
+  }
+}
+
+TEST_CASE("sirius_physical_concat forwarding: producer races claimers",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_bytes_for(*space);
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+  h->concat->enable_sized_batch_forwarding();
+
+  constexpr int num_partitions = 4;
+  constexpr int num_batches    = 120;
+  constexpr int num_claimers   = 6;
+
+  // Batches are allocated up front; the producer thread only pushes them.
+  std::vector<std::pair<std::shared_ptr<data_batch>, std::size_t>> to_push;
+  std::set<uint64_t> expected_ids;
+  std::set<uint64_t> sized_ids;
+  for (int b = 0; b < num_batches; ++b) {
+    std::size_t rows = (b % 4 == 3) ? ((b % 8 == 7) ? big_rows : target_rows) : small_rows;
+    auto batch       = make_int_batch(*space, rows, static_cast<int32_t>(b * 2000));
+    expected_ids.insert(batch->get_batch_id());
+    if (rows != small_rows) { sized_ids.insert(batch->get_batch_id()); }
+    to_push.emplace_back(std::move(batch), static_cast<std::size_t>(b % num_partitions));
+  }
+
+  std::atomic<bool> producer_done{false};
+  std::mutex m;
+  std::vector<uint64_t> collected;
+  uint64_t expected_forwarded = 0;
+  uint64_t expected_concat    = 0;
+  uint64_t expected_inputs    = 0;
+  bool sized_combined         = false;
+  std::string error_msg;
+
+  auto producer = [&]() {
+    for (auto& [batch, p] : to_push) {
+      h->concat->push_data_batch_partitioned("input", batch, p);
+      std::this_thread::yield();
+    }
+    h->pipeline->set_finished(true);
+    producer_done.store(true);
+  };
+
+  auto claimer = [&]() {
+    try {
+      while (true) {
+        bool const done_before = producer_done.load();
+        auto hint              = h->concat->get_next_task_hint();
+        auto input             = h->concat->get_next_task_input_data();
+        if (!input) {
+          if (done_before) { break; }
+          std::this_thread::yield();
+          continue;
+        }
+        (void)hint;
+        auto const& batches = out_batches(*input);
+        auto output         = h->concat->execute(*input, default_stream());
+        if (out_batches(*output).size() != 1) {
+          throw std::runtime_error("unexpected output count");
+        }
+        std::lock_guard<std::mutex> lg(m);
+        if (batches.size() == 1) {
+          expected_forwarded++;
+        } else {
+          expected_concat++;
+          expected_inputs += batches.size();
+        }
+        for (auto& b : batches) {
+          collected.push_back(b->get_batch_id());
+          if (batches.size() > 1 && sized_ids.count(b->get_batch_id())) { sized_combined = true; }
+        }
+      }
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lg(m);
+      error_msg = e.what();
+    }
+  };
+
+  std::vector<std::thread> threads;
+  threads.emplace_back(producer);
+  for (int t = 0; t < num_claimers; ++t) {
+    threads.emplace_back(claimer);
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  REQUIRE(error_msg.empty());
+  REQUIRE_FALSE(sized_combined);
+  // Every batch consumed exactly once.
+  REQUIRE(collected.size() == expected_ids.size());
+  REQUIRE(std::set<uint64_t>(collected.begin(), collected.end()) == expected_ids);
+  REQUIRE(h->repo->total_size() == 0);
+
+  auto stats = h->concat->get_forwarding_stats();
+  REQUIRE(stats.forwarded_tasks == expected_forwarded);
+  REQUIRE(stats.concat_tasks == expected_concat);
+  REQUIRE(stats.concat_input_batches == expected_inputs);
+  REQUIRE(stats.forwarded_tasks + stats.concat_input_batches == static_cast<uint64_t>(num_batches));
+  uint64_t hist_total = 0;
+  for (auto v : stats.output_size_log2_histogram) {
+    hist_total += v;
+  }
+  REQUIRE(hist_total == stats.forwarded_tasks + stats.concat_tasks);
+}
+
+TEST_CASE("sirius_physical_concat forwarding with upstream running claims only complete groups",
+          "[physical_concat][concat_forwarding]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space != nullptr);
+  auto const target      = target_bytes_for(*space);
+  auto const small_bytes = batch_bytes(make_int_batch(*space, small_rows, 0));
+  constexpr int n_small  = 12;
+  REQUIRE(n_small * small_bytes > target);  // partition 0 holds more than one group
+
+  auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
+  h->concat->enable_sized_batch_forwarding();
+  for (int i = 0; i < n_small; ++i) {
+    h->repo->add_data_batch(make_int_batch(*space, small_rows, i * 100), 0);
+  }
+  auto big    = make_int_batch(*space, big_rows, 5000);
+  auto big_id = big->get_batch_id();
+  h->repo->add_data_batch(std::move(big), 1);
+
+  // A sized batch in a later partition wins over a complete small group in an earlier one.
+  auto first = h->concat->get_next_task_input_data();
+  REQUIRE(first != nullptr);
+  REQUIRE(partition_of(*first) == 1);
+  REQUIRE(out_batches(*first).size() == 1);
+  REQUIRE(out_batches(*first)[0]->get_batch_id() == big_id);
+
+  // Then complete groups from partition 0: each fits the target, and a batch always stays queued.
+  std::size_t claimed = 0;
+  while (auto r = h->concat->get_next_task_input_data()) {
+    REQUIRE(partition_of(*r) == 0);
+    uint64_t group_bytes = 0;
+    for (auto& b : out_batches(*r)) {
+      group_bytes += batch_bytes(b);
+    }
+    REQUIRE(group_bytes <= target);
+    claimed += out_batches(*r).size();
+    REQUIRE_FALSE(h->repo->get_batch_ids(0).empty());
+  }
+  REQUIRE(claimed > 0);
+  auto const left = h->repo->get_batch_ids(0).size();
+  REQUIRE(claimed + left == static_cast<std::size_t>(n_small));
+  // The leftover is an incomplete group, so the hint waits.
+  auto hint = h->concat->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+
+  // End of input flushes the remainder.
+  h->pipeline->set_finished(true);
+  std::size_t flushed = 0;
+  while (auto r = h->concat->get_next_task_input_data()) {
+    flushed += out_batches(*r).size();
+  }
+  REQUIRE(flushed == left);
+  REQUIRE(h->repo->total_size() == 0);
+}

@@ -73,15 +73,69 @@ sirius_physical_concat::sirius_physical_concat(duckdb::vector<sirius::logical_ty
   }
 }
 
+namespace {
+
+uint64_t batch_bytes(const cucascade::read_only_data_batch& ro)
+{
+  auto const* data = ro.get_data();
+  return data ? static_cast<uint64_t>(data->get_size_in_bytes()) : 0;
+}
+
+}  // namespace
+
+sirius_physical_operator::port* sirius_physical_concat::single_port_locked() const
+{
+  if (ports.size() != 1) {
+    throw std::runtime_error("sirius_physical_concat: there should be only one port");
+  }
+  return ports.begin()->second;
+}
+
+std::optional<std::pair<size_t, uint64_t>> sirius_physical_concat::find_sized_batch_locked() const
+{
+  auto* repo = single_port_locked()->repo;
+  for (size_t i = 0; i < repo->num_partitions(); i++) {
+    for (auto batch_id : repo->get_batch_ids(i)) {
+      auto batch_idle = repo->get_data_batch_by_id(batch_id, i);
+      if (!batch_idle) { continue; }
+      // Non-blocking: a batch another reader holds is skipped rather than waited on under `lock`.
+      auto batch_ro = batch_idle->try_to_read_only();
+      if (batch_ro && batch_bytes(*batch_ro) >= _concat_batch_bytes) {
+        return std::make_pair(i, batch_id);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+sirius_physical_concat::small_group sirius_physical_concat::plan_small_group_locked(
+  size_t partition_idx) const
+{
+  auto* repo     = single_port_locked()->repo;
+  auto batch_ids = repo->get_batch_ids(partition_idx);
+  small_group group;
+  uint64_t total_batch_size = 0;
+  for (auto batch_id : batch_ids) {
+    auto batch_idle = repo->get_data_batch_by_id(batch_id, partition_idx);
+    auto batch_ro   = batch_idle->to_read_only();
+    total_batch_size += batch_bytes(batch_ro);
+    if (total_batch_size > _concat_batch_bytes) {
+      // This batch overflows the target. An oversized first batch is pulled alone; otherwise the
+      // overflowing batch stays queued. Either way the group is complete iff a batch stays queued.
+      if (group.batch_ids.empty()) { group.batch_ids.push_back(batch_id); }
+      group.complete = batch_ids.size() > group.batch_ids.size();
+      return group;
+    }
+    group.batch_ids.push_back(batch_id);
+  }
+  return group;
+}
+
 std::optional<task_creation_hint> sirius_physical_concat::get_next_task_hint()
 {
   std::lock_guard<std::mutex> lg(lock);
 
-  if (ports.size() != 1) {
-    throw std::runtime_error("sirius_physical_concat: there should be only one port");
-  }
-
-  auto port_ptr          = ports.begin()->second;
+  auto port_ptr          = single_port_locked();
   bool pipeline_finished = port_ptr->src_pipeline && port_ptr->src_pipeline->is_pipeline_finished();
 
   // If the source pipeline is done, we're ready to process whatever data remains
@@ -96,43 +150,18 @@ std::optional<task_creation_hint> sirius_physical_concat::get_next_task_hint()
                               &(port_ptr->src_pipeline->get_operators()[0].get())};
   }
 
-  // A sized batch is a complete output by itself, even when alone in its partition.
-  if (sized_forwarding_active_locked()) {
-    for (size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
-      for (auto& batch_id : port_ptr->repo->get_batch_ids(i)) {
-        auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
-        auto batch_ro   = batch_idle->to_read_only();
-        if (batch_ro.get_data()->get_size_in_bytes() >= _concat_batch_bytes) {
-          return task_creation_hint{TaskCreationHint::READY, this};
-        }
-      }
-    }
+  // A sized batch is a complete output by itself, even when alone in its partition. The claim
+  // (get_next_task_input_data) pops exactly this kind of batch first, so hint and claim agree.
+  if (sized_forwarding_active_locked() && find_sized_batch_locked()) {
+    return task_creation_hint{TaskCreationHint::READY, this};
   }
 
   // Source pipeline still running — check if there is enough data to fire a task early.
-  // "Enough" means: for some partition, simulating get_next_task_input_data would pull a group
-  // of batches AND there would still be at least one batch left in that partition afterward.
+  // "Enough" means: for some partition, the cumulative grouping would pull a group of batches AND
+  // there would still be at least one batch left in that partition afterward.
   for (size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
-    auto batch_ids          = port_ptr->repo->get_batch_ids(i);
-    size_t total_batch_size = 0;
-    size_t pulled_count     = 0;
-    for (auto& batch_id : batch_ids) {
-      auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
-      auto batch_ro   = batch_idle->to_read_only();
-      auto batch_size = batch_ro.get_data()->get_size_in_bytes();
-      total_batch_size += batch_size;
-      if (!_concat_all && total_batch_size > _concat_batch_bytes) {
-        // This batch pushes us over the threshold — the loop would stop here.
-        // If we already accumulated batches (pulled_count > 0), the overflowing batch stays,
-        // so there is at least one batch left after the pull.
-        if (pulled_count > 0) { return task_creation_hint{TaskCreationHint::READY, this}; }
-        // If nothing was accumulated yet, the single oversized batch itself would be pulled,
-        // and remaining data is everything after it.
-        if (batch_ids.size() > 1) { return task_creation_hint{TaskCreationHint::READY, this}; }
-        break;
-      } else {
-        pulled_count++;
-      }
+    if (plan_small_group_locked(i).complete) {
+      return task_creation_hint{TaskCreationHint::READY, this};
     }
   }
 
@@ -146,23 +175,48 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
   // iterate through all the partition and pull
   std::lock_guard<std::mutex> lg(lock);
 
-  // assert that there is only one port
-  if (ports.size() != 1) {
-    throw std::runtime_error("sirius_physical_concat: there should be only one port");
+  auto port_ptr = single_port_locked();
+
+  // Claim rule with sized-batch forwarding on, !concat_all, and the source pipeline still running
+  // (a port with no source pipeline counts as finished), matching get_next_task_hint:
+  //   1. scan ALL partitions for a sized batch (>= _concat_batch_bytes) and pop the first one
+  //      found, alone;
+  //   2. otherwise take the first partition's small group only if it is "complete" (a batch stays
+  //      queued after the pull) — an undersized group is never flushed while upstream runs;
+  //   3. otherwise claim nothing.
+  // Once the pipeline finishes, the end-of-input grouping below applies unchanged.
+  bool const upstream_running =
+    port_ptr->src_pipeline && !port_ptr->src_pipeline->is_pipeline_finished();
+  if (sized_forwarding_active_locked() && upstream_running) {
+    std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
+    if (auto sized = find_sized_batch_locked()) {
+      auto [partition_idx, batch_id] = *sized;
+      input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(batch_id, partition_idx));
+      return std::make_unique<partitioned_operator_data>(std::move(input_batch), partition_idx);
+    }
+    for (size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
+      auto group = plan_small_group_locked(i);
+      if (!group.complete) { continue; }
+      for (auto batch_id : group.batch_ids) {
+        input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(batch_id, i));
+      }
+      return std::make_unique<partitioned_operator_data>(std::move(input_batch), i);
+    }
+    return nullptr;
   }
 
-  auto port_ptr = ports.begin()->second;
   for (size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
     std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
     // get all the batch ids from the partition
     auto batch_ids = port_ptr->repo->get_batch_ids(i);
     if (sized_forwarding_active_locked()) {
-      // Pop a sized (>= target) batch alone, skipping queued smaller ones: the HJ consumer has no
-      // ordered-delivery requirement on this path. The grouping below then sees only small batches.
+      // End of input: pop a sized (>= target) batch alone, skipping queued smaller ones: the HJ
+      // consumer has no ordered-delivery requirement on this path. The grouping below then sees
+      // only small batches.
       for (auto& batch_id : batch_ids) {
         auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
-        auto batch_ro   = batch_idle->to_read_only();
-        if (batch_ro.get_data()->get_size_in_bytes() >= _concat_batch_bytes) {
+        auto batch_ro   = batch_idle->try_to_read_only();
+        if (batch_ro && batch_bytes(*batch_ro) >= _concat_batch_bytes) {
           input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(batch_id, i));
           return std::make_unique<partitioned_operator_data>(std::move(input_batch), i);
         }
@@ -220,12 +274,8 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(1);
-  auto ro_bytes = [](const cucascade::read_only_data_batch& ro) -> uint64_t {
-    auto const* data = ro.get_data();
-    return data ? static_cast<uint64_t>(data->get_size_in_bytes()) : 0;
-  };
   if (input_batches.size() == 1) {
-    auto const out_bytes = ro_bytes(input_batches[0]);
+    auto const out_bytes = batch_bytes(input_batches[0]);
     auto copy            = input_batches[0];
     auto output          = cucascade::data_batch::to_idle(std::move(copy));
     output_batches.push_back(std::move(output));
@@ -234,11 +284,11 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
   } else {
     uint64_t in_bytes = 0;
     for (auto const& ro : input_batches) {
-      in_bytes += ro_bytes(ro);
+      in_bytes += batch_bytes(ro);
     }
     auto merged_batch  = gpu_merge_impl::concat(input_batches, stream, *space, batch_telemetry());
     uint64_t out_bytes = 0;
-    if (merged_batch) { out_bytes = ro_bytes(merged_batch->to_read_only()); }
+    if (merged_batch) { out_bytes = batch_bytes(merged_batch->to_read_only()); }
     output_batches.push_back(std::move(merged_batch));
     _concat_tasks.fetch_add(1, std::memory_order_relaxed);
     _concat_input_batches.fetch_add(input_batches.size(), std::memory_order_relaxed);
