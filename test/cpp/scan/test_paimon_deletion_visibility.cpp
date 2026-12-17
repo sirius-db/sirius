@@ -12,6 +12,7 @@
 
 #include <array>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <system_error>
@@ -226,10 +227,20 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
   using point = detail::read_checkpoint;
   for (auto stage :
        std::array<std::optional<point>, 3>{point::COPY, point::PAYLOAD_GATHER, std::nullopt}) {
-    detail::read_retirement_test_hooks hooks(stage, true);
-    REQUIRE_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
-    CHECK(hooks.checkpoint_reached == stage.has_value());
-    CHECK(hooks.retained.has_value());
+    auto owner                              = std::make_shared<owning_table_view>(gpu.upload(ids));
+    std::weak_ptr<owning_table_view> source = owner;
+    auto view                               = owner->view();
+    {
+      detail::read_retirement_test_hooks hooks(stage, true);
+      REQUIRE_THROWS_AS(
+        apply_deletion_vectors(
+          owning_table_view{std::move(owner), view}, positions, files, {5, 17}, gpu.stream, gpu.mr),
+        sirius::unjoined_gpu_work);
+      CHECK(hooks.checkpoint_reached == stage.has_value());
+      CHECK_FALSE(source.expired());
+    }
+    // The injected failure retains storage only after a real successful stream wait.
+    CHECK(source.expired());
   }
   {
     // Cancel after the gather has been submitted, through the actual reader event.
