@@ -26,6 +26,8 @@ namespace sirius::op {
 
 struct window_range_descriptor;
 
+enum class window_endpoint_side { prefix, suffix };
+
 /// One intermediate value per aggregate request. Empty means no contributing fragment.
 using window_carry_state = std::vector<window_key_value>;
 

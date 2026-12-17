@@ -110,7 +110,7 @@ struct window_key_spec {
 /// Extract the first (`begin_row`) and last (`end_row - 1`) key rows of `[begin_row, end_row)`
 /// from device table @p sorted_table, optionally widening columns per @p restore_key_types.
 [[nodiscard]] std::pair<window_key_tuple, window_key_tuple> extract_endpoint_keys(
-  cudf::table_view sorted_table,
+  cudf::table_view const& sorted_table,
   std::span<cudf::size_type const> key_columns,
   cudf::size_type begin_row,
   cudf::size_type end_row,
@@ -123,5 +123,15 @@ struct window_key_spec {
   std::span<window_key_value const> key,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
+
+/// Upload one non-empty column of a host boundary table in bulk.
+[[nodiscard]] std::unique_ptr<cudf::column> make_window_key_column(
+  std::span<window_key_value const* const> keys,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
+
+/// Materialize one host key value in its logical cuDF scalar type.
+[[nodiscard]] std::unique_ptr<cudf::scalar> make_window_key_scalar(
+  window_key_value const& key, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op

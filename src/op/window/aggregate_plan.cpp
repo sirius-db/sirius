@@ -168,7 +168,7 @@ void check_window_column(std::vector<cudf::data_type> const& input_types, cudf::
 
 void check_window_input(window_aggregate_plan const& plan,
                         std::vector<cudf::size_type> const& indices,
-                        cudf::table_view input)
+                        cudf::table_view const& input)
 {
   auto const check = [&](cudf::size_type index) {
     if (index < 0 || index >= input.num_columns()) {
@@ -187,7 +187,7 @@ void check_window_input(window_aggregate_plan const& plan,
 }
 
 prepared_window_values prepare_window_values(window_aggregate_plan const& plan,
-                                             cudf::table_view input,
+                                             cudf::table_view const& input,
                                              ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {

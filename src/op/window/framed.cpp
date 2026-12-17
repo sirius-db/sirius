@@ -16,21 +16,16 @@
 
 #include "op/window/framed.hpp"
 
-#include "helper/timestamp_semantics.hpp"
 #include "op/window/carry.hpp"
+#include "op/window/range_cut.hpp"
+#include "op/window/range_index.hpp"
 
 #include <cudf/aggregation.hpp>
-#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/fixed_point/fixed_point.hpp>
-#include <cudf/reduction.hpp>
-#include <cudf/replace.hpp>
 #include <cudf/rolling.hpp>
-#include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/utilities/traits.hpp>
-#include <cudf/wrappers/durations.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -225,53 +220,11 @@ std::unique_ptr<cudf::rolling_aggregation> make_rolling_aggregation(plan_type::a
   throw std::logic_error("Unknown rolling window aggregation");
 }
 
-// A valid scalar holding @p delta in the unit of the order key type @p key. The plan checked that
-// it fits.
-std::unique_ptr<cudf::scalar> range_delta_scalar(__int128_t delta,
-                                                 cudf::data_type key,
-                                                 ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+cudf::range_window_type cudf_peer_endpoint(plan_type::range_endpoint const& endpoint)
 {
-  auto const integer = [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
-    return std::make_unique<cudf::numeric_scalar<T>>(static_cast<T>(delta), true, stream, mr);
-  };
-  auto const decimal = [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
-    return std::make_unique<cudf::fixed_point_scalar<T>>(
-      static_cast<typename T::rep>(delta), numeric::scale_type{key.scale()}, true, stream, mr);
-  };
-  auto const duration = [&]<typename D>() -> std::unique_ptr<cudf::scalar> {
-    return std::make_unique<cudf::duration_scalar<D>>(
-      D{static_cast<typename D::rep>(delta)}, true, stream, mr);
-  };
-  using cudf::type_id;
-  switch (key.id()) {
-    case type_id::INT8: return integer.template operator()<std::int8_t>();
-    case type_id::INT16: return integer.template operator()<std::int16_t>();
-    case type_id::INT32: return integer.template operator()<std::int32_t>();
-    case type_id::INT64: return integer.template operator()<std::int64_t>();
-    case type_id::DECIMAL32: return decimal.template operator()<numeric::decimal32>();
-    case type_id::DECIMAL64: return decimal.template operator()<numeric::decimal64>();
-    case type_id::DECIMAL128: return decimal.template operator()<numeric::decimal128>();
-    case type_id::TIMESTAMP_DAYS: return duration.template operator()<cudf::duration_D>();
-    case type_id::TIMESTAMP_SECONDS: return duration.template operator()<cudf::duration_s>();
-    case type_id::TIMESTAMP_MILLISECONDS: return duration.template operator()<cudf::duration_ms>();
-    case type_id::TIMESTAMP_MICROSECONDS: return duration.template operator()<cudf::duration_us>();
-    case type_id::TIMESTAMP_NANOSECONDS: return duration.template operator()<cudf::duration_ns>();
-    default: throw std::logic_error("Unsupported order key type for a RANGE frame offset");
-  }
-}
-
-// The cuDF endpoint of @p endpoint. An offset endpoint refers to @p delta, which must outlive it.
-cudf::range_window_type cudf_endpoint(plan_type::range_endpoint const& endpoint,
-                                      std::unique_ptr<cudf::scalar> const& delta)
-{
-  using kind = plan_type::range_endpoint::kind;
-  switch (endpoint.type) {
-    case kind::unbounded: return cudf::unbounded{};
-    case kind::current_row: return cudf::current_row{};
-    case kind::offset: return cudf::bounded_closed{*delta};
-  }
-  throw std::logic_error("Unknown RANGE frame endpoint");
+  return endpoint.type == plan_type::range_endpoint::kind::unbounded
+           ? cudf::range_window_type{cudf::unbounded{}}
+           : cudf::range_window_type{cudf::current_row{}};
 }
 
 // An all-NULL column of @p type with @p size rows.
@@ -288,7 +241,7 @@ std::unique_ptr<cudf::column> all_null(cudf::data_type type,
 class frame_runner {
  public:
   frame_runner(plan_type const& plan,
-               cudf::table_view input,
+               cudf::table_view const& input,
                detail::prepared_window_values const& values,
                std::vector<std::unique_ptr<cudf::column>>& results,
                ::cuda::stream_ref stream,
@@ -346,14 +299,14 @@ class frame_runner {
       requests.push_back({values(r), 1, make_rolling_aggregation(_plan.requests[r].kind)});
     }
     auto table   = cudf::grouped_range_rolling_window(_group_keys,
-                                                    _input.select(_plan.order.columns),
-                                                    _plan.order.directions,
-                                                    _plan.order.nulls,
-                                                    cudf_endpoint(range.start, nullptr),
-                                                    cudf_endpoint(range.end, nullptr),
-                                                    requests,
-                                                    _stream,
-                                                    _mr);
+                                                      _input.select(_plan.order.columns),
+                                                      _plan.order.directions,
+                                                      _plan.order.nulls,
+                                                      cudf_peer_endpoint(range.start),
+                                                      cudf_peer_endpoint(range.end),
+                                                      requests,
+                                                      _stream,
+                                                      _mr);
     auto columns = table->release();
     for (std::size_t m = 0; m < _members->size(); ++m) {
       _results[(*_members)[m]] = std::move(columns[m]);
@@ -362,55 +315,20 @@ class frame_runner {
 
   void operator()(plan_type::offset_range_frame const& range)
   {
-    auto const delta = [&](plan_type::range_endpoint const& endpoint) {
-      return endpoint.type == plan_type::range_endpoint::kind::offset
-               ? range_delta_scalar(endpoint.delta, range.key_type, _stream, _mr)
-               : nullptr;
-    };
-    auto const start_delta      = delta(range.start);
-    auto const end_delta        = delta(range.end);
-    auto const order_col        = _input.column(_plan.order.columns[0]);
-    auto const order_dir        = _plan.order.directions[0];
-    auto const order_nulls      = _plan.order.nulls[0];
-    auto [preceding, following] = cudf::make_range_windows(_group_keys,
-                                                           order_col,
-                                                           order_dir,
-                                                           order_nulls,
-                                                           cudf_endpoint(range.start, start_delta),
-                                                           cudf_endpoint(range.end, end_delta),
-                                                           _stream,
-                                                           _mr);
-    if (range.clamp_reversed) {
-      // Move the end of a window that ends before it starts up to its start. A window covers
-      // rows [i - preceding + 1, i + following], so it is empty when following = -preceding.
-      auto const i32  = cudf::data_type{cudf::type_id::INT32};
-      auto const zero = cudf::numeric_scalar<cudf::size_type>(0, true, _stream, _mr);
-      auto negated    = cudf::binary_operation(
-        zero, preceding->view(), cudf::binary_operator::SUB, i32, _stream, _mr);
-      following = cudf::binary_operation(
-        following->view(), negated->view(), cudf::binary_operator::NULL_MAX, i32, _stream, _mr);
+    auto const order = _input.column(_plan.order.columns.front());
+    if (!_range_groups) {
+      if (!range.start.normalized_temporal) { validate_window_range_order(order, _stream, _mr); }
+      _range_groups = _plan.group_columns.empty()
+                        ? window_group_spans{}
+                        : make_window_group_spans(_group_keys, _stream, _mr);
     }
-    if (cudf::is_timestamp(range.key_type)) {
-      if (auto const finite = finite_temporal_order_mask(order_col)) {
-        auto const inf_ep = [](plan_type::range_endpoint const& ep) -> cudf::range_window_type {
-          return ep.type == plan_type::range_endpoint::kind::unbounded
-                   ? cudf::range_window_type{cudf::unbounded{}}
-                   : cudf::range_window_type{cudf::current_row{}};
-        };
-        auto [inf_preceding, inf_following] = cudf::make_range_windows(_group_keys,
-                                                                       order_col,
-                                                                       order_dir,
-                                                                       order_nulls,
-                                                                       inf_ep(range.start),
-                                                                       inf_ep(range.end),
-                                                                       _stream,
-                                                                       _mr);
-        preceding =
-          cudf::copy_if_else(preceding->view(), inf_preceding->view(), *finite, _stream, _mr);
-        following =
-          cudf::copy_if_else(following->view(), inf_following->view(), *finite, _stream, _mr);
-      }
-    }
+    auto [preceding, following] = make_window_range_extents(order,
+                                                            *_range_groups,
+                                                            range,
+                                                            _plan.order.directions.front(),
+                                                            _plan.order.nulls.front(),
+                                                            _stream,
+                                                            _mr);
     for (auto r : *_members) {
       _results[r] = cudf::rolling_window(values(r),
                                          preceding->view(),
@@ -423,35 +341,13 @@ class frame_runner {
   }
 
  private:
-  std::optional<cudf::column_view> finite_temporal_order_mask(cudf::column_view order_col)
-  {
-    if (!_finite_order_checked) {
-      _finite_order_checked = true;
-      auto mask             = sirius::temporal::finite_mask(order_col, _stream, _mr);
-      auto const all        = cudf::reduce(mask->view(),
-                                    *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
-                                    cudf::data_type{cudf::type_id::BOOL8},
-                                    _stream,
-                                    _mr);
-      if (all->is_valid(_stream) &&
-          !static_cast<cudf::numeric_scalar<bool> const&>(*all).value(_stream)) {
-        if (mask->nullable()) {
-          cudf::numeric_scalar<bool> const no(false, true, _stream, _mr);
-          mask = cudf::replace_nulls(mask->view(), no, _stream, _mr);
-        }
-        _finite_order_mask = std::move(mask);
-      }
-    }
-    return _finite_order_mask ? std::optional{_finite_order_mask->view()} : std::nullopt;
-  }
-
   cudf::column_view values(std::size_t request) const
   {
     return *_values.views[_plan.requests[request].values];
   }
 
   plan_type const& _plan;
-  cudf::table_view _input;
+  cudf::table_view const& _input;
   cudf::table_view _group_keys;
   detail::prepared_window_values const& _values;
   std::vector<std::unique_ptr<cudf::column>>& _results;
@@ -459,12 +355,11 @@ class frame_runner {
   rmm::device_async_resource_ref _mr;
   std::vector<std::size_t> _running;
   std::vector<std::size_t> const* _members = nullptr;
-  bool _finite_order_checked               = false;
-  std::unique_ptr<cudf::column> _finite_order_mask;
+  std::optional<window_group_spans> _range_groups;
 };
 
 // Throws unless @p input matches @p plan's active column schema.
-void check_input(plan_type const& plan, cudf::table_view input)
+void check_input(plan_type const& plan, cudf::table_view const& input)
 {
   if (static_cast<std::size_t>(input.num_columns()) != plan.input_columns.size()) {
     throw std::invalid_argument("Window active input width differs from its plan");
@@ -598,15 +493,41 @@ std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan
   return columns;
 }
 
-std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan const& plan,
-                                                           cudf::table_view active_sorted_input,
-                                                           cudf::size_type cursor_offset,
-                                                           cudf::size_type cursor_rows,
-                                                           ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr,
-                                                           window_range_descriptor const* range,
-                                                           window_group_carries const* carries,
-                                                           cudf::table_view primary_input)
+std::unique_ptr<cudf::table> evaluate_active_framed_window(
+  framed_window_plan const& plan,
+  cudf::table_view const& active_sorted_input,
+  cudf::size_type cursor_offset,
+  cudf::size_type cursor_rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  window_range_descriptor const* range,
+  window_group_carries const* carries,
+  cudf::table_view const& primary_input)
+{
+  return finish_active_framed_window(
+    plan,
+    active_sorted_input,
+    cursor_offset,
+    cursor_rows,
+    stream,
+    mr,
+    std::vector<std::unique_ptr<cudf::column>>(plan.requests.size()),
+    range,
+    carries,
+    primary_input);
+}
+
+std::unique_ptr<cudf::table> finish_active_framed_window(
+  framed_window_plan const& plan,
+  cudf::table_view const& active_sorted_input,
+  cudf::size_type cursor_offset,
+  cudf::size_type cursor_rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  std::vector<std::unique_ptr<cudf::column>> results,
+  window_range_descriptor const* range,
+  window_group_carries const* carries,
+  cudf::table_view const& primary_input)
 {
   check_input(plan, active_sorted_input);
   auto const num_rows = active_sorted_input.num_rows();
@@ -621,8 +542,7 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
     return std::make_unique<cudf::table>(std::move(empty));
   }
 
-  std::vector<std::unique_ptr<cudf::column>> results(plan.requests.size());
-  auto const evaluate_frames = [&](cudf::table_view input, bool use_carry) {
+  auto const evaluate_frames = [&](cudf::table_view const& input, bool use_carry) {
     auto values = detail::prepare_window_values(plan, input, stream, mr);
     if (use_carry) { evaluate_window_carry_scans(plan, input, values, results, stream, mr); }
     frame_runner runner(plan, input, values, results, stream, mr);
@@ -650,8 +570,9 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
     evaluate_frames(active_sorted_input, false);
   }
   if (carries) {
-    if (primary_input.num_columns() == 0) { primary_input = active_sorted_input; }
-    evaluate_frames(primary_input, true);
+    auto const& carry_input =
+      primary_input.num_columns() == 0 ? active_sorted_input : primary_input;
+    evaluate_frames(carry_input, true);
     apply_window_group_carries(plan, *range, *carries, results, stream, mr);
   }
 
@@ -661,7 +582,7 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
 }
 
 std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
-                                                    cudf::table_view sorted_input,
+                                                    cudf::table_view const& sorted_input,
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
@@ -675,7 +596,7 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
 }
 
 std::unique_ptr<cudf::table> evaluate_framed_window(
-  cudf::table_view sorted_input,
+  cudf::table_view const& sorted_input,
   std::vector<cudf::size_type> const& group_columns,
   window_order const& order,
   std::vector<framed_aggregate> const& aggregates,

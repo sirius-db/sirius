@@ -1408,6 +1408,19 @@ TEST_CASE("framed window planning translates constant RANGE offsets across types
     CHECK(out.framed[0].frame.start ==
           frame_bound{frame_range_offset{c.start_delta, c.start_preceding}});
     CHECK(out.framed[0].frame.end == frame_bound{frame_range_offset{c.end_delta, c.end_preceding}});
+    REQUIRE(out.framed_plan);
+    auto const& frame = std::get<framed_window_plan::offset_range_frame>(
+      out.framed_plan->frames.front().strategy);
+    auto const temporal = cudf::is_timestamp(frame.key_type);
+    CHECK(frame.start.normalized_temporal == temporal);
+    CHECK(frame.end.normalized_temporal == temporal);
+    if (temporal) {
+      auto const slot = static_cast<std::size_t>(out.order.columns.front());
+      REQUIRE(slot >= out.input_width);
+      auto const& key = out.hidden_expressions.at(slot - out.input_width);
+      REQUIRE(key->holds<sirius::ast::case_expr>());
+      CHECK(key->get<sirius::ast::case_expr>().cases.size() == 2);
+    }
   }
 
   // Also verify statistics-narrowed DECIMAL(18,2) RANGE offsets after INSERT populates stats.

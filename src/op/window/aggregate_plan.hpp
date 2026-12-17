@@ -173,7 +173,7 @@ void check_window_column(std::vector<cudf::data_type> const& input_types, cudf::
 /// types, and the columns of @p indices.
 void check_window_input(window_aggregate_plan const& plan,
                         std::vector<cudf::size_type> const& indices,
-                        cudf::table_view input);
+                        cudf::table_view const& input);
 
 /// The value columns of @p plan over @p input. `owned` holds the columns made by preparation.
 struct prepared_window_values {
@@ -193,7 +193,7 @@ bool runs(window_aggregate_plan const& plan, prepared_window_values const& value
  * once, which synchronizes @p stream.
  */
 prepared_window_values prepare_window_values(window_aggregate_plan const& plan,
-                                             cudf::table_view input,
+                                             cudf::table_view const& input,
                                              ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr);
 

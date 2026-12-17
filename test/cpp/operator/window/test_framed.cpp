@@ -1052,10 +1052,13 @@ TEST_CASE("framed evaluator isolates temporal infinities from extreme finite dat
      {function::sum, 1, range(following_range(2), following_range(1))}},
     stream,
     mr);
-  // -inf + 2 == -inf does not reach -inf + 1; +inf - 2 == +inf does not reach +inf - 1.
-  check_column<std::int64_t>(result->view().column(0), {2, 2, 1, 3, 2, 2}, stream);
-  check_column<std::int64_t>(result->view().column(1), {2, 2, 3, 1, 2, 2}, stream);
-  check_column<__int128_t>(result->view().column(2), {3, 3, std::nullopt, 48, 48, 48}, stream);
+  // Infinity requesters see their two peers. The finite dates are too far apart
+  // to share a frame. Shifts past the finite domain still exclude infinity peers,
+  // including an exact collision with the positive-infinity encoding.
+  check_column<std::int64_t>(result->view().column(0), {2, 2, 1, 1, 2, 2}, stream);
+  check_column<std::int64_t>(result->view().column(1), {2, 2, 1, 1, 2, 2}, stream);
+  check_column<__int128_t>(
+    result->view().column(2), {3, 3, std::nullopt, std::nullopt, 48, 48}, stream);
   check_column<__int128_t>(
     result->view().column(3), {3, 3, std::nullopt, std::nullopt, 48, 48}, stream);
 }

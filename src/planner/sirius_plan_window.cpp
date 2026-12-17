@@ -542,6 +542,50 @@ struct classified_expression {
   window_kind kind;
 };
 
+bool needs_normalized_temporal_order(classified_expression const& entry)
+{
+  auto const* framed = std::get_if<framed_function>(&entry.function);
+  auto const& order  = entry.expression->OrderBy();
+  return framed && order.size() == 1 && order.front().expression->GetReturnType().IsTemporal() &&
+         (std::holds_alternative<op::frame_range_offset>(framed->frame.start) ||
+          std::holds_alternative<op::frame_range_offset>(framed->frame.end));
+}
+
+template <typename Temporal, typename Rep>
+std::unique_ptr<ast::node> normalized_temporal_order(ast::node const& key, logical_type type)
+{
+  auto const literal = [&](Rep tick) {
+    return std::make_unique<ast::node>(ast::constant{Temporal{tick}, type});
+  };
+  auto const equal = [&](Rep tick) {
+    return std::make_unique<ast::node>(
+      ast::comparison{comparison_type::equal, ast::clone(key), literal(tick)});
+  };
+  constexpr auto minimum           = std::numeric_limits<Rep>::min();
+  constexpr auto negative_infinity = static_cast<Rep>(-std::numeric_limits<Rep>::max());
+  std::vector<ast::case_expr::when_then> cases;
+  cases.push_back({equal(negative_infinity), literal(minimum)});
+  cases.push_back({equal(minimum), literal(negative_infinity)});
+  return std::make_unique<ast::node>(
+    ast::case_expr{std::move(cases), ast::clone(key), std::move(type), /*eager=*/true});
+}
+
+std::unique_ptr<ast::node> make_temporal_range_order(ast::node const& key, logical_type type)
+{
+  switch (type.id()) {
+    case type_id::DATE: return normalized_temporal_order<date_value, std::int32_t>(key, type);
+    case type_id::TIMESTAMP_SEC:
+      return normalized_temporal_order<timestamp_sec_value, std::int64_t>(key, type);
+    case type_id::TIMESTAMP_MS:
+      return normalized_temporal_order<timestamp_ms_value, std::int64_t>(key, type);
+    case type_id::TIMESTAMP:
+      return normalized_temporal_order<timestamp_us_value, std::int64_t>(key, type);
+    case type_id::TIMESTAMP_NS:
+      return normalized_temporal_order<timestamp_ns_value, std::int64_t>(key, type);
+    default: decline("unsupported temporal RANGE order key");
+  }
+}
+
 /**
  * @brief Validate each expression of @p window and record the function it computes.
  *
@@ -580,7 +624,7 @@ std::vector<classified_expression> classify_window_expressions(duckdb::LogicalWi
  *   aggregates, or aggregates over other frames.
  * - Their `PARTITION BY` keys are equivalent.
  * - Except for aggregates over the whole partition, their `ORDER BY` is the same. Framed
- *   aggregates may differ in their frames.
+ *   aggregates may differ in their frames when they use the same order encoding.
  *
  * Stages are listed in the order of their first expression, and the expressions of a stage keep
  * their order.
@@ -598,6 +642,8 @@ std::vector<std::vector<classified_expression>> split_window_into_stages(
     auto const match       = std::ranges::find_if(stages, [&](auto const& stage) {
       auto const& first = *stage.front().expression;
       return stage.front().kind == kind && first.PartitionsAreEquivalent(expression) &&
+             needs_normalized_temporal_order(stage.front()) ==
+               needs_normalized_temporal_order(entry) &&
              (kind == window_kind::whole_partition || same_order(first, expression));
     });
     if (match == stages.end()) {
@@ -713,7 +759,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
       return ref.Index();
     }
     for (std::size_t i = 0; i < hidden.size(); ++i) {
-      if (expression.Equals(*hidden[i])) { return plan.input_width + i; }
+      if (hidden[i] && expression.Equals(*hidden[i])) { return plan.input_width + i; }
     }
     auto translated = ast::from_duckdb(expression);
     if (!translated) { decline("key or argument expression cannot be translated"); }
@@ -734,7 +780,21 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
     plan.partition_slots.push_back(prepare(*key));
   }
   plan.kind = stage.front().kind;
-  if (plan.kind != window_kind::whole_partition) { plan_window_order(plan, first, prepare); }
+  auto const normalized_temporal = needs_normalized_temporal_order(stage.front());
+  auto const prepare_order       = [&](duckdb::Expression const& expression) {
+    if (!normalized_temporal) { return prepare(expression); }
+    if (expression.IsVolatile()) { decline("volatile temporal RANGE order key"); }
+    auto raw = ast::from_duckdb(expression);
+    if (!raw) { decline("temporal RANGE order key cannot be translated"); }
+    auto const slot = plan.prepared_types.size();
+    auto const type = expression.GetReturnType();
+    plan.hidden_expressions.push_back(make_temporal_range_order(*raw, sirius::from_duckdb(type)));
+    plan.prepared_types.push_back(type);
+    // Keep the hidden-expression lookup aligned for subsequently prepared arguments.
+    hidden.push_back(nullptr);
+    return slot;
+  };
+  if (plan.kind != window_kind::whole_partition) { plan_window_order(plan, first, prepare_order); }
 
   for (duckdb::idx_t i = 0; i < stage.size(); ++i) {
     auto const& entry      = stage[i];
@@ -775,6 +835,13 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
   }
   if (!plan.framed.empty()) {
     plan.framed_plan = plan_framed_evaluation(plan);
+    if (normalized_temporal) {
+      for (auto& frame : plan.framed_plan->frames) {
+        auto& range = std::get<op::framed_window_plan::offset_range_frame>(frame.strategy);
+        range.start.normalized_temporal = true;
+        range.end.normalized_temporal   = true;
+      }
+    }
     plan.cut_mode =
       allow_full_key_cuts ? op::framed_cut_mode::full_key : op::framed_cut_mode::partition_keys;
   }

@@ -21,8 +21,10 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 #include <cudf/wrappers/timestamps.hpp>
@@ -121,55 +123,40 @@ struct scalar_to_key_value_fn {
   }
 };
 
-struct make_needle_column_fn {
+struct make_key_scalar_fn {
   window_key_value const& kv;
   ::cuda::stream_ref stream;
   rmm::device_async_resource_ref mr;
 
   template <typename T>
-  std::unique_ptr<cudf::column> operator()() const
+  std::unique_ptr<cudf::scalar> operator()() const
   {
     if constexpr (std::is_same_v<T, bool> || std::is_floating_point_v<T>) {
-      cudf::numeric_scalar<T> const scalar(std::get<T>(kv.value), true, stream, mr);
-      return cudf::make_column_from_scalar(scalar, 1, stream, mr);
+      return std::make_unique<cudf::numeric_scalar<T>>(std::get<T>(kv.value), true, stream, mr);
     } else if constexpr (std::is_integral_v<T>) {
-      cudf::numeric_scalar<T> const scalar(
+      return std::make_unique<cudf::numeric_scalar<T>>(
         static_cast<T>(std::get<__int128_t>(kv.value)), true, stream, mr);
-      return cudf::make_column_from_scalar(scalar, 1, stream, mr);
     } else if constexpr (cudf::is_fixed_point<T>()) {
-      cudf::fixed_point_scalar<T> const scalar(
+      return std::make_unique<cudf::fixed_point_scalar<T>>(
         static_cast<typename T::rep>(std::get<__int128_t>(kv.value)),
         numeric::scale_type{kv.type.scale()},
         true,
         stream,
         mr);
-      return cudf::make_column_from_scalar(scalar, 1, stream, mr);
     } else if constexpr (cudf::is_timestamp<T>()) {
-      cudf::timestamp_scalar<T> const scalar(
+      return std::make_unique<cudf::timestamp_scalar<T>>(
         typename T::duration{static_cast<typename T::rep>(std::get<__int128_t>(kv.value))},
         true,
         stream,
         mr);
-      return cudf::make_column_from_scalar(scalar, 1, stream, mr);
     } else if constexpr (std::is_same_v<T, cudf::string_view>) {
-      cudf::string_scalar const scalar(std::get<std::string>(kv.value), true, stream, mr);
-      return cudf::make_column_from_scalar(scalar, 1, stream, mr);
+      return std::make_unique<cudf::string_scalar>(
+        std::get<std::string>(kv.value), true, stream, mr);
     } else {
       throw std::invalid_argument("Unsupported window key needle type");
     }
   }
 };
-
-std::unique_ptr<cudf::column> make_key_needle_column(window_key_value const& kv,
-                                                     ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
-{
-  if (kv.is_null()) {
-    auto const scalar = cudf::make_default_constructed_scalar(kv.type, stream, mr);
-    return cudf::make_column_from_scalar(*scalar, 1, stream, mr);
-  }
-  return cudf::type_dispatcher(kv.type, make_needle_column_fn{kv, stream, mr});
-}
 
 }  // namespace
 
@@ -253,7 +240,7 @@ window_key_value extract_key_cell(cudf::column_view col,
 }
 
 std::pair<window_key_tuple, window_key_tuple> extract_endpoint_keys(
-  cudf::table_view sorted_table,
+  cudf::table_view const& sorted_table,
   std::span<cudf::size_type const> key_columns,
   cudf::size_type begin_row,
   cudf::size_type end_row,
@@ -295,6 +282,14 @@ std::pair<window_key_tuple, window_key_tuple> extract_endpoint_keys(
   return {std::move(first), std::move(last)};
 }
 
+std::unique_ptr<cudf::scalar> make_window_key_scalar(window_key_value const& key,
+                                                     ::cuda::stream_ref stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  if (key.is_null()) { return cudf::make_default_constructed_scalar(key.type, stream, mr); }
+  return cudf::type_dispatcher(key.type, make_key_scalar_fn{key, stream, mr});
+}
+
 std::unique_ptr<cudf::table> make_key_needle_table(std::span<window_key_value const> key,
                                                    ::cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
@@ -302,9 +297,105 @@ std::unique_ptr<cudf::table> make_key_needle_table(std::span<window_key_value co
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(key.size());
   for (auto const& kv : key) {
-    columns.push_back(make_key_needle_column(kv, stream, mr));
+    columns.push_back(
+      cudf::make_column_from_scalar(*make_window_key_scalar(kv, stream, mr), 1, stream, mr));
   }
   return std::make_unique<cudf::table>(std::move(columns));
+}
+
+namespace {
+
+struct upload_key_column {
+  std::span<window_key_value const* const> keys;
+  cudf::data_type type;
+  ::cuda::stream_ref stream;
+  rmm::device_async_resource_ref mr;
+
+  template <typename T>
+  std::unique_ptr<cudf::column> operator()() const
+  {
+    auto const rows       = static_cast<cudf::size_type>(keys.size());
+    auto const null_count = static_cast<cudf::size_type>(
+      std::count_if(keys.begin(), keys.end(), [](auto key) { return key->is_null(); }));
+    auto mask = cudf::create_null_mask(
+      rows,
+      null_count ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED,
+      stream,
+      mr);
+    std::vector<cudf::bitmask_type> validity(mask.size(), 0);
+    if (null_count) {
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (!keys[i]->is_null()) {
+          constexpr auto bits = std::numeric_limits<cudf::bitmask_type>::digits;
+          validity[i / bits] |= cudf::bitmask_type{1} << (i % bits);
+        }
+      }
+    }
+    auto const copy_mask = [&] {
+      if (null_count) {
+        CUDF_CUDA_TRY(cudaMemcpyAsync(mask.data(),
+                                      validity.data(),
+                                      validity.size() * sizeof(cudf::bitmask_type),
+                                      cudaMemcpyHostToDevice,
+                                      stream.get()));
+      }
+    };
+
+    if constexpr (std::is_same_v<T, cudf::string_view>) {
+      std::vector<std::int64_t> offsets{0};
+      std::string chars;
+      for (auto const* key : keys) {
+        if (!key->is_null()) { chars += std::get<std::string>(key->value); }
+        offsets.push_back(static_cast<std::int64_t>(chars.size()));
+      }
+      auto device_offsets =
+        rmm::device_buffer(offsets.data(), offsets.size() * sizeof(offsets.front()), stream, mr);
+      auto device_chars = rmm::device_buffer(chars.data(), chars.size(), stream, mr);
+      copy_mask();
+      stream.sync();
+      auto offsets_column = std::make_unique<cudf::column>(
+        cudf::data_type{cudf::type_id::INT64},
+        rows + 1,
+        std::move(device_offsets),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+        0);
+      return cudf::make_strings_column(
+        rows, std::move(offsets_column), std::move(device_chars), null_count, std::move(mask));
+    } else if constexpr (cudf::is_fixed_width<T>()) {
+      using Storage     = cudf::device_storage_type_t<T>;
+      using HostStorage = std::conditional_t<std::is_same_v<Storage, bool>, std::uint8_t, Storage>;
+      std::vector<HostStorage> values(keys.size());
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        auto const& key = *keys[i];
+        if (key.is_null()) { continue; }
+        if constexpr (std::is_same_v<T, bool> || std::is_floating_point_v<T>) {
+          values[i] = std::get<T>(key.value);
+        } else if constexpr (cudf::is_timestamp<T>()) {
+          values[i] =
+            T{typename T::duration{static_cast<typename T::rep>(std::get<__int128_t>(key.value))}};
+        } else {
+          values[i] = static_cast<Storage>(std::get<__int128_t>(key.value));
+        }
+      }
+      auto data = rmm::device_buffer(values.data(), values.size() * sizeof(Storage), stream, mr);
+      copy_mask();
+      stream.sync();
+      return std::make_unique<cudf::column>(
+        type, rows, std::move(data), std::move(mask), null_count);
+    } else {
+      throw std::invalid_argument("Unsupported window key column type");
+    }
+  }
+};
+
+}  // namespace
+
+std::unique_ptr<cudf::column> make_window_key_column(std::span<window_key_value const* const> keys,
+                                                     ::cuda::stream_ref stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  auto const type = keys.front()->type;
+  return cudf::type_dispatcher(type, upload_key_column{keys, type, stream, mr});
 }
 
 }  // namespace sirius::op

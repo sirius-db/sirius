@@ -22,22 +22,37 @@
 #include "op/sirius_physical_window_ghost_slice.hpp"
 #include "op/sirius_physical_window_index.hpp"
 #include "op/window/framed.hpp"
+#include "op/window/range_cut.hpp"
 #include "op/window/range_index.hpp"
 #include "operator/operator_test_utils.hpp"
 
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/cuda_device.hpp>
+#include <rmm/device_scalar.hpp>
+#include <rmm/error.hpp>
 
 #include <catch.hpp>
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -117,6 +132,42 @@ std::unique_ptr<cudf::table> make_test_table(std::vector<test_row> const& rows,
   return std::make_unique<cudf::table>(std::move(cols));
 }
 
+// Two limbs hold the exact sum of two signed 128-bit inputs. The high limb
+// is the sign extension plus unsigned carry, so comparison never wraps.
+auto exact_tick_sum(__int128_t left, __int128_t right)
+{
+  auto const low = static_cast<__uint128_t>(left) + static_cast<__uint128_t>(right);
+  return std::pair{-(left < 0) - (right < 0) + (low < static_cast<__uint128_t>(left)), low};
+}
+
+auto mathematical_range_order(window_key_value const& candidate,
+                              window_key_value const& requester,
+                              __int128_t shift,
+                              bool descending,
+                              bool nulls_first)
+{
+  if (candidate.is_null() || requester.is_null()) {
+    return nulls_first ? requester.is_null() <=> candidate.is_null()
+                       : candidate.is_null() <=> requester.is_null();
+  }
+  auto const category = [](window_key_value const& key) {
+    auto const value = std::get<__int128_t>(key.value);
+    if (!cudf::is_timestamp(key.type)) { return 0; }
+    auto const sentinel = key.type.id() == cudf::type_id::TIMESTAMP_DAYS
+                            ? static_cast<__int128_t>(INT32_MAX)
+                            : static_cast<__int128_t>(INT64_MAX);
+    return (value == sentinel) - (value == -sentinel);
+  };
+  auto const lhs = category(candidate);
+  auto const rhs = category(requester);
+  auto order     = lhs <=> rhs;
+  if (lhs == 0 && rhs == 0) {
+    order = exact_tick_sum(std::get<__int128_t>(candidate.value), 0) <=>
+            exact_tick_sum(std::get<__int128_t>(requester.value), shift);
+  }
+  return descending ? 0 <=> order : order;
+}
+
 // Compute exact ordered member row_ids for `frame` at row `row_idx` of `rows` (already sorted).
 std::vector<std::int32_t> reference_frame_members(std::vector<test_row> const& rows,
                                                   std::size_t row_idx,
@@ -165,61 +216,596 @@ std::vector<std::int32_t> reference_frame_members(std::vector<test_row> const& r
     return members;
   }
 
-  // RANGE frame over single order key.
-  auto const cur_k = kv(rows[row_idx].key);
-  auto const cmp_k = [&](window_key_value const& a, window_key_value const& b) {
-    return compare_window_key_value(a, b, dir, nulls);
-  };
-
-  auto const rel_pos = [](frame_bound const& b, bool is_start) -> __int128_t {
-    constexpr auto inf = std::numeric_limits<__int128_t>::max();
-    if (std::holds_alternative<frame_unbounded>(b)) { return is_start ? -inf : inf; }
-    if (std::holds_alternative<frame_current_row>(b)) { return 0; }
-    auto const& off = std::get<frame_range_offset>(b);
-    return off.preceding ? -off.delta : off.delta;
-  };
-  bool const reversed = rel_pos(frame.start, true) > rel_pos(frame.end, false);
-  if (reversed && !cur_k.is_null()) { return {}; }
-
-  auto const to_ep = [](frame_bound const& b, bool is_start) -> framed_window_plan::range_endpoint {
-    using kind = framed_window_plan::range_endpoint::kind;
-    if (std::holds_alternative<frame_unbounded>(b)) { return {kind::unbounded, 0}; }
-    if (std::holds_alternative<frame_current_row>(b)) { return {kind::current_row, 0}; }
-    auto const& off = std::get<frame_range_offset>(b);
-    return {kind::offset, off.preceding == is_start ? off.delta : -off.delta};
-  };
-  auto const s_ep = to_ep(frame.start, true);
-  auto const e_ep = to_ep(frame.end, false);
+  auto const requester   = kv(rows[row_idx].key);
+  auto const descending  = dir == cudf::order::DESCENDING;
+  auto const nulls_first = (nulls == cudf::null_order::BEFORE) != descending;
+  auto const satisfies =
+    [&](window_key_value const& candidate, frame_bound const& bound, bool start) {
+      if (std::holds_alternative<frame_unbounded>(bound)) { return true; }
+      auto const* off = std::get_if<frame_range_offset>(&bound);
+      auto const shift =
+        !off ? __int128_t{0} : (off->preceding != descending ? -off->delta : off->delta);
+      auto const comparison =
+        mathematical_range_order(candidate, requester, shift, descending, nulls_first);
+      return start ? comparison >= 0 : comparison <= 0;
+    };
 
   std::vector<std::int32_t> members;
   for (std::size_t j = grp_begin; j < grp_end; ++j) {
-    auto const cand_k = kv(rows[j].key);
-    if (reversed) {
-      if (cand_k.is_null()) { members.push_back(rows[j].row_id); }
-      continue;
+    auto const candidate = kv(rows[j].key);
+    if (satisfies(candidate, frame.start, true) && satisfies(candidate, frame.end, false)) {
+      members.push_back(rows[j].row_id);
     }
-    if (s_ep.type != framed_window_plan::range_endpoint::kind::unbounded) {
-      if (cur_k.is_null()) {
-        if (!cand_k.is_null()) { continue; }
-      } else {
-        auto const lo_k = offset_range_endpoint_value(cur_k, s_ep, true, dir);
-        if (!lo_k || cand_k.is_null() || cmp_k(cand_k, *lo_k) < 0) { continue; }
-      }
-    }
-    if (e_ep.type != framed_window_plan::range_endpoint::kind::unbounded) {
-      if (cur_k.is_null()) {
-        if (!cand_k.is_null()) { continue; }
-      } else {
-        auto const hi_k = offset_range_endpoint_value(cur_k, e_ep, false, dir);
-        if (!hi_k || cand_k.is_null() || cmp_k(cand_k, *hi_k) > 0) { continue; }
-      }
-    }
-    members.push_back(rows[j].row_id);
   }
   return members;
 }
 
 }  // namespace
+
+namespace {
+
+std::vector<window_key_tuple> displaced_keys(window_key_spec const& spec,
+                                             cudf::data_type type,
+                                             __int128_t limit)
+{
+  std::vector<window_key_tuple> keys;
+  auto const add = [&](int group, std::optional<__int128_t> key) {
+    window_key_value const group_key{cudf::data_type{cudf::type_id::INT32},
+                                     static_cast<__int128_t>(group)};
+    keys.push_back({group_key, key ? window_key_value{type, *key} : window_key_value{type}});
+  };
+  add(0, 10);
+  add(0, 20);
+  add(1, std::nullopt);
+  add(1, std::nullopt);
+  for (auto value : std::vector<__int128_t>{
+         -limit - 1, -limit, -limit + 1, 70, 80, 90, 90, 90, 100, 105, limit - 1, limit}) {
+    add(1, value);
+  }
+  add(2, 30);
+  add(2, 40);
+  std::sort(keys.begin(), keys.end(), [&](auto const& a, auto const& b) {
+    return compare_window_keys(spec, a, b) < 0;
+  });
+  return keys;
+}
+
+__int128_t displaced_test_limit(cudf::type_id type)
+{
+  switch (type) {
+    case cudf::type_id::INT8: return std::numeric_limits<std::int8_t>::max();
+    case cudf::type_id::INT16: return std::numeric_limits<std::int16_t>::max();
+    case cudf::type_id::INT32:
+    case cudf::type_id::DECIMAL32:
+    case cudf::type_id::TIMESTAMP_DAYS: return std::numeric_limits<std::int32_t>::max();
+    case cudf::type_id::DECIMAL128: return std::numeric_limits<__int128_t>::max();
+    default: return std::numeric_limits<std::int64_t>::max();
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Ordered RANGE cuts preserve mathematical membership",
+          "[window_index][window_fragments][ordered_cuts_host]")
+{
+  auto const descending  = GENERATE(false, true);
+  auto const nulls_first = GENERATE(false, true);
+  auto const prefix      = GENERATE(false, true);
+  auto const shift       = GENERATE(-10, -1, 0, 1, 10);
+  auto const type        = GENERATE(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                             cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS},
+                             cudf::data_type{cudf::type_id::DECIMAL128, -2});
+  auto const dir         = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+  auto const nulls = nulls_first != descending ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+  auto const side  = prefix ? window_endpoint_side::prefix : window_endpoint_side::suffix;
+  auto const limit = displaced_test_limit(type.id());
+  auto const delta = prefix != descending ? shift : -shift;
+  auto const temporal     = cudf::is_timestamp(type);
+  auto const displacement = describe_window_range_cut(type, delta, side, dir, nulls, temporal);
+  std::vector<window_key_value> keys{{type}};
+  for (auto tick : std::array<__int128_t, 12>{-limit,
+                                              -limit,
+                                              -limit + 1,
+                                              -limit + 10,
+                                              -1,
+                                              0,
+                                              1,
+                                              limit - 10,
+                                              limit - 1,
+                                              limit,
+                                              limit,
+                                              limit}) {
+    keys.push_back({type, tick});
+  }
+  keys.push_back({type, -limit - 1});
+  std::sort(keys.begin(), keys.end(), [&](auto const& a, auto const& b) {
+    return mathematical_range_order(a, b, 0, descending, nulls_first) < 0;
+  });
+  auto const value = [&](window_key_value const& key) {
+    if (key.is_null()) { return __int128_t{0}; }
+    auto const ticks = std::get<__int128_t>(key.value);
+    if (temporal && ticks == -limit) { return ticks - 1; }
+    if (temporal && ticks == -limit - 1) { return ticks + 1; }
+    return ticks;
+  };
+
+  std::size_t last_cut = 0;
+  for (auto const& requester : keys) {
+    auto const cut           = displacement.cut(value(requester), !requester.is_null());
+    std::size_t cut_position = 0;
+    for (auto const& candidate : keys) {
+      auto const before = displacement.row_before_cut(value(candidate), !candidate.is_null(), cut);
+      auto const order =
+        mathematical_range_order(candidate, requester, shift, descending, nulls_first);
+      CHECK((prefix ? before : !before) == (prefix ? order <= 0 : order >= 0));
+      cut_position += before;
+    }
+    CHECK(cut_position >= last_cut);
+    last_cut = cut_position;
+  }
+}
+
+TEST_CASE("Ordered RANGE prunes owner edges with two extrema searches",
+          "[window_index][window_fragments][ordered_cuts_host]")
+{
+  auto const descending  = GENERATE(false, true);
+  auto const nulls_first = GENERATE(false, true);
+  auto const prefix      = GENERATE(false, true);
+  auto const temporal    = GENERATE(false, true);
+  auto const grouped     = GENERATE(false, true);
+  auto const stride      = GENERATE(1, 5, 12);
+  auto const shift       = GENERATE(-30, -1, 1, 30);
+  auto const type =
+    cudf::data_type{temporal ? cudf::type_id::TIMESTAMP_MICROSECONDS : cudf::type_id::INT64};
+  auto const direction = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+  auto const nulls = nulls_first != descending ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+  auto const side  = prefix ? window_endpoint_side::prefix : window_endpoint_side::suffix;
+  using ep         = framed_window_plan::range_endpoint;
+  ep const endpoint{ep::kind::offset, prefix != descending ? shift : -shift, temporal};
+  auto const group = window_key_value{cudf::data_type{cudf::type_id::INT32}, __int128_t{9}};
+  window_key_spec const spec{
+    grouped ? std::vector<cudf::size_type>{0} : std::vector<cudf::size_type>{},
+    {{grouped ? 1 : 0}, {direction}, {nulls}}};
+
+  constexpr __int128_t inf = INT64_MAX;
+  std::vector<window_key_value> keys{
+    {type}, {type, -inf - 1}, {type, -inf}, {type, -inf + 1}, {type, inf - 1}, {type, inf}};
+  for (__int128_t tick = -40; tick <= 40; tick += 4) {
+    keys.push_back({type, tick});
+    keys.push_back({type, tick});
+  }
+  std::stable_sort(keys.begin(), keys.end(), [&](auto const& a, auto const& b) {
+    return mathematical_range_order(a, b, 0, descending, nulls_first) < 0;
+  });
+  auto const encode = [&](window_key_value key) {
+    if (temporal && !key.is_null()) {
+      auto& tick = std::get<__int128_t>(key.value);
+      if (tick == -inf - 1) {
+        ++tick;
+      } else if (tick == -inf) {
+        --tick;
+      }
+    }
+    return grouped ? window_key_tuple{group, key} : window_key_tuple{key};
+  };
+  auto const n = static_cast<cudf::size_type>(keys.size());
+  std::vector<window_range_descriptor> ranges;
+  for (cudf::size_type start = 0; start < n; start += stride) {
+    auto const count = std::min(stride, n - start);
+    ranges.push_back(
+      {ranges.size(), count, 0, encode(keys[start]), encode(keys[start + count - 1])});
+    ranges.back().boundary_states.first_group_end = count;
+  }
+  auto const index = index_window_fragments(ranges, spec);
+  REQUIRE(index.fragments.size() == ranges.size());
+
+  std::size_t uploaded      = 0;
+  std::size_t comparisons   = 0;
+  std::size_t previous_last = 0;
+  for (auto const& source : index.fragments) {
+    auto const [owners, compared] = prune_window_range_owners(index, source, spec, endpoint, side);
+    uploaded += owners.size();
+    comparisons += compared;
+    std::optional<std::size_t> first, last;
+    for (auto row = source.batch * stride; row < source.batch * stride + ranges[source.batch].rows;
+         ++row) {
+      std::optional<std::size_t> selected;
+      for (std::size_t candidate = 0; candidate < keys.size(); ++candidate) {
+        auto const cmp =
+          mathematical_range_order(keys[candidate], keys[row], shift, descending, nulls_first);
+        if (!(prefix ? cmp <= 0 : cmp >= 0)) { continue; }
+        if (prefix || !selected) { selected = candidate / stride; }
+      }
+      if (selected) {
+        if (!first) { first = selected; }
+        last = selected;
+      }
+    }
+    if (first) {
+      REQUIRE_FALSE(owners.empty());
+      CHECK(owners.front().batch == *first);
+      CHECK(owners.back().batch == *last);
+      CHECK(owners.front().batch >= previous_last);
+      previous_last = owners.back().batch;
+    } else {
+      CHECK(owners.empty());
+    }
+  }
+  CHECK(uploaded <= 2 * ranges.size() - 1);
+  CHECK(comparisons <= 2 * ranges.size() * std::bit_width(ranges.size()));
+}
+
+TEST_CASE("Fused integer group lookup handles inward and outward overflow",
+          "[window][window_index][displaced_window][gpu]")
+{
+  auto manager      = sirius::test::operator_utils::initialize_memory_manager();
+  auto& space       = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto const mr     = space.get_default_allocator();
+  auto stream       = space.acquire_stream();
+  constexpr auto lo = std::numeric_limits<std::int32_t>::min();
+  constexpr auto hi = std::numeric_limits<std::int32_t>::max();
+  auto const order  = make_nullable_i32({lo, lo + 4, hi - 4, hi}, stream, mr);
+  auto const side   = GENERATE(window_endpoint_side::prefix, window_endpoint_side::suffix);
+  auto const delta  = GENERATE(-5, 5);
+  bool const prefix = side == window_endpoint_side::prefix;
+  auto const rows   = try_lookup_shifted_window_group_endpoints(
+    order->view(), order->view(), {}, 0, 0, -1, delta, cudf::order::ASCENDING, side, stream, mr);
+  REQUIRE(rows);
+  auto const expected = prefix ? (delta < 0 ? std::vector{-1, -1, 1, 1} : std::vector{1, 1, 3, 3})
+                               : (delta < 0 ? std::vector{2, 2, -1, -1} : std::vector{0, 0, 2, 2});
+  CHECK(sirius::test::operator_utils::copy_column_to_host<int>(rows->view(), stream) == expected);
+}
+
+TEST_CASE("Ordered RANGE cuts match the predecessor and successor oracle",
+          "[window][window_index][displaced_window][gpu]")
+{
+  auto manager          = sirius::test::operator_utils::initialize_memory_manager();
+  auto& space           = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto const mr         = space.get_default_allocator();
+  auto stream           = space.acquire_stream();
+  bool const descending = GENERATE(false, true);
+  auto const side       = GENERATE(window_endpoint_side::prefix, window_endpoint_side::suffix);
+  auto const delta      = GENERATE(-40, -5, 5, 40);
+  auto const type       = GENERATE(cudf::data_type{cudf::type_id::INT8},
+                                   cudf::data_type{cudf::type_id::INT16},
+                                   cudf::data_type{cudf::type_id::INT32},
+                                   cudf::data_type{cudf::type_id::INT64},
+                                   cudf::data_type{cudf::type_id::DECIMAL32, -2},
+                                   cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                                   cudf::data_type{cudf::type_id::DECIMAL128, -2},
+                                   cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS});
+  auto const direction  = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+  window_key_spec const spec{{}, {{0}, {direction}, {cudf::null_order::AFTER}}};
+  using kind = framed_window_plan::range_endpoint::kind;
+  framed_window_plan::range_endpoint const endpoint{kind::offset, delta};
+  std::vector<int> key_values{-70, -50, -50, -50, -25, -5, 0, 1, 5, 15, 15, 18, 100, 110};
+  if (descending) { std::reverse(key_values.begin(), key_values.end()); }
+  std::vector<window_key_tuple> keys;
+  std::vector<std::unique_ptr<cudf::table>> rows;
+  std::vector<cudf::table_view> views;
+  for (auto const value : key_values) {
+    keys.push_back({{type, static_cast<__int128_t>(value)}});
+    rows.push_back(make_key_needle_table(keys.back(), stream, mr));
+    views.push_back(rows.back()->view());
+  }
+  auto const sorted = cudf::concatenate(views, stream, mr);
+  std::vector<cudf::size_type> const cuts{0, 1, 2, 3, 6, 7, 8, 12, 14};
+  std::vector<window_range_descriptor> ranges;
+  for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+    ranges.push_back({i, cuts[i + 1] - cuts[i], 0, keys[cuts[i]], keys[cuts[i + 1] - 1]});
+  }
+  for (auto& range : ranges) {
+    range.boundary_states.first_group_end = range.rows;
+  }
+  auto const index      = index_window_fragments(ranges, spec);
+  auto const chunk_rows = GENERATE(1, 2, 14);
+  auto const rank       = [&](std::size_t row) {
+    return static_cast<std::int64_t>(key_values[row]) * (descending ? -1 : 1);
+  };
+  bool const prefix = side == window_endpoint_side::prefix;
+  std::vector<int> owners(keys.size(), -1);
+  std::size_t uploaded    = 0;
+  std::size_t comparisons = 0;
+  for (std::size_t source = 0; source < ranges.size(); ++source) {
+    auto const* fragment = window_fragment_at(index, source, 0);
+    REQUIRE(fragment);
+    auto const route =
+      make_window_ordered_range_route(index, *fragment, spec, endpoint, side, stream, mr);
+    uploaded += route.owners.size();
+    comparisons += route.host_comparisons;
+    for (auto start = cuts[source]; start < cuts[source + 1]; start += chunk_rows) {
+      auto const end      = std::min(start + chunk_rows, cuts[source + 1]);
+      auto const chunk    = cudf::slice(sorted->view(), {start, end}, stream).front();
+      auto const messages = slice_window_range_requests(chunk.column(0),
+                                                        route,
+                                                        source,
+                                                        direction,
+                                                        spec.order.nulls.front(),
+                                                        side,
+                                                        start - cuts[source],
+                                                        stream,
+                                                        mr);
+      for (auto const& message : messages) {
+        REQUIRE(message.first_primary_row);
+        auto const begin  = *message.first_primary_row;
+        auto const domain = decode_window_range_domain(ranges, index, source, message.owner, begin);
+        auto const payload = message.rows->view();
+        auto const count   = dense_window_range_request_rows(domain, begin, payload, stream, mr);
+        auto const base    = cuts[source] + begin;
+        REQUIRE(base >= start);
+        REQUIRE(base + count <= end);
+        auto const owner_begin = cuts[message.owner];
+        auto const owner_end   = cuts[message.owner + 1];
+        auto const owner_order =
+          cudf::slice(sorted->view().column(0), {owner_begin, owner_end}, stream).front();
+        auto const probes =
+          domain.self ? cudf::slice(sorted->view().column(0), {base, base + count}, stream).front()
+                      : payload.column(0);
+        auto const indices = resolve_shifted_window_range(
+          owner_order, probes, {}, 0, spec.order, endpoint, side, stream, mr, owner_begin);
+        auto const absolute = sirius::test::operator_utils::copy_column_to_host<cudf::size_type>(
+          indices->view(), stream);
+        for (auto i = 0; i < count; ++i) {
+          auto const row = base + i;
+          REQUIRE(owners[row] == -1);
+          owners[row] = message.owner;
+          CHECK(extract_key_cell(probes, i, stream, mr) == keys[row].back());
+          auto const q = rank(row) + (prefix ? delta : -delta);
+          std::optional<cudf::size_type> match;
+          for (auto r = owner_begin; r < owner_end; ++r) {
+            if (prefix ? rank(r) <= q : rank(r) >= q) {
+              match = r;
+              if (!prefix) { break; }
+            }
+          }
+          REQUIRE(match);
+          CHECK(absolute[i] == *match);
+        }
+      }
+    }
+  }
+  CHECK(uploaded <= 2 * ranges.size() - 1);
+  CHECK(comparisons <= 2 * ranges.size() * std::bit_width(ranges.size()));
+  std::size_t pairs = 0;
+  for (std::size_t b = 0; b < ranges.size(); ++b) {
+    int previous = -1;
+    for (auto row = cuts[b]; row < cuts[b + 1]; ++row) {
+      auto const q = rank(row) + (prefix ? delta : -delta);
+      std::optional<std::size_t> answer;
+      for (std::size_t candidate = 0; candidate < key_values.size(); ++candidate) {
+        if (prefix && rank(candidate) <= q) { answer = candidate; }
+        if (!prefix && rank(candidate) >= q) {
+          answer = candidate;
+          break;
+        }
+      }
+      auto const owner =
+        answer ? std::upper_bound(cuts.begin(), cuts.end(), *answer) - cuts.begin() - 1 : -1;
+      CHECK(owners[row] == owner);
+      if (owners[row] >= 0 && owners[row] != previous) { ++pairs; }
+      previous = owners[row];
+    }
+  }
+  CHECK(pairs <= 2 * ranges.size() - 1);
+}
+
+TEST_CASE("Dense RANGE decodes single-row INT32 requests using their positioned domain",
+          "[window_index][window_fragments][displaced_window]")
+{
+  auto manager   = sirius::test::operator_utils::initialize_memory_manager();
+  auto& gpu      = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto stream    = gpu.acquire_stream();
+  auto mr        = gpu.get_default_allocator();
+  auto const i32 = cudf::data_type{cudf::type_id::INT32};
+  auto const key = [&](int v) -> window_key_tuple { return {{i32, __int128_t{v}}}; };
+  std::vector<window_range_descriptor> ranges{
+    {1, 3, 0, key(0), key(2)},
+    {5, 2, 0, key(3), key(4)},
+  };
+  for (auto& range : ranges) {
+    range.boundary_states.first_group_end = range.rows;
+  }
+  window_key_spec const spec{{}, {{0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}}};
+  auto const index  = index_window_fragments(ranges, spec);
+  auto const self   = decode_window_range_domain(ranges, index, 0, 0, 1);
+  auto const remote = decode_window_range_domain(ranges, index, 0, 1, 1);
+  CHECK(self.owner.batch == 0);
+  CHECK(remote.owner.batch == 1);
+  // Both requests use exactly the same schema and value.
+  auto const storage = make_nullable_i32({2}, stream, mr);
+  cudf::table_view const payload{{storage->view()}};
+  CHECK(dense_window_range_request_rows(self, 1, payload, stream, mr) == 2);
+  CHECK(dense_window_range_request_rows(remote, 1, payload, stream, mr) == 1);
+  CHECK_THROWS(dense_window_range_request_rows(self, 2, payload, stream, mr));
+  CHECK_THROWS(decode_window_range_domain(ranges, index, 0, 1, 3));
+  CHECK_THROWS(decode_window_range_domain(ranges, index, 0, 2, 0));
+}
+
+TEST_CASE("Window fragment index records only groups crossing physical cuts",
+          "[window_index][window_fragments]")
+{
+  auto const grouped    = GENERATE(false, true);
+  auto const descending = GENERATE(false, true);
+  auto const i32        = cudf::data_type{cudf::type_id::INT32};
+  auto const str        = cudf::data_type{cudf::type_id::STRING};
+  auto const key        = [&](std::int32_t v) {
+    return window_key_value{i32, static_cast<__int128_t>(descending ? -v : v)};
+  };
+  window_key_spec const spec{
+    grouped ? std::vector<cudf::size_type>{0, 1} : std::vector<cudf::size_type>{},
+    {{grouped ? 2 : 0},
+     {descending ? cudf::order::DESCENDING : cudf::order::ASCENDING},
+     {cudf::null_order::AFTER}}};
+  std::vector<std::int32_t> const groups{0, 0, 0, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3, 3};
+  std::vector<std::int32_t> const order{0, 1, 3, 3, 3, 3, 3, 6, 6, 7, 9, 12, 12, 16};
+  auto const group_at = [&](std::size_t row) { return grouped ? groups[row] : 0; };
+  auto const full_key = [&](std::size_t row) {
+    auto const group = group_at(row);
+    window_key_tuple result;
+    if (grouped) {
+      result.push_back({i32,
+                        group < 2 ? window_key_value::payload_t{std::monostate{}}
+                                  : window_key_value::payload_t{__int128_t{1}}});
+      result.push_back({str, std::to_string(group % 2)});
+    }
+    result.push_back(key(order[row]));
+    return result;
+  };
+  using fragment   = std::tuple<std::size_t, std::size_t, std::size_t>;
+  auto const check = [&](std::vector<std::size_t> const& cuts) {
+    CAPTURE(cuts);
+    window_range_index index;
+    std::vector<std::vector<fragment>> expected(4);
+    // Deliberately publish ranges in reverse order and skip repository positions.
+    for (std::size_t b = cuts.size() - 1; b-- > 0;) {
+      auto const start = cuts[b];
+      auto const end   = cuts[b + 1];
+      window_range_descriptor descriptor{3 * b + 1,
+                                         static_cast<cudf::size_type>(end - start),
+                                         0,
+                                         full_key(start),
+                                         full_key(end - 1)};
+      auto& edges = descriptor.boundary_states;
+      for (auto first = start; first < end;) {
+        auto const group = group_at(first);
+        auto last        = first + 1;
+        while (last < end && group_at(last) == group) {
+          ++last;
+        }
+        if (first == start) { edges.first_group_end = last - start; }
+        if (last == end) { edges.last_group_begin = first - start; }
+        if ((first > 0 && group_at(first - 1) == group) ||
+            (last < order.size() && group_at(last) == group)) {
+          expected[group].emplace_back(b, first - start, last - start);
+        }
+        first = last;
+      }
+      if (edges.first_group_end != descriptor.rows) {
+        descriptor.inner_order_keys.emplace(key(order[start + edges.first_group_end - 1]),
+                                            key(order[start + edges.last_group_begin]));
+      }
+      auto stale  = descriptor;
+      stale.bytes = 1;
+      index.record(std::move(stale));
+      index.record(std::move(descriptor));
+    }
+    index.finalize(&spec);
+    auto const& view = index.fragments();
+    index.finalize(&spec);
+    CHECK(&view == &index.fragments());
+    REQUIRE(view.batches.size() + 1 == cuts.size());
+    auto n_fragments = std::size_t{0};
+    for (auto& group : expected) {
+      std::reverse(group.begin(), group.end());
+      auto const first = n_fragments;
+      n_fragments += group.size();
+      REQUIRE(n_fragments <= view.fragments.size());
+      for (std::size_t i = 0; i < group.size(); ++i) {
+        auto const [b, begin, end] = group[i];
+        auto const& actual         = view.fragments[first + i];
+        CHECK(actual.batch == b);
+        CHECK(actual.begin == begin);
+        CHECK(actual.end == end);
+        CHECK(actual.first_order == key(order[cuts[b] + begin]));
+        CHECK(actual.last_order == key(order[cuts[b] + end - 1]));
+        CHECK(actual.sequence_begin == first);
+        CHECK(actual.sequence_end == n_fragments);
+      }
+    }
+    CHECK(view.fragments.size() == n_fragments);
+    for (std::size_t b = 0; b < view.batches.size(); ++b) {
+      auto const& batch = view.batches[b];
+      CHECK(index.descriptors()[b].position == 3 * b + 1);
+      CHECK(index.descriptors()[b].bytes == 0);
+      CHECK(batch.fragment_end - batch.fragment_begin <= 2);
+      std::vector<int> covered(cuts[b + 1] - cuts[b]);
+      for (auto i = batch.fragment_begin; i < batch.fragment_end; ++i) {
+        auto const& frag = view.fragments[i];
+        REQUIRE(frag.batch == b);
+        for (auto row = frag.begin; row < frag.end; ++row) {
+          ++covered.at(row);
+        }
+      }
+      for (auto row = batch.contained_begin; row < batch.contained_end; ++row) {
+        ++covered.at(row);
+      }
+      CHECK(std::all_of(covered.begin(), covered.end(), [](int count) { return count == 1; }));
+    }
+    CHECK(n_fragments <= 2 * (cuts.size() > 1 ? cuts.size() - 2 : 0));
+  };
+  check({0});
+  check({0, order.size()});
+  for (std::size_t cut = 1; cut < order.size(); ++cut) {
+    check({0, cut, order.size()});
+  }
+  check({0, 2, 4, 6, 10, order.size()});
+  check({0, 3, 8, 9, order.size()});
+}
+
+TEST_CASE("Displaced ROWS intervals clip or omit endpoints across many ranges",
+          "[window][window_index][displaced_window]")
+{
+  using size = cudf::size_type;
+  std::vector<int> const groups{0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3};
+  std::vector<size> const cuts{0, 3, 5, 6, 7, 9, 13, 14, 17};
+  auto const i32 = cudf::data_type{cudf::type_id::INT32};
+  auto const key = [&](size row) -> window_key_tuple {
+    return {{i32, static_cast<__int128_t>(groups[row])}};
+  };
+  std::vector<window_range_descriptor> ranges;
+  std::vector<std::vector<size>> offsets;
+  for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+    auto const start = cuts[b];
+    auto const end   = cuts[b + 1];
+    auto& boundaries = offsets.emplace_back(1, 0);
+    for (auto row = start + 1; row < end; ++row) {
+      if (groups[row] != groups[row - 1]) { boundaries.push_back(row - start); }
+    }
+    boundaries.push_back(end - start);
+    window_range_descriptor desc{2 * b + 1, end - start, 0, key(start), key(end - 1)};
+    desc.boundary_states.first_group_end  = boundaries[1];
+    desc.boundary_states.last_group_begin = boundaries[boundaries.size() - 2];
+    ranges.push_back(std::move(desc));
+  }
+  auto const index     = index_window_ordinals(ranges, {{0}, {}});
+  auto const prefix    = GENERATE(false, true);
+  auto const preceding = GENERATE(false, true);
+  auto const amount    = GENERATE(std::int64_t{0},
+                               std::int64_t{1},
+                               std::int64_t{5},
+                               std::int64_t{20},
+                               std::numeric_limits<std::int64_t>::max());
+  auto const side      = prefix ? window_endpoint_side::prefix : window_endpoint_side::suffix;
+  std::vector<std::optional<std::int64_t>> resolved(groups.size());
+  for (std::size_t b = 0; b < ranges.size(); ++b) {
+    for (size first = 0; first < ranges[b].rows; first += 2) {
+      auto const end = std::min(first + 2, ranges[b].rows);
+      for (auto const& interval :
+           route_window_rows(index, b, offsets[b], first, end, {amount, preceding}, side)) {
+        for (size i = 0; i < interval.length; ++i) {
+          auto const destination = cuts[b] + interval.first_primary_row + i;
+          auto const local       = interval.first_owner_row + i * interval.step;
+          REQUIRE_FALSE(resolved[destination]);
+          REQUIRE(local < ranges[interval.owner].rows);
+          resolved[destination] = index[interval.owner].first_row + local;
+        }
+      }
+    }
+  }
+  for (std::size_t row = 0; row < groups.size(); ++row) {
+    CAPTURE(prefix, preceding, amount, row);
+    auto const first = std::find(groups.begin(), groups.end(), groups[row]) - groups.begin();
+    auto const last =
+      std::find(groups.rbegin(), groups.rend(), groups[row]).base() - groups.begin() - 1;
+    auto const relative = static_cast<__int128_t>(row) + (preceding ? -amount : amount);
+    if ((prefix && relative < first) || (!prefix && relative > last)) {
+      CHECK_FALSE(resolved[row]);
+    } else {
+      auto const clipped = std::clamp<__int128_t>(relative, first, last);
+      CHECK(resolved[row] == static_cast<std::int64_t>(clipped));
+    }
+  }
+}
 
 TEST_CASE(
   "fused MERGE_SORT and WINDOW_INDEX populate ordered repository and finalize skipping gaps",
@@ -684,26 +1270,8 @@ TEST_CASE(
   auto const i8  = cudf::data_type{cudf::type_id::INT8};
   auto const i32 = cudf::data_type{cudf::type_id::INT32};
 
-  SECTION("inward displaced saturation returns nullopt instead of including extreme boundary key")
+  SECTION("an inward cut below the numeric domain skips the extreme keys")
   {
-    using ep = framed_window_plan::range_endpoint;
-    // ASCENDING INT8: `10 FOLLOWING` as start (`delta = -10`) from 125 overflows past 127 -> empty.
-    CHECK_FALSE(offset_range_endpoint_value(
-                  {i8, __int128_t{125}}, ep{ep::kind::offset, -10}, true, cudf::order::ASCENDING)
-                  .has_value());
-    // ASCENDING INT8: `10 PRECEDING` as end (`delta = -10`) from -125 overflows past -128 -> empty.
-    CHECK_FALSE(offset_range_endpoint_value(
-                  {i8, __int128_t{-125}}, ep{ep::kind::offset, -10}, false, cudf::order::ASCENDING)
-                  .has_value());
-    // Outward saturation still clamps to domain limit so boundary keys are included.
-    auto const outward_lo = offset_range_endpoint_value(
-      {i8, __int128_t{-125}}, ep{ep::kind::offset, 10}, true, cudf::order::ASCENDING);
-    REQUIRE(outward_lo.has_value());
-    CHECK(std::get<__int128_t>(outward_lo->value) == -128);
-
-    // Batch 0 = [-128, -128], Batch 1 = [-125, -120] under `RANGE BETWEEN 20 PRECEDING AND 10
-    // PRECEDING`? Wait: for -120, -120 - 10 = -130 < -128, so even -120 overflows inward and must
-    // NOT request batch 0!
     window_order const order{{1}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
     auto const plan = plan_framed_window(
       {i32, i8},
@@ -834,31 +1402,7 @@ TEST_CASE(
 
   SECTION("temporal +/-infinity endpoints and multi-range peer runs match uncut evaluation")
   {
-    using ep              = framed_window_plan::range_endpoint;
-    auto const dt_type    = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
-    auto const ts_type    = cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS};
-    constexpr auto d_inf  = static_cast<__int128_t>(std::numeric_limits<std::int32_t>::max());
-    constexpr auto ts_inf = static_cast<__int128_t>(std::numeric_limits<std::int64_t>::max());
-
-    for (auto const dir : {cudf::order::ASCENDING, cudf::order::DESCENDING}) {
-      for (auto const delta : {__int128_t{-10}, __int128_t{0}, __int128_t{10}}) {
-        for (auto const is_start : {false, true}) {
-          CHECK(offset_range_endpoint_value(
-                  {dt_type, d_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
-                std::optional<window_key_value>{{dt_type, d_inf}});
-          CHECK(offset_range_endpoint_value(
-                  {dt_type, -d_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
-                std::optional<window_key_value>{{dt_type, -d_inf}});
-          CHECK(offset_range_endpoint_value(
-                  {ts_type, ts_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
-                std::optional<window_key_value>{{ts_type, ts_inf}});
-          CHECK(offset_range_endpoint_value(
-                  {ts_type, -ts_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
-                std::optional<window_key_value>{{ts_type, -ts_inf}});
-        }
-      }
-    }
-
+    auto const dt_type     = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
     auto const descending  = GENERATE(false, true);
     auto const nulls_first = GENERATE(false, true);
     auto const dir         = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;

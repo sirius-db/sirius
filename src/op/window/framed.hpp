@@ -75,11 +75,18 @@ struct framed_window_plan : window_aggregate_plan {
   struct range_endpoint {
     enum class kind : std::uint8_t { unbounded, current_row, offset };
     kind type;
+    /// The hidden temporal order key swaps the raw minimum and negative infinity.
+    bool normalized_temporal;
     /// For an offset, the signed distance from the current row's key, in the unit of the order
     /// key type and known to fit it. Positive moves the endpoint outward on its own side, before
     /// the row for the start and after it for the end. `δ FOLLOWING` as a start and `δ PRECEDING`
     /// as an end are negative.
     __int128_t delta;
+
+    range_endpoint(kind type, __int128_t delta, bool normalized_temporal = false)
+      : type(type), normalized_temporal(normalized_temporal), delta(delta)
+    {
+    }
   };
 
   /// A RANGE frame with `unbounded` and `current_row` endpoints only, over every order key.
@@ -210,7 +217,7 @@ framed_window_plan plan_framed_window(std::vector<cudf::data_type> const& input_
  * @note Temporary allocations made inside cuDF use cuDF's current device resource.
  */
 std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
-                                                    cudf::table_view sorted_input,
+                                                    cudf::table_view const& sorted_input,
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
@@ -222,16 +229,30 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
 struct window_range_descriptor;
 struct window_group_carries;
 
-std::unique_ptr<cudf::table> evaluate_active_framed_window(
+/// Evaluate the frames in plan and finalize its outputs, including any request states
+/// already collected for the primary rows. The frames producing those states are omitted.
+std::unique_ptr<cudf::table> finish_active_framed_window(
   framed_window_plan const& plan,
-  cudf::table_view active_sorted_input,
+  cudf::table_view const& active_sorted_input,
   cudf::size_type cursor_offset,
   cudf::size_type cursor_rows,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
-  window_range_descriptor const* range = nullptr,
-  window_group_carries const* carries  = nullptr,
-  cudf::table_view primary_input       = {});
+  std::vector<std::unique_ptr<cudf::column>> results,
+  window_range_descriptor const* range  = nullptr,
+  window_group_carries const* carries   = nullptr,
+  cudf::table_view const& primary_input = {});
+
+std::unique_ptr<cudf::table> evaluate_active_framed_window(
+  framed_window_plan const& plan,
+  cudf::table_view const& active_sorted_input,
+  cudf::size_type cursor_offset,
+  cudf::size_type cursor_rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  window_range_descriptor const* range  = nullptr,
+  window_group_carries const* carries   = nullptr,
+  cudf::table_view const& primary_input = {});
 
 /**
  * @brief Plan and evaluate framed window aggregates over @p sorted_input in one call.
@@ -240,7 +261,7 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(
  * See plan_framed_window() for the arguments and the semantics.
  */
 std::unique_ptr<cudf::table> evaluate_framed_window(
-  cudf::table_view sorted_input,
+  cudf::table_view const& sorted_input,
   std::vector<cudf::size_type> const& group_columns,
   window_order const& order,
   std::vector<framed_aggregate> const& aggregates,
