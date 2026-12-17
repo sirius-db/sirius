@@ -29,10 +29,14 @@
 #include <duckdb/main/settings.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
+#include <duckdb/planner/expression/bound_lambda_expression.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/planner.hpp>
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -155,6 +159,31 @@ struct delim_reuse_fixture {
       *con, query, true, std::forward<Prepare>(prepare), [](ClientContext&, auto&) {});
   }
 
+  /// The rewritten count and plan text for @p query with @p rewrite toggled.
+  template <class Prepare = decltype([](LogicalOperator&) {})>
+  std::pair<std::size_t, std::string> plan_text(std::string const& query,
+                                                bool rewrite,
+                                                Prepare&& prepare = {})
+  {
+    std::string text;
+    auto const count = with_resolved_plan(
+      *con, query, rewrite, std::forward<Prepare>(prepare), [&](ClientContext&, auto& plan) {
+        text = plan->ToString();
+      });
+    return {count, std::move(text)};
+  }
+
+  /// Assert that @p query rewrites @p expected aggregates and, when declined, leaves the plan
+  /// unchanged.
+  template <class Prepare = decltype([](LogicalOperator&) {})>
+  void check_rewrites(std::string const& query, std::size_t expected, Prepare&& prepare = {})
+  {
+    auto const [actual, after] = plan_text(query, true, prepare);
+    INFO(after);
+    CHECK(actual == expected);
+    if (expected == 0) { CHECK(after == plan_text(query, false, prepare).second); }
+  }
+
   /// Scans in @p query's physical plan, with and without the rewrite.
   std::pair<std::size_t, std::size_t> scans(std::string const& query)
   {
@@ -252,6 +281,52 @@ void add_optional_partkey_filter(LogicalGet& get)
   sirius::test::add_optional_in_filter(get, "l_partkey", {Value::BIGINT(1), Value::BIGINT(2)});
 }
 
+void collect_lambdas(LogicalOperator& op, std::vector<BoundLambdaExpression*>& found)
+{
+  auto const visit_expr = [&](unique_ptr<Expression>& expr) {
+    if (!expr) { return; }
+    ExpressionIterator::VisitExpressionClassMutable(
+      expr, ExpressionClass::BOUND_LAMBDA, [&](unique_ptr<Expression>& lambda) {
+        found.push_back(&lambda->Cast<BoundLambdaExpression>());
+      });
+  };
+  for (auto& expr : op.expressions) {
+    visit_expr(expr);
+  }
+  if (op.type == LogicalOperatorType::LOGICAL_GET) {
+    auto& get = op.Cast<LogicalGet>();
+    for (auto const& entry : get.table_filters) {
+      if (entry.Filter().filter_type == TableFilterType::EXPRESSION_FILTER) {
+        auto& filter = get.table_filters.GetFilterByColumnIndexMutable(entry.GetIndex())
+                         .Cast<ExpressionFilter>();
+        visit_expr(filter.expr);
+      }
+    }
+  }
+  for (auto& child : op.children) {
+    collect_lambdas(*child, found);
+  }
+}
+
+/// The two `BoundLambdaExpression` nodes (outer rows and subquery) of a q17-shaped plan.
+struct lambda_pair {
+  BoundLambdaExpression* outer_rows;
+  BoundLambdaExpression* subquery;
+};
+
+lambda_pair find_lambdas(LogicalOperator& plan)
+{
+  auto* const cte = find_materialized_cte(plan);
+  REQUIRE(cte != nullptr);
+  std::vector<BoundLambdaExpression*> outer_rows;
+  std::vector<BoundLambdaExpression*> subquery;
+  collect_lambdas(*cte->children[0], outer_rows);
+  collect_lambdas(*cte->children[1], subquery);
+  REQUIRE(outer_rows.size() == 1);
+  REQUIRE(subquery.size() == 1);
+  return {outer_rows[0], subquery[0]};
+}
+
 }  // namespace
 
 TEST_CASE_METHOD(delim_reuse_fixture,
@@ -311,6 +386,193 @@ TEST_CASE_METHOD(delim_reuse_fixture,
   CHECK(rewrites(q2_shape("partsupp, supplier", "s_suppkey = ps_suppkey")) == 0);
 }
 
+TEST_CASE_METHOD(
+  delim_reuse_fixture,
+  "delim reuse leaves subqueries whose conditions differ in an ambiguous constant alone",
+  "[delim_reuse][plan]")
+{
+  auto const by_divisor = [](std::string const& divisor) {
+    return "l_discount / '" + divisor + "'::DOUBLE > 0";
+  };
+  // Control: the same unambiguous condition on both sides (`> 0` binds a directly compared 0.0).
+  CHECK(rewrites(q17_shape("AND " + by_divisor("2.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_divisor("2.0"))) == 1);
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
+  // infinities of opposite sign; positive 0.0 outside a direct comparison is declined too.
+  CHECK(rewrites(q17_shape("AND " + by_divisor("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_divisor("0.0"))) == 0);
+  CHECK(rewrites(q17_shape("AND " + by_divisor("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_divisor("-0.0"))) == 0);
+}
+
+TEST_CASE_METHOD(delim_reuse_fixture,
+                 "delim reuse declines conditions holding ambiguous constants",
+                 "[delim_reuse][plan]")
+{
+  struct constant_case {
+    char const* label;
+    char const* outer_cond;
+    char const* sub_cond;
+    std::size_t expected;
+  };
+  auto const tc = GENERATE(values<constant_case>({
+    // Negative zero as a direct comparison operand, and symmetry when swapped.
+    {"negative zero direct comparison (subquery)",
+     "l_discount > '0.0'::DOUBLE",
+     "l_discount > '-0.0'::DOUBLE",
+     0},
+    {"negative zero direct comparison (outer)",
+     "l_discount > '-0.0'::DOUBLE",
+     "l_discount > '0.0'::DOUBLE",
+     0},
+    {"negative zero arithmetic (outer)",
+     "l_discount / '-0.0'::DOUBLE > 0",
+     "l_discount / '0.0'::DOUBLE > 0",
+     0},
+    {"positive zero arithmetic",
+     "l_discount / '0.0'::DOUBLE > 0",
+     "l_discount / '0.0'::DOUBLE > 0",
+     0},
+    {"negative zero FLOAT direct comparison",
+     "l_discount::FLOAT > '0.0'::FLOAT",
+     "l_discount::FLOAT > '-0.0'::FLOAT",
+     0},
+    {"positive zero direct comparison control",
+     "l_discount > '0.0'::DOUBLE",
+     "l_discount > '0.0'::DOUBLE",
+     1},
+    // NaN constants (DOUBLE and FLOAT).
+    {"NaN DOUBLE",
+     "l_discount + 'NaN'::DOUBLE > l_suppkey",
+     "l_discount + 'NaN'::DOUBLE > l_suppkey",
+     0},
+    {"NaN FLOAT",
+     "l_discount::FLOAT + 'NaN'::FLOAT > l_suppkey",
+     "l_discount::FLOAT + 'NaN'::FLOAT > l_suppkey",
+     0},
+    // Nested constants holding floats or intervals, and non-NULL VARIANT constants.
+    {"nested float constant",
+     "list_extract([1.0, 2.0]::DOUBLE[], (l_suppkey % 2 + 1)::BIGINT) > l_discount",
+     "list_extract([1.0, 2.0]::DOUBLE[], (l_suppkey % 2 + 1)::BIGINT) > l_discount",
+     0},
+    {"nested interval constant",
+     "DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH, INTERVAL 2 MONTH], "
+     "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
+     "DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH, INTERVAL 2 MONTH], "
+     "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
+     0},
+    {"nested interval 1 month vs 30 days",
+     "DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH, INTERVAL 2 MONTH], "
+     "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
+     "DATE '2008-05-17' + list_extract([INTERVAL 30 DAY, INTERVAL 60 DAY], "
+     "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
+     0},
+    {"non-NULL VARIANT constant",
+     "variant_typeof(CASE WHEN l_suppkey > 10 THEN l_discount::VARIANT ELSE 1::VARIANT END) = "
+     "'INT32'",
+     "variant_typeof(CASE WHEN l_suppkey > 10 THEN l_discount::VARIANT ELSE 1::VARIANT END) = "
+     "'INT32'",
+     0},
+    // Control: nested constants of integers or strings still pair.
+    {"nested integer constant control",
+     "list_extract([1, 2], (l_suppkey % 2 + 1)::BIGINT) > 0",
+     "list_extract([1, 2], (l_suppkey % 2 + 1)::BIGINT) > 0",
+     1},
+    {"nested string constant control",
+     "list_contains(['AIR', 'RAIL'], l_shipmode)",
+     "list_contains(['AIR', 'RAIL'], l_shipmode)",
+     1},
+    // Top-level INTERVAL compares exact.
+    {"top-level interval constant",
+     "make_date(2008, 1, (l_suppkey % 28 + 1)::INTEGER) + INTERVAL 1 MONTH > DATE '2008-02-10'",
+     "make_date(2008, 1, (l_suppkey % 28 + 1)::INTEGER) + INTERVAL 1 MONTH > DATE '2008-02-10'",
+     1},
+    // Lambda bodies.
+    {"lambda body negative zero (outer)",
+     "list_transform([l_discount], lambda x: x / '-0.0'::DOUBLE)[1] > 0",
+     "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
+     0},
+    {"lambda body negative zero (subquery)",
+     "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
+     "list_transform([l_discount], lambda x: x / '-0.0'::DOUBLE)[1] > 0",
+     0},
+    {"lambda body positive zero arithmetic",
+     "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
+     "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
+     0},
+    {"lambda body positive zero direct comparison control",
+     "len(list_filter([l_discount], lambda x: x > '0.0'::DOUBLE)) > 0",
+     "len(list_filter([l_discount], lambda x: x > '0.0'::DOUBLE)) > 0",
+     1},
+    {"lambda body non-zero float arithmetic control",
+     "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
+     "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
+     1},
+    // NULL constants of float, interval, nested and VARIANT types are not ambiguous.
+    {"NULL DOUBLE constant",
+     "CASE WHEN l_suppkey > 10 THEN l_discount ELSE CAST(NULL AS DOUBLE) END > 0",
+     "CASE WHEN l_suppkey > 10 THEN l_discount ELSE CAST(NULL AS DOUBLE) END > 0",
+     1},
+    {"NULL INTERVAL constant",
+     "DATE '2008-05-17' + CASE WHEN l_suppkey > 10 THEN INTERVAL 1 DAY "
+     "ELSE CAST(NULL AS INTERVAL) END > DATE '2008-05-17'",
+     "DATE '2008-05-17' + CASE WHEN l_suppkey > 10 THEN INTERVAL 1 DAY "
+     "ELSE CAST(NULL AS INTERVAL) END > DATE '2008-05-17'",
+     1},
+    {"NULL nested DOUBLE[] constant",
+     "len(CASE WHEN l_suppkey > 10 THEN [l_discount] ELSE CAST(NULL AS DOUBLE[]) END) > 0",
+     "len(CASE WHEN l_suppkey > 10 THEN [l_discount] ELSE CAST(NULL AS DOUBLE[]) END) > 0",
+     1},
+    {"NULL VARIANT constant",
+     "variant_typeof(CASE WHEN l_suppkey > 10 THEN l_discount::VARIANT "
+     "ELSE CAST(NULL AS VARIANT) END) = 'DOUBLE'",
+     "variant_typeof(CASE WHEN l_suppkey > 10 THEN l_discount::VARIANT "
+     "ELSE CAST(NULL AS VARIANT) END) = 'DOUBLE'",
+     1},
+  }));
+  CAPTURE(tc.label, tc.outer_cond, tc.sub_cond);
+  auto const query = q17_shape(std::string{"AND "} + tc.outer_cond,
+                               "0.2 * avg(l_quantity)",
+                               std::string{"l_partkey = p_partkey AND "} + tc.sub_cond);
+  check_rewrites(query, tc.expected);
+}
+
+TEST_CASE_METHOD(delim_reuse_fixture,
+                 "delim reuse declines lambdas whose captures hold an ambiguous constant",
+                 "[delim_reuse][plan]")
+{
+  // DuckDB's binder moves captures out of BoundLambdaExpression::captures during function binding,
+  // so attach the constant capture directly to an otherwise unambiguous lambda to exercise capture
+  // traversal independently of the lambda body.
+  std::string const cond = "list_transform([l_discount], lambda x: x + 1.0)[1] > 0";
+  auto const query =
+    q17_shape("AND " + cond, "0.2 * avg(l_quantity)", "l_partkey = p_partkey AND " + cond);
+  auto const [label, outer_val, sub_val, expected] =
+    GENERATE(table<char const*, double, double, std::size_t>({
+      {"non-zero control", 1.0, 1.0, 1},
+      {"positive zero on both", 0.0, 0.0, 0},
+      {"negative zero on subquery", 0.0, -0.0, 0},
+      {"negative zero on outer", -0.0, 0.0, 0},
+      {"NaN on both",
+       std::numeric_limits<double>::quiet_NaN(),
+       std::numeric_limits<double>::quiet_NaN(),
+       0},
+    }));
+  CAPTURE(label);
+  check_rewrites(query, expected, [&](LogicalOperator& plan) {
+    auto const lambdas = find_lambdas(plan);
+    REQUIRE(lambdas.outer_rows->Captures().empty());
+    REQUIRE(lambdas.subquery->Captures().empty());
+    lambdas.outer_rows->CapturesMutable().push_back(
+      make_uniq<BoundConstantExpression>(Value::DOUBLE(outer_val)));
+    lambdas.subquery->CapturesMutable().push_back(
+      make_uniq<BoundConstantExpression>(Value::DOUBLE(sub_val)));
+  });
+}
+
 TEST_CASE_METHOD(delim_reuse_fixture,
                  "delim reuse limits AVG to inputs whose repeated sum cannot overflow",
                  "[delim_reuse][plan]")
@@ -365,5 +627,30 @@ TEST_CASE_METHOD(delim_reuse_fixture,
             add_optional_partkey_filter(*scans.outer_rows);
             add_optional_partkey_filter(*scans.subquery);
           }) == 1);
+  }
+  SECTION("optional filter holding an ambiguous constant declines")
+  {
+    auto const query = q17_shape("AND l_discount < 0.05",
+                                 "0.2 * avg(l_quantity)",
+                                 "l_partkey = p_partkey AND l_discount < 0.05");
+    auto const [label, outer_val, sub_val, expected] =
+      GENERATE(table<char const*, double, double, std::size_t>({
+        {"non-zero control", 0.02, 0.02, 1},
+        {"positive zero on both", 0.0, 0.0, 0},
+        {"negative zero on subquery", 0.0, -0.0, 0},
+        {"negative zero on outer", -0.0, 0.0, 0},
+        {"NaN on both",
+         std::numeric_limits<double>::quiet_NaN(),
+         std::numeric_limits<double>::quiet_NaN(),
+         0},
+      }));
+    CAPTURE(label);
+    auto const attach = [&](LogicalOperator& plan) {
+      auto const scans = find_lineitem_scans(plan);
+      sirius::test::add_optional_in_filter(
+        *scans.outer_rows, "l_discount", {Value::DOUBLE(outer_val)});
+      sirius::test::add_optional_in_filter(*scans.subquery, "l_discount", {Value::DOUBLE(sub_val)});
+    };
+    check_rewrites(query, expected, attach);
   }
 }
