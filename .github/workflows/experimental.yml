@@ -114,6 +114,14 @@ jobs:
       - name: test
         run: pixi run --locked -e be cargo test --workspace --no-default-features
 
+      # Type-check the engine-linked path as well (the default `sirius-engine` feature), so a
+      # `sirius-ffi` API change that breaks it fails here. `DOCS_RS` makes `sirius-sys` and
+      # `sirius-ffi` skip building and linking libsirius, so no C++/CUDA toolchain is needed.
+      - name: check (engine feature)
+        env:
+          DOCS_RS: "1"
+        run: pixi run --locked -e be cargo check -p sirius-doris-be --all-targets
+
   experimental:
     name: experimental
     runs-on: ubuntu-slim
