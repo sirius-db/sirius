@@ -102,6 +102,9 @@ class window_buffer {
    * is 0: a column declared null-free (set_null_free) has no mask and a null count of 0; every
    * other column carries the slot's mask and a null count of size(). Consumers must read the
    * mask, not the count.
+   *
+   * @warning Not a view for a cuDF API: cuDF trusts null_count(). Only code that reads the
+   * masks, as the bounded merge does, may take it.
    */
   [[nodiscard]] cudf::table_view view() const;
 

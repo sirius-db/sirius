@@ -436,7 +436,8 @@ cudf::table_view window_buffer::view() const
       continue;
     }
     // Counting the nulls would read the mask back once per column and refill: the count is an
-    // upper bound instead, and 0 only for a column known to hold no NULL.
+    // upper bound instead, and 0 only for a column known to hold no NULL. cuDF trusts the count,
+    // so this view is only for code that reads the masks, never for a cuDF API.
     auto const null_count = state.null_free[i] ? 0 : rows;
     auto const* mask =
       null_count > 0 ? static_cast<const cudf::bitmask_type*>(slot.mask.data()) : nullptr;
