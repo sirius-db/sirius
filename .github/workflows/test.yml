@@ -223,6 +223,7 @@ jobs:
         with:
           name: paimon-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/paimon-build
+          retention-days: 14
           if-no-files-found: ignore
 
       - name: Package build artifacts

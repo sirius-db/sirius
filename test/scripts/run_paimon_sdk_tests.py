@@ -32,13 +32,14 @@ def unique_names(names):
     return set(names)
 
 
-def read_discovery(discovery_path, minimum, required):
+def read_discovery(discovery_path, selector, minimum, required):
     discovery = ET.parse(discovery_path).getroot()
     if discovery.tag != "MatchingTests":
         raise ValueError("unexpected Catch2 discovery report")
-    discovered = unique_names(
-        [case.findtext("Name") for case in discovery.findall("TestCase")]
-    )
+    cases = discovery.findall("TestCase")
+    if any(selector not in (case.findtext("Tags") or "") for case in cases):
+        raise ValueError(f"discovery returned a case outside {selector}")
+    discovered = unique_names([case.findtext("Name") for case in cases])
     if len(discovered) < minimum:
         raise ValueError(
             f"discovered {len(discovered)} cases, expected at least {minimum}"
@@ -51,11 +52,13 @@ def read_discovery(discovery_path, minimum, required):
     return discovered
 
 
-def verify_execution(execution_path, discovered):
+def verify_execution(execution_path, selector, discovered):
     execution = ET.parse(execution_path).getroot()
     if execution.tag != "Catch2TestRun":
         raise ValueError("unexpected Catch2 execution report")
     cases = execution.findall("TestCase")
+    if any(selector not in case.get("tags", "") for case in cases):
+        raise ValueError(f"execution returned a case outside {selector}")
     executed = unique_names([case.get("name") for case in cases])
     if executed != discovered:
         raise ValueError(
@@ -118,9 +121,9 @@ def main():
         subprocess.run(
             [*command, "--list-tests", "--out", str(discovery)], env=env, check=True
         )
-        discovered = read_discovery(discovery, minimum, required)
+        discovered = read_discovery(discovery, selector, minimum, required)
         subprocess.run([*command, "--out", str(execution)], env=env, check=True)
-        count = verify_execution(execution, discovered)
+        count = verify_execution(execution, selector, discovered)
         print(f"{group}: {count} cases passed", flush=True)
     message = "All Paimon SDK-on groups passed"
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

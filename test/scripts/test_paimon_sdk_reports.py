@@ -14,12 +14,12 @@ import xml.etree.ElementTree as ET
 from run_paimon_sdk_tests import GROUPS, read_discovery, verify_execution
 
 
-DISCOVERY = "<MatchingTests><TestCase><Name>planner</Name></TestCase></MatchingTests>"
+DISCOVERY = "<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags></TestCase></MatchingTests>"
 ASSERTIONS = (
     '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
 )
 EXECUTION = f"""<Catch2TestRun>
-<TestCase name="planner"><OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="planner" tags="[planner]"><OverallResult success="true" skips="0"/></TestCase>
 {ASSERTIONS}
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -30,7 +30,9 @@ class PaimonSdkReportsTest(unittest.TestCase):
         self, discovery=DISCOVERY, execution=EXECUTION, minimum=1, required=frozenset()
     ):
         return verify_execution(
-            StringIO(execution), read_discovery(StringIO(discovery), minimum, required)
+            StringIO(execution),
+            "[planner]",
+            read_discovery(StringIO(discovery), "[planner]", minimum, required),
         )
 
     def test_matching_pass(self):
@@ -53,7 +55,7 @@ class PaimonSdkReportsTest(unittest.TestCase):
             self.verify(
                 discovery=DISCOVERY.replace(
                     "</MatchingTests>",
-                    "<TestCase><Name>planner</Name></TestCase></MatchingTests>",
+                    "<TestCase><Name>planner</Name><Tags>[planner]</Tags></TestCase></MatchingTests>",
                 )
             )
 
@@ -106,22 +108,35 @@ tag = sys.argv[1]
 names = json.loads(os.environ["CASE_NAMES"])[tag]
 mode = os.environ["MODE"]
 listing = "--list-tests" in sys.argv
-if tag == "[arrow_driver]" and mode != "arrow-exit":
+if mode.startswith("tag-") and tag != "[arrow_driver]":
+    mode = "ok"
+if tag == "[arrow_driver]" and not mode.startswith(("arrow-", "tag-")):
     mode = "ok"
 if mode == "empty":
     names = []
 if mode == "omit":
     names = names[1:] + ["unrelated replacement"]
+if mode == "arrow-short" and tag == "[arrow_driver]":
+    names = names[:-1]
 if mode == "missing" and not listing:
     names = names[1:]
 doc = ET.Element("MatchingTests" if listing else "Catch2TestRun")
+tags = "[other]" + tag + "[more]"
+if mode == "tag-wrong":
+    tags = "[unrelated]"
+if mode == "tag-missing":
+    tags = ""
+if mode == "tag-run" and not listing:
+    tags = "[unrelated]"
+if mode == "tag-list" and listing:
+    tags = "[unrelated]"
 for name in names:
     if listing:
         node = ET.SubElement(doc, "TestCase")
         ET.SubElement(node, "Name").text = name
-        ET.SubElement(node, "Tags").text = tag
+        ET.SubElement(node, "Tags").text = tags
     else:
-        node = ET.SubElement(doc, "TestCase", name=name, tags=tag)
+        node = ET.SubElement(doc, "TestCase", name=name, tags=tags)
         ET.SubElement(node, "OverallResult", success="true", skips=str(int(mode=="skip")))
 if not listing:
     totals = dict(successes=str(len(names)), failures="0", expectedFailures="0", skips="0")
@@ -160,8 +175,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertFalse((reports / "plan/run.xml").exists())
             if mode == "ok":
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("6 cases passed", result.stdout)
-                self.assertIn("44 cases passed", result.stdout)
+                for group, (_, minimum, _) in GROUPS.items():
+                    self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertFalse((root / "summary").exists())
@@ -177,6 +192,11 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "exit",
             "discovery-exit",
             "arrow-exit",
+            "arrow-short",
+            "tag-wrong",
+            "tag-missing",
+            "tag-run",
+            "tag-list",
         ):
             with self.subTest(mode=mode):
                 self.run_driver(mode)
