@@ -252,3 +252,37 @@ The engine context has a separate lifetime contract. Releasing the last engine o
 reporting `runtime_unavailable` after a fatal device failure are part of the proposed
 lifecycle. The published context header permits process termination on unrecoverable teardown.
 [Current context contract](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include/sirius-c/context/context.h) · [Proposed contract](https://github.com/sirius-db/sirius/issues/2460)
+
+### Proposed result handles
+
+The C API represents the [started execution](part-1/06-prepare-and-execute.md#streaming-the-output)
+with two independent owning handles. The following signatures sketch the ownership transfers.
+
+```c
+sirius_status sirius_prepared_plan_start(
+    sirius_prepared_plan** prepared, sirius_execution** execution,
+    sirius_output_readers** outputs, sirius_error** error);
+sirius_status sirius_output_readers_take(
+    sirius_output_readers* outputs, size_t index,
+    sirius_batch_reader** reader, sirius_error** error);
+sirius_status sirius_batch_reader_into_arrow_stream(
+    sirius_batch_reader** reader, struct ArrowArrayStream* stream, sirius_error** error);
+sirius_status sirius_execution_wait(
+    sirius_execution** execution, sirius_execution_report** report, sirius_error** error);
+```
+
+A consuming call clears the caller's input pointer when it takes ownership. Allocate the
+execution and reader handles before submitting work. Once submitted, the host always gets
+both handles and execution failures reach it through `wait`. On success
+`start` returns a collection even when its count is zero. Inspect the output name and logical
+worker by index. Taking a reader leaves the metadata and indices stable. Taking it twice
+fails. Releasing the collection closes only the readers still in it.
+
+The host can read a taken reader directly or transfer it to an Arrow stream. After transfer
+the consumer calls the stream's release callback. Exported schemas and arrays are released
+independently. The execution remains available for cancellation and `wait`.
+
+`wait` returns an opaque, immutable `sirius_execution_report` on success or early closure.
+Accessors expose the outcome and indexed output records, including each output worker's row
+count. The caller releases the report. Failure and cancellation use the status and error
+channel. An Arrow end marker alone cannot establish that the execution succeeded.

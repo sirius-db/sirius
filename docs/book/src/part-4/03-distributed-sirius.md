@@ -189,7 +189,7 @@ Result<Plan> q7_plan_for(std::uint32_t p, const TableSource& customer,
   SIRIUS_TRY(x4_out, x4_spec.sink(first));
   SIRIUS_TRY(x4_sink, local_top.exchange_sink(x4, x4_out));
 
-  std::vector<Relation> terminals{x1_sink, x2_sink, x3_sink, x4_sink};
+  std::vector<Terminal> terminals{x1_sink, x2_sink, x3_sink, x4_sink};
   if (p == 0) {   // host A also keeps the global top 10
     SIRIUS_TRY(one, WorkerSet::create(1));
     SIRIUS_TRY(x4_in, x4_spec.source({}));
@@ -427,35 +427,18 @@ first: a plan whose source ports are still empty yields until rows arrive
 ## Starting, reading, finishing
 
 ```cpp
-  SIRIUS_TRY(started, std::move(prepared).start());
-  std::vector<RecordBatch> batches;
-  for (OutputReader& output : started.outputs) {       // host A: one reader; host B: none
-    while (true) {
-      SIRIUS_TRY(batch, output.reader.next());
-      if (!batch) break;
-      batches.push_back(std::move(*batch));
-    }
-  }
-  SIRIUS_TRY(report, std::move(started.execution).wait());
-  return Collected{std::move(batches), std::move(report)};
+  return std::move(prepared).collect();
 }
 ```
 ```rust
-    let StartedExecution { execution, outputs } = prepared.start()?;
-    let mut batches = Vec::new();
-    for output in outputs {                           // host A: one reader; host B: none
-        for batch in output.reader {
-            batches.push(batch?);
-        }
-    }
-    let report = execution.wait()?;
-    Ok(Collected { batches, report })
+    Ok(prepared.collect()?)
 }
 ```
 
-Only plan A has an `Output`, so only host A gets a reader
-([Readers go where the Output lives](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives)).
-Plan B's only terminals are ports. Its `outputs` list is empty, and it only waits.
+`collect()` starts the local execution, drains its readers and waits. Only plan A has an
+`Output`, so [only host A gets a reader](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives).
+It collects one group of batches for `result`, worker 0. Plan B's only terminals are ports,
+so host B gets an empty list and its own report.
 
 Each `wait()` returns the report for its own plan. `report.workers()` gives the rows, bytes, time
 and outcome of each worker, and `report.exchanges()` covers every port. For `f3`,

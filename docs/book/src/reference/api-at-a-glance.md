@@ -30,12 +30,12 @@ every type on this page, the five error enums and the `rewrite` module; `sirius:
 `sirius::Result` are written with their path. This page adds:
 
 - **Immutable values:** `ContextConfig`, `DataType`, `Field`, `Schema`, `DataFile`, `TableSource`,
-  `Expression`, `Relation`, `WorkerSet`, `SplitManifest`, `Exchange`, `PortMode`, `ExchangeSpec`, `SinkContract`, `SourceContract`, `ValuePortSpec`, `ValueSinkContract`, `ValueSourceContract`, `RuntimeFilter`, `Statistics`, `Boundaries`, `Decision`, `Assignment`,
+  `Expression`, `Relation`, `Terminal`, `WorkerSet`, `SplitManifest`, `Exchange`, `PortMode`, `ExchangeSpec`, `SinkContract`, `SourceContract`, `ValuePortSpec`, `ValueSinkContract`, `ValueSourceContract`, `RuntimeFilter`, `Statistics`, `Boundaries`, `Decision`, `Assignment`,
   `Registry`, `Plan`, `Bindings`, `PrepareOptions`, `ExecutionReport`, `RecordBatch`.
 - **Move-only capabilities:** `Context`, `PreparedPlan`, `Execution`, `BatchReader`, `InputWriter`,
   `InputSource`.
-- **Engine lifetime.** `Context`, `PreparedPlan`, `Execution`, its readers and every
-  `RecordBatch` handed to you each keep the engine alive. A `PreparedPlan` also retains its plan,
+- **Engine lifetime.** `Context`, `PreparedPlan`, `Execution`, its readers and
+  engine-backed batches each keep the engine alive. A `PreparedPlan` also retains its plan,
   so it stays valid after the `Context` and your `Plan` are gone, and the engine counts as active
   for the one-engine-per-process rule until the last of them is gone. Handles never borrow from each other:
   handles can be dropped in any order and Rust handles carry no lifetime parameters. Dropping a handle never throws or terminates the process.
@@ -105,7 +105,7 @@ enum of its layer, and `sirius::Error` wraps all five
 | `allocation_failure` | `AllocationFailure`, in every enum | |
 | `invalid_argument` | `ConfigError::InvalidPath` from `from_yaml`; `Unexpected` everywhere else | |
 | `internal_error` | `Unexpected`, in every enum | |
-| `context_initialization` | `ContextError::Initialization` | `Context::create` failed: hardware resolution or engine initialization. Also returned while an engine is alive in this process, including one kept alive only by prepared plans, executions or batches, one still shutting down, and an unavailable engine that a handle still holds ([How long a context lives](../part-1/03-context-and-session.md#how-long-a-context-lives)). |
+| `context_initialization` | `ContextError::Initialization` | `Context::create` failed: hardware resolution or engine initialization. Also returned while an engine is alive in this process, including one kept alive only by prepared plans, executions or engine-backed batches, one still shutting down, and an unavailable engine that a handle still holds ([How long a context lives](../part-1/03-context-and-session.md#how-long-a-context-lives)). |
 | `invalid_plan` | `PlanError::Invalid` | Construction or validation failed: structure, scope, type, distribution, or a name the registry does not know. |
 | `unsupported` | `PrepareError::Unsupported` | C code `SIRIUS_UNSUPPORTED` (8). A valid plan this engine build or the bound GPUs cannot run, including an explicit property the engine cannot honor. Returned by `prepare`. Never replanned and never run elsewhere. |
 | `binding_mismatch` | `PrepareError::BindingMismatch` from `prepare` and the bindings builder; `ExecutionError::BindingMismatch` from `start` on | C code `SIRIUS_BINDING_MISMATCH` (9). The bindings do not fit the plan: a duplicate local claim on a port, an unbound or unknown `Input`, a number of sources that differs from the set size, or a source whose schema differs (V23). From `start` on: the shared specs or receiver lists differ, or endpoint claims overlap or leave gaps, reported at first contact on that edge before any row crosses (V25). |
@@ -268,7 +268,9 @@ build or these GPUs cannot run as `unsupported`
 | `Result<PreparedPlan> prepare_with(const Plan& plan, Bindings bindings, PrepareOptions options) const` | `fn prepare_with(&self, plan: &Plan, bindings: Bindings, options: PrepareOptions) -> Result<PreparedPlan, PrepareError>` | Options tune one execution and never change what it computes. They are never plan facts and never enter the fingerprint. |
 | `Result<PreparedPlan> Plan::prepare(const Context& context, Bindings bindings) const` | `fn prepare(&self, context: &Context, bindings: Bindings) -> Result<PreparedPlan, PrepareError>` | On `Plan`. The same as `context.prepare(plan, bindings)`. |
 | `Result<PreparedPlan> Plan::prepare_with(const Context& context, Bindings bindings, PrepareOptions options) const` | `fn prepare_with(&self, context: &Context, bindings: Bindings, options: PrepareOptions) -> Result<PreparedPlan, PrepareError>` | On `Plan`. The same as `context.prepare_with(plan, bindings, options)`. |
-| `static PrepareOptions PrepareOptions::defaults()` | `impl Default for PrepareOptions` | Sources checked at open. |
+| `static PrepareOptions PrepareOptions::defaults()` | `impl Default for PrepareOptions` | Sources checked at open. Outputs materialized. |
+| `PrepareOptions with_output(std::string name, OutputDelivery delivery) const` | `fn with_output(self, name: &str, delivery: OutputDelivery) -> Self` | For every worker of this named output. [Delivery](../part-1/06-prepare-and-execute.md#choosing-how-to-receive-results). |
+| `OutputDelivery::materialized()`, `OutputDelivery::streaming(BufferLimits limits)`, `OutputDelivery::discard()` | `#[non_exhaustive] enum OutputDelivery { Materialized, Streaming(BufferLimits), Discard }` | Streaming comes later. |
 | `PrepareOptions with_source_check(SourceCheck check) const` | `fn with_source_check(self, check: SourceCheck) -> Self` | When the plan's Parquet files are checked against it. See [Checking sources early](../part-1/06-prepare-and-execute.md#checking-sources-early). |
 | `enum class SourceCheck { at_open, at_prepare }` | `#[non_exhaustive] enum SourceCheck { AtOpen, AtPrepare }` | `at_open`, the default: a worker checks each file when it opens it; this always happens. `at_prepare`: `prepare` also reads the footer of every file the plan binds, checks it, including that each field declared required is REQUIRED, and fails with `source_mismatch`. |
 | `PrepareOptions with_priority(std::uint32_t priority) const` | `fn with_priority(self, priority: u32) -> Self` | Proposed. Orders this execution's tasks against other executions' tasks in this process's scheduler. |
@@ -499,8 +501,8 @@ Unless the row says otherwise, every method in these tables returns `Result<Rela
 | C++ | Rust | Node |
 |---|---|---|
 | `exchange(const Exchange& exchange) const` | `fn exchange(&self, exchange: &Exchange)` | `Exchange` |
-| `exchange_sink(ExchangeId id, const SinkContract& contract) const` | `fn exchange_sink(&self, id: ExchangeId, contract: &SinkContract)` | `ExchangeSink`, a sink port (terminal). Every worker of the relation's set is a sender. |
-| `output(std::string name) const` | `fn output(&self, name: &str)` | `Output` (terminal) |
+| `Result<Terminal> exchange_sink(ExchangeId id, const SinkContract& contract) const` | `fn exchange_sink(&self, id: ExchangeId, contract: &SinkContract) -> Result<Terminal, PlanError>` | `ExchangeSink`, a sink port (terminal). Every worker of the relation's set is a sender. |
+| `Result<Terminal> output(std::string name) const` | `fn output(&self, name: &str) -> Result<Terminal, PlanError>` | `Output` (terminal) |
 | `Result<FilterBuild> build_runtime_filter(std::vector<std::string> keys, RuntimeFilterSpec spec) const` | `fn build_runtime_filter(&self, keys: &[&str], spec: RuntimeFilterSpec) -> Result<FilterBuild, PlanError>` | `RuntimeFilterBuild` |
 | `apply_runtime_filter(const RuntimeFilter& filter, std::vector<std::string> keys, WaitPolicy wait = WaitPolicy::never()) const` | `fn apply_runtime_filter(&self, filter: &RuntimeFilter, keys: &[&str], wait: WaitPolicy)` | `RuntimeFilterApply` |
 | `Result<Observed> observe(StatisticsSpec spec) const` | `fn observe(&self, spec: StatisticsSpec) -> Result<Observed, PlanError>` | `Observe` |
@@ -601,8 +603,8 @@ types. Value ports follow the same pattern with `ValuePortSpec`. See
 
 | C++ | Rust | Notes |
 |---|---|---|
-| `static Result<Plan> from_root(const Relation& root, std::string output = "result")` | `Plan::from_root(root: &Relation, output: &str) -> Result<Plan, PlanError>` | Adds `Output` unless the root is terminal, then assigns ids and validates as `create` does. |
-| `static Result<Plan> create(std::vector<Relation> terminals, std::vector<ValueSink> value_sinks = {})` | `Plan::try_new(terminals: impl IntoIterator<Item = Relation>, value_sinks: impl IntoIterator<Item = ValueSink>) -> Result<Plan, PlanError>` | Takes every `Output` and sink port, and every value sink port. Assigns canonical ids; runs V1-V20, V24 and V26-V28. |
+| `static Result<Plan> from_root(const Relation& root, std::string output = "result")` | `Plan::from_root(root: &Relation, output: &str) -> Result<Plan, PlanError>` | Adds one `Output` to a relation, then assigns ids and validates as `create` does. |
+| `static Result<Plan> create(std::vector<Terminal> terminals, std::vector<ValueSink> value_sinks = {})` | `Plan::try_new(terminals: impl IntoIterator<Item = Terminal>, value_sinks: impl IntoIterator<Item = ValueSink>) -> Result<Plan, PlanError>` | Takes every `Output` and sink port, and every value sink port. Assigns canonical ids; runs V1-V20, V24 and V26-V28. |
 | `PlanForm form() const` | `fn form(&self) -> PlanForm` | `built` for a plan you built, `resolved` for `report.resolved_plan()` and `rewrite::resolve` output. |
 | `enum class PlanForm { built, resolved }` | `#[non_exhaustive] enum PlanForm { Built, Resolved }` | Both are the same IR. Only the resolved form labels its header, `Plan "<name>" (resolved)`. |
 | `Fingerprint fingerprint() const` | `fn fingerprint(&self) -> Fingerprint` | Hash of the canonical form, as built: an `auto` property counts as `auto`. |
@@ -621,9 +623,9 @@ nodes and how data edges connect them.
 
 | C++ | Rust | Notes |
 |---|---|---|
-| `std::span<const Relation> terminals() const` | `fn terminals(&self) -> &[Relation]` | On `Plan`. Every `Output` and every sink port, in node-id order. |
-| `NodeKind kind() const` | `fn kind(&self) -> NodeKind` | On `Relation`. |
-| `std::span<const Relation> children() const` | `fn children(&self) -> &[Relation]` | On `Relation`. Its data inputs, in order: a join's left then right, a union's inputs, a `Choose`'s arms in label order. Empty on a leaf. Value edges are not children. |
+| `std::span<const Terminal> terminals() const` | `fn terminals(&self) -> &[Terminal]` | On `Plan`. Every `Output` and every sink port, in node-id order. |
+| `NodeKind kind() const` | `fn kind(&self) -> NodeKind` | On `Relation` and `Terminal`. |
+| `std::span<const Relation> children() const` | `fn children(&self) -> &[Relation]` | On `Relation` and `Terminal`. Its data inputs, in order: a join's left then right, a union's inputs, a `Choose`'s arms in label order. Empty on a leaf. Value edges are not children. |
 | `enum class NodeKind { scan, input, values, exchange_source, output, exchange_sink, value_sink, value_source, filter, project, aggregate, join, sort, top_n, limit, window, union_, repeat, choose, exchange, runtime_filter_build, runtime_filter_apply, value_exchange, observe, compute_boundaries, decide, assign_partitions }` | `#[non_exhaustive] enum NodeKind { Scan, Input, Values, ExchangeSource, Output, ExchangeSink, ValueSink, ValueSource, Filter, Project, Aggregate, Join, Sort, TopN, Limit, Window, Union, Repeat, Choose, Exchange, RuntimeFilterBuild, RuntimeFilterApply, ValueExchange, Observe, ComputeBoundaries, Decide, AssignPartitions }` | One member per node of the [node catalog](node-catalog.md#node-index), in its order. C++ spells `union_` because `union` is a keyword. |
 
 A relation reached this way is an ordinary `Relation`: `schema()`, `distribution()` and the other
@@ -670,10 +672,12 @@ builder, so the result is validated like any other plan.
 | `inputs(std::string name, std::vector<InputSource> per_worker) &&` | `fn inputs(self, name: &str, per_worker: impl IntoIterator<Item = InputSource>) -> Self` | Binds a multi-worker `Input`: `per_worker[i]` feeds worker i. |
 | `Result<Bindings> build() &&` | `fn build(self) -> Result<Bindings, PrepareError>` | `binding_mismatch` if an `Input` is unbound, a name is not in the plan, the number of sources differs from the set size, or a schema differs (V23). |
 | `Plan PreparedPlan::plan() const` | `fn plan(&self) -> Plan` | The plan as prepared, with every `auto` property resolved. Shares ownership of the plan. |
-| `Result<StartedExecution> start() &&` | `fn start(self) -> Result<StartedExecution, ExecutionError>` | Consumes the prepared plan and starts its tasks. Each port contacts the other ends of its edge, and a port carries rows once the spec, receiver list and claims pass V25. The first-contact deadline bounds the wait for a missing peer. |
-| `Result<Collected> collect() &&` | `fn collect(self) -> Result<Collected, ExecutionError>` | Drains this plan's output readers and waits. Identifying individual outputs in the flat batch list is [open](open-questions.md#4-coordination-and-failure). |
-| `struct StartedExecution { Execution execution; std::vector<OutputReader> outputs; }` | `struct StartedExecution { execution: Execution, outputs: Vec<OutputReader> }` | `outputs` is empty for a plan whose only terminals are sink ports. |
-| `struct OutputReader { std::string output; std::uint32_t worker; BatchReader reader; }` | `struct OutputReader { output: String, worker: u32, reader: BatchReader }` | One per worker of each `Output`, all in this process; `worker` is the index in the `Output`'s set. Result routing is an `Exchange` before `Output`; preparation only binds readers ([Where did output routing go?](../part-1/06-prepare-and-execute.md#where-did-output-routing-go)). Dropping a reader before its end closes that output; if every output is closed, the execution ends `closed`. |
+| `Result<StartedExecution> start() &&` | `fn start(self) -> Result<StartedExecution, ExecutionError>` | Consumes the prepared plan. All bindings allocate result handles and metadata before submission. Once submitted, the caller always receives the handles. Each port contacts the other ends of its edge, and a port carries rows once the spec, receiver list and claims pass V25. The first-contact deadline bounds the wait for a missing peer. |
+| `Result<Collected> collect() &&` | `fn collect(self) -> Result<Collected, ExecutionError>` | Drains all readers concurrently, preserves groups and waits. |
+| `struct StartedExecution { Execution execution; std::vector<OutputReader> outputs; }` | `struct StartedExecution { execution: Execution, outputs: Vec<OutputReader> }` | `outputs` is empty for plans with only sink ports or discarded outputs. A delivered output with zero rows still has readers. |
+| `struct OutputReader { std::string output; std::uint32_t worker; BatchReader reader; }` | `struct OutputReader { output: String, worker: u32, reader: BatchReader }` | One per worker of each non-discarded `Output`, in terminal then worker order. The worker index is local to the output's set. |
+| `Result<ArrowArrayStream> into_arrow_stream() &&` | `fn into_arrow_stream(self) -> Result<ArrowArrayStream, ExecutionError>` | Consumes one reader. [Arrow ownership](../part-1/06-prepare-and-execute.md#handing-a-reader-to-arrow). |
+| `static Result<std::vector<std::size_t>> BatchReader::wait_readable(std::span<BatchReader*> active)` | `BatchReader::wait_readable(active: &mut [&mut BatchReader]) -> Result<Vec<usize>, ExecutionError>` | Later. Borrows distinct readers and returns ready indices. |
 | `const Schema& BatchReader::schema() const` | `fn schema(&self) -> &Schema` | |
 | `Result<std::optional<RecordBatch>> next()` | `impl Iterator for BatchReader`, `type Item = Result<RecordBatch, ExecutionError>` | Empty optional: clean end of stream. The Rust iterator ends there, and after it has yielded an `Err`. |
 | `ReadPoll poll()` | `fn poll(&mut self) -> Result<ReadPoll, ExecutionError>` | `RecordBatch`, `Pending`, `End` or `Error`; in Rust the failure is the `Err`. Comes later, with live streaming. |
@@ -683,7 +687,8 @@ builder, so the result is validated like any other plan.
 | `CancellationHandle cancellation() const` | `fn cancellation(&self) -> CancellationHandle` | Cancels this execution. Its ports close: plans that receive from it fail, and plans that send to it stop sending. |
 | `Result<ExecutionReport> wait() &&` | `fn wait(self) -> Result<ExecutionReport, ExecutionError>` | Success comes from `wait()`: a reader's clean end of stream says only that its output ended. A plan without readers still calls it. |
 | `void request_cancel() const noexcept` | `fn request_cancel(&self)` | On `CancellationHandle`. Idempotent. |
-| `struct Collected { std::vector<RecordBatch> batches; ExecutionReport report; }` | `struct Collected { batches: Vec<RecordBatch>, report: ExecutionReport }` | |
+| `struct CollectedOutput { std::string output; std::uint32_t worker; Schema schema; std::vector<RecordBatch> batches; }` | `struct CollectedOutput { output: String, worker: u32, schema: Schema, batches: Vec<RecordBatch> }` | One group per reader, including empty groups. |
+| `struct Collected { std::vector<CollectedOutput> outputs; ExecutionReport report; }` | `struct Collected { outputs: Vec<CollectedOutput>, report: ExecutionReport }` | |
 
 Sirius never reruns a plan. When a plan fails, `wait()` returns the error, its ports close, and
 plans that receive from it fail too. The host reruns what it chooses, with a new execution id
@@ -725,6 +730,8 @@ It is a small value, reusable for several channels: copyable in C++, `Clone` in 
 |---|---|---|
 | `Outcome outcome() const` | `fn outcome(&self) -> Outcome` | On `ExecutionReport`: `succeeded` or `closed`; a failed or cancelled execution returns an error instead. |
 | `enum class Outcome { succeeded, failed, cancelled, closed }` | `#[non_exhaustive] enum Outcome { Succeeded, Failed, Cancelled, Closed }` | `closed` means every consumer was done early; it is not a failure. See [Failure, cancellation and recovery](../part-5/07-failure-cancellation-and-recovery.md#how-an-execution-ends). |
+| `std::span<const OutputReport> outputs() const` | `fn outputs(&self) -> &[OutputReport]` | One record per output and worker in terminal then worker order, including discarded results. |
+| `struct OutputReport { std::size_t plan_index; std::string output; std::uint32_t worker; std::uint64_t rows; Outcome outcome; }` | `struct OutputReport { plan_index: usize, output: String, worker: u32, rows: u64, outcome: Outcome }` | Rows produced by this worker for this output, independent of host reads. `plan_index` is zero for a single execution and the index of the originating report in `combine` for a host query. |
 | `std::span<const WorkerReport> workers() const` | `fn workers(&self) -> &[WorkerReport]` | One record per worker of the plan. |
 | `WorkerId worker() const`, `std::uint64_t rows() const`, `std::uint64_t bytes() const`, `std::chrono::nanoseconds time() const`, `Outcome outcome() const` | `fn worker(&self) -> WorkerId`, `fn rows(&self) -> u64`, `fn bytes(&self) -> u64`, `fn time(&self) -> Duration`, `fn outcome(&self) -> Outcome` | On `WorkerReport`: the rows and logical bytes it produced, its busy time, and how it ended, any of the four outcomes. |
 | `std::span<const ExchangeReport> exchanges() const` | `fn exchanges(&self) -> &[ExchangeReport]` | Per sender to receiver, for every exchange and port. On a port, the far side is a sender position or a receiving partition. Empty under `ReportDetail::summary()`. |
@@ -738,7 +745,7 @@ It is a small value, reusable for several channels: copyable in C++, `Clone` in 
 | `struct SplitClaim { PlanLocation scan; WorkerId worker; std::vector<Split> splits; }` | `struct SplitClaim { scan: PlanLocation, worker: WorkerId, splits: Vec<Split> }` | |
 | `std::span<const SpillReport> spills() const` | `fn spills(&self) -> &[SpillReport]` | |
 | `const Plan& resolved_plan() const` | `fn resolved_plan(&self) -> &Plan` | The plan with decisions, assignments and split claims substituted. |
-| `static Result<ExecutionReport> combine(std::span<const ExecutionReport> per_plan)` | `ExecutionReport::combine(per_plan: &[ExecutionReport]) -> Result<ExecutionReport, ExecutionError>` | Merges the reports of the plans of one host query, matching the two ends of each port edge. |
+| `static Result<ExecutionReport> combine(std::span<const ExecutionReport> per_plan)` | `ExecutionReport::combine(per_plan: &[ExecutionReport]) -> Result<ExecutionReport, ExecutionError>` | Merges the reports of the plans of one host query, matching the two ends of each port edge. Output records remain grouped by originating plan report, in argument order. Equal names and worker indices in different plans stay distinct. |
 
 ## Velox adapter (`sirius::velox`)
 

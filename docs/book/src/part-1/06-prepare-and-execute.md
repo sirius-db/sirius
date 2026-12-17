@@ -4,8 +4,8 @@ The proposed API separates a reusable plan from one run of it. `prepare` checks 
 resources. `start` gives the host an execution handle and output readers. `wait`
 returns the outcome.
 
-The first proposed delivery accepts completed inputs and provides blocking reads. Live writers,
-polling and bounded input channels come later. [Public execution API proposal](https://github.com/sirius-db/sirius/issues/2461)
+The first proposed delivery accepts completed inputs and provides blocking reads of
+materialized results. Live writers, polling and bounded channels come later. [Public execution API proposal](https://github.com/sirius-db/sirius/issues/2461)
 
 ## The path from plan to report
 
@@ -20,7 +20,7 @@ flowchart TB
   SRC -->|"bound by Bindings, consumed by prepare"| PP["PreparedPlan"]
   PL["Plan"] -->|"context.prepare or plan.prepare"| PP
   PP -->|"consumed by start"| EX["Execution"]
-  EX -->|"one per Output worker"| RD["BatchReader"]
+  EX -->|"one per delivered Output worker"| RD["BatchReader"]
   EX -->|"consumed by wait"| RP["ExecutionReport"]
   CA["CancellationHandle"] -->|"request_cancel"| EX
 ```
@@ -50,7 +50,7 @@ Preparation does four things, in order:
    GPUs, without a cost search, and the report records it. An explicit value that the engine
    cannot honor fails with `unsupported`.
 3. **Binds.** Workers are placed on this context's GPUs, named inputs bound to their sources, and
-   the workers of each `Output` to readers. A relative scan path is resolved against the working
+   each `Output` to its delivery policy. A relative scan path is resolved against the working
    directory. Missing or inconsistent bindings fail with `binding_mismatch`.
 4. **Lowers the plan and snapshots resources.** The prepared plan holds an internal
    [pipeline graph](../part-5/01-from-plan-to-pipelines.md#what-lowering-receives) describing
@@ -71,9 +71,8 @@ it; see [Plan-to-plan rewrites](../part-5/05-plan-to-plan-rewrites.md).
 
 `context.prepare_with(plan, bindings, options)`, or `plan.prepare_with(context, bindings,
 options)`, also takes `PrepareOptions`. `prepare` is `prepare_with` with
-`PrepareOptions::defaults()`. Options change how one preparation checks the plan. A plan computes
-the same rows under any options, so options are not part of the plan or its fingerprint. The one
-option is the source check, below.
+`PrepareOptions::defaults()`. Options control source checks and result delivery for this run.
+They leave the rows computed by the plan and its fingerprint unchanged.
 
 A plan with ports needs more from its host: the query's execution id, and the other ends of each
 port's edge. The API for that is open. A proposed option, `with_first_contact_deadline`, bounds how
@@ -111,9 +110,54 @@ The early check covers the following cases.
 
 It costs one metadata read per file, so it is off by default (`SourceCheck::at_open`).
 
+## Choosing how to receive results
+
+An `Output` names a result. Its input fixes the schema and worker set. To bring four partitions
+together, put a gather exchange before the output. To send rows to another process, use an
+`ExchangeSink`. A future file writer would also be a terminal with its own effects. A host
+reading batches as they arrive needs only an ordinary `Output`.
+
+At preparation, choose delivery by output name. The choice applies to every worker of that
+output. An unknown name fails preparation with `binding_mismatch`.
+
+| Delivery | What the engine does | What the host gets |
+|---|---|---|
+| Materialized (default) | Stores the complete result independently of reader progress. | A reader per worker. You can wait before reading if no live output needs draining. |
+| Streaming (later) | Feeds a bounded queue per worker. A full queue applies backpressure. | A reader per worker to service while the execution runs. |
+| Discard | Counts the rows without retaining result batches. | Counts in the report, no reader. The producer still runs to completion. |
+
+The schema is available at start. A materialized reader waits for execution to finish before
+returning batches. Failure or cancellation discards the buffered result. A streaming reader
+can deliver batches before a later failure. The host must account for rows already delivered.
+
+For example, stream a large result and count the rows of a second output in the same execution.
+Here `limits` bounds each streaming queue.
+
+```cpp
+auto options = PrepareOptions::defaults()
+    .with_output("orders", OutputDelivery::streaming(limits))
+    .with_output("audit", OutputDelivery::discard());
+```
+```rust
+let options = PrepareOptions::default()
+    .with_output("orders", OutputDelivery::Streaming(limits))
+    .with_output("audit", OutputDelivery::Discard);
+```
+
+With `orders` on four workers and `audit` on one, the host gets four readers and five output
+records in the report. Gather `orders` onto one worker and it gets one reader and two records.
+Within a plan, the output name and worker index identify a group of batches. Moving a
+worker to a different GPU leaves that identity unchanged. A group can contain rows from
+several exchange partitions assigned to the same worker.
+Readers are listed in terminal node-id order,
+then worker index order. This implies no ordering of rows across workers.
+
+Lowering can use an Arrow collector for host batches. The collector, storage location and
+reader interface are implementation or delivery choices. They add no nodes to the plan.
+
 ## The quickest path: `collect`
 
-`collect()` starts the execution, drains every output and waits for completion, as in the
+`collect()` starts the execution, drains every reader and waits for completion, as in the
 [first chapter](01-hello-plan.md). `consume` stands for your own code.
 
 ```cpp
@@ -124,7 +168,9 @@ Result<void> run_collected(const Context& context, const Plan& plan) {
   SIRIUS_TRY(prepared, context.prepare(plan, Bindings::local()));
   std::cout << prepared.plan().explain();          // as built, auto resolved
   SIRIUS_TRY(collected, std::move(prepared).collect());
-  for (const RecordBatch& batch : collected.batches) consume(batch);
+  for (const auto& output : collected.outputs) {
+    for (const RecordBatch& batch : output.batches) consume(batch);
+  }
   std::cout << collected.report.workers().size() << " workers\n";
   return {};
 }
@@ -136,17 +182,22 @@ fn run_collected(context: &Context, plan: &Plan) -> sirius::Result<()> {
     let prepared = context.prepare(plan, Bindings::local())?;
     println!("{}", prepared.plan().explain(&ExplainOptions::default()));    // auto resolved
     let collected = prepared.collect()?;
-    for batch in &collected.batches { consume(batch); }
+    for output in &collected.outputs {
+        for batch in &output.batches { consume(batch); }
+    }
     println!("{} workers", collected.report.workers().len());
     Ok(())
 }
 ```
 
-`collect()` returns a `Collected{batches, report}`, and succeeds only if the whole execution
-succeeded. It holds every batch in memory at once, so it suits small results and tests. Read
-anything larger as a stream. Use `start()` when named outputs must stay distinct. Its readers
-identify both output and worker. The flat `Collected.batches` sketch loses that information.
-[Open result-routing question](../reference/open-questions.md#4-coordination-and-failure)
+`collect()` returns `Collected{outputs, report}`. Each reader becomes one
+`CollectedOutput{output, worker, schema, batches}` in reader order. An empty group keeps
+its schema even when there are no batches. Two outputs with the same schema remain distinct.
+A plan with only sink ports or discarded outputs returns an empty list and a report.
+
+Collection services all live readers concurrently, preserves batch order within each reader
+and waits for the execution. On failure it releases partial results and returns the error.
+It holds all delivered batches in memory, so use it for small results and tests.
 
 ## Consuming transitions
 
@@ -158,6 +209,11 @@ SIRIUS_TRY(started, std::move(prepared).start());   // prepared is now moved-fro
 ```rust
 let started = prepared.start()?;                    // prepared is moved; using it again won't compile
 ```
+
+In every binding, a failed `start()` means no execution was submitted. C++ and Rust reserve
+the output list and prepare its names before submission, so returning the handles after
+submission only moves already owned values. Once submitted, errors belong to the execution
+and reach the host through `wait()`.
 
 A prepared plan is single-use. It is consumed when `start()` succeeds, and also when starting fails
 for an operational reason: its resources now belong to the execution or have been released. To run
@@ -171,11 +227,11 @@ the plan again, prepare it again with fresh bindings; a plan can be prepared any
 `start()` returns a `StartedExecution` with two fields:
 
 - `execution`: the `Execution`, your handle for progress, cancellation and the final outcome;
-- `outputs`: one `OutputReader` per worker of every `Output` node in the plan, all in this
+- `outputs`: one `OutputReader` per worker of each non-discarded `Output`, all in this
   process. Each has the output's name, the worker it reads from, and a `BatchReader`. A plan whose
   only terminals are sink ports has no readers.
 
-A plan on `local[1]` with one `Output "result"` gives one reader, for `local#0`.
+With default delivery, a plan on `local[1]` with one `Output "result"` gives one reader, for `local#0`.
 
 ```cpp
 SIRIUS_TRY(started, std::move(prepared).start());
@@ -217,6 +273,22 @@ produced or during cleanup. The outcome is what `wait()` returns, so always call
 If another output fails after this reader has ended, its end stays final. The failure is reported
 by `wait()` and by readers that still have work.
 
+### Handing a reader to Arrow
+
+Move one `BatchReader` into `into_arrow_stream()` to hand its remaining batches to an Arrow
+C Stream consumer. The stream takes over that cursor. Only the stream can advance or close
+it now. Other readers and the execution stay with the host. A native reader keeps typed
+errors and supports polling. Arrow consumers use `get_schema`, blocking `get_next` and
+`get_last_error`. A successful read with a null array release callback signals end of stream.
+
+An Arrow export can itself fail, for example while allocating a schema. Copy the diagnostic
+before the next callback and preserve that error even if the execution succeeds. Release the
+stream and keep draining the other live readers, or cancel the execution before waiting.
+
+Releasing the stream closes its reader. Each exported schema and array has its own release
+callback and remains valid after stream release. Keep the execution to call `wait()` even
+when another library consumes the stream.
+
 ### Polling without blocking
 
 `poll()` arrives with the later delivery; until then, read with `next()` or `collect()`.
@@ -244,6 +316,22 @@ match reader.poll()? {
 
 `next()` and `poll()` follow the same terminal contract, so you can mix them on one reader.
 
+With two bounded outputs, a producer can fill B while the host waits for A. Neither can
+advance if the host insists on finishing A first. The same problem arises when A is
+materialized and waits for completion while B is full. Service live outputs before blocking
+on a materialized reader. Run blocking consumers concurrently, or
+use this loop with native readers on one thread.
+
+1. Call `BatchReader::wait_readable` with the nonempty list of active readers. It borrows
+   them until at least one can yield a batch, end or error, and returns the ready indices.
+2. Poll each ready reader once. Remove ended readers after the pass. If the execution fails,
+   stop reading and obtain its error from `wait()`. If the host itself cannot keep
+   reading, cancel before waiting. Cancellation and failure wake blocked calls.
+3. Repeat until the list is empty, then call `wait()`.
+
+Keep any live input producers running too. Calling `wait()` first can block forever while a
+full output queue waits for space.
+
 ## Waiting and the report
 
 `std::move(execution).wait()` blocks until the execution reaches its terminal state, then returns
@@ -251,6 +339,7 @@ an `ExecutionReport` or the execution's error. The report is an immutable record
 
 | Accessor | Contents |
 |---|---|
+| `outputs()` | Per named output and worker, including discard, the rows produced and outcome. |
 | `workers()` | Per worker: rows, bytes, time and outcome. |
 | `exchanges()` | Per sender and receiver of every exchange and every port. |
 | `values()` | For every runtime value: its outcome, the kind used, bytes and rows pruned. |
@@ -369,9 +458,9 @@ let mut writer = writers.remove(0);
 ### Writing and finishing
 
 After `start()`, the producer and consumer can run concurrently. Give each producer one writer.
-The producer sends batches, checks the result of each write, then calls `finish()`. A reader
-drains the output while the producer runs. Once both have finished, `wait()` reports the query
-outcome. If either task fails, cancel the execution before joining any task blocked on the channel.
+The producer sends batches, checks the result of each write, then calls `finish()`. With the
+default delivery above, the reader blocks until the result is materialized. Choose streaming
+for `result` to drain it as the producer runs. Once both finish, `wait()` reports the outcome. If either task fails, cancel the execution before joining any task blocked on the channel.
 
 - **A write accepts the whole batch or returns it.** `write()` blocks until the channel accepts the
   batch. A failure hands the batch back. Acceptance means the channel owns the batch; the plan may
@@ -426,10 +515,16 @@ first. If the engine cannot confirm that the GPU work finished, the drop still r
 engine keeps that memory and becomes unavailable; see
 [How long a context lives](03-context-and-session.md#how-long-a-context-lives).
 
-Stopping early is a separate outcome. Dropping a `BatchReader` before its end closes that output.
-An execution whose outputs were all closed ends `closed`, and `wait()` still returns the report.
-How an execution ends, and how a failure or cancellation reaches the executions connected to it
-through ports, is in
+Dropping a materialized reader frees unread batches and lets the engine skip further
+conversion for that reader. The query keeps running and counting rows. Dropping a live reader
+stops delivery to that group. If production stops early as a result, its output record
+says `closed`. Other consumers keep running.
+
+If one group closes early and the rest finish successfully, the execution succeeds. Inspect
+`report.outputs()` to see which group stopped. The execution ends `closed` when all
+its terminal work stops early for lack of consumers. Either way, `wait()` returns the
+immutable report. Failure or cancellation still returns an error. Releasing stored batches
+later cannot change the outcome. See
 [Failure, cancellation and recovery](../part-5/07-failure-cancellation-and-recovery.md#how-an-execution-ends).
 
 ## Who owns what
@@ -446,7 +541,7 @@ live input stay with your producer tasks.
 | The execution finishes early (for a limit) | Unused inputs close; writers see the closure. |
 | The `Execution` is cancelled or dropped | Blocked readers and writers wake and workers stop safely. |
 
-Engine-backed handles and result batches keep the engine alive, and handles never borrow from
+Engine-backed handles and engine-backed batches keep the engine alive, and handles never borrow from
 each other. A `PreparedPlan` counts as a user of the engine: for the one-engine-per-process rule,
 the engine stays active until the last prepared plan is gone. You can drop handles in any order,
 and a drop never throws; see
@@ -467,8 +562,8 @@ The thread-safety contracts below are targets, pending an audit:
 
 Some execution APIs route outputs at prepare time. Routing decides what each worker ends up with,
 so Sirius keeps it in the plan: a single destination, a broadcast or a hash-partitioned result is
-an `Exchange` with mode `gather`, `broadcast` or `hash` before the `Output`. Preparation only
-binds, and on `local[1]` there is nothing to route. The full mapping is in
+an `Exchange` with mode `gather`, `broadcast` or `hash` before the `Output`. Preparation selects
+delivery, and on `local[1]` there is nothing to route. The full mapping is in
 [Routing moves into the plan](../part-2/01-everything-in-the-plan.md#routing-moves-into-the-plan),
 and the exchanges are in [Exchanges](../part-2/03-exchanges.md).
 

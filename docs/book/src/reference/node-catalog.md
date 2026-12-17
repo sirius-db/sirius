@@ -245,13 +245,11 @@ A **source port**: the receiving end of an edge whose senders may include worker
 A named result stream.
 
 - **Parameters:** name.
-- **Semantics:** one `OutputReader` per worker of its set, all in this process: one reader on a
-  one-worker set, four on a four-worker set. To route results, put an `Exchange` before the
-  `Output`
-  ([Routing moves into the plan](../part-2/01-everything-in-the-plan.md#routing-moves-into-the-plan));
-  preparation only binds a reader to each worker the `Output` names. Rows for another process
-  leave through a sink port. Dropping a reader before its end closes that output; if every output
-  is closed, the execution ends `closed`. Once its first batch reaches the host, an `Output` is
+- **Semantics:** one group of batches per worker in this process. An `Exchange` before the
+  `Output` routes rows. Rows bound for another process leave through a sink port.
+  [Delivery](../part-1/06-prepare-and-execute.md#choosing-how-to-receive-results) gives
+  each group a reader unless the host chose discard. Closing a live reader can stop
+  that group early. Once its first batch reaches the host, an `Output` is
   `effectful`: a host that reruns the plan must account for the rows it already read.
 - **Distribution:** requires its input on its own set.
 - **Prints as:** `Output "result" on set0[1]`

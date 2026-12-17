@@ -34,14 +34,14 @@ Sirius separates the handle you hold from the thing that runs:
   memory pools, thread pools, the transport and process-wide hooks. It is reference-counted and
   has no public type.
 - A **`Context`** is a public handle to the runtime. It retains the runtime. Prepared plans,
-  executions, readers and batches are handles to the same runtime.
+  executions, readers and engine-backed batches are handles to the same runtime.
 
 ```mermaid
 flowchart TD
   ctx["Context"] -->|retains| rt
   pp["PreparedPlan"] -->|retains| rt
   ex["Execution"] -->|retains| rt
-  b["RecordBatch"] -->|retains| rt
+  b["Engine-backed RecordBatch"] -->|retains| rt
   subgraph rt["runtime: internal, one per process"]
     res["devices, memory pools, thread pools, transport, process hooks"]
   end
@@ -113,7 +113,7 @@ Three rules govern the engine's lifetime.
 **One engine per process.** Create one context early, keep it for the life of the program, and
 prepare every plan with it. While an engine is alive, a second `Context::create` fails
 with `context_initialization` and touches no GPU and no process hook. An engine is alive as long
-as any handle holds it: a prepared plan, an execution or a batch is enough. An engine that is
+as any handle holds it: a prepared plan, an execution or an engine-backed batch is enough. An engine that is
 still shutting down also counts.
 
 There is no public get-or-create. Integrations that must share one engine do so internally: every
@@ -124,8 +124,8 @@ configuration should share instead of fail is
 [open question 15](../reference/open-questions.md#15-one-context-per-process).
 
 **Engine-backed objects retain the runtime.** Several objects can keep the engine alive: the
-`Context`, prepared plans, executions, their readers, and every `RecordBatch` the engine hands
-you. So does every task in flight. Handles never borrow from each other, so there is no required
+`Context`, prepared plans, executions, their readers, engine-backed batches and tasks in flight.
+Detached host Arrow buffers own their storage independently. Handles never borrow from each other, so there is no required
 drop order, and Rust handles carry no lifetime parameters.
 
 Dropping a handle never throws or terminates the process. Dropping your `Context` does not stop

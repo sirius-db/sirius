@@ -99,7 +99,7 @@ sources differs from the set size, or a source's schema differs from the `Input`
 ## Readers go where the Output lives
 
 `start` returns a `StartedExecution`. Its `outputs` field holds one `OutputReader` per worker of
-every `Output` in the plan, all in this process. Q2's output is on `set0[1]`, so there is one
+each non-discarded `Output`, all in this process. Q2's output is on `set0[1]`, so there is one
 reader:
 
 ```cpp

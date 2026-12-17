@@ -238,9 +238,14 @@ let urgent_rows = projected.filter(&flag)?;
 
 ## From relations to a plan
 
-`Plan::from_root` turns a tree of relations into a plan. It adds an `Output` node on top of your
-root (named `"result"` unless you pass another name), assigns every node a deterministic id and
-validates the graph. A root that already ends in `output(name)` is used as is.
+A `Relation` produces rows you can build on. Calling `output(name)` or `exchange_sink(...)`
+gives you a `Terminal`. You can pass it to `Plan::create` (Rust `Plan::try_new`), but you cannot
+filter it or attach another output to it. Value sinks have their own type and argument.
+
+`Plan::from_root` is shorthand for adding one named `Output` to a relation and building a plan
+from that terminal. It assigns deterministic node ids and validates the graph. The default name
+in C++ is `"result"`. An importer follows the same rule once at the plan boundary. It wraps a
+bare relation and preserves explicit terminals. Preparing the plan never adds a second output.
 
 ```cpp
 SIRIUS_TRY(plan, Plan::from_root(projected));

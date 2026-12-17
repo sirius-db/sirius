@@ -81,8 +81,8 @@ flowchart LR
 
 Preparing a plan places its workers on this context's GPUs and binds named inputs to sources. A
 caller that wants a different join or exchange builds or rewrites the plan before preparing it.
-Starting it returns an execution handle and a reader for each worker of each output. A reader
-delivers batches. Waiting on the execution gives its terminal outcome. A plan with ports also
+Starting it returns an execution handle and, by default, a reader for each worker of each
+output. A reader delivers batches. Waiting on the execution gives its terminal outcome. A plan with ports also
 exchanges rows with the executions the host connected it to.
 
 ## Where to start

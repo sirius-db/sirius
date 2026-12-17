@@ -170,7 +170,7 @@ delivers its readers in this process. Rows meant for another execution leave thr
 | `Destinations` | A `WorkerSet` in the plan for readers in this process; a sink port for another execution | n/a |
 | `InputBindings` | `Bindings::builder().input(name, source)`, or `.inputs(name, per_worker)` for an `Input` on several workers | n/a |
 
-`Output` gives one `OutputReader` per worker of its set, all in this process ([Readers go where the
+By default, `Output` gives one `OutputReader` per worker of its set, all in this process ([Readers go where the
 Output lives](04-ports-and-bindings.md#readers-go-where-the-output-lives)). The exchange in front of
 `Output` sets the shape of the result.
 

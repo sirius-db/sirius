@@ -27,7 +27,7 @@ Result<void> hello() {
 
   SIRIUS_TRY(prepared, context.prepare(plan, Bindings::local()));
   SIRIUS_TRY(result, std::move(prepared).collect());
-  std::cout << result.batches.size() << " batches\n";
+  std::cout << result.outputs.front().batches.size() << " batches\n";
   return {};
 }
 ```
@@ -52,7 +52,7 @@ fn hello() -> sirius::Result<()> {
 
     let prepared = context.prepare(&plan, Bindings::local())?;
     let result = prepared.collect()?;
-    println!("{} batches", result.batches.len());
+    println!("{} batches", result.outputs[0].batches.len());
     Ok(())
 }
 ```

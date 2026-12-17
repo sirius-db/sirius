@@ -100,10 +100,6 @@ open.
 - **Failure reporting.** A single failure has an origin. If independent workers fail
   concurrently, is there a query-wide choice of error? What can the host learn about effects
   already visible outside the query? [Side effects](extension-points.md#side-effect-classes)
-- **Multiple outputs.** When one output was drained and another closed early, which outcome
-  does `wait()` report? Also, `collect()` returns a flat list of batches. Two named outputs
-  can have the same schema. Should collection accept just one output, or group batches by
-  output and worker?
 
 ## 5. Backpressure
 

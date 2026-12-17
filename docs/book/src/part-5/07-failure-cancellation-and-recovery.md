@@ -15,8 +15,8 @@ An execution has one outcome, and so does each of its workers.
 
 | Outcome | A worker | An execution | `wait()` returns |
 |---|---|---|---|
-| `succeeded` | Produced its full output, sent end of stream on every exchange and sink port it feeds, and ended every value edge it produces. | Every output was read to its end, and every sink port sent end of stream. | The report |
-| `closed` | Stopped early because every receiver of its output closed, or never ran because it belongs only to arms of a `Choose` that were not chosen. It still sent end of stream and ended every value edge it produces. | All output readers and downstream receivers closed early. A producer with other active outputs keeps serving them. | The report |
+| `succeeded` | Finished serving the remaining consumers, even if some closed early. Sent end of stream on every exchange and sink port it feeds and ended every value edge it produces. | Terminal work finished, including when some consumers closed early and others finished. | The report |
+| `closed` | Stopped early because every receiver of its output closed, or never ran because it belongs only to arms of a `Choose` that were not chosen. It still sent end of stream and ended every value edge it produces. | All terminal work stopped early because its consumers closed. A producer with other active outputs keeps serving them. | The report |
 | `failed` | Hit an error of its own. | Some worker failed, or a source port lost a sender that did not succeed. | The originating error, such as `execution`, `source_mismatch`, `transport`, `binding_mismatch` or `runtime_unavailable` |
 | `cancelled` | Stopped because the execution was cancelled, or because a failure elsewhere in the execution reached it. | `request_cancel()` was called, or the `Execution` was dropped. | A `cancelled` error |
 
@@ -27,8 +27,11 @@ several plans has one execution per plan. The host combines their reports with
 An empty data receiver list at connection fails with `binding_mismatch`. If a valid connection
 loses its last consumer to an early close, a producer with no other outputs ends `closed`.
 
-The proposal defines the cases where all readers drain or all close early. The outcome for a mixture
-of drained and early-closed readers still needs a rule.
+For example, suppose one worker serves both a live preview and a detail result. The host
+closes the preview early and the detail result finishes. The worker and execution succeed.
+`report.outputs()` records `closed` for the preview that stopped early and `succeeded` for
+the detail result. Counts measure rows produced. Discarding by request counts as completion,
+as does materializing a result the host never reads. A failure still fails the execution.
 
 In Q6c (any 100 orders), the final `Limit 100` on `set0#0` closes `x1` as soon as it has its rows. A
 worker of the four-worker set that was still scanning ends `closed`. One whose local `Limit` had

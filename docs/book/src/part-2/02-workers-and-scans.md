@@ -7,6 +7,11 @@ their rows.
 
 ## Workers and worker sets
 
+One execution runs one plan in one process. A plan with a four-worker set can exchange rows
+among four local workers. To run across four processes, the host starts a plan in each process
+and connects their [ports](04-ports-and-bindings.md#connecting-plans). Each plan describes
+only its own workers. The host owns the topology across processes.
+
 A **worker** is a logical execution slot. Preparation binds each worker to exactly one GPU of
 this process. A **worker set** is a group of workers, created with `WorkerSet::create` from a
 size.
