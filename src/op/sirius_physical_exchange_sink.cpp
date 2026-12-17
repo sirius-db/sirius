@@ -370,7 +370,8 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
 void sirius_physical_exchange_sink::on_finalize_operator()
 {
   // Abort notifies receivers, but a standalone sender has no paired source to fail its execution.
-  // Preserve its first close error until every target has been notified.
+  // Only standalone senders defer non-standard exceptions to try every target. A paired
+  // sink must propagate them directly rather than reduce them to a generic abort message.
   auto const pipeline   = get_pipeline();
   bool const standalone = pipeline && pipeline->is_query_terminal();
   std::exception_ptr first_error;
@@ -385,6 +386,8 @@ void sirius_physical_exchange_sink::on_finalize_operator()
       log::log_noexcept(
         [&] { SIRIUS_LOG_WARN("exchange sink: stream {} not aborted: {}", _stream, e.what()); });
     } catch (...) {
+      log::log_noexcept(
+        [&] { SIRIUS_LOG_WARN("exchange sink: stream {} not aborted: unknown error", _stream); });
       if (!standalone) { throw; }
     }
   };
