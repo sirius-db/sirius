@@ -11,6 +11,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <stop_token>
 #include <thread>
@@ -400,12 +401,72 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   }
 }
 
-// Observe a real schema probe without unloading the SDK modules.
+enum class stop_at {
+  none,
+  start,
+  schema_probe,
+  manifest_open,
+  seek,
+  position,
+  short_read,
+  read,
+  failed_read
+};
 struct planning_observation {
   std::stop_source stop;
-  bool cancel_on_probe      = false;
+  stop_at point             = stop_at::none;
   bool io_after_stop        = false;
   bool retired_with_modules = false;
+};
+
+// Forward the actual local stream and observe operations after cancellation. Close is cleanup.
+struct observed_manifest final : paimon::InputStream {
+  std::unique_ptr<paimon::InputStream> source;
+  planning_observation& obs;
+
+  observed_manifest(std::unique_ptr<paimon::InputStream> input, planning_observation& state)
+    : source(std::move(input)), obs(state)
+  {
+  }
+  paimon::Status Seek(int64_t offset, paimon::SeekOrigin origin) override
+  {
+    obs.io_after_stop |= obs.stop.stop_requested();
+    auto status = source->Seek(offset, origin);
+    if (status.ok() && obs.point == stop_at::seek) obs.stop.request_stop();
+    return status;
+  }
+  paimon::Result<int64_t> GetPos() const override
+  {
+    obs.io_after_stop |= obs.stop.stop_requested();
+    auto pos = source->GetPos();
+    if (pos.ok() && obs.point == stop_at::position) obs.stop.request_stop();
+    return pos;
+  }
+  paimon::Result<int64_t> Read(char* dst, int64_t size) override
+  {
+    obs.io_after_stop |= obs.stop.stop_requested();
+    auto read = source->Read(dst, obs.point == stop_at::short_read ? 1 : size);
+    if (read.ok() && (obs.point == stop_at::read || obs.point == stop_at::short_read ||
+                      obs.point == stop_at::failed_read)) {
+      obs.stop.request_stop();
+      if (obs.point == stop_at::failed_read) return paimon::Status::IOError("manifest read failed");
+    }
+    return read;
+  }
+  paimon::Status Close() override { return source->Close(); }
+  paimon::Result<int64_t> Length() const override { return source->Length(); }
+  paimon::Result<std::string> GetUri() const override { return source->GetUri(); }
+  paimon::Result<int64_t> Read(char* dst, int64_t size, int64_t offset) override
+  {
+    return source->Read(dst, size, offset);
+  }
+  void ReadAsync(char* dst,
+                 int64_t size,
+                 int64_t offset,
+                 std::function<void(paimon::Status)>&& callback) override
+  {
+    source->ReadAsync(dst, size, offset, std::move(callback));
+  }
 };
 
 struct observed_filesystem final : paimon::FileSystem {
@@ -427,7 +488,8 @@ struct observed_filesystem final : paimon::FileSystem {
   {
     obs.io_after_stop |= obs.stop.stop_requested();
     auto result = local->Exists(name);
-    if (obs.cancel_on_probe && name.ends_with("/schema/schema-1")) obs.stop.request_stop();
+    if (obs.point == stop_at::schema_probe && name.ends_with("/schema/schema-1"))
+      obs.stop.request_stop();
     return result;
   }
   paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& name) const override
@@ -438,7 +500,11 @@ struct observed_filesystem final : paimon::FileSystem {
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& name) const override
   {
     obs.io_after_stop |= obs.stop.stop_requested();
-    return local->Open(name);
+    auto input = local->Open(name);
+    if (!input.ok() || fs::path(name).parent_path().filename() != "manifest") return input;
+    if (obs.point == stop_at::manifest_open) obs.stop.request_stop();
+    return std::unique_ptr<paimon::InputStream>(
+      std::make_unique<observed_manifest>(std::move(input).value(), obs));
   }
   Status ListDir(std::string const&, std::vector<paimon::BasicFileStatus>*) const override
   {
@@ -482,10 +548,19 @@ TEST_CASE("Paimon retires the filesystem before modules on every planning exit",
     p.metadata.snapshot_id = 42;
     REQUIRE_THROWS_WITH(run(), Catch::Matchers::ContainsSubstring("snapshot"));
   }
-  SECTION("stop before planning or during the schema probe")
+  SECTION("stop between storage calls")
   {
-    obs.cancel_on_probe = GENERATE(false, true);
-    if (!obs.cancel_on_probe) obs.stop.request_stop();
+    obs.point = GENERATE(stop_at::start,
+                         stop_at::schema_probe,
+                         stop_at::manifest_open,
+                         stop_at::seek,
+                         stop_at::position,
+                         stop_at::short_read,
+                         stop_at::read);
+    CAPTURE(static_cast<int>(obs.point));
+    if (obs.point == stop_at::start) obs.stop.request_stop();
+    // A later size check must not replace cancellation.
+    if (obs.point == stop_at::position) p.env.limits.max_manifest_file_bytes = 0;
     try {
       run();
       FAIL("stop ignored");
@@ -496,6 +571,13 @@ TEST_CASE("Paimon retires the filesystem before modules on every planning exit",
     CHECK_FALSE(obs.io_after_stop);
     planner reopened;
     REQUIRE(reopened.run()->snapshot_id == 2);
+  }
+  SECTION("a failed read keeps its error even when it also requests stop")
+  {
+    obs.point = stop_at::failed_read;
+    REQUIRE_THROWS_WITH(run(), Catch::Matchers::ContainsSubstring("manifest read failed"));
+    CHECK(obs.stop.stop_requested());
+    CHECK_FALSE(obs.io_after_stop);
   }
   SECTION("delayed consumer")
   {

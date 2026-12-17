@@ -400,9 +400,15 @@ class planning_filesystem final : public paimon::FileSystem {
     PAIMON_ASSIGN_OR_RAISE(auto source, local_->Open(name));
     if (!source) return Status::IOError("Missing Paimon metadata stream");
     // Seek/Tell uses the open handle. LocalFS Length() may stat the path again.
-    PAIMON_RETURN_NOT_OK(source->Seek(0, paimon::SeekOrigin::FS_SEEK_END));
-    PAIMON_ASSIGN_OR_RAISE(auto length, source->GetPos());
+    auto measure = [&]() -> paimon::Result<int64_t> {
+      PAIMON_RETURN_NOT_OK(before_io());
+      PAIMON_RETURN_NOT_OK(source->Seek(0, paimon::SeekOrigin::FS_SEEK_END));
+      PAIMON_RETURN_NOT_OK(before_io());
+      return source->GetPos();
+    };
+    PAIMON_ASSIGN_OR_RAISE(auto length, measure());
     if (length <= 0) return Status::IOError("Invalid Paimon metadata length");
+    PAIMON_RETURN_NOT_OK(before_io());
     auto size = uint64_t(length);
     if (schema) {
       if (size > limits_.max_pool_bytes)
@@ -419,6 +425,7 @@ class planning_filesystem final : public paimon::FileSystem {
     }
     PAIMON_RETURN_NOT_OK(before_io());
     PAIMON_RETURN_NOT_OK(source->Seek(0, paimon::SeekOrigin::FS_SEEK_SET));
+    PAIMON_RETURN_NOT_OK(before_io());
     auto bytes = paimon::Bytes::AllocateBytes(size, pool_.get());
     for (int64_t offset = 0; offset < length;) {
       PAIMON_RETURN_NOT_OK(before_io());
@@ -427,8 +434,7 @@ class planning_filesystem final : public paimon::FileSystem {
       if (n <= 0 || n > chunk) return Status::IOError("Short Paimon metadata read");
       offset += n;
     }
-    PAIMON_RETURN_NOT_OK(source->Seek(0, paimon::SeekOrigin::FS_SEEK_END));
-    PAIMON_ASSIGN_OR_RAISE(auto final_size, source->GetPos());
+    PAIMON_ASSIGN_OR_RAISE(auto final_size, measure());
     if (final_size != length) return Status::IOError("Paimon metadata size changed");
     PAIMON_RETURN_NOT_OK(source->Close());
     PAIMON_RETURN_NOT_OK(before_io());
