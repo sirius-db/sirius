@@ -2222,11 +2222,7 @@ void insert_gpu_pipeline_operators_recursive(
           !has_inline_replicate(*slot->children.at(0))) {
         auto& limit      = slot->Cast<sirius::op::sirius_physical_streaming_limit>();
         auto replacement = duckdb::make_uniq<sirius::op::sirius_physical_unordered_streaming_limit>(
-          limit.types,
-          std::move(limit.limit_val),
-          std::move(limit.offset_val),
-          limit.estimated_cardinality,
-          limit.parallel);
+          limit.types, limit.spec, limit.estimated_cardinality, limit.parallel);
         if (limit.has_physical_overrides()) {
           replacement->set_physical_types(limit.get_physical_types());
         }
