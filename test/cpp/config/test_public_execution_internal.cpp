@@ -41,7 +41,7 @@
 #include <thread>
 #include <vector>
 
-extern "C" int sirius_test_read_arrow_batch(ArrowArrayStream* reader);
+extern "C" int sirius_test_read_arrow_batch(sirius_batch_reader** reader);
 
 static_assert(std::string_view(ARROW_STATISTICS_KEY_NULL_COUNT_EXACT) == "ARROW:null_count:exact");
 static_assert(sizeof(ArrowArrayStream::get_next) == sizeof(void*));
@@ -51,6 +51,23 @@ namespace {
 void release_reader(ArrowArrayStream* stream)
 {
   if (stream->release) stream->release(stream);
+}
+
+sirius_status start_stream(sirius_prepared_plan** plan,
+                           sirius_execution** execution,
+                           ArrowArrayStream* stream,
+                           sirius_error** error,
+                           sirius::op::arrow_batch_observer observe       = {},
+                           sirius::output::host_buffer_allocator allocate = {})
+{
+  if (stream) *stream = {};
+  sirius_batch_reader* reader = nullptr;
+  const auto status           = sirius::c_api::start_observing_batches(
+    plan, execution, stream ? &reader : nullptr, error, std::move(observe), std::move(allocate));
+  if (status != SIRIUS_SUCCESS || !reader) return status;
+  const auto converted = sirius_batch_reader_into_arrow_stream(&reader, stream, error);
+  sirius_batch_reader_destroy(reader);
+  return converted;
 }
 
 template <auto Destroy, class T>
@@ -198,11 +215,10 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
   auto prepared = prepare_c_scan(*context);
   auto* slot    = prepared.get();
   ArrowArrayStream reader{};
-  CHECK(sirius_prepared_plan_start(&slot, nullptr, &reader, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(start_stream(&slot, nullptr, &reader, nullptr) == SIRIUS_INVALID_ARGUMENT);
   REQUIRE(slot == prepared.get());
   sirius_execution* missing_reader = nullptr;
-  CHECK(sirius_prepared_plan_start(&slot, &missing_reader, nullptr, nullptr) ==
-        SIRIUS_INVALID_ARGUMENT);
+  CHECK(start_stream(&slot, &missing_reader, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
   CHECK(missing_reader == nullptr);
   REQUIRE(slot == prepared.get());
 
@@ -216,7 +232,7 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
 
   slot                        = prepared.release();
   sirius_execution* execution = nullptr;
-  const auto status           = sirius_prepared_plan_start(&slot, &execution, &reader, nullptr);
+  const auto status           = start_stream(&slot, &execution, &reader, nullptr);
   prepared.reset(slot);
   auto owned_execution = own<sirius_execution_destroy>(execution);
   CHECK(status == SIRIUS_INTERNAL_ERROR);
@@ -238,7 +254,7 @@ TEST_CASE("public execution can be destroyed while queued for admission",
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
-  const auto status = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
+  const auto status = start_stream(&slot, &started, &reader, nullptr);
   prepared.reset(slot);
   execution.reset(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -296,8 +312,7 @@ TEST_CASE("public execution cancels a running query when destroyed",
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe, allocate);
+  const auto status = start_stream(&slot, &started, &reader, nullptr, observe, allocate);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -346,8 +361,7 @@ TEST_CASE("public execution filters the expected values",
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
+  const auto status = start_stream(&slot, &started, &reader, nullptr, observe);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -409,7 +423,7 @@ TEST_CASE("public execution reports a malformed Parquet footer as a source misma
   auto* slot                = owned_prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
-  const auto status = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
+  const auto status = start_stream(&slot, &started, &reader, nullptr);
   owned_prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -445,8 +459,7 @@ TEST_CASE("public host output reports allocation failure to the reader and execu
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe, allocate);
+  const auto status = start_stream(&slot, &started, &reader, nullptr, observe, allocate);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -500,8 +513,7 @@ TEST_CASE("public execution counts without materializing host results",
     std::call_once(first, [&] { entered.set_value(); });
     gate.wait();
   };
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &stream, nullptr, observe, allocate);
+  const auto status = start_stream(&slot, &started, &stream, nullptr, observe, allocate);
   prepared.reset(slot);
   auto execution = own<sirius_execution_destroy>(started);
   REQUIRE(status == SIRIUS_SUCCESS);
@@ -544,8 +556,7 @@ TEST_CASE("public reader preserves a source failure during cancellation",
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream reader{};
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
+  const auto status = start_stream(&slot, &started, &reader, nullptr, observe);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<release_reader>(&reader);
@@ -605,19 +616,19 @@ TEST_CASE("public host reader drains multiple batches and discards them after fa
     return fail_second && number > 0 ? nullptr : std::malloc(bytes);
   };
 
-  auto* slot                = prepared.release();
-  sirius_execution* started = nullptr;
-  ArrowArrayStream reader{};
+  auto* slot                         = prepared.release();
+  sirius_execution* started          = nullptr;
+  sirius_batch_reader* native_reader = nullptr;
   const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, {}, allocate);
+    sirius::c_api::start_observing_batches(&slot, &started, &native_reader, nullptr, {}, allocate);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
-  auto owned_reader = own<release_reader>(&reader);
+  auto owned_native = own<sirius_batch_reader_destroy>(native_reader);
   REQUIRE(status == SIRIUS_SUCCESS);
 
   ArrowArray batch{};
   if (fail_second) {
-    CHECK(reader.get_next(&reader, &batch) == ENOMEM);
+    CHECK(sirius_batch_reader_next(native_reader, &batch, nullptr) == SIRIUS_ALLOCATION_FAILURE);
     CHECK(batch.release == nullptr);
     if (batch.release) batch.release(&batch);
     CHECK(allocations.load() > 1);
@@ -625,16 +636,33 @@ TEST_CASE("public host reader drains multiple batches and discards them after fa
   }
 
   std::vector<int64_t> values;
-  size_t batches = 0;
-  while (true) {
-    REQUIRE(reader.get_next(&reader, &batch) == 0);
-    if (!batch.release) break;
+  size_t batches    = 0;
+  auto append_batch = [&] {
     std::unique_ptr<ArrowArray, void (*)(ArrowArray*)> owned_batch(&batch, batch.release);
     REQUIRE(batch.n_children == 1);
     const auto& field = *batch.children[0];
     const auto* data  = static_cast<const int64_t*>(field.buffers[1]) + field.offset;
     values.insert(values.end(), data, data + field.length);
     ++batches;
+  };
+
+  REQUIRE(sirius_batch_reader_next(native_reader, &batch, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(batch.release);
+  append_batch();
+  REQUIRE(sirius_batch_reader_into_arrow_stream(&native_reader, nullptr, nullptr) ==
+          SIRIUS_INVALID_ARGUMENT);
+  REQUIRE(native_reader == owned_native.get());
+  ArrowArrayStream reader{};
+  native_reader        = owned_native.release();
+  const auto converted = sirius_batch_reader_into_arrow_stream(&native_reader, &reader, nullptr);
+  owned_native.reset(native_reader);
+  auto owned_reader = own<release_reader>(&reader);
+  REQUIRE(converted == SIRIUS_SUCCESS);
+  CHECK(native_reader == nullptr);
+  while (true) {
+    REQUIRE(reader.get_next(&reader, &batch) == 0);
+    if (!batch.release) break;
+    append_batch();
   }
   CHECK(batches > 1);
   CHECK(reader.get_next(&reader, &batch) == 0);
@@ -655,17 +683,20 @@ TEST_CASE("public host reader drains multiple batches and discards them after fa
 
 TEST_CASE("the C99 SDK can read an Arrow batch", "[public_context][isolated_context][start]")
 {
-  auto context              = make_c_context();
-  auto prepared             = prepare_c_scan(*context);
-  auto* slot                = prepared.release();
-  sirius_execution* started = nullptr;
-  ArrowArrayStream reader{};
-  const auto status = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
+  auto context                = make_c_context();
+  auto prepared               = prepare_c_scan(*context);
+  auto* slot                  = prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  const auto status           = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
-  auto owned_reader = own<release_reader>(&reader);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
+  reader = owned_reader.release();
   CHECK(sirius_test_read_arrow_batch(&reader));
+  owned_reader.reset(reader);
+  CHECK(reader == nullptr);
 }
 
 TEST_CASE("closing the public stream discards an in-flight host allocation failure",
@@ -689,8 +720,7 @@ TEST_CASE("closing the public stream discards an in-flight host allocation failu
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream stream{};
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &stream, nullptr, {}, allocate);
+  const auto status = start_stream(&slot, &started, &stream, nullptr, {}, allocate);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_stream = own<release_reader>(&stream);
@@ -734,8 +764,7 @@ TEST_CASE("a public stream preserves cancellation when diagnostic allocation fai
   auto* slot                = prepared.release();
   sirius_execution* started = nullptr;
   ArrowArrayStream stream{};
-  const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &stream, nullptr, observe);
+  const auto status = start_stream(&slot, &started, &stream, nullptr, observe);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_stream = own<release_reader>(&stream);

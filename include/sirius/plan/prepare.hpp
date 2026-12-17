@@ -128,20 +128,20 @@ class PreparedPlan {
   }
 
   /// Consume the prepared plan, lower it synchronously and dispatch execution.
-  /// Return one materialized host result across the GPUs admitted to this local execution.
+  /// Materialized delivery returns one reader across the admitted GPUs. Discard returns none.
   /// Query failures are returned by BatchReader::next() and Execution::wait().
   [[nodiscard]] std::expected<StartedExecution, Error> start() && noexcept
   {
     auto* prepared              = handle_.release();
     sirius_execution* execution = nullptr;
-    ArrowArrayStream stream{};
-    sirius_error* error = nullptr;
-    const auto status   = sirius_prepared_plan_start(&prepared, &execution, &stream, &error);
+    sirius_batch_reader* reader = nullptr;
+    sirius_error* error         = nullptr;
+    const auto status = sirius_prepared_plan_start(&prepared, &execution, &reader, &error);
     handle_.reset(prepared);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
 
     StartedExecution started{Execution(execution), std::nullopt};
-    if (stream.release) started.output.emplace(BatchReader(stream));
+    if (reader) started.output.emplace(BatchReader(reader));
     return started;
   }
 

@@ -180,30 +180,19 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  * @endcode
  *
  * prepared, *prepared and out_execution are required. Materialized host delivery also
- * requires out_stream. Discard delivery leaves out_stream empty if supplied.
+ * requires out_reader. Discard delivery clears out_reader if supplied.
  * After argument validation, *prepared becomes NULL even if lowering or dispatch fails.
  * On success *out_execution owns the execution. With materialized delivery,
- * *out_stream receives an Arrow C stream combining all admitted GPUs
+ * *out_reader owns a batch reader combining the host result across all admitted GPUs
  * without guaranteed row order. Use it from one thread at a time, independently of
- * the execution. The output slot must not contain a live stream. On failure it is cleared.
+ * the execution. The output slot must not contain a live reader. On failure it is cleared.
  *
- * get_schema is available immediately. get_next waits for retirement and delivers the
- * buffered result. A successful read with NULL array release marks end of output,
- * including on repeated reads. Failed queries yield no batches. Stream callbacks return
- * errno codes (ECANCELED for cancellation, ENOMEM for allocation failure, EIO for source
- * mismatch). Use get_last_error for a borrowed diagnostic and sirius_execution_wait()
- * for the typed execution status.
- *
- * Release each exported schema and array separately. Both can outlive the stream and
- * the engine. The stream retains the engine even at end of output. Call its release
- * callback to discard unread batches and skip new conversions. A host allocation failure
- * observed after the stream closes is discarded with the in-flight export. The execution
- * continues and can still be waited on.
+ * See the batch reader functions for reading, discarding, or transferring the result.
  * sirius_execution_destroy() requests cancellation and waits for retirement.
  */
 SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
                                                        sirius_execution** out_execution,
-                                                       struct ArrowArrayStream* out_stream,
+                                                       sirius_batch_reader** out_reader,
                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
 /** Release a prepared plan and its references to the engine and plan. A NULL handle is

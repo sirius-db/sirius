@@ -155,7 +155,7 @@ predicate = comparison(column, literal)
 
 Use sirius_schema_create(), sirius_plan_scan_parquet(), sirius_expression_column(),
 sirius_expression_literal_int64(), sirius_expression_compare(), sirius_plan_filter(),
-sirius_plan_output(), "result", 6, and sirius_plan_from_root() to build an executable plan. See
+sirius_plan_output(), and sirius_plan_from_root() to build an executable plan. See
 the [complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
 for error handling and ownership cleanup.
 
@@ -220,25 +220,29 @@ Preparation opens no files unless sirius_context_prepare_with() asks for an earl
 
 ## Starting a prepared plan
 
-`sirius_prepared_plan_start()` consumes a prepared plan, "result", 6, lowers it and dispatches a native
+`sirius_prepared_plan_start()` consumes a prepared plan, lowers it and dispatches a native
 execution. A lowering or dispatch failure is returned by start. Admission, file-open and
 query failures are returned by `sirius_execution_wait()`, which consumes the execution and
 returns row and batch counts on success. The execution retains the engine after its context
 handle is destroyed.
 
-Pass a pointer to a caller-owned [ArrowArrayStream](https://arrow.apache.org/docs/format/CStreamInterface.html)
-to receive the host result across the admitted GPUs with the default delivery policy.
-To skip Arrow conversion and still get counts, select `SIRIUS_OUTPUT_DISCARD` with
-`sirius_prepare_options_create_with_output_delivery()` before preparation. Discard delivery
-produces no stream, whether or not an output pointer is supplied.
+With the default materialized delivery, start returns one `sirius_batch_reader` across the
+admitted GPUs. Read batches with `sirius_batch_reader_next()` for typed Sirius errors,
+or transfer the cursor to an [ArrowArrayStream](https://arrow.apache.org/docs/format/CStreamInterface.html)
+as shown below. To skip Arrow conversion and still get counts, select `SIRIUS_OUTPUT_DISCARD`
+with `sirius_prepare_options_create_with_output_delivery()` before preparation.
+Discard delivery produces no reader.
+
 The schema is available immediately. Reads wait for execution to finish and return
 buffered batches. A successful read with a NULL array release callback marks end of output.
 
 ```c
-struct ArrowArrayStream stream = {0};
+sirius_batch_reader *reader = NULL;
 sirius_execution *execution = NULL;
-sirius_status status = sirius_prepared_plan_start(&prepared, &execution, &stream, NULL);
-if (status == SIRIUS_SUCCESS) {
+sirius_status status = sirius_prepared_plan_start(&prepared, &execution, &reader, NULL);
+struct ArrowArrayStream stream = {0};
+if (status == SIRIUS_SUCCESS &&
+    sirius_batch_reader_into_arrow_stream(&reader, &stream, NULL) == SIRIUS_SUCCESS) {
   struct ArrowArray batch = {0};
   int rc;
   while ((rc = stream.get_next(&stream, &batch)) == 0 && batch.release) {
@@ -253,6 +257,8 @@ if (status == SIRIUS_SUCCESS) {
   sirius_execution_report report;
   status = sirius_execution_wait(&execution, &report, NULL);
 }
+sirius_batch_reader_destroy(reader);
+sirius_execution_destroy(execution);
 ```
 
 Stream callbacks return errno codes. For example, cancellation yields `ECANCELED`

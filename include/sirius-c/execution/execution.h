@@ -16,6 +16,43 @@ extern "C" {
  */
 typedef struct sirius_execution sirius_execution;
 
+/** A cursor over one materialized host result. It retains the engine until destroyed,
+ * even at end of output. Use the reader from one thread at a time.
+ */
+typedef struct sirius_batch_reader sirius_batch_reader;
+
+/** Export an owned schema immediately. The schema can outlive the reader and engine.
+ * Release it through its ArrowSchema.release callback.
+ */
+SIRIUS_EXPORT sirius_status sirius_batch_reader_get_schema(const sirius_batch_reader* reader,
+                                                           struct ArrowSchema* out_schema,
+                                                           sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+
+/** Wait for query retirement and return the next owned Arrow array. On success, an empty
+ * release callback marks end of output. Failed queries yield no batches. Release each
+ * returned array through its ArrowArray.release callback.
+ */
+SIRIUS_EXPORT sirius_status sirius_batch_reader_next(sirius_batch_reader* reader,
+                                                     struct ArrowArray* out_array,
+                                                     sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+
+/** Transfer the reader and its current position to out_stream. Both pointer arguments and
+ * *reader must be non-NULL. On success *reader becomes NULL; on failure it retains ownership.
+ * Use the stream's release callback to close it. Its callbacks use errno codes
+ * (ECANCELED for cancellation, ENOMEM for allocation failure, EIO for source mismatch).
+ * get_last_error borrows the diagnostic until another stream operation or release.
+ */
+SIRIUS_EXPORT sirius_status
+sirius_batch_reader_into_arrow_stream(sirius_batch_reader** reader,
+                                      struct ArrowArrayStream* out_stream,
+                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+
+/** Drop unread batches and skip future conversions while the execution continues.
+ * Passing NULL is harmless.
+ */
+SIRIUS_EXPORT void sirius_batch_reader_destroy(sirius_batch_reader* reader) SIRIUS_C_NOEXCEPT;
+
 /** Counts of rows and nonempty batches in the single logical result across admitted GPUs.
  * Counts are available even when the caller skips or drops the host stream.
  */

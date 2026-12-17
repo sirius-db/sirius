@@ -356,14 +356,12 @@ TEST_CASE("public start and wait reject missing handles", "[public_context][star
 {
   sirius_prepared_plan* prepared = nullptr;
   sirius_execution* execution    = nullptr;
-  ArrowArrayStream reader{};
-  reader.private_data = &prepared;
-  sirius_error* error = nullptr;
+  auto* reader                   = reinterpret_cast<sirius_batch_reader*>(&prepared);
+  sirius_error* error            = nullptr;
   CHECK(sirius_prepared_plan_start(&prepared, &execution, &reader, &error) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(execution == nullptr);
-  CHECK(reader.private_data == nullptr);
-  CHECK(reader.release == nullptr);
+  CHECK(reader == nullptr);
   CHECK(error != nullptr);
   sirius_error_destroy(error);
 
@@ -528,8 +526,10 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto started = std::move(scan).start();
     REQUIRE(started);
     REQUIRE(started->output);
-    auto& reader = *started->output;
-    auto stream  = reader.release();
+    auto& reader     = *started->output;
+    auto transferred = std::move(reader).into_arrow_stream();
+    REQUIRE(transferred);
+    auto stream = *transferred;
     REQUIRE(stream.release);
     std::unique_ptr<ArrowArrayStream, decltype(stream.release)> owner(&stream, stream.release);
     CHECK_FALSE(reader.next());
