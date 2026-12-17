@@ -598,10 +598,13 @@ it the same way, sized by the same rule, so a worker on either path merges with 
 Right semi and anti joins plan no `BUILD_FILTER` stage in distributed mode
 (`distribute_plan()` removes it), so they publish nothing.
 
-A worker with an empty build still merges, contributing an empty Bloom of the floor size. That
-Bloom does not set the size the others fold onto and is not ORed, and the worker publishes a Bloom
-of the merged size that holds the other workers' keys. A worker
-that never saw a whole build joins each key's all-gather without a filter, so the others drop
+A worker with no valid values for a key still contributes an empty Bloom for that key.
+This includes an all-NULL column across multiple build batches. The empty Bloom contributes
+neither bits nor a size to the fold. The worker takes the other workers' merged Bloom if it
+fits its local cap. An oversized result or a contribution with an incomplete Bloom block
+disables publication for that key only.
+
+A worker that never saw a whole build joins each key's all-gather without a filter, so the others drop
 that key at once instead of waiting out the timeout. It does so as soon as its build side ends
 (a finalize listener on the build `CONCAT` closes the join's publication), before its probe side runs, and without
 waiting (`leave_all_gather`): a worker holding build rows holds its probe side until the merge

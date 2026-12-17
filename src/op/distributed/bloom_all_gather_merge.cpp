@@ -46,11 +46,13 @@ bloom_all_gather_merge::bloom_all_gather_merge(std::shared_ptr<exchange::exchang
                                                exchange::stream_id first_stream,
                                                std::size_t key_count,
                                                cucascade::memory::memory_space& gpu,
+                                               std::size_t max_keys,
                                                std::chrono::milliseconds timeout)
   : _service(std::move(service)),
     _first_stream(first_stream),
     _key_count(key_count),
     _gpu(&gpu),
+    _max_bloom_bytes(max_keys * (bloom_target_bits_per_key / 8)),
     _timeout(timeout)
 {
 }
@@ -157,8 +159,8 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
           return smallest != 0 && bytes % smallest == 0;
         };
         mergeable = std::all_of(heads.begin(), heads.end(), [&](auto const& h) {
-          return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] &&
-                 (!has_keys(h) || foldable(h[3]));
+          return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] && h[3] != 0 &&
+                 h[3] % bloom_bytes_per_block == 0 && (!has_keys(h) || foldable(h[3]));
         });
         // The words after a header are exactly the bytes it declares: a fold reads that many.
         for (exchange::worker_t r = 0; mergeable && r < all.size(); ++r) {
@@ -176,6 +178,18 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
           "[publish_dynamic_filters] key {}: a worker sent no filter, another kind, a size that "
           "does not fold, or words that do not match their header; nothing published for it.",
           k);
+        membership[k].reset();
+        continue;
+      }
+      // An empty build took part in the gather without constraining the fold size.
+      // Check the local cap before allocating a replacement for its empty Bloom.
+      if (smallest > _max_bloom_bytes) {
+        SIRIUS_LOG_DEBUG(
+          "[publish_dynamic_filters] key {}: merged Bloom of {} bytes exceeds the local cap of "
+          "{} bytes. Skipping publication.",
+          k,
+          smallest,
+          _max_bloom_bytes);
         membership[k].reset();
         continue;
       }

@@ -55,12 +55,14 @@ class bloom_all_gather_merge final : public cross_worker_filter_merge {
    * @param first_stream Admitted key k merges on stream first_stream + k, the same on every worker.
    * @param key_count The join's admitted keys.
    * @param gpu Where this worker's contribution and the gathered filters are allocated.
+   * @param max_keys The local per-filter key cap accepted from the plan description.
    * @param timeout A worker that has not sent its filter by then is given up on.
    */
   bloom_all_gather_merge(std::shared_ptr<exchange::exchange_service> service,
                          exchange::stream_id first_stream,
                          std::size_t key_count,
                          cucascade::memory::memory_space& gpu,
+                         std::size_t max_keys,
                          std::chrono::milliseconds timeout = default_timeout);
 
   void merge(std::span<std::shared_ptr<sirius_dynamic_filter>> membership,
@@ -75,6 +77,7 @@ class bloom_all_gather_merge final : public cross_worker_filter_merge {
   exchange::stream_id _first_stream;
   std::size_t _key_count;
   cucascade::memory::memory_space* _gpu;
+  std::size_t _max_bloom_bytes;
   std::chrono::milliseconds _timeout;
 };
 

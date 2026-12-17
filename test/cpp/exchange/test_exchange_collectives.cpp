@@ -341,10 +341,11 @@ dynamic_filter_publish_plan filter_plan(
 std::shared_ptr<sirius::op::bloom_all_gather_merge> merge_over(
   std::shared_ptr<exchange_service> service,
   dynamic_filter_publish_plan const& plan,
+  std::size_t max_keys              = sirius::op::merged_bloom_max_keys,
   std::chrono::milliseconds timeout = std::chrono::seconds{30})
 {
   return std::make_shared<sirius::op::bloom_all_gather_merge>(
-    std::move(service), 41, plan.admitted_keys().size(), *env().gpu, timeout);
+    std::move(service), 41, plan.admitted_keys().size(), *env().gpu, max_keys, timeout);
 }
 
 /// Merges @p plan's filters across workers. Each worker sizes its Bloom from its rows times the
@@ -356,7 +357,7 @@ void merge_across_workers(dynamic_filter_publish_plan& plan,
                           std::chrono::milliseconds timeout = std::chrono::seconds{30})
 {
   auto const workers = service->world_size();
-  auto merge         = merge_over(std::move(service), plan, timeout);
+  auto merge         = merge_over(std::move(service), plan, max_keys, timeout);
   plan.set_cross_worker_merge(
     std::move(merge), sirius::op::merged_bloom_policy(plan.policy(), workers, min_keys, max_keys));
 }
@@ -748,13 +749,11 @@ TEST_CASE("a contribution that does not match its header publishes nothing",
 {
   // Worker 0 merges a Bloom of 4096 keys, 8 KiB. Worker 1 answers the gather itself, with the
   // header of a Bloom like it and the wrong words after it.
-  auto const plan =
-    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
   auto const stream = utils::default_stream();
   auto const keys   = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(0, 1, 2000));
-  auto const bloom  = [&] {
+  auto const bloom  = [&](std::size_t capacity = 4096) {
     auto filter = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
-      keys->view(), 4096, stream, env().gpu->get_default_allocator());
+      keys->view(), capacity, stream, env().gpu->get_default_allocator());
     stream.sync();
     return filter;
   };
@@ -774,24 +773,34 @@ TEST_CASE("a contribution that does not match its header publishes nothing",
   // What worker 0's merge leaves of its Bloom when worker 1 contributes @p theirs.
   auto const merged_with = [&](std::unique_ptr<cudf::column> theirs) {
     workers c(2);
-    std::shared_ptr<sirius::op::sirius_dynamic_filter> filter = bloom();
+    using filter_ptr = std::shared_ptr<sirius::op::sirius_dynamic_filter>;
+    std::array<filter_ptr, 2> local{bloom(), bloom()};
+    // A valid second contribution must still fold the next key to 4 KiB.
+    filter_ptr next = bloom(2048);
     std::vector<std::unique_ptr<cudf::column>> columns;
     columns.push_back(std::move(theirs));
     auto contribution = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
     on_every_worker(2, [&](worker_t r) {
       if (r == 0) {
-        merge_over(c.all[0].service, plan)->merge({&filter, 1}, stream);
+        sirius::op::bloom_all_gather_merge merge(
+          c.all[0].service, 41, 2, *env().gpu, 4096, std::chrono::seconds{30});
+        merge.merge(local, stream);
       } else {
-        // Stream 41 is merge_over()'s for the first key.
         static_cast<void>(sirius::exchange::all_gather(*c.all[1].service,
                                                        41,
                                                        std::move(contribution),
                                                        *env().gpu,
                                                        stream,
                                                        std::chrono::seconds{30}));
+        sirius::op::bloom_all_gather_merge merge(
+          c.all[1].service, 42, 1, *env().gpu, 4096, std::chrono::seconds{30});
+        merge.merge({&next, 1}, stream);
       }
     });
-    return filter;
+    auto const* folded = dynamic_cast<sirius::op::sirius_dynamic_bloom_filter*>(local[1].get());
+    REQUIRE(folded != nullptr);
+    CHECK(folded->storage_bytes() == 4 * KiB);
+    return local[0];
   };
 
   // The whole contribution merges: the others differ from it only in their words.
@@ -803,6 +812,16 @@ TEST_CASE("a contribution that does not match its header publishes nothing",
   // Fewer words than the header declares, and more.
   CHECK(merged_with(header_and(whole - 8)) == nullptr);
   CHECK(merged_with(header_and(whole + 8)) == nullptr);
+  // Even an empty build contributes a whole Bloom, never a zero-length payload.
+  auto empty = head;
+  empty[3]   = 0;
+  empty[4]   = 0;
+  CHECK(merged_with(numeric_column(cudf::data_type{cudf::type_id::UINT32}, empty)) == nullptr);
+  // The declared size matches the payload and divides the local size, but is less than a block.
+  auto partial = head;
+  partial[3]   = sizeof(std::uint32_t);
+  partial.push_back(0);
+  CHECK(merged_with(numeric_column(cudf::data_type{cudf::type_id::UINT32}, partial)) == nullptr);
   // The whole contribution's bytes in an INT64 column of as many rows.
   std::vector<std::int64_t> wide(head.size() + whole, 0);
   std::memcpy(wide.data(), head.data(), head.size() * sizeof(std::uint32_t));
@@ -948,6 +967,65 @@ TEST_CASE("a worker with an empty build takes the merged size instead of setting
     CHECK(bloom->storage_bytes() == 32 * KiB);
     CHECK(members(*bloom, sequence(0, 1, 6000)) == 6000);
     CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
+  }
+}
+
+TEST_CASE("an empty worker skips a merged Bloom above its local key cap",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // A peer sends 32 KiB. The empty worker can hold 4096 keys (8 KiB) for this filter.
+  workers c(2);
+  whole_build_join full(c.all[0].service, 1024, 64 * KiB, 16384);
+  whole_build_join empty(c.all[1].service, 1024, 64 * KiB, 4096);
+  on_every_worker(2, [&](worker_t r) {
+    auto& join = r == 0 ? full : empty;
+    static_cast<void>(join.publish(keys_table(0, 1, r == 0 ? 6000 : 0)->view()));
+  });
+  CHECK(published_bloom(*empty.channel) == nullptr);
+  auto const* bloom = published_bloom(*full.channel);
+  REQUIRE(bloom != nullptr);
+  CHECK(bloom->storage_bytes() == 32 * KiB);
+  CHECK(members(*bloom, sequence(0, 1, 6000)) == 6000);
+}
+
+TEST_CASE("accumulated all-NULL batches do not set the merged Bloom size",
+          "[exchange][collectives][dynamic_filter]")
+{
+  auto const null_batch = [] {
+    auto columns = keys_table(0, 1, 1000)->release();
+    null_rows(*columns[0], [](cudf::size_type) { return true; });
+    return gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  };
+  workers c(2);
+  accumulating_join full(c.all[0].service, 1024, 64 * KiB);
+  accumulating_join second(c.all[1].service, 1024, 64 * KiB);
+  bool has_keys = false;
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  SECTION("neither batch has a key") { batches = {null_batch(), null_batch()}; }
+  SECTION("only the first batch has keys")
+  {
+    has_keys = true;
+    batches  = {keys_batch(6000, 1, 1000), null_batch()};
+  }
+  SECTION("only the last batch has keys")
+  {
+    has_keys = true;
+    batches  = {null_batch(), keys_batch(6000, 1, 1000)};
+  }
+  on_every_worker(2, [&](worker_t r) {
+    if (r == 0) {
+      full.build({keys_batch(0, 1, 6000)});
+    } else {
+      second.build(batches);
+    }
+  });
+  // At two workers 6000 rows give 32 KiB. Only a real key makes the 2000-row
+  // worker's smaller 8 KiB filter participate in folding.
+  for (auto const* bloom : {full.bloom(), second.bloom()}) {
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == (has_keys ? 8 : 32) * KiB);
+    CHECK(members(*bloom, sequence(0, 1, 6000)) == 6000);
+    if (has_keys) { CHECK(members(*bloom, sequence(6000, 1, 1000)) == 1000); }
   }
 }
 

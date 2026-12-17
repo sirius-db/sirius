@@ -371,10 +371,11 @@ struct rewriter {
     // so every worker reserves the same streams.
     auto const first = exchange::make_stream_id(query, next_stream);
     next_stream += static_cast<std::uint32_t>(keys);
-    install_filter_merge(join,
-                         std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu),
-                         service->world_size(),
-                         decided.bloom_keys);
+    install_filter_merge(
+      join,
+      std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu, decided.bloom_keys),
+      service->world_size(),
+      decided.bloom_keys);
   }
 
   placement visit(duckdb::unique_ptr<op::sirius_physical_operator>& slot)

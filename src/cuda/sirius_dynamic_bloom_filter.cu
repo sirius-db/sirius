@@ -793,7 +793,7 @@ struct accumulated_bloom_builder::impl {
   };
 
   impl(std::vector<key> active_keys, accumulated_bloom_geometry shape)
-    : keys{std::move(active_keys)}, geometry{shape}
+    : keys{std::move(active_keys)}, has_keys(keys.size()), geometry{shape}
   {
   }
 
@@ -805,6 +805,9 @@ struct accumulated_bloom_builder::impl {
   }
 
   std::vector<key> keys;
+  // Batches on different streams and GPUs can contribute concurrently. A valid value
+  // in any batch sets the flag for that key until publication.
+  std::vector<std::atomic<bool>> has_keys;
   accumulated_bloom_geometry geometry;
   std::atomic<bool> leak_storage{false};
   std::vector<std::unique_ptr<partial>> partials;  // Destroyed before leak_storage.
@@ -1137,10 +1140,12 @@ bool accumulated_bloom_builder::enqueue_add(cudf::table_view const& input,
                  "cudaStreamWaitEvent(init)");
       for (std::size_t index = 0; index < _impl->keys.size(); ++index) {
         auto const& active = _impl->keys[index];
+        auto const& column = input.column(active.ordinal);
+        if (column.null_count() == column.size()) { continue; }
         dispatch_key_type(active.type, [&]<class Key>() {
-          add_accumulated_keys<Key>(
-            *target->arrays[index], _impl->geometry.blocks, input.column(active.ordinal), stream);
+          add_accumulated_keys<Key>(*target->arrays[index], _impl->geometry.blocks, column, stream);
         });
+        _impl->has_keys[index].store(true, std::memory_order_relaxed);
       }
       check_cuda(cudaEventRecord(done.get(), stream.get()), "cudaEventRecord(contribution)");
       // Fold the contribution into the partial stream: every later egress or free follows it.
@@ -1409,7 +1414,9 @@ void accumulated_bloom_builder::make_filters(int root_device)
   // ownership moves run, and the builder keeps an owner even when no channel accepts a key.
   _impl->filters = std::move(filters);
   for (std::size_t key_index = 0; key_index < _impl->keys.size(); ++key_index) {
-    auto& replicas = _impl->filters[key_index]->_impl->accumulated_replicas;
+    auto& filter            = *_impl->filters[key_index];
+    filter._built_from_keys = _impl->has_keys[key_index].load(std::memory_order_relaxed);
+    auto& replicas          = filter._impl->accumulated_replicas;
     for (std::size_t gpu_index = 0; gpu_index < _impl->partials.size(); ++gpu_index) {
       replicas[gpu_index]->bits = std::move(_impl->partials[gpu_index]->arrays[key_index]);
     }

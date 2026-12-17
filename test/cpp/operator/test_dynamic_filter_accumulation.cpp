@@ -400,6 +400,28 @@ TEST_CASE("accumulation never starts without a usable geometry or inventory",
   REQUIRE(snapshot.empty());
 }
 
+TEST_CASE("accumulated Bloom key presence follows each column's validity across batches",
+          "[dynamic_filter][multi_partition]")
+{
+  acc::fixture fixture;
+  auto const stream = fixture.task_stream(0);
+  auto const batch  = [&](bool valid) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(make_probe<std::int32_t>({1, 2}, stream, {false, false}));
+    columns.push_back(make_probe<std::int64_t>({3, 4}, stream, {valid, false}));
+    return sirius::make_data_batch(
+      std::make_unique<cudf::table>(std::move(columns)), fixture.gpu(0), stream, {});
+  };
+  auto const first  = batch(true);
+  auto const second = batch(false);
+  REQUIRE(fixture.begin({first, second}));
+  fixture.contribute(first);
+  fixture.contribute(second);
+  fixture.publish(0, second->get_batch_id());
+  CHECK_FALSE(fixture.published_bloom(0).built_from_keys());
+  CHECK(fixture.published_bloom(1).built_from_keys());
+}
+
 TEST_CASE("contributions enqueue without a host wait and publish from another stream",
           "[dynamic_filter][multi_partition]")
 {

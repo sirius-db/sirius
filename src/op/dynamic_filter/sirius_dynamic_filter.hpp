@@ -554,8 +554,8 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
     std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const;
 
   /// False when the build gave this filter no key (no rows, or NULL keys only): no bit is set, so
-  /// a merge across workers neither folds onto its size nor ORs it. A filter accumulated from
-  /// batches says true: one is made only for a build with rows.
+  /// a merge across workers neither folds onto its size nor ORs it. For an accumulated
+  /// filter this covers every batch of this key column across all contributing GPUs.
   [[nodiscard]] bool built_from_keys() const noexcept { return _built_from_keys; }
 
   /**
