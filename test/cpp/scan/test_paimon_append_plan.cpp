@@ -414,6 +414,7 @@ enum class stop_at {
 };
 struct planning_observation {
   std::stop_source stop;
+  std::function<void()> after_read;
   stop_at point             = stop_at::none;
   bool io_after_stop        = false;
   bool retired_with_modules = false;
@@ -446,6 +447,7 @@ struct observed_manifest final : paimon::InputStream {
   {
     obs.io_after_stop |= obs.stop.stop_requested();
     auto read = source->Read(dst, obs.point == stop_at::short_read ? 1 : size);
+    if (read.ok() && obs.after_read) obs.after_read();
     if (read.ok() && (obs.point == stop_at::read || obs.point == stop_at::short_read ||
                       obs.point == stop_at::failed_read)) {
       obs.stop.request_stop();
@@ -597,6 +599,7 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
           "[paimon_append_plan]")
 {
   sirius::test::scoped_temp_directory temp;
+  planning_observation obs;
   planner p;
   auto copy = fs::path(temp.directory) / "test.db" / "append_basic";
   fs::create_directories(copy);
@@ -645,15 +648,57 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     auto failure = hard_failure();
     REQUIRE_FALSE(failure.empty());
   }
+  auto const list = copy / "manifest/manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-0";
+  SECTION("a broken Avro sync marker is a read failure")
+  {
+    std::fstream file(list, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekg(-1, std::ios::end);
+    auto last = file.get();
+    REQUIRE(last != EOF);
+    file.seekp(-1, std::ios::end);
+    file.put(static_cast<char>(last ^ 1));
+    file.close();
+    REQUIRE(file.good());
+    CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("Avro sync marker"));
+  }
+  SECTION("a manifest that grows after the read cannot be decoded")
+  {
+    obs.after_read = [&] {
+      std::ofstream out(list, std::ios::binary | std::ios::app);
+      out.put('!');
+      out.close();
+      REQUIRE(out.good());
+    };
+    auto local       = p.env.filesystem;
+    p.env.filesystem = std::make_shared<observed_filesystem>(p.env, obs);
+    auto error       = hard_failure();
+    p.env.filesystem = std::move(local);
+    CHECK_THAT(error, Catch::Matchers::ContainsSubstring("metadata size changed"));
+  }
+  SECTION("a streaming Zstd frame is charged at its output bound")
+  {
+    std::ifstream in(list, std::ios::binary);
+    std::string data{std::istreambuf_iterator<char>(in), {}};
+    // Replace the single-segment descriptor and one-byte size with a
+    // streaming descriptor and a 1 KiB window. The compressed bytes are unchanged.
+    auto pos = data.find("\x28\xb5\x2f\xfd\x20\x54");
+    REQUIRE(pos != std::string::npos);
+    data[pos + 4] = data[pos + 5] = 0;
+    std::ofstream(list, std::ios::binary) << data;
+    p.env.limits.max_block_decompressed_bytes = 1023;
+    refuses(paimon_refusal::limit, [&] { p.run(); });
+    CHECK(p.retained.expired());
+    p.env.limits.max_block_decompressed_bytes = 1024;
+    REQUIRE(p.run()->snapshot_id == 2);
+  }
   SECTION("first list cannot decode and the second exceeds the byte limit")
   {
-    auto file = copy / "manifest/manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-0";
-    std::ifstream in(file, std::ios::binary);
+    std::ifstream in(list, std::ios::binary);
     std::string data{std::istreambuf_iterator<char>(in), {}};
     auto pos = data.find("ManifestFileMeta");
     REQUIRE(pos != std::string::npos);
     data[pos] = '!';  // Invalid Avro name. Container framing and counts remain intact.
-    std::ofstream(file, std::ios::binary) << data;
+    std::ofstream(list, std::ios::binary) << data;
     auto first                      = hard_failure();
     p.env.limits.max_manifest_bytes = data.size();
     auto second                     = hard_failure();
