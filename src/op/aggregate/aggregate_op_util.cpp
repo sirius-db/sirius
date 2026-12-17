@@ -698,7 +698,7 @@ std::unordered_set<int> decimal_sums_to_narrow(cudf::table_view const& table,
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr,
-                                              bool distinct_keys_per_batch)
+                                              std::size_t max_rows_per_key)
 {
   constexpr auto limit = static_cast<unsigned __int128>(std::numeric_limits<__int128_t>::max());
   // Bound every intermediate sum for any one key, regardless of merge order.
@@ -714,7 +714,8 @@ void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> con
       std::max(decimal128_magnitude(range->minimum), decimal128_magnitude(range->maximum));
     auto const rows = static_cast<unsigned __int128>(column.size());
     // Only rows belonging to the same full grouping key can add to each other.
-    auto const rows_per_key = distinct_keys_per_batch ? 1 : rows;
+    auto const rows_per_key =
+      max_rows_per_key == 0 ? rows : std::min<unsigned __int128>(rows, max_rows_per_key);
     if (decimal128_sum_may_overflow(rows_per_key, max_abs) ||
         rows_per_key * max_abs > limit - bound) {
       throw_decimal128_sum_overflow();

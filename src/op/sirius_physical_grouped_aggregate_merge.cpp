@@ -269,18 +269,19 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
-  // HASH_GROUP_BY emits one partial per full key (including the grouping set id).
-  // An intervening exchange or a PARTITION that combines batches can repeat a key.
-  auto const* partition       = children.size() == 1
-                                  ? dynamic_cast<sirius_physical_partition const*>(children[0].get())
-                                  : nullptr;
-  bool const combined_batches = partition && partition->groups_input_batches();
-  bool const distinct_keys_per_batch =
-    partition && !combined_batches && partition->children.size() == 1 &&
+  // HASH_GROUP_BY emits one partial per full key (including the grouping set id). Each
+  // PARTITION input can therefore contribute at most one row to that key. An intervening
+  // exchange loses this guarantee.
+  auto const* partition = children.size() == 1
+                            ? dynamic_cast<sirius_physical_partition const*>(children[0].get())
+                            : nullptr;
+  auto const max_inputs = partition ? partition->max_input_batches_per_output() : 0;
+  bool const local_partials =
+    partition && partition->children.size() == 1 &&
     partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
 
   // A single combined batch still needs a merge.
-  bool const skip_merge = input_batches.size() == 1 && !combined_batches;
+  bool const skip_merge = input_batches.size() == 1 && max_inputs <= 1;
   if (skip_merge && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
     return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
@@ -311,7 +312,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
         partials,
         stream,
         input_batches[0].get_memory_space()->get_default_allocator(),
-        distinct_keys_per_batch);
+        local_partials ? max_inputs : 0);
     }
     merged =
       gpu_merge_impl::merge_grouped_aggregate(input_batches,

@@ -278,7 +278,7 @@ TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key"
     };
     std::vector<std::shared_ptr<data_batch>> batches(count);
     std::generate(batches.begin(), batches.end(), batch);
-    REQUIRE_FALSE(router.groups_input_batches());
+    REQUIRE(router.max_input_batches_per_output() == 1);
     return merge.execute(pipelineable_operator_data(std::move(batches)), stream);
   };
 
