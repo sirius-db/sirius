@@ -5594,6 +5594,84 @@ TEST_CASE_METHOD(GPUExecutionIcebergDVFixture,
     absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE avro_metadata"); };
     check_regions();
   }
+
+  SECTION("struct_pack cannot substitute a manifest with different partition values")
+  {
+    // The unlisted m1.avro and d1.avro/e1.avro record the same files in different partitions.
+    // Reading them instead of m[1].avro and d[1].avro/e[1].avro brings back counts 2 and 4.
+    auto created = con->Query(
+      "CREATE MACRO struct_pack(filename := NULL) AS "
+      "system.main.struct_pack(filename := replace(filename, '[1]', '1'))");
+    REQUIRE_FALSE(created->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO struct_pack"); };
+    auto const scan = [&](char const* name) { return pinned_scan(sequence_lineage_fixture(name)); };
+    SECTION("position deletes")
+    {
+      expect_iceberg_rows(
+        "SELECT count FROM " + scan("position_pattern"), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
+    }
+    SECTION("equality deletes")
+    {
+      expect_equality_rows("SELECT count FROM " + scan("equality_pattern"), {{"1"}, {"3"}, {"5"}});
+    }
+    SECTION("a partition supplies the missing column")
+    {
+      // The unlisted manifest has no partition fields. Trusting it yields NULL instead of 42.
+      expect_iceberg_schema_refusal(
+        "SELECT fruit, count FROM " + scan("missing_pattern"),
+        sirius::op::scan::verdict_reason::iceberg_schema_missing_field,
+        "does not carry the table's current schema (no match for count#2)",
+        {{"apple", "42"}, {"banana", "42"}, {"cherry", "42"}});
+    }
+  }
+
+  SECTION("manifest queries bind the reader, its arguments and field access to built-ins")
+  {
+    auto const [name, definition] = GENERATE(table<std::string, std::string>({
+      {"TABLE read_avro", "read_avro(p, union_by_name := false) AS TABLE SELECT 1 AS status"},
+      {"list_value", "list_value(a) AS system.main.list_value('missing-list.avro')"},
+      {"struct_pack",
+       "struct_pack(filename := NULL) AS "
+       "system.main.struct_pack(filename := 'missing-struct.avro')"},
+      {"struct_extract", "struct_extract(s, k) AS NULL"},
+    }));
+    CAPTURE(name);
+    REQUIRE_FALSE(con->Query("CREATE MACRO " + definition)->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO " + name); };
+
+    SECTION("partition-scoped equality deletes") { check_regions(); }
+    SECTION("Puffin deletion vectors") { check_positions(dv_path); }
+    SECTION("two data manifests of the same spec read with union_by_name")
+    {
+      auto const path = sequence_lineage_fixture("partition_v1_manifest");
+      expect_iceberg_rows("SELECT count FROM " + pinned_scan(path),
+                          gpu_route::gpu,
+                          {{"1"}, {"3"}, {"4"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}});
+    }
+    SECTION("only one of two equality deletes overlaps the data key ranges")
+    {
+      // Losing the optional bounds read leaves the rows unchanged but loads both deletes.
+      auto const path = equality_fixture("iceberg_v2_eq_key_ranges");
+      expect_equality_rows(
+        "SELECT id FROM iceberg_scan('" + path + "', snapshot_from_id = 8800000000000011)",
+        {{"1"}, {"3"}, {"4"}, {"6"}},
+        1);
+    }
+    SECTION("missing fields with defaults require proof of an empty partition")
+    {
+      expect_iceberg_rows(
+        "SELECT * FROM " + pinned_scan(evolved_fields_path),
+        gpu_route::gpu,
+        {{"1.5", "1", "NULL", "7"}, {"NULL", "3", "NULL", "7"}, {"5.5", "5", "NULL", "7"}});
+    }
+  }
+
+  SECTION("a unary minus macro cannot change the absent V2 vector offsets")
+  {
+    REQUIRE_FALSE(con->Query("CREATE MACRO \"-\"(x) AS 'invalid offset'")->HasError());
+    absl::Cleanup drop = [&] { con->Query("DROP MACRO \"-\""); };
+    check_positions(v2_path);
+  }
 }
 
 TEST_CASE_METHOD(GPUExecutionIcebergFixture,
