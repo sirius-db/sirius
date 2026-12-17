@@ -157,7 +157,16 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
       auto job = make_uniq<prefetch_job>();
       if (!claim(*job)) return nullptr;
       job->batch_index = job->group_index;
-      auto io          = schedule_io(*job);
+      AsyncResult io;
+      try {
+        io = schedule_io(*job);
+      } catch (parquet_delete_read_stopped const&) {
+        // A later group may already be waiting for this index in ScanReadAhead.
+        // Publish the stop before returning a taskless job so no worker decodes it.
+        failure.capture();
+        tasks.clear();
+        return std::move(job);
+      }
       if (io.HasTasks()) {
         tasks = io.ExtractAsyncTasks();
         for (auto& task : tasks)
@@ -195,9 +204,8 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
         if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT)
           throw IOException("Parquet delete I/O did not complete");
       }
-      // schedule_io's PrepareScan set this index. One claim is one row group, so every batch
-      // below is from it.
-      auto const row_group = state->scan_state.group_index;
+      // The claim sets this index even if a cooperative stop interrupted PrepareScan.
+      auto const row_group = state->group_index;
       while (true) {
         if (failure.failed.load(std::memory_order_acquire)) return;
         verify(*state->scan_state.file_handle);

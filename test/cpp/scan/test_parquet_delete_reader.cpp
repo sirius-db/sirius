@@ -55,6 +55,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cerrno>
 #include <chrono>
@@ -65,9 +66,11 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1385,6 +1388,63 @@ TEST_CASE("Concurrent Iceberg position-delete load handles descriptor limits and
     REQUIRE(mixed_opens == 2);
     REQUIRE(remote->live_handles == 0);
   }
+}
+
+TEST_CASE("Parquet delete prefetch keeps a stopped row group's batch index",
+          "[parquet_delete_reader][remote]")
+{
+  delete_fixture f;
+  f.set(
+    {"threads=2", "async_threads=2", "read_ahead_depth=3", "disable_parquet_prefetching=false"});
+  f.write(4096);
+  auto remote = attach_remote_fs(f);
+  f.path      = "delete-remote://bucket/stopped-group.parquet";
+  REQUIRE_FALSE(f.connection.Query("CALL enable_logging('ReadAheadBudget')")->HasError());
+
+  // Hold group 0 in verify until the other worker has pushed group 1 and tries to claim again.
+  test_gate first_claimed, second_pushed;
+  std::once_flag choose_first;
+  std::thread::id first, second;
+  std::atomic<unsigned> verifications{0};
+  bool scanning = false;
+  parquet_delete_read_options options;
+  options.check_stop = [&] {
+    if (!scanning) return;
+    auto const self = std::this_thread::get_id();
+    std::call_once(choose_first, [&] { first = self; });
+    if (self == first) return;
+    first_claimed.wait("group 0 was never claimed");
+    // Async I/O also checks for stops, possibly before the job reaches the queue.
+    if (self == second) second_pushed.arrive();
+  };
+  options.verify_remote = [&](auto&) {
+    if (!scanning) return;
+    // Each group verifies once during scheduling. A second stop during decode
+    // could hide a failure to record the original stop.
+    if (++verifications > 2) throw std::logic_error("verification after cooperative stop");
+    if (std::this_thread::get_id() == first) {
+      first_claimed.arrive();
+      second_pushed.wait("group 1 was never pushed");
+      throw parquet_delete_read_stopped("stopped after claiming group 0");
+    }
+    second = std::this_thread::get_id();
+  };
+  auto bind = [&](auto const& columns, uint64_t rows) {
+    scanning = true;
+    return position_projection(columns, rows);
+  };
+  std::atomic<bool> decoded{false};
+  options.after_decode_for_testing = [&] { decoded = true; };
+  REQUIRE_THROWS_AS(f.read(options, bind, [](auto&) {}), parquet_delete_read_stopped);
+  REQUIRE(verifications == 2);
+  REQUIRE_FALSE(decoded);
+  REQUIRE(remote->live_handles == 0);
+
+  // DuckDB logs once per PushJob. A missing job is a bug even if the peer observed the stop
+  // before reaching its gap check.
+  auto jobs = f.connection.Query("SELECT * FROM duckdb_logs WHERE type = 'ReadAheadBudget'");
+  REQUIRE_FALSE(jobs->HasError());
+  REQUIRE(jobs->RowCount() == 2);
 }
 
 TEST_CASE("Parquet delete prefetch preserves in-flight EIO and cooperative stop type",
