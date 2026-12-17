@@ -900,6 +900,15 @@ Requests and replies remain individually spillable. Once a task chooses a chunk 
 retries reuse it and publish at the same positions. A request stays in the repository
 until all of its replies have published.
 
+For displaced `RANGE`, the reply reservation covers the peak across the crossing-row scan
+and the reply loop. The loop holds the scan, prior publications and one staged request.
+Final `WINDOW` reserves state assembly and output finalization for crossing groups, and
+adds local scans and destinations for contained groups. When both paths run in one task,
+the assembled states remain live during local evaluation. Input materialization has its
+own reservation. Both lookups choose their chunks from the arena bytes available when
+the lookup starts. Tasks with bounded siblings retain a conservative allowance for rolling
+evaluation and ghost concatenation.
+
 ### `sirius_physical_window_ghost_slice` — `WINDOW_GHOST_SLICE`
 **File:** `src/op/sirius_physical_window_ghost_slice.hpp`
 

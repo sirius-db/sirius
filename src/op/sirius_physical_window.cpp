@@ -18,8 +18,10 @@
 
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
+#include "log/logging.hpp"
 #include "op/key_preparation.hpp"
 #include "op/sirius_physical_window_endpoint.hpp"
+#include "op/window/workspace.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
@@ -36,6 +38,33 @@
 #include <type_traits>
 
 namespace sirius::op {
+namespace {
+
+struct endpoint_window_batch {
+  std::optional<displaced_window_frame> frame;
+  cudf::size_type local_begin = 0;
+  cudf::size_type local_end   = 0;
+
+  [[nodiscard]] cudf::size_type local_rows() const { return local_end - local_begin; }
+  [[nodiscard]] bool assembles(cudf::size_type rows) const { return local_rows() != rows; }
+};
+
+endpoint_window_batch describe_endpoint_window_batch(framed_window_plan const& plan,
+                                                     window_range_index const& index,
+                                                     window_range_descriptor const& range)
+{
+  endpoint_window_batch batch{select_displaced_window_frame(plan)};
+  if (batch.frame &&
+      std::holds_alternative<framed_window_plan::range_endpoint>(batch.frame->finite)) {
+    auto const source = static_cast<std::size_t>(&range - index.descriptors().data());
+    auto const& spans = index.fragments().batches[source];
+    batch.local_begin = spans.contained_begin;
+    batch.local_end   = spans.contained_end;
+  }
+  return batch;
+}
+
+}  // namespace
 
 // A window of aggregates over the whole partition.
 sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> output_types,
@@ -264,27 +293,78 @@ std::unique_ptr<operator_data> sirius_physical_window::get_next_task_input_data(
         positions.begin() - 1);
       std::rotate(positions.begin(), positions.begin() + 1, positions.begin() + primary_slot + 1);
       std::vector<std::shared_ptr<cucascade::data_batch>> batches;
-      auto rows               = static_cast<std::size_t>(ranges[partition].rows);
-      std::size_t input_bytes = 0;
+      auto const& range = ranges[partition];
+      auto const path   = describe_endpoint_window_batch(framed->plan, *framed->carry_index, range);
+      auto const bounded_siblings    = framed->plan.frames.size() > 1;
+      auto rows                      = static_cast<std::size_t>(range.rows);
+      std::size_t window_input_bytes = 0;
       std::vector<cudf::size_type> reply_offsets;
       for (auto const position : positions) {
         auto batch = port->repo->pop_data_batch_by_position(position, partition);
         if (!batch) { throw internal_exception("Missing endpoint reply slot {}", position); }
-        auto const stats = get_batch_rows_and_bytes(*batch);
-        input_bytes      = memory::saturating_add(input_bytes, stats.bytes);
-        if (position != 0 && position <= range_count) {
-          rows = memory::saturating_add(rows, stats.rows.value_or(ranges[position - 1].rows));
-        } else if (position > range_count) {
+        if (position > range_count) {
           reply_offsets.push_back(decode_window_endpoint_slot(range_count, position).row);
+        } else if (!path.frame || bounded_siblings) {
+          auto const stats   = get_batch_rows_and_bytes(*batch);
+          window_input_bytes = memory::saturating_add(window_input_bytes, stats.bytes);
+          if (position != 0) {
+            rows = memory::saturating_add(rows, stats.rows.value_or(ranges[position - 1].rows));
+          }
         }
         batches.push_back(std::move(batch));
       }
+      std::size_t workspace = 0;
+      if (path.frame) {
+        auto const& requests = framed->plan.frames[path.frame->index].requests;
+        auto const assembly  = path.assembles(range.rows)
+                                 ? estimate_window_state_bytes(framed->plan, requests, range.rows)
+                                 : 0;
+        auto const finalization = estimate_window_finalization(framed->plan, range.rows);
+        workspace               = finalization;
+        std::size_t restoration = 0;
+        if (path.local_rows() != 0 || bounded_siblings) {
+          auto const layout = describe_window_workspace(
+            framed->plan, _prepared_types, *batches[primary_slot], range.rows);
+          restoration = layout.restoration_bytes;
+          workspace   = memory::saturating_add(restoration, workspace);
+          if (path.local_rows() != 0) {
+            auto const local = estimate_local_window_range(
+              framed->plan, requests, layout, path.local_rows(), path.frame->side);
+            workspace = std::max(
+              workspace,
+              memory::saturating_add(restoration, memory::saturating_add(assembly, local)));
+          }
+        }
+        if (bounded_siblings) {
+          // Bounded siblings can concatenate ghosts and use a rolling evaluator. Retain
+          // the conservative framed estimate for that phase with the displaced states live.
+          auto const displaced_states =
+            estimate_window_state_bytes(framed->plan, requests, range.rows);
+          workspace = std::max(
+            workspace,
+            memory::saturating_add(
+              restoration,
+              memory::saturating_add(displaced_states, workspace_bytes(rows, window_input_bytes))));
+        }
+        SIRIUS_LOG_TRACE(
+          "Window endpoint assembly admission batch {} rows {} contained {} assembly {} "
+          "restoration {} finalization {} workspace {}",
+          partition,
+          range.rows,
+          path.local_rows(),
+          assembly,
+          restoration,
+          finalization,
+          workspace);
+      } else {
+        workspace = workspace_bytes(rows, window_input_bytes);
+      }
       return std::make_unique<window_framed_task_data>(std::move(batches),
                                                        primary_slot,
-                                                       &ranges[partition],
+                                                       &range,
                                                        nullptr,
                                                        first_reply,
-                                                       workspace_bytes(rows, input_bytes),
+                                                       workspace,
                                                        std::move(reply_offsets));
     }
     std::span<window_range_descriptor const> ranges;
@@ -458,11 +538,11 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
     auto const first_reply = task_data.first_reply().value_or(ro_batches.size());
     std::optional<framed_window_plan> bounded;
     std::vector<std::unique_ptr<cudf::column>> states;
-    auto const displaced =
-      framed.endpoint_replies ? select_displaced_window_frame(framed.plan) : std::nullopt;
-    framed_window_plan::range_endpoint const* local_endpoint = nullptr;
-    cudf::size_type local_begin                              = 0;
-    cudf::size_type local_end                                = 0;
+    auto const path =
+      framed.endpoint_replies
+        ? describe_endpoint_window_batch(framed.plan, *framed.carry_index, *task_data.range())
+        : endpoint_window_batch{};
+    auto const& displaced = path.frame;
     auto const set_states = [&](std::unique_ptr<cudf::table> table) {
       auto compact         = table->release();
       auto const& requests = framed.plan.frames[displaced->index].requests;
@@ -472,16 +552,7 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
       }
     };
     if (displaced) {
-      auto const ranges    = framed.carry_index->descriptors();
-      auto const* endpoint = std::get_if<framed_window_plan::range_endpoint>(&displaced->finite);
-      auto const source    = static_cast<std::size_t>(task_data.range() - ranges.data());
-      if (endpoint) {
-        auto const& spans = framed.carry_index->fragments().batches[source];
-        local_begin       = spans.contained_begin;
-        local_end         = spans.contained_end;
-      }
-      if (local_begin != local_end) { local_endpoint = endpoint; }
-      if (local_end - local_begin != cursor_rows) {
+      if (path.assembles(cursor_rows)) {
         auto const& requests = framed.plan.frames[displaced->index].requests;
         std::vector<cudf::table_view> replies;
         for (std::size_t i = first_reply; i < ro_batches.size(); ++i) {
@@ -496,7 +567,7 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
                                                     stream,
                                                     mr,
                                                     ordinal));
-        if (!local_endpoint && framed.plan.frames.size() == 1) {
+        if (path.local_rows() == 0 && framed.plan.frames.size() == 1) {
           return std::make_unique<cudf::table>(
             detail::make_window_outputs(framed.plan, std::move(states), stream, mr));
         }
@@ -516,19 +587,16 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
       }
     }
     cudf::table_view const primary_active(active_cols);
-    if (local_endpoint) {
+    if (path.local_rows() != 0) {
+      auto const& endpoint  = std::get<framed_window_plan::range_endpoint>(displaced->finite);
       auto const& requests  = framed.plan.frames[displaced->index].requests;
-      auto const local_rows = local_end - local_begin;
-      auto const local      = local_rows == cursor_rows
-                                ? primary_active
-                                : cudf::slice(primary_active, {local_begin, local_end}, stream).front();
-      auto const workspace =
-        window_range_workspace_bytes(input_bytes, cursor_rows, framed.plan, requests);
-      constexpr std::size_t max_lookup_workspace = 256 * 1024 * 1024;
-      auto const batch_rows                      = window_range_batch_rows(
-        std::min(max_lookup_workspace, space.get_available_memory(stream)), workspace, local_rows);
+      auto const local_rows = path.local_rows();
+      auto const local =
+        local_rows == cursor_rows
+          ? primary_active
+          : cudf::slice(primary_active, {path.local_begin, path.local_end}, stream).front();
       auto local_states = evaluate_local_window_range(
-        framed.plan, local, requests, *local_endpoint, displaced->side, batch_rows, stream, mr);
+        framed.plan, local, requests, endpoint, displaced->side, task_data, space, stream, mr);
       if (local_rows == cursor_rows) {
         set_states(std::move(local_states));
       } else {
@@ -539,7 +607,7 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
           // The router omits this span, so reply assembly left it entirely NULL.
           auto const null_count = dest.null_count() - local_rows + source.null_count();
           auto target           = dest.mutable_view();
-          cudf::copy_range_in_place(source, target, 0, local_rows, local_begin, stream, mr);
+          cudf::copy_range_in_place(source, target, 0, local_rows, path.local_begin, stream, mr);
           dest.set_null_count(null_count);
         }
       }

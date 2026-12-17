@@ -196,6 +196,29 @@ bool has_reply_carry_predicate(window_range_descriptor const& owner,
                                               : owner.boundary_states.last_group_begin != 0;
 }
 
+void size_crossing_string_keys(window_workspace_layout& layout,
+                               framed_window_plan const& plan,
+                               window_range_descriptor const& range,
+                               window_fragment_index const& index,
+                               window_batch_fragments const& spans)
+{
+  for (std::size_t g = 0; g < plan.group_columns.size(); ++g) {
+    auto& column = layout.columns[plan.group_columns[g]];
+    if (column.type.id() != cudf::type_id::STRING) { continue; }
+    // The boundary key is shared by every row in its fragment, including after spill.
+    std::size_t chars = 0;
+    for (auto i = spans.fragment_begin; i < spans.fragment_end; ++i) {
+      auto const& fragment = index.fragments[i];
+      auto const& key      = fragment.begin == 0 ? range.first_key[g] : range.last_key[g];
+      if (auto const* str = std::get_if<std::string>(&key.value)) {
+        chars = memory::saturating_add(
+          chars, memory::saturating_mul(str->size(), fragment.end - fragment.begin));
+      }
+    }
+    column.variable_bytes = chars;
+  }
+}
+
 std::size_t route_workspace_bytes(window_range_descriptor const& range, bool scalar_range)
 {
   // RANGE stores candidate bounds, their cuts and output intervals.
@@ -216,21 +239,6 @@ window_endpoint_position decode_window_endpoint_slot(std::size_t ranges, std::si
   auto const batch  = offset / window_endpoint_chunk_stride;
   if (batch >= ranges) { throw internal_exception("Window endpoint slot batch out of range"); }
   return {batch, static_cast<cudf::size_type>(offset % window_endpoint_chunk_stride)};
-}
-
-std::size_t window_range_workspace_bytes(std::size_t bytes,
-                                         std::size_t rows,
-                                         framed_window_plan const& plan,
-                                         std::span<std::size_t const> requests)
-{
-  // Allow for finite keys and partition copies, cuDF search/sort/partition maps and
-  // masks, request materialization, and gathered state plus carry and remap temporaries.
-  auto per_row = std::size_t{64};
-  for (auto const r : requests) {
-    per_row += 4 * (cudf::size_of(plan.requests[r].type) + 1);
-  }
-  return memory::saturating_add(memory::saturating_mul(bytes, 4),
-                                memory::saturating_mul(rows, per_row));
 }
 
 cudf::size_type window_range_batch_rows(std::size_t budget,
@@ -391,7 +399,8 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::get_next_task_in
       workspace = 0;
     } else if (finite) {
       auto const& span  = fragments->batches[b];
-      auto const layout = describe_window_workspace(_plan, types, *batches.front(), ranges[b].rows);
+      auto layout       = describe_window_workspace(_plan, types, *batches.front(), ranges[b].rows);
+      size_crossing_string_keys(layout, _plan, ranges[b], *fragments, span);
       auto const compact = span.contained_begin > 0 && span.contained_end < ranges[b].rows &&
                                span.contained_begin != span.contained_end
                              ? layout.compacted_bytes(owner->rows)
@@ -623,11 +632,14 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
     }();
     auto const carry           = reply_carry(_carries->at(b), _frame.side);
     auto const carry_predicate = has_reply_carry_predicate(owner, _frame.side, carry);
-    auto const arena_bytes     = [&space, stream] {
+    auto const trace                        = log::get_sink()->should_log(log::level::trace);
+    [[maybe_unused]] auto const arena_bytes = [&space, stream] {
       return space.get_memory_resource_of<cucascade::memory::Tier::GPU>()->get_allocated_bytes(
         stream);
     };
-    SIRIUS_LOG_TRACE("Window reply owner {} scan retained arena {}", b, arena_bytes());
+    if (trace) {
+      SIRIUS_LOG_TRACE("Window reply owner {} scan retained arena {}", b, arena_bytes());
+    }
     std::optional<rmm::device_scalar<cudf::size_type>> routed_miss;
     if (!ordinal) {
       routed_miss.emplace(stream, mr);
@@ -637,6 +649,10 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
       auto const position = input.positions[i];
       auto batch          = repo.get_data_batch_by_position(position, b);
       if (!batch) { continue; }  // A prior attempt already completed this request.
+      if (trace) {
+        SIRIUS_LOG_TRACE(
+          "Window reply owner {} request {} before staging arena {}", b, position, arena_bytes());
+      }
       pipelineable_operator_data chunk({std::move(batch)});
       chunk.prepare_for_processing(&space, stream);
       auto const request        = chunk.get_read_only_batches();
@@ -671,16 +687,18 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
           });
         }
       }
-      SIRIUS_LOG_TRACE(
-        "Window reply owner {} request {} rows {} chunk rows {} staged bytes {} "
-        "arena {} available {}",
-        b,
-        position,
-        rows,
-        batch_rows,
-        request_bytes,
-        arena_bytes(),
-        budget);
+      if (trace) {
+        SIRIUS_LOG_TRACE(
+          "Window reply owner {} request {} rows {} chunk rows {} staged bytes {} "
+          "arena {} available {}",
+          b,
+          position,
+          rows,
+          batch_rows,
+          request_bytes,
+          arena_bytes(),
+          budget);
+      }
       auto const publish_reply = [&](std::unique_ptr<cudf::table> reply, cudf::size_type offset) {
         request_batch.record_reader_event(stream);
         auto const bytes = reply->alloc_size();
@@ -691,11 +709,13 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
         // give each partial reply its own slot across retries.
         auto const reply_slot = chunk_slot(ranges.size(), b, offset);
         if (publish(outgoing, reply_slot, requester)) {
-          SIRIUS_LOG_TRACE("Window reply owner {} published slot {} bytes {} arena {}",
-                           b,
-                           reply_slot,
-                           bytes,
-                           arena_bytes());
+          if (trace) {
+            SIRIUS_LOG_TRACE("Window reply owner {} published slot {} bytes {} arena {}",
+                             b,
+                             reply_slot,
+                             bytes,
+                             arena_bytes());
+          }
           _routed_bytes.fetch_add(bytes, std::memory_order_relaxed);
           _payloads.fetch_add(1, std::memory_order_relaxed);
           if (requester != b) { _remote_payloads.fetch_add(1, std::memory_order_relaxed); }

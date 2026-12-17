@@ -39,6 +39,7 @@ struct window_workspace_column {
   bool nullable;
   // For variable-width inputs the full column payload bounds a slice without reading offsets.
   std::size_t variable_bytes = 0;
+  std::size_t offset_width   = sizeof(cudf::size_type);
 
   [[nodiscard]] std::size_t bytes(std::size_t rows) const;
 };
@@ -77,6 +78,24 @@ window_reply_workspace estimate_range_reply(framed_window_plan const& plan,
                                             std::span<window_key_value const> carry,
                                             bool carry_predicate,
                                             std::size_t rows);
+
+std::size_t estimate_window_state_bytes(framed_window_plan const& plan,
+                                        std::span<std::size_t const> requests,
+                                        std::size_t rows);
+
+/// Lookup map, gathered states and copy scratch for one chunk of a contained group.
+std::size_t estimate_local_window_lookup(framed_window_plan const& plan,
+                                         std::span<std::size_t const> requests,
+                                         std::size_t rows);
+
+std::size_t estimate_local_window_range(framed_window_plan const& plan,
+                                        std::span<std::size_t const> requests,
+                                        window_workspace_layout const& input,
+                                        std::size_t rows,
+                                        window_endpoint_side side);
+
+/// State columns and the peak while finalizing the SQL output recipes.
+std::size_t estimate_window_finalization(framed_window_plan const& plan, std::size_t rows);
 
 /// Find the largest fitting chunk using the arena bytes for its incremental allocations.
 cudf::size_type fit_window_lookup_chunk(std::size_t budget,

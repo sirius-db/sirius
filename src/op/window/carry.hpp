@@ -22,6 +22,14 @@
 #include <span>
 #include <vector>
 
+namespace cucascade::memory {
+class memory_space;
+}
+
+namespace sirius::pipeline {
+class gpu_task_workspace;
+}
+
 namespace sirius::op {
 
 struct window_range_descriptor;
@@ -136,7 +144,8 @@ std::unique_ptr<cudf::table> evaluate_local_window_range(
   std::span<std::size_t const> requests,
   framed_window_plan::range_endpoint const& endpoint,
   window_endpoint_side side,
-  cudf::size_type batch_rows,
+  pipeline::gpu_task_workspace const& workspace,
+  cucascade::memory::memory_space const& space,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 

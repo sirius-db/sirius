@@ -28,12 +28,6 @@ namespace sirius::op {
 inline constexpr std::size_t window_endpoint_chunk_stride =
   std::numeric_limits<cudf::size_type>::max();
 
-// Estimated temporary bytes for RANGE lookup and the associated request/reply payloads.
-std::size_t window_range_workspace_bytes(std::size_t bytes,
-                                         std::size_t rows,
-                                         framed_window_plan const& plan,
-                                         std::span<std::size_t const> requests);
-
 cudf::size_type window_range_batch_rows(std::size_t budget,
                                         std::size_t workspace,
                                         cudf::size_type rows);

@@ -16,9 +16,12 @@
 
 #include "op/window/carry.hpp"
 
+#include "log/logging.hpp"
 #include "op/key_preparation.hpp"
 #include "op/window/range_cut.hpp"
 #include "op/window/range_index.hpp"
+#include "op/window/workspace.hpp"
+#include "pipeline/gpu_task_workspace.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -580,56 +583,61 @@ std::unique_ptr<cudf::table> evaluate_local_window_range(
   std::span<std::size_t const> requests,
   framed_window_plan::range_endpoint const& endpoint,
   window_endpoint_side side,
-  cudf::size_type batch_rows,
+  pipeline::gpu_task_workspace const& workspace,
+  cucascade::memory::memory_space const& space,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   auto const order = active.column(plan.order.columns.front());
   if (!endpoint.normalized_temporal) { validate_window_range_order(order, stream, mr); }
-  auto const scan = [&] {
-    auto const values = detail::prepare_window_values(plan, active, stream, mr);
-    return scan_window_request_states(plan, active, values, requests, side, stream, mr);
-  }();
-  window_key_spec const spec{plan.group_columns, plan.order};
-  std::vector<cudf::column_view> scan_columns;
-  std::vector<std::unique_ptr<cudf::column>> missing;
-  for (auto const r : requests) {
-    if (scan[r]) {
-      scan_columns.push_back(scan[r]->view());
-    } else {
-      // A NaN flag scan can be omitted when the argument contains no NaNs.
-      cudf::numeric_scalar<bool> const no(false, true, stream, mr);
-      missing.push_back(cudf::make_column_from_scalar(no, order.size(), stream, mr));
-      scan_columns.push_back(missing.back()->view());
-    }
-  }
-  cudf::table_view const states(scan_columns);
   std::vector<std::unique_ptr<cudf::column>> columns;
   std::vector<cudf::size_type> null_counts(requests.size(), 0);
-  for (auto const& col : scan_columns) {
-    columns.push_back(cudf::make_fixed_width_column(
-      col.type(), order.size(), cudf::mask_state::ALL_VALID, stream, mr));
-  }
-  auto const groups = spec.group_count() != 0
-                        ? make_window_group_spans(active.select(plan.group_columns), stream, mr)
-                        : window_group_spans{};
-  for (cudf::size_type start = 0; start < order.size();) {
-    nvtx_scoped_range lookup{"window_range_local_batch"};
-    auto const end   = start + std::min(batch_rows, order.size() - start);
-    auto const chunk = cudf::slice(order, {start, end}, stream).front();
-    // The lookup emits order.size() on a miss, which NULLIFY cannot treat as a negative gather.
-    auto const map = resolve_shifted_window_range(
-      order, chunk, groups, start, plan.order, endpoint, side, stream, mr);
-    auto const batch =
-      cudf::gather(states, map->view(), cudf::out_of_bounds_policy::NULLIFY, stream, mr);
-    auto const view = batch->view();
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      auto const source = view.column(i);
-      auto target       = columns[i]->mutable_view();
-      cudf::copy_range_in_place(source, target, 0, end - start, start, stream, mr);
-      null_counts[i] += source.null_count();
+  {
+    auto scan = [&] {
+      auto const values = detail::prepare_window_values(plan, active, stream, mr);
+      return scan_window_request_states(plan, active, values, requests, side, stream, mr);
+    }();
+    std::vector<cudf::column_view> scan_columns;
+    for (auto const r : requests) {
+      if (!scan[r]) {
+        // A NaN flag scan can be omitted when the argument contains no NaNs.
+        cudf::numeric_scalar<bool> const no(false, true, stream, mr);
+        scan[r] = cudf::make_column_from_scalar(no, order.size(), stream, mr);
+      }
+      scan_columns.push_back(scan[r]->view());
+      columns.push_back(cudf::make_fixed_width_column(
+        scan[r]->type(), order.size(), cudf::mask_state::ALL_VALID, stream, mr));
     }
-    start = end;
+    cudf::table_view const states(scan_columns);
+    auto const groups = plan.group_columns.empty()
+                          ? window_group_spans{}
+                          : make_window_group_spans(active.select(plan.group_columns), stream, mr);
+    auto const budget = workspace.available_workspace(space, stream);
+    auto const batch_rows = fit_window_lookup_chunk(budget, order.size(), [&](std::size_t rows) {
+      return estimate_local_window_lookup(plan, requests, rows);
+    });
+    SIRIUS_LOG_TRACE("Window local RANGE rows {} lookup chunk rows {} available {}",
+                     order.size(),
+                     batch_rows,
+                     budget);
+    for (cudf::size_type start = 0; start < order.size();) {
+      nvtx_scoped_range lookup{"window_range_local_batch"};
+      auto const end   = start + std::min(batch_rows, order.size() - start);
+      auto const chunk = cudf::slice(order, {start, end}, stream).front();
+      // The lookup emits order.size() on a miss, which NULLIFY cannot treat as a negative gather.
+      auto const map = resolve_shifted_window_range(
+        order, chunk, groups, start, plan.order, endpoint, side, stream, mr);
+      auto const batch =
+        cudf::gather(states, map->view(), cudf::out_of_bounds_policy::NULLIFY, stream, mr);
+      auto const view = batch->view();
+      for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto const source = view.column(i);
+        auto target       = columns[i]->mutable_view();
+        cudf::copy_range_in_place(source, target, 0, end - start, start, stream, mr);
+        null_counts[i] += source.null_count();
+      }
+      start = end;
+    }
   }
   for (std::size_t i = 0; i < requests.size(); ++i) {
     columns[i]->set_null_count(null_counts[i]);

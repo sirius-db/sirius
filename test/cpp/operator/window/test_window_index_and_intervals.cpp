@@ -498,8 +498,15 @@ TEST_CASE("Uncut displaced RANGE agrees with mathematical membership",
   auto const side   = prefix ? window_endpoint_side::prefix : window_endpoint_side::suffix;
   using kind        = framed_window_plan::range_endpoint::kind;
   framed_window_plan::range_endpoint const finite{kind::offset, preceding == prefix ? -10 : 10};
-  auto const local_result = evaluate_local_window_range(
-    plan, table->view(), plan.frames.front().requests, finite, side, 3, stream, mr);
+  auto const local_result = evaluate_local_window_range(plan,
+                                                        table->view(),
+                                                        plan.frames.front().requests,
+                                                        finite,
+                                                        side,
+                                                        sirius::pipeline::gpu_task_workspace{},
+                                                        space,
+                                                        stream,
+                                                        mr);
   auto const local_outputs =
     sirius::op::detail::make_window_outputs(plan, local_result->release(), stream, mr);
   for (std::size_t row = 0; row < keys.size(); ++row) {
@@ -1824,7 +1831,20 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
   using sirius::test::operator_utils::copy_column_to_host;
   std::size_t checked = 0;
   while (auto input = window.get_next_task_input_data()) {
-    auto output        = execute(window, *input, false);
+    input->prepare_for_processing(&space, stream);
+    auto& window_workspace = dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*input);
+    REQUIRE(window_workspace.estimated_workspace_bytes());
+    auto const bytes = *window_workspace.estimated_workspace_bytes();
+    auto* allocator  = space.get_memory_resource_of<tier::GPU>();
+    auto arena       = space.make_reservation(bytes);
+    REQUIRE(arena);
+    auto attachment = allocator->override_reservation(
+      stream,
+      std::move(arena),
+      std::make_unique<cucascade::memory::fail_reservation_limit_policy>());
+    window_workspace.set_workspace_reservation(bytes);
+    auto output = window.execute(*input, stream);
+    CHECK(allocator->get_peak_allocated_bytes(stream) <= bytes);
     auto const batches = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
     auto const table   = sirius::get_cudf_table_view(batches.front());
     auto const ids     = copy_column_to_host<std::int32_t>(table.column(2), stream);
