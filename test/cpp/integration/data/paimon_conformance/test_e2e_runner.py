@@ -121,6 +121,15 @@ class E2ERunnerTests(unittest.TestCase):
             hashlib.sha256((self.attempt / "tests.xml").read_bytes()).hexdigest(),
         )
 
+    def test_captured_output_belongs_to_overall_result(self):
+        xml = XML.replace(
+            'success="true" skips="0"/>',
+            'success="true" skips="0"><StdOut>message</StdOut>'
+            "<StdErr>diagnostic</StdErr></OverallResult>",
+            1,
+        )
+        self.assertEqual(self.invoke(xml)["state"], "PASS")
+
     def test_signed_cpu_always_discovers_and_never_credits_gpu(self):
         name = "Signed Paimon CPU scan delegates the bound snapshot"
         found = (
@@ -222,7 +231,29 @@ class E2ERunnerTests(unittest.TestCase):
             (discovery, execution, 0, None),
             ("<MatchingTests/>", execution, 1, "discovery"),
             (
+                discovery.replace("</TestCase>", "<TestCase/></TestCase>"),
+                execution,
+                1,
+                "discovery",
+            ),
+            (
                 discovery.replace("</TestCase>", "<Name>wrong</Name></TestCase>"),
+                execution,
+                1,
+                "discovery",
+            ),
+            (
+                discovery.replace(
+                    "</MatchingTests>", "<Name>extra</Name></MatchingTests>"
+                ),
+                execution,
+                1,
+                "discovery",
+            ),
+            (
+                discovery.replace(
+                    "</TestCase>", '<OverallResult success="false"/></TestCase>'
+                ),
                 execution,
                 1,
                 "discovery",
@@ -620,6 +651,33 @@ class E2ERunnerTests(unittest.TestCase):
             XML.replace('successes="2"', 'successes="0"'),
             XML.replace('expectedFailures="0"', 'expectedFailures="1"'),
             XML.replace('successes="8"', 'successes="0"'),
+            XML.replace('successes="8"', 'successes="1"'),
+            XML.replace('successes="8"', 'successes="+8"'),
+            XML.replace(
+                "</TestCase>",
+                '<TestCase name="extra"><OverallResult success="false" skips="0"/>'
+                "</TestCase></TestCase>",
+                1,
+            ),
+            XML.replace(
+                "</TestCase>",
+                '<Section><OverallResult success="false" skips="0"/></Section></TestCase>',
+                1,
+            ),
+            XML.replace(
+                "</TestCase>",
+                '<OverallResultsCases failures="1"/></TestCase>',
+                1,
+            ),
+            XML.replace("</TestCase>", "<Section/></TestCase>", 1),
+            XML.replace('successes="8"', 'successes="2"').replace(
+                "</TestCase>", '<Expression success="true"/>' * 3 + "</TestCase>", 1
+            ),
+            XML.replace(
+                'success="true" skips="0"/>',
+                'success="true" skips="0"><StdOut><Failure/></StdOut></OverallResult>',
+                1,
+            ),
             XML.replace('failures="0"', 'failures="1"'),
         ]
         for index, xml in enumerate(bad):

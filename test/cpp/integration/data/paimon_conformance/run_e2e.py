@@ -333,12 +333,31 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
     return evidence
 
 
+def check_xml_structure(root, allowed, phase):
+    # A descendant ignored by findall() must not hide a failed or extra case.
+    for parent in root.iter():
+        for child in parent:
+            if child.tag not in allowed.get(parent.tag, ()):
+                raise ValueError(
+                    f"Unexpected {child.tag} under {parent.tag} in E2E {phase}"
+                )
+
+
 def verify_discovery(raw, expected):
     root = ET.fromstring(raw)
+    check_xml_structure(
+        root,
+        {
+            "MatchingTests": {"TestCase"},
+            "TestCase": {"Name", "ClassName", "Tags", "SourceInfo"},
+            "SourceInfo": {"File", "Line"},
+        },
+        "discovery",
+    )
     names = []
     for case in root.findall("TestCase"):
         fields = case.findall("Name")
-        if len(fields) != 1 or len(fields[0]) or not fields[0].text:
+        if len(fields) != 1 or not fields[0].text:
             raise ValueError("Expected one case name in E2E discovery")
         names.append(fields[0].text)
     if (
@@ -354,6 +373,17 @@ def verify_xml(raw, expected=CASES):
     root = ET.fromstring(raw)
     if root.tag != "Catch2TestRun" or root.get("xml-format-version") != "3":
         raise ValueError("Expected Catch2 XML format 3")
+    # These fixed cases have no sections. Without --success, the XML
+    # reporter omits passing expressions, so any expression is unexpected.
+    check_xml_structure(
+        root,
+        {
+            "Catch2TestRun": {"TestCase", "OverallResults", "OverallResultsCases"},
+            "TestCase": {"OverallResult"},
+            "OverallResult": {"StdOut", "StdErr"},
+        },
+        "execution",
+    )
     cases = root.findall("TestCase")
     names = [case.get("name") for case in cases]
     if len(names) != len(expected) or set(names) != expected:
@@ -362,35 +392,24 @@ def verify_xml(raw, expected=CASES):
         results = case.findall("OverallResult")
         if len(results) != 1 or results[0].attrib != {"success": "true", "skips": "0"}:
             raise ValueError("E2E case failed, skipped or lacks a complete result")
-    for tag in ("Exception", "FatalErrorCondition", "Failure", "Skip"):
-        if root.findall(".//" + tag):
-            raise ValueError(f"Unexpected {tag} in E2E report")
-    for expression in root.findall(".//Expression"):
-        if expression.get("success") != "true":
-            raise ValueError("Unsuccessful assertion in E2E report")
-    for result in root.findall(".//OverallResults"):
-        if result.get("failures") != "0" or result.get("expectedFailures") != "0":
-            raise ValueError("Failed or expected-failure assertions in E2E report")
-        if result.get("skipped", "false") != "false" or result.get("skips", "0") != "0":
-            raise ValueError("Skipped assertions in E2E report")
-    for tag, expected_successes in (
-        ("OverallResults", None),
-        ("OverallResultsCases", len(expected)),
-    ):
+    # --warn NoAssertions requires at least one assertion per passing case.
+    for tag in ("OverallResults", "OverallResultsCases"):
         results = root.findall(tag)
         if len(results) != 1:
             raise ValueError(f"Missing or duplicate {tag} aggregate")
         value = results[0]
-        if any(
+        if value.get("skipped", "false") != "false" or any(
             value.get(field) != "0"
             for field in ("failures", "expectedFailures", "skips")
         ):
             raise ValueError(f"Unsuccessful {tag} aggregate")
-        successes = int(value.attrib["successes"])
-        if successes <= 0 or (
-            expected_successes is not None and successes != expected_successes
-        ):
-            raise ValueError(f"Empty or inconsistent {tag} aggregate")
+        count = value.get("successes", "")
+        if not re.fullmatch(r"[1-9][0-9]*", count):
+            raise ValueError(f"Invalid {tag} count")
+        if tag == "OverallResultsCases" and int(count) != len(cases):
+            raise ValueError("Inconsistent E2E case count")
+        if tag == "OverallResults" and int(count) < len(cases):
+            raise ValueError("Fewer assertions than E2E cases")
     return names
 
 
