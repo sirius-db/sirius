@@ -572,7 +572,8 @@ void wrap_join_child(sirius::op::sirius_physical_operator& join_op,
         est_card,
         /*key_source=*/join_op_ptr,
         is_build,
-        compressed_materialization_observer);
+        compressed_materialization_observer,
+        op_params.enable_partition_coalesce);
       if (!child_physical.empty()) {
         partition->set_physical_types(child_physical);
         concat->set_physical_types(std::move(child_physical));

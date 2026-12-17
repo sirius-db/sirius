@@ -17,6 +17,7 @@
 #pragma once
 
 #include "duckdb/execution/physical_operator.hpp"
+#include "op/partition/partition_execution_mode.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -24,6 +25,9 @@
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "op/sirius_physical_top_n.hpp"
 #include "sirius_config.hpp"
+
+#include <atomic>
+#include <cstdint>
 
 namespace duckdb {
 class SiriusContext;
@@ -59,7 +63,8 @@ class sirius_physical_partition : public sirius_physical_operator {
     std::size_t estimated_cardinality,
     sirius_physical_operator* key_source,
     bool is_build                                              = false,
-    duckdb::SiriusContext* compressed_materialization_observer = nullptr);
+    duckdb::SiriusContext* compressed_materialization_observer = nullptr,
+    bool enable_coalesce                                       = false);
 
   std::string get_name() const override;
 
@@ -125,7 +130,70 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const op::input_stats& stats) const override;
 
+  /// Frozen execution mode. REGULAR before layout resolution, and permanently REGULAR on paths
+  /// that bypass the freeze (empty-sizing-side shortcut, no-sibling branch). Takes `lock`.
+  [[nodiscard]] partition_execution_mode get_execution_mode() const;
+
+  /// Current input-group byte limit for coalesce claims; 0 when REGULAR. Starts at the following
+  /// CONCAT's get_concat_batch_bytes() and only shrinks (OOM halving, floor = 1 byte so a single
+  /// batch is always claimable).
+  [[nodiscard]] uint64_t get_coalesce_group_limit_bytes() const noexcept;
+
+  /// Monotonic counters (relaxed atomics; always maintained, REGULAR included).
+  struct partition_coalesce_stats {
+    uint64_t tasks;           ///< execute() calls
+    uint64_t input_batches;   ///< original input batches consumed
+    uint64_t output_batches;  ///< batches returned by execute()
+    uint64_t oom_shrinks;     ///< group-limit halvings after rmm::out_of_memory
+  };
+  [[nodiscard]] partition_coalesce_stats get_coalesce_stats() const noexcept;
+
+  /// TEST ONLY: set the resolved layout as if the sibling handshake ran, then freeze the mode via
+  /// the production freeze_execution_mode_locked(). Throws duckdb::InternalException if called
+  /// after the first claim.
+  void resolve_layout_for_testing(int num_partitions, bool broadcast);
+
+  /// TEST ONLY: the next `count` COALESCE execute() calls throw rmm::out_of_memory from inside
+  /// the guarded partition call (exercises the OOM shrink path deterministically).
+  void inject_coalesce_oom_for_testing(uint32_t count) noexcept;
+
+  /// TEST ONLY: override the per-group row bound (default std::numeric_limits<cudf::size_type>
+  /// ::max()) so the row limit can be exercised with small batches.
+  void set_coalesce_row_limit_for_testing(uint64_t rows);
+
+ protected:
+  void on_finalize_operator() override;
+
  private:
+  /// Requires `lock` (and, in production, the sibling's lock). Builds the selector input from own
+  /// state and the following CONCATs (partition → concat lock order), stores the frozen mode and,
+  /// for COALESCE, the target/limit, and enables sized-batch forwarding on each following CONCAT.
+  void freeze_execution_mode_locked();
+
+  /// Requires `lock`. Grouped claim from the default port's repo in repo order: the first batch
+  /// fixes the memory space (tier + device); a batch >= target is claimed alone; otherwise
+  /// same-space batches are added while Σ bytes <= limit and Σ rows <= row limit; other-space
+  /// batches are skipped; nullptr pops are tolerated. Returns nullptr when nothing is claimable.
+  /// The group is planned before anything is popped. While the probe side streams (non-FULL port,
+  /// source pipeline running) only a complete group is claimed (a sized batch, a same-space
+  /// overflow, or Σ bytes >= limit), matching the READY hint; otherwise nullptr, so the task
+  /// creator's drain loop stops instead of flushing undersized tails.
+  std::unique_ptr<operator_data> claim_coalesce_group_locked();
+
+  /// Requires `lock`. Probe-side READY condition (a)/(b) for COALESCE: a sized batch is present,
+  /// or one memory space holds at least the group limit.
+  [[nodiscard]] bool coalesce_group_ready_locked() const;
+
+  /// COALESCE execute: 1..k inputs → exactly n outputs (index = partition id).
+  std::unique_ptr<operator_data> execute_coalesce(const pipelineable_operator_data& input,
+                                                  rmm::cuda_stream_view stream);
+
+  /// Narrow-passthrough observer contribution for ONE original input.
+  void record_narrow_carrier_columns(const cucascade::read_only_data_batch& input);
+
+  /// Halve the group limit (CAS loop, floor 1) and count the shrink.
+  void shrink_coalesce_group_limit() noexcept;
+
   void get_partition_keys_and_type(sirius_physical_operator* op, bool is_build = false);
 
   /// Sum the bytes of all batches waiting on this partition's input port. Fed to the downstream
@@ -161,6 +229,23 @@ class sirius_physical_partition : public sirius_physical_operator {
   /// Non-owning observer for the narrow-passthrough counter. The registered-state shared_ptr owns
   /// the context for at least as long as the query plan; unit-test operators may leave it null.
   duckdb::SiriusContext* _compressed_materialization_observer = nullptr;
+
+  /// operator_params::enable_partition_coalesce, captured at construction.
+  bool _coalesce_enabled{false};
+  /// Written once under `lock` at layout resolution; read unlocked afterwards (same discipline as
+  /// _num_partitions).
+  partition_execution_mode _execution_mode{partition_execution_mode::REGULAR};
+  /// Set under `lock` by the first claim; resolve_layout_for_testing refuses to run after it.
+  bool _first_claim_done{false};
+  /// Minimum get_concat_batch_bytes() of the following CONCATs (COALESCE only).
+  uint64_t _coalesce_target_bytes{0};
+  std::atomic<uint64_t> _coalesce_group_limit_bytes{0};
+  uint64_t _coalesce_row_limit;
+  std::atomic<uint32_t> _injected_oom_count{0};
+  std::atomic<uint64_t> _stat_tasks{0};
+  std::atomic<uint64_t> _stat_input_batches{0};
+  std::atomic<uint64_t> _stat_output_batches{0};
+  std::atomic<uint64_t> _stat_oom_shrinks{0};
 };
 
 }  // namespace op
