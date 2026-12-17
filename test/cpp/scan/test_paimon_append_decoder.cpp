@@ -95,6 +95,29 @@ std::vector<T> download(void const* ptr, std::size_t count)
   return values;
 }
 
+void check_output(decoded_group const& batch, append_split const& split, std::size_t first)
+{
+  auto const& input = batch.source();
+  auto view         = batch.view();
+  auto v            = download<int64_t>(view.column(0).head(), view.num_rows());
+  auto k            = download<int64_t>(view.column(1).head(), view.num_rows());
+  REQUIRE(view.column(0).nullable());
+  auto mask = download<cudf::bitmask_type>(view.column(0).null_mask(), (view.num_rows() + 31) / 32);
+  int64_t pos = 0;
+  for (std::size_t j = 0; j < input.charge.files; ++j) {
+    auto const& file = split.files.at(first + j);
+    REQUIRE(input.positions.domain()->files.at(j).identity == file.path);
+    for (int64_t i = 0; i < file.row_count; ++i, ++pos) {
+      bool valid = (mask.at(pos / 32) >> (pos % 32)) & 1;
+      if (input.positions.resolve(pos) != std::pair{j, i} || k.at(pos) != i % 13 ||
+          valid != (i % 5 != 0) ||
+          (valid && v.at(pos) != (i % 17 - 7 + static_cast<int64_t>(first + j)) * 100))
+        FAIL("Incorrect Paimon value or position at file " << first + j << " row " << i);
+    }
+  }
+  REQUIRE(pos == view.num_rows());
+}
+
 TEST_CASE("Paimon append projects the requested order and retains file ordinals through decode",
           "[scan][paimon_append]")
 {
@@ -111,25 +134,7 @@ TEST_CASE("Paimon append projects the requested order and retains file ordinals 
     REQUIRE(input.first_file == first);
     REQUIRE(input.split->split_index == 8);
     REQUIRE(input.positions.domain()->file_runs.size() == (first == 0 ? 6 : 2));
-    auto view = batch->view();
-    auto v    = download<int64_t>(view.column(0).head(), view.num_rows());
-    auto k    = download<int64_t>(view.column(1).head(), view.num_rows());
-    REQUIRE(view.column(0).nullable());
-    auto mask =
-      download<cudf::bitmask_type>(view.column(0).null_mask(), (view.num_rows() + 31) / 32);
-    int64_t pos = 0;
-    for (std::size_t j = 0; j < input.charge.files; ++j) {
-      auto const& file = f.split->files.at(first + j);
-      REQUIRE(input.positions.domain()->files.at(j).identity == file.path);
-      for (int64_t i = 0; i < file.row_count; ++i, ++pos) {
-        bool valid = (mask.at(pos / 32) >> (pos % 32)) & 1;
-        if (input.positions.resolve(pos) != std::pair{j, i} || k.at(pos) != i % 13 ||
-            valid != (i % 5 != 0) ||
-            (valid && v.at(pos) != (i % 17 - 7 + static_cast<int64_t>(first + j)) * 100))
-          FAIL("Incorrect Paimon value or position at file " << first + j << " row " << i);
-      }
-    }
-    REQUIRE(pos == view.num_rows());
+    check_output(*batch, *f.split, first);
     first += input.charge.files;
     batch.reset();
     REQUIRE(f.lease.expired());
@@ -248,6 +253,7 @@ TEST_CASE("Paimon append releases file handles with a shared uring cache",
     .set_gpu_usage_limit(2ULL << 30)
     .set_reservation_fraction_per_gpu(0.75)
     .set_per_numa_region_capacity(256ULL << 20)
+    .set_host_pool_features(1ULL << 20, 16, 1)
     .use_gpu_id_as_host_id()
     .set_reservation_fraction_per_numa_region(1.0);
   cucascade::memory::memory_reservation_manager memory(builder.build());
@@ -292,7 +298,7 @@ TEST_CASE("Paimon append waits for the previous output and reopens after a later
     return decode(f.open(first, ctx), stream, cudf::get_current_device_resource_ref(), {});
   };
   auto output = read(0);
-  REQUIRE(output->view().num_rows() == 5000);
+  check_output(*output, *f.split, 0);
   try {
     read(1);
     FAIL("Second group bypassed the single live grant");
@@ -313,7 +319,8 @@ TEST_CASE("Paimon append waits for the previous output and reopens after a later
   for (size_t i = 0; i < f.split->files.size(); ++i) {
     auto reopened = read(i);
     REQUIRE(reopened->source().first_file == i);
-    REQUIRE(reopened->view().num_rows() == f.split->files[i].row_count);
+    REQUIRE(reopened->source().charge.files == 1);
+    check_output(*reopened, *f.split, i);
   }
   REQUIRE(f.lease.expired());
 }
