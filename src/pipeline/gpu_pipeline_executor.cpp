@@ -28,6 +28,7 @@
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/task_request.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
+#include "telemetry/sim_trace.hpp"
 #include "telemetry/telemetry_context.hpp"
 
 #include <rmm/cuda_device.hpp>
@@ -401,6 +402,8 @@ void gpu_pipeline_executor::process_task(
     auto* pipeline        = gpu_task->get_pipeline();
     auto exc_stream       = _stream_pool.acquire_stream(
       cucascade::memory::exclusive_stream_pool::stream_acquire_policy::GROW);
+    auto const sim_task_id = gpu_task->get_task_id();
+    SIM_MARK_STREAM_ACQUIRE_FOR(exc_stream.get().get(), sim_task_id);
     // Resolved once at the top of this function: every report below belongs to THIS task's query,
     // so a failure or completion can never land on another in-flight query's promise. The
     // shared_ptr also keeps the handler alive past the owning sirius_engine, which is destroyed
@@ -423,7 +426,9 @@ void gpu_pipeline_executor::process_task(
        exc_stream = std::move(exc_stream),
        consumers  = std::move(output_consumers),
        completion = std::move(completion),
-       pipeline]() mutable {
+       pipeline,
+       sim_task_id]() mutable {
+        SIM_MARK_STREAM_RELEASE_AT_SCOPE_EXIT(exc_stream.get().get(), sim_task_id);
         // The enclosing leased callable retains all captures through this error boundary.
         try {
           try {

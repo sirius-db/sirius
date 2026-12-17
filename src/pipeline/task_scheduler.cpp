@@ -30,6 +30,7 @@
 #include "pipeline/task_submission.hpp"
 #include "planner/query.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
+#include "telemetry/sim_trace.hpp"
 #include "telemetry/telemetry_context.hpp"
 #include "transparent/replay_admission.hpp"
 
@@ -157,6 +158,9 @@ void task_scheduler::schedule(std::unique_ptr<sirius::parallel::itask> input)
     // Read before the move: reporting a drop needs the query, and `task` is gone after push().
     const auto pushed_query =
       task ? sirius::make_query_id(index_keys_for(*task).query_id) : sirius::make_query_id(0);
+    if (auto* gpu_task = dynamic_cast<gpu_pipeline_task*>(task.get())) {
+      SIM_MARK_TASK_READY(gpu_task->get_task_id(), gpu_task->get_pipeline_id());
+    }
     if (!_task_queue.try_push(task)) {
       if (auto* gpu_task = dynamic_cast<gpu_pipeline_task*>(task.get())) {
         if (auto handler = gpu_task->get_completion_handler()) {
