@@ -691,6 +691,23 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     p.env.limits.max_block_decompressed_bytes = 1024;
     REQUIRE(p.run()->snapshot_id == 2);
   }
+  SECTION("a renamed list still consumes the list allowance")
+  {
+    auto snapshot = copy / "snapshot/snapshot-2";
+    std::ifstream input(snapshot);
+    std::string data{std::istreambuf_iterator<char>(input), {}};
+    auto name = list.filename().string();
+    auto pos  = data.find(name);
+    REQUIRE(pos != std::string::npos);
+    data.replace(pos, name.size(), "manifest-renamed");
+    std::ofstream(snapshot) << data;
+    fs::rename(list, list.parent_path() / "manifest-renamed");
+    REQUIRE(p.run()->snapshot_id == 2);
+    p.env.limits.max_manifest_list_rows = 1;
+    refuses(paimon_refusal::limit, [&] { p.run(); });
+    CHECK(p.retained.expired());
+    p.env.limits.max_manifest_list_rows = 2;
+  }
   SECTION("first list cannot decode and the second exceeds the byte limit")
   {
     std::ifstream in(list, std::ios::binary);
