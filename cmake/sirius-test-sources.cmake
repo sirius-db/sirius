@@ -529,7 +529,8 @@ set(TEST_SOURCES
 # cmake-format: on
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK)
-  list(APPEND TEST_SOURCES test/cpp/integration/test_paimon_e2e.cpp)
+  list(APPEND TEST_SOURCES test/cpp/integration/test_paimon_e2e.cpp
+       test/cpp/scan/test_paimon_sdk_oracle.cpp)
 endif()
 
 # Orphaned test files (present in the tree but missing from TEST_SOURCES) are

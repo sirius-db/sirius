@@ -19,6 +19,19 @@ set_target_properties(
 
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
+# Stock SDK tests can run independently of the native planner.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK
+   AND NOT TARGET Paimon::paimon_shared)
+  find_package(Paimon CONFIG REQUIRED)
+  target_link_libraries(sirius_unittest Paimon::paimon_shared)
+  target_compile_definitions(
+    sirius_unittest
+    PRIVATE
+      SIRIUS_PAIMON_LOCAL_MODULE="$<TARGET_FILE:Paimon::paimon_local_file_system_shared>"
+      SIRIUS_PAIMON_AVRO_MODULE="$<TARGET_FILE:Paimon::paimon_avro_file_format_shared>"
+      SIRIUS_PAIMON_PARQUET_MODULE="$<TARGET_FILE:Paimon::paimon_parquet_file_format_shared>"
+  )
+endif()
 # Export DuckDB's host API for third-party extensions such as Iceberg.
 set_target_properties(sirius_unittest PROPERTIES ENABLE_EXPORTS ON)
 # Load Sirius in a DuckDB-only host to avoid a second embedded engine copy.
