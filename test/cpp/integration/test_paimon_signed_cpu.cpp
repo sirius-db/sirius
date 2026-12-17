@@ -11,28 +11,35 @@ TEST_CASE("Signed Paimon CPU scan delegates the bound snapshot",
   duckdb::DuckDB db(nullptr);
   duckdb::Connection connection(db);
   load_signed_paimon(connection, extension);
-  auto const sql = "SELECT id, amount FROM paimon_scan(" +
-                   duckdb::Value(table.string()).ToSQLString() + ", snapshot_from_id=2)";
-  bool delegated = false;
-  decltype(connection.Query(sql)) result;
-  {
-    cpu_binding_witness witness(
-      connection,
-      table,
-      extension,
-      delegated,
-      [&](duckdb::ClientContext& context, duckdb::PhysicalTableScan const&) {
-        REQUIRE(context.GetCurrentQuery() == sql);
-      });
-    result = connection.Query(sql);
-  }
-  REQUIRE(result);
-  if (result->HasError()) FAIL(result->GetError());
-  REQUIRE(delegated);
-  REQUIRE(read_append_rows(*result) == expected_append_rows(2));
-  auto live = connection.Query("SELECT 42::BIGINT");
-  REQUIRE(live);
-  REQUIRE_FALSE(live->HasError());
-  REQUIRE(live->RowCount() == 1);
-  REQUIRE(live->Collection().GetValue(0, 0).GetValue<int64_t>() == 42);
+  auto const prefix =
+    "SELECT id, amount FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString();
+  auto check_snapshot = [&](std::string const& sql, int64_t snapshot) {
+    bool delegated = false;
+    decltype(connection.Query(sql)) result;
+    {
+      cpu_binding_witness witness(
+        connection,
+        table,
+        extension,
+        snapshot,
+        delegated,
+        [&](duckdb::ClientContext& context, duckdb::PhysicalTableScan const&) {
+          REQUIRE(context.GetCurrentQuery() == sql);
+        });
+      result = connection.Query(sql);
+    }
+    REQUIRE(result);
+    if (result->HasError()) FAIL(result->GetError());
+    REQUIRE(delegated);
+    REQUIRE(read_append_rows(*result) == expected_append_rows(snapshot));
+  };
+
+  check_snapshot(prefix + ", snapshot_from_id=1)", 1);
+  auto missing = connection.Query(prefix + ", snapshot_from_id=999)");
+  REQUIRE(missing);
+  REQUIRE(missing->HasError());
+  REQUIRE(missing->GetError().find("Paimon requested snapshot does not exist: 999") !=
+          std::string::npos);
+  // Resolve latest on the same connection after the binder error.
+  check_snapshot(prefix + ")", 2);
 }

@@ -102,7 +102,8 @@ void load_signed_paimon(duckdb::Connection& connection, fs::path const& extensio
 void check_append_binding(duckdb::BindInfo const& metadata,
                           duckdb::PhysicalTableScan const& scan,
                           duckdb::vector<duckdb::ColumnIndex> const& reads,
-                          std::string const& path)
+                          std::string const& path,
+                          int64_t snapshot)
 {
   using namespace paimon_q;
   auto option = [&](char const* key, duckdb::LogicalType const& type) -> duckdb::Value const& {
@@ -114,7 +115,7 @@ void check_append_binding(duckdb::BindInfo const& metadata,
       option("paimon.version", duckdb::LogicalType::INTEGER).GetValue<int32_t>() != 1 ||
       option("paimon.path", duckdb::LogicalType::VARCHAR).GetValue<std::string>() != path ||
       option("paimon.branch", duckdb::LogicalType::VARCHAR).GetValue<std::string>() != "main" ||
-      option("paimon.snapshot_id", duckdb::LogicalType::BIGINT).GetValue<int64_t>() != 2 ||
+      option("paimon.snapshot_id", duckdb::LogicalType::BIGINT).GetValue<int64_t>() != snapshot ||
       option("paimon.schema_id", duckdb::LogicalType::BIGINT).GetValue<int64_t>() != 0)
     throw std::runtime_error("Unexpected bound Paimon snapshot");
   auto json = option("paimon.schema_json", duckdb::LogicalType::VARCHAR).GetValue<std::string>();
@@ -156,14 +157,14 @@ class cpu_binding_witness {
     duckdb::Connection& connection,
     fs::path const& table,
     fs::path const& extension,
+    int64_t snapshot,
     bool& delegated,
     std::function<void(duckdb::ClientContext&, duckdb::PhysicalTableScan const&)> check_scan)
     : config_(duckdb::ClientConfig::GetConfig(*connection.context))
   {
     REQUIRE_FALSE(config_.get_result_collector);
-    config_.get_result_collector = [&connection, &table, &extension, &delegated, check_scan](
-                                     duckdb::ClientContext& context,
-                                     duckdb::PreparedStatementData& data) {
+    config_.get_result_collector = [&, snapshot, check_scan](duckdb::ClientContext& context,
+                                                             duckdb::PreparedStatementData& data) {
       REQUIRE(&context == connection.context.get());
       REQUIRE_FALSE(delegated);
       REQUIRE(data.physical_plan);
@@ -187,12 +188,13 @@ class cpu_binding_witness {
           from_extension(scan.function.get_bind_info);
           duckdb::TableFunctionGetBindInfoInput input(context, scan.bind_data.get());
           auto metadata = scan.function.get_bind_info(input);
-          check_append_binding(metadata, scan, scan.column_ids, table.string());
+          check_append_binding(metadata, scan, scan.column_ids, table.string(), snapshot);
           // Swap only our copy. The live binding, returned rows and names stay unchanged.
           auto crossed = scan.column_ids;
           std::swap(crossed[0], crossed[1]);
-          REQUIRE_THROWS_WITH(check_append_binding(metadata, scan, crossed, table.string()),
-                              "Wrong Paimon read column");
+          REQUIRE_THROWS_WITH(
+            check_append_binding(metadata, scan, crossed, table.string(), snapshot),
+            "Wrong Paimon read column");
         }
         for (auto const& child : op.GetChildren())
           self(self, child.get());

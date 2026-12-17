@@ -138,8 +138,9 @@ the selected warehouse. Update that digest only after reviewing a regenerated
 corpus. The test loads by name with signature verification on,
 checks the physical scan and callback module, and verifies that the result
 collector uses the original plan. Swapping the observed read columns must fail
-even with unchanged names and rows. Snapshot 2 must yield the four expected
-typed rows, then the same connection must answer a second query. This CPU
+even with unchanged names and rows. Snapshot 1 must yield three typed rows, including a duplicate and a NULL.
+After the binder rejects missing snapshot 999, the same connection must resolve
+the latest snapshot to 2 and return all four expected rows. This CPU
 control runs without the native SDK or a GPU. The launcher leaves the Sirius
 forced-CPU rejection, GPU reference, historical GPU case and direct decode
 `NOT RUN`. Requesting either GPU group against this host fails.

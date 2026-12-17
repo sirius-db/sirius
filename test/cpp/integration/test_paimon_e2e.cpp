@@ -165,6 +165,7 @@ void qualify_append_snapshot(bool gpu,
             connection,
             table,
             extension,
+            snapshot,
             delegated,
             [&](duckdb::ClientContext& measured, duckdb::PhysicalTableScan const& scan) {
               REQUIRE(measured.GetCurrentQuery() == sql);
