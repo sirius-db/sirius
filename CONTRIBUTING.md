@@ -56,6 +56,12 @@ pixi run pre-commit run -a
 Tools enforced: `clang-format` (C++/CUDA), `black` (Python), `cmake-format`, `codespell`, and
 `rumdl` (Markdown links and anchors).
 
+Use relative Markdown links for source files and directories so `rumdl` can check the
+targets. For example, link to [the planner](src/planner/) and name the function in prose.
+The `no-doc-line-refs` hook scans raw Markdown for common source filenames followed by a
+colon and a line number, including in link labels and code blocks. To cite an exact line,
+use a GitHub commit permalink with the function name as the link label.
+
 Run clang-tidy independently from compilation with Pixi:
 
 ```bash
