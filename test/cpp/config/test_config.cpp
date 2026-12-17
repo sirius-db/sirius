@@ -15,15 +15,23 @@
  */
 
 #include "catch.hpp"
+#include "sirius_config.hpp"
+#include "sirius_context.hpp"
+#include "sirius_extension.hpp"
 #include "yaml_reader.hpp"
 
+#include <duckdb.hpp>
+#include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
 #include <chrono>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <variant>
 
 using namespace sirius;
@@ -555,4 +563,143 @@ TEST_CASE("yaml reader error messages include context", "[config_opt][errors]")
     std::string msg = e.what();
     REQUIRE(msg.find("test.section.value") != std::string::npos);
   }
+}
+
+// ================ enable_partition_coalesce ================= //
+
+namespace {
+
+/// Write @p text to a fresh per-process YAML file and load it into a sirius_config.
+sirius::operator_params load_operator_params_from_yaml(std::string const& tag,
+                                                       std::string const& text)
+{
+  auto const path = std::filesystem::temp_directory_path() /
+                    ("sirius_coalesce_" + tag + "_" + std::to_string(::getpid()) + ".yaml");
+  {
+    std::ofstream out(path);
+    out << text;
+    REQUIRE(out);
+  }
+  sirius::sirius_config cfg;
+  cfg.load_from_file(path);
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  return cfg.get_operator_params();
+}
+
+bool current_partition_coalesce_setting(duckdb::Connection& con)
+{
+  auto result = con.Query("SELECT current_setting('enable_partition_coalesce');");
+  REQUIRE_FALSE(result->HasError());
+  return duckdb::BooleanValue::Get(result->GetValue(0, 0));
+}
+
+}  // namespace
+
+TEST_CASE("operator_params enable_partition_coalesce defaults to false",
+          "[config_opt][partition_coalesce]")
+{
+  REQUIRE_FALSE(sirius::operator_params{}.enable_partition_coalesce);
+}
+
+TEST_CASE("yaml operator_params enable_partition_coalesce: true parses to true",
+          "[config_opt][partition_coalesce]")
+{
+  auto const params = load_operator_params_from_yaml("on",
+                                                     "sirius:\n"
+                                                     "  operator_params:\n"
+                                                     "    enable_partition_coalesce: true\n");
+  REQUIRE(params.enable_partition_coalesce);
+}
+
+TEST_CASE("yaml operator_params without enable_partition_coalesce keeps default false",
+          "[config_opt][partition_coalesce]")
+{
+  auto const params = load_operator_params_from_yaml("missing",
+                                                     "sirius:\n"
+                                                     "  operator_params:\n"
+                                                     "    enable_dynamic_zone_map_filter: true\n");
+  REQUIRE(params.enable_dynamic_zone_map_filter);
+  REQUIRE_FALSE(params.enable_partition_coalesce);
+}
+
+TEST_CASE("SET / RESET enable_partition_coalesce round-trips through operator_params",
+          "[config_opt][partition_coalesce]")
+{
+  duckdb::DuckDB db(nullptr);
+  try {
+    db.LoadStaticExtension<duckdb::SiriusExtension>();
+  } catch (std::exception const& e) {
+    auto const msg = std::string{e.what()};
+    if (msg.find("already exists") == std::string::npos &&
+        msg.find("already loaded") == std::string::npos) {
+      throw;
+    }
+  }
+  duckdb::Connection con(db);
+
+  // Register a fresh (uninitialized) SiriusContext so the SET callback has operator_params to
+  // write, independent of whether a SIRIUS_CONFIG_FILE was picked up at extension load.
+  con.context->registered_state->Remove("sirius_state");
+  auto sirius_ctx = duckdb::make_shared_ptr<duckdb::SiriusContext>();
+  con.context->registered_state->Insert("sirius_state", sirius_ctx);
+  auto& params = sirius_ctx->get_config().get_operator_params();
+
+  REQUIRE_FALSE(current_partition_coalesce_setting(con));
+  REQUIRE_FALSE(params.enable_partition_coalesce);
+
+  auto set_result = con.Query("SET enable_partition_coalesce = true;");
+  REQUIRE_FALSE(set_result->HasError());
+  REQUIRE(current_partition_coalesce_setting(con));
+  REQUIRE(params.enable_partition_coalesce);
+
+  auto reset_result = con.Query("RESET enable_partition_coalesce;");
+  REQUIRE_FALSE(reset_result->HasError());
+  REQUIRE_FALSE(current_partition_coalesce_setting(con));
+  REQUIRE_FALSE(params.enable_partition_coalesce);
+}
+
+TEST_CASE("yaml operator_params enable_partition_coalesce: false parses to false",
+          "[config_opt][partition_coalesce]")
+{
+  auto const params = load_operator_params_from_yaml("off",
+                                                     "sirius:\n"
+                                                     "  operator_params:\n"
+                                                     "    enable_partition_coalesce: false\n");
+  REQUIRE_FALSE(params.enable_partition_coalesce);
+}
+
+TEST_CASE("yaml operator_params enable_partition_coalesce rejects a non-boolean value",
+          "[config_opt][partition_coalesce]")
+{
+  REQUIRE_THROWS(load_operator_params_from_yaml("bad",
+                                                "sirius:\n"
+                                                "  operator_params:\n"
+                                                "    enable_partition_coalesce: maybe\n"));
+}
+
+TEST_CASE("SET enable_partition_coalesce without a SiriusContext is a harmless no-op",
+          "[config_opt][partition_coalesce]")
+{
+  duckdb::DuckDB db(nullptr);
+  try {
+    db.LoadStaticExtension<duckdb::SiriusExtension>();
+  } catch (std::exception const& e) {
+    auto const msg = std::string{e.what()};
+    if (msg.find("already exists") == std::string::npos &&
+        msg.find("already loaded") == std::string::npos) {
+      throw;
+    }
+  }
+  duckdb::Connection con(db);
+  con.context->registered_state->Remove("sirius_state");
+
+  auto set_result = con.Query("SET enable_partition_coalesce = true;");
+  REQUIRE_FALSE(set_result->HasError());
+  // DuckDB still records the setting even though there are no operator_params to update.
+  REQUIRE(current_partition_coalesce_setting(con));
+
+  auto reset_result = con.Query("RESET enable_partition_coalesce;");
+  REQUIRE_FALSE(reset_result->HasError());
+  REQUIRE_FALSE(current_partition_coalesce_setting(con));
 }

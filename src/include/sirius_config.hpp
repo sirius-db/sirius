@@ -128,6 +128,11 @@ struct operator_params {
   /// clustered-keyset joins whose narrow key range is runtime-determined.
   bool enable_dynamic_zone_map_filter = false;
 
+  /// A/B switch for runtime PARTITION_COALESCE selection on hash-routed PARTITION → CONCAT pairs.
+  /// Single-destination, broadcast/local, CONCAT ALL and standalone PARTITIONs always stay regular.
+  /// false (default) = today's path everywhere.
+  bool enable_partition_coalesce = false;
+
   /// Skip publishing a key's dynamic filters when the build covers at least this fraction of the
   /// key's domain (rows gate and zone-map range gate). Values >= 1.0 effectively disable the gate.
   double dynamic_filter_domain_coverage_threshold = 0.9;

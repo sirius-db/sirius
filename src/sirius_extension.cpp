@@ -2042,6 +2042,16 @@ static void SetEnableDynamicZoneMapFilter(ClientContext& context, SetScope scope
                    params->enable_dynamic_zone_map_filter);
 }
 
+static void SetEnablePartitionCoalesce(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params = get_operator_params(context);
+  if (!params) { return; }
+  auto slot                         = lock_operator_params_slot(context);
+  params->enable_partition_coalesce = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_PARTITION_COALESCE to {}",
+                   params->enable_partition_coalesce);
+}
+
 static void SetDynamicFilterDomainCoverageThreshold(ClientContext& context,
                                                     SetScope scope,
                                                     Value& parameter)
@@ -2354,6 +2364,15 @@ void SiriusExtension::InitialGPUConfigs(DBConfig& config, const sirius::operator
     LogicalType::BOOLEAN,
     Value::BOOLEAN(sirius::operator_params{}.enable_dynamic_zone_map_filter),
     SetEnableDynamicZoneMapFilter);
+
+  config.AddExtensionOption(
+    "enable_partition_coalesce",
+    "A/B switch: at partition-layout resolution, run hash-routed PARTITION -> CONCAT pairs as a "
+    "single PARTITION_COALESCE (single-destination, broadcast/local, CONCAT ALL and standalone "
+    "partitions always stay regular; off by default)",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(sirius::operator_params{}.enable_partition_coalesce),
+    SetEnablePartitionCoalesce);
 
   config.AddExtensionOption(
     "dynamic_filter_domain_coverage_threshold",
