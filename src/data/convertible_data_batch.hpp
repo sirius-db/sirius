@@ -23,6 +23,7 @@
 #include "data/sirius_converter_registry.hpp"
 #include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
+#include "telemetry/data_batch_events.hpp"
 
 #include <cuda/stream>
 
@@ -275,6 +276,7 @@ class convertible_data_batch : public convertible_data {
     // Made before the spill may free the batch's columns: every way out after that installs a
     // readable representation, this one when nothing else got installed.
     auto lost = std::make_unique<compression::lost_spill_representation>(space);
+    telemetry::batch_in_transit(mut.get_batch_id(), *data, reservation.get_memory_space());
     // Holding the batch exclusively, the spill may free its columns as they encode. So the
     // result is installed here: until then the batch may hold nothing that convert_to's
     // completion probe could read.
@@ -292,6 +294,7 @@ class convertible_data_batch : public convertible_data {
       } catch (std::exception const& e) {
         if (!release.released()) {
           SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
+          telemetry::batch_stationary(mut.get_batch_id(), *data);
           record_uncompressed_fallback(e, bytes, started);
           return false;
         }

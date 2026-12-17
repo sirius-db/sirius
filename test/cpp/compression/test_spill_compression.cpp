@@ -19,7 +19,9 @@
 // compression is off, does not pay, or fails.
 
 #include "operator/operator_test_utils.hpp"
+#include "sirius_config.hpp"
 #include "spill_io_test_context.hpp"
+#include "telemetry/telemetry_context.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
@@ -58,9 +60,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <regex>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1338,6 +1343,88 @@ struct reading_probe : cucascade::idata_batch_probe {
 };
 
 }  // namespace
+
+TEST_CASE("spill compression: quent records a compressed spill and its restore",
+          "[compression][spill][telemetry]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto const out_dir =
+    fs::temp_directory_path() / ("sirius_spill_quent_" + std::to_string(::getpid()));
+  fs::remove_all(out_dir);
+  sirius::telemetry_config config;
+  config.enable_quent     = true;
+  config.output_directory = out_dir.string();
+  config.engine_name      = "spill-test";
+  {
+    auto context = sirius::telemetry::telemetry_context::create(
+      sirius::telemetry::make_quent_context(config), config, env().mgr.get());
+    auto stream = utils::default_stream();
+    auto batch  = sirius::make_data_batch(compressible_table(),
+                                         *env().gpu,
+                                         stream,
+                                         sirius::telemetry::batch_telemetry_info{context.get()});
+    batch->to_mutable().get_data()->record_writer_event(stream);
+    auto const expected = digest(*batch);
+    move_to(batch, env().host);
+    REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+    move_to(batch, env().gpu);
+    CHECK(digest(*batch) == expected);
+
+    // Too few rows for a dictionary: the spill declines, and the batch spills uncompressed.
+    std::vector<std::string> names;
+    for (int i = 0; i < 256; ++i) {
+      names.push_back("name" + std::to_string(i));
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      utils::make_string_column(names, stream, utils::get_resource_ref(*env().gpu)));
+    auto declined = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                            *env().gpu,
+                                            stream,
+                                            sirius::telemetry::batch_telemetry_info{context.get()});
+    declined->to_mutable().get_data()->record_writer_event(stream);
+    move_to(declined, env().host);
+    REQUIRE(holds<cucascade::host_data_representation>(*declined));
+  }  // The context flushes the ndjson files.
+
+  // Each batch's states by sequence number, from lines like
+  // {"id":"…","timestamp":…,"data":{"Stationary":{"seq":1,…
+  std::map<std::string, std::map<int, std::string>> states;
+  std::regex const state(R"re(^\{"id":"([^"]+)".*"data":\{"(\w+)":\{"seq":(\d+))re");
+  for (auto const& entry : fs::recursive_directory_iterator(out_dir)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".ndjson" ||
+        entry.path().parent_path().filename() != "DataBatch") {
+      continue;
+    }
+    std::ifstream in(entry.path());
+    for (std::string line; std::getline(in, line);) {
+      if (std::smatch m; std::regex_search(line, m, state)) {
+        states[m[1].str()][std::stoi(m[3].str())] = m[2].str();
+      }
+    }
+  }
+  fs::remove_all(out_dir);
+  std::vector<std::vector<std::string>> sequences;
+  for (auto const& [id, by_seq] : states) {
+    auto& sequence = sequences.emplace_back();
+    for (auto const& [seq, name] : by_seq) {
+      sequence.push_back(name);
+    }
+  }
+  std::sort(sequences.begin(), sequences.end());
+  // Both spills, the compressed one and the one that declined, are in transit until the batch
+  // holds their result.
+  std::vector<std::string> const spilled_and_restored{"Constructed",
+                                                      "Stationary",
+                                                      "InTransit",
+                                                      "Stationary",
+                                                      "InTransit",
+                                                      "Stationary",
+                                                      "Destructed"};
+  CHECK(sequences ==
+        std::vector<std::vector<std::string>>{spilled_and_restored, spilled_and_restored});
+}
 
 TEST_CASE("spill compression: a released spill that fails leaves its probe a readable batch",
           "[compression][spill][io]")
