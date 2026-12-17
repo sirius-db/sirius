@@ -9,6 +9,7 @@
 
 #include <catch.hpp>
 
+#include <array>
 #include <limits>
 #include <optional>
 #include <system_error>
@@ -177,10 +178,12 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
     CHECK_FALSE(hooks.retained.has_value());
   }
   // Both exceptional cleanup and normal completion must retain unjoined reads.
+  using point = detail::read_checkpoint;
   for (auto stage :
-       {std::optional{detail::read_checkpoint::COPY}, std::optional<detail::read_checkpoint>{}}) {
+       std::array<std::optional<point>, 3>{point::COPY, point::PAYLOAD_GATHER, std::nullopt}) {
     detail::read_retirement_test_hooks hooks(stage, true);
-    CHECK_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
+    REQUIRE_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
+    CHECK(hooks.checkpoint_reached == stage.has_value());
     CHECK(hooks.retained.has_value());
   }
   {
