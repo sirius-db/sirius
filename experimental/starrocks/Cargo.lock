@@ -1905,6 +1905,7 @@ dependencies = [
  "prost-build",
  "protox 0.10.0",
  "quote",
+ "sha2",
  "sirius-ffi",
  "starrocks-plan-translator",
  "starrocks-thrift",
