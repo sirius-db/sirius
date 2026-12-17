@@ -1029,6 +1029,78 @@ TEST_CASE("accumulated all-NULL batches do not set the merged Bloom size",
   }
 }
 
+TEST_CASE("a key with only NULLs keeps every inserted key and bounds false positives",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // At a floor of 2^16 keys, worker 0's 400,000 keys (800,000 over 2 workers) take 2 MiB. Worker
+  // 1's 2000 NULL rows take the floor, 128 KiB: folding 400,000 keys onto it would pass most
+  // absent keys.
+  constexpr auto floor        = sirius::op::merged_bloom_min_keys;
+  constexpr std::uint64_t cap = std::uint64_t{64} << 20;
+  auto const even             = sequence(0, 2, 400'000);
+  auto const absent           = sequence(1'000'000, 1, 10'000);
+  auto const nulls            = [](int rows) {
+    auto columns = keys_table(0, 1, rows)->release();
+    null_rows(*columns[0], [](cudf::size_type) { return true; });
+    return std::make_unique<cudf::table>(std::move(columns));
+  };
+  // Each Bloom has 2 MiB, holds every key of `even` and passes at most 5 % of `absent`.
+  auto const check =
+    [&](std::initializer_list<sirius::op::sirius_dynamic_bloom_filter const*> blooms) {
+      for (auto const* bloom : blooms) {
+        REQUIRE(bloom != nullptr);
+        CHECK(bloom->storage_bytes() == 2 * MiB);
+        CHECK(members(*bloom, even) == even.size());
+        CHECK(members(*bloom, absent) <= absent.size() / 20);
+      }
+    };
+  workers c(2);
+  accumulating_join worker0(c.all[0].service, floor, cap);
+
+  SECTION("in two accumulated batches")
+  {
+    accumulating_join worker1(c.all[1].service, floor, cap);
+    on_every_worker(2, [&](worker_t r) {
+      if (r == 0) {
+        worker0.build({batch_of(even)});
+      } else {
+        worker1.build({gpu_batch(nulls(1000)), gpu_batch(nulls(1000))});
+      }
+    });
+    check({worker0.bloom(), worker1.bloom()});
+  }
+  SECTION("as one whole build")
+  {
+    whole_build_join worker1(c.all[1].service, floor, cap);
+    on_every_worker(2, [&](worker_t r) {
+      if (r == 0) {
+        worker0.build({batch_of(even)});
+      } else {
+        static_cast<void>(worker1.publish(nulls(2000)->view()));
+      }
+    });
+    check({worker0.bloom(), published_bloom(*worker1.channel)});
+  }
+  SECTION("on every worker")
+  {
+    // No worker sets the size: each keeps its own empty Bloom.
+    accumulating_join worker1(c.all[1].service, floor, cap);
+    on_every_worker(2, [&](worker_t r) {
+      if (r == 0) {
+        worker0.build({gpu_batch(nulls(400'000))});
+      } else {
+        worker1.build({gpu_batch(nulls(1000)), gpu_batch(nulls(1000))});
+      }
+    });
+    REQUIRE(worker0.bloom() != nullptr);
+    REQUIRE(worker1.bloom() != nullptr);
+    CHECK(worker0.bloom()->storage_bytes() == 2 * MiB);
+    CHECK(worker1.bloom()->storage_bytes() == 128 * KiB);
+    CHECK(members(*worker0.bloom(), absent) == 0);
+    CHECK(members(*worker1.bloom(), absent) == 0);
+  }
+}
+
 TEST_CASE("workers whose builds are all empty publish empty Blooms",
           "[exchange][collectives][dynamic_filter]")
 {
