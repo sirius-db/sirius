@@ -35,13 +35,14 @@ using namespace std::chrono_literals;
 
 namespace sirius::exec {
 struct bounded_thread_pool_test_access {
-  static bool all_parked(bounded_thread_pool& pool)
+  static int parked_count(bounded_thread_pool& pool)
   {
     std::lock_guard lock(pool.mu_);
+    int count = 0;
     for (auto const& worker : pool.workers_) {
-      if (!worker.waiting) { return false; }
+      if (worker.waiting) { ++count; }
     }
-    return true;
+    return count;
   }
 };
 }  // namespace sirius::exec
@@ -101,42 +102,46 @@ TEST_CASE("bounded_thread_pool reuses the last idle worker and wakes another for
           "[bounded_thread_pool]")
 {
   bounded_thread_pool pool(2, "test");
-  // wait_all() can return between releasing a slot and parking the worker.
-  auto wait_for_workers = [&] {
+  // A task can finish before its worker parks. Observe the idle list under the pool lock.
+  auto wait_for_parked = [&](int count) {
     auto const deadline = std::chrono::steady_clock::now() + 5s;
-    while (!bounded_thread_pool_test_access::all_parked(pool)) {
+    while (bounded_thread_pool_test_access::parked_count(pool) != count) {
       if (std::chrono::steady_clock::now() >= deadline) { return false; }
       std::this_thread::yield();
     }
     return true;
   };
-
-  REQUIRE(wait_for_workers());
-  std::thread::id first;
-  pool.dispatch(pool.reserve(), [&] { first = std::this_thread::get_id(); });
-  pool.wait_all();
-  REQUIRE(wait_for_workers());
-
-  std::promise<void> release;
-  auto gate = release.get_future().share();
-  std::promise<std::thread::id> second;
-  std::promise<std::thread::id> third;
-  absl::Cleanup unblock = [&] {
-    release.set_value();
-    pool.stop();
+  auto dispatch = [&](std::future<void> release = {}) {
+    std::promise<std::thread::id> started;
+    auto id = started.get_future();
+    pool.dispatch(pool.reserve(),
+                  [started = std::move(started), release = std::move(release)]() mutable {
+                    started.set_value(std::this_thread::get_id());
+                    if (release.valid()) { release.wait(); }
+                  });
+    REQUIRE(id.wait_for(5s) == std::future_status::ready);
+    return id.get();
   };
-  auto reused = second.get_future();
-  pool.dispatch(pool.reserve(), [&] {
-    second.set_value(std::this_thread::get_id());
-    gate.wait();
-  });
-  REQUIRE(reused.wait_for(5s) == std::future_status::ready);
-  CHECK(reused.get() == first);
 
-  auto other = third.get_future();
-  pool.dispatch(pool.reserve(), [&] { third.set_value(std::this_thread::get_id()); });
-  REQUIRE(other.wait_for(5s) == std::future_status::ready);
-  CHECK(other.get() != first);
+  REQUIRE(wait_for_parked(2));
+  auto const first = dispatch();
+  REQUIRE(wait_for_parked(2));
+
+  // On a failed assertion, destroying the promises releases both waiters before the pool joins.
+  std::promise<void> release_first;
+  std::promise<void> release_burst;
+  auto const reused = dispatch(release_first.get_future());
+  CHECK(reused == first);
+  auto const burst = dispatch(release_burst.get_future());
+  CHECK(burst != first);
+
+  // Reverse the idle order so a fixed worker preference cannot pass both reuse checks.
+  release_first.set_value();
+  REQUIRE(wait_for_parked(1));
+  release_burst.set_value();
+  REQUIRE(wait_for_parked(2));
+  auto const next = dispatch();
+  CHECK(next == burst);
 }
 
 TEST_CASE("bounded_thread_pool reserve blocks when at capacity", "[bounded_thread_pool]")

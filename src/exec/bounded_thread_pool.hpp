@@ -206,8 +206,11 @@ class bounded_thread_pool {
       stop_requested_ = true;
       interrupted_    = true;
       cv_capacity_.notify_all();
-      while (idle_) {
-        wake_worker();
+      // Include a worker that a dispatcher has popped but has yet to notify.
+      idle_ = nullptr;
+      for (auto& w : workers_) {
+        w.waiting = false;
+        w.ready.notify_one();
       }
     }
     for (auto& t : threads_) {
@@ -228,6 +231,7 @@ class bounded_thread_pool {
                 std::optional<sirius::query_id_t> query = std::nullopt)
   {
     if (not s) { return; }
+    worker* next;
     {
       std::lock_guard lock(mu_);
       auto& item = work_queue_.emplace_back();
@@ -236,8 +240,14 @@ class bounded_thread_pool {
       item.query       = query;
       item.reservation = std::move(s);
       item.fn          = std::move(fn);
-      if (idle_) { wake_worker(); }
+      next             = idle_;
+      if (next) {
+        idle_         = next->previous;
+        next->waiting = false;
+      }
     }
+    // Worker storage is fixed for the pool's lifetime. Let the worker take mu_ as it wakes.
+    if (next) { next->ready.notify_one(); }
   }
 
   /// Dispose of queued callables only. Manager-held/running work is covered by its work lease;
@@ -291,14 +301,6 @@ class bounded_thread_pool {
     worker* previous = nullptr;
     bool waiting     = false;
   };
-
-  void wake_worker()
-  {
-    auto& next   = *idle_;
-    idle_        = next.previous;
-    next.waiting = false;
-    next.ready.notify_one();
-  }
 
   void work_loop(worker& self)
   {
