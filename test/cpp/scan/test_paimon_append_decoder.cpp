@@ -226,6 +226,89 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
   REQUIRE(f.lease.expired());
 }
 
+// Request cancellation from inside cuDF materialization, after decode's entry checks.
+struct cancel_on_allocation {
+  rmm::device_async_resource_ref upstream;
+  std::stop_source stop;
+
+  void* allocate(::cuda::stream_ref stream, std::size_t bytes, std::size_t alignment)
+  {
+    auto* ptr = upstream.allocate(stream, bytes, alignment);
+    stop.request_stop();
+    return ptr;
+  }
+  void deallocate(::cuda::stream_ref stream,
+                  void* p,
+                  std::size_t bytes,
+                  std::size_t alignment) noexcept
+  {
+    upstream.deallocate(stream, p, bytes, alignment);
+  }
+  void* allocate_sync(std::size_t bytes, std::size_t alignment)
+  {
+    auto* ptr = upstream.allocate_sync(bytes, alignment);
+    stop.request_stop();
+    return ptr;
+  }
+  void deallocate_sync(void* p, std::size_t bytes, std::size_t alignment) noexcept
+  {
+    upstream.deallocate_sync(p, bytes, alignment);
+  }
+  friend void get_property(cancel_on_allocation const&, ::cuda::mr::device_accessible) noexcept {}
+  bool operator==(cancel_on_allocation const& other) const noexcept { return stop == other.stop; }
+};
+
+TEST_CASE("Paimon append reads uring files on demand and retires cancelled groups",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  f.write(2111);
+  rmm::cuda_stream stream;
+  auto group = f.open();
+  REQUIRE(group->charge.files == 2);
+  REQUIRE(group->fadvise_hints().size() == 2);
+  REQUIRE(group->datasources().size() == 2);
+  for (size_t i = 0; i < 2; ++i) {
+    auto const& source = group->sources.at(i).datasource;
+    REQUIRE(source != nullptr);
+    REQUIRE(group->datasources()[i] == source);
+    REQUIRE(group->fadvise_hints()[i].datasource == source);
+    REQUIRE(group->fadvise_hints()[i].ranges.empty());
+  }
+  std::weak_ptr<cucascade::io::datasource> file = group->sources.front().datasource;
+  cancel_on_allocation mr{cudf::get_current_device_resource_ref(), {}};
+  auto read = [&] {
+    return decode(std::move(group),
+                  stream,
+                  rmm::device_async_resource_ref{mr},
+                  sirius::scan_manager::preparation_stop_token{mr.stop.get_token()});
+  };
+  SECTION("joined")
+  {
+    try {
+      read();
+      FAIL("Cancelled group reached the consumer");
+    } catch (std::system_error const& e) {
+      REQUIRE(e.code() == std::errc::operation_canceled);
+    }
+  }
+  SECTION("failed join retains the files and grant despite cancellation")
+  {
+    namespace detail = sirius::op::scan::detail;
+    detail::read_retirement_test_hooks hooks(std::nullopt, true);
+    REQUIRE_THROWS_AS(read(), sirius::unjoined_gpu_work);
+    REQUIRE(hooks.retained.get<decoded_group>() != nullptr);
+    REQUIRE_FALSE(file.expired());
+    REQUIRE_FALSE(f.lease.expired());
+  }
+  REQUIRE(mr.stop.stop_requested());
+  REQUIRE(file.expired());
+  REQUIRE(f.lease.expired());
+  auto batch = decode(f.open(), stream, mr.upstream, {});
+  REQUIRE(batch->view().num_rows() == 7111);
+}
+
 TEST_CASE("Paimon append drains late failure before returning capacity and reopening",
           "[scan][paimon_append]")
 {

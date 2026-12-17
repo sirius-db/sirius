@@ -172,6 +172,9 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
       left -= range.size();
     }
     if (ranges.empty()) throw std::runtime_error("Missing Paimon column ranges");
+    // Cached uring prefetches can pin file descriptors beyond the group grant.
+    // Keep the validated datasource for demand reads, without scheduling read ahead.
+    if (src.datasource->io_ctx()->type() == cucascade::io::io_context_type::uring) ranges.clear();
     hints.push_back({src.datasource, std::move(ranges)});
   }
   require_same_parquet_schema(sources);

@@ -51,6 +51,26 @@ TEST_CASE("Paimon append groups include staging, masks and workspace at exact li
   REQUIRE_THROWS_AS(next_group(f, 2, limits), std::length_error);
 }
 
+TEST_CASE("Paimon append sizes consecutive groups for the projection and available grant",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  constexpr uint64_t mib = 1 << 20;
+  std::vector<file> files;
+  for (int i = 0; i < 8; ++i)
+    files.push_back({"/p/" + std::to_string(i), 2500000, 187500, 4});
+  group_limits limits{8, 32 * mib, 32 * mib, 128 * mib, 2 * mib, 64 * mib};
+  // Two projected columns hit the footer budget first. Five hit the device budget.
+  REQUIRE(next_group(files, 2, limits).files == 7);
+  auto first = next_group(files, 5, limits);
+  REQUIRE(first.files == 6);
+  auto tail = next_group(std::span{files}.subspan(first.files), 5, limits);
+  REQUIRE(tail.files == 2);
+  REQUIRE(first.rows + tail.rows == 1500000);
+  limits.host_bytes *= 2;
+  limits.device_bytes *= 2;
+  REQUIRE(next_group(files, 5, limits).files == files.size());
+}
+
 TEST_CASE("Paimon append rejects impossible expansion before reservation",
           "[scan][paimon_append][paimon_append_host]")
 {
