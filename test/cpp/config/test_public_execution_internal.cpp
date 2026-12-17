@@ -198,13 +198,11 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
 
   // Simulate an operator-construction failure after argument validation.
   using namespace sirius::planner;
-  const auto& original       = std::get<prepared_arrow_result_collector>(prepared->root->binding);
-  auto description           = std::get<bound_parquet_scan>(original.input->binding);
+  const auto& original       = *prepared->root.input;
+  auto description           = std::get<bound_parquet_scan>(original.binding);
   description.output.front() = description.columns.size();
-  auto input                 = std::make_unique<prepared_node>(
-    prepared_node{original.input->plan_node, std::move(description)});
-  prepared->root = std::make_unique<prepared_node>(
-    prepared_node{prepared->root->plan_node, prepared_arrow_result_collector{std::move(input)}});
+  prepared->root.input =
+    std::make_unique<prepared_node>(prepared_node{original.plan_node, std::move(description)});
 
   slot                        = prepared.release();
   sirius_execution* execution = nullptr;

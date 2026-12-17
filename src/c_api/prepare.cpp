@@ -21,9 +21,9 @@ struct sirius_prepare_options {
 };
 
 namespace sirius::c_api {
-using planner::prepared_arrow_result_collector;
 using planner::prepared_filter;
 using planner::prepared_node;
+using planner::prepared_output;
 
 namespace {
 
@@ -75,7 +75,7 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
   throw prepare_failure(SIRIUS_UNSUPPORTED, "Preparation does not support this plan node");
 }
 
-std::unique_ptr<const prepared_node> bind_root(const sirius_plan_node& root)
+prepared_output bind_root(const sirius_plan_node& root)
 {
   const auto* collector = std::get_if<plan::output>(&root.value);
   if (!collector) {
@@ -84,8 +84,7 @@ std::unique_ptr<const prepared_node> bind_root(const sirius_plan_node& root)
   for (const auto& field : root.schema->fields) {
     arrow_format(field.type);
   }
-  return std::make_unique<prepared_node>(
-    prepared_node{root, prepared_arrow_result_collector{bind_node(*collector->input)}});
+  return {root, bind_node(*collector->input)};
 }
 
 }  // namespace
@@ -147,11 +146,6 @@ void verify_sources(const prepared_node& node,
     verify_parquet_files(*scan, manager, source_check);
   } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
     verify_sources(*filter->input, manager, source_check);
-  } else if (const auto* collector = std::get_if<prepared_arrow_result_collector>(&node.binding)) {
-    verify_sources(*collector->input, manager, source_check);
-  } else {
-    throw prepare_failure(SIRIUS_UNSUPPORTED,
-                          "Source verification does not support this plan node");
   }
 }
 
@@ -218,7 +212,7 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
       }
       auto root = bind_root(*plan->root);
       if (options->source_check != SIRIUS_SOURCE_CHECK_AT_OPEN) {
-        verify_sources(*root, engine->get_scan_manager(), options->source_check);
+        verify_sources(*root.input, engine->get_scan_manager(), options->source_check);
       }
       *out = new sirius_prepared_plan{engine, sirius::c_api::plan::acquire(plan), std::move(root)};
       return sirius_status{SIRIUS_SUCCESS};

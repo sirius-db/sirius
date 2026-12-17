@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "../plan/substrait_fixture.h"
 #include "catch.hpp"
 #include "utils/log_test_utils.hpp"
 
@@ -175,7 +176,7 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     sirius::Field fields[] = {{"id", sirius::DataType::int64, true}};
     auto schema            = sirius::Schema::create(fields);
     REQUIRE(schema);
-    auto scan = sirius::PlanNode::scan_parquet("/missing/sirius-data.parquet", *schema);
+    auto scan = sirius::Relation::scan_parquet("/missing/sirius-data.parquet", *schema);
     REQUIRE(scan);
     auto column  = scan->column(0);
     auto literal = sirius::Expression::literal_int64(10);
@@ -185,12 +186,19 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     REQUIRE(predicate);
     auto filter = scan->filter(*predicate);
     REQUIRE(filter);
-    auto incomplete = sirius::Plan::from_root(*filter);
+    auto incomplete = sirius::Plan::from_substrait(substrait_scan_bytes);
     REQUIRE(incomplete);
     auto missing_terminal = (*context)->prepare(*incomplete, sirius::Bindings::local());
     REQUIRE_FALSE(missing_terminal);
     CHECK(missing_terminal.error().code == sirius::ErrorCode::unsupported);
     CHECK(missing_terminal.error().message.find("output terminal") != std::string::npos);
+    auto imported_relation = sirius::Relation::from_node(incomplete->root());
+    REQUIRE(imported_relation);
+    auto imported_output = imported_relation->output("imported");
+    REQUIRE(imported_output);
+    auto imported_plan = sirius::Plan::from_root(*imported_output);
+    REQUIRE(imported_plan);
+    CHECK((*context)->prepare(*imported_plan, sirius::Bindings::local()));
 
     auto collector = filter->output("result");
     REQUIRE(collector);
@@ -257,7 +265,7 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
     sirius::Field fields[] = {{"count", type, nullable}};
     auto schema            = sirius::Schema::create(fields);
     REQUIRE(schema);
-    auto scan = sirius::PlanNode::scan_parquet(path, *schema);
+    auto scan = sirius::Relation::scan_parquet(path, *schema);
     REQUIRE(scan);
     auto collector = scan->output("result");
     REQUIRE(collector);
@@ -305,7 +313,7 @@ TEST_CASE("public prepare bounds expanded filter expressions",
   const sirius::Field fields[] = {{"keep", sirius::DataType::boolean, false}};
   auto schema                  = sirius::Schema::create(fields);
   REQUIRE(schema);
-  auto scan = sirius::PlanNode::scan_parquet("unused.parquet", *schema);
+  auto scan = sirius::Relation::scan_parquet("unused.parquet", *schema);
   REQUIRE(scan);
   auto literal = sirius::Expression::literal_boolean(true);
   REQUIRE(literal);
@@ -385,7 +393,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
   }();
 
   auto prepare = [&](const std::filesystem::path& path, bool filter_rows) {
-    auto scan = sirius::PlanNode::scan_parquet(path.native(), *schema);
+    auto scan = sirius::Relation::scan_parquet(path.native(), *schema);
     REQUIRE(scan);
     if (filter_rows) {
       auto count = scan->column(0);
@@ -576,7 +584,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
 
   SECTION("an empty result still exports a schema")
   {
-    auto input   = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+    auto input   = sirius::Relation::scan_parquet(fixture.native(), *schema);
     auto no_rows = sirius::Expression::literal_boolean(false);
     REQUIRE(input);
     REQUIRE(no_rows);
@@ -643,7 +651,7 @@ TEST_CASE("public host Arrow output preserves values and nulls",
                             {"flag", sirius::DataType::boolean, true}};
   auto schema            = sirius::Schema::create(fields);
   REQUIRE(schema);
-  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  auto scan = sirius::Relation::scan_parquet(fixture.native(), *schema);
   REQUIRE(scan);
   auto collector = scan->output("result");
   REQUIRE(collector);
@@ -713,7 +721,7 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
   sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
   auto schema            = sirius::Schema::create(fields);
   REQUIRE(schema);
-  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  auto scan = sirius::Relation::scan_parquet(fixture.native(), *schema);
   REQUIRE(scan);
   auto collector = scan->output("result");
   REQUIRE(collector);

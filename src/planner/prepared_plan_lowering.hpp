@@ -13,11 +13,11 @@ namespace sirius {
 struct operator_params;
 
 namespace planner {
-struct prepared_node;
+struct prepared_output;
 
 /// Lower the bound tree without opening files, admitting a query or constructing pipelines.
 duckdb::unique_ptr<op::sirius_physical_arrow_result_collector> lower_prepared_plan(
-  const prepared_node& root,
+  const prepared_output& root,
   const operator_params& options,
   duckdb::SiriusContext& runtime,
   std::shared_ptr<output::arrow_result_state> result,

@@ -199,7 +199,7 @@ sirius_status sirius::c_api::start_observing_batches(
     execution->runtime           = plan->engine;
     execution->result            = std::make_shared<arrow_result_state>();
     execution->result->accepting = out_stream != nullptr;
-    auto graph                   = planner::lower_prepared_plan(*plan->root,
+    auto graph                   = planner::lower_prepared_plan(plan->root,
                                               *options,
                                               *plan->engine,
                                               execution->result,

@@ -22,5 +22,5 @@ void verify_parquet_files(const planner::bound_parquet_scan& scan,
 struct sirius_prepared_plan {
   std::shared_ptr<duckdb::SiriusContext> engine;
   sirius::c_api::plan::owner<sirius_plan> plan;
-  std::unique_ptr<const sirius::planner::prepared_node> root;
+  sirius::planner::prepared_output root;
 };

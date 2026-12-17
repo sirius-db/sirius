@@ -103,7 +103,7 @@ struct Error {
   friend class ContextConfigBuilder;
   friend class Schema;
   friend class Expression;
-  friend class PlanNode;
+  friend class Relation;
   friend class Plan;
   friend class Context;
   friend class PreparedPlan;
