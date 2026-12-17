@@ -519,7 +519,6 @@ TEST_CASE("spill compression: a restore draws on the restoring thread's reservat
   move_to(batch, env().host);
   REQUIRE(holds<sirius::compressed_host_representation>(*batch));
 
-  // The columns decode on worker threads, whose allocations still belong to this one's.
   auto* gpu_mr = env().gpu->get_memory_resource_of<cucascade::memory::Tier::GPU>();
   REQUIRE(gpu_mr->attach_reservation_to_tracker(
     env().stream, env().gpu->make_reservation_or_null(2 * device_bytes)));
@@ -1423,9 +1422,7 @@ TEST_CASE("spill compression: restore timing", "[.restore_bench]")
       host     = registry.convert<sirius::compressed_host_representation>(gpu, env().host, stream);
       stream.sync();
     }
-    for (auto const [workers, attach] :
-         {std::pair{true, true}, {true, false}, {false, true}, {false, false}}) {
-      sirius::set_restore_on_workers(workers);
+    for (bool const attach : {true, false}) {
       std::vector<double> ms;
       for (int it = 0; it < 13; ++it) {
         if (attach) {
@@ -1451,10 +1448,9 @@ TEST_CASE("spill compression: restore timing", "[.restore_bench]")
       std::sort(ms.begin(), ms.end());
       auto const median = ms[ms.size() / 2];
       std::printf(
-        "restore %-20s %-7s %-10s cols=%zu uncompressed=%.1f MB compressed=%.1f MB "
+        "restore %-20s %-10s cols=%zu uncompressed=%.1f MB compressed=%.1f MB "
         "median=%.3f ms min=%.3f ms max=%.3f ms (%.1f GB/s)\n",
         s.name,
-        workers ? "workers" : "serial",
         attach ? "reserved" : "unreserved",
         ncols,
         bytes / 1e6,
@@ -1465,7 +1461,6 @@ TEST_CASE("spill compression: restore timing", "[.restore_bench]")
         bytes / 1e6 / median);
     }
   }
-  sirius::set_restore_on_workers(true);
 }
 
 TEST_CASE("spill compression: spill and restore timing across threads", "[.pool_bench]")
@@ -1560,16 +1555,11 @@ TEST_CASE("spill compression: spill and restore timing across threads", "[.pool_
       bytes / 1e6 / restore_ms);
   };
   run(2, false);
-  for (bool const workers : {true, false}) {
-    sirius::set_restore_on_workers(workers);
-    std::printf("POOL restore on %s\n", workers ? "workers" : "the converting thread");
-    for (int rep = 0; rep < 3; ++rep) {
-      for (std::size_t threads : {1, 2, 4, 8}) {
-        run(threads, true);
-      }
+  for (int rep = 0; rep < 3; ++rep) {
+    for (std::size_t threads : {1, 2, 4, 8}) {
+      run(threads, true);
     }
   }
-  sirius::set_restore_on_workers(true);
 }
 
 TEST_CASE("spill compression: a registered converter leaves its source intact",

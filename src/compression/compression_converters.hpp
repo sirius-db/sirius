@@ -37,7 +37,4 @@ void register_compression_converters(cucascade::representation_converter_registr
 /// them, by copying their compressed buffers across. Monotonic; for tests and diagnostics.
 [[nodiscard]] std::uint64_t compressed_chunks_decoded_on_another_gpu() noexcept;
 
-/// Prototype: whether a full host-to-GPU restore may decode its columns on the decode workers.
-void set_restore_on_workers(bool enabled) noexcept;
-
 }  // namespace sirius

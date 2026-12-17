@@ -214,43 +214,4 @@ compressed_table read_compressed_table_subset_from_memory(
   payload_flush_fn const& flush     = {},
   std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
 
-/// The column records of an .hpln header, parsed once so that a caller decoding its columns
-/// one by one, or on threads of their own, does not parse the whole header for each.
-class parsed_compressed_columns {
- public:
-  parsed_compressed_columns();
-  ~parsed_compressed_columns();
-  parsed_compressed_columns(parsed_compressed_columns&&) noexcept;
-  parsed_compressed_columns& operator=(parsed_compressed_columns&&) noexcept;
-  parsed_compressed_columns(parsed_compressed_columns const&)            = delete;
-  parsed_compressed_columns& operator=(parsed_compressed_columns const&) = delete;
-
-  [[nodiscard]] std::size_t size() const noexcept;
-
-  struct impl;
-  [[nodiscard]] impl& state() noexcept { return *_impl; }
-
- private:
-  std::unique_ptr<impl> _impl;
-};
-
-/// Parse @p header's column records. On failure writes an error to @p error_out (if non-null)
-/// and returns no columns.
-parsed_compressed_columns parse_compressed_columns(std::span<const std::uint8_t> header,
-                                                   std::string* error_out = nullptr);
-
-/// Like @ref read_compressed_table_subset_from_memory for the single column @p column of
-/// @p parsed, whose record it consumes: each column reads once, but different columns may
-/// read concurrently.
-compressed_table read_parsed_compressed_column(
-  parsed_compressed_columns& parsed,
-  std::size_t column,
-  payload_fetch_fn const& fetch,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr,
-  payload_flush_fn const& flush     = {},
-  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt,
-  resident_payload resident                             = {});
-
 }  // namespace simpatico

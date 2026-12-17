@@ -21,7 +21,6 @@
 #include "compressed_scan.hpp"
 #include "cuda/device_health.hpp"
 #include "device_compressed_blob.hpp"
-#include "exec/thread_pool.hpp"
 #include "spill_compression.hpp"
 #include "spill_io.hpp"
 #include "telemetry/nvtx.hpp"
@@ -40,7 +39,6 @@
 
 #include <api/compressed_table_io.hpp>
 #include <api/simpatico_codegen.hpp>
-#include <codegen/util/stream_pool.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/representation_converter.hpp>
 #include <cucascade/error.hpp>
@@ -51,17 +49,10 @@
 #include <memory/sirius_memory_reservation_manager.hpp>
 #include <op/scan/decoded_batch_representation.hpp>
 
-#include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
-#include <latch>
-#include <map>
-#include <mutex>
 #include <new>
 #include <numeric>
 #include <optional>
@@ -69,7 +60,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -78,7 +68,6 @@ namespace sirius {
 namespace {
 
 std::atomic<std::uint64_t> g_chunks_decoded_on_another_gpu{0};
-std::atomic<bool> g_restore_on_workers{true};
 
 // Returned batches may outlive the thread that owns the private decode streams.
 std::unique_ptr<cudf::column> rebind_column_stream(std::unique_ptr<cudf::column> col,
@@ -153,205 +142,6 @@ std::unique_ptr<cucascade::idata_representation> to_gpu_representation(
     std::move(decompressed), target, stream);
 }
 
-/// Workers a restored batch's columns decode on, shared by every converting thread. A column's
-/// decode synchronizes its stream on each size it reads back, so columns overlap only on threads
-/// of their own.
-constexpr int kColumnDecodeWorkers = 8;
-
-exec::static_thread_pool& column_decode_pool()
-{
-  static exec::static_thread_pool pool(kColumnDecodeWorkers, "spill_decode");
-  return pool;
-}
-
-/// Runs the allocations and frees of a converting thread's decode workers on that thread while it
-/// waits for them, so that they draw on its reservation as they would if it decoded alone. Handing
-/// a job over allocates nothing, so that a free cannot fail on the way.
-class caller_allocations {
- public:
-  explicit caller_allocations(std::size_t workers) : remaining_{workers} {}
-
-  /// Runs @p fn on the converting thread and returns its exception, if any. Called from a worker.
-  template <typename Fn>
-  std::exception_ptr run(Fn& fn) noexcept
-  {
-    job pending{[](void* f) { (*static_cast<Fn*>(f))(); }, &fn};
-    {
-      std::lock_guard lock(mutex_);
-      pending.next = std::exchange(jobs_, &pending);
-      wake_.notify_one();
-    }
-    // An allocation takes the converting thread microseconds, less than waking from a wait, which
-    // would slow the restore down by a fifth. So wait only for a converting thread that is slow.
-    auto const spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds{200};
-    while (!pending.done.load(std::memory_order_acquire)) {
-      if (std::chrono::steady_clock::now() > spin_until) {
-        std::unique_lock lock(mutex_);
-        finished_.wait(lock, [&] { return pending.done.load(std::memory_order_acquire); });
-        break;
-      }
-      std::this_thread::yield();
-    }
-    return pending.error;
-  }
-
-  /// Called from a worker that has no more jobs to run.
-  void worker_done()
-  {
-    std::lock_guard lock(mutex_);
-    --remaining_;
-    wake_.notify_one();
-  }
-
-  /// Runs the workers' jobs until every worker is done. Called from the converting thread.
-  void serve()
-  {
-    std::unique_lock lock(mutex_);
-    for (;;) {
-      wake_.wait(lock, [&] { return jobs_ != nullptr || remaining_ == 0; });
-      if (jobs_ == nullptr) { return; }
-      auto* const pending = std::exchange(jobs_, nullptr);
-      lock.unlock();
-      for (auto* j = pending; j != nullptr; j = j->next) {
-        try {
-          j->invoke(j->fn);
-        } catch (...) {
-          j->error = std::current_exception();
-        }
-      }
-      lock.lock();
-      // A worker may return, and its job go, once its done is set.
-      for (auto* j = pending; j != nullptr;) {
-        auto* const next = j->next;
-        j->done.store(true, std::memory_order_release);
-        j = next;
-      }
-      finished_.notify_all();
-    }
-  }
-
- private:
-  struct job {
-    void (*invoke)(void*);
-    void* fn;
-    job* next = nullptr;
-    std::exception_ptr error;
-    std::atomic<bool> done{false};
-  };
-  std::mutex mutex_;
-  std::condition_variable wake_;
-  std::condition_variable finished_;
-  job* jobs_ = nullptr;
-  std::size_t remaining_;
-};
-
-/// The converting thread the calling decode worker allocates on, if any.
-thread_local caller_allocations* t_caller_allocations = nullptr;
-
-/// The device resource of decode workers: on a worker allocating for a converting thread, it
-/// allocates and frees on that thread; anywhere else it is the adaptor itself. Decoded columns free
-/// through it long after their decode, and cuDF's buffers hold resources by reference, so each
-/// adaptor's state has one for the process's life: one per GPU memory space ever made.
-class decode_worker_resource {
- public:
-  static decode_worker_resource& of(
-    cucascade::memory::reservation_aware_resource_adaptor const& adaptor)
-  {
-    static std::mutex mutex;
-    static std::map<void const*, std::unique_ptr<decode_worker_resource>> resources;
-    std::lock_guard lock(mutex);
-    // Keyed by the shared state, which the copy held keeps from being reused.
-    auto& resource = resources[&adaptor.get()];
-    if (!resource) { resource = std::make_unique<decode_worker_resource>(adaptor); }
-    return *resource;
-  }
-
-  explicit decode_worker_resource(cucascade::memory::reservation_aware_resource_adaptor adaptor)
-    : adaptor_{std::move(adaptor)}, upstream_{adaptor_}
-  {
-  }
-
-  [[nodiscard]] void* allocate(::cuda::stream_ref stream,
-                               std::size_t bytes,
-                               std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
-  {
-    if (bytes == 0) { return nullptr; }
-    void* ptr = nullptr;
-    allocate_on_caller([&] { ptr = upstream_.allocate(stream, bytes, alignment); });
-    return ptr;
-  }
-
-  void deallocate(::cuda::stream_ref stream,
-                  void* ptr,
-                  std::size_t bytes,
-                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
-  {
-    if (ptr == nullptr) { return; }
-    free_on_caller([&] { upstream_.deallocate(stream, ptr, bytes, alignment); });
-  }
-
-  [[nodiscard]] void* allocate_sync(std::size_t bytes,
-                                    std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
-  {
-    if (bytes == 0) { return nullptr; }
-    void* ptr = nullptr;
-    allocate_on_caller([&] { ptr = upstream_.allocate_sync(bytes, alignment); });
-    return ptr;
-  }
-
-  void deallocate_sync(void* ptr,
-                       std::size_t bytes,
-                       std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
-  {
-    if (ptr == nullptr) { return; }
-    free_on_caller([&] { upstream_.deallocate_sync(ptr, bytes, alignment); });
-  }
-
-  [[nodiscard]] bool operator==(decode_worker_resource const& other) const noexcept
-  {
-    return this == &other;
-  }
-
-  friend void get_property(decode_worker_resource const&, ::cuda::mr::device_accessible) noexcept {}
-
- private:
-  template <typename Fn>
-  static void allocate_on_caller(Fn&& fn)
-  {
-    if (auto* const caller = t_caller_allocations) {
-      if (auto const error = caller->run(fn)) { std::rethrow_exception(error); }
-    } else {
-      fn();
-    }
-  }
-
-  template <typename Fn>
-  static void free_on_caller(Fn&& fn) noexcept
-  {
-    std::exception_ptr error;
-    if (auto* const caller = t_caller_allocations) {
-      error = caller->run(fn);
-    } else {
-      try {
-        fn();
-      } catch (...) {
-        error = std::current_exception();
-      }
-    }
-    if (!error) { return; }
-    try {
-      std::rethrow_exception(error);
-    } catch (std::exception const& e) {
-      SIRIUS_LOG_ERROR("[compression_converters] a decode worker's free failed: {}", e.what());
-    } catch (...) {
-      SIRIUS_LOG_ERROR("[compression_converters] a decode worker's free failed");
-    }
-  }
-
-  cucascade::memory::reservation_aware_resource_adaptor adaptor_;
-  rmm::device_async_resource_ref upstream_;
-};
-
 // Reconstruct + project + decompress a compressed_table into a GPU table
 // representation. Shared by the host and device compression converters — only
 // the byte transport (how `fetch` pulls the payload) differs between them.
@@ -382,14 +172,7 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
       ? simpatico::read_compressed_table_subset_from_memory(
           header, fetch, *selected_indices, stream, mr, &read_error, flush)
       : simpatico::read_compressed_table_from_memory(
-          header,
-          fetch,
-          stream,
-          mr,
-          &read_error,
-          std::nullopt,
-          flush,
-          resident);
+          header, fetch, stream, mr, &read_error, std::nullopt, flush, resident);
   if (!read_error.empty()) {
     throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
   }
@@ -433,93 +216,6 @@ simpatico::resident_payload resident_in(rmm::device_buffer& image,
   return {image.data(), blob.payload_bytes};
 }
 
-/// Fetches and decodes every column of the full batch @p rep, each on a decode worker's stream, so
-/// that one column's copy overlaps another's decode. With @p reserved, the workers allocate on the
-/// calling thread, under the reservation attached to it.
-std::unique_ptr<cudf::table> decompress_host_columns_on_workers(
-  compressed_host_representation const& rep,
-  const cucascade::memory::memory_space& space,
-  ::cuda::stream_ref stream,
-  cucascade::memory::reservation_aware_resource_adaptor& gpu_mr,
-  bool reserved)
-{
-  auto const n  = rep.column_names().size();
-  auto const mr = rmm::device_async_resource_ref{decode_worker_resource::of(gpu_mr)};
-  auto const& blob = rep.blob();
-  // The leaves are built over the uploaded payload, so none outlives the table, which goes first.
-  auto image                = upload_payload(blob, stream, rmm::device_async_resource_ref{gpu_mr});
-  auto const resident       = resident_in(image, blob);
-  auto const payload_ready  = stream.record_event();
-  auto const header     = rep.header();
-  std::string parse_error;
-  auto parsed = simpatico::parse_compressed_columns(header, &parse_error);
-  if (parsed.size() != n) {
-    throw std::runtime_error(
-      "[compression_converters] reconstruct failed: " +
-      (parse_error.empty() ? std::string("column count mismatch") : parse_error));
-  }
-  std::vector<std::unique_ptr<cudf::column>> columns(n);
-  std::vector<std::exception_ptr> errors(n);
-  caller_allocations caller(n);
-  std::latch done(static_cast<std::ptrdiff_t>(n));
-  for (std::size_t i = 0; i < n; ++i) {
-    try {
-      column_decode_pool().schedule([&, i] {
-        std::optional<::cuda::stream_ref> lane;
-        if (reserved) { t_caller_allocations = &caller; }
-        try {
-          rmm::cuda_set_device_raii const on_device{rmm::cuda_device_id{space.get_device_id()}};
-          lane = ::cuda::stream_ref{simpatico::thread_device_stream_pool(1).streams.front()};
-          lane->wait(payload_ready);
-          cuda::device_copy_batch copies;
-          simpatico::payload_fetch_fn const fetch =
-            [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
-              add_pinned_payload_to_device(copies, blob, off, dst, sz);
-            };
-          simpatico::payload_flush_fn const flush = [&](::cuda::stream_ref s) {
-            CUDF_CUDA_TRY(copies.enqueue(s));
-            copies.clear();
-          };
-          std::string read_error;
-          auto const column = simpatico::read_parsed_compressed_column(
-            parsed, i, fetch, *lane, mr, &read_error, flush, std::nullopt, resident);
-          if (!read_error.empty()) {
-            throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
-          }
-          std::size_t const only = 0;
-          // The decode waits for its stream before it returns.
-          columns[i] =
-            std::move(simpatico::decompress(column, std::span{&only, 1}, std::span{&*lane, 1}, mr)
-                        ->release()
-                        .front());
-        } catch (...) {
-          errors[i] = std::current_exception();
-          // Copies and reads of the payload may still be queued.
-          if (lane) { (void)cudaStreamSynchronize(lane->get()); }
-        }
-        t_caller_allocations = nullptr;
-        caller.worker_done();
-        done.count_down();
-      });
-    } catch (...) {
-      // The columns no worker took fail here; the taken ones still run, and allocate through
-      // `caller`, before the state they share goes.
-      for (std::size_t j = i; j < n; ++j) {
-        errors[j] = std::current_exception();
-        caller.worker_done();
-        done.count_down();
-      }
-      break;
-    }
-  }
-  caller.serve();
-  done.wait();
-  for (auto const& error : errors) {
-    if (error) { std::rethrow_exception(error); }
-  }
-  return std::make_unique<cudf::table>(std::move(columns));
-}
-
 // compressed_host_representation (pinned host) → GPU.
 std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   const cucascade::idata_representation& source,
@@ -532,19 +228,6 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   auto const& space = gpu_decode_space(target_memory_space, "host-to-GPU decompression", stream);
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{space.get_device_id()}};
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
-  // A spilled batch decodes in full, its columns on threads of their own. A reservation tracked
-  // per stream covers only allocations on `stream`, so then it decodes on the calling thread.
-  bool const reserved = gpu_mr != nullptr && gpu_mr->is_stream_tracked(stream);
-  if (g_restore_on_workers.load(std::memory_order_relaxed) && gpu_mr != nullptr &&
-      !rep.selected_indices().has_value() && !rep.pushdown_scan() &&
-      !rep.visibility_mask().has_mask() && rep.column_names().size() > 1 &&
-      (!reserved || decode_tracking_scope(space) ==
-                      cucascade::memory::reservation_aware_resource_adaptor::
-                        AllocationTrackingScope::PER_THREAD)) {
-    decompress_result decoded;
-    decoded.table = decompress_host_columns_on_workers(rep, space, stream, *gpu_mr, reserved);
-    return to_gpu_representation(std::move(decoded), space, stream);
-  }
 
   // Pull each compressed leaf buffer straight from the pinned host payload into
   // device memory (block-aware, since the payload is a multi-block allocation), as
@@ -817,11 +500,6 @@ std::unique_ptr<cucascade::idata_representation> decompress_device_to_gpu(
 std::uint64_t compressed_chunks_decoded_on_another_gpu() noexcept
 {
   return g_chunks_decoded_on_another_gpu.load(std::memory_order_relaxed);
-}
-
-void set_restore_on_workers(bool enabled) noexcept
-{
-  g_restore_on_workers.store(enabled, std::memory_order_relaxed);
 }
 
 void register_compression_converters(cucascade::representation_converter_registry& registry)
