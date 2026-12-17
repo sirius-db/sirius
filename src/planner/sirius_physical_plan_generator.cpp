@@ -1912,6 +1912,11 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
     }
   }
   auto const& hash_join = join.Cast<sirius::op::sirius_physical_hash_join>();
+  // A join that preserves a side it can record matches for (LEFT, ANTI, RIGHT, FULL OUTER, and a
+  // RIGHT ANTI that keeps no build) pairs each probe batch with each build batch of its partition
+  // and decides the unmatched rows itself, so both sides may stay in batches. A join that keeps
+  // its hash table asks for the whole build again when it picks that mode.
+  if (hash_join.can_record_matches()) { return false; }
   switch (hash_join.join_type) {
     case duckdb::JoinType::LEFT:
     case duckdb::JoinType::SINGLE:

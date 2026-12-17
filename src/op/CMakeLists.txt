@@ -97,6 +97,7 @@ target_sources(
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
           join_cross_schedule.cpp
+          join/match_tracker.cpp
           plan_snapshot.cpp
           plan_walk.cpp
           sirius_physical_hash_join.cpp
@@ -131,6 +132,7 @@ target_sources(
           aggregate/average.cu
           aggregate/wide_integer_sum.cu
           join/kept_build_marks.cu
+          join/match_bits.cu
           join/output_slices.cu
           join/probe_ranges.cu
           partition/crc32_partition_hash.cu
