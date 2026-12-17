@@ -31,6 +31,7 @@
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/scoped_temp_directory.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
@@ -45,6 +46,7 @@
 #include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/main/settings.hpp>
+#include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parallel/thread_context.hpp>
 #include <duckdb/parser/parser.hpp>
@@ -53,6 +55,8 @@
 #include <parquet_extension.hpp>
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 
@@ -1460,6 +1464,67 @@ TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
   fixture.run_ok("SELECT 42");
 }
 
+namespace {
+// Publish a new latest snapshot after the table function has bound the first one.
+// The hook lives only in this test's private DuckDB instance.
+struct publish_after_bind : duckdb::OptimizerExtensionInfo {
+  std::filesystem::path snapshot;
+  bool published = false;
+};
+
+void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& table)
+{
+  namespace fs = std::filesystem;
+  sirius::test::scoped_temp_directory temp;
+  auto copy = fs::path(temp.directory) / "reference.db" / "append_basic";
+  fs::create_directories(copy.parent_path());
+  fs::copy(table, copy, fs::copy_options::recursive);
+  auto state      = duckdb::make_shared_ptr<publish_after_bind>();
+  state->snapshot = copy / "snapshot";
+  fs::rename(state->snapshot / "snapshot-2", copy / "held");
+  REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
+
+  duckdb::OptimizerExtension hook;
+  hook.optimizer_info        = state;
+  hook.pre_optimize_function = [](duckdb::OptimizerExtensionInput& input,
+                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan) {
+    auto& update = static_cast<publish_after_bind&>(*input.info);
+    if (update.published || !contains_paimon_scan(*plan)) return;
+    fs::rename(update.snapshot.parent_path() / "held", update.snapshot / "snapshot-2");
+    if (!(std::ofstream(update.snapshot / "LATEST") << "2"))
+      throw std::runtime_error("Could not publish snapshot 2");
+    update.published = true;
+  };
+  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context), std::move(hook));
+
+  auto const source = "SELECT id FROM paimon_scan(" + duckdb::Value(copy.string()).ToSQLString();
+  auto const filter = ") WHERE amount >= 5.00 ORDER BY id";
+  auto check        = [&](std::string const& sql, std::vector<int64_t> const& ids) {
+    CAPTURE(sql);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == ids.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      CHECK(result->Collection().GetValue(0, i).GetValue<int64_t>() == ids[i]);
+  };
+  check(source + filter, {1, 1});
+  REQUIRE(state->published);
+  check(source + filter, {1, 1, 3});
+  // DuckDB can rebind a prepared statement. An explicit snapshot must never
+  // become an unqualified read during that rebind.
+  auto prepare = con.Query("PREPARE pinned AS " + source + ", snapshot_from_id=1" + filter);
+  REQUIRE_FALSE(prepare->HasError());
+  check("EXECUTE pinned", {1, 1});
+  REQUIRE(fs::remove(state->snapshot / "snapshot-1"));
+  auto expired = con.Query("EXECUTE pinned");
+  REQUIRE(expired->HasError());
+  CHECK(expired->GetError().find("snapshot does not exist: 1") != std::string::npos);
+  CHECK(expired->RowCount() == 0);
+  check(source + filter, {1, 1, 3});
+}
+}  // namespace
+
 // The integration tag borrows a DB that permits unsigned extensions. Keep this
 // signed-provider test isolated so it cannot change another test's trust settings.
 TEST_CASE("Bound Paimon joins keep their original rows or fail before execution",
@@ -1474,13 +1539,21 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
   fixture.run_ok("SET autoinstall_known_extensions=false");
   fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("SET gpu_execution=false");
   fixture.run_ok("LOAD paimon");
+  auto provider = con.Query(
+    "SELECT installed_from FROM duckdb_extensions() "
+    "WHERE extension_name='paimon' AND loaded AND installed");
+  REQUIRE_FALSE(provider->HasError());
+  REQUIRE(provider->RowCount() == 1);
+  REQUIRE(provider->Collection().GetValue(0, 0).ToString() == "community");
   fixture.run_ok("SET gpu_execution=true");
   fixture.run_ok("SET enable_duckdb_fallback=true");
   auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   REQUIRE(context);
   auto table = std::filesystem::path(__FILE__).parent_path().parent_path() /
                "integration/data/paimon_conformance/warehouse/reference.db/append_basic";
+  check_bound_snapshot(con, table);
   auto scan = [&](int snapshot) {
     return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
            ", snapshot_from_id=" + std::to_string(snapshot) + ") WHERE amount >= 5.00";
@@ -1514,8 +1587,6 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(refused.runtime_fallbacks == prior.runtime_fallbacks);
   CHECK(refused.fallback_replans == prior.fallback_replans);
   fixture.run_ok("SET enable_duckdb_fallback=true");
-  rows(scan(1), {{"1"}, {"1"}});
-  rows(scan(2), {{"1"}, {"1"}, {"3"}});
   auto before = context->get_transparent_execution_stats();
   rows(join, expected);
   auto after = context->get_transparent_execution_stats();

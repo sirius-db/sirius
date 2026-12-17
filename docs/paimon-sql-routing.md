@@ -25,6 +25,12 @@ table functions in the SQL being replanned provide the remaining checks.
 They cannot identify a scan hidden by a view or macro if optimization
 has already removed it.
 
+DuckDB can bind a prepared statement again on execution. To request a
+particular snapshot across executions, supply `snapshot_from_id`. If the
+requested snapshot has expired, the query must fail. A new unqualified
+query may see a more recent snapshot. Distributed planning is outside
+this check.
+
 ## Run the routing checks
 
 Use a GPU test environment and a separate build directory per configuration.
@@ -33,6 +39,10 @@ already installed. The test disables extension installation and autoloading.
 
 ```sh
 set -eu
+# For DuckDB v2.0.1 (8d78114e) on Linux amd64, verify the signed
+# Community build v0.1.4-cyanoptera before loading it.
+ext="$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+echo "79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed  $ext" | sha256sum -c -
 build=build/paimon-policy
 pixi run cmake --preset release -B "$build" -DSIRIUS_BUILD_TESTS=ON
 pixi run cmake --build "$build" --target sirius_unittest
@@ -42,4 +52,8 @@ pixi run "$build/test/cpp/sirius_unittest" '[paimon_signed_sql]'
 
 The first filter selects three cases, including an integration check for
 an eliminated scan, COPY and a COPY inside a CTE. The second selects one
-signed SQL case. These tests check planning refusal and CPU results.
+signed SQL case. It publishes snapshot 2 after binding snapshot 1, checks
+a prepared request after snapshot 1 expires, and runs a join in both
+snapshot orders. The predicate reads `amount` while only `id` is projected.
+It also checks refusal with fallback disabled and a forced CPU control.
+These tests check planning refusal and CPU results.
