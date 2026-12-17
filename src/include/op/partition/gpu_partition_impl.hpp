@@ -40,6 +40,7 @@ namespace op {
  *
  * Provide functionalities including:
  * - Hash partitioning with specified partitioning columns;
+ * - Hash partitioning a group of inputs and coalescing each destination into one batch;
  * - Evenly partitioning to evenly split the input table.
  *
  * Require caller to have already upgraded input data batches into `gpu_table_representation`.
@@ -79,6 +80,40 @@ class gpu_partition_impl {
     return hash_partition(
       input, partition_key_idx, {}, num_partitions, stream, memory_space, telemetry_info);
   }
+
+  /**
+   * @brief Hash-partition a group of inputs and coalesce, per destination, every input's slice
+   * into ONE output batch.
+   *
+   * Row → partition assignment is bit-identical to hash_partition() on each input (same key
+   * casts, hash function and seed), so a coalesced side stays co-partitioned with a sibling
+   * partitioned through hash_partition(). With inputs.size() == 1 the result equals
+   * hash_partition(inputs[0], ...). Inputs are read-only.
+   *
+   * @pre !inputs.empty(); all inputs share schema and reside in `memory_space`;
+   *      Σ rows <= std::numeric_limits<cudf::size_type>::max().
+   * @return exactly num_partitions batches; result[p] holds every row of every input hashing to p
+   *         (zero-row batch if none). Order: input order, then cudf::hash_partition order.
+   *
+   * @param inputs The input batches to be hash partitioned (k >= 1, same schema).
+   * @param partition_key_idx Column ids of the partitioning columns.
+   * @param partition_key_cast_types Per-key target types for the partition hash.
+   * @param num_partitions Number of partitions (>= 2).
+   * @param stream CUDA stream used for device memory operations and kernel launches.
+   * @param memory_space The memory space used to allocate memory for the output data batches.
+   * @param telemetry_info Telemetry lineage attached to every output batch.
+   *
+   * @throws std::runtime_error If `inputs` is empty, `num_partitions < 2`, or the total row count
+   *         exceeds `cudf::size_type`.
+   */
+  static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition_coalesce(
+    const std::vector<cucascade::read_only_data_batch>& inputs,
+    const std::vector<int>& partition_key_idx,
+    const std::vector<cudf::data_type>& partition_key_cast_types,
+    int num_partitions,
+    rmm::cuda_stream_view stream,
+    cucascade::memory::memory_space& memory_space,
+    const telemetry::batch_telemetry_info& telemetry_info = {});
 
   /**
    * @brief Perform evenly partitioning on the input data batch.

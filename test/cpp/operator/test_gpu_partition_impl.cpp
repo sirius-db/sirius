@@ -21,7 +21,20 @@
 #include "scan/test_utils.hpp"
 #include "utils/utils.hpp"
 
+#include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/bit.hpp>
+
+#include <rmm/cuda_stream.hpp>
+
 #include <cucascade/memory/memory_space.hpp>
+
+#include <algorithm>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
 
 using namespace sirius;
 using namespace cucascade;
@@ -376,4 +389,535 @@ TEST_CASE("Evenly partition basic with num partitions larger than input size",
       ro, num_partitions, cudf::get_default_stream(), *mem_space);
   }
   validate_evenly_partition(*input_batch, output_batches, num_partitions);
+}
+
+// ---------------------------------------------------------------------------------------------
+// hash_partition_coalesce
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+using host_cell = std::optional<std::string>;  ///< nullopt == NULL
+using host_row  = std::vector<host_cell>;
+
+/// Copy the validity of `col` to host; empty vector when the column has no nulls.
+std::vector<bool> copy_validity_to_host(const cudf::column_view& col)
+{
+  if (!col.nullable() || col.size() == 0) { return {}; }
+  auto mask = cudf::copy_bitmask(col, cudf::get_default_stream());  // re-based to offset 0
+  std::vector<cudf::bitmask_type> h_words(mask.size() / sizeof(cudf::bitmask_type));
+  cudaMemcpy(h_words.data(), mask.data(), mask.size(), cudaMemcpyDeviceToHost);
+  std::vector<bool> valid(col.size());
+  for (cudf::size_type r = 0; r < col.size(); ++r) {
+    valid[r] = cudf::bit_is_set(h_words.data(), r);
+  }
+  return valid;
+}
+
+template <typename T>
+std::vector<host_cell> copy_numeric_cells(const cudf::column_view& col)
+{
+  std::vector<T> h_buf(col.size());
+  if (col.size() > 0) {
+    cudaMemcpy(h_buf.data(), col.data<T>(), sizeof(T) * col.size(), cudaMemcpyDeviceToHost);
+  }
+  std::vector<host_cell> cells;
+  cells.reserve(col.size());
+  for (auto v : h_buf) {
+    cells.emplace_back(std::to_string(v));
+  }
+  return cells;
+}
+
+std::vector<host_cell> copy_string_cells(const cudf::column_view& col)
+{
+  std::vector<host_cell> cells;
+  if (col.size() == 0) { return cells; }
+  cudf::strings_column_view scv(col);
+  auto offsets = sirius::scan_test_utils::copy_string_offsets(scv.offsets());
+  const int64_t chars_end =
+    offsets[col.offset() + col.size()];  // offsets are indexed by the parent's offset
+  std::string h_chars(static_cast<size_t>(chars_end), '\0');
+  if (chars_end > 0) {
+    cudaMemcpy(h_chars.data(), col.head<char>(), chars_end, cudaMemcpyDeviceToHost);
+  }
+  cells.reserve(col.size());
+  for (cudf::size_type r = 0; r < col.size(); ++r) {
+    auto begin = offsets[col.offset() + r];
+    auto end   = offsets[col.offset() + r + 1];
+    cells.emplace_back(h_chars.substr(begin, end - begin));
+  }
+  return cells;
+}
+
+/// Pull a table to host as rows of nullable cells (INT32 / INT64 / STRING columns).
+std::vector<host_row> table_to_host_rows(cudf::table_view table)
+{
+  cudf::get_default_stream().synchronize();
+  std::vector<std::vector<host_cell>> h_cols;
+  for (int c = 0; c < table.num_columns(); ++c) {
+    const auto& col = table.column(c);
+    switch (col.type().id()) {
+      case cudf::type_id::INT32: h_cols.push_back(copy_numeric_cells<int32_t>(col)); break;
+      case cudf::type_id::INT64: h_cols.push_back(copy_numeric_cells<int64_t>(col)); break;
+      case cudf::type_id::STRING: h_cols.push_back(copy_string_cells(col)); break;
+      default:
+        throw std::runtime_error("Unsupported cudf::data_type in `table_to_host_rows()`: " +
+                                 std::to_string(static_cast<int>(col.type().id())));
+    }
+    auto valid = copy_validity_to_host(col);
+    for (size_t r = 0; r < valid.size(); ++r) {
+      if (!valid[r]) { h_cols[c][r] = std::nullopt; }
+    }
+  }
+  std::vector<host_row> rows(table.num_rows(), host_row(table.num_columns()));
+  for (int c = 0; c < table.num_columns(); ++c) {
+    for (int r = 0; r < table.num_rows(); ++r) {
+      rows[r][c] = std::move(h_cols[c][r]);
+    }
+  }
+  return rows;
+}
+
+/**
+ * @brief Create an idle batch with random data, optionally nulling every `null_every`-th row
+ *        (starting at row 0) of the columns listed in `nullable_cols`.
+ */
+std::shared_ptr<data_batch> create_coalesce_input(
+  int num_rows,
+  const std::vector<cudf::data_type>& column_types,
+  std::vector<std::optional<std::pair<int, int>>> ranges,
+  memory_space& mem_space,
+  const std::vector<int>& nullable_cols = {},
+  int null_every                        = 3)
+{
+  auto stream = cudf::get_default_stream();
+  ranges.resize(column_types.size());
+  for (auto& range : ranges) {
+    if (!range.has_value()) { range = {0, 4}; }
+  }
+  auto table = create_cudf_table_with_random_data(
+    num_rows, column_types, ranges, stream, mem_space.get_default_allocator());
+  for (int c : nullable_cols) {
+    std::vector<cudf::bitmask_type> h_mask(
+      cudf::bitmask_allocation_size_bytes(num_rows) / sizeof(cudf::bitmask_type), 0);
+    cudf::size_type null_count = 0;
+    for (int r = 0; r < num_rows; ++r) {
+      if (r % null_every == 0) {
+        ++null_count;
+      } else {
+        h_mask[r / 32] |= (cudf::bitmask_type{1} << (r % 32));
+      }
+    }
+    rmm::device_buffer mask(h_mask.data(),
+                            h_mask.size() * sizeof(cudf::bitmask_type),
+                            stream,
+                            mem_space.get_default_allocator());
+    stream.synchronize();
+    table->get_column(c).set_null_mask(std::move(mask), null_count);
+  }
+  return sirius::make_data_batch(
+    std::move(table), mem_space, stream, sirius::telemetry::batch_telemetry_info{});
+}
+
+/**
+ * @brief Core oracle: destination p of `hash_partition_coalesce` must be input 0's slice, then
+ *        input 1's slice, ..., where input i's slice holds exactly the rows `hash_partition`
+ *        sends to p for input i. Within one input's slice rows are compared as a multiset:
+ *        `cudf::hash_partition` assigns intra-partition positions with shared-memory atomics, so
+ *        that order differs between calls even on identical input. Also checks that the inputs
+ *        are unchanged by the call.
+ */
+void check_coalesce_matches_hash_partition(
+  const std::vector<std::shared_ptr<data_batch>>& inputs,
+  const std::vector<int>& partition_key_idx,
+  const std::vector<cudf::data_type>& cast_types,
+  int num_partitions,
+  memory_space& mem_space,
+  std::optional<rmm::cuda_stream_view> coalesce_stream = {})
+{
+  auto stream = cudf::get_default_stream();
+
+  // Snapshot inputs and build the oracle from the existing per-input hash_partition.
+  std::vector<std::vector<host_row>> input_snapshots;
+  // expected[p][i]: rows of input i that hash_partition sends to destination p (sorted).
+  std::vector<std::vector<std::vector<host_row>>> expected(
+    num_partitions, std::vector<std::vector<host_row>>(inputs.size()));
+  for (const auto& input : inputs) {
+    input_snapshots.push_back(table_to_host_rows(sirius::get_cudf_table_view(*input)));
+    std::vector<std::shared_ptr<data_batch>> per_input;
+    {
+      auto ro   = input->to_read_only();
+      per_input = gpu_partition_impl::hash_partition(
+        ro, partition_key_idx, cast_types, num_partitions, stream, mem_space);
+    }
+    REQUIRE(per_input.size() == static_cast<size_t>(num_partitions));
+    for (int p = 0; p < num_partitions; ++p) {
+      auto rows = table_to_host_rows(sirius::get_cudf_table_view(*per_input[p]));
+      std::sort(rows.begin(), rows.end());
+      expected[p][input_snapshots.size() - 1] = std::move(rows);
+    }
+  }
+
+  std::vector<std::shared_ptr<data_batch>> outputs;
+  {
+    std::vector<read_only_data_batch> ro_inputs;
+    ro_inputs.reserve(inputs.size());
+    for (const auto& input : inputs) {
+      ro_inputs.push_back(input->to_read_only());
+    }
+    auto call_stream = coalesce_stream.value_or(stream);
+    outputs          = gpu_partition_impl::hash_partition_coalesce(
+      ro_inputs, partition_key_idx, cast_types, num_partitions, call_stream, mem_space);
+    call_stream.synchronize();
+  }
+
+  // Schema and contents per destination.
+  auto input_view = sirius::get_cudf_table_view(*inputs.front());
+  REQUIRE(outputs.size() == static_cast<size_t>(num_partitions));
+  size_t total_rows = 0;
+  for (int p = 0; p < num_partitions; ++p) {
+    REQUIRE(outputs[p] != nullptr);
+    auto out_view = sirius::get_cudf_table_view(*outputs[p]);
+    REQUIRE(out_view.num_columns() == input_view.num_columns());
+    for (int c = 0; c < out_view.num_columns(); ++c) {
+      REQUIRE(out_view.column(c).type().id() == input_view.column(c).type().id());
+    }
+    auto actual = table_to_host_rows(out_view);
+    total_rows += actual.size();
+    size_t expected_rows = 0;
+    for (const auto& segment : expected[p]) {
+      expected_rows += segment.size();
+    }
+    REQUIRE(actual.size() == expected_rows);
+    auto segment_begin = actual.begin();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      INFO("destination " << p << ", input " << i);
+      auto segment_end = segment_begin + static_cast<std::ptrdiff_t>(expected[p][i].size());
+      std::vector<host_row> segment(segment_begin, segment_end);
+      std::sort(segment.begin(), segment.end());
+      REQUIRE(segment == expected[p][i]);
+      segment_begin = segment_end;
+    }
+  }
+  size_t expected_total = 0;
+  for (const auto& snapshot : input_snapshots) {
+    expected_total += snapshot.size();
+  }
+  REQUIRE(total_rows == expected_total);
+
+  // Immutability: every input is still valid and unchanged.
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    REQUIRE(inputs[i] != nullptr);
+    REQUIRE(table_to_host_rows(sirius::get_cudf_table_view(*inputs[i])) == input_snapshots[i]);
+  }
+}
+
+const std::vector<cudf::data_type> k_mixed_types = {cudf::data_type{cudf::type_id::INT32},
+                                                    cudf::data_type{cudf::type_id::INT64},
+                                                    cudf::data_type{cudf::type_id::STRING},
+                                                    cudf::data_type{cudf::type_id::INT32}};
+
+}  // namespace
+
+TEST_CASE("Hash partition coalesce matches per-input hash_partition for k = 2..8",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space                   = get_shared_mem_space();
+  constexpr int num_parts           = 5;
+  std::vector<int> key_idx          = {0};
+  const std::vector<int> row_counts = {37, 0, 100, 1, 64, 250, 13, 77};
+  for (int k = 2; k <= 8; ++k) {
+    INFO("k = " << k);
+    std::vector<std::shared_ptr<data_batch>> inputs;
+    for (int i = 0; i < k; ++i) {
+      // Small value ranges give duplicated keys; nulls in key (col 0) and payload (cols 1, 2).
+      inputs.push_back(
+        create_coalesce_input(row_counts[i],
+                              k_mixed_types,
+                              {std::pair{0, 9}, std::nullopt, std::pair{0, 6}, std::nullopt},
+                              *mem_space,
+                              {0, 1, 2},
+                              3 + i));
+    }
+    check_coalesce_matches_hash_partition(inputs, key_idx, {}, num_parts, *mem_space);
+  }
+}
+
+TEST_CASE("Hash partition coalesce with cast keys",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {50, 80, 0, 31}) {
+    inputs.push_back(
+      create_coalesce_input(rows,
+                            k_mixed_types,
+                            {std::pair{0, 20}, std::nullopt, std::nullopt, std::nullopt},
+                            *mem_space,
+                            {0}));
+  }
+  // INT32 key column hashed as INT64 (as a mixed-type join condition would request).
+  std::vector<cudf::data_type> cast_types = {cudf::data_type{cudf::type_id::INT64}};
+  check_coalesce_matches_hash_partition(inputs, {0}, cast_types, 4, *mem_space);
+  // Mixed: first key cast, second key hashed as-is.
+  std::vector<cudf::data_type> mixed_cast_types = {cudf::data_type{cudf::type_id::INT64},
+                                                   cudf::data_type{cudf::type_id::EMPTY}};
+  check_coalesce_matches_hash_partition(inputs, {0, 1}, mixed_cast_types, 6, *mem_space);
+}
+
+TEST_CASE("Hash partition coalesce with empty inputs in the group",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  SECTION("some inputs empty")
+  {
+    std::vector<std::shared_ptr<data_batch>> inputs;
+    for (int rows : {0, 40, 0, 60, 0}) {
+      inputs.push_back(create_coalesce_input(rows, k_mixed_types, {}, *mem_space));
+    }
+    check_coalesce_matches_hash_partition(inputs, {0, 1}, {}, 4, *mem_space);
+  }
+  SECTION("all inputs empty")
+  {
+    std::vector<std::shared_ptr<data_batch>> inputs;
+    for (int i = 0; i < 3; ++i) {
+      inputs.push_back(create_coalesce_input(0, k_mixed_types, {}, *mem_space));
+    }
+    check_coalesce_matches_hash_partition(inputs, {0}, {}, 4, *mem_space);
+  }
+}
+
+TEST_CASE("Hash partition coalesce with all-same-key skew",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {100, 30, 70}) {
+    inputs.push_back(
+      create_coalesce_input(rows,
+                            k_mixed_types,
+                            {std::pair{7, 7}, std::pair{1, 1}, std::nullopt, std::nullopt},
+                            *mem_space));
+  }
+  check_coalesce_matches_hash_partition(inputs, {0, 1}, {}, 8, *mem_space);
+}
+
+TEST_CASE("Hash partition coalesce with num partitions larger than total rows",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {3, 0, 4}) {
+    inputs.push_back(create_coalesce_input(rows, k_mixed_types, {}, *mem_space, {2}));
+  }
+  check_coalesce_matches_hash_partition(inputs, {0}, {}, 20, *mem_space);
+}
+
+TEST_CASE("Hash partition coalesce with a multi-column key",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {90, 45, 120}) {
+    inputs.push_back(create_coalesce_input(rows, k_mixed_types, {}, *mem_space, {1, 3}));
+  }
+  check_coalesce_matches_hash_partition(inputs, {0, 1, 2, 3}, {}, 7, *mem_space);
+}
+
+TEST_CASE("Hash partition coalesce with a single input equals hash_partition",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space                                 = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs = {
+    create_coalesce_input(200, k_mixed_types, {}, *mem_space, {0, 2})};
+  check_coalesce_matches_hash_partition(inputs, {0, 1}, {}, 4, *mem_space);
+  check_coalesce_matches_hash_partition(
+    inputs, {0}, {cudf::data_type{cudf::type_id::INT64}}, 3, *mem_space);
+}
+
+TEST_CASE("Hash partition coalesce with invalid input",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  auto stream     = cudf::get_default_stream();
+  SECTION("empty inputs")
+  {
+    std::vector<read_only_data_batch> no_inputs;
+    REQUIRE_THROWS_AS(
+      gpu_partition_impl::hash_partition_coalesce(no_inputs, {0}, {}, 4, stream, *mem_space),
+      std::runtime_error);
+  }
+  SECTION("num_partitions < 2")
+  {
+    auto input = create_coalesce_input(10, k_mixed_types, {}, *mem_space);
+    std::vector<read_only_data_batch> ro_inputs;
+    ro_inputs.push_back(input->to_read_only());
+    REQUIRE_THROWS_AS(
+      gpu_partition_impl::hash_partition_coalesce(ro_inputs, {0}, {}, 1, stream, *mem_space),
+      std::runtime_error);
+  }
+}
+
+namespace {
+
+/// Run hash_partition_coalesce over `inputs` on the default stream and return the outputs.
+std::vector<std::shared_ptr<data_batch>> run_coalesce(
+  const std::vector<std::shared_ptr<data_batch>>& inputs,
+  const std::vector<int>& partition_key_idx,
+  int num_partitions,
+  memory_space& mem_space)
+{
+  std::vector<read_only_data_batch> ro_inputs;
+  ro_inputs.reserve(inputs.size());
+  for (const auto& input : inputs) {
+    ro_inputs.push_back(input->to_read_only());
+  }
+  auto outputs = gpu_partition_impl::hash_partition_coalesce(
+    ro_inputs, partition_key_idx, {}, num_partitions, cudf::get_default_stream(), mem_space);
+  cudf::get_default_stream().synchronize();
+  return outputs;
+}
+
+/// Host rows of every output partition, each partition sorted (membership-only comparison).
+std::vector<std::vector<host_row>> sorted_partitions(
+  const std::vector<std::shared_ptr<data_batch>>& outputs)
+{
+  std::vector<std::vector<host_row>> parts;
+  for (const auto& out : outputs) {
+    auto rows = table_to_host_rows(sirius::get_cudf_table_view(*out));
+    std::sort(rows.begin(), rows.end());
+    parts.push_back(std::move(rows));
+  }
+  return parts;
+}
+
+}  // namespace
+
+TEST_CASE("Hash partition coalesce on a non-default stream with a wide table",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  // More than 8 columns (strings and nulls mixed in) so per-column early release of the private
+  // reordered columns happens many times, on a stream other than the default one.
+  auto* mem_space = get_shared_mem_space();
+  std::vector<cudf::data_type> wide_types;
+  for (int c = 0; c < 12; ++c) {
+    switch (c % 3) {
+      case 0: wide_types.emplace_back(cudf::type_id::INT32); break;
+      case 1: wide_types.emplace_back(cudf::type_id::INT64); break;
+      default: wide_types.emplace_back(cudf::type_id::STRING); break;
+    }
+  }
+  std::vector<std::optional<std::pair<int, int>>> ranges(wide_types.size(), std::pair{0, 1000});
+  ranges[0] = std::pair{0, 500};
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {3000, 1, 4500, 0, 2048}) {
+    inputs.push_back(create_coalesce_input(rows, wide_types, ranges, *mem_space, {0, 4, 5, 11}, 7));
+  }
+  rmm::cuda_stream side_stream;
+  check_coalesce_matches_hash_partition(inputs, {0, 1}, {}, 16, *mem_space, side_stream.view());
+}
+
+TEST_CASE("Hash partition coalesce with a string key column",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {60, 0, 140, 25}) {
+    // Column 2 is the STRING key; nulls in the key and in an INT32 payload.
+    inputs.push_back(create_coalesce_input(
+      rows, k_mixed_types, {std::nullopt, std::nullopt, std::pair{0, 15}}, *mem_space, {2, 3}, 4));
+  }
+  SECTION("string key alone")
+  {
+    check_coalesce_matches_hash_partition(inputs, {2}, {}, 5, *mem_space);
+  }
+  SECTION("string + integer key")
+  {
+    check_coalesce_matches_hash_partition(inputs, {2, 0}, {}, 3, *mem_space);
+  }
+}
+
+TEST_CASE("Hash partition coalesce outputs outlive their inputs",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  std::multiset<host_row> all_input_rows;
+  for (int rows : {80, 120, 40}) {
+    inputs.push_back(create_coalesce_input(rows, k_mixed_types, {}, *mem_space, {1, 2}));
+    auto snap = table_to_host_rows(sirius::get_cudf_table_view(*inputs.back()));
+    all_input_rows.insert(snap.begin(), snap.end());
+  }
+  auto outputs = run_coalesce(inputs, {0}, 6, *mem_space);
+  auto before  = sorted_partitions(outputs);
+
+  // Outputs must own their data: dropping every input must not affect them.
+  inputs.clear();
+  auto after = sorted_partitions(outputs);
+  REQUIRE(after == before);
+
+  std::multiset<host_row> all_output_rows;
+  for (const auto& part : after) {
+    all_output_rows.insert(part.begin(), part.end());
+  }
+  REQUIRE(all_output_rows == all_input_rows);
+}
+
+TEST_CASE("Hash partition coalesce is co-partitioned with a hash_partition sibling",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  // Phase-2 usage: one join side is coalesced, the other is partitioned per batch with
+  // hash_partition. Every key value must land in the same destination index on both sides.
+  auto* mem_space                                        = get_shared_mem_space();
+  constexpr int num_parts                                = 8;
+  const std::vector<int> key_idx                         = {0};
+  std::vector<std::optional<std::pair<int, int>>> ranges = {std::pair{0, 50}};
+
+  std::vector<std::shared_ptr<data_batch>> coalesced_side;
+  for (int rows : {200, 150, 0, 300}) {
+    coalesced_side.push_back(create_coalesce_input(rows, k_mixed_types, ranges, *mem_space, {0}));
+  }
+  auto coalesced = run_coalesce(coalesced_side, key_idx, num_parts, *mem_space);
+
+  // key cell (col 0, possibly NULL) -> destinations it appeared in.
+  std::map<host_cell, std::set<int>> key_dest;
+  for (int p = 0; p < num_parts; ++p) {
+    for (const auto& row : table_to_host_rows(sirius::get_cudf_table_view(*coalesced[p]))) {
+      key_dest[row[0]].insert(p);
+    }
+  }
+  for (int rows : {250, 90}) {
+    auto sibling = create_coalesce_input(rows, k_mixed_types, ranges, *mem_space, {0});
+    std::vector<std::shared_ptr<data_batch>> parts;
+    {
+      auto ro = sibling->to_read_only();
+      parts   = gpu_partition_impl::hash_partition(
+        ro, key_idx, num_parts, cudf::get_default_stream(), *mem_space);
+    }
+    for (int p = 0; p < num_parts; ++p) {
+      for (const auto& row : table_to_host_rows(sirius::get_cudf_table_view(*parts[p]))) {
+        key_dest[row[0]].insert(p);
+      }
+    }
+  }
+  REQUIRE(key_dest.size() > 1);
+  for (const auto& [key, dests] : key_dest) {
+    INFO("key " << (key.has_value() ? *key : std::string("NULL")));
+    REQUIRE(dests.size() == 1);
+  }
+}
+
+TEST_CASE("Hash partition coalesce partition membership is stable across calls",
+          "[operator][hash_partition][partition_coalesce]")
+{
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {500, 333, 1}) {
+    inputs.push_back(
+      create_coalesce_input(rows, k_mixed_types, {std::pair{0, 100}}, *mem_space, {0, 2}, 5));
+  }
+  auto first  = sorted_partitions(run_coalesce(inputs, {0, 2}, 9, *mem_space));
+  auto second = sorted_partitions(run_coalesce(inputs, {0, 2}, 9, *mem_space));
+  REQUIRE(first == second);
 }
