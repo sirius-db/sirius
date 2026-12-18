@@ -20,6 +20,7 @@
 
 #include "op/sirius_physical_hash_join.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "transparent/sirius_optimizer_extension.hpp"
 
 #include <catch.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
@@ -29,8 +30,10 @@
 #include <duckdb/planner/planner.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,7 +42,8 @@ namespace {
 
 /// Plans @p sql with the Sirius plan generator on @p con 's context, without running it.
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(duckdb::Connection& con,
-                                                                     std::string const& sql)
+                                                                     std::string const& sql,
+                                                                     bool copy_plan = false)
 {
   auto& context = *con.context;
   con.Query("BEGIN TRANSACTION");
@@ -56,6 +60,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(duckdb::Con
       duckdb::Optimizer optimizer(*planner.binder, context);
       plan = optimizer.Optimize(std::move(plan));
     }
+    if (copy_plan) { plan = sirius::transparent::copy_logical_plan(*plan, context); }
     plan->ResolveOperatorTypes();
     duckdb::ColumnBindingResolver resolver;
     resolver.VisitOperator(*plan);
@@ -82,9 +87,9 @@ void collect_hash_joins(sirius::op::sirius_physical_operator* root,
 }
 
 /// Number of RIGHT_SEMI / RIGHT_ANTI hash joins in the plan of @p sql that build on the kept side.
-int kept_build_joins(duckdb::Connection& con, std::string const& sql)
+int kept_build_joins(duckdb::Connection& con, std::string const& sql, bool copy_plan = false)
 {
-  auto plan = sirius_plan(con, sql);
+  auto plan = sirius_plan(con, sql, copy_plan);
   REQUIRE(plan);
   std::vector<sirius::op::sirius_physical_hash_join*> joins;
   collect_hash_joins(plan.get(), joins);
@@ -175,6 +180,157 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
   sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 100'000};
   CHECK(kept_build_joins(*con, without_array) == 1);
   CHECK(kept_build_joins(*con, with_array) == 0);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a range on the kept side is estimated from footers or from "
+                 "supplied column_statistics",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // Two files of 1000 rows; id covers [0, 2000) and the query keeps two of them.
+  run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(1000) t(i)) TO " +
+         dir.file_literal("kept0.parquet") + " (FORMAT PARQUET);");
+  run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(1000, 2000) t(i)) TO " +
+         dir.file_literal("kept1.parquet") + " (FORMAT PARQUET);");
+  auto const query = [&](std::string const& options, std::string const& files = "kept*.parquet") {
+    return "SELECT count(*), sum(id) FROM (SELECT * FROM read_parquet(" + dir.file_literal(files) +
+           options + ") WHERE id >= 100 AND id < 102) s SEMI JOIN big ON s.k = big.k";
+  };
+  std::string const supplied = ", column_statistics := MAP {'id': MAP {'min': '0', 'max': '1999'}}";
+  // Two rows fit this budget; DuckDB's estimate of the range does not.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  REQUIRE(kept_build_joins(*con, query("")) == 1);
+  REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
+  compare_gpu_vs_cpu(query(supplied));
+  // One file: its bounds are the ones DuckDB's reader holds, not column_statistics.
+  REQUIRE(kept_build_joins(*con, query("", "kept0.parquet")) == 1);
+  // Transparent execution plans a copy whose bind no longer has an open reader.
+  REQUIRE(kept_build_joins(*con, query("", "kept0.parquet"), true) == 1);
+  // Supplying facts for k leaves id's endpoints with the reader and its cached copy.
+  auto const partial =
+    query(", column_statistics := MAP {'k': MAP {'null_count': '0'}}", "kept0.parquet");
+  REQUIRE(kept_build_joins(*con, partial) == 1);
+  REQUIRE(kept_build_joins(*con, partial, true) == 1);
+  // Facts supplied for id itself still take precedence, even without min and max.
+  auto const no_bounds =
+    query(", column_statistics := MAP {'id': MAP {'null_count': '0'}}", "kept0.parquet");
+  REQUIRE(kept_build_joins(*con, no_bounds, true) == 0);
+  // Without the footers only the supplied statistics give the range's share.
+  run_ok("SET parquet_footer_statistics=false");
+  REQUIRE(kept_build_joins(*con, query("")) == 0);
+  REQUIRE(kept_build_joins(*con, query("", "kept0.parquet"), true) == 0);
+  REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a kept-side range is estimated only from exact integer bounds",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // Two files of 4000 rows. id holds the eight values from 2^53, which a double cannot tell
+  // apart. name holds no NULL, so the footers give it a null count and no numeric bounds.
+  for (auto const* part : {"0", "1"}) {
+    run_ok(
+      "COPY (SELECT (2 * i)::INTEGER AS k, (9007199254740992 + i % 8)::BIGINT AS id, "
+      "'n' || (i % 8)::VARCHAR AS name FROM range(4000) t(i)) TO " +
+      dir.file_literal(std::string("wide") + part + ".parquet") + " (FORMAT PARQUET);");
+  }
+  auto const query = [&](std::string const& filter, std::string const& options = "") {
+    return "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+           dir.file_literal("wide*.parquet") + options + ") WHERE " + filter +
+           ") s SEMI JOIN big ON s.k = big.k";
+  };
+  // No estimate below fits this budget.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  // One of the eight values keeps an eighth of the rows, not the empty range a double gives.
+  REQUIRE(kept_build_joins(*con, query("id < 9007199254740993")) == 0);
+  // A string range keeps DuckDB's estimate, under the footers' statistics and under supplied ones.
+  std::string const by_name = "name >= 'n0' AND name < 'n1'";
+  REQUIRE(kept_build_joins(*con, query(by_name)) == 0);
+  REQUIRE(kept_build_joins(
+            *con, query(by_name, ", column_statistics := MAP {'name': MAP {'null_count': '0'}}")) ==
+          0);
+  compare_gpu_vs_cpu(query(by_name));
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a DATE range with an infinite bound keeps DuckDB's estimate",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // 7,999 rows spread over eight days and one 'infinity': a range estimated from that maximum
+  // would keep almost nothing, where a day keeps an eighth of the rows.
+  run_ok(
+    "COPY (SELECT (2 * i)::INTEGER AS k, CASE WHEN i = 7999 THEN DATE 'infinity' ELSE "
+    "DATE '2026-01-01' + (i % 8)::INTEGER END AS d FROM range(8000) t(i)) TO " +
+    dir.file_literal("dates.parquet") + " (FORMAT PARQUET);");
+  auto const query = "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+                     dir.file_literal("dates.parquet") +
+                     ") WHERE d < DATE '2026-01-02') s SEMI JOIN big ON s.k = big.k";
+  // No estimate of the 1,000 rows the range keeps fits this budget.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  REQUIRE(kept_build_joins(*con, query) == 0);
+  compare_gpu_vs_cpu(query);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a finite DATE outlier triggers measured local fallback",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // One far-future date makes the first day look like one row. Its 1,000 rows exceed
+  // the budget even after the join's dynamic filters prune the kept input.
+  run_ok(
+    "COPY (SELECT (2 * i)::INTEGER AS k, CASE WHEN i = 7999 THEN DATE '9999-12-31' ELSE "
+    "DATE '2026-01-01' + (i % 8)::INTEGER END AS d FROM range(8000) t(i)) TO " +
+    dir.file_literal("skew.parquet") + " (FORMAT PARQUET);");
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+  for (auto const* kind : {"SEMI", "ANTI"}) {
+    auto const query = "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+                       dir.file_literal("skew.parquet") + ") WHERE d < DATE '2026-01-02') s " +
+                       kind + " JOIN big ON s.k = big.k";
+    INFO(query);
+    sirius::test::scoped_recording_log_sink logs("debug");
+    compare_gpu_vs_cpu(query);
+    // Either join mode returns the same rows. Check the plan and the runtime choice
+    // from this execution to prove the measurement overrode the estimate.
+    auto const records = logs.records();
+    CHECK(std::any_of(records.begin(), records.end(), [](auto const& record) {
+      return record.message.find("builds on its kept side and streams the probe") !=
+             std::string::npos;
+    }));
+    CHECK(std::any_of(records.begin(), records.end(), [](auto const& record) {
+      return record.message.find("Join Mode: STANDARD") != std::string::npos;
+    }));
+  }
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a range on an integer wider than 64 bits keeps DuckDB's "
+                 "estimate",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // A Parquet file holds no 128-bit integer, so the scan's schema option gives id its type. The
+  // file, the supplied bounds and the two-row range are the same for every type.
+  run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(2000) t(i)) TO " +
+         dir.file_literal("typed.parquet") + " (FORMAT PARQUET, FIELD_IDS {k: 1, id: 2});");
+  auto const query = [&](std::string const& id_type) {
+    return "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+           dir.file_literal("typed.parquet") +
+           ", schema = MAP {1: {name: 'k', type: 'INTEGER', default_value: NULL}, "
+           "2: {name: 'id', type: '" +
+           id_type +
+           "', default_value: NULL}}, "
+           "column_statistics := MAP {'id': MAP {'min': '0', 'max': '1999'}}) "
+           "WHERE id >= 100 AND id < 102) s SEMI JOIN big ON s.k = big.k";
+  };
+  // Two rows fit this budget; DuckDB's estimate of the range does not.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  REQUIRE(kept_build_joins(*con, query("UBIGINT")) == 1);
+  // rows_in_value_range() multiplies in 128 bits, which holds the product only for 64-bit bounds.
+  REQUIRE(kept_build_joins(*con, query("HUGEINT")) == 0);
+  REQUIRE(kept_build_joins(*con, query("UHUGEINT")) == 0);
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,

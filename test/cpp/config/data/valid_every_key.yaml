@@ -22,7 +22,7 @@ sirius:
       disk_id: 1
       capacity_bytes: 2TiB
       downgrade_root_dirs: /tmp
-      allow_gds: false
+      allow_gds: true
   max_concurrent_queries: 2
   executor:
     task_creator:

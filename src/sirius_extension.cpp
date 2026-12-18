@@ -95,9 +95,11 @@
 #include "late_mat/column_origin.hpp"
 #include "late_mat/pin_uniqueness.hpp"
 #include "log/logging.hpp"
+#include "op/discard_copy_function.hpp"
 #include "op/result/host_table_chunk_reader.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "pin_table.hpp"
@@ -677,6 +679,11 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
           sirius::references_sirius_owned_s3_parquet(data.cpu_fallback_query)) {
         gpu_error.Throw();
       }
+      // A discard COPY measures or checks the GPU run. This function's only fallback reruns the
+      // SQL on DuckDB, so a statement that holds one is not answered that way, whether its plan
+      // or its run failed.
+      sirius::transparent::require_non_discard_cpu_replay(data.source_policy,
+                                                          gpu_error.RawMessage());
       if (!duckdb_fallback_enabled(context)) {
         // Match transparent execution: keep ordinary types, but do not let a GPU
         // INTERNAL/FATAL error invalidate the database.
@@ -2548,6 +2555,10 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   // it wherever Sirius is loaded, not just on the FFI's embedded DuckDB, so a fragment plan binds
   // on the transparent path too.
   sirius::exec::register_stream_source_function(instance);
+  // sirius_generate(...): synthetic data produced on the GPU by the GENERATOR source.
+  sirius::op::scan::generator::register_generate_function(instance);
+  // COPY ... (FORMAT sirius_discard): runs a query and drops its rows.
+  sirius::op::register_discard_copy_function(instance);
 
   auto transaction = CatalogTransaction::GetSystemTransaction(instance);
   auto& catalog    = Catalog::GetSystemCatalog(instance);

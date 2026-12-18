@@ -30,6 +30,7 @@
 #include "scan_manager/preparation_identity.hpp"
 #include "scan_manager/preparation_slot.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -2557,8 +2558,7 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   CHECK(publications == 1);
   CHECK(completion.has_error() == (read_fails || reason != sm::stop_reason::normal_eos));
   if (reason == sm::stop_reason::user_cancel)
-    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()),
-                    duckdb::InterruptException);
+    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()), sirius::query_interrupted);
   if (reason == sm::stop_reason::failure_induced)
     CHECK_THROWS_WITH(std::rethrow_exception(completion.terminal_error()), "original failure");
   CHECK(failures == (push && read_fails ? 1 : 0));
@@ -2740,7 +2740,9 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
   REQUIRE(entered);
   CHECK(publications == 1);
   CHECK(completion.has_error() == (which != mode::normal_eos));
-  if (which == mode::user_cancel || which == mode::no_token_interrupt)
+  if (which == mode::user_cancel)
+    CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()), sirius::query_interrupted);
+  if (which == mode::no_token_interrupt)
     CHECK_THROWS_AS(std::rethrow_exception(completion.terminal_error()),
                     duckdb::InterruptException);
   if (which == mode::failure_induced)

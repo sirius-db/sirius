@@ -152,7 +152,8 @@ if(SIRIUS_ENABLE_MELD_UNITS)
     sirius_unittest
     PRIVATE test/cpp/meld/test_meld_plan_writer.cpp
             test/cpp/meld/test_meld_unit.cpp
-            test/cpp/meld/test_meld_units_integration.cpp)
+            test/cpp/meld/test_meld_units_integration.cpp
+            test/cpp/meld/test_meld_units_tpch.cpp)
 endif()
 
 target_link_libraries(
@@ -211,6 +212,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
+    test/cpp/utils/test_cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
     test/cpp/utils/sirius_extension_loader.cpp)
   target_include_directories(
@@ -237,6 +239,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--wrap=cudaMemcpyAsync"
     "LINKER:--wrap=cudaMemcpyBatchAsync"
     "LINKER:--wrap=cudaStreamSynchronize"
+    "LINKER:--wrap=cudaStreamQuery"
     "LINKER:--wrap=cuLaunchKernel"
     "LINKER:--wrap=_ZN9cucascade6memory21exclusive_stream_pool14acquire_streamENS1_21stream_acquire_policyE"
     "LINKER:--wrap=cudaMemcpyPeerAsync"
@@ -291,11 +294,14 @@ target_compile_definitions(
 # sirius_distributed_unittest — the tests a change to distributed execution is
 # checked with, as a binary of their own: a header edit then compiles about 60
 # test objects and not all of sirius_unittest. A test file joins when one of its
-# cases carries one of the tags below; the first five files are what they share.
+# cases carries one of the tags below or it provides shared test coverage.
 # -----------------------------------------------------------------------------
 set(_distributed_test_sources
-    test/cpp/unittest.cpp test/cpp/utils/pipeline_conversion_test_utils.cpp
-    test/cpp/utils/s3_backend.cpp test/cpp/utils/sirius_test_env.cpp
+    test/cpp/config/test_public_execution_internal.cpp
+    test/cpp/unittest.cpp
+    test/cpp/utils/pipeline_conversion_test_utils.cpp
+    test/cpp/utils/s3_backend.cpp
+    test/cpp/utils/sirius_test_env.cpp
     test/cpp/utils/utils.cpp)
 foreach(_source IN LISTS TEST_SOURCES)
   file(
@@ -686,8 +692,9 @@ set_target_properties(
              CXX_SCAN_FOR_MODULES OFF
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
 
-# The test defines the object-store C functions itself to record what the C++
-# wrappers pass; no production source may be linked.
+# The test defines the object-store C functions, and the few context and plan
+# functions the shared error conversion needs, to record what the C++ wrappers
+# pass; no production source may be linked.
 add_executable(sirius_object_store_cpp_abi_unittest
                test/cpp/object_store_scope/test_cpp_object_store_abi.cpp)
 target_compile_features(sirius_object_store_cpp_abi_unittest PRIVATE cxx_std_23)
@@ -700,9 +707,11 @@ set_target_properties(
                                       "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
 # The test replaces operator new, which the static ThreadSanitizer runtime of
 # Clang defines as well; link the shared runtime there.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _sirius_build_type)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-   AND CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+   AND "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_sirius_build_type}}" MATCHES
+       "-fsanitize=([^ ]*,)?thread")
   execute_process(
     COMMAND ${CMAKE_CXX_COMPILER} -print-runtime-dir
     OUTPUT_VARIABLE _sirius_clang_runtime_dir

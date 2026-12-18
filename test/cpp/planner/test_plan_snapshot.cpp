@@ -24,7 +24,9 @@
 #include "op/plan_snapshot.hpp"
 #include "op/plan_walk.hpp"
 #include "op/sirius_physical_cte.hpp"
+#include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_replicate.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/sirius_pipeline_converter.hpp"
@@ -41,6 +43,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -380,6 +383,25 @@ TEST_CASE("plan_snapshot copies the plan and outlives it", "[planner][explain]")
   }
 }
 
+TEST_CASE("plan_snapshot owns REPLICATE output limits", "[planner][explain]")
+{
+  auto const max_bytes = GENERATE(std::size_t{4096}, std::numeric_limits<std::size_t>::max());
+  auto root            = make_op(SiriusPhysicalOperatorType::PROJECTION);
+  root->children.push_back(duckdb::make_uniq<sirius::op::sirius_physical_replicate>(
+    int_types(), sirius::op::gpu_replicate_impl::limits{123, max_bytes}, 1));
+
+  auto const snapshot = plan_snapshot::capture(*root);
+  root.reset();
+
+  CHECK(std::holds_alternative<std::monostate>(snapshot.root().params()));
+  REQUIRE(snapshot.root().children().size() == 1);
+  auto const* params =
+    std::get_if<plan_snapshot::replicate_params>(&snapshot.root().children().front().params());
+  REQUIRE(params != nullptr);
+  CHECK(params->max_rows == 123);
+  CHECK(params->max_bytes == max_bytes);
+}
+
 TEST_CASE("plan_walk rejects a RESULT_COLLECTOR root", "[planner][explain]")
 {
   auto const collector = make_op(SiriusPhysicalOperatorType::RESULT_COLLECTOR);
@@ -511,4 +533,35 @@ TEST_CASE("plan_walk covers every scheduled operator of real plans",
       CHECK(flatten(snapshot).size() > count_routing_only(snapshot));
     }
   }
+}
+
+TEST_CASE("plan_snapshot owns DENSE_COUNT_JOIN display parameters", "[planner][explain]")
+{
+  auto const counted_value = GENERATE(
+    std::optional<std::size_t>{}, std::optional<std::size_t>{0}, std::optional<std::size_t>{7});
+  auto const max_bytes = (std::uint64_t{1} << 40) + 123;
+  auto root            = make_op(SiriusPhysicalOperatorType::PROJECTION);
+  auto types           = int_types();
+  types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
+  auto join = duckdb::make_uniq<sirius::op::sirius_physical_dense_count_join>(
+    std::move(types), 42, 3, 5, counted_value, max_bytes);
+  CHECK(join->params_to_string() == " (preserved_key=3, counted_key=5" +
+                                      (counted_value
+                                         ? ", count_col=" + std::to_string(*counted_value)
+                                         : std::string(", count_star")) +
+                                      ", max_bins_bytes=" + std::to_string(max_bytes) + ")");
+  root->children.push_back(std::move(join));
+  auto snapshot = plan_snapshot::capture(*root);
+  root.reset();
+  auto const copy = snapshot;
+  CHECK(std::holds_alternative<std::monostate>(copy.root().params()));
+  REQUIRE(copy.root().children().size() == 1);
+  auto const& child = copy.root().children().front();
+  CHECK(child.type() == SiriusPhysicalOperatorType::DENSE_COUNT_JOIN);
+  auto const* params = std::get_if<plan_snapshot::dense_count_join_params>(&child.params());
+  REQUIRE(params != nullptr);
+  CHECK(params->preserved_key_idx == 3);
+  CHECK(params->counted_key_idx == 5);
+  CHECK(params->counted_value_idx == counted_value);
+  CHECK(params->max_bins_bytes == max_bytes);
 }

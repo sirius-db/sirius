@@ -2,6 +2,7 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "io/s3/scope_policy.hpp"
+#include "sirius/exception.hpp"
 
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -34,6 +36,8 @@ sirius_status checked(sirius_error** error, F&& operation) noexcept
       return sirius_status{SIRIUS_SUCCESS};
     } catch (const plan_input_error& e) {
       return sirius::c_api::fail(SIRIUS_INVALID_ARGUMENT, e.what(), error);
+    } catch (const sirius::not_implemented_exception& e) {
+      return sirius::c_api::fail(SIRIUS_UNSUPPORTED, e.what(), error);
     }
   });
 }
@@ -101,6 +105,16 @@ std::string expression_text(const sirius_expression& expression,
   definitions += label + " = " + value + "\n";
   return label;
 }
+
+const char* field_type_name(sirius_data_type type)
+{
+  switch (type) {
+    case SIRIUS_TYPE_BOOLEAN: return "Boolean";
+    case SIRIUS_TYPE_INT64: return "Int64";
+    default: throw plan_input_error("Unsupported field type");
+  }
+}
+
 std::string describe(const sirius_plan_node& root)
 {
   std::string result;
@@ -126,10 +140,11 @@ std::string describe(const sirius_plan_node& root)
       } show{result};
       std::visit(show, scan->source());
       node = nullptr;
+    } else if (const auto* value = std::get_if<filter>(&node->value)) {
+      result += "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")\n";
+      node = value->input.get();
     } else {
-      const auto& value = std::get<filter>(node->value);
-      result += "Filter(" + expression_text(*value.predicate, expressions, definitions) + ")\n";
-      node = value.input.get();
+      throw sirius::not_implemented_exception("Plan description does not support this plan node");
     }
     indentation += 2;
   }
@@ -137,8 +152,7 @@ std::string describe(const sirius_plan_node& root)
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
     const auto& field = root.schema->fields[i];
     if (i) { result += ", "; }
-    result += quoted(field.name) + ": " + (field.type == SIRIUS_TYPE_INT64 ? "Int64" : "Boolean") +
-              (field.nullable ? "?" : "");
+    result += quoted(field.name) + ": " + field_type_name(field.type) + (field.nullable ? "?" : "");
   }
   return definitions + result + '\n';
 }
@@ -180,8 +194,7 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       auto name = bytes(fields[i].name, fields[i].name_size);
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
-      require(fields[i].type == SIRIUS_TYPE_BOOLEAN || fields[i].type == SIRIUS_TYPE_INT64,
-              "Unsupported field type");
+      field_type_name(fields[i].type);
       require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
       result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
     }
@@ -262,12 +275,17 @@ sirius_status sirius_expression_compare(const sirius_expression* left,
             "Comparison operands belong to different input scopes");
     auto depth = 1 + std::max(left->depth, right->depth);
     require(depth <= max_depth, "Expression depth exceeds 256");
-    auto scope = acquire(left->scope ? left->scope.get() : right->scope.get());
+    constexpr auto size_limit = std::numeric_limits<size_t>::max();
+    const auto expanded_nodes = left->expanded_nodes >= size_limit - right->expanded_nodes
+                                  ? size_limit
+                                  : left->expanded_nodes + right->expanded_nodes + 1;
+    auto scope                = acquire(left->scope ? left->scope.get() : right->scope.get());
     return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
                                  left->nullable || right->nullable,
                                  std::move(scope),
                                  comparison{acquire(left), acquire(right), operation},
-                                 depth);
+                                 depth,
+                                 expanded_nodes);
   });
 }
 sirius_status sirius_plan_filter(const sirius_plan_node* input,
@@ -295,9 +313,10 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 }
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
-  return node ? (std::holds_alternative<parquet_scan>(node->value) ? SIRIUS_NODE_PARQUET_SCAN
-                                                                   : SIRIUS_NODE_FILTER)
-              : 0;
+  if (!node) { return 0; }
+  if (std::holds_alternative<parquet_scan>(node->value)) { return SIRIUS_NODE_PARQUET_SCAN; }
+  if (std::holds_alternative<filter>(node->value)) { return SIRIUS_NODE_FILTER; }
+  return 0;
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "compression/simpatico_compressed_representation.hpp"
+#include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
 
 #include <cuda/stream>
@@ -27,6 +29,7 @@
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -48,6 +51,46 @@ struct lock_to_new_batch {
 
 using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_to_new_batch>;
 
+namespace detail {
+
+/// Orders work enqueued next on @p stream after the writer of @p data when it is a GPU table. Any
+/// other representation has no writer to wait for.
+inline void wait_for_gpu_writer(const cucascade::idata_representation* data,
+                                ::cuda::stream_ref stream)
+{
+  if (auto const* gpu = dynamic_cast<const cucascade::gpu_table_representation*>(data)) {
+    gpu->wait_for_writer(stream);
+  }
+}
+
+/**
+ * @brief Rebind the deallocation of @p batch to @p stream, so its buffers return to that stream's
+ * free list.
+ *
+ * Tries the exclusive lock without blocking on other readers and skips the rebind when the lock is
+ * unavailable. Rebinds only a batch that lies in the GPU space @p stream belongs to, after waiting
+ * for the batch's writer.
+ *
+ * @param target_space  Space @p stream belongs to; nullptr means the batch's current space.
+ */
+inline void try_rebind_stream(const std::shared_ptr<cucascade::data_batch>& batch,
+                              const cucascade::memory::memory_space* target_space,
+                              ::cuda::stream_ref stream)
+{
+  if (std::optional<cucascade::mutable_data_batch> mut = batch->try_to_mutable()) {
+    const auto* current_space = mut->get_memory_space();
+    const auto* rebind_target = target_space != nullptr ? target_space : current_space;
+    if (current_space != nullptr && rebind_target != nullptr &&
+        current_space->get_id() == rebind_target->get_id() &&
+        rebind_target->get_tier() == cucascade::memory::Tier::GPU) {
+      wait_for_gpu_writer(mut->get_data(), stream);
+      mut->rebind_stream(stream);
+    }
+  }
+}
+
+}  // namespace detail
+
 /**
  * @brief Lock or prepare a single data batch for processing in the requested memory space.
  *
@@ -67,13 +110,13 @@ using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_
  *   converted in-place, freeing the spilled copy — intentional move semantics for the common
  *   single-consumer case. The returned accessor references the same batch. If a concurrent
  *   consumer converted the batch during the (non-atomic) lock upgrade, the state observed under
- *   the exclusive lock is re-dispatched: same space -> no-op; a different GPU -> clone (a
- *   GPU-resident batch is never moved cross-device); still host/disk -> move as planned.
+ *   the exclusive lock is re-dispatched: same space -> wait for its writer; a different GPU ->
+ * clone (a GPU-resident batch is never moved cross-device); still host/disk -> move as planned.
  *
  * @param batch                   The batch to lock/prepare.
  * @param requested_memory_space  Target memory space; may be nullptr to use the batch's current
  *                                space.
- * @param stream                  CUDA stream used for any data-movement kernels.
+ * @param stream                  Consumer CUDA stream, also used for data movement.
  * @return A read_only_data_batch holding the shared lock (on the clone for cross-GPU inputs),
  *         or std::nullopt on failure.
  * @throws rmm::out_of_memory  If a GPU memory allocation fails during the conversion or clone.
@@ -85,25 +128,9 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
 {
   if (!batch) { return std::nullopt; }
 
-  // Opportunistic stream rebind (best-effort, non-blocking): if the batch already resides in
-  // the target GPU memory space, rebind its deallocation stream to this task's stream so that
-  // when the task later frees the data the free lands on the active stream's free list rather
-  // than on the stream the data was produced on. We use try_to_mutable() so we never block --
-  // if another reader holds the batch (e.g. a probe task on another GPU sharing a build batch)
-  // or it is otherwise busy, we simply skip the rebind; correctness is unaffected. Gating on a
-  // space match guarantees the stream and the data live on the same device (important for
-  // multi-GPU). The mismatch case below converts via `stream`, which already allocates the new
-  // table on it, so no rebind is needed there.
-  if (std::optional<cucascade::mutable_data_batch> mut = batch->try_to_mutable()) {
-    const auto* current_space = mut->get_memory_space();
-    const auto* rebind_target =
-      requested_memory_space != nullptr ? requested_memory_space : current_space;
-    if (current_space != nullptr && rebind_target != nullptr &&
-        current_space->get_id() == rebind_target->get_id() &&
-        rebind_target->get_tier() == cucascade::memory::Tier::GPU) {
-      mut->rebind_stream(stream);
-    }
-  }
+  // A skipped rebind still has its read ordered below. The mismatch path allocates new buffers on
+  // the consumer stream, so it needs no rebind.
+  detail::try_rebind_stream(batch, requested_memory_space, stream);
 
   // Acquire a read-only lock
   cucascade::read_only_data_batch read_accessor = batch->to_read_only();
@@ -113,9 +140,11 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
     requested_memory_space != nullptr ? requested_memory_space : read_accessor.get_memory_space();
   if (target_space == nullptr) { return std::nullopt; }
 
-  // Memory space matches — return the read-only accessor directly
+  // Order the representation protected by this lease. Rebinding can be skipped, and the batch
+  // can change between releasing the exclusive lock and acquiring this shared lock.
   if (read_accessor.get_memory_space() != nullptr &&
       read_accessor.get_memory_space()->get_id() == target_space->get_id()) {
+    detail::wait_for_gpu_writer(read_accessor.get_data(), stream);
     return lock_to_existing_batch{.ro_lock = std::move(read_accessor)};
   }
 
@@ -153,16 +182,9 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
         // concurrent consumer of a shared spilled batch may have converted it in the gap.
         // Re-dispatch on the state observed under the exclusive lock:
         const auto* current_space = mut_accessor.get_memory_space();
-        if (current_space != nullptr && current_space->get_id() == target_space->get_id()) {
-          // Already in the target space — skip the wasteful same-space deep copy.
-          std::ignore = cucascade::data_batch::to_idle(
-            std::move(mut_accessor));  // release the exclusive write lock
-          return lock_to_existing_batch{
-            .ro_lock = batch->to_read_only(),
-          };
-        }
-
-        if (mut_accessor.get_current_tier() == cucascade::memory::Tier::GPU) {
+        bool const already_in_target =
+          current_space != nullptr && current_space->get_id() == target_space->get_id();
+        if (!already_in_target && mut_accessor.get_current_tier() == cucascade::memory::Tier::GPU) {
           // Upgraded to a DIFFERENT GPU in the gap: never move a GPU-resident batch cross-device
           // (that would steal it from the device that just materialized it) — clone instead. The
           // clone happens under the exclusive lock we already hold; pinning the state here avoids
@@ -176,15 +198,26 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
           };
           // mut_accessor to the original batch dropped.
         }
-        mut_accessor.convert_to<cucascade::gpu_table_representation>(
-          registry, target_space, stream);
+        if (!already_in_target) {
+          auto const source_tier  = mut_accessor.get_current_tier();
+          auto const source_bytes = mut_accessor.get_data()->get_size_in_bytes();
+          auto const compressed   = is_simpatico_compressed_representation(mut_accessor.get_data());
+          auto const started      = std::chrono::steady_clock::now();
+          mut_accessor.convert_to<cucascade::gpu_table_representation>(
+            registry, target_space, stream);
+          spill::io_stats::get().record_reload(source_tier,
+                                               source_bytes,
+                                               mut_accessor.get_data()->get_size_in_bytes(),
+                                               spill::micros_since(started),
+                                               compressed);
+        }
 
         // exclusive mutable access dropped.
       }
 
-      return lock_to_existing_batch{
-        .ro_lock = batch->to_read_only(),
-      };
+      auto ready = batch->to_read_only();
+      detail::wait_for_gpu_writer(ready.get_data(), stream);
+      return lock_to_existing_batch{.ro_lock = std::move(ready)};
     }
     case cucascade::memory::Tier::HOST: {
       {
@@ -221,6 +254,44 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
                        read_accessor.get_batch_id());
       return std::nullopt;
   }
+}
+
+/**
+ * @brief Read-lock a batch where it is, in whatever tier and memory space it currently has.
+ *
+ * For inputs the consumer reads itself (pipelineable_operator_data::materializes_on_gpu() ==
+ * false): no conversion and no cross-GPU clone.
+ *
+ * A batch that lies in @p stream_memory_space is handled as lock_and_prepare_batch handles a batch
+ * already in the requested space: its deallocation is rebound to @p stream, and work enqueued next
+ * on @p stream is ordered after the batch's writer. A batch in any other space gets neither. A
+ * batch on another GPU must not be bound to a stream of this one, and whatever reads a batch
+ * outside the task's space orders itself after the writer, as the cuCascade converters do.
+ *
+ * @param batch                The batch to lock.
+ * @param stream_memory_space  Memory space @p stream belongs to; may be nullptr (no rebind and no
+ *                             wait).
+ * @param stream               The task's CUDA stream.
+ * @return The shared lock on @p batch, or std::nullopt on failure.
+ */
+inline std::optional<lock_and_prepare_batch_result> lock_batch_in_place(
+  const std::shared_ptr<cucascade::data_batch>& batch,
+  const cucascade::memory::memory_space* stream_memory_space,
+  ::cuda::stream_ref stream)
+{
+  if (!batch) { return std::nullopt; }
+  if (stream_memory_space != nullptr) {
+    detail::try_rebind_stream(batch, stream_memory_space, stream);
+  }
+  cucascade::read_only_data_batch read_accessor = batch->to_read_only();
+  const auto* current_space                     = read_accessor.get_memory_space();
+  if (current_space == nullptr) { return std::nullopt; }
+  // Order the representation this lock protects: the rebind can be skipped, and the batch can
+  // change between releasing the exclusive lock and acquiring this shared one.
+  if (stream_memory_space != nullptr && current_space->get_id() == stream_memory_space->get_id()) {
+    detail::wait_for_gpu_writer(read_accessor.get_data(), stream);
+  }
+  return lock_to_existing_batch{.ro_lock = std::move(read_accessor)};
 }
 
 }  // namespace pipeline

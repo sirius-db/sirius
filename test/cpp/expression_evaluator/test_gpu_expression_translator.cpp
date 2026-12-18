@@ -99,23 +99,18 @@ std::unique_ptr<cudf::table> make_int32_table(std::vector<int32_t> const& values
   return std::make_unique<cudf::table>(std::move(cols));
 }
 
-/// Build a two-column table from host vectors of int32 values.
-std::unique_ptr<cudf::table> make_int32x2_table(std::vector<int32_t> const& col0_vals,
-                                                std::vector<int32_t> const& col1_vals)
+/// Build a two-column table from host vectors of numeric values.
+template <typename T>
+std::unique_ptr<cudf::table> make_numeric_pair_table(std::vector<T> const& col0_vals,
+                                                     std::vector<T> const& col1_vals)
 {
   auto const n = static_cast<cudf::size_type>(col0_vals.size());
   auto c0      = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n, cudf::mask_state::UNALLOCATED, stream, mr);
+    cudf::data_type{cudf::type_to_id<T>()}, n, cudf::mask_state::UNALLOCATED, stream, mr);
   auto c1 = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n, cudf::mask_state::UNALLOCATED, stream, mr);
-  cudaMemcpy(c0->mutable_view().data<int32_t>(),
-             col0_vals.data(),
-             sizeof(int32_t) * n,
-             cudaMemcpyHostToDevice);
-  cudaMemcpy(c1->mutable_view().data<int32_t>(),
-             col1_vals.data(),
-             sizeof(int32_t) * n,
-             cudaMemcpyHostToDevice);
+    cudf::data_type{cudf::type_to_id<T>()}, n, cudf::mask_state::UNALLOCATED, stream, mr);
+  cudaMemcpy(c0->mutable_view().data<T>(), col0_vals.data(), sizeof(T) * n, cudaMemcpyHostToDevice);
+  cudaMemcpy(c1->mutable_view().data<T>(), col1_vals.data(), sizeof(T) * n, cudaMemcpyHostToDevice);
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(std::move(c0));
   cols.push_back(std::move(c1));
@@ -423,7 +418,7 @@ TEST_CASE("translator: comparison between two columns", "[expression_translator]
 {
   std::vector<int32_t> col0 = {1, 5, 3, 8, 2};
   std::vector<int32_t> col1 = {4, 2, 3, 7, 9};
-  auto table                = make_int32x2_table(col0, col1);
+  auto table                = make_numeric_pair_table(col0, col1);
   auto tv                   = table->view();
 
   // Build: col(0) > col(1)
@@ -527,25 +522,25 @@ TEST_CASE("translator: DISTINCT FROM join condition is supported", "[expression_
 
 TEST_CASE("translator: addition col(0) + 10", "[expression_translator]")
 {
-  std::vector<int32_t> values = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-  auto table                  = make_int32_table(values);
-  auto tv                     = table->view();
+  std::vector<double> values = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  auto table                 = make_float64_table(values);
+  auto tv                    = table->view();
 
   // Build: col(0) + 10
   std::vector<std::unique_ptr<ast_node>> args;
-  args.push_back(make_ref(0));
-  args.push_back(make_int_const(10));
+  args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  args.push_back(make_double_const(10));
   auto expr =
-    make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::DOUBLE));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *expr);
   REQUIRE(ast_tree.has_value());
 
   auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-  auto host_vals = copy_column_to_host<int32_t>(result->view());
+  auto host_vals = copy_column_to_host<double>(result->view());
 
-  std::vector<int32_t> expected;
+  std::vector<double> expected;
   for (auto v : values) {
     expected.push_back(v + 10);
   }
@@ -554,24 +549,24 @@ TEST_CASE("translator: addition col(0) + 10", "[expression_translator]")
 
 TEST_CASE("translator: subtraction col(0) - 3", "[expression_translator]")
 {
-  std::vector<int32_t> values = {10, 20, 30, 40, 50};
-  auto table                  = make_int32_table(values);
-  auto tv                     = table->view();
+  std::vector<double> values = {10, 20, 30, 40, 50};
+  auto table                 = make_float64_table(values);
+  auto tv                    = table->view();
 
   std::vector<std::unique_ptr<ast_node>> args;
-  args.push_back(make_ref(0));
-  args.push_back(make_int_const(3));
+  args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  args.push_back(make_double_const(3));
   auto expr =
-    make_func(sirius::function_id::sub, std::move(args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::sub, std::move(args), logical_type::make(type_id::DOUBLE));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *expr);
   REQUIRE(ast_tree.has_value());
 
   auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-  auto host_vals = copy_column_to_host<int32_t>(result->view());
+  auto host_vals = copy_column_to_host<double>(result->view());
 
-  std::vector<int32_t> expected;
+  std::vector<double> expected;
   for (auto v : values) {
     expected.push_back(v - 3);
   }
@@ -580,24 +575,24 @@ TEST_CASE("translator: subtraction col(0) - 3", "[expression_translator]")
 
 TEST_CASE("translator: multiplication col(0) * 2", "[expression_translator]")
 {
-  std::vector<int32_t> values = {1, 2, 3, 4, 5};
-  auto table                  = make_int32_table(values);
-  auto tv                     = table->view();
+  std::vector<double> values = {1, 2, 3, 4, 5};
+  auto table                 = make_float64_table(values);
+  auto tv                    = table->view();
 
   std::vector<std::unique_ptr<ast_node>> args;
-  args.push_back(make_ref(0));
-  args.push_back(make_int_const(2));
+  args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  args.push_back(make_double_const(2));
   auto expr =
-    make_func(sirius::function_id::mul, std::move(args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::mul, std::move(args), logical_type::make(type_id::DOUBLE));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *expr);
   REQUIRE(ast_tree.has_value());
 
   auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-  auto host_vals = copy_column_to_host<int32_t>(result->view());
+  auto host_vals = copy_column_to_host<double>(result->view());
 
-  std::vector<int32_t> expected;
+  std::vector<double> expected;
   for (auto v : values) {
     expected.push_back(v * 2);
   }
@@ -684,25 +679,25 @@ TEST_CASE("translator: modulo col(0) % 3", "[expression_translator]")
 
 TEST_CASE("translator: col(0) + col(1)", "[expression_translator]")
 {
-  std::vector<int32_t> col0 = {1, 2, 3, 4, 5};
-  std::vector<int32_t> col1 = {10, 20, 30, 40, 50};
-  auto table                = make_int32x2_table(col0, col1);
-  auto tv                   = table->view();
+  std::vector<double> col0 = {1, 2, 3, 4, 5};
+  std::vector<double> col1 = {10, 20, 30, 40, 50};
+  auto table               = make_numeric_pair_table(col0, col1);
+  auto tv                  = table->view();
 
   std::vector<std::unique_ptr<ast_node>> args;
-  args.push_back(make_ref(0));
-  args.push_back(make_ref(1));
+  args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  args.push_back(make_ref_typed(1, logical_type::make(type_id::DOUBLE)));
   auto expr =
-    make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::DOUBLE));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *expr);
   REQUIRE(ast_tree.has_value());
 
   auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-  auto host_vals = copy_column_to_host<int32_t>(result->view());
+  auto host_vals = copy_column_to_host<double>(result->view());
 
-  std::vector<int32_t> expected;
+  std::vector<double> expected;
   for (size_t i = 0; i < col0.size(); ++i) {
     expected.push_back(col0[i] + col1[i]);
   }
@@ -903,7 +898,9 @@ TEST_CASE("translator: CAST to INT64", "[expression_translator]")
   auto tv                     = table->view();
 
   // Build: CAST(col(0) AS BIGINT)
-  auto cast_expr = make_cast(make_ref(0), logical_type::make(type_id::BIGINT), /*try_cast=*/false);
+  auto cast_expr = make_cast(make_ref_typed(0, logical_type::make(type_id::INTEGER)),
+                             logical_type::make(type_id::BIGINT),
+                             /*try_cast=*/false);
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *cast_expr);
@@ -1154,38 +1151,38 @@ TEST_CASE("translator: TRY operator returns nullopt", "[expression_translator]")
 
 TEST_CASE("translator: nested arithmetic (col(0) + 1) * (col(1) - 2)", "[expression_translator]")
 {
-  std::vector<int32_t> col0 = {1, 2, 3, 4, 5};
-  std::vector<int32_t> col1 = {10, 20, 30, 40, 50};
-  auto table                = make_int32x2_table(col0, col1);
-  auto tv                   = table->view();
+  std::vector<double> col0 = {1, 2, 3, 4, 5};
+  std::vector<double> col1 = {10, 20, 30, 40, 50};
+  auto table               = make_numeric_pair_table(col0, col1);
+  auto tv                  = table->view();
 
   // Build: (col(0) + 1) * (col(1) - 2)
   std::vector<std::unique_ptr<ast_node>> add_args;
-  add_args.push_back(make_ref(0));
-  add_args.push_back(make_int_const(1));
+  add_args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  add_args.push_back(make_double_const(1));
   auto add_expr =
-    make_func(sirius::function_id::add, std::move(add_args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::add, std::move(add_args), logical_type::make(type_id::DOUBLE));
 
   std::vector<std::unique_ptr<ast_node>> sub_args;
-  sub_args.push_back(make_ref(1));
-  sub_args.push_back(make_int_const(2));
+  sub_args.push_back(make_ref_typed(1, logical_type::make(type_id::DOUBLE)));
+  sub_args.push_back(make_double_const(2));
   auto sub_expr =
-    make_func(sirius::function_id::sub, std::move(sub_args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::sub, std::move(sub_args), logical_type::make(type_id::DOUBLE));
 
   std::vector<std::unique_ptr<ast_node>> mul_args;
   mul_args.push_back(std::move(add_expr));
   mul_args.push_back(std::move(sub_expr));
   auto mul_expr =
-    make_func(sirius::function_id::mul, std::move(mul_args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::mul, std::move(mul_args), logical_type::make(type_id::DOUBLE));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *mul_expr);
   REQUIRE(ast_tree.has_value());
 
   auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-  auto host_vals = copy_column_to_host<int32_t>(result->view());
+  auto host_vals = copy_column_to_host<double>(result->view());
 
-  std::vector<int32_t> expected;
+  std::vector<double> expected;
   for (size_t i = 0; i < col0.size(); ++i) {
     expected.push_back((col0[i] + 1) * (col1[i] - 2));
   }
@@ -1194,24 +1191,24 @@ TEST_CASE("translator: nested arithmetic (col(0) + 1) * (col(1) - 2)", "[express
 
 TEST_CASE("translator: comparison with arithmetic col(0)*2 > col(1)+3", "[expression_translator]")
 {
-  std::vector<int32_t> col0 = {5, 10, 1, 20, 3};
-  std::vector<int32_t> col1 = {9, 15, 0, 35, 2};
-  auto table                = make_int32x2_table(col0, col1);
-  auto tv                   = table->view();
+  std::vector<double> col0 = {5, 10, 1, 20, 3};
+  std::vector<double> col1 = {9, 15, 0, 35, 2};
+  auto table               = make_numeric_pair_table(col0, col1);
+  auto tv                  = table->view();
 
   // Build LHS: col(0) * 2
   std::vector<std::unique_ptr<ast_node>> lhs_args;
-  lhs_args.push_back(make_ref(0));
-  lhs_args.push_back(make_int_const(2));
+  lhs_args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  lhs_args.push_back(make_double_const(2));
   auto lhs =
-    make_func(sirius::function_id::mul, std::move(lhs_args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::mul, std::move(lhs_args), logical_type::make(type_id::DOUBLE));
 
   // Build RHS: col(1) + 3
   std::vector<std::unique_ptr<ast_node>> rhs_args;
-  rhs_args.push_back(make_ref(1));
-  rhs_args.push_back(make_int_const(3));
+  rhs_args.push_back(make_ref_typed(1, logical_type::make(type_id::DOUBLE)));
+  rhs_args.push_back(make_double_const(3));
   auto rhs =
-    make_func(sirius::function_id::add, std::move(rhs_args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::add, std::move(rhs_args), logical_type::make(type_id::DOUBLE));
 
   auto cmp = make_cmp(sirius::comparison_type::gt, std::move(lhs), std::move(rhs));
 
@@ -1349,27 +1346,27 @@ TEST_CASE("translator: float64 comparison col(0) < 3.5", "[expression_translator
 
 TEST_CASE("translator: reuse translator for multiple expressions", "[expression_translator]")
 {
-  std::vector<int32_t> values = {1, 2, 3, 4, 5};
-  auto table                  = make_int32_table(values);
-  auto tv                     = table->view();
+  std::vector<double> values = {1, 2, 3, 4, 5};
+  auto table                 = make_float64_table(values);
+  auto tv                    = table->view();
 
   auto translator = make_translator();
 
   // First translation: col(0) + 10
   {
     std::vector<std::unique_ptr<ast_node>> args;
-    args.push_back(make_ref(0));
-    args.push_back(make_int_const(10));
+    args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+    args.push_back(make_double_const(10));
     auto func_expr =
-      make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::INTEGER));
+      make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::DOUBLE));
 
     auto ast_tree = translate(translator, *func_expr);
     REQUIRE(ast_tree.has_value());
 
     auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-    auto host_vals = copy_column_to_host<int32_t>(result->view());
+    auto host_vals = copy_column_to_host<double>(result->view());
 
-    std::vector<int32_t> expected;
+    std::vector<double> expected;
     for (auto v : values) {
       expected.push_back(v + 10);
     }
@@ -1379,18 +1376,18 @@ TEST_CASE("translator: reuse translator for multiple expressions", "[expression_
   // Second translation with same translator: col(0) * 3
   {
     std::vector<std::unique_ptr<ast_node>> args;
-    args.push_back(make_ref(0));
-    args.push_back(make_int_const(3));
+    args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+    args.push_back(make_double_const(3));
     auto func_expr =
-      make_func(sirius::function_id::mul, std::move(args), logical_type::make(type_id::INTEGER));
+      make_func(sirius::function_id::mul, std::move(args), logical_type::make(type_id::DOUBLE));
 
     auto ast_tree = translate(translator, *func_expr);
     REQUIRE(ast_tree.has_value());
 
     auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-    auto host_vals = copy_column_to_host<int32_t>(result->view());
+    auto host_vals = copy_column_to_host<double>(result->view());
 
-    std::vector<int32_t> expected;
+    std::vector<double> expected;
     for (auto v : values) {
       expected.push_back(v * 3);
     }
@@ -1402,31 +1399,33 @@ TEST_CASE("translator: reuse translator for multiple expressions", "[expression_
 // Test: CAST chained with arithmetic
 //===----------------------------------------------------------------------===//
 
-TEST_CASE("translator: CAST(col(0) AS BIGINT) + 100", "[expression_translator]")
+TEST_CASE("translator: CAST(col(0) AS DOUBLE) + 100", "[expression_translator]")
 {
   std::vector<int32_t> values = {1, 2, 3, 4, 5};
   auto table                  = make_int32_table(values);
   auto tv                     = table->view();
 
-  // Build: CAST(col(0) AS BIGINT) + 100
-  auto cast_expr = make_cast(make_ref(0), logical_type::make(type_id::BIGINT), /*try_cast=*/false);
+  // Build: CAST(col(0) AS DOUBLE) + 100
+  auto cast_expr = make_cast(make_ref_typed(0, logical_type::make(type_id::INTEGER)),
+                             logical_type::make(type_id::DOUBLE),
+                             /*try_cast=*/false);
 
   std::vector<std::unique_ptr<ast_node>> args;
   args.push_back(std::move(cast_expr));
-  args.push_back(make_bigint_const(100));
+  args.push_back(make_double_const(100));
   auto func_expr =
-    make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::BIGINT));
+    make_func(sirius::function_id::add, std::move(args), logical_type::make(type_id::DOUBLE));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *func_expr);
   REQUIRE(ast_tree.has_value());
 
   auto result    = cudf::compute_column(tv, ast_tree->back(), stream, mr);
-  auto host_vals = copy_column_to_host<int64_t>(result->view());
+  auto host_vals = copy_column_to_host<double>(result->view());
 
-  std::vector<int64_t> expected;
+  std::vector<double> expected;
   for (auto v : values) {
-    expected.push_back(static_cast<int64_t>(v) + 100);
+    expected.push_back(static_cast<double>(v) + 100);
   }
   REQUIRE(host_vals == expected);
 }
@@ -1457,22 +1456,22 @@ TEST_CASE("translator: single-row table", "[expression_translator]")
 TEST_CASE("translator: 100-row table with complex expression", "[expression_translator]")
 {
   // Build a 100-row table
-  std::vector<int32_t> col0(100), col1(100);
+  std::vector<double> col0(100), col1(100);
   for (int i = 0; i < 100; ++i) {
     col0[i] = i;
     col1[i] = 100 - i;
   }
-  auto table = make_int32x2_table(col0, col1);
+  auto table = make_numeric_pair_table(col0, col1);
   auto tv    = table->view();
 
   // Build: (col(0) + col(1)) == 100
   std::vector<std::unique_ptr<ast_node>> add_args;
-  add_args.push_back(make_ref(0));
-  add_args.push_back(make_ref(1));
+  add_args.push_back(make_ref_typed(0, logical_type::make(type_id::DOUBLE)));
+  add_args.push_back(make_ref_typed(1, logical_type::make(type_id::DOUBLE)));
   auto add_expr =
-    make_func(sirius::function_id::add, std::move(add_args), logical_type::make(type_id::INTEGER));
+    make_func(sirius::function_id::add, std::move(add_args), logical_type::make(type_id::DOUBLE));
 
-  auto cmp = make_cmp(sirius::comparison_type::equal, std::move(add_expr), make_int_const(100));
+  auto cmp = make_cmp(sirius::comparison_type::equal, std::move(add_expr), make_double_const(100));
 
   auto translator = make_translator();
   auto ast_tree   = translate(translator, *cmp);

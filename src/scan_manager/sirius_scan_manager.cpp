@@ -72,6 +72,7 @@
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <duckdb/common/error_data.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/storage/data_table.hpp>
 #include <duckdb/storage/single_file_block_manager.hpp>
@@ -1865,8 +1866,10 @@ void sirius_scan_manager::prepare_for_query(
                                    -> std::shared_ptr<cucascade::io::ioctx> {
         auto io_ctx = ioctx_for_scan(*info, file_path, *planned_io_ctxs);
         if (!io_ctx) {
-          throw std::runtime_error("scan_manager: no backend supports path: " +
-                                   std::string(file_path));
+          auto message        = "scan_manager: no backend supports path: " + std::string(file_path);
+          const auto* parquet = dynamic_cast<const op::scan::parquet_ingestible_table_info*>(info);
+          if (parquet && parquet->validate_declared_schema) { throw duckdb::IOException(message); }
+          throw std::runtime_error(message);
         }
         return io_ctx;
       }});

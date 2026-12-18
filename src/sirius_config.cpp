@@ -281,7 +281,7 @@ struct disk_mem_config {
   int id{0};
   std::size_t capacity_bytes{1024UL << 30};  // 1TB
   std::string downgrade_root_dirs;
-  bool allow_gds{true};
+  bool allow_gds{false};
 
   void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
   {

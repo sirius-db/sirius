@@ -14,24 +14,101 @@
  * limitations under the License.
  */
 
+#include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_ghost_slice.hpp"
+#include "op/window/range_index.hpp"
+#include "sirius_engine.hpp"
+
 #include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
+#include <duckdb/main/appender.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <optional>
+#include <span>
 #include <sstream>
+#include <utility>
+#include <variant>
 
 namespace {
 bool has_window(std::string const& plan)
 {
   return plan.find("WINDOW") != std::string::npos || plan.find("Window") != std::string::npos;
 }
+
+// Test keys are days for DATE and microseconds for TIMESTAMP. Reserve the extremes for infinity.
+constexpr auto temporal_inf              = std::numeric_limits<std::int64_t>::max();
+constexpr std::int64_t micros_per_second = 1'000'000;
+using temporal_key                       = std::optional<std::int64_t>;
+
+struct temporal_row {
+  std::int32_t id;
+  std::int32_t partition;
+  std::optional<std::int32_t> value;
+  temporal_key date;
+  temporal_key timestamp;
+};
+
+enum class range_aggregate { sum, count_value, count_rows };
+
+struct temporal_range {
+  temporal_key temporal_row::* key;
+  range_aggregate aggregate;
+  // Signed offsets in sort order. A missing offset makes that endpoint unbounded.
+  std::optional<std::int64_t> start;
+  std::optional<std::int64_t> end;
+  bool partitioned = false;
+  bool descending  = false;
+  bool nulls_first = false;
+
+  std::optional<std::int64_t> evaluate(temporal_row const& current,
+                                       std::vector<temporal_row> const& rows) const
+  {
+    auto const endpoint = [&](std::optional<std::int64_t> offset) {
+      auto value = current.*key;
+      if (offset && value && *value != -temporal_inf && *value != temporal_inf) {
+        *value += descending ? -*offset : *offset;
+      }
+      return value;
+    };
+    auto const before = [&](temporal_key a, temporal_key b) {
+      if (!a || !b) { return nulls_first ? !a && b.has_value() : a.has_value() && !b; }
+      return descending ? *a > *b : *a < *b;
+    };
+    auto const lower         = endpoint(start);
+    auto const upper         = endpoint(end);
+    std::int64_t row_count   = 0;
+    std::int64_t value_count = 0;
+    std::int64_t sum         = 0;
+    for (auto const& row : rows) {
+      if (partitioned && row.partition != current.partition) { continue; }
+      auto const value = row.*key;
+      if ((start && before(value, lower)) || (end && before(upper, value))) { continue; }
+      ++row_count;
+      if (row.value) {
+        ++value_count;
+        sum += *row.value;
+      }
+    }
+    switch (aggregate) {
+      case range_aggregate::sum: return value_count ? std::optional{sum} : std::nullopt;
+      case range_aggregate::count_value: return value_count;
+      case range_aggregate::count_rows: return row_count;
+    }
+    return std::nullopt;
+  }
+};
 
 class WindowFixture : public sirius::test::GpuExecutionFixture {
  public:
@@ -508,12 +585,12 @@ TEST_CASE_METHOD(WindowFixture,
     "UNBOUNDED FOLLOWING) FROM w");
 }
 
-TEST_CASE_METHOD(WindowFixture,
-                 "framed SQL windows never split a partition between sort ranges",
-                 "[integration][gpu_execution][window_sql][window_framed]")
+TEST_CASE_METHOD(
+  WindowFixture,
+  "framed SQL windows span sort ranges across straddled groups, peers and unpartitioned inputs",
+  "[integration][gpu_execution][window_sql][window_framed]")
 {
-  // Tiny ranges cut the input into many, so a partition split between two would give wrong
-  // running totals. One partition larger than the target still lands whole in one range.
+  // Tiny sort ranges force partitions and peer runs across range cuts.
   run_ok("SET max_sort_partition_bytes=1024");
   run_ok("SET sort_sample_bytes=1024");
   compare_window(
@@ -527,11 +604,260 @@ TEST_CASE_METHOD(WindowFixture,
   compare_window(
     "SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 "
     "FOLLOWING) FROM w");
-  // An outer ORDER BY on a heavy key splits its equal rows between ranges. The sort under the
-  // window does not, though both are built by the same code.
   compare_window(
     "SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 "
     "FOLLOWING) FROM w ORDER BY id<10,id");
+
+  // Unpartitioned framed windows, displaced frames, overlapping siblings, and NULL peers.
+  compare_window(
+    "SELECT id,sum(v) OVER (ORDER BY id),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING),"
+    "avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),"
+    "max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w",
+    {4});
+  compare_window(
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST),"
+    "count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST),"
+    "min(v) OVER (ORDER BY q NULLS LAST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w");
+
+  // Verify directly on the executed engine's range index that both a partition group and a peer
+  // run actually straddled a range cut under max_sort_partition_bytes=1024.
+  auto check_straddle = [&](std::string const& sql, bool expect_negative_infinity = false) {
+    INFO(sql);
+    auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    REQUIRE(sirius_ctx != nullptr);
+    duckdb::SiriusContext::StandaloneQueryScope scope(
+      *sirius_ctx, *con->context, "window_straddle");
+    duckdb::unique_ptr<duckdb::QueryResult> result;
+    sirius::test::with_initialized_engine(
+      *con,
+      sql,
+      [&](sirius::sirius_engine& engine) {
+        sirius::op::sirius_physical_window const* found              = nullptr;
+        sirius::op::sirius_physical_window_ghost_slice const* slicer = nullptr;
+        for (auto const& pipe : engine.new_scheduled) {
+          for (auto const& op_ref : pipe->get_operators()) {
+            if (op_ref.get().type == sirius::op::SiriusPhysicalOperatorType::WINDOW) {
+              found = &op_ref.get().Cast<sirius::op::sirius_physical_window>();
+            } else if (op_ref.get().type ==
+                       sirius::op::SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE) {
+              slicer = &op_ref.get().Cast<sirius::op::sirius_physical_window_ghost_slice>();
+            }
+          }
+        }
+        REQUIRE(found != nullptr);
+        REQUIRE(slicer != nullptr);
+        engine.execute();
+        REQUIRE(slicer->range_index() != nullptr);
+        auto const descs = slicer->range_index()->descriptors();
+        REQUIRE(descs.size() > 1);
+        sirius::op::window_key_spec const spec{found->partition_columns(), found->order()};
+        bool group_straddled = false;
+        bool peer_straddled  = false;
+        for (std::size_t i = 0; i + 1 < descs.size(); ++i) {
+          group_straddled |=
+            sirius::op::same_window_group(spec, descs[i].last_key, descs[i + 1].first_key);
+          auto const& last = descs[i].last_key;
+          auto const& key  = last.back();
+          bool const matching_peer =
+            !expect_negative_infinity ||
+            (key.is_temporal_infinity() && std::get<__int128_t>(key.value) < 0);
+          peer_straddled |=
+            matching_peer && sirius::op::compare_window_keys(spec, last, descs[i + 1].first_key) ==
+                               std::strong_ordering::equal;
+        }
+        CHECK(group_straddled);
+        REQUIRE(peer_straddled);
+        if (expect_negative_infinity) { result = engine.get_result(); }
+      },
+      scope.query_id());
+    std::move(scope).finish();
+    return result;
+  };
+  check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w");
+
+  // Constant-offset RANGE and detached ROWS across tiny sort ranges (integers, decimals including
+  // scale mismatches, dates, timestamps, 0 offsets, reversed bounds, ASC/DESC, NULLS FIRST/LAST,
+  // and sibling frames partially filling gaps).
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 2 "
+    "FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST RANGE BETWEEN 5 PRECEDING AND 2 "
+    "PRECEDING),"
+    "count(*) OVER (PARTITION BY p ORDER BY q ASC NULLS LAST RANGE BETWEEN 0 PRECEDING AND 0 "
+    "FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 4 "
+    "PRECEDING) FROM w");
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 1.50 PRECEDING AND 0.75 FOLLOWING),"
+    "avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) "
+    "FROM w",
+    {2});
+  // Use the same input rows for appending and for the independent expected values.
+  run_ok("CREATE TABLE wt (id INTEGER, p INTEGER, v INTEGER, dt DATE, ts TIMESTAMP)");
+  std::vector<temporal_row> temporal_rows;
+  {
+    duckdb::Appender appender(*con, duckdb::Identifier(attach_alias), "main", "wt");
+    for (std::int32_t id = 0; id < 3000; ++id) {
+      temporal_row row{id, id % 7, std::nullopt, std::nullopt, std::nullopt};
+      if (id % 5 != 0 && row.partition != 3) { row.value = id % 19; }
+      if (id % 11 != 0) {
+        row.date = id % 13 == 0 ? -temporal_inf : id % 17 == 0 ? temporal_inf : 10'957 + id % 3;
+      }
+      if (id % 9 != 0) {
+        row.timestamp = id % 11 == 0 ? temporal_inf
+                        : id % 13 == 0
+                          ? -temporal_inf
+                          : (1'577'836'800 + std::int64_t{id} * 10) * micros_per_second;
+      }
+      appender.BeginRow();
+      appender.Append(row.id);
+      appender.Append(row.partition);
+      if (row.value) {
+        appender.Append(*row.value);
+      } else {
+        appender.Append(nullptr);
+      }
+      if (row.date) {
+        auto const date = *row.date == temporal_inf ? duckdb::date_t::infinity()
+                          : *row.date == -temporal_inf
+                            ? duckdb::date_t::ninfinity()
+                            : duckdb::date_t{static_cast<int>(*row.date)};
+        appender.Append(date);
+      } else {
+        appender.Append(nullptr);
+      }
+      if (row.timestamp) {
+        appender.Append(duckdb::timestamp_t{*row.timestamp});
+      } else {
+        appender.Append(nullptr);
+      }
+      appender.EndRow();
+      temporal_rows.push_back(row);
+    }
+    appender.Close();
+  }
+  run_ok("CHECKPOINT");
+  for (auto key : {&temporal_row::date, &temporal_row::timestamp}) {
+    for (auto value : {temporal_key{-temporal_inf}, temporal_key{temporal_inf}, temporal_key{}}) {
+      REQUIRE(std::count_if(temporal_rows.begin(), temporal_rows.end(), [&](auto const& row) {
+                return row.*key == value;
+              }) > 1);
+    }
+  }
+
+  std::string const preceding_count =
+    "count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)";
+
+  std::string const temporal_sql =
+    "SELECT id,"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt NULLS LAST RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt DESC NULLS LAST "
+    "RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND INTERVAL 1 DAY PRECEDING),"
+    "count(*) OVER (ORDER BY dt NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)," +
+    preceding_count +
+    ",sum(v) OVER (ORDER BY dt DESC NULLS LAST RANGE BETWEEN 2 FOLLOWING AND 1 FOLLOWING),"
+    "count(v) OVER (ORDER BY ts NULLS LAST RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND "
+    "INTERVAL 20 SECOND PRECEDING),"
+    "count(*) OVER (ORDER BY ts NULLS LAST RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND "
+    "INTERVAL 20 SECOND FOLLOWING) FROM wt";
+  std::array const ranges{
+    temporal_range{.key         = &temporal_row::date,
+                   .aggregate   = range_aggregate::sum,
+                   .start       = -3,
+                   .end         = 2,
+                   .partitioned = true},
+    temporal_range{.key         = &temporal_row::date,
+                   .aggregate   = range_aggregate::sum,
+                   .start       = -4,
+                   .end         = -1,
+                   .partitioned = true,
+                   .descending  = true},
+    temporal_range{
+      .key = &temporal_row::date, .aggregate = range_aggregate::count_rows, .start = 1, .end = 2},
+    temporal_range{.key         = &temporal_row::date,
+                   .aggregate   = range_aggregate::count_rows,
+                   .start       = std::nullopt,
+                   .end         = -2,
+                   .nulls_first = true},
+    temporal_range{.key        = &temporal_row::date,
+                   .aggregate  = range_aggregate::sum,
+                   .start      = 2,
+                   .end        = 1,
+                   .descending = true},
+    temporal_range{.key       = &temporal_row::timestamp,
+                   .aggregate = range_aggregate::count_value,
+                   .start     = -50 * micros_per_second,
+                   .end       = -20 * micros_per_second},
+    temporal_range{.key       = &temporal_row::timestamp,
+                   .aggregate = range_aggregate::count_rows,
+                   .start     = 10 * micros_per_second,
+                   .end       = 20 * micros_per_second},
+  };
+
+  // In the reported case, the frame for id 1014 includes 273 NULLs and 210 -infinity peers.
+  REQUIRE(ranges[3].evaluate(temporal_rows[1014], temporal_rows) == 483);
+
+  // TODO: Compare these queries with DuckDB once the sirius pinned commit contains
+  // https://github.com/duckdb/duckdb/pull/27751
+  auto const check_temporal_result = [&](
+                                       duckdb::QueryResult& actual,
+                                       std::span<temporal_range const> frames,
+                                       duckdb::vector<duckdb::LogicalType> const& expected_types) {
+    REQUIRE_FALSE(actual.HasError());
+    REQUIRE(actual.GetTypes() == expected_types);
+    auto const rows = collect_rows(actual, /*sort=*/false);
+    REQUIRE(rows.size() == temporal_rows.size());
+    std::vector<bool> seen(temporal_rows.size(), false);
+    for (auto const& row : rows) {
+      REQUIRE(row.size() == frames.size() + 1);
+      auto const id = std::stoul(row.front());
+      CAPTURE(id);
+      REQUIRE(id < temporal_rows.size());
+      REQUIRE_FALSE(seen[id]);
+      seen[id] = true;
+      for (std::size_t column = 0; column < frames.size(); ++column) {
+        CAPTURE(column);
+        auto const expected = frames[column].evaluate(temporal_rows[id], temporal_rows);
+        CHECK(row[column + 1] == (expected ? std::to_string(*expected) : "NULL"));
+      }
+    }
+  };
+
+  using duckdb::LogicalType;
+  {
+    auto const sql = "SELECT id," + preceding_count + " FROM wt";
+    INFO(sql);
+    auto actual = check_straddle(sql, /*expect_negative_infinity=*/true);
+    REQUIRE(actual != nullptr);
+    check_temporal_result(
+      *actual, std::span{ranges}.subspan<3, 1>(), {LogicalType::INTEGER, LogicalType::BIGINT});
+  }
+  {
+    INFO(temporal_sql);
+    REQUIRE(has_window(cpu_plan_text(temporal_sql)));
+    auto actual = run_on_path(temporal_sql, sirius::test::execution_path::gpu);
+    check_temporal_result(*actual,
+                          ranges,
+                          {LogicalType::INTEGER,
+                           LogicalType::HUGEINT,
+                           LogicalType::HUGEINT,
+                           LogicalType::BIGINT,
+                           LogicalType::BIGINT,
+                           LogicalType::HUGEINT,
+                           LogicalType::BIGINT,
+                           LogicalType::BIGINT});
+  }
+  // Detached ROWS paired with a closer sibling that partially fills the gap.
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 30 PRECEDING),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 30 FOLLOWING AND 40 FOLLOWING) FROM w");
+
   run_ok("RESET max_sort_partition_bytes");
   run_ok("RESET sort_sample_bytes");
 }
@@ -540,15 +866,14 @@ TEST_CASE_METHOD(WindowFixture,
                  "unsupported SQL window semantics retain CPU fallback",
                  "[integration][gpu_execution][window_sql]")
 {
-  expect_plan_fallback_matches_cpu("SELECT id,sum(v) OVER (ORDER BY id) FROM w");
   expect_plan_fallback_matches_cpu(
-    "SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w");
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) "
+    "FROM w");
   expect_plan_fallback_matches_cpu(
-    "SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w");
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' + to_days(q) RANGE "
+    "BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM w");
   expect_plan_fallback_matches_cpu(
-    "SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w");
-  expect_plan_fallback_matches_cpu(
-    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) "
     "FROM w");
   expect_plan_fallback_matches_cpu(
     "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT "
@@ -571,6 +896,9 @@ TEST_CASE_METHOD(WindowFixture,
   REQUIRE(std::filesystem::exists(database));
   run_ok("ATTACH IF NOT EXISTS '" + database.string() + "' AS tpcds (READ_ONLY)");
   run_ok("USE tpcds");
+  // The fixture cuts the hash partitions of its small table to 1 KiB. A hash join also cuts its
+  // output to that size, so these queries would run on batches of a few rows.
+  run_ok("RESET hash_partition_bytes");
 
   std::ifstream file(root / "data/tpcds_queries" / (std::to_string(number) + ".sql"));
   REQUIRE(file.good());
@@ -678,6 +1006,7 @@ TEST_CASE("SQL windows on two GPUs", "[integration][window_sql][multi_gpu]")
   run_ok("CHECKPOINT");
   run_ok("SET disabled_optimizers='window_self_join'");
   run_ok("SET hash_partition_bytes=1024");
+  run_ok("SET max_sort_partition_bytes=2048");
   for (std::string const sql :
        {"SELECT id,count(*) OVER (PARTITION BY p),count(v) OVER (PARTITION BY p),"
         "min(v) OVER (PARTITION BY p),max(v) OVER (PARTITION BY p),sum(v) OVER (PARTITION BY p) "
@@ -697,7 +1026,14 @@ TEST_CASE("SQL windows on two GPUs", "[integration][window_sql][multi_gpu]")
         "SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING "
         "AND 1 FOLLOWING),"
         "max(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM "
-        "w"}) {
+        "w",
+        "SELECT id,sum(v) OVER (ORDER BY id),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING),"
+        "count(*) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w",
+        "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v RANGE BETWEEN 3 PRECEDING AND 1 "
+        "PRECEDING),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 50 PRECEDING AND 40 PRECEDING),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w"}) {
     INFO(sql);
     run_ok("SET gpu_execution=false");
     auto cpu = sirius::test::collect_rows(*run_ok(sql));

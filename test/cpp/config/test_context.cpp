@@ -3110,13 +3110,11 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
   }
   CHECK_FALSE(runtime.window_completion(*first_id));
 
-  // Flip health after admission's health check, before the window registers any resources.
-  REQUIRE_THROWS_AS(admission::acquire(runtime,
-                                       [&] {
-                                         runtime.mark_runtime_unavailable();
-                                         return false;
-                                       })
-                      .open("unavailable"),
+  // Fail after admission so it is open() that must reject and release the permit.
+  auto permit = admission::acquire(runtime);
+  REQUIRE(runtime.admission_counts().active_queries == 1);
+  runtime.mark_runtime_unavailable();
+  REQUIRE_THROWS_AS(std::move(permit).open("unavailable"),
                     duckdb::SiriusRuntimeUnavailableException);
   CHECK(runtime.admission_counts().active_queries == 0);
   CHECK(registry.size() == 0);

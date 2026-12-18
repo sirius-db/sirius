@@ -1414,6 +1414,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     throw;
   } catch (std::logic_error const&) {
     throw;
+  } catch (cucascade::io::descriptor_mismatch_error const&) {
+    // The outer task handler records descriptor mismatches and preserves their I/O category.
+    throw;
   } catch (cucascade::io::object_changed_error const&) {
     // Preserve the typed identity failure for the outer task handler.
     throw;
@@ -1429,6 +1432,11 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         "table's data-file footers (" +
           std::string(error.what()) +
           "), so the files could not be proven to carry the table's current schema");
+    }
+    if (_info->validate_declared_schema) {
+      throw transparent::classified_execution_error(
+        transparent::late_failure_cause::physical_input,
+        "Parquet scan '" + file_path + "': " + error.what());
     }
     throw;
   }
@@ -1447,7 +1455,8 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                                          resolved_metadata->original_schema,
                                          resolved_metadata->arrow_schema,
                                          resolved_metadata->original_logical_annotations,
-                                         resolved_metadata->built_for_identity);
+                                         resolved_metadata->built_for_identity,
+                                         resolved_metadata->original_required_fields);
     file_metadata = resolved_metadata->file_metadata();
   }
   if (_info->injections.strip_encryption_evidence) encryption = {};
@@ -1622,8 +1631,13 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       _info->contract_id, file_path, named.reason, named.text + ": " + file_path);
   };
   if (_info->validate_declared_schema) {
-    auto const declared = check_declared_parquet_schema(
-      metadata, _info->names, _info->bound_types, resolved_metadata->original_logical_annotations);
+    auto const declared =
+      check_declared_parquet_schema(metadata,
+                                    _info->names,
+                                    _info->bound_types,
+                                    resolved_metadata->original_logical_annotations,
+                                    _info->declared_nullable,
+                                    resolved_metadata->original_required_fields);
     if (!declared.approved) {
       if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
       throw unsupported_physical_input(
@@ -1893,6 +1907,21 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // take the union. An empty selection is a valid empty split and flows through the
   // all-pruned fallback below — never a whole-file read.
   if (!_info->reads_whole_file(file_index)) {
+    if (sirius_ds) {
+      // A distributed split cut this file's ranges from the size the file had when the query
+      // was planned, the same on every worker. With another size now it is another file, and
+      // its row groups are not where the workers' ranges expect them.
+      if (file_index < _info->resolved_file_bytes.size() &&
+          sirius_ds->size() != _info->resolved_file_bytes[file_index]) {
+        throw sirius::invalid_input_exception(
+          "'{}' has {} bytes, and had {} when the query's split was cut. Every worker must read "
+          "the same files, and they must not change while a query runs",
+          file_path,
+          sirius_ds->size(),
+          _info->resolved_file_bytes[file_index]);
+      }
+      detail::require_row_groups_in_file(metadata, sirius_ds->size());
+    }
     std::vector<cudf::size_type> owned;
     for (auto const& [start, length] : _info->resolved_file_ranges[file_index]) {
       auto const in_range = detail::row_groups_in_byte_range(metadata, start, length);

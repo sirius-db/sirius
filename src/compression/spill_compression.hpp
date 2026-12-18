@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "data/spill_io_stats.hpp"
+
 #include <cudf/column/column_view.hpp>
 
 #include <cuda/stream>
@@ -102,7 +104,17 @@ void apply_spill_compression_config(compression_config const& config);
 /// encode headroom). The caller spills the batch uncompressed instead.
 class spill_compression_declined : public std::runtime_error {
  public:
-  using std::runtime_error::runtime_error;
+  /// Every decline states its @p outcome: the spill counters count it under that reason.
+  spill_compression_declined(std::string const& what, spill::encode_outcome outcome)
+    : std::runtime_error(what), _outcome(outcome)
+  {
+  }
+
+  /// Why the batch was not compressed, for the spill counters.
+  [[nodiscard]] spill::encode_outcome outcome() const noexcept { return _outcome; }
+
+ private:
+  spill::encode_outcome _outcome;
 };
 
 }  // namespace sirius::compression

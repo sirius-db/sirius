@@ -17,6 +17,7 @@
 #include "catch.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "scan_manager/preparation_coordinator.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 #include "transparent/replay_admission.hpp"
@@ -655,4 +656,37 @@ TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
     duckdb::SiriusContext::StandaloneQueryScope next(*state, *con->context, "after_read_error");
     CHECK_NOTHROW(std::move(next).finish());
   }
+}
+
+TEST_CASE("Window cleanup preserves core cancellation and translates only for DuckDB",
+          "[integration][transparent][preparation_cleanup][core_interrupt]")
+{
+  auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
+  auto variant      = child && *child ? std::stoi(child) : GENERATE(0, 1);
+  if (sirius::test::run_isolated(std::to_string(variant))) return;
+  sirius::test::GpuExecutionFixture fixture;
+  auto state  = sirius::test::get_registered_sirius_context(*fixture.con);
+  auto before = state->get_transparent_execution_stats();
+  auto record = [&](sirius::query_id_t id) {
+    auto completion = state->window_completion(id);
+    REQUIRE(completion);
+    auto original = std::make_exception_ptr(sirius::query_interrupted{});
+    completion->report_error(original);
+    completion->report_preparation_cleanup_error(
+      std::make_exception_ptr(std::runtime_error("later reader close failure")));
+    CHECK(completion->terminal_error() == original);
+  };
+  if (variant == 0) {
+    duckdb::SiriusContext::StandaloneQueryScope window(
+      *state, *fixture.con->context, "cancel_cleanup");
+    record(window.query_id());
+    CHECK_THROWS_AS(std::move(window).finish(), duckdb::InterruptException);
+  } else {
+    auto window =
+      std::move(duckdb::SiriusContext::AdmittedQuery::acquire(*state)).open("cancel_cleanup");
+    record(window.query_id());
+    CHECK_THROWS_AS(std::move(window).finish(), sirius::query_interrupted);
+  }
+  CHECK(state->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE);
+  CHECK(state->get_transparent_execution_stats().runtime_fallbacks == before.runtime_fallbacks);
 }
