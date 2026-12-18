@@ -226,6 +226,8 @@ struct scan_publication_observation {
   std::chrono::microseconds max_residence{0};
 };
 
+enum class lake_input_point : uint8_t { resolved_identity, split_schema };
+
 struct physical_check_counters {
   std::array<std::array<std::atomic<uint64_t>, 11>, 3> mapper_refusals{};
   void record_mapper_refusal(rule_set_id rules, refusal_rule rule) noexcept
@@ -264,6 +266,7 @@ struct physical_check_counters {
   // true = before footer processing, false = after successful cuDF decode.
   std::function<void(std::string const&, bool)> parquet_phase_for_testing;
   std::function<void(std::string const&, bool)> parquet_metadata_for_testing;
+  std::function<bool(std::string const&, lake_input_point)> lake_input_for_testing;
   // Per decoded batch, before any residual filter: reader filter present, output rows.
   std::function<void(bool, uint64_t)> parquet_filter_for_testing;
   std::function<void(bool, scan_execution_record const&)> scan_execution_for_testing;

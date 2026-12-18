@@ -184,6 +184,12 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_iceberg_scan(
   operator_params const&,
   duckdb::ClientContext&,
   op::scan::dynamic_filter_apply_mode);
+/// Lowers the marker of a declared scan. A request without files becomes a typed empty source.
+duckdb::unique_ptr<op::sirius_physical_operator> lower_lake_scan(
+  op::sirius_physical_table_scan&,
+  operator_params const&,
+  duckdb::ClientContext&,
+  op::scan::dynamic_filter_apply_mode);
 op::scan::pre_capture_result registered_iceberg_decline_reason(duckdb::LogicalGet&,
                                                                duckdb::ClientContext&,
                                                                scan_contract_provenance&);

@@ -15,9 +15,11 @@ The physical plan generator rewrites a supported `TABLE_SCAN` into a `GPU_SCAN` 
 
 A caller without a DuckDB binding builds the same Parquet source from an owned description: `planner::make_bound_parquet_scan` takes the files, their byte ranges, the declared columns and the output order, and returns the `GPU_SCAN` leaf. See [Bound Parquet scan](#bound-parquet-scan).
 
-A [Lake Scan Request](lake-scan.md) records the files, byte ranges and deletes a host has
-selected for a snapshot. Unlike `planner::make_bound_parquet_scan`, its builder returns an
-internal declaration, not a `GPU_SCAN` operator. No host API accepts the request.
+A [Lake Scan Request](lake-scan.md) records a host's selection for a snapshot. Its builder
+returns an internal declaration, not a scan operator. `lake::declare_scans` installs a batch
+on one connection. On that connection `sirius_lake_scan(BIGINT)` reads an installed ID:
+the planner lowers it to a local Parquet `GPU_SCAN`, or to typed empty `GPU_VALUES` if the
+request has no files. Neither path uses pinned rows or permits CPU replay.
 
 Before a query runs, `sirius_scan_manager::prepare_for_query` walks the plan's `GPU_SCAN` operators. For each it either (a) matches a pinned-table cache entry and serves the scan from cached batches, or (b) builds a `split_provider` over the operator's ingestible. Scan workers prepare metadata while `preparation_coordinator` coalesces ready inputs, balances each batch onto a GPU, and publishes splits to each operator's `split_connector`.
 
@@ -170,7 +172,8 @@ A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not c
 
 These checks are about names, not about positions or field IDs. Without a reader projection cuDF decodes the columns in the file's order, and such a read is still refused for a file of one of the two shapes above. What is not checked is that the file holds the scan's columns in that order, nor, for a `schema` argument that identifies columns by field ID, that a name the scan reads belongs to the column with that ID.
 
-A bound Parquet scan declares the file's own names, and its declaration is checked instead.
+A bound Parquet scan and a Lake scan declare the file's own names. Each checks its declaration
+instead, including columns the query does not project.
 
 ### Bound Parquet scan
 
