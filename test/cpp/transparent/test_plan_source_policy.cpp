@@ -1626,11 +1626,22 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
          ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
        {{"1"}, {"1"}},
        "x");
-  auto same = " FROM paimon_scan(" +
-              duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
-              ", snapshot_from_id=1) AS t(amount,id)";
+  auto source = " FROM paimon_scan(" +
+                duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
+                ", snapshot_from_id=1";
+  auto same = source + ") AS t(amount,id)";
   rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
   rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
+  rows("SELECT amount" + same + " WHERE id >= 10 AND id % 20 = 0", {{"2"}}, "amount");
+  rows("SELECT amount" + same + " WHERE NOT (id > 0 AND amount % 2 = 0)", {{"1"}}, "amount");
+  rows("SELECT id" + source + ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)",
+       {{"1"}});
+  // A safe sibling must still prune the file even when the negation cannot.
+  rows("SELECT amount" + source +
+         ", debug_expected_splits=0) AS t(amount,id)"
+         " WHERE id = 99 AND NOT (id > 0 AND amount % 2 = 0)",
+       {},
+       "amount");
   {
     auto sql = "SELECT *" + same + " ORDER BY amount";
     CAPTURE(sql);
@@ -1642,7 +1653,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     CHECK(result->GetNames().at(1).GetIdentifierName() == "id");
     CHECK(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
     CHECK(result->GetTypes().at(1) == duckdb::LogicalType::BIGINT);
-    CHECK(fixture.collect_rows(*result) ==
+    CHECK(fixture.collect_rows(*result, false) ==
           std::vector<std::vector<std::string>>{{"1", "10"}, {"2", "20"}, {"8", "2"}});
   }
   rows(scan(1), {{"1"}, {"1"}});

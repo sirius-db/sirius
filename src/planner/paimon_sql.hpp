@@ -33,7 +33,7 @@ struct paimon_sql_request {
   void capture(duckdb::LogicalOperator&,
                duckdb::ClientContext&,
                std::unique_ptr<paimon_metadata_provider const>&);
-  void check_optimized(duckdb::LogicalOperator const&,
+  void check_optimized(duckdb::LogicalOperator&,
                        duckdb::ClientContext&,
                        paimon_metadata_provider const*);
   [[nodiscard]] std::string diagnostic() const;

@@ -204,7 +204,7 @@ class SiriusConnectionState : public ClientContextState {
     // CanRequestRebind callback. Each pre-hook owns its own original inputs.
     bound_paimon_.emplace().capture(plan, context, paimon_provider_);
   }
-  void check_bound_paimon(LogicalOperator const& plan, ClientContext& context)
+  void check_bound_paimon(LogicalOperator& plan, ClientContext& context)
   {
     if (!bound_paimon_) {
       bound_paimon_.emplace();  // A late sighting has no trusted original.

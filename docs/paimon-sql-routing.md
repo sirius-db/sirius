@@ -31,13 +31,20 @@ can overwrite memory is outside this trust boundary.
 With this provider, column aliases can affect storage predicates. A query
 such as `SELECT amount FROM paimon_scan(...) AS t(amount,id) WHERE id = 10`
 can silently lose rows when the physical columns are `(id, amount)` and
-both are BIGINT. With planning requested, Sirius restores physical field
+both are BIGINT. For transparent SELECT and GPU-eligible COPY
+with planning requested, Sirius restores physical field
 names on the bound scan by ordinal before predicate pushdown. SQL output
 names and the complete filter remain in place. The check supports at most
-64 fields. An unverifiable provider with a pushdown callback, or a live
-physical scan first observed after optimization, fails closed.
-With the request off or GPU execution disabled, DuckDB uses the provider
-unchanged. Avoid column alias lists on filtered scans in those modes.
+64 fields. Sirius rejects a scan if it cannot verify the complex filter
+callback or first encounters the live scan after optimization.
+The signed provider also [partially converts negated conjunctions](https://github.com/polardb/duckdb-paimon/issues/158).
+For the verified scan, Sirius withholds filters containing an AND under
+NOT from pruning. Other top-level predicates can still prune files.
+
+Queries outside transparent planning, including CTAS and INSERT SELECT
+with extension optimizers disabled, have no such protection. With the
+request off or GPU execution disabled, DuckDB uses the provider unchanged.
+Avoid negated conjunctions and column alias lists on filtered scans in those modes.
 Use physical names in predicates and alias the output in the SELECT list.
 
 For example, a join cannot keep one input on the GPU and silently

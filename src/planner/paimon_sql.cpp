@@ -6,6 +6,7 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/database.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
 #include <algorithm>
@@ -107,11 +108,41 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> 
     if (index.GetIndex() >= result.size()) mismatch();
   return result;
 }
-template <class Op, class F>
-void each_scan(Op& op, F const& visit)
+// duckdb-paimon#158: negating a partially converted AND can prune
+// matching rows even when DuckDB evaluates the complete residual.
+bool negated_and(duckdb::Expression const& expr, bool under_not = false)
+{
+  if (under_not && expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) return true;
+  under_not |= expr.GetExpressionType() == duckdb::ExpressionType::OPERATOR_NOT;
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(expr, [&](duckdb::Expression const& child) {
+    if (!found) found = negated_and(child, under_not);
+  });
+  return found;
+}
+
+void push_safe_filters(duckdb::ClientContext& context,
+                       duckdb::LogicalGet& scan,
+                       duckdb::FunctionData* bind,
+                       duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>& filters)
+{
+  // The pinned callback keeps every original filter and replaces its pruning
+  // state on each call. Only copy safe siblings when a root must be withheld.
+  auto push   = scan.function.GetDefinition()->pushdown_complex_filter;
+  auto unsafe = [](auto const& filter) { return negated_and(*filter); };
+  if (std::none_of(filters.begin(), filters.end(), unsafe))
+    return push(context, scan, bind, filters);
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> safe;
+  for (auto const& filter : filters)
+    if (!unsafe(filter)) safe.push_back(filter->Copy());
+  push(context, scan, bind, safe);
+}
+
+template <class F>
+void each_scan(duckdb::LogicalOperator& op, F const& visit)
 {
   if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
-    auto& scan = op.template Cast<duckdb::LogicalGet>();
+    auto& scan = op.Cast<duckdb::LogicalGet>();
     if (scan.function.GetName() == "paimon_scan") visit(scan);
   }
   for (auto const& child : op.children)
@@ -153,18 +184,26 @@ void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
     if (!read && scan.function.pushdown_complex_filter)
       throw duckdb::InvalidInputException("Cannot verify Paimon fields before filter pushdown");
     auto schema = read ? bind_schema(scan, read->schema_json) : std::vector<field>{};
+    if (read) {
+      // Change only this plan's callback. The immutable definition must hold
+      // the same authenticated entry point, including on an empty filter list.
+      if (scan.function.GetDefinition()->pushdown_complex_filter !=
+          scan.function.pushdown_complex_filter)
+        mismatch();
+      scan.function.pushdown_complex_filter = push_safe_filters;
+    }
     auto reason = read ? "no optimized binding" : "unverified provider or binding";
     inputs.push_back({scan.table_index.index, std::move(read), std::move(schema), {}, reason});
   });
 }
 
-void paimon_sql_request::check_optimized(duckdb::LogicalOperator const& plan,
+void paimon_sql_request::check_optimized(duckdb::LogicalOperator& plan,
                                          duckdb::ClientContext& context,
                                          paimon_metadata_provider const* provider)
 {
   if (inputs.empty()) return;
   // Table indices belong to this planning attempt. Never pair by path or by traversal order.
-  each_scan(plan, [&](duckdb::LogicalGet const& scan) {
+  each_scan(plan, [&](duckdb::LogicalGet& scan) {
     auto found = std::find_if(inputs.begin(), inputs.end(), [&](auto const& in) {
       return in.table_index == scan.table_index.index;
     });
@@ -174,7 +213,10 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator const& plan,
     // A busy loader can make provider checks unavailable on the first bind.
     // That cannot waive the correspondence check above.
     if (!found->binding) return;
-    if (!provider) mismatch();
+    if (!provider || scan.function.pushdown_complex_filter != push_safe_filters ||
+        !scan.function.GetDefinition())
+      mismatch();
+    scan.function.pushdown_complex_filter = scan.function.GetDefinition()->pushdown_complex_filter;
     auto current = provider->capture(scan.function, scan.bind_data.get(), context);
     if (!current || current != found->binding || !found->field_ids.empty()) mismatch();
     try {
