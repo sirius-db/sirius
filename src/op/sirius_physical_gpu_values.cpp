@@ -42,6 +42,7 @@
 #include <duckdb/common/vector/flat_vector.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -143,7 +144,7 @@ void set_row_valid(column_staging& s, cudf::size_type row)
 /// @p row_base is the number of rows already staged from earlier chunks.
 void stage_chunk_column(column_staging& s,
                         duckdb::Vector& vec,
-                        duckdb::idx_t chunk_rows,
+                        std::uint64_t chunk_rows,
                         const sirius::logical_type& type,
                         cudf::size_type row_base)
 {
@@ -152,7 +153,7 @@ void stage_chunk_column(column_staging& s,
 
   if (s.is_varchar) {
     auto* string_data = duckdb::FlatVector::GetData<duckdb::string_t>(vec);
-    for (duckdb::idx_t r = 0; r < chunk_rows; r++) {
+    for (std::uint64_t r = 0; r < chunk_rows; r++) {
       if (validity.RowIsValid(r)) {
         auto const& str = string_data[r];
         if (s.chars.size() + str.GetSize() >
@@ -174,7 +175,7 @@ void stage_chunk_column(column_staging& s,
   // Untyped GetData: the templated accessor type-checks the vector against T,
   // and no single T matches every fixed-width type staged through here.
   auto const* src = reinterpret_cast<const uint8_t*>(duckdb::FlatVector::GetData(vec));
-  for (duckdb::idx_t r = 0; r < chunk_rows; r++) {
+  for (std::uint64_t r = 0; r < chunk_rows; r++) {
     if (validity.RowIsValid(r)) {
       s.fixed_data.insert(s.fixed_data.end(), src + r * width, src + (r + 1) * width);
       set_row_valid(s, row_base + static_cast<cudf::size_type>(r));
@@ -288,7 +289,7 @@ std::unique_ptr<cudf::table> make_row_count_sentinel_table(cudf::size_type num_r
 //===----------------------------------------------------------------------===//
 sirius_physical_gpu_values::sirius_physical_gpu_values(
   duckdb::vector<sirius::logical_type> types,
-  duckdb::idx_t estimated_cardinality,
+  std::uint64_t estimated_cardinality,
   duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection> collection)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::GPU_VALUES, std::move(types), estimated_cardinality),
@@ -297,7 +298,7 @@ sirius_physical_gpu_values::sirius_physical_gpu_values(
 }
 
 sirius_physical_gpu_values::sirius_physical_gpu_values(duckdb::vector<sirius::logical_type> types,
-                                                       duckdb::idx_t estimated_cardinality,
+                                                       std::uint64_t estimated_cardinality,
                                                        bool produce_single_row)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::GPU_VALUES, std::move(types), estimated_cardinality),
@@ -349,7 +350,7 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
   std::unique_ptr<cudf::table> output_table;
   if (_collection && _collection->Count() > 0) {
     auto const total_rows_idx = _collection->Count();
-    if (total_rows_idx > static_cast<duckdb::idx_t>(std::numeric_limits<cudf::size_type>::max())) {
+    if (total_rows_idx > static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
       throw std::runtime_error(
         "[sirius_physical_gpu_values] collection row count exceeds cudf size_type");
     }
@@ -487,7 +488,7 @@ void sirius_physical_gpu_values::throw_if_collection_too_large(
   const duckdb::ColumnDataCollection& collection, std::size_t max_source_bytes)
 {
   auto const rows = collection.Count();
-  if (rows > static_cast<duckdb::idx_t>(std::numeric_limits<cudf::size_type>::max())) {
+  if (rows > static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
     throw std::runtime_error(
       "[sirius_physical_gpu_values] collection row count exceeds cudf size_type; "
       "falling back to DuckDB CPU");

@@ -18,6 +18,7 @@
 
 #include "exec/config.hpp"
 
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -103,6 +104,14 @@ struct task_creator_config {
   /// The current engine policy keeps plan order (head/scan first); sink remains available to a
   /// future engine-controlled policy.
   priority_order priority{priority_order::source};
+
+  /// Reverses the final pipeline ranking so pipelines nearest the query's result run first; a
+  /// pipeline that several branches feed then ranks ahead of all of them. On only when the
+  /// environment variable SIRIUS_PRIORITY_DOWNSTREAM_FIRST is "1" as the config is built.
+  bool downstream_first{[] {
+    auto const* env = std::getenv("SIRIUS_PRIORITY_DOWNSTREAM_FIRST");
+    return env != nullptr && std::string_view{env} == "1";
+  }()};
 };
 
 }  // namespace sirius::creator

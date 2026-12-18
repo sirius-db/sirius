@@ -22,10 +22,15 @@
 #include <pipeline/repository_wiring.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
 #include <string_view>
 #include <vector>
 
 using sirius::op::MemoryBarrierType;
+using sirius::op::port_residency_policy;
 using sirius::op::sirius_physical_operator;
 using sirius::pipeline::materialize_repository_wiring;
 using sirius::pipeline::repository_wiring;
@@ -72,6 +77,26 @@ std::shared_ptr<sirius_pipeline> build_pipeline(
   pipeline->set_pipeline_id(pipeline_id);
   return pipeline;
 }
+
+// Answers input_residency_policy from `policies`, by port id: at first only its "build" port
+// leaves its input in place and asks to be spilled first. Records each port id it is asked about.
+class residency_test_operator : public sirius::op::test_physical_operator {
+ public:
+  using sirius::op::test_physical_operator::test_physical_operator;
+
+  static constexpr port_residency_policy build_policy{.materialize_inputs_on_gpu = false,
+                                                      .downgrade_priority        = 100};
+
+  port_residency_policy input_residency_policy(std::string_view port_id) const override
+  {
+    queried_port_ids.emplace_back(port_id);
+    auto const it = policies.find(port_id);
+    return it == policies.end() ? port_residency_policy{} : it->second;
+  }
+
+  std::map<std::string, port_residency_policy, std::less<>> policies{{"build", build_policy}};
+  mutable std::vector<std::string> queried_port_ids;
+};
 
 }  // namespace
 
@@ -187,7 +212,7 @@ TEST_CASE("materialize: explicit source op (5-arg-style) records fanout on the s
 }
 
 TEST_CASE("materialize: multiple wirings to the same destination attach distinct ports",
-          "[repository_wiring][materializer]")
+          "[repository_wiring][materializer][residency_policy]")
 {
   wiring_test_env env;
   cucascade::shared_data_repository_manager mgr;
@@ -229,6 +254,94 @@ TEST_CASE("materialize: multiple wirings to the same destination attach distinct
   CHECK(default_port->src_pipeline == probe_pipeline);
   CHECK(build_port->src_pipeline == build_pipeline_handle);
   CHECK(default_port->repo != build_port->repo);  // Each port has its own repo.
+
+  // An operator that does not override input_residency_policy wires with the default policy.
+  for (auto* port : {default_port, build_port}) {
+    CHECK(port->residency == port_residency_policy{});
+  }
+}
+
+TEST_CASE("materialize: opted-in port gets the operator's residency policy",
+          "[repository_wiring][materializer][residency_policy]")
+{
+  wiring_test_env env;
+  cucascade::shared_data_repository_manager mgr;
+
+  sirius::op::test_physical_operator probe_sink;
+  auto probe_pipeline = build_pipeline(env, &probe_sink, {}, /*pipeline_id=*/0);
+
+  sirius::op::test_physical_operator build_sink;
+  auto build_pipeline_handle = build_pipeline(env, &build_sink, {}, /*pipeline_id=*/1);
+
+  residency_test_operator join_op;
+  sirius::op::test_physical_operator dest_sink;
+  auto dest_pipeline = build_pipeline(env, &dest_sink, {&join_op}, /*pipeline_id=*/2);
+
+  std::vector<repository_wiring> wirings = {
+    {std::string_view{"default"},
+     MemoryBarrierType::PARTIAL,
+     &probe_sink,
+     probe_pipeline,
+     dest_pipeline},
+    {std::string_view{"build"},
+     MemoryBarrierType::FULL,
+     &build_sink,
+     build_pipeline_handle,
+     dest_pipeline},
+  };
+
+  env.assign_ids();
+
+  materialize_repository_wiring(wirings, mgr);
+
+  auto* default_port = join_op.get_port("default");
+  auto* build_port   = join_op.get_port("build");
+  REQUIRE(default_port != nullptr);
+  REQUIRE(build_port != nullptr);
+
+  CHECK(build_port->residency == residency_test_operator::build_policy);
+  CHECK(default_port->residency == port_residency_policy{});
+
+  // Both ports feed one consumer, so they tie on rank and the tie would put "default" first.
+  // The build port's priority puts its repository first instead.
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
+  auto repos = mgr.get_repositories();
+  order(repos);
+  CHECK(repos ==
+        std::vector<cucascade::shared_data_repository*>{build_port->repo, default_port->repo});
+
+  // The policy is read once per port, with the wiring's exact port id; the spill order reads the
+  // port's copy.
+  CHECK(join_op.queried_port_ids == std::vector<std::string>{"default", "build"});
+}
+
+TEST_CASE("materialize: empty operators applies the destination sink's residency policy",
+          "[repository_wiring][materializer][residency_policy]")
+{
+  wiring_test_env env;
+  cucascade::shared_data_repository_manager mgr;
+
+  sirius::op::test_physical_operator source_sink;
+  auto src_pipeline = build_pipeline(env, &source_sink, {}, /*pipeline_id=*/0);
+
+  // No intermediate operators: the sink is the destination, so its policy applies.
+  residency_test_operator dest_sink;
+  auto dest_pipeline = build_pipeline(env, &dest_sink, /*operators=*/{}, /*pipeline_id=*/1);
+
+  std::vector<repository_wiring> wirings = {{std::string_view{"build"},
+                                             MemoryBarrierType::FULL,
+                                             &source_sink,
+                                             src_pipeline,
+                                             dest_pipeline}};
+
+  env.assign_ids();
+
+  materialize_repository_wiring(wirings, mgr);
+
+  auto* port = dest_sink.get_port("build");
+  REQUIRE(port != nullptr);
+  CHECK(port->residency == residency_test_operator::build_policy);
+  CHECK(dest_sink.queried_port_ids == std::vector<std::string>{"build"});
 }
 
 namespace {
@@ -384,6 +497,102 @@ TEST_CASE("spill order gates a consumer on every producer until it creates a tas
     sweep() ==
     order_t{
       other, join_probe, join_build, probe_concat, build_concat, probe_partition, build_partition});
+}
+
+namespace {
+
+// Downgrade priorities for the three ports of the plan in spill_order_names().
+struct port_priorities {
+  std::int32_t partition_input = 0;
+  std::int32_t join_build      = 0;
+  std::int32_t join_probe      = 0;
+};
+
+// The spill order of the plan in "spill order puts the repositories whose consumer runs latest
+// first", by port name, with @p priorities set on its ports. "unknown" is a repository the
+// wirings did not create.
+std::vector<std::string> spill_order_names(port_priorities priorities, bool join_has_task)
+{
+  wiring_test_env env;
+  cucascade::shared_data_repository_manager mgr;
+  std::vector<std::shared_ptr<finishable_pipeline>> p;
+  std::vector<sirius::op::test_physical_operator> sinks(5);
+  residency_test_operator partition_op;
+  residency_test_operator join_op;
+  partition_op.policies = {{"default", {.downgrade_priority = priorities.partition_input}}};
+  join_op.policies      = {{"build", {.downgrade_priority = priorities.join_build}},
+                           {"default", {.downgrade_priority = priorities.join_probe}}};
+  std::vector<sirius::exec::queue_priority> const scheduler_priorities = {0, 1, 3, 2, 4};
+  for (size_t i = 0; i < sinks.size(); ++i) {
+    auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
+    sirius_pipeline_build_state build_state;
+    build_state.set_pipeline_sink(*pipeline, &sinks[i], /*pipeline_idx=*/0);
+    if (i == 1) { build_state.add_pipeline_operator(*pipeline, partition_op); }
+    if (i == 4) { build_state.add_pipeline_operator(*pipeline, join_op); }
+    pipeline->set_pipeline_id(i);
+    pipeline->set_priority(scheduler_priorities[i]);
+    p.push_back(pipeline);
+    env.pipelines.push_back(pipeline);
+  }
+  std::vector<repository_wiring> wirings = {
+    {std::string_view{"default"}, MemoryBarrierType::FULL, &sinks[0], p[0], p[1]},
+    {std::string_view{"build"}, MemoryBarrierType::FULL, &sinks[2], p[2], p[4]},
+    {std::string_view{"default"}, MemoryBarrierType::PARTIAL, &sinks[3], p[3], p[4]},
+  };
+  env.assign_ids();
+  materialize_repository_wiring(wirings, mgr);
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
+  if (join_has_task) { p[4]->mark_task_created(); }
+
+  cucascade::shared_data_repository unknown;
+  std::map<const cucascade::shared_data_repository*, std::string> const names = {
+    {partition_op.get_port("default")->repo, "partition_input"},
+    {join_op.get_port("build")->repo, "join_build"},
+    {join_op.get_port("default")->repo, "join_probe"},
+    {&unknown, "unknown"},
+  };
+  auto repos = mgr.get_repositories();
+  repos.push_back(&unknown);
+  order(repos);
+  std::vector<std::string> ordered;
+  for (auto const* repo : repos) {
+    ordered.push_back(names.at(repo));
+  }
+  return ordered;
+}
+
+}  // namespace
+
+TEST_CASE("spill order puts a higher downgrade priority before the rank",
+          "[repository_wiring][materializer][residency_policy]")
+{
+  using names = std::vector<std::string>;
+
+  SECTION("every priority at 0 leaves the rank order as it is")
+  {
+    // The orders of "spill order puts the repositories whose consumer runs latest first".
+    CHECK(spill_order_names({}, /*join_has_task=*/false) ==
+          names{"join_probe", "join_build", "partition_input", "unknown"});
+    CHECK(spill_order_names({}, /*join_has_task=*/true) ==
+          names{"partition_input", "unknown", "join_probe", "join_build"});
+  }
+  SECTION("a higher priority goes first, whatever its rank")
+  {
+    CHECK(spill_order_names({.partition_input = 100}, /*join_has_task=*/false) ==
+          names{"partition_input", "join_probe", "join_build", "unknown"});
+    CHECK(spill_order_names({.partition_input = 100}, /*join_has_task=*/true) ==
+          names{"partition_input", "unknown", "join_probe", "join_build"});
+  }
+  SECTION("a negative priority goes after the repositories without one")
+  {
+    CHECK(spill_order_names({.join_build = -5}, /*join_has_task=*/false) ==
+          names{"join_probe", "partition_input", "unknown", "join_build"});
+  }
+  SECTION("the rank orders repositories of equal priority")
+  {
+    CHECK(spill_order_names({.partition_input = 7, .join_build = 7}, /*join_has_task=*/false) ==
+          names{"join_build", "partition_input", "join_probe", "unknown"});
+  }
 }
 
 TEST_CASE("spill order does not gate streaming inputs or UNION arms",

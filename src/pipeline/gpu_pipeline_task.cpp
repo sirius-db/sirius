@@ -145,15 +145,20 @@ void log_operator_data(const op::sirius_physical_operator& op,
   size_t num_batches     = 0;
 
   if (auto* p_data = dynamic_cast<const op::pipelineable_operator_data*>(&data)) {
-    const auto& batches = p_data->get_read_only_batches();
-    num_batches         = batches.size();
+    std::vector<cucascade::read_only_data_batch> transient;
+    const auto batches = p_data->read_only_batch_view(transient);
+    num_batches        = batches.size();
     for (auto const& batch : batches) {
       auto const* data = batch.get_data();
       if (!data) { continue; }
       if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
         batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
-      } else {
+      } else if (is_simpatico_compressed_representation(data)) {
         batch_rows += "compressed  ";
+      } else {
+        // A host or disk batch, which a port that leaves its input in place hands its operator.
+        auto const rows = representation_num_rows(data);
+        batch_rows += (rows ? std::to_string(*rows) : std::string("?")) + "  ";
       }
       total_bytes = memory::saturating_add(total_bytes, data->get_size_in_bytes());
     }
@@ -210,14 +215,25 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   if (directive.empty()) { return nullptr; }
   auto const* input = dynamic_cast<op::pipelineable_operator_data const*>(&input_data);
   if (input == nullptr) { return nullptr; }
-  auto const& batches = input->get_read_only_batches();
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = input->read_only_batch_view(transient);
   if (batches.empty()) { return nullptr; }
 
   std::vector<cudf::table_view> views;
   views.reserve(batches.size());
   std::size_t matching = 0;
   for (auto const& batch : batches) {
-    views.push_back(batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
+    auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(batch.get_data());
+    if (table == nullptr) {
+      // The base get_next_task_input_data() takes the input of an operator with a directive on
+      // the GPU. An operator that builds its own input and leaves it in place reaches this.
+      throw std::runtime_error(
+        "[gpu_pipeline_task] operator " + op.get_name() + " (id " +
+        std::to_string(op.get_operator_id()) +
+        ") restores deferred columns, but a batch of its input is not a GPU table: an operator "
+        "with a port directive must take its task input on the GPU");
+    }
+    views.push_back(table->get_table_view());
     late_mat::check_port_batch_is_not_orphaned(directive, views.back(), op.get_operator_id());
     matching += late_mat::port_directive_matches(directive, views.back()) ? 1 : 0;
   }
@@ -417,6 +433,8 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
 
   std::size_t input_size   = 0;
   auto* pipelineable_input = dynamic_cast<const op::pipelineable_operator_data*>(_input_data.get());
+  // Inputs left in place by the operator's port_residency_policy are never converted or cloned.
+  if (pipelineable_input && !pipelineable_input->materializes_on_gpu()) { return 0; }
   if (pipelineable_input) {
     for (const auto& ro : pipelineable_input->get_read_only_batches()) {
       if (!ro.get_data()) { continue; }
@@ -590,6 +608,26 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         operators.size(),
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
+    } catch (const memory::host_staging_out_of_memory& oom) {
+      // A copy from another GPU ran out of pinned HOST staging, in the operator or in the restore
+      // of its deferred columns. As in prepare, the task's GPU memory was not short: the retry
+      // floor and the memory history stay as they are, and the exception's type tells the
+      // executor not to ask the input to shrink.
+      SIRIUS_LOG_WARN(
+        "Pipeline {}: HOST staging exhausted at operator {} (id={}, index {}/{}), rescheduling "
+        "task {}: {}",
+        pipeline->get_pipeline_id(),
+        op.get_name(),
+        op.get_operator_id(),
+        i,
+        operators.size(),
+        get_task_id(),
+        oom.what());
+      throw host_staging_reschedule_exception(std::move(operator_input_output_data),
+                                              i,
+                                              "HOST staging exhausted at operator " +
+                                                op.get_name() + " (index " + std::to_string(i) +
+                                                "): " + oom.what());
     } catch (const rmm::out_of_memory& oom) {
       auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the
@@ -811,11 +849,12 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     // A copy from another GPU ran out of pinned HOST staging, not of this task's GPU memory: a
     // larger GPU reservation would not help, and the attempt's peak says nothing about the
     // input's GPU needs. Retry once other copies have returned their staging, leaving the retry
-    // floor and the memory history as they are.
+    // floor and the memory history as they are. The exception's type tells the executor not to
+    // ask the input to shrink either.
     SIRIUS_LOG_WARN("Pipeline {}: HOST staging exhausted preparing batches for processing: {}",
                     pipeline->get_pipeline_id(),
                     oom.what());
-    throw oom_reschedule_exception(
+    throw host_staging_reschedule_exception(
       std::move(local_state._input_data),
       local_state._start_operator_index,
       std::string("HOST staging exhausted while preparing batches for processing: ") + oom.what());
@@ -887,6 +926,19 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // reschedule window therefore closes before sink() is entered; an OOM there propagates.
       try {
         materialized = materialize_sink_input(*output_data, stream);
+      } catch (const memory::host_staging_out_of_memory& oom) {
+        // As in the operator loop: no GPU memory was short, so the retry floor and the memory
+        // history stay as they are.
+        SIRIUS_LOG_WARN(
+          "Pipeline {}: HOST staging exhausted restoring a deferral at the sink, rescheduling "
+          "task {}: {}",
+          pipeline->get_pipeline_id(),
+          get_task_id(),
+          oom.what());
+        throw host_staging_reschedule_exception(
+          std::move(output_data),
+          operators.size(),
+          std::string("HOST staging exhausted restoring a deferral at the sink: ") + oom.what());
       } catch (const rmm::out_of_memory& oom) {
         auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
         auto const bytes_to_materialize_input =

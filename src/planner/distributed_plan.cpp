@@ -393,7 +393,10 @@ struct rewriter {
       // A join-edge dynamic filter: its filter holds every worker's keys (see HASH_JOIN).
       case T::DYNAMIC_FILTER:
       // A partial aggregate keeps its input's placement; its merge above decides the exchange.
-      case T::HASH_GROUP_BY: return visit(node.children[0]);
+      case T::HASH_GROUP_BY:
+      // COPY ... (FORMAT sirius_discard): each worker drops the rows it holds and counts them; the
+      // SUM above the sink gathers the counts.
+      case T::DISCARD_SINK: return visit(node.children[0]);
 
       case T::HASH_JOIN: {
         // Both sides are CONCAT → PARTITION → input.

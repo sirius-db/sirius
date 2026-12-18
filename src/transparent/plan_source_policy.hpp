@@ -44,6 +44,8 @@ struct plan_source_policy {
   std::vector<scan_source_policy> scans;
   bool discovery_complete            = true;
   std::exception_ptr discovery_error = {};
+  // The plan holds a `COPY ... (FORMAT sirius_discard)`, as its root or inside a WITH clause.
+  bool discards_rows = false;
   [[nodiscard]] bool cpu_replay_permitted() const noexcept;
   [[nodiscard]] bool reads_sirius_owned_s3() const noexcept;
   [[nodiscard]] std::string reason() const;
@@ -61,4 +63,8 @@ void require_non_s3_cpu_replay(plan_source_policy const&, std::string const& gpu
 void require_cpu_replay(plan_source_policy const&,
                         std::string const& sql,
                         std::string const& gpu_error);
+// A plan that discards its rows measures or checks its GPU run, so a failed attempt is never
+// answered with DuckDB's count. Kept apart from the vetoes above: those also gate a statement the
+// transparent path declines before it runs, and such a discard COPY stays on DuckDB.
+void require_non_discard_cpu_replay(plan_source_policy const&, std::string const& gpu_error);
 }  // namespace sirius::transparent

@@ -250,10 +250,11 @@ still probes a group whenever any file from that group remains on its list.
 
 The planner reads delete bounds with the delete entries. When a delete has usable bounds, the
 planner reads the data bounds alongside partition metadata or, for unpartitioned deletes, in a
-final manifest query. Bounds are optional. The planner keeps sequence and partition applicability
-when bounds cannot be trusted, for example when a manifest name can expand to multiple paths or
-the bounds query fails or returns entries that disagree with the inventory. Reads that supply
-required delete and partition metadata must still succeed. The
+final manifest query. Bounds are optional. All manifest queries open filenames literally, but
+bounds pruning conservatively requires absolute names without glob characters, a leading `~`
+or backslashes. The planner keeps sequence and partition applicability when names fall outside
+that subset or the bounds query fails or returns entries that disagree with the inventory.
+Reads that supply required delete and partition metadata must still succeed. The
 [operator parameters](configuration.md#operator-parameters) cap retained bytes, comparisons per
 scan, and the length of each bound. Once the comparison budget runs out, remaining pairs stay
 on their lists.
@@ -273,7 +274,11 @@ on their lists.
 **Delete discovery** (`iceberg_metadata_reader.{
   hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields (`content_offset`, `content_size_in_bytes`, `referenced_data_file`) and the partition an entry is stored under. For a snapshot with position deletes, `iceberg_manifests()` supplies each manifest's spec ID from the manifest list, in the transaction that read the entries (a list that does not name a manifest of those entries is another table's and declines the scan), and `read_avro` queries supply the tuples on every statement: one per spec over the manifests that list a position delete (those that hold a deletion vector apart), and one per spec over the data manifests of a spec under which a position delete is stored with a partition tuple. Each manifest is given to `read_avro` as a file to open by its name (`{'filename': ...}`); given as a string, a name with `[`, `*` or `?` is a pattern and may open another file. A query binds its manifests by name to the union of their columns, so tuples of one spec that name different fields decline the scan and a field written in two types is read in one both cast to. DuckDB has no such type for a date and an int, the two ways a `day` value is written: that query fails, and each of its manifests is read by a query of its own, on a new connection. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
 
-Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
+Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Once the reader obtains a file's metadata, it checks subsequent attempts against the same size, modification time, version tag and available local device and inode identifiers. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
+
+Each scan reads position-delete files in batches. [`iceberg_position_delete_max_files`](configuration.md#operator-parameters) defaults to 16. DuckDB's thread count and open-file allowance can reduce the batch size. A file failure leaves the other reads in its batch running. Successful batches are appended in manifest order. Positions for each data file are sorted only if needed.
+
+After the batch releases its handles, the reader handles failures in manifest order. It retries a file once, serially, only for a direct `EMFILE` or `ENFILE` error. Subsequent batches read one file at a time. A failed retry or any other error aborts the load. This includes errors aggregated by DuckDB, which can report only the first of several block failures.
 
 Eligible deletion-vector inputs are prepared per file during execution; positional-delete files and scans without a bounded reservation keep eager loading. See [Preparation and publication](scan-contracts-design.md#preparation-and-publication) for admission and lifetime rules.
 
@@ -303,10 +308,12 @@ failures, and typed planning refusals retain their own outcomes.
 
 **Catalog tables.** A table of an attached Iceberg REST catalog (`SELECT ... FROM catalog.schema.table`) binds to the same `iceberg_scan` without a path argument. Its callbacks are compared with the registered `iceberg_scan` like any other scan's. Sirius then accepts the scan info that scan carries only when it is the extension's scan-info type and the binding is one the extension reports as a catalog table. It does not read the info: the table, the snapshot and the files all come from the binding. Delete discovery then addresses the table by its quoted qualified name, so `iceberg_metadata()` resolves it through the catalog. The catalog client and the `s3` secret type come from DuckDB's httpfs extension, which must be installed and loaded; `s3://` bytes still go through `sirius_httpfs` and stay GPU-only. Credentials the catalog vends are used as described under [Authorization](#s3--object-store-backend).
 
-**Table identity on the delete lookup.** Delete discovery reuses the data scan's table URI, or the catalog table's name, and selected snapshot ID, but `iceberg_metadata()` does not expose the UUID of the table it resolves. UUID checks between data bindings do not validate this separate lookup. When the loaded Iceberg extension accepts `expected_table_uuid` on `iceberg_metadata()`, Sirius passes the bound table UUID and the lookup fails for another table, which declines the scan. With an extension that does not accept it:
+**Table identity on the delete lookup.** The same path or catalog name can point to another table with the same snapshot ID between binding the scan and looking up deletes. Sirius passes the bound table UUID as `expected_table_uuid` and the selected snapshot ID as `snapshot_from_id` to `iceberg_metadata()`. The Iceberg extension verifies the UUID against the metadata it uses to list the entries. A mismatch, an expired snapshot, or an extension that lacks [UUID verification](https://github.com/duckdb/duckdb-iceberg/pull/1729) causes Sirius to decline the GPU scan. The usual [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) applies.
 
-- **Catalog table.** A catalog pins a table for the transaction that first resolves its name. Before the inventory query, Sirius binds the same name on the connection that will run it and compares that binding's table UUID with the statement's. Another table, or one whose UUID cannot be read, declines the scan (`evidence_missing`). Only the UUID is compared: that binding names no snapshot, so a statement reading a retained snapshot of a table without a current one still passes, and the inventory reads the snapshot the statement bound. The catalog is not asked again.
-- **Path.** Current limitation: the URI must continue to identify the same Iceberg table throughout the query; replacing it with another table containing the same snapshot ID can mix data and deletes from different tables. No additional UUID query is issued.
+The internal connection can see database macros. Sirius uses `system.main.` for metadata
+readers, casts and scalar functions, including those that construct manifest file lists and
+extract partition fields. Otherwise a macro could bypass the UUID check or redirect a manifest
+read and change which deletes apply. User SQL follows DuckDB's usual name resolution.
 
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
@@ -320,7 +327,7 @@ Known unsupported bindings **decline at plan time** (`sirius_plan_get.cpp`); fil
 
 Currently declined:
 
-- **Default snapshot selection without binding evidence.** For `iceberg_scan(path)` and for a catalog table, Sirius uses Iceberg's bound snapshot ID for delete discovery and checks the table UUID, snapshot ID, and schema ID after a rebind. Missing binding evidence declines the scan; a catalog table publishes none while it is empty or has uncommitted changes in the transaction. A scan with `snapshot_from_id` gets the same check after a rebind when the binding publishes these values, and proceeds without it otherwise.
+- **Missing or inconsistent snapshot identity.** For both path and catalog scans, Sirius requires the table UUID, snapshot ID and schema ID from the binding and compares them on rebind. An explicit `snapshot_from_id` must match the bound snapshot ID. An empty catalog table or a scan that reads uncommitted changes may lack a committed snapshot.
 - **Equality deletes outside the supported shape.** A scan is declined when its manifests cannot be read or contradict the inventory, or a partition-scoped delete is stored under a floating-point zero (`iceberg_equality_plan_unproven`); when a key is not a top-level `BOOLEAN`, `INTEGER`, `BIGINT`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NS` or `VARCHAR` column of the bound schema (`iceberg_equality_key_unsupported`); when a ceiling is exceeded (`iceberg_equality_budget`); or when an equality-delete file that applies to a data file has a remote URI no backend reads (`iceberg_equality_remote`) or is not Parquet (`iceberg_equality_file_format`). The spec also allows the other primitive key types except `float` and `double`, struct members, and keys the table has since dropped. See [Equality deletes](#equality-deletes).
 - **`snapshot_from_timestamp` and `version`.** The delete path resolves only by `snapshot_from_id`, so these would read one snapshot's data against another's deletes.
 - **`allow_moved_paths = true`.** It rewrites every data-file path to `<table_path>/data/<name>`, while delete discovery calls `iceberg_metadata()` without the flag and keeps the manifests' original paths; the two would not match and the deletes would be dropped.
@@ -819,7 +826,7 @@ of the GPU's NUMA node, that takes one slot of the arena and blocks in one synch
 arena lives
 outside RMM for the life of the process; `SiriusContext::initialize` reserves it
 (`reserve_cufile_arenas`) before the GPU memory pools claim the device, for cuFile scans
-and for spills to a DISK space on a GDS mount.
+and for spills to a DISK space with `allow_gds: true` on a GDS mount.
 
 A device read is cut on the submitting thread into 4 KiB-aligned segments of at most
 `lane_bytes` (8 MiB); the destinations of one request that lie within

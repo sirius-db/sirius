@@ -73,6 +73,14 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] std::vector<int> const& partition_keys() const { return _spec.key_columns; }
   [[nodiscard]] partition_spec const& specification() const { return _spec; }
 
+  /// Upper bound on how many input batches can contribute to any one output so far.
+  /// Zero means no task has run. One task produces each output, even when it hashes several
+  /// inputs together (#2980).
+  [[nodiscard]] std::size_t max_input_batches_per_output() const noexcept
+  {
+    return _max_input_batches.load(std::memory_order_acquire);
+  }
+
   /// Fixed layouts need no consumer or negotiation. Also used by a bound exchange's transaction.
   void set_layout(partition_layout layout);
   void set_fixed_layout(partition_layout layout)
@@ -114,6 +122,7 @@ class sirius_physical_partition : public sirius_physical_operator {
   sizing_basis _sizing_basis{sizing_basis::measured};
   uint64_t _sizing_bytes{0};
   std::atomic<uint64_t> _actual_bytes{0};
+  std::atomic<std::size_t> _max_input_batches{0};
 };
 
 }  // namespace sirius::op

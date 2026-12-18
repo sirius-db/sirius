@@ -747,7 +747,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto plan = generate_sirius_plan(*con, aggregate_key_query, keep_shape);
     INFO(tree_to_string(plan.get()));
 
-    // Disabled statistics prevent selection of the separate perfect-hash aggregate path.
     REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY) != nullptr);
 
     auto endpoints = collect(plan.get(), SiriusPhysicalOperatorType::DYNAMIC_FILTER);
@@ -3682,7 +3681,8 @@ duckdb::unique_ptr<sirius_physical_operator> make_projection_leaf(
 // An INNER hash join on column 0 of both sides with a 4-column INTEGER output.
 duckdb::unique_ptr<sirius_physical_operator> make_wrap_hash_join(
   duckdb::unique_ptr<sirius_physical_operator> left,
-  duckdb::unique_ptr<sirius_physical_operator> right)
+  duckdb::unique_ptr<sirius_physical_operator> right,
+  duckdb::JoinType join_type = duckdb::JoinType::INNER)
 {
   duckdb::LogicalDummyScan stub(duckdb::TableIndex(0));
   stub.types = {duckdb::LogicalType::INTEGER,
@@ -3699,7 +3699,7 @@ duckdb::unique_ptr<sirius_physical_operator> make_wrap_hash_join(
     std::move(left),
     std::move(right),
     std::move(conditions),
-    duckdb::JoinType::INNER,
+    join_type,
     /*left_projection_map=*/duckdb::vector<std::size_t>{},
     /*right_projection_map=*/duckdb::vector<std::size_t>{},
     /*delim_types=*/duckdb::vector<sirius::logical_type>{},
@@ -3784,6 +3784,52 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
     require_wrap_sidecars(plan->children[0].get(), {});
     require_wrap_sidecars(plan->children[1].get(), {});
+  }
+}
+
+// A join that records matches (LEFT, ANTI, RIGHT, FULL OUTER, and a RIGHT ANTI that keeps no build)
+// takes both sides of a partition in batches. Every other join still gets the side its rows are
+// decided against as one batch.
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - hash-join wrap folds a side only for a join that records no "
+                 "matches",
+                 "[plan_tree_shape]")
+{
+  struct expectation {
+    duckdb::JoinType join_type;
+    bool kept_build;
+    bool fold_build;
+    bool fold_probe;
+  };
+  for (auto const& e : {expectation{duckdb::JoinType::INNER, false, false, false},
+                        expectation{duckdb::JoinType::LEFT, false, false, false},
+                        expectation{duckdb::JoinType::ANTI, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT, false, false, false},
+                        expectation{duckdb::JoinType::OUTER, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT_ANTI, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT_ANTI, true, true, false},
+                        expectation{duckdb::JoinType::SEMI, false, true, false},
+                        expectation{duckdb::JoinType::SINGLE, false, true, false},
+                        expectation{duckdb::JoinType::RIGHT_SEMI, false, false, true},
+                        expectation{duckdb::JoinType::RIGHT_SEMI, true, true, false}}) {
+    DYNAMIC_SECTION(duckdb::JoinTypeToString(e.join_type)
+                    << (e.kept_build ? " that keeps its build" : ""))
+    {
+      sirius::planner::sirius_physical_plan_generator gen(*con->context);
+      auto plan =
+        make_wrap_hash_join(make_projection_leaf(2), make_projection_leaf(2), e.join_type);
+      plan->Cast<sirius::op::sirius_physical_hash_join>().set_kept_build_streaming(e.kept_build);
+
+      gen.insert_gpu_pipeline_operators(plan);
+
+      REQUIRE(plan->type == SiriusPhysicalOperatorType::HASH_JOIN);
+      require_wrap_sidecars(plan->children[0].get(), {});
+      require_wrap_sidecars(plan->children[1].get(), {});
+      CHECK(plan->children[0]->Cast<sirius::op::sirius_physical_concat>().concat_all() ==
+            e.fold_probe);
+      CHECK(plan->children[1]->Cast<sirius::op::sirius_physical_concat>().concat_all() ==
+            e.fold_build);
+    }
   }
 }
 
