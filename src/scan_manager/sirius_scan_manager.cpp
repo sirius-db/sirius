@@ -1640,6 +1640,10 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
 std::shared_ptr<cudf::io::parquet::FileMetaData const> sirius_scan_manager::parquet_footer(
   std::string const& uri, s3_config_snapshot const* planned)
 {
+  // A planned configuration that no path maps to any more gets a new, uncached context on every
+  // call (see ioctx_for_type). The proof that reads these footers is optional, so it does without
+  // this one rather than build a context per file.
+  if (planned != nullptr && !_s3_configs.contains(planned->id)) { return nullptr; }
   auto const cache_key = normalize_path(uri);
   auto const io_ctx    = ioctx_for_path(uri, planned);
   if (!io_ctx) { return nullptr; }
