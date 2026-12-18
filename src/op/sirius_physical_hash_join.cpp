@@ -62,6 +62,10 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#ifdef SIRIUS_WITH_MELD_UNITS
+#include "meld/meld_unit.hpp"
+#endif
+
 #include <rmm/cuda_device.hpp>
 #include <rmm/error.hpp>
 
@@ -3160,6 +3164,11 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                                   ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_hash_join::execute"};
+#ifdef SIRIUS_WITH_MELD_UNITS
+  if (meld && _join_mode != HASH_JOIN_MODE::BUILD_PROBE) {
+    return meld->execute(input_data, stream, batch_telemetry());
+  }
+#endif
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
@@ -3373,6 +3382,19 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           std::to_string(this->get_operator_id()));
       }
       auto const& build_batch_ro = input_batches[1];
+#ifdef SIRIUS_WITH_MELD_UNITS
+      if (meld) {
+        // The slot's single writer, as below. Meld's table is charged to this task, not leased.
+        auto* const build_space = build_batch_ro.get_memory_space();
+        if (build_space != nullptr) { slot.device_id = build_space->get_device_id(); }
+        slot.kept_space  = build_space;
+        slot.build_table = build_batch_ro;
+        slot.meld_table  = meld->build(build_batch_ro, stream);
+        slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
+        return meld->probe(
+          input_batches[0], build_batch_ro, *slot.meld_table, stream, batch_telemetry());
+      }
+#endif
       // Held for the table while the key copies ask for their lease: what the table itself
       // leases, by the batch's rows.
       auto build_keys_result =
@@ -3468,6 +3490,12 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       }
     }
     if (slot.build_state.load(std::memory_order_acquire) == BUILD_HASH_TABLE_STATE::BUILT) {
+#ifdef SIRIUS_WITH_MELD_UNITS
+      if (meld) {
+        return meld->probe(
+          input_batches[0], slot.build_table.value(), *slot.meld_table, stream, batch_telemetry());
+      }
+#endif
       // Hash table is built, we can process probe batches. The probe-side keys will be processed in
       // the same way as the mixed join path, but with an equality-only predicate.
       auto probe_keys_result =
@@ -4000,6 +4028,7 @@ void sirius_physical_hash_join::on_finalize_operator()
         slot.kept_matched.reset();
         slot.correlated_mark.reset();
         slot.built_table_cast_columns.clear();
+        slot.meld_table.reset();
       }
       slot.kept_build_batch.reset();
       slot.build_table = std::nullopt;
