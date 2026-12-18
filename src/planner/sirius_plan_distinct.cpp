@@ -30,6 +30,7 @@
 #include "planner/sirius_plan_projection_utils.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -55,7 +56,7 @@ bool is_identity_projection(duckdb::LogicalOperator const& op)
   if (op.type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION) { return false; }
   auto const& child_types = op.children[0]->types;
   if (op.expressions.size() != child_types.size()) { return false; }
-  for (duckdb::idx_t i = 0; i < op.expressions.size(); ++i) {
+  for (std::size_t i = 0; i < op.expressions.size(); ++i) {
     auto const& expression = *op.expressions[i];
     if (expression.GetExpressionType() != duckdb::ExpressionType::BOUND_REF ||
         expression.Cast<duckdb::BoundReferenceExpression>().Index() != i ||
@@ -80,7 +81,7 @@ bool targets_every_column(duckdb::LogicalDistinct const& op)
 }
 
 //! The child column @p expression reads, or nothing unless it is a bare reference below @p width.
-std::optional<duckdb::idx_t> child_column(duckdb::Expression const& expression, duckdb::idx_t width)
+std::optional<std::size_t> child_column(duckdb::Expression const& expression, std::size_t width)
 {
   if (expression.GetExpressionType() != duckdb::ExpressionType::BOUND_REF) { return std::nullopt; }
   auto const index = expression.Cast<duckdb::BoundReferenceExpression>().Index();
@@ -151,13 +152,13 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalDistinct& op)
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> groups;
   duckdb::vector<std::unique_ptr<sirius::ast::node>> projections;
   // Child columns no target covers, each carried by a FIRST, in aggregate order.
-  duckdb::vector<duckdb::idx_t> carried_columns;
+  std::vector<std::size_t> carried_columns;
   // Child column index -> the group position that reads it, for bare BOUND_REF targets only.
-  std::unordered_map<duckdb::idx_t, duckdb::idx_t> group_by_references;
+  std::unordered_map<std::size_t, std::size_t> group_by_references;
 
   auto const group_count = op.distinct_targets.size();
-  std::optional<duckdb::idx_t> first_non_reference_target;
-  for (duckdb::idx_t i = 0; i < group_count; i++) {
+  std::optional<std::size_t> first_non_reference_target;
+  for (std::size_t i = 0; i < group_count; i++) {
     auto& target = op.distinct_targets[i];
     if (target->GetExpressionType() == duckdb::ExpressionType::BOUND_REF) {
       auto& bound_ref                        = target->Cast<duckdb::BoundReferenceExpression>();
@@ -178,7 +179,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalDistinct& op)
   // targets needs the projection.
   bool requires_projection = op.types.size() != group_count;
 
-  for (duckdb::idx_t i = 0; i < op.types.size(); i++) {
+  for (std::size_t i = 0; i < op.types.size(); i++) {
     auto const entry = group_by_references.find(i);
     if (entry != group_by_references.end()) {
       auto const group_index = entry->second;
@@ -214,9 +215,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalDistinct& op)
   // The operator requires every group to be a bare reference to a column the child has. Checked
   // here because the kernels read the index unguarded at execution time.
   auto const child_column_count = planned_types.size();
-  duckdb::vector<duckdb::idx_t> key_columns;
+  std::vector<std::size_t> key_columns;
   key_columns.reserve(groups.size());
-  for (duckdb::idx_t i = 0; i < groups.size(); i++) {
+  for (std::size_t i = 0; i < groups.size(); i++) {
     auto const column = child_column(*groups[i], child_column_count);
     if (!column) {
       throw duckdb::NotImplementedException(
@@ -261,10 +262,10 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalDistinct& op)
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_physical_plan_generator::plan_dedup(
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
-  std::span<duckdb::idx_t const> key_columns,
-  std::span<duckdb::idx_t const> carried_columns,
+  std::span<std::size_t const> key_columns,
+  std::span<std::size_t const> carried_columns,
   std::span<dedup_order_key const> order,
-  duckdb::idx_t estimated_cardinality)
+  std::size_t estimated_cardinality)
 {
   // The operator's output is its group key columns, then one column per FIRST.
   auto const& child_types = child->get_types();
@@ -279,7 +280,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_physical_plan_ge
     group_nodes.push_back(std::make_unique<sirius::ast::node>(
       sirius::ast::reference{static_cast<std::uint32_t>(index), child_types[index]}));
   }
-  auto const reference_to = [&](duckdb::idx_t index) {
+  auto const reference_to = [&](std::size_t index) {
     return std::make_unique<sirius::ast::node>(
       sirius::ast::reference{static_cast<std::uint32_t>(index), child_types[index]});
   };
