@@ -1,6 +1,7 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/deletion_visibility.hpp"
+#include "sirius/exception.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
@@ -15,7 +16,6 @@
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <system_error>
 
 namespace {
 using namespace sirius::op::scan;
@@ -40,11 +40,11 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
   auto measure   = [&] { return measure_deletion_masks(positions, 5, files); };
   auto charge    = measure();
   CHECK(charge.host == 2);
-  CHECK(charge.device == 7);
+  CHECK(charge.device == 5 + 2 + 2 * 16);
   files[1].mask = bitmap{1, 0};
   charge        = measure();
   CHECK(charge.host == 4);
-  CHECK(charge.device == 9);
+  CHECK(charge.device == 5 + 3 + 2 * 16);
 
   SECTION("file identity and row count")
   {
@@ -78,7 +78,7 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
       CHECK_THROWS_AS(measure(), std::invalid_argument);
     }
     positions = original(files, {{0, 6, 3}, {1, 0, 0}, {1, 0, 2}});
-    CHECK_THROWS_AS(measure(), std::invalid_argument);
+    CHECK(measure().device == charge.device);
     positions = original(files, {{0, 6, 3}, {1, std::numeric_limits<int64_t>::max(), 2}});
     CHECK_THROWS_AS(measure(), std::invalid_argument);
     positions = original(files, {{0, 0, 2}, {1, 2, 2}});
@@ -100,7 +100,7 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     std::stop_source stop;
     stop.request_stop();
     CHECK_THROWS_AS(measure_deletion_masks(positions, 5, files, stop.get_token()),
-                    std::system_error);
+                    sirius::query_interrupted);
     files[0].mask = bitmap{0, 0};
     files[1].mask = no_deletions{};
     CHECK(measure().device == 0);
@@ -109,6 +109,29 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     CHECK(measure().host == 0);
     CHECK(measure().device == 0);
   }
+}
+
+TEST_CASE("Paimon charges only selected deletion bytes across disjoint batches",
+          "[scan][paimon_dv][paimon_dv_host]")
+{
+  std::vector<file_deletions> files{{{"large", 100000000}, bitmap(12500000, 0x55)}};
+  std::size_t total = 0;
+  for (int64_t first = 0; first < 100000000; first += 1000000) {
+    auto positions = original(files, {{0, first, 1000000}});
+    auto charge    = measure_deletion_masks(positions, 1000000, files);
+    total += charge.device;
+  }
+  CHECK(total == 100 * (1000000 + 125000 + 16));
+
+  // Pruned bits in the first and last byte must not force an upload.
+  files          = {{{"a", 32}, bitmap{0x07, 0xc0, 0xff, 0x80}}};
+  auto positions = original(files, {{0, 3, 11}, {0, 25, 6}});
+  auto charge    = measure_deletion_masks(positions, 17, files);
+  CHECK(charge.host == 4);
+  CHECK(charge.device == 0);
+  // Overlap is invalid even if the decoder presents a later range first.
+  positions = original(files, {{0, 13, 3}, {0, 16, 0}, {0, 3, 11}});
+  CHECK_THROWS_AS(measure_deletion_masks(positions, 14, files), std::invalid_argument);
 }
 
 using values = std::vector<int64_t>;
@@ -148,6 +171,30 @@ struct device_group {
     return ids;
   }
 };
+
+TEST_CASE("Paimon keeps decoder order across batches and shared deletion bytes",
+          "[scan][paimon_dv][paimon_dv_device]")
+{
+  device_group gpu;
+  // Only positions 1, 6, 21 and 24 are deleted.
+  std::vector<file_deletions> files{{{"a", 40}, bitmap{0x42, 0, 0x20, 1, 0}}};
+  auto run = [&](row_lineage const& positions, values const& ids, std::size_t device) {
+    auto charge = measure_deletion_masks(positions, ids.size(), files);
+    CHECK(charge.host == 5);
+    CHECK(charge.device == device);
+    return gpu.download(
+      apply_deletion_vectors(gpu.upload(ids), positions, files, charge, gpu.stream, gpu.mr));
+  };
+  auto first = original(files, {{0, 0, 9}});
+  CHECK(run(first, {0, 1, 2, 3, 4, 5, 6, 7, 8}, 9 + 2 + 16) == values{0, 2, 3, 4, 5, 7, 8});
+  auto second = original(files, {{0, 19, 8}});
+  CHECK(run(second, {19, 20, 21, 22, 23, 24, 25, 26}, 8 + 2 + 16) ==
+        values{19, 20, 22, 23, 25, 26});
+  auto split = original(files, {{0, 5, 3}, {0, 9, 0}, {0, 24, 2}, {0, 0, 3}});
+  CHECK(run(split, {5, 6, 7, 24, 25, 0, 1, 2}, 8 + 2 + 3 * 16) == values{5, 7, 25, 0, 2});
+  auto gap = original(files, {{0, 2, 4}});
+  CHECK(run(gap, {2, 3, 4, 5}, 0) == values{2, 3, 4, 5});
+}
 
 TEST_CASE("Paimon deletion vectors preserve the schema of empty and fully deleted batches",
           "[scan][paimon_dv][paimon_dv_device]")
@@ -192,8 +239,12 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
   gpu.stream.synchronize();
   columns.push_back(std::move(payload));
   owning_table_view input{std::make_unique<cudf::table>(std::move(columns))};
-  auto result =
-    apply_deletion_vectors(std::move(input), positions, files, {33, 291}, gpu.stream, gpu.mr);
+  auto result = apply_deletion_vectors(std::move(input),
+                                       positions,
+                                       files,
+                                       measure_deletion_masks(positions, 258, files),
+                                       gpu.stream,
+                                       gpu.mr);
   REQUIRE(result.n_columns() == 2);
   REQUIRE(gpu.download(result) == values{5, 260, 261, 262});
   auto out = result.column(1);
@@ -225,11 +276,12 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
     return apply_deletion_vectors(
       owning_table_view{std::move(owner), view}, positions, files, budget, gpu.stream, gpu.mr);
   };
-  CHECK_THROWS_AS(run({4, 17}), std::length_error);
-  CHECK_THROWS_AS(run({5, 16}), std::length_error);
+  auto const exact = measure_deletion_masks(positions, ids.size(), files);
+  CHECK_THROWS_AS(run({exact.host - 1, exact.device}), std::length_error);
+  CHECK_THROWS_AS(run({exact.host, exact.device - 1}), std::length_error);
   for (auto stage : {detail::read_checkpoint::COPY, detail::read_checkpoint::PAYLOAD_GATHER}) {
     detail::read_retirement_test_hooks hooks(stage);
-    REQUIRE_THROWS_AS(run({5, 17}), rmm::out_of_memory);
+    REQUIRE_THROWS_AS(run(exact), rmm::out_of_memory);
     CHECK(hooks.checkpoint_reached);
     CHECK_FALSE(hooks.retained.has_value());
     CHECK(source.expired());
@@ -240,7 +292,7 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
        std::array<std::optional<point>, 3>{point::COPY, point::PAYLOAD_GATHER, std::nullopt}) {
     {
       detail::read_retirement_test_hooks hooks(stage, true);
-      REQUIRE_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
+      REQUIRE_THROWS_AS(run(exact), sirius::unjoined_gpu_work);
       CHECK(hooks.checkpoint_reached == stage.has_value());
       CHECK_FALSE(source.expired());
     }
@@ -260,11 +312,11 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
     owning_table_view input{cancel_on_read{std::move(data), stop}, view};
     CHECK_THROWS_AS(
       apply_deletion_vectors(
-        std::move(input), positions, files, {5, 17}, gpu.stream, gpu.mr, stop.get_token()),
-      std::system_error);
+        std::move(input), positions, files, exact, gpu.stream, gpu.mr, stop.get_token()),
+      sirius::query_interrupted);
     CHECK(stop.stop_requested());
   }
-  CHECK(gpu.download(run({5, 17})) == values{6, 16, 18, 100, 101, 201});
+  CHECK(gpu.download(run(exact)) == values{6, 16, 18, 100, 101, 201});
   files[0].mask = bitmap{0, 0, 0};
   files[2].mask = no_deletions{};
   detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY);
@@ -287,7 +339,7 @@ TEST_CASE("Paimon deletion vectors hide the old file across reinsertion and rere
                                                {{"updates", 3}, no_deletions{}}};
   auto run = [&](row_lineage const& positions, std::vector<file_deletions> const& files) {
     return gpu.download(apply_deletion_vectors(
-      gpu.upload(original_rows), positions, files, {1, 9}, gpu.stream, gpu.mr));
+      gpu.upload(original_rows), positions, files, {1, 57}, gpu.stream, gpu.mr));
   };
   auto four = original(four_files, {{0, 0, 4}, {1, 0, 3}});
   CHECK(run(four, four_files) == updated);

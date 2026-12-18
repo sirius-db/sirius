@@ -12,6 +12,8 @@ namespace sirius::op::scan::paimon_parquet {
 
 // The planner must establish independent visibility at the bound snapshot.
 // Missing metadata cannot be treated as an explicit no-deletions decision.
+// Before packing an SDK vector, verify its file association, cardinality and
+// every zero-based position against that file's original row count.
 struct no_deletions {};
 struct file_deletions {
   lineage_domain::file source;
@@ -24,15 +26,20 @@ struct deletion_mask_bytes {
   std::size_t device;
 };
 
-// One entry per decoded file, in lineage order. Counts the packed host payload
-// and device upload plus BOOL8 retention column. The caller also budgets live
-// input, output, allocator rounding and cuDF scratch through its resource.
+// One entry per file in lineage order. Host counts the full packed payload.
+// Device counts selected bitmap byte windows, 16 bytes per nonempty run and
+// one BOOL8 per row, or zero when no selected row is deleted. The caller also
+// budgets host metadata, live input/output, allocator rounding and cuDF scratch.
 [[nodiscard]] deletion_mask_bytes measure_deletion_masks(row_lineage const& positions,
                                                          cudf::size_type rows,
                                                          std::span<file_deletions const> files,
                                                          std::stop_token stop = {});
 
-// Consumes the original decoded group before residual filters or projection.
+// Use apply_lineage_visibility for sorted position lists and retained lineage.
+// This dense path consumes identity runs before row filtering or reordering.
+// Pruning may leave gaps. Output carries no positions and must not be used for
+// further positional operations. An insufficient budget throws length_error
+// during execution and must not trigger fallback or replay.
 // Keep the stream and memory resource alive through the last use of the result.
 [[nodiscard]] owning_table_view apply_deletion_vectors(owning_table_view input,
                                                        row_lineage const& positions,
