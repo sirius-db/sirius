@@ -38,6 +38,10 @@ class parquet_gpu_ingestible : public gpu_ingestible {
     return _core.create_batch_coalescer();
   }
   bool has_processed_all_metadata() const override { return _core.has_processed_all_metadata(); }
+  bool coalesces_in_claim_order() const noexcept override
+  {
+    return _core.coalesces_in_claim_order();
+  }
   [[nodiscard]] bool source_selection_empty() const noexcept
   {
     return _core.source_selection_empty();

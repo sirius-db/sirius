@@ -17,6 +17,7 @@
 #pragma once
 
 #include "compression/simpatico_compressed_representation.hpp"
+#include "data/batch_properties.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -188,13 +189,15 @@ inline cudf::table_view get_cudf_table_view(cucascade::data_batch& batch)
  *                       is linked into the query's telemetry lineage. Pass the producing
  *                       operator's batch_telemetry(); pass a default-constructed value only when
  *                       no lineage is available (e.g. tests).
+ * @param properties What is known about @p table's rows; the batch keeps them unless null or empty.
  * @return std::shared_ptr<cucascade::data_batch> The new data batch.
  */
 inline std::shared_ptr<cucascade::data_batch> make_data_batch(
   cudf::table&& table,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref writer_stream,
-  const telemetry::batch_telemetry_info& telemetry_info)
+  const telemetry::batch_telemetry_info& telemetry_info,
+  data::batch_properties_ptr properties = nullptr)
 {
   auto gpu_repr = cucascade::gpu_table_representation::make_written_on(
     std::make_unique<cudf::table>(std::move(table)), memory_space, writer_stream);
@@ -202,7 +205,8 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
   return cucascade::data_batch::make(
     batch_id,
     std::move(gpu_repr),
-    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
+    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id),
+    properties && properties->empty() ? nullptr : std::move(properties));
 }
 
 /**
@@ -210,13 +214,15 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
  * event.
  *
  * @copydoc make_data_batch(cudf::table&&, cucascade::memory::memory_space&,
- *                          ::cuda::stream_ref, const telemetry::batch_telemetry_info&)
+ *                          ::cuda::stream_ref, const telemetry::batch_telemetry_info&,
+ *                          data::batch_properties_ptr)
  */
 inline std::shared_ptr<cucascade::data_batch> make_data_batch(
   std::unique_ptr<cudf::table> table,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref writer_stream,
-  const telemetry::batch_telemetry_info& telemetry_info)
+  const telemetry::batch_telemetry_info& telemetry_info,
+  data::batch_properties_ptr properties = nullptr)
 {
   auto gpu_repr = cucascade::gpu_table_representation::make_written_on(
     std::move(table), memory_space, writer_stream);
@@ -224,7 +230,8 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
   return cucascade::data_batch::make(
     batch_id,
     std::move(gpu_repr),
-    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
+    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id),
+    properties && properties->empty() ? nullptr : std::move(properties));
 }
 
 /**
@@ -251,6 +258,7 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
  *                       is linked into the query's telemetry lineage. Pass the producing
  *                       operator's batch_telemetry(); pass a default-constructed value only when
  *                       no lineage is available (e.g. tests).
+ * @param properties What is known about @p view's rows; the batch keeps them unless null or empty.
  */
 template <typename Owner>
 inline std::shared_ptr<cucascade::data_batch> make_data_batch_from_view(
@@ -259,7 +267,8 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch_from_view(
   std::size_t alloc_size,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref writer_stream,
-  const telemetry::batch_telemetry_info& telemetry_info)
+  const telemetry::batch_telemetry_info& telemetry_info,
+  data::batch_properties_ptr properties = nullptr)
 {
   auto gpu_repr = std::make_unique<cucascade::gpu_table_representation>(
     view, std::forward<Owner>(owner), alloc_size, memory_space, writer_stream);
@@ -268,7 +277,8 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch_from_view(
   return cucascade::data_batch::make(
     batch_id,
     std::move(gpu_repr),
-    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
+    telemetry::quent_data_batch_probe::create(telemetry_info, batch_id),
+    properties && properties->empty() ? nullptr : std::move(properties));
 }
 
 }  // namespace sirius

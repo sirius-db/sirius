@@ -17,6 +17,7 @@ target_sources(
           join_implied_filters.cpp
           join_key_nullability.cpp
           mark_join_conversion.cpp
+          parquet_scan_stats.cpp
           prepared_expression_lowering.cpp
           prepared_plan_lowering.cpp
           query.cpp

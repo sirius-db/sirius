@@ -1426,6 +1426,8 @@ also accept connection-level `SET` overrides using the same names.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `enable_batch_properties` | false | Carry each batch's sort order and column bounds, from pins and Parquet footers, so operators skip per-batch checks. See [Batch properties](data-management.md#batch-properties). |
+| `batch_properties_verify` | false | Check on the GPU every batch property claim an operator relies on, and fail the query when one is wrong. For tests. |
 | `max_sort_partition_bytes` | 0 (auto) | Max sort partition bytes |
 | `max_sort_partition_memory_fraction` | 0.33 | Auto sort-partition fraction when `max_sort_partition_bytes` is 0 |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default | Hash partition target size; must be greater than zero |

@@ -47,6 +47,11 @@ class parquet_ingestible_table_info;
 }  // namespace scan
 }  // namespace sirius::op
 
+namespace sirius::planner {
+struct scan_key_order;
+struct scan_column_bounds;
+}  // namespace sirius::planner
+
 namespace sirius::transparent {
 class read_view_registry;
 }  // namespace sirius::transparent
@@ -71,6 +76,8 @@ struct gpu_scan_leaf_spec {
   std::shared_ptr<op::sirius_dynamic_filter_set> dynamic_filters;
   std::optional<std::vector<cudf::data_type>> physical_types;
   std::optional<op::scan::scan_admission_hint> admission_hint;
+  std::shared_ptr<scan_key_order const> key_order;
+  std::shared_ptr<scan_column_bounds const> column_bounds;
   bool host_export_available = true;
 };
 

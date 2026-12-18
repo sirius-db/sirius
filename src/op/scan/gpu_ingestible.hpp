@@ -200,7 +200,11 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
     std::function<void(scan_manager::preparation_wakeup)> bind_wakeup;
     // Required for a multi-lane scan; each lane owns its own batching state.
     std::unique_ptr<batch_coalescer> coalescer;
+    // Coalesce claimed inputs in claim order rather than as their preparation completes.
+    bool in_claim_order = false;
   };
+  /// Whether this scan's claimed inputs must reach its coalescer in claim order.
+  [[nodiscard]] virtual bool coalesces_in_claim_order() const noexcept { return false; }
   /// Called on the query thread once per registered scan source. Create only control
   /// state here; initialize thread-affine readers in the first job on their domain.
   /// Claim runs on the coordinator and must not enter the reader. Query/native close
