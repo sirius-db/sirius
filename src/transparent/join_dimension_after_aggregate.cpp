@@ -407,7 +407,7 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
 
 /// Whether a group above the late join draws from one lookup key. A grouped lookup column
 /// must be the key, a PRIMARY KEY or a Parquet column proven distinct in the files and in
-/// every pin that can serve the scan.
+/// every pin of those files holding that column, including partial pins.
 bool one_key_per_group(duckdb::ClientContext& context, late_join const& match)
 {
   auto& scan          = (*match.lookup)->children[1]->Cast<duckdb::LogicalGet>();

@@ -37,9 +37,9 @@ std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& conte
                                                     duckdb::LogicalGet& get);
 
 /// Positions among @p outputs of the scan @p get that hold no value twice and no NULL in the
-/// current files and in every pin that can serve this scan. A covering pin requires
-/// pin_table_prove_unique_keys. The host's Parquet reader checks only physical columns of a
-/// plain scan with default INT96 decoding and at most @p max_rows rows.
+/// current files and in every pin of those files holding the column, including partial pins.
+/// Such pins require pin_table_prove_unique_keys. The host's Parquet reader checks only
+/// physical columns of a plain scan with default INT96 decoding and at most @p max_rows rows.
 /// Empty when no column qualifies or the read fails.
 std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& context,
                                                     duckdb::LogicalGet& get,

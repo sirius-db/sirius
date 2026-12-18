@@ -893,6 +893,48 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
     CHECK(moves() == 1);
   }
 
+  SECTION("a partial pin can retain a repeated label when the key is added after planning")
+  {
+    // A column-major GPU pin adds the missing columns on re-pin, keeping its existing values.
+    auto const add_column = [&](std::string const& column) {
+      set_option(con,
+                 "CALL pin_table(" + sirius::test::sql_literal(unique_dim.string()) +
+                   ", name='pin_unique_join_extend', tier='gpu', compression=false, cols=['" +
+                   column + "'])");
+    };
+    write_dim(unique_dim, "range AS k, range // 2 AS payload");
+    add_column("payload");
+    auto const pinned = cpu_answer(sql);
+    write_dim(unique_dim, "range AS k, range AS payload");
+    REQUIRE(cpu_answer(sql) != pinned);
+
+    auto const queries = sirius::planner::testing::host_parquet_queries;
+    CHECK(moves() == 0);
+    set_option(con, "SET pin_table_prove_unique_keys = false;");
+    CHECK(moves() == 0);
+    CHECK(sirius::planner::testing::host_parquet_queries == queries);
+    set_option(con, "RESET pin_table_prove_unique_keys;");
+    add_column("k");
+    CHECK(moves() == 0);
+    auto const before = sirius::test::get_transparent_execution_stats(con);
+    CHECK(gpu_answer(con, sql) == pinned);
+    sirius::test::require_execution_path(before,
+                                         sirius::test::get_transparent_execution_stats(con),
+                                         sirius::test::execution_path::gpu);
+    set_option(con, "CALL unpin_table('pin_unique_join_extend');");
+    CHECK(moves() == 1);
+  }
+
+  SECTION("a pin must match a label by both position and name")
+  {
+    // The label is now at position 1, where the old pin held another column.
+    write_dim(unique_dim, "range // 2 AS payload, range // 2 AS other");
+    pin(con, unique_dim, "pin_unique_join_old_schema");
+    write_dim(unique_dim, "range AS k, range AS payload");
+    CHECK(moves() == 1);
+    set_option(con, "CALL unpin_table('pin_unique_join_old_schema');");
+  }
+
   SECTION("a pinned label must also be distinct if the scan falls back to the file")
   {
     write_dim(unique_dim, "range AS k, range AS payload");

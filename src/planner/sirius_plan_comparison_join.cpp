@@ -190,14 +190,18 @@ static parquet_pins covering_parquet_pins(duckdb::SiriusContext* sirius_context,
   return entries;
 }
 
-static bool all_pins_prove_unique(parquet_pins const& entries, std::string const& name)
+/// Every pin that holds this column (same position and source name) must prove it distinct.
+static bool pins_allow_unique_column(parquet_pins const& entries,
+                                     duckdb::ColumnIndex const& column,
+                                     duckdb::vector<std::string> const& source_names,
+                                     bool use_pin_proofs)
 {
   return std::ranges::all_of(entries, [&](auto const& entry) {
-    auto const& pinned_names = entry->cache_info.names;
-    auto const found         = std::ranges::find(pinned_names, name);
-    auto const entry_idx     = static_cast<std::size_t>(found - pinned_names.begin());
-    return found != pinned_names.end() && entry_idx < entry->proven_unique_columns.size() &&
-           entry->proven_unique_columns[entry_idx];
+    auto const projection = entry->cache_info.column_projection_for({column}, source_names);
+    if (projection.empty()) { return true; }
+    auto const position = projection.front();
+    return use_pin_proofs && position < entry->proven_unique_columns.size() &&
+           entry->proven_unique_columns[position];
   });
 }
 
@@ -235,7 +239,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
       continue;
     }
     auto const& column_name = source_names[primary_column_index];
-    if (all_pins_prove_unique(entries, column_name)) {
+    if (pins_allow_unique_column(entries, column_ids[column_idx], source_names, true)) {
       SIRIUS_LOG_DEBUG("[join] column '{}' proven distinct by the pinned table", column_name);
       keys.push_back({output_idx});
     }
@@ -503,13 +507,15 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
   // could make the private reader prove uniqueness on a different file.
   if (std::ranges::any_of(files, duckdb::FileSystem::HasGlob)) { return {}; }
   auto const source_names = scan_source_names(get);
-  // The scan can use any covering pin, or the files if every pin fails to serve it. Check
-  // the files only for columns that every covering pin also proved distinct.
+  // A GPU pin can gain the join key between the logical rewrite and execution, retaining its
+  // old labels. Check every pin of these files for the candidate column, even partial pins.
+  // A pin missing the column can only add it from the files we check below.
   auto const sirius_context = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  auto const entries        = covering_parquet_pins(sirius_context.get(), get, files, source_names);
-  if (!entries.empty() && !duckdb::query_operator_options(context)->prove_unique_keys) {
-    return {};
-  }
+  auto entries              = sirius_context
+                                ? sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files)
+                                : parquet_pins{};
+  bool const use_pin_proofs =
+    !entries.empty() && duckdb::query_operator_options(context)->prove_unique_keys;
 
   auto const& column_ids = get.GetColumnIds();
   auto const& proj_ids   = get.projection_ids;
@@ -521,7 +527,8 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     auto const primary = column_ids[column_idx].GetPrimaryIndex();
     // A generated filename can shadow a virtual column such as file_row_number on the reread.
     if (primary >= source_names.size() || primary >= get.returned_types.size() ||
-        bind.IsGeneratedColumn(primary) || !all_pins_prove_unique(entries, source_names[primary]) ||
+        bind.IsGeneratedColumn(primary) ||
+        !pins_allow_unique_column(entries, column_ids[column_idx], source_names, use_pin_proofs) ||
         !duckdb::StringType::GetCollation(get.returned_types[primary]).empty()) {
       continue;
     }
@@ -531,6 +538,8 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     candidates.push_back(output);
   }
   if (candidates.empty()) { return {}; }
+  // Re-pinning needs exclusive ownership. Release the snapshots before the file reads.
+  entries.clear();
 
   // One scan of the bound file list uses the same column names and first-file types as the
   // lookup. Binding the list as a parameter also works without core_functions' list_value.
