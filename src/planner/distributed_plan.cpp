@@ -1862,6 +1862,11 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
 {
   // The sample writes the exchange boundaries into its layout, where the sink reads them.
   sink.set_range_layout(sample.range_layout());
+  // A planner estimate of the input covers every worker: the sample sizes its ranges for one
+  // worker's share of it.
+  auto policy        = sample.range_policy();
+  policy.num_workers = static_cast<std::size_t>(service->world_size());
+  sample.set_range_policy(policy);
   auto boundaries = std::make_shared<op::sample_all_gather_boundaries>(
     std::move(service),
     stream,
