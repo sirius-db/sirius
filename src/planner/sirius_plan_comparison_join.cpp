@@ -465,14 +465,14 @@ std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& conte
   return outputs;
 }
 
-/// The single value of the one-row result @p result, column @p column; NULL when there is none.
-static duckdb::Value single_row_value(duckdb::unique_ptr<duckdb::QueryResult> const& result,
-                                      duckdb::idx_t column)
+/// Fetch the one row of an aggregate query once, including all its columns.
+static duckdb::unique_ptr<duckdb::DataChunk> single_row(
+  duckdb::unique_ptr<duckdb::QueryResult> const& result, duckdb::idx_t columns)
 {
-  if (!result) { return duckdb::Value(); }
-  auto const chunk = result->FetchRaw();
-  if (!chunk || chunk->size() != 1 || column >= chunk->ColumnCount()) { return duckdb::Value(); }
-  return chunk->GetValue(column, 0);
+  if (!result) { return nullptr; }
+  auto chunk = result->FetchRaw();
+  if (!chunk || chunk->size() != 1 || chunk->ColumnCount() != columns) { return nullptr; }
+  return chunk;
 }
 
 /// The most files of a table read_unique_scan_outputs() reads.
@@ -508,7 +508,9 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
   auto& db = duckdb::DatabaseInstance::GetDatabase(context);
 
   // The footers count the rows; no column is read unless the table is small enough.
-  auto const rows = single_row_value(query_host_parquet(db, "SELECT count(*) FROM " + source), 0);
+  auto const count = single_row(query_host_parquet(db, "SELECT count(*) FROM " + source), 1);
+  if (!count) { return {}; }
+  auto const rows = count->GetValue(0, 0);
   if (rows.IsNull() || rows.GetValue<std::int64_t>() < 0 ||
       static_cast<duckdb::idx_t>(rows.GetValue<std::int64_t>()) > max_rows) {
     return {};
@@ -537,16 +539,17 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
       continue;
     }
     auto const column = duckdb::KeywordHelper::WriteQuotedAndEscaped(source_names[primary], '"');
-    checks += ", count(DISTINCT " + column + ") = count(*) AND count(" + column + ") = count(*)";
+    if (!checks.empty()) { checks += ", "; }
+    checks += "count(DISTINCT " + column + ") = count(*) AND count(" + column + ") = count(*)";
     candidates.push_back(output);
   }
   if (candidates.empty()) { return {}; }
-  auto const result = query_host_parquet(db, "SELECT true" + checks + " FROM " + source);
+  auto const result =
+    single_row(query_host_parquet(db, "SELECT " + checks + " FROM " + source), candidates.size());
+  if (!result) { return {}; }
   std::vector<duckdb::idx_t> unique;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
-    if (single_row_value(result, i + 1) == duckdb::Value::BOOLEAN(true)) {
-      unique.push_back(candidates[i]);
-    }
+    if (result->GetValue(i, 0) == duckdb::Value::BOOLEAN(true)) { unique.push_back(candidates[i]); }
   }
   return unique;
 }

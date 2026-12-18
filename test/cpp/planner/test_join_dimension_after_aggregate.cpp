@@ -375,6 +375,16 @@ TEST_CASE_METHOD(late_join_fixture,
                   "SELECT * FROM (VALUES (1::BIGINT, 'one'), (3, 'three')) t(id, label)");
     expect_moved(1, by_label("labels_once"), 2);
   }
+  SECTION("only the second grouped lookup column is distinct")
+  {
+    parquet_table("labels",
+                  "SELECT * FROM (VALUES (1::BIGINT, 'same', 'A'), (3, 'same', 'B')) "
+                  "t(id, region, label)");
+    expect_moved(1,
+                 "SELECT region, label, sum(v) FROM facts JOIN labels ON k = id "
+                 "GROUP BY region, label ORDER BY label",
+                 2);
+  }
   SECTION("one label for two keys")
   {
     parquet_table("labels_shared",
