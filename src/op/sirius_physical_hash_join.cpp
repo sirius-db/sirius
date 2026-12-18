@@ -3609,6 +3609,15 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           std::to_string(input_batches.size()) + " batches in operator " +
           std::to_string(this->get_operator_id()));
       }
+      auto const publish_build = [&] {
+        slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
+        // A probe's request can be consumed while this slot is SCHEDULED. Check after
+        // publishing BUILT. The queue check and a later push take the same repository
+        // mutex, so the later batch's own request will see the built table.
+        auto const pipeline = get_pipeline();
+        auto* const creator = pipeline ? pipeline->get_task_creator() : nullptr;
+        if (creator && !get_port("default")->repo->empty(partition)) { creator->schedule(this); }
+      };
       auto const& build_batch_ro = input_batches[1];
 #ifdef SIRIUS_WITH_MELD_UNITS
       if (meld) {
@@ -3618,7 +3627,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         slot.kept_space  = build_space;
         slot.build_table = build_batch_ro;
         slot.meld_table  = meld->build(build_batch_ro, stream);
-        slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
+        publish_build();
         return meld->probe(
           input_batches[0], build_batch_ro, *slot.meld_table, stream, batch_telemetry());
       }
@@ -3732,7 +3741,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         });
         // The slot takes the key copies with its table: a build that fails keeps none.
         slot.built_table_cast_columns = std::move(build_keys_result.prepared.owned_cast_columns);
-        slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
+        publish_build();
       }
     }
     if (slot.build_state.load(std::memory_order_acquire) == BUILD_HASH_TABLE_STATE::BUILT) {
