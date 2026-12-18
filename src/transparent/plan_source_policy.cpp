@@ -20,6 +20,9 @@
 #include "planner/connector_registry.hpp"
 #include "sirius_sql_rewrite.hpp"
 
+#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/catalog/catalog_entry.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 #include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/multi_file_list.hpp>
@@ -47,12 +50,13 @@
 namespace sirius::transparent {
 namespace {
 struct paimon_syntax {
-  size_t scans = 0;
-  size_t calls = 0;
-  bool aliases = false;
-  bool has_not = false;
-  bool has_and = false;
-  bool unknown = false;
+  duckdb::ClientContext* context = nullptr;
+  size_t scans                   = 0;
+  size_t calls                   = 0;
+  bool aliases                   = false;
+  bool has_not                   = false;
+  bool has_and                   = false;
+  bool unknown                   = false;
 
   void inspect(duckdb::SQLStatement& statement)
   {
@@ -72,22 +76,22 @@ struct paimon_syntax {
           auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
           if (subquery) inspect(*subquery);
         }
-        // A scalar macro can expand to a negated conjunction absent from
-        // the original SQL. Do not trust opaque function expansions.
-        if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+        // Operators and ordinary functions can both resolve to macros.
+        // Resolve catalog kinds, without invoking the binder or the scan.
+        if (context && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
           auto& fn         = expr->Cast<FunctionExpression>();
           auto const& name = fn.GetQualifiedName();
-          if (!name.Schema().empty() || !name.Catalog().empty()) unknown = true;
-          if (fn.FunctionName() == "paimon_scan") {
+          if (!name.Schema().empty() || !name.Catalog().empty()) {
+            unknown = true;
+          } else if (fn.FunctionName() == "paimon_scan") {
             ++calls;
-          } else if (!fn.IsOperator()) {
-            // Only a top-level count projection is exempt, never a call
-            // with the same name inside a predicate.
-            if (root->type != QueryNodeType::SELECT_NODE ||
-                fn.FunctionName() != "count_star" || !fn.GetArguments().empty() ||
-                !std::any_of(root->Cast<SelectNode>().select_list.begin(),
-                             root->Cast<SelectNode>().select_list.end(),
-                             [&](auto const& item) { return item.get() == expr.get(); }))
+          } else {
+            auto entry =
+              Catalog::GetEntry(*context,
+                                EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+                                OnEntryNotFound::RETURN_NULL);
+            if (!entry || (entry->type != CatalogType::SCALAR_FUNCTION_ENTRY &&
+                           entry->type != CatalogType::AGGREGATE_FUNCTION_ENTRY))
               unknown = true;
           }
         }
@@ -128,7 +132,8 @@ bool contains_paimon_scan(duckdb::SQLStatement& statement)
 
 // DuckDB has already replaced the physical names in LogicalGet by the time
 // we see it. Only inspect syntax for an opaque request, never bind a second time.
-void require_safe_paimon_predicates(duckdb::SQLStatement* statement,
+void require_safe_paimon_predicates(duckdb::ClientContext& context,
+                                    duckdb::SQLStatement* statement,
                                     std::string const& sql,
                                     size_t scans)
 {
@@ -139,7 +144,7 @@ void require_safe_paimon_predicates(duckdb::SQLStatement* statement,
   }
   if (statement && statement->type == duckdb::StatementType::PREPARE_STATEMENT)
     statement = statement->Cast<duckdb::PrepareStatement>().statement.get();
-  paimon_syntax syntax;
+  paimon_syntax syntax{&context};
   if (statement) syntax.inspect(*statement);
   if (syntax.unknown || syntax.calls != syntax.scans || syntax.scans != scans)
     throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");

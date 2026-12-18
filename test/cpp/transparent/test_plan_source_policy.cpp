@@ -1905,9 +1905,13 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     fixture.run_ok("SET gpu_execution=false");
     fixture.run_ok("CREATE SCHEMA h");
     fixture.run_ok("CREATE MACRO h.count(a,b) AS NOT ((a IS NOT NULL AND b%2=0) OR b=84)");
+    fixture.run_ok(R"(CREATE MACRO h."+"(a,b) AS NOT ((a IS NOT NULL AND b%2=0) OR b=84))");
     fixture.run_ok("SET search_path='h,main'");
     fixture.run_ok("SET enable_paimon_gpu=true");
     fixture.run_ok("SET gpu_execution=true");
+    CHECK(
+      fixture.query_error("SELECT id FROM paimon_scan() WHERE amount + id").find("opaque scan") !=
+      std::string::npos);
     CHECK(fixture.query_error("SELECT count(amount,id) AS p FROM paimon_scan() WHERE p")
             .find("opaque scan") != std::string::npos);
     fixture.run_ok("SET gpu_execution=false");
@@ -1975,7 +1979,13 @@ TEST_CASE("Paimon authentication reports an unavailable or untrusted provider",
 TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
           "[transparent][policy][paimon_sql_policy]")
 {
-  auto check = [](std::string const& sql) { require_safe_paimon_predicates(nullptr, sql, 1); };
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.BeginTransaction();
+  auto check = [&](std::string const& sql) {
+    require_safe_paimon_predicates(*con.context, nullptr, sql, 1);
+  };
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount + id > 0"));
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount IS NULL"));
   CHECK_NOTHROW(check("SELECT id AS amount FROM paimon_scan() WHERE NOT (id = 1)"));
   CHECK_NOTHROW(check("SELECT x FROM paimon_scan() AS t(x,y)"));
@@ -2002,6 +2012,7 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
                     Catch::Matchers::ContainsSubstring("negated conjunction"));
   CHECK_THROWS_WITH(check("SELECT * FROM hidden_view"),
                     Catch::Matchers::ContainsSubstring("opaque scan"));
-  CHECK_THROWS_AS(require_safe_paimon_predicates(nullptr, "SELECT * FROM paimon_scan()", 2),
-                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(
+    require_safe_paimon_predicates(*con.context, nullptr, "SELECT * FROM paimon_scan()", 2),
+    duckdb::InvalidInputException);
 }

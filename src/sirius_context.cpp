@@ -2550,8 +2550,10 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
         std::count_if(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
           return StringUtil::CIEquals(scan.function_name, "paimon_scan");
         });
-      sirius::transparent::require_safe_paimon_predicates(
-        underlying->unbound_statement.get(), current_query_sql, std::max<size_t>(scans, captured));
+      sirius::transparent::require_safe_paimon_predicates(context,
+                                                          underlying->unbound_statement.get(),
+                                                          current_query_sql,
+                                                          std::max<size_t>(scans, captured));
       // A search-path macro can hide a filtered, aliased scan behind the
       // very same name. Resolve its catalog kind without rebinding the scan.
       if (Catalog::GetEntry(
