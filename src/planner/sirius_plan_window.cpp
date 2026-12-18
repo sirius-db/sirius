@@ -942,7 +942,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   // so each range must leave the merge whole, as one batch. The windowed merge publishes a
   // range in chunks: this sort merges one-shot whatever sort_merge_mode says.
   options.merge.mode = sort_merge_mode::one_shot;
-  // Its local sort keeps one run per input batch.
+  // Its local sort keeps one run per input batch. How a batch is sorted still follows
+  // sort_key_encoding, as in every ORDER_BY: either sort gives a valid order of the same keys.
   options.run_limits.reset();
   // Its ranges are sized from the memory free when the boundaries are chosen, and its sorting
   // pipeline is never held back.
