@@ -10,29 +10,50 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace sirius::op::scan::paimon_parquet {
 struct decoded_merge_file {
-  std::string_view path;
+  std::string path;
   std::vector<cudf::table_view> batches;
 };
 
 struct merge_stats {
-  uint64_t runs{};
+  uint64_t runs{}, groups{}, input_rows{}, output_rows{};
 };
 
 // Only for the default full-row deduplicate rule, in descriptor file order.
-// Each physical batch has BIGINT key, signed BIGINT sequence, INT8 kind and
-// nullable BIGINT payload. Never filter a batch before resolving all versions.
-// Caller retains inputs, stream and resource through completion, including
-// failure and cancellation. Publish stats and the result only after retirement.
-std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
-                                         std::vector<decoded_merge_file> const& files,
-                                         std::size_t max_runs,
-                                         uint64_t workspace_bytes,
-                                         ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr,
-                                         scan_manager::preparation_stop_token stop,
-                                         merge_stats* stats = nullptr);
+// Input is BIGINT key, signed BIGINT sequence, INT8 kind, then all projected
+// payloads. A tie is a data error. Filter only after resolving the entire group.
+// The caller retains input buffers through stream completion even on error.
+// The resource and deallocation stream must outlive the returned tables.
+//
+// Submit independently reserved groups separately for parallel execution.
+// For one grant spanning disjoint groups, retain one result per group in
+// descriptor order. Nothing is published on a late failure.
+std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
+  merge_layout const& plan,
+  std::vector<decoded_merge_file> const& files,
+  std::size_t max_runs,
+  uint64_t workspace_bytes,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  scan_manager::preparation_stop_token stop,
+  merge_stats* stats = nullptr);
+
+// Single-group scan adapter. A partial result must never masquerade as a split.
+inline std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
+                                                std::vector<decoded_merge_file> const& files,
+                                                std::size_t max_runs,
+                                                uint64_t workspace_bytes,
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr,
+                                                scan_manager::preparation_stop_token stop,
+                                                merge_stats* stats = nullptr)
+{
+  if (plan.groups.size() != 1) throw std::invalid_argument("Expected one Paimon merge group");
+  auto result = deduplicate_groups(plan, files, max_runs, workspace_bytes, stream, mr, stop, stats);
+  return std::move(result.front());
+}
 }  // namespace sirius::op::scan::paimon_parquet

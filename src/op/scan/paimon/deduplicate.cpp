@@ -1,12 +1,12 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/deduplicate.hpp"
 
+#include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
-#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/merge.hpp>
+#include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
-#include <cudf/search.hpp>
 #include <cudf/stream_compaction.hpp>
 
 #include <stdexcept>
@@ -20,14 +20,15 @@ void require(bool ok, char const* reason)
 }
 }  // namespace
 
-std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
-                                         std::vector<decoded_merge_file> const& files,
-                                         std::size_t max_runs,
-                                         uint64_t workspace_bytes,
-                                         ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr,
-                                         scan_manager::preparation_stop_token stop,
-                                         merge_stats* stats)
+std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
+  merge_layout const& plan,
+  std::vector<decoded_merge_file> const& files,
+  std::size_t max_runs,
+  uint64_t workspace_bytes,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  scan_manager::preparation_stop_token stop,
+  merge_stats* stats)
 {
   using op   = cudf::binary_operator;
   using cv   = cudf::column_view;
@@ -49,21 +50,33 @@ std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
     auto slices = cudf::slice(c, {0, c.size() - 1, 1, c.size()}, stream);
     return pred(slices[0], slices[1], operation);
   };
-  cudf::numeric_scalar<bool> yes(true, true, stream, mr);
-  auto any    = [&](cv c) { return cudf::contains(c, yes, stream); };
+  auto any_agg = cudf::make_any_aggregation<cudf::reduce_aggregation>();
+  auto any     = [&](cv c) {
+    auto flag = cudf::reduce(c, *any_agg, cudf::data_type{cudf::type_id::BOOL8}, stream, resources);
+    return static_cast<cudf::numeric_scalar<bool> const&>(*flag).value(stream);
+  };
+  using id = cudf::type_id;
+  std::vector<cudf::data_type> types{
+    cudf::data_type{id::INT64}, cudf::data_type{id::INT64}, cudf::data_type{id::INT8}};
+  for (auto field : plan.payload) {
+    if (field.type == merge_field::decimal64)
+      types.emplace_back(id::DECIMAL64, field.scale);
+    else
+      types.emplace_back(field.type == merge_field::date ? id::TIMESTAMP_DAYS : id::INT64);
+  }
   auto key_at = [&](tv batch, cudf::size_type row) {
     auto key = cudf::get_element(batch.column(0), row, stream, resources);
     return static_cast<cudf::numeric_scalar<int64_t> const&>(*key).value(stream);
   };
-  cudf::numeric_scalar<int8_t> first(0, true, stream, mr), last(3, true, stream, mr);
+  cudf::numeric_scalar<int8_t> insert_kind(0, true, stream, mr), max_kind(3, true, stream, mr),
+    update_after_kind(2, true, stream, mr);
   merge_stats completed;
   std::vector<std::unique_ptr<cudf::table>> outputs;
   for (auto const& group : plan.groups) {
-    std::vector<std::unique_ptr<cudf::table>> joined;
-    std::vector<tv> runs;
+    std::vector<tv> chunks;
     int64_t rows = 0;
     for (auto const& run : group.runs) {
-      std::vector<tv> chunks;
+      std::optional<int64_t> previous;
       for (auto index : run) {
         check();
         auto const& input = plan.files[index];
@@ -72,51 +85,49 @@ std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
         auto remaining   = input.row_count;
         for (auto batch : file) {
           check();
-          require(batch.num_columns() == 4 && batch.num_rows() > 0 && batch.num_rows() <= remaining,
+          require(static_cast<size_t>(batch.num_columns()) == types.size() &&
+                    batch.num_rows() > 0 && batch.num_rows() <= remaining,
                   "Paimon MERGE batch shape");
-          for (int i = 0; i < 4; ++i) {
+          for (cudf::size_type i = 0; i < batch.num_columns(); ++i) {
             auto col = batch.column(i);
-            require(col.type().id() == (i == 2 ? cudf::type_id::INT8 : cudf::type_id::INT64) &&
-                      (i == 3 || !col.has_nulls()),
+            require(col.type() == types[i] && (i >= 3 || !col.has_nulls()),
                     "Paimon MERGE type or null");
           }
+          auto first_key = key_at(batch, 0);
+          if (remaining == input.row_count)
+            require(first_key == *input.min_key, "Paimon MERGE key bounds");
+          require(!previous || *previous < first_key, "Paimon MERGE unordered run");
+          if (batch.num_rows() > 1)
+            require(!any(adjacent(batch.column(0), op::GREATER_EQUAL)->view()),
+                    "Paimon MERGE unordered run");
+          previous = batch.num_rows() == 1 ? first_key : key_at(batch, batch.num_rows() - 1);
           remaining -= batch.num_rows();
+          rows += batch.num_rows();
           chunks.push_back(batch);
         }
         require(remaining == 0, "Paimon MERGE incomplete file");
-        require(key_at(file.front(), 0) == *input.min_key &&
-                  key_at(file.back(), file.back().num_rows() - 1) == *input.max_key,
-                "Paimon MERGE key bounds");
+        require(*previous == *input.max_key, "Paimon MERGE key bounds");
       }
-      // Keep file and batch order. Concatenate only fragmented runs, checking
-      // the boundary pairs too. Sorting a broken run would hide corruption.
-      if (chunks.size() > 1) {
-        joined.push_back(cudf::concatenate(chunks, stream, resources));
-        runs.push_back(joined.back()->view());
-      } else {
-        runs.push_back(chunks.front());
-      }
-      auto r = runs.back();
-      rows += r.num_rows();
-      if (r.num_rows() > 1)
-        require(!any(adjacent(r.column(0), op::GREATER_EQUAL)->view()),
-                "Paimon MERGE unordered run");
-      require(!any(pred(r.column(2), first, op::LESS)->view()) &&
-                !any(pred(r.column(2), last, op::GREATER)->view()),
+    }
+    check();
+    // Each chunk is strictly increasing in key, including across boundaries
+    // of the same run. Feed views directly to merge without joining runs.
+    std::unique_ptr<cudf::table> merged;
+    if (chunks.size() > 1) {
+      merged = cudf::merge(
+        chunks, {0, 1}, {cudf::order::ASCENDING, cudf::order::DESCENDING}, {}, stream, resources);
+    }
+    check();
+    auto t = merged ? merged->view() : chunks.front();
+    require(t.num_rows() == rows, "Paimon MERGE lost versions");
+    // Check losing versions as well. One reduction covers every chunk.
+    {
+      auto low  = pred(t.column(2), insert_kind, op::LESS);
+      auto high = pred(t.column(2), max_kind, op::GREATER);
+      require(!any(pred(low->view(), high->view(), op::LOGICAL_OR)->view()),
               "Paimon MERGE unknown kind");
     }
-    check();
-    // Each run is strictly increasing in key, hence also sorted by (key,
-    // sequence DESC). No negation of the signed minimum and no run precedence.
-    std::unique_ptr<cudf::table> merged;
-    if (runs.size() > 1) {
-      merged = cudf::merge(
-        runs, {0, 1}, {cudf::order::ASCENDING, cudf::order::DESCENDING}, {}, stream, resources);
-    }
-    check();
-    auto t = merged ? merged->view() : runs.front();
-    require(t.num_rows() == rows, "Paimon MERGE lost versions");
-    if (merged && rows > 1) {
+    if (group.runs.size() > 1) {
       auto keys     = adjacent(t.column(0), op::EQUAL);
       auto versions = adjacent(t.column(1), op::EQUAL);
       require(!any(pred(keys->view(), versions->view(), op::LOGICAL_AND)->view()),
@@ -125,36 +136,31 @@ std::unique_ptr<cudf::table> deduplicate(merge_layout const& plan,
     check();
     // Detect ties even among losers before collapsing a key. Suppress a
     // winning retraction only after the other versions have been discarded.
-    auto winners = cudf::unique(tv{{t.column(0), t.column(2), t.column(3)}},
+    std::vector<cv> selected{t.column(0)};
+    selected.insert(selected.end(), t.begin() + 2, t.end());
+    auto winners = cudf::unique(tv{selected},
                                 {0},
                                 cudf::duplicate_keep_option::KEEP_FIRST,
                                 cudf::null_equality::EQUAL,
                                 stream,
                                 resources);
     merged.reset();
-    joined.clear();
     check();
     auto w = winners->view();
-    cudf::numeric_scalar<int8_t> after(2, true, stream, mr);
-    auto inserted = pred(w.column(1), first, op::EQUAL);
-    auto updated  = pred(w.column(1), after, op::EQUAL);
+
+    auto inserted = pred(w.column(1), insert_kind, op::EQUAL);
+    auto updated  = pred(w.column(1), update_after_kind, op::EQUAL);
     auto visible  = pred(inserted->view(), updated->view(), op::LOGICAL_OR);
-    outputs.push_back(cudf::apply_retention_mask(
-      tv{{w.column(0), w.column(2)}}, visible->view(), stream, resources));
+    std::vector<cv> values{w.column(0)};
+    values.insert(values.end(), w.begin() + 2, w.end());
+    outputs.push_back(cudf::apply_retention_mask(tv{values}, visible->view(), stream, resources));
     check();
-    completed.runs += runs.size();
+    completed.runs += group.runs.size();
+    ++completed.groups;
+    completed.input_rows += rows;
+    completed.output_rows += outputs.back()->num_rows();
   }
-  std::unique_ptr<cudf::table> result;
-  if (outputs.size() == 1) {
-    result = std::move(outputs.front());
-  } else {
-    std::vector<tv> views;
-    for (auto const& output : outputs)
-      views.push_back(output->view());
-    result = cudf::concatenate(views, stream, resources);
-  }
-  check();
   if (stats) *stats = completed;
-  return result;
+  return outputs;
 }
 }  // namespace sirius::op::scan::paimon_parquet

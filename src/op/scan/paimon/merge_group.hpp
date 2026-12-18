@@ -23,9 +23,16 @@ struct merge_file {
 struct merge_group {
   std::vector<std::vector<std::size_t>> runs;
 };
+// Physical payload types in projection order. Decimal scale is the cuDF
+// exponent (e.g. -2 for cents). Every payload column may contain nulls.
+struct merge_field {
+  enum kind : uint8_t { bigint, decimal64, date } type;
+  int32_t scale{};
+};
 struct merge_layout {
   std::vector<merge_file> files;
   std::vector<merge_group> groups;
+  std::vector<merge_field> payload{{merge_field::bigint}};
 };
 
 // Validate the partition independently of which eligible version wins.
@@ -81,33 +88,45 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
     throw std::invalid_argument("Missing Paimon merge input");
 }
 
-// Additional device columns beyond the retained decoder grant. Preflight
-// before scheduling. The caller must also bound cuDF scratch via its resource.
+// Preflight each complete group before decoding. Budget for the merge input
+// and output overlapping inside cuDF, and for either winners or index pairs.
+// This estimate cannot bound library scratch. The caller must cap allocations
+// through the supplied resource and reserve retained input and delivery separately.
 inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_runs)
 {
   validate_merge_groups(plan, max_runs);
-  uint64_t bytes = 4 * 2 * 256;  // Four scalars and their validity flags.
+  if (plan.payload.empty() || plan.payload.size() > std::numeric_limits<int32_t>::max() - 3)
+    throw std::invalid_argument("Invalid Paimon payload width");
+  uint64_t wide_fields = 1, dates = 0;  // Key, followed by visible payloads.
+  for (auto field : plan.payload) {
+    if (field.type == merge_field::decimal64 && field.scale >= -18 && field.scale <= 0)
+      ++wide_fields;
+    else if (field.type == merge_field::bigint && !field.scale)
+      ++wide_fields;
+    else if (field.type == merge_field::date && !field.scale)
+      ++dates;
+    else
+      throw std::invalid_argument("Invalid Paimon payload type");
+  }
   auto round     = [](uint64_t n) { return (n + 255) / 256 * 256; };
+  uint64_t bytes = 8 * 256;  // Scalar data and validity buffers.
   for (auto const& group : plan.groups) {
     uint64_t n = 0;
-    // Each run can be fragmented even within one file. Charge joined
-    // columns per run, since each allocation rounds independently.
-    uint64_t joined = 0;
-    for (auto const& run : group.runs) {
-      uint64_t rows = 0;
+    for (auto const& run : group.runs)
       for (auto i : run)
-        rows += plan.files[i].row_count;
-      n += rows;
-      joined += 3 * round(rows * 8) + round(rows) + 4 * round((rows + 7) / 8);
-    }
-    auto validity = round((n + 7) / 8);
-    auto wide     = round(n * 8) + validity;
-    auto narrow   = round(n) + validity;
-    auto merged   = group.runs.size() > 1 ? 3 * wide + narrow : 0;
-    auto select   = joined + merged + 2 * wide + narrow;
-    // Joined and merged data retire before the three predicates and gather.
-    // Summing across disjoint groups also covers all outputs and their concat.
-    bytes += std::max(select, 4 * wide + 4 * narrow);
+        n += plan.files[i].row_count;
+    auto mask = round((n + 7) / 8);
+    auto wide = round(8 * n) + mask;
+    auto kind = round(n) + mask;
+    // Check multiplication as well as addition, even for hostile schema sizes.
+    auto available = std::numeric_limits<uint64_t>::max() - bytes;
+    if (wide_fields + dates + 2 > available / 4 / wide)
+      throw std::length_error("Paimon merge workspace overflow");
+    auto visible = wide_fields * wide + dates * (round(4 * n) + mask);
+    auto winners = visible + kind;
+    auto full    = winners + wide;
+    // A single run can also contain many independently decoded chunks.
+    bytes += 2 * full + std::max(winners, 2 * round(8 * n));
   }
   return bytes;
 }

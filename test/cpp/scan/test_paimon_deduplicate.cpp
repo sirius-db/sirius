@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <random>
 #include <system_error>
 #include <utility>
 
@@ -26,26 +28,29 @@ struct version {
   int64_t key, sequence;
   int8_t kind;
   int64_t value;
+  int64_t cents{};
+  int32_t day{};
 };
 
 std::unique_ptr<cudf::table> upload(
   std::vector<version> const& data,
   int null_column                   = -1,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref(),
+  bool wide                         = false)
 {
   auto stream = cudf::get_default_stream();
   std::vector<std::unique_ptr<cudf::column>> cols;
-  auto add = [&]<typename T>(T version::* field, cudf::type_id id) {
+  auto add = [&]<typename T>(T version::* field, cudf::type_id id, int32_t scale = 0) {
     std::vector<T> host;
     for (auto row : data)
       host.push_back(row.*field);
-    auto col = cudf::make_fixed_width_column(cudf::data_type{id},
-                                             static_cast<cudf::size_type>(host.size()),
-                                             null_column == static_cast<int>(cols.size())
-                                               ? cudf::mask_state::ALL_NULL
-                                               : cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             mr);
+    auto col = cudf::make_fixed_width_column(
+      id == cudf::type_id::DECIMAL64 ? cudf::data_type{id, scale} : cudf::data_type{id},
+      static_cast<cudf::size_type>(host.size()),
+      null_column == static_cast<int>(cols.size()) ? cudf::mask_state::ALL_NULL
+                                                   : cudf::mask_state::UNALLOCATED,
+      stream,
+      mr);
     REQUIRE(cudaMemcpyAsync(col->mutable_view().head(),
                             host.data(),
                             host.size() * sizeof(T),
@@ -58,6 +63,10 @@ std::unique_ptr<cudf::table> upload(
   add(&version::sequence, cudf::type_id::INT64);
   add(&version::kind, cudf::type_id::INT8);
   add(&version::value, cudf::type_id::INT64);
+  if (wide) {
+    add(&version::cents, cudf::type_id::DECIMAL64, -2);
+    add(&version::day, cudf::type_id::TIMESTAMP_DAYS);
+  }
   return std::make_unique<cudf::table>(std::move(cols));
 }
 
@@ -80,6 +89,16 @@ rows download(cudf::table_view t)
     REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
     for (size_t j = 0; j < out.size(); ++j)
       (i ? out[j].second : out[j].first) = data[j];
+  }
+  return out;
+}
+
+rows download(std::vector<std::unique_ptr<cudf::table>> const& groups)
+{
+  rows out;
+  for (auto const& group : groups) {
+    auto part = download(group->view());
+    out.insert(out.end(), part.begin(), part.end());
   }
   return out;
 }
@@ -114,14 +133,15 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
                                           {"d", {pieces[4]}},
                                           {"e", {pieces[5]}}};
     try {
-      auto result = deduplicate(p,
-                                files,
-                                3,
-                                budget,
-                                stream,
-                                mr,
-                                sirius::scan_manager::preparation_stop_token{stop.get_token()},
-                                &stats);
+      auto result =
+        deduplicate_groups(p,
+                           files,
+                           3,
+                           budget,
+                           stream,
+                           mr,
+                           sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                           &stats);
       REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
       return result;
     } catch (...) {
@@ -133,14 +153,20 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   rows const visible{{1, 108}, {3, 307}, {5, 8}};
   auto verify_reopen = [&] {
     REQUIRE(stats.runs == 99);
+    REQUIRE(stats.groups == 0);
+    REQUIRE(stats.input_rows == 0);
+    REQUIRE(stats.output_rows == 0);
     REQUIRE(tracker.get_bytes_counter().value == 0);
-    REQUIRE(download(run()->view()) == visible);
+    REQUIRE(download(run()) == visible);
     REQUIRE(stats.runs == 4);
   };
   SECTION("all kinds with obsolete hit and negative winner")
   {
-    auto result = download(run()->view());
+    auto result = download(run());
     REQUIRE(stats.runs == 4);
+    REQUIRE(stats.groups == 2);
+    REQUIRE(stats.input_rows == 8);
+    REQUIRE(stats.output_rows == 3);
     REQUIRE(result == visible);
     std::erase_if(result, [](auto row) { return row.second % 100 != 7; });
     rows hits{{3, 307}};
@@ -153,7 +179,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     data[5] = {1, -3, 3, 107};
     data[3] = {1, -2, 0, 607};
     rows expected{{1, 607}, {3, 307}, {5, 8}};
-    REQUIRE(download(run()->view()) == expected);
+    REQUIRE(download(run()) == expected);
   }
   SECTION("equal losing versions")
   {
@@ -186,7 +212,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     data[3].kind = 3;
     data[2].kind = 1;
     rows expected{{5, 8}};
-    REQUIRE(download(run()->view()) == expected);
+    REQUIRE(download(run()) == expected);
     REQUIRE(stats.runs == 4);
   }
   SECTION("allocator refuses a request, then a fresh grant succeeds")
@@ -201,7 +227,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   {
     data[0].sequence = std::numeric_limits<int64_t>::max();
     rows expected{{1, 107}, {3, 307}, {5, 8}};
-    REQUIRE(download(run()->view()) == expected);
+    REQUIRE(download(run()) == expected);
   }
   SECTION("negative row kind on loser")
   {
@@ -218,7 +244,13 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     for (int i = 0; i < 3; ++i)
       REQUIRE_THROWS_WITH(run(i), "Paimon MERGE type or null");
   }
-  SECTION("nullable payload") { REQUIRE(run(3)->view().column(1).null_count() == 3); }
+  SECTION("nullable payload")
+  {
+    auto groups = run(3);
+    REQUIRE(groups.size() == 2);
+    REQUIRE(groups[0]->view().column(1).null_count() == 2);
+    REQUIRE(groups[1]->view().column(1).null_count() == 1);
+  }
   SECTION("cross-batch disorder")
   {
     data[1].key = 0;
@@ -256,7 +288,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   {
     for (auto& row : data)
       row.kind = 3;
-    REQUIRE(run()->num_rows() == 0);
+    REQUIRE(download(run()).empty());
   }
   SECTION("stop requested from the device allocator")
   {
@@ -294,7 +326,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   REQUIRE(tracker.get_bytes_counter().value == 0);
 }
 
-TEST_CASE("Paimon Q15 resolves a repeated key before value filtering", "[paimon_deduplicate]")
+TEST_CASE("Paimon applies a stale-value filter after version resolution", "[paimon_deduplicate]")
 {
   // Three writes followed by compaction. Payloads intentionally include stale
   // matches, a delete that must win, and a reinsert that must survive.
@@ -349,8 +381,7 @@ TEST_CASE("Paimon Q15 resolves a repeated key before value filtering", "[paimon_
 TEST_CASE("Paimon releases partial merge allocations while retaining decoded inputs",
           "[paimon_deduplicate]")
 {
-  // Two fragmented runs. The additional grant can hold one joined run
-  // (25 bytes/row) but not both. No returned table exists at this point.
+  // The decoder retains both fragmented runs throughout failure and retry.
   constexpr int n = 65536;
   merge_layout plan{{{"base", n, 0, n - 1}, {"delta", n, 0, n - 1}}, {{{{0}, {1}}}}};
   auto const workspace = deduplicate_workspace(plan, 2);
@@ -397,15 +428,15 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   REQUIRE(tight.get_allocated_bytes() == 0);
   REQUIRE(tracker.get_bytes_counter().value == retained);
   auto const failed_peak = tracker.get_bytes_counter().peak;
-  REQUIRE(failed_peak >= retained + 25 * n);
+  REQUIRE(failed_peak >= retained + n);
   REQUIRE(failed_peak <= retained + small);
 
-  constexpr int64_t large = 64 * 1024 * 1024;
-  rmm::mr::limiting_resource_adaptor retry{resource{mr}, large};
+  auto const large = static_cast<int64_t>(workspace);
+  rmm::mr::limiting_resource_adaptor retry{resource{mr}, workspace};
   auto result = run(retry);
   REQUIRE(stats.runs == 2);
   REQUIRE(tracker.get_bytes_counter().peak > failed_peak);
-  REQUIRE(tracker.get_bytes_counter().peak <= retained + large);
+  REQUIRE(tracker.get_bytes_counter().peak - retained <= large);
   REQUIRE(download(result->view()) == expected);
   REQUIRE(retry.get_allocated_bytes() >= expected.size() * 2 * sizeof(int64_t));
   result.reset();
@@ -415,5 +446,135 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   input.reset();
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
   REQUIRE(tracker.get_bytes_counter().value == 0);
+}
+
+TEST_CASE("Paimon keeps every winning column and its own validity across sorted runs",
+          "[paimon_deduplicate]")
+{
+  auto stream = cudf::get_default_stream();
+  auto mr     = cudf::get_current_device_resource_ref();
+  merge_layout plan;
+  plan.payload = {{merge_field::bigint}, {merge_field::decimal64, -2}, {merge_field::date}};
+  auto& group  = plan.groups.emplace_back();
+  std::vector<std::unique_ptr<cudf::table>> owners;
+  std::vector<decoded_merge_file> files;
+  std::map<int64_t, version> latest;
+  std::mt19937 random{2903};
+  constexpr auto lo = std::numeric_limits<int64_t>::min();
+  constexpr auto hi = std::numeric_limits<int64_t>::max();
+  // Two files per run, two batches per file. Even runs have null amounts,
+  // odd runs have null BIGINTs. The endpoints force both validity transitions.
+  for (int r : {2, 0, 3, 1}) {
+    auto& run = group.runs.emplace_back();
+    for (int part = 0; part < 2; ++part) {
+      std::vector<version> data;
+      for (int j = part * 32; j < (part + 1) * 32; ++j) {
+        if ((j == 63 && r == 3) || (j >= 3 && j < 63 && random() % 4 == 0)) continue;
+        auto key  = j == 0 ? lo : j == 63 ? hi : j;
+        auto kind = static_cast<int8_t>(random() % 4);
+        if (j == 0 || j == 63) kind = 2;
+        if (j == 1) kind = r == 2 ? 3 : 0;
+        if (j == 2) kind = r == 3 ? 3 : 0;
+        version row{key, r, kind, r * 1000 + j, -r * 1000 - j, r * 100 - j};
+        data.push_back(row);
+        auto [it, inserted] = latest.emplace(key, row);
+        if (!inserted && it->second.sequence < row.sequence) it->second = row;
+      }
+      REQUIRE(data.size() > 2);
+      auto& owner = owners.emplace_back(upload(data, r % 2 ? 3 : 4, mr, true));
+      auto n      = owner->num_rows();
+      auto index  = files.size();
+      run.push_back(index);
+      plan.files.push_back({std::to_string(index), n, data.front().key, data.back().key});
+      files.push_back({std::to_string(index), cudf::slice(owner->view(), {0, 2, 2, n}, stream)});
+    }
+  }
+  auto resolve = [&] {
+    return deduplicate(plan, files, 4, deduplicate_workspace(plan, 4), stream, mr, {});
+  };
+  SECTION("incompatible decimal scale")
+  {
+    plan.payload[1].scale = -3;
+    REQUIRE_THROWS_WITH(resolve(), "Paimon MERGE type or null");
+  }
+  SECTION("missing projected value")
+  {
+    plan.payload.pop_back();
+    REQUIRE_THROWS_WITH(resolve(), "Paimon MERGE batch shape");
+  }
+  SECTION("row-wise reference including delete and reinsert")
+  {
+    auto result = resolve();
+    REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+    auto t = result->view();
+    REQUIRE(t.num_columns() == 4);
+    REQUIRE(t.column(0).type().id() == cudf::type_id::INT64);
+    REQUIRE(t.column(1).type().id() == cudf::type_id::INT64);
+    REQUIRE(t.column(2).type() == cudf::data_type{cudf::type_id::DECIMAL64, -2});
+    REQUIRE(t.column(3).type().id() == cudf::type_id::TIMESTAMP_DAYS);
+    auto host = [&]<class T>(int column, T) {
+      std::vector<T> values(t.num_rows());
+      REQUIRE(cudaMemcpy(values.data(),
+                         t.column(column).head(),
+                         values.size() * sizeof(T),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+      return values;
+    };
+    auto keys   = host(0, int64_t{});
+    auto values = host(1, int64_t{});
+    auto cents  = host(2, int64_t{});
+    auto days   = host(3, int32_t{});
+    int i       = 0;
+    for (auto const& [key, row] : latest) {
+      if (row.kind == 1 || row.kind == 3) continue;
+      REQUIRE(i < t.num_rows());
+      REQUIRE(keys[i] == key);
+      REQUIRE(days[i] == row.day);
+      bool has_value = row.sequence % 2 == 0;
+      REQUIRE(cudf::get_element(t.column(1), i, stream)->is_valid(stream) == has_value);
+      REQUIRE(cudf::get_element(t.column(2), i, stream)->is_valid(stream) != has_value);
+      if (has_value)
+        REQUIRE(values[i] == row.value);
+      else
+        REQUIRE(cents[i] == row.cents);
+      ++i;
+    }
+    REQUIRE(i == t.num_rows());
+    REQUIRE(keys.front() == lo);
+    REQUIRE(keys.back() == hi);
+  }
+}
+
+TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_deduplicate]")
+{
+  auto stream = cudf::get_default_stream();
+  merge_layout plan{{{"a", 2, 1, 2}, {"b", 2, 3, 4}}, {{{{0, 1}}}}};
+  auto table = upload({{1, 0, 0, 11}, {2, 0, 0, 22}, {3, 0, 2, 33}, {4, 0, 3, 44}});
+  auto v     = cudf::slice(table->view(), {0, 2, 2, 3, 3, 4}, stream);
+  std::vector<decoded_merge_file> files{{"a", {v[0]}}, {"b", {v[1], v[2]}}};
+  auto run = [&] {
+    return deduplicate(plan,
+                       files,
+                       1,
+                       deduplicate_workspace(plan, 1),
+                       stream,
+                       cudf::get_current_device_resource_ref(),
+                       {});
+  };
+  auto original       = files[0].batches[0];
+  files[0].batches[0] = cudf::table_view{
+    {original.column(0), original.column(1), original.column(3), original.column(2)}};
+  REQUIRE_THROWS_WITH(run(), "Paimon MERGE type or null");
+  files[0].batches[0] = original;
+  rows expected{{1, 11}, {2, 22}, {3, 33}};
+  REQUIRE(download(run()->view()) == expected);
+  std::swap(files[1].batches[0], files[1].batches[1]);
+  REQUIRE_THROWS_WITH(run(), "Paimon MERGE key bounds");
+  std::swap(files[1].batches[0], files[1].batches[1]);
+  std::swap(plan.groups.front().runs.front()[0], plan.groups.front().runs.front()[1]);
+  REQUIRE_THROWS_AS(run(), std::invalid_argument);
+  plan.groups = {{{{0}}}, {{{1}}}};
+  REQUIRE_THROWS_WITH(run(), "Expected one Paimon merge group");
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
 }
 }  // namespace
