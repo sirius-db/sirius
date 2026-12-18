@@ -1757,3 +1757,112 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   rows(join, expected);
   CHECK(context->get_transparent_execution_stats().executions == forced.executions);
 }
+
+namespace {
+struct snapshot_probe : duckdb::TableFunctionInfo, duckdb::OptimizerExtensionInfo {
+  int64_t latest = 1;
+  unsigned binds = 0;
+};
+struct snapshot_binding : duckdb::TableFunctionData {
+  int64_t snapshot;
+  explicit snapshot_binding(int64_t value) : snapshot(value) {}
+};
+
+void register_snapshot_probe(duckdb::Connection& con, duckdb::shared_ptr<snapshot_probe> probe)
+{
+  duckdb::TableFunction function(
+    "paimon_scan",
+    {},
+    [](duckdb::ClientContext&, duckdb::TableFunctionInput& input, duckdb::DataChunk& output) {
+      auto& state = input.global_state->Cast<replay_source_state>();
+      if (state.emitted) return;
+      state.emitted = true;
+      auto id       = input.bind_data->Cast<snapshot_binding>().snapshot;
+      output.SetCardinality(1);
+      output.SetValue(0, 0, duckdb::Value::BIGINT(id));
+      output.SetValue(1, 0, duckdb::Value(duckdb::LogicalType::BIGINT));
+    },
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionBindInput& input,
+       duckdb::vector<duckdb::LogicalType>& types,
+       duckdb::vector<duckdb::Identifier>& names) -> duckdb::unique_ptr<duckdb::FunctionData> {
+      auto& state = input.info->Cast<snapshot_probe>();
+      ++state.binds;
+      types = {duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT};
+      names = {"id", "amount"};
+      return duckdb::make_uniq<snapshot_binding>(state.latest);
+    },
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionInitInput&) -> duckdb::unique_ptr<duckdb::GlobalTableFunctionState> {
+      return duckdb::make_uniq<replay_source_state>();
+    });
+  function.function_info = probe;
+  duckdb::ExtensionLoader loader(*con.context->db, "snapshot_probe");
+  loader.RegisterFunction(std::move(function));
+  duckdb::OptimizerExtension hook;
+  hook.optimizer_info        = probe;
+  hook.pre_optimize_function = [](duckdb::OptimizerExtensionInput& input,
+                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan) {
+    if (contains_paimon_scan(*plan)) ++static_cast<snapshot_probe&>(*input.info).latest;
+  };
+  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context), std::move(hook));
+}
+}  // namespace
+
+// Keep the probe and optimizer extension local to this database. The regular
+// shard runs this case without installing a signed Community extension.
+TEST_CASE("A Paimon planning decline returns the snapshot bound before publication",
+          "[isolated_context][paimon_sql_policy]")
+{
+  sirius::test::GpuExecutionFixture fixture;
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  auto ctx  = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto probe = duckdb::make_shared_ptr<snapshot_probe>();
+  register_snapshot_probe(con, probe);
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+
+  auto const read = [&](std::string const& sql, int64_t expected) {
+    CAPTURE(sql);
+    auto before = ctx->get_transparent_execution_stats();
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).GetValue<int64_t>() == expected);
+    auto after = ctx->get_transparent_execution_stats();
+    CHECK(after.fallbacks == before.fallbacks + 1);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.executions == before.executions);
+  };
+  std::string const query = "SELECT id FROM paimon_scan() WHERE amount IS NULL";
+  read(query, 1);
+  CHECK(probe->binds == 1);
+  CHECK(probe->latest == 2);
+  read("WITH x AS (" + query + ") SELECT * FROM x", 2);
+  CHECK(probe->binds == 2);
+  CHECK(probe->latest == 3);
+  fixture.run_ok("PREPARE held AS " + query);
+  read("EXECUTE held", 3);
+  read("EXECUTE held", 3);
+  CHECK(probe->binds == 3);
+  CHECK(probe->latest == 4);
+  // COPY returns the number of rows written. Only the bound version passes.
+  read("COPY (" + query + " AND id=4) TO '/dev/null' (FORMAT sirius_discard)", 1);
+  CHECK(probe->binds == 4);
+  CHECK(probe->latest == 5);
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+    read(query, 5);
+    CHECK(probe->binds == 5);
+    CHECK(probe->latest == 5);
+  }
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  CHECK(fixture.query_error(query).find("paimon_scan") != std::string::npos);
+  CHECK(probe->binds == 6);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  read(query, 7);
+  CHECK(probe->binds == 7);
+}
