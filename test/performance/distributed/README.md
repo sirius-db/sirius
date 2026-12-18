@@ -2,7 +2,7 @@
 
 These scripts run the 22 TPC-H queries on distributed Sirius on one GB200 node: a gateway and one
 rank per GPU, started by `scripts/sirius_slurm.sbatch`, with the queries sent through the gateway.
-They cover SF10000, SF30000 and SF100000 with io_uring scans. The nightly benchmark calls them.
+They cover SF10000, SF30000 and SF100000 with io_uring scans. They are meant for the nightly benchmark to call.
 
 | File | What it is |
 |---|---|
@@ -12,7 +12,6 @@ They cover SF10000, SF30000 and SF100000 with io_uring scans. The nightly benchm
 | `settings.sh` | the checkout, spill folder and output folder |
 | `health.sh`, `pread.sh` | the node check: GPUs, ECC errors, load and a 64 GiB parallel read |
 | `configs/` | the Sirius configs: `sf10k-sf30k.yaml` and `sf100k.yaml` |
-| `queries/` | the 22 queries with the standard TPC-H parameters |
 | `setup/footer_statistics.sql` | sent before the views; Q9 needs it at SF100000 |
 
 ## Datasets
@@ -23,8 +22,11 @@ They cover SF10000, SF30000 and SF100000 with io_uring scans. The nightly benchm
 | `sf30k` | `/scratch/prestouser/tpch-rs-float-no-delta/scale-30000` | `/scratch/prestouser/tpch-rs-no-delta-expected/scale-30000/qNN.parquet` |
 | `sf100k` | `/scratch/prestouser/tpch-rs-float-no-delta/scale-100000` | `/scratch/prestouser/tpch-rs-no-delta-expected/scale-100000/qNN.parquet` |
 
-The money columns are DOUBLE. The expected answers match the query texts in `queries/`, which differ
-from those in `../tpch_queries/orig/` and `../queries.py`. The scripts do not compare the answers yet.
+The money columns are DOUBLE. The query texts come from DuckDB's `tpch` extension (`tpch_queries()`,
+the standard TPC-H parameters): `bench.py preflight` writes them to `<run folder>/queries/` on the
+node, with the checkout's Python, and installs the extension there if it is missing. The expected
+answers match these texts, not those in `../tpch_queries/orig/` and `../queries.py`, whose parameters
+differ. The scripts do not compare the answers yet.
 
 ## Set up, once
 
@@ -53,7 +55,7 @@ setsid nohup ~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k \
   SF100000 in five, with Q9 alone and last.
 - **Runs per query:** two at SF10000 and SF30000, one at SF100000.
 - **Statement timeout:** 300 s, 600 s and 900 s by scale; `TIMEOUT=<seconds>` changes it.
-- **Node:** the first idle node of `nvidia-part` that passes the check: 4 GPUs, 0 uncorrected ECC
+- **Node:** the fastest of up to three idle nodes of `nvidia-part` that passes the check: 4 GPUs, 0 uncorrected ECC
   errors, load under 2, and a parallel direct read of 64 GiB at 30 GB/s or more. `CAND=<node,node,...>`
   names the candidates.
 - **Times:** a second client writes each answer as a Parquet file, so a query's time has no printing

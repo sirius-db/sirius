@@ -5,6 +5,8 @@ import csv
 import contextlib
 import io
 import json
+import shlex
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +24,6 @@ def make_plan(out, queries=("Q1", "Q11"), runs=2, sf="30000"):
         "node": "node-1",
         "config_label": "configs/sf10k-sf30k.yaml",
         "config_file": str(out / "config.yaml"),
-        "queries_dir": str(HERE / "queries"),
         "setup_sql": str(HERE / "setup" / "footer_statistics.sql"),
         "queries": list(queries),
         "sessions": [list(queries)],
@@ -63,22 +64,51 @@ class InputTest(unittest.TestCase):
         self.assertEqual(bench.q11_fraction(100000), "0.000000001")
 
 
+# The texts as DuckDB's tpch_queries() gives them, which preflight writes to <out>/queries.
+DUCKDB_Q1 = "SELECT l_returnflag, count(*) AS count_order\nFROM lineitem\nWHERE l_shipdate <= CAST('1998-09-02' AS date)\nGROUP BY l_returnflag;\n"
+DUCKDB_Q11 = (
+    "SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value FROM partsupp\n"
+    "GROUP BY ps_partkey HAVING sum(ps_supplycost * ps_availqty) > (\n"
+    "    SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000 FROM partsupp)\n"
+    "ORDER BY value DESC;\n"
+)
+
+
+def write_queries(out):
+    (out / "queries").mkdir()
+    (out / "queries" / "q1.sql").write_text(DUCKDB_Q1)
+    (out / "queries" / "q11.sql").write_text(DUCKDB_Q11)
+
+
 class SqlTest(unittest.TestCase):
     def test_each_run_of_a_query_writes_its_own_parquet_answer(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             plan = make_plan(out)
+            write_queries(out)
             bench.write_sql(plan, out, ["Q1", "Q11"], out / "big" / "answers")
             body = (out / "run2.sql").read_text()
             for qid in ("Q1", "Q11"):
                 for run in (1, 2):
                     self.assertIn(f"SELECT '{qid} run {run}' AS marker;", body)
                     self.assertIn(f"{out}/big/answers/{qid}-run{run}.parquet", body)
-            self.assertIn("* 0.000000003333", body)
-            self.assertNotIn("* 0.0001 ", body)
+            # DuckDB writes the SF1 fraction as 0.0001000000; it becomes 0.0001 / SF.
+            self.assertIn("* 0.000000003333 FROM", body)
+            self.assertNotIn("0.0001000000", body)
+            self.assertIn("CAST('1998-09-02' AS date)", body)
             views = (out / "run.sql").read_text()
             self.assertIn("SET parquet_footer_statistics = true;", views)
             self.assertIn("read_parquet('/data/scale-30000/lineitem/*.parquet')", views)
+
+    def test_a_query_without_its_text_stops_before_any_sql(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_queries(out)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                bench.write_sql(make_plan(out), out, ["Q2"], out / "answers")
+            self.assertFalse((out / "run2.sql").exists())
 
 
 class ReportTest(unittest.TestCase):
@@ -98,7 +128,8 @@ class ReportTest(unittest.TestCase):
                 }
             )
         )
-        (session / "client2.txt").write_text(client_output(times, ready))
+        if times is not None:
+            (session / "client2.txt").write_text(client_output(times, ready))
         (out / "full" / "rc").write_text(rc + "\n")
         with contextlib.redirect_stdout(io.StringIO()):
             ok = bench.report(plan)
@@ -135,6 +166,53 @@ class ReportTest(unittest.TestCase):
         ok, out = self.run_report(times, ready=3)
         self.assertFalse(ok)
         self.assertIn("3 of 4 ranks", (out / "full" / "summary.md").read_text())
+
+    def test_a_session_that_never_reached_the_client_still_reports_fail(self):
+        # The job ended before its gateway was up: no client output at all.
+        ok, out = self.run_report(None, rc="1")
+        self.assertFalse(ok)
+        summary = (out / "full" / "summary.md").read_text()
+        self.assertTrue(summary.startswith("# TPC-H full: FAIL"))
+        self.assertIn("exited with 1", summary)
+        self.assertIn("d-sirius,q1,0,nan", (out / "csv" / "runtimes.csv").read_text())
+        self.assertTrue((out / "metadata.json").is_file())
+
+
+class SessionScriptTest(unittest.TestCase):
+    def test_paths_with_spaces_and_quotes_give_a_valid_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run 'a' $x"
+            run_dir.mkdir()
+            plan = make_plan(Path(tmp))
+            plan.update(
+                checkout="/scratch/check out's",
+                spill_dir="/scratch/spill 1",
+                env={"PIXI_HOME": "/opt/pixi 0.84"},
+                partition="part",
+                time_limit="00:30:00",
+                statement_timeout=300,
+            )
+            script = bench.session_script(plan, run_dir)
+            (run_dir / "session.sh").write_text(script)
+            check = subprocess.run(
+                ["bash", "-n", str(run_dir / "session.sh")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            sbatch = next(
+                line for line in script.splitlines() if line.startswith("job=$(sbatch")
+            )
+            words = shlex.split(sbatch[len("job=$(") : sbatch.index(") ||")])
+            self.assertEqual(words[words.index("-w") + 1], "node-1")
+            self.assertIn("--time=00:30:00", words)
+            inner = words[words.index("--wrap") + 1]
+            self.assertIn("cd '/scratch/check out'\"'\"'s'", inner)
+            self.assertIn("no longer sets the pixi PATH", inner)
+            check = subprocess.run(
+                ["sh", "-n", "-c", inner], capture_output=True, text=True
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
 
 
 class WorkerLogTest(unittest.TestCase):

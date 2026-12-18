@@ -80,15 +80,16 @@ pick_node() {  # sets NODE to a healthy idle node; waits up to 12 minutes for th
 }
 
 clean() {  # removes the spill files the jobs left, through a short CPU step on the node once it is idle again
-  local dir=$SPILL_ROOT/$N i left
+  local dir=$SPILL_ROOT/$N qd i left
+  printf -v qd %q "$dir"
   for i in $(seq 20); do
     [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] && break
     sleep 30
   done
   [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] || { log "$N spill files NOT removed ($NODE is not idle): remove the files under $dir yourself"; return; }
-  left=$(srun -I300 -p nvidia-part -w "$NODE" -N1 -n1 --time=120 bash -c "[ -d $dir ] || { echo none; exit 0; }
-    find $dir -type f -name 'batch_*.cucascade' | wc -l
-    find $dir -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f" 2>&1 | tail -1)
+  left=$(srun -I300 -p nvidia-part -w "$NODE" -N1 -n1 --time=120 bash -c "[ -d $qd ] || { echo none; exit 0; }
+    find $qd -type f -name 'batch_*.cucascade' | wc -l
+    find $qd -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f" 2>&1 | tail -1)
   log "$N spill files left by the jobs (now removed): $left"
 }
 
@@ -96,7 +97,7 @@ log "$N: TPC-H $SCALE, queries $QUERIES, 1 node, $RUNS run(s) per query, limit $
 pick_node || { log "$N NOT STARTED: no healthy idle node: ${NODE:-none} (node check: $H)"; exit 1; }
 log "$N node: $NODE ($(grep "^$NODE " "$H" | grep 'GiB in' | awk '{print $(NF-1)}') GB/s)"
 $B plan --branch "$BRANCH" ${COMMIT:+--commit "$COMMIT"} --checkout "$CHECKOUT" \
-  --data "$DATA" --sf "$SF" --queries-dir "$KIT/queries" --setup-sql "$KIT/setup/footer_statistics.sql" \
+  --data "$DATA" --sf "$SF" --setup-sql "$KIT/setup/footer_statistics.sql" \
   --config "$CONFIG" \
   --env SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1 --env UCX_TLS=cuda_copy,cuda_ipc,tcp,self --env 'UCX_MODULES=^ib,rdmacm' \
   --env UCX_NET_DEVICES=bond0 --env UCX_RCACHE_ENABLE=n \

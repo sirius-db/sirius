@@ -75,7 +75,7 @@ def tpch_ids(text):
 
 
 def cmd_plan(args):
-    for name in ("checkout", "data", "queries_dir", "out"):
+    for name in ("checkout", "data", "out"):
         if not getattr(args, name).startswith("/"):
             die(f"--{name.replace('_', '-')}: give an absolute path")
     config = Path(args.config)
@@ -117,7 +117,6 @@ def cmd_plan(args):
         "config_file": str(out_dir / "config.yaml"),
         "env": env,
         "statement_timeout": args.statement_timeout,
-        "queries_dir": args.queries_dir,
         "setup_sql": args.setup_sql,
         "queries": [qid for group in sessions for qid in group],
         "sessions": sessions,
@@ -167,6 +166,46 @@ def node_facts(plan):
     if result.returncode != 0 or "HOST" not in facts:
         die(f"could not run a check on {plan['node']}: {result.stderr.strip()[-400:]}")
     return facts
+
+
+# Run on the node with the checkout's Python: the head node has no duckdb module.
+DUMP_QUERIES = """
+import sys
+from pathlib import Path
+import duckdb
+con = duckdb.connect()
+con.execute("INSTALL tpch")
+con.execute("LOAD tpch")
+for n, text in con.execute("SELECT query_nr, query FROM tpch_queries()").fetchall():
+    (Path(sys.argv[1]) / f"q{n}.sql").write_text(text)
+"""
+
+
+def fetch_queries(plan):
+    """Writes DuckDB's 22 TPC-H query texts (the standard parameters) to <out>/queries."""
+    folder = Path(plan["out"]) / "queries"
+    folder.mkdir(exist_ok=True)
+    env = [
+        f"export {key}={q(value)}"
+        for key, value in sorted(plan["env"].items())
+        if key.startswith(("PIXI_", "RATTLER_"))
+    ]
+    script = "\n".join(
+        [
+            *env,
+            PIXI_PATH,
+            f"cd {q(plan['checkout'])} && pixi run python -I - {q(str(folder))} << 'PY'",
+            DUMP_QUERIES.strip(),
+            "PY",
+        ]
+    )
+    result = node_sh(plan, script)
+    missing = [n for n in range(1, 23) if not (folder / f"q{n}.sql").is_file()]
+    if result.returncode != 0 or missing:
+        die(
+            f"could not get the TPC-H queries from DuckDB's tpch extension on {plan['node']}: "
+            f"{result.stderr.strip()[-400:]}"
+        )
 
 
 def slurm_gpus(node):
@@ -229,6 +268,7 @@ def cmd_preflight(args):
             "dirty_files": facts.get("DIRTY", "?"),
         },
     )
+    fetch_queries(plan)
     save(plan)
     say(f"preflight ok: {gpus} ranks. Next: full --out {plan['out']}")
 
@@ -237,14 +277,10 @@ def cmd_preflight(args):
 
 
 def query_text(plan, qid):
-    n = int(qid[1:])
-    for name in (f"q{n}.sql", f"q{n:02d}.sql"):
-        path = Path(plan["queries_dir"]) / name
-        if path.is_file():
-            text = path.read_text().strip().rstrip(";").strip()
-            break
-    else:
-        die(f"no file for {qid} in {plan['queries_dir']}")
+    path = Path(plan["out"]) / "queries" / f"q{int(qid[1:])}.sql"
+    if not path.is_file():
+        die(f"no {path}: run `preflight` first")
+    text = path.read_text().strip().rstrip(";").strip()
     if qid == "Q11":
         literals = set(re.findall(r"\*\s*(0\.0+[1-9]\d*)\b", text))
         if len(literals) != 1:
@@ -346,7 +382,10 @@ def session_script(plan, run_dir):
     # site with an older pixi there (0.81 on the GB200 cluster; main needs 0.84.2) give another.
     pixi_home = r"s|\$HOME/\.pixi/bin|${PIXI_HOME:-$HOME/.pixi}/bin|"
     inner = (
-        f"{spill}cd {c} && sed {q(pixi_home)} scripts/sirius_slurm.sbatch > {r}/slurm.sbatch && "
+        f"{spill}cd {c} && {{ grep -q '[$]HOME/[.]pixi/bin' scripts/sirius_slurm.sbatch || "
+        "{ echo 'scripts/sirius_slurm.sbatch no longer sets the pixi PATH: PIXI_HOME is not applied'; "
+        "exit 1; }; } && "
+        f"sed {q(pixi_home)} scripts/sirius_slurm.sbatch > {r}/slurm.sbatch && "
         f"SLURM_SUBMIT_DIR={c} exec bash {r}/slurm.sbatch"
     )
     client = "pixi run sirius-client"
@@ -547,7 +586,9 @@ def report(plan):
                 times.update(found[0])
                 errors += found[1]
                 ups[name] = ups.get(name, 0) + found[2]
-    if not ups:
+    # A finished run with no client output (a job that ended before its gateway was up) still
+    # gets a FAIL summary and the result files, so that a caller finds them.
+    if not ups and not done:
         say(f"no client output yet under {run_dir}")
         return False
     ready = min(ups.get(name, 0) for name in parts)
@@ -656,9 +697,6 @@ def main():
     )
     plan.add_argument(
         "--sf", required=True, type=int, help="scale factor of the dataset"
-    )
-    plan.add_argument(
-        "--queries-dir", required=True, help="folder with q1.sql to q22.sql"
     )
     plan.add_argument(
         "--setup-sql", help="statements to run before the views, such as SET lines"
