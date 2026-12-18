@@ -1241,6 +1241,14 @@ TEST_CASE("C CASE chooses among values of one type by Boolean conditions", "[pub
   CHECK(filter(source.get(), compare(wide.get(), one.get()).get()) != nullptr);
 }
 
+TEST_CASE("Plan types map to engine types without a Boolean fallback", "[public_plan]")
+{
+  using sirius::c_api::engine_type;
+  CHECK(engine_type(SIRIUS_TYPE_BOOLEAN).id() == sirius::type_id::BOOLEAN);
+  CHECK(engine_type(SIRIUS_TYPE_INT64).id() == sirius::type_id::BIGINT);
+  CHECK_THROWS_AS(engine_type(0), sirius::not_implemented_exception);
+}
+
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")
 {
   const std::array<std::string, 10> invalid_names{"",

@@ -104,7 +104,7 @@ TEST_CASE("C++ calls build a builtin function by name and refuse an unknown name
   using namespace sirius;
   Field fields[] = {{"type", DataType::string, true}, {"ordered", DataType::date32, false}};
   auto schema    = Schema::create(fields).value();
-  auto scan      = PlanNode::scan_parquet("missing.parquet", schema).value();
+  auto scan      = Relation::scan_parquet("missing.parquet", schema).value();
 
   const Expression like[] = {scan.column(0).value(), Expression::literal_string("PROMO%").value()};
   auto promo              = Expression::call("like", like).value();
@@ -120,8 +120,10 @@ TEST_CASE("C++ calls build a builtin function by name and refuse an unknown name
   auto prefix                  = Expression::call("substring", substring).value();
   CHECK(prefix.type() == DataType::string);
   CHECK(prefix.nullable());
-  auto description = Plan::from_root(scan.filter(promo).value()).value().describe().value();
-  CHECK(description.starts_with("e1 = $0\ne0 = e1 LIKE \"PROMO%\"\nFilter(e0)\n"));
+  auto description =
+    Plan::from_root(scan.filter(promo)->output("result").value()).value().describe().value();
+  CHECK(description.starts_with(
+    "e1 = $0\ne0 = e1 LIKE \"PROMO%\"\nOutput(name=\"result\")\n  Filter(e0)\n"));
 
   auto unknown = Expression::call("upper", year);
   REQUIRE_FALSE(unknown.has_value());
@@ -142,7 +144,7 @@ TEST_CASE("C++ expressions wrap the C constructors with their types and descript
                     {"open", DataType::boolean, false},
                     {"late", DataType::boolean, true}};
   auto schema    = Schema::create(fields).value();
-  auto scan      = PlanNode::scan_parquet("missing.parquet", schema).value();
+  auto scan      = Relation::scan_parquet("missing.parquet", schema).value();
   auto count     = scan.column(0).value();
   auto width     = scan.column(1).value();
   auto units     = scan.column(2).value();
@@ -187,7 +189,8 @@ TEST_CASE("C++ expressions wrap the C constructors with their types and descript
   auto all                     = Expression::and_(conjuncts).value();
   const Expression disjuncts[] = {late, open, positive};
   CHECK(typed(Expression::or_(disjuncts)) == std::pair{DataType::boolean, true});
-  auto description = Plan::from_root(scan.filter(all).value()).value().describe().value();
+  auto description =
+    Plan::from_root(scan.filter(all)->output("result").value()).value().describe().value();
   CHECK(
     description.starts_with("e4 = $3\n"
                             "e5 = 2\n"
@@ -202,7 +205,7 @@ TEST_CASE("C++ expressions wrap the C constructors with their types and descript
                             "e12 = $0\n"
                             "e11 = e12 IS NOT NULL\n"
                             "e0 = e1 AND e4 AND e11\n"
-                            "Filter(e0)\n"));
+                            "Output(name=\"result\")\n  Filter(e0)\n"));
 
   auto mixed = count.add(width);
   REQUIRE_FALSE(mixed.has_value());

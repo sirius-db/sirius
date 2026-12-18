@@ -469,7 +469,7 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-        /** Choose between expressions of one type and of compatible scopes: the value of the first of
+    /** Choose between expressions of one type and of compatible scopes: the value of the first of
  the branch_count branches, at least 1, whose condition is true, and otherwise where no
  condition is true. A condition that is false or NULL does not choose its branch. The result
  has the type of the values and is nullable if a value or otherwise is. Its depth is one more
