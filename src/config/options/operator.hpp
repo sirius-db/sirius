@@ -276,6 +276,12 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().iceberg_equality_key_bound_max_length)
       .describe("maximum Iceberg equality-delete key bound length in bytes; 0 disables pruning")
       .build();
+  config_option<std::uint64_t> iceberg_position_delete_max_files =
+    option<std::uint64_t>("iceberg_position_delete_max_files")
+      .validate(positive<std::uint64_t>{})
+      .fallback(defaults().iceberg_position_delete_max_files)
+      .describe("maximum Iceberg position-delete files per batch")
+      .build();
   config_option<bool> enable_exists_minmax_rewrite =
     option<bool>("enable_exists_minmax_rewrite")
       .fallback(defaults().enable_exists_minmax_rewrite)
@@ -390,6 +396,7 @@ struct operator_options : block_base<operator_options> {
       iceberg_equality_key_bounds_max_bytes,
       iceberg_equality_key_bounds_max_comparisons,
       iceberg_equality_key_bound_max_length,
+      iceberg_position_delete_max_files,
       enable_exists_minmax_rewrite,
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,
