@@ -20,6 +20,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
+#include "op/sort_range_count.hpp"
 #include "op/sort_range_layout.hpp"
 #include "pipeline/data_size_estimator.hpp"
 #include "sirius_config.hpp"
@@ -271,6 +272,28 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! With a hook the boundary tasks are owed, input or not, until the boundaries are made.
   [[nodiscard]] bool all_ports_empty() override;
 
+  //! What the number of ranges is derived from besides the data size. Set while planning.
+  void set_range_policy(sort_range_policy policy) noexcept { _range_policy = policy; }
+  [[nodiscard]] sort_range_policy const& range_policy() const noexcept { return _range_policy; }
+
+  //! Bytes of sorted runs waiting to be partitioned at which the pipeline producing them is
+  //! given no further task (`input_backlogged()`); the range partitioning is then also scheduled
+  //! ahead of that pipeline, so a run is cut as soon as it exists instead of waiting behind the
+  //! sorts still queued. 0 (the default): plan order, and the producer is never held back.
+  void set_input_backlog_bytes(std::size_t bytes) noexcept { _input_backlog_bytes = bytes; }
+  [[nodiscard]] std::size_t input_backlog_bytes() const noexcept { return _input_backlog_bytes; }
+  [[nodiscard]] bool runs_ahead_of_producer() const noexcept override
+  {
+    // Not with a cross-worker hook: there the runs wait for the other workers.
+    return _input_backlog_bytes != 0 && !_cross_worker_boundaries;
+  }
+
+  //! Whether `input_backlog_bytes()` of runs are waiting while the producer is still running:
+  //! the parked runs plus, at their average size, the producer's unfinished tasks. Never before
+  //! the boundaries exist, when the runs wait for the sample and not for a task, and never with
+  //! a cross-worker hook.
+  [[nodiscard]] bool input_backlogged(std::string_view port_id) override;
+
   //! A boundary task is sized from the key rows it copies to the GPU and merges, and from its
   //! batch if it takes one. With a cross-worker hook, the task that makes the boundaries is sized
   //! from what the hook's make() holds (make_peak_bytes()). A boundary task leaves no record in the
@@ -369,6 +392,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::size_t target_range_bytes    = 0;
     std::size_t estimated_total_bytes = 0;
     std::string_view est_source       = "observed";
+    std::string_view rule = "single";  //!< The term of choose_sort_ranges() that decided.
     //! Whether the estimate is the planner's cardinality, which covers every worker of a
     //! distributed sort, scaled by the rows read.
     bool from_planner = false;
@@ -448,6 +472,12 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
 
   //! See set_cross_worker_boundaries().
   std::shared_ptr<cross_worker_sort_boundaries> _cross_worker_boundaries;
+  sort_range_policy _range_policy{};
+  std::size_t _input_backlog_bytes = 0;
+
+  //! With a backlog limit, asks the task creator for this operator's next task: the request
+  //! that restarts a producer held back by `input_backlogged()`.
+  void schedule_next_task();
   //! What the hook calls when every process's sample is in.
   std::shared_ptr<pipeline_wake> _wake;
 };

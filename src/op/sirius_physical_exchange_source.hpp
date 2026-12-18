@@ -89,6 +89,12 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// the gate is looked at again.
   void hold_until(std::function<bool()> open);
 
+  /// Hands a task the queued batches, in arrival order, up to @p bytes of decoded data instead
+  /// of one, and none while fewer are queued and a sender is still running. For a consumer that
+  /// works on several batches at once (SORT_PARTITION). Only where arrivals land in the port's
+  /// repository; elsewhere a task takes one batch as before. Set while planning.
+  void group_batches(std::size_t bytes);
+
   /// Binds the port's repository, which is wired by now, and moves what has arrived to it, so
   /// arrivals can spill before the task creator first asks for a task. Once the repository is
   /// bound, a closed gate suppresses batch wake-ups. Errors and the last sender's end always

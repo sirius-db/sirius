@@ -11,7 +11,10 @@ The `task_creator` is a multi-threaded component that converts operator scheduli
 Task creation policy is internal and currently demand-driven, with source-side
 pipelines prioritized first within each branch. The engine retains its
 lookahead and reverse-priority primitives for policy-controlled use, but users
-do not select either through YAML.
+do not select either through YAML. An operator can adjust the order for its own
+input: it can hold its producer back while enough input waits, and ask for its
+pipeline to run ahead of its producer's (see [Input backlog](#input-backlog) and
+[Pipeline order](#pipeline-order)).
 
 ## Core Flow
 
@@ -179,6 +182,18 @@ CONCAT flag after its first successful claim throws, since already emitted parti
 be combined retroactively. Normal producer completion and task retirement govern readiness;
 there is no separate repository completion protocol.
 
+### ORDER_BY
+
+A per-batch ORDER_BY runs inside its producer's pipeline and overrides nothing. A coalescing one
+starts its own pipeline (see [ORDER_BY](operators.md#sirius_physical_order--order_by)):
+
+| Method | Behavior |
+|--------|----------|
+| `get_next_task_hint()` | READY when a group of parked batches is complete, or the producer has finished and batches remain, and the group's GPU may sort another run. Otherwise WAITING on the producer, or nothing once the producer has finished: batches left then wait for a sort running on their GPU, whose task schedules the operator when it finishes. |
+| `get_next_task_input_data()` | Claims the next group under the same policy as the hint (`plan_next_run`) and counts its bytes against the group's GPU until the task finishes. A group with no batch on a GPU counts against every GPU until its task runs, and then against the GPU that sorts it. |
+| `input_backlogged()`, `runs_ahead_of_producer()` | With `sort_input_backpressure`: holds the producer back while `max_backlog_bytes` of unsorted input wait, and runs ahead of it. |
+| Why custom | One task sorts several input batches as one run, and the input of the sorts running at once on one GPU is bounded |
+
 ### SORT_SAMPLE
 
 | Method | Behavior |
@@ -195,6 +210,8 @@ That is a sort on one process. A distributed sort (a `SORT_SAMPLE` with a cross-
 | Second: make the boundaries | `SHARED → SCHEDULED` | The hook is `ready()`: every worker's sample is in, or the sharing failed | Throws the hook's error if the sharing failed (`throw_if_failed()`), so no task is created for a failure. Otherwise returns the input-free descriptor |
 
 Between the two claims the state is `SHARED` and no task exists. `get_next_task_hint()` is not READY while the hook is not ready, even with batches in the port: it points at the producer while that still runs, and returns nothing once it has finished. A stall here is therefore not a wait for input. The operator waits for the hook's wake-up, which nominates the pipeline's head when the last worker's sample arrives or the sharing fails. `all_ports_empty()` stays false until the boundaries are made, so the pipeline does not finish meanwhile.
+
+SORT_SAMPLE also overrides `input_backlogged()` and `runs_ahead_of_producer()`. They act when the planner gives it a backlog limit, which it does for a query `ORDER BY` with `sort_input_backpressure`: once the boundaries exist, the pipeline that sorts is held back while `input_backlog_bytes()` of sorted runs wait to be partitioned, and SORT_SAMPLE's pipeline runs ahead of that one (see [Input backlog](#input-backlog)). A distributed sort does neither.
 
 ### MERGE_SORT
 
@@ -225,6 +242,7 @@ Same pattern as MERGE_SORT: drains all batches from one partition per call.
 | NESTED_LOOP_JOIN | Incremental pair / pending-slice readiness | Batch pairs, cross-product slices, empty-side tasks | Single-partition streaming with whole-side CONCAT rules |
 | PARTITION | Resolves the bound input policy, then checks port readiness | Resolves once before claiming | Shared exchange layout |
 | CONCAT | Byte-threshold check | Accumulate until threshold | Batching + blocking mode |
+| ORDER_BY (coalescing) | A complete group whose GPU may sort another run | The batches of that group | Several input batches sorted as one run |
 | SORT_SAMPLE | Wait for all input or `sort_sample_bytes` | One batch for the boundary task | Two-phase sampling |
 | SORT_SAMPLE (distributed) | Same for the first claim; the hook's `ready()` for the second | Input-free descriptor for each of the two boundary tasks; the hook's error instead of the second | No thread waits for another worker's sample |
 | MERGE_SORT | Base class, READY only while a partition can get a task | Drain all from one partition, or plan the next windowed task of one | Per-partition merge |
@@ -252,6 +270,7 @@ while running:
        GPU operator with buffered input — drives the same loop:
            - Loop while (!node.all_ports_empty()):
              - Acquire the pipeline's task_creation_guard
+             - If a consumer of the pipeline's sink reports input_backlogged(): leave the loop
              - data = node.get_next_task_input_data()  // may wait for source input
              - If no data: leave the loop; the scoped guard releases automatically
              - Otherwise construct gpu_pipeline_task, which calls mark_task_created()
@@ -263,6 +282,24 @@ while running:
 The creation guard serializes input claims with a separate mutex. It marks creation active under the pipeline status mutex, then releases that mutex before reading input. Existing tasks can therefore complete while a source waits. Status checks defer finalization until the guard releases, protecting the gap between taking the last input and registering its task.
 
 Releasing the guard does not recheck status. Every normal exit from the creation loop must call `update_pipeline_status(false)`, including an empty input or exhausted source. This rechecks deferred completion and schedules downstream consumers when the pipeline closes. Exceptions release the guard and fail the query through the creator's error handler.
+
+### Input backlog
+
+**Files:** `src/op/sirius_physical_operator.hpp`, `src/creator/task_creator.cpp`
+
+An operator bounds the input waiting on one of its ports by overriding `input_backlogged(port_id)`; the default never reports a backlog. Before every task it creates for a pipeline, the creation loop asks each consumer of that pipeline's sink about the port the sink feeds. If one answers true, the loop ends without claiming input and the pipeline gets no further task for now.
+
+The task creator does not restart the pipeline on its own. An operator that reports a backlog must call `task_creator::schedule(this)` whenever a task of its own finishes. That request walks the hint chain from the operator: it creates the operator's next task or, when the operator waits for input, reaches the producer, whose loop asks again.
+
+A coalescing ORDER_BY and SORT_SAMPLE use this for `sort_input_backpressure`. Each counts the batches parked in its port plus the producer's unfinished tasks at the average batch size, and reports no backlog once the producer has finished. Each reports one only while a task of its own is running or can be created from what waits, so the request always comes: ORDER_BY's limit is more than the groups still being filled can hold, and SORT_SAMPLE reports none before its boundaries exist.
+
+### Pipeline order
+
+`compute_pipeline_priorities()` gives every pipeline of a query its place in the scheduler's queue; a lower value is dispatched first. Branches of the pipeline DAG go in plan order, and within a branch the pipeline nearest the scan comes first.
+
+A pipeline whose source returns `runs_ahead_of_producer()` trades places with the pipeline that produces its input, so that input is consumed as it arrives instead of after the producer's queued tasks. Such pipelines form chains, consumer above producer. The priorities a chain holds are handed out again from its last consumer down to its first producer: the chain keeps its place among the other pipelines and only its internal order is reversed. A source whose ports are fed by more than one pipeline keeps plan order.
+
+With `sort_input_backpressure` a query `ORDER BY` whose local sort coalesces is such a chain: `[SORT_SAMPLE, SORT_PARTITION]` is dispatched before `[ORDER_BY, SORT_KEY_SAMPLE]`, and that before the pipeline ending in the `PASSTHROUGH_SINK`.
 
 ### Look-ahead task creation
 
@@ -327,5 +364,6 @@ See [Query lifetime and retirement](query-lifecycle.md) for the full sequence.
 | `src/op/sirius_physical_hash_join.cpp` | BUILD_PROBE hint/data overrides |
 | `src/op/sirius_physical_partition.cpp` | Sibling sync, adaptive count |
 | `src/op/sirius_physical_concat.cpp` | Byte-threshold batching |
-| `src/op/sirius_physical_sort_sample.cpp` | N-batch sampling |
+| `src/op/sirius_physical_order.cpp` | Run groups, per-GPU sort bound, input backlog |
+| `src/op/sirius_physical_sort_sample.cpp` | N-batch sampling, input backlog |
 | `src/op/sirius_physical_merge_sort.cpp` | Per-partition drain |

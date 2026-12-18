@@ -34,6 +34,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
+#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
@@ -542,8 +543,9 @@ struct rewriter {
       }
 
       case T::MERGE_SORT: {
-        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY → input: rows
-        // range-exchanged after the sample, on boundaries every worker's sample agrees on.
+        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY
+        // [→ PASSTHROUGH_SINK] → input: rows range-exchanged after the sample, on boundaries
+        // every worker's sample agrees on.
         auto& partition = expect(*node.children[0], T::SORT_PARTITION);
         auto& sample =
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
@@ -555,7 +557,11 @@ struct rewriter {
           throw sirius::not_implemented_exception(
             "distributed execution: sort ranges cut on a key prefix");
         }
-        if (visit(order.children[0]) == placement::worker0) { return placement::worker0; }
+        // An ORDER_BY that sorts several input batches as one run reads them from a
+        // PASSTHROUGH_SINK, which only ends its input's pipeline: the rows stay where they are.
+        auto* input = &order.children[0];
+        if ((*input)->type == T::PASSTHROUGH_SINK) { input = &(*input)->children[0]; }
+        if (visit(*input) == placement::worker0) { return placement::worker0; }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
         for (auto const& o : sample.orders) {
@@ -584,9 +590,15 @@ struct rewriter {
         // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
         // SORT_PARTITION gets those rows only once this worker's layout is ready, the flag it
         // checks a batch against.
-        expect(*partition.children[0], T::EXCHANGE_SOURCE)
-          .Cast<op::sirius_physical_exchange_source>()
-          .hold_until([layout = sample.range_layout()] { return layout->ready(); });
+        auto& source = expect(*partition.children[0], T::EXCHANGE_SOURCE)
+                         .Cast<op::sirius_physical_exchange_source>();
+        source.hold_until([layout = sample.range_layout()] { return layout->ready(); });
+        // The exchange cut every run of every worker into one piece per worker. SORT_PARTITION
+        // takes the pieces a local run's worth at a time, and leaves each range one run of them.
+        if (auto const& local = order.Cast<op::sirius_physical_order>();
+            local.run_coalescing_enabled()) {
+          source.group_batches(local.run_limits().max_run_bytes);
+        }
         return placement::ranged;
       }
 
@@ -1259,6 +1271,11 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
 {
   // The sample writes the exchange boundaries into its layout, where the sink reads them.
   sink.set_range_layout(sample.range_layout());
+  // A planner estimate of the input covers every worker: the sample sizes its ranges for one
+  // worker's share of it.
+  auto policy        = sample.range_policy();
+  policy.num_workers = static_cast<std::size_t>(service->world_size());
+  sample.set_range_policy(policy);
   auto boundaries = std::make_shared<op::sample_all_gather_boundaries>(
     std::move(service),
     stream,
