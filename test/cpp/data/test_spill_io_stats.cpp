@@ -55,7 +55,7 @@ TEST_CASE("spill io stats count stores by target tier in stored bytes", "[spill_
   CHECK(after.compress_micros - before.compress_micros == 40);
 }
 
-TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stats]")
+TEST_CASE("spill io stats count encodes, fallbacks, reloads and payload copies", "[spill_io_stats]")
 {
   auto& stats       = io_stats::get();
   auto const before = stats.snapshot();
@@ -78,6 +78,8 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   stats.record_reload(Tier::DISK, 7, 70);
   stats.record_reload(Tier::DISK, 9, 90, 300, true);
   stats.record_reload(Tier::GPU, 1, 1);  // a move between GPUs reads nothing back
+  stats.record_payload_load(Tier::HOST, 11);
+  stats.record_payload_load(Tier::DISK, 13);
   auto const after = stats.snapshot();
 
   CHECK(after.declined_no_headroom - before.declined_no_headroom == 2);
@@ -106,6 +108,10 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   CHECK(after.from_disk_compressed_stored_bytes - before.from_disk_compressed_stored_bytes == 9);
   CHECK(after.from_disk_compressed_micros - before.from_disk_compressed_micros == 300);
   CHECK(after.from_host_compressed_batches == before.from_host_compressed_batches);
+  CHECK(after.payload_host_loads - before.payload_host_loads == 1);
+  CHECK(after.payload_host_bytes - before.payload_host_bytes == 11);
+  CHECK(after.payload_disk_loads - before.payload_disk_loads == 1);
+  CHECK(after.payload_disk_bytes - before.payload_disk_bytes == 13);
 }
 
 TEST_CASE("spill io stats include peak demand from failed encodes", "[spill_io_stats]")
@@ -142,6 +148,8 @@ TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[
   stats.record_exchange_landing(21);
   stats.record_reload(Tier::HOST, 250, 1000, 12, true);
   stats.record_reload(Tier::DISK, 600, 600, 5);
+  stats.record_payload_load(Tier::HOST, 11);
+  stats.record_payload_load(Tier::DISK, 13);
 
   io_totals expected;
   expected.to_host_batches                   = 1;
@@ -178,6 +186,10 @@ TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[
   expected.from_disk_stored_bytes            = 600;
   expected.from_disk_device_bytes            = 600;
   expected.from_disk_micros                  = 5;
+  expected.payload_host_loads                = 1;
+  expected.payload_host_bytes                = 11;
+  expected.payload_disk_loads                = 1;
+  expected.payload_disk_bytes                = 13;
 
   CHECK(stats.take() == expected);
   CHECK(stats.snapshot() == io_totals{});
@@ -248,6 +260,7 @@ TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]"
   totals.exchange_to_host_stored_bytes = 4096;
   totals.from_disk_batches             = 7;
   totals.from_disk_compressed_micros   = 99;
+  totals.payload_disk_bytes            = 17;
   auto const line                      = std::format("{}", totals);
   CHECK(line.find("to_disk_stored_bytes=123456 ") != std::string::npos);
   CHECK(line.find("to_host_micros=0 ") != std::string::npos);
@@ -257,5 +270,6 @@ TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]"
   CHECK(line.find("exchange_to_host_stored_bytes=4096 ") != std::string::npos);
   CHECK(line.find("from_disk_batches=7 ") != std::string::npos);
   CHECK(line.find("to_host_batches=0 ") == 0);
-  CHECK(line.ends_with("from_disk_compressed_micros=99"));
+  CHECK(line.find("from_disk_compressed_micros=99 payload_host_loads=0 ") != std::string::npos);
+  CHECK(line.ends_with("payload_disk_bytes=17"));
 }

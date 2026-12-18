@@ -292,9 +292,10 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
 before the stream's source is planned, and replays it when the source attaches.
 
 **Order through the final gather.** A worker's `MERGE_SORT` tasks finish in any order: its
-partitions are merged concurrently. The order is in each output's position, the partition's index
-(see [MERGE_SORT](operators.md#sirius_physical_merge_sort--merge_sort)), which the single-process
-sink sorts by. The ordered gather keeps it the same way:
+partitions are merged concurrently. The order is in each output's position: the partition's
+index, or the partition and the chunk within it when the merge publishes a partition in chunks
+(see [MERGE_SORT](operators.md#sirius_physical_merge_sort--merge_sort)). The single-process sink
+sorts by it. The ordered gather keeps it the same way:
 
 - `distribute_plan()` marks the sink of an ordered gather (`exchange_spec::ordered`).
 - That sink sends each batch with its task output's position as the batch number

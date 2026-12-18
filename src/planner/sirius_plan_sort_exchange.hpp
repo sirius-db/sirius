@@ -17,6 +17,8 @@
 #pragma once
 
 #include "duckdb/common/unique_ptr.hpp"
+#include "op/merge/merge_config.hpp"
+#include "op/sirius_physical_merge_sort.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
@@ -53,8 +55,16 @@ struct sort_exchange_options {
   /// - no, for a sort that assembles window partitions: rows equal on the boundary keys
   ///   always land in the same range, also when every sort key is a boundary key.
   op::split_equal_keys split_equal_keys;
+  /// How MERGE_SORT merges a range. The default merges every range in one step and publishes
+  /// it as one batch; the windowed route publishes a range in several chunks, so a chain whose
+  /// consumer needs each range whole must keep `one_shot`.
+  op::merge::merge_settings merge{.mode = sort_merge_mode::one_shot};
+  /// The GPU memory and task concurrency the windows of a windowed merge are sized from. Empty
+  /// lets MERGE_SORT take them from the GPU memory space that holds most of a range.
+  op::sirius_physical_merge_sort::device_budget_provider device_budget;
 
-  /// The sizing configured in @p params, with every sort key used for boundaries.
+  /// The sizing and the sort_merge_* settings configured in @p params, with every sort key used
+  /// for boundaries.
   static sort_exchange_options from(operator_params const& params, op::split_equal_keys split);
 };
 
@@ -64,7 +74,8 @@ struct sort_exchange_options {
  *
  * ORDER_BY sorts each batch locally, SORT_KEY_SAMPLE keeps evenly spaced key rows of every sorted
  * batch, SORT_SAMPLE picks range boundaries from those key rows, SORT_PARTITION cuts every batch
- * at those boundaries, and MERGE_SORT merges each range after a FULL barrier. SORT_KEY_SAMPLE is a
+ * at those boundaries, and MERGE_SORT merges each range after a FULL barrier, by the route
+ * `options.merge` allows. SORT_KEY_SAMPLE is a
  * sink, so ORDER_BY and SORT_KEY_SAMPLE run in one pipeline; SORT_SAMPLE is not a sink, so it runs
  * inside the SORT_PARTITION pipeline.
  *

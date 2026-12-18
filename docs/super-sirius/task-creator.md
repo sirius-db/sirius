@@ -200,9 +200,9 @@ Between the two claims the state is `SHARED` and no task exists. `get_next_task_
 
 | Method | Behavior |
 |--------|----------|
-| `get_next_task_hint()` | Base class (no override) |
-| `get_next_task_input_data()` | Mutex-locked: drains ALL batches from one partition, advances `_current_partition_index`. |
-| Why custom | One task per partition — must drain entire partition for multi-way merge |
+| `get_next_task_hint()` | The base class's hint, kept READY only while some partition can get a task: one that is not armed yet, or a windowed one with runs left and no task in flight |
+| `get_next_task_input_data()` | Mutex-locked. One-shot route: drains ALL batches of one partition into one task. Windowed route: plans the partition's next task from its cursors and leaves the batches in the repository |
+| Why custom | One-shot: one task per partition, which must hold the whole partition for the multi-way merge. Windowed: one task at a time per partition, each starting where the last one committed; a committing task schedules the operator again |
 
 ### MERGE_AGGREGATE
 
@@ -227,7 +227,7 @@ Same pattern as MERGE_SORT: drains all batches from one partition per call.
 | CONCAT | Byte-threshold check | Accumulate until threshold | Batching + blocking mode |
 | SORT_SAMPLE | Wait for all input or `sort_sample_bytes` | One batch for the boundary task | Two-phase sampling |
 | SORT_SAMPLE (distributed) | Same for the first claim; the hook's `ready()` for the second | Input-free descriptor for each of the two boundary tasks; the hook's error instead of the second | No thread waits for another worker's sample |
-| MERGE_SORT | Base class | Drain all from one partition | Per-partition merge |
+| MERGE_SORT | Base class, READY only while a partition can get a task | Drain all from one partition, or plan the next windowed task of one | Per-partition merge |
 | GROUPED_AGGREGATE_MERGE | Base class | Drain all from one partition | Per-partition merge |
 | MERGE_AGGREGATE | Claim one task after upstream completion | Drain all partials or create input-free descriptor | Final SQL row even with zero input batches |
 | TOP_N_MERGE | Base class | Drain all from one partition | Per-partition merge |

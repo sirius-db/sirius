@@ -216,6 +216,7 @@ sirius:
   operator_params:
     scan_task_batch_size:       805306368   # 768 MiB
     max_sort_partition_bytes:   0           # 0 = auto (33% GPU memory)
+    sort_merge_mode:            auto        # auto | windowed | one_shot (see Sort Merge)
     hash_partition_bytes:       805306368   # 768 MiB
     concat_batch_bytes:         805306368   # 768 MiB
     max_build_hash_table_bytes: 805306368   # 768 MiB
@@ -350,6 +351,8 @@ the process-wide SQL `spill_compression` semantics.
 | `spill_min_batch_bytes` | — | bytes | 64Mi | Spill batches smaller than this uncompressed. |
 | `spill_max_compressed_fraction` | — | finite double >= 0 | 0.75 | A spilled batch stays compressed only at or below this fraction of its device size. Independent of the input-table `max_compressed_fraction`. |
 | `spill_encode_reserve_fraction` | — | double in [0, 1] | 0.5 | Encode only when this fraction of the batch's size could be reserved in its GPU memory space; otherwise the batch spills uncompressed. `0` skips the check. |
+| `spill_read_cache_max_bytes` | — | bytes | 64Mi | A row-range reader (the windowed merge) copies the compressed payload of a spilled host or disk batch to the device once, whole, when it is at most this size, and decodes every row range from that copy; a larger payload is read range by range. `0` disables the copy. |
+| `spill_whole_decode_max_bytes` | — | bytes | 256Mi | The windowed merge decodes a spilled compressed batch whole, instead of window by window, when it has at most two merge windows of rows and decodes to at most this size; the run is then windowed by slices of the decoded batch. `0` always reads by row range. |
 
 ### How Downgrade Thresholds Work
 
@@ -1074,6 +1077,12 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build-side payload a BUILD_PROBE join may keep GPU-resident (un-spillable) for the whole probe stream. 0 disables BUILD_PROBE. |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join. A build below this size is replicated to every GPU (instead of hash-partitioned) when it is tiny, or when the DuckDB-estimated probe-to-build row ratio is at least `num_gpus * 1.25`. |
 | `max_sort_partition_memory_fraction` | 0.33 | Fraction of GPU memory per sort partition when `max_sort_partition_bytes` is 0 |
+| `sort_merge_mode` | `auto` | Merge path of MERGE_SORT: `auto`, `windowed` or `one_shot`. See [Sort Merge](#sort-merge). |
+| `sort_merge_window_rows` | 0 (derive) | Maximum rows per input window of the windowed merge; 0 or at least 1024 |
+| `sort_merge_output_bytes` | 0 (derive) | Output chunk target per windowed merge task; 0 or at least 1 MiB; accepts byte suffixes |
+| `sort_merge_one_shot_max_fraction` | 0 (derive) | In `auto` mode, the fraction of GPU memory above which a partition takes the windowed path; 0 or in (0, 1] |
+| `sort_merge_max_fan_in` | 8 | Most sorted runs one merge task reads; at least 2 |
+| `sort_merge_disabled_rules` | 64 | Bit set of merge sizing and planning rules to switch off. See [Sort Merge](#sort-merge). |
 | `mark_join_build_switch_ratio` | 8.0 | For STANDARD MARK joins, build on the smaller (left) side when `right_rows >= ratio * left_rows` (0 disables) |
 | `enable_dynamic_filter` | true | Enable runtime filters for eligible hash joins. Plan-time wiring admits keys by join type (not join mode); at delivery, any join whose build side arrives as one whole batch publishes — a single-partition or broadcast `BUILD_PROBE` build, and a single-partition `STANDARD`/`MIXED_JOIN` build on the same terms. Targets may be probe scans or join-edge endpoints. An eligible build selects a raw exact IN-list for 1–12 supported build rows, otherwise a hash IN-list within the L2 budget or a Bloom. |
 | `enable_dynamic_zone_map_filter` | false | Publish build-key min/max filters in addition to membership filters. Parquet scans use them for row-group pruning; duckdb-native scans apply them post-decode. Requires `enable_dynamic_filter`; intended for clustered-keyset workloads. |
@@ -1122,6 +1131,93 @@ Runtime distinct-build probing is an internal join policy, not a user configurat
 temporarily disabled while the cuCollections defect tracked in #1600 remains unresolved. The
 engine retains the guarded single-pass `cudf::distinct_hash_join` path for policy-controlled use
 after that dependency is fixed.
+
+### Sort Merge
+
+**Files:** `src/sirius_config.hpp`, `src/config/options/operator.hpp`, `src/sirius_extension.cpp`, `src/op/merge/merge_config.cpp`
+
+Six settings control how MERGE_SORT merges the sorted runs of a partition (see
+[Operators](operators.md#sirius_physical_merge_sort--merge_sort)). Each is a key under
+`sirius.operator_params` and a session `SET` variable of the same name.
+
+| Setting | Type | Default | Meaning |
+|---------|------|---------|---------|
+| `sort_merge_mode` | VARCHAR | `auto` | `auto`: windowed merge for a partition that has a batch off the GPU tier, that has 2^31 - 1 rows or more, whose bytes plus output exceed `sort_merge_one_shot_max_fraction` of the GPU, or whose one-shot merge does not fit the GPU beside the rest of the sort; otherwise one-shot. `windowed`: always the windowed k-way merge. `one_shot`: always the concat-then-merge path. Case-insensitive. |
+| `sort_merge_window_rows` | UBIGINT | 0 | `n`: maximum rows per window of a run read through a window buffer. An explicit value also bounds the rows one merge round emits; a derived one does not (see `round rows` below). 0 derives it. |
+| `sort_merge_output_bytes` | UBIGINT | 0 | Output chunk target per merge task. 0 derives it. The config file accepts byte suffixes. |
+| `sort_merge_one_shot_max_fraction` | DOUBLE | 0 | The `auto` threshold, as a fraction of the device's total GPU memory. 0 derives it. |
+| `sort_merge_max_fan_in` | UBIGINT | 8 | Most runs one merge task reads. A partition with more runs is merged in passes. |
+| `sort_merge_disabled_rules` | UBIGINT | 64 | Bit set of the rules below to switch off; 0 puts all of them in force. Meant for measuring each rule. |
+
+The rules of `sort_merge_disabled_rules` (`merge::merge_rule`); a set bit switches its rule off:
+
+| Bit | Rule | Default |
+|-----|------|---------|
+| 1 | Pass plan: a short first merge, so every later merge and the final pass read `fan_in` runs | on |
+| 2 | Budget floor: `G` is at least a quarter of the device's GPU memory | on |
+| 4 | Budget per open partition: `T = clamp(partitions, 1, executor threads)`, also the open-partition cap | on |
+| 8 | In-place reservation: no window buffers reserved for runs sliced in place, but one spare | on |
+| 16 | Output-sized rounds: `round rows` below, and an output target of `B / 8` instead of `B / 16` | on |
+| 32 | Row-count guard: in `auto` mode a partition of 2^31 - 1 rows or more is windowed | on |
+| 64 | One-shot cold-start estimate of 2.5 × the input instead of 2 ×. It spares the first task an OOM retry, but slows a one-shot sort larger than the GPU. | off |
+| 128 | In `auto` mode a partition whose only run is on the GPU is forwarded without a merge | on |
+| 256 | STRING slot estimate from the STRING columns' own width | on |
+| 512 | One-shot fit: in `auto` mode a partition under the threshold is still windowed when the one-shot merges that run at once do not fit the GPU together with the runs of the whole sort | on |
+
+Partitions with nested columns or late materialization take the one-shot route in every mode, and
+the sort under a framed `WINDOW` always merges one-shot, whatever `sort_merge_mode` says (see
+[Operators](operators.md#sirius_physical_merge_sort--merge_sort)).
+
+**Derivation.** A value left at 0 is derived for each partition when its first merge task is
+created (`merge::derive_merge_config()`), from:
+
+- `G`: GPU memory available on the device (free plus reserved by tasks in flight), at least a
+  quarter of the device's total GPU memory;
+- `T`: windowed partitions that can be open at once on the device: the partitions the operator
+  has, at most `executor.pipeline.num_threads`;
+- `w`: estimated row width in bytes (fixed widths, plus an equal share of the rest of the average
+  row for each variable-width column);
+- `k`: the fan-in, `min(runs in the partition, fan-in cap)`.
+
+The per-task budget is `B = 0.5 × G / T`.
+
+| Value | Heuristic |
+|-------|-----------|
+| Fan-in cap | `clamp(B / (3 × 65536 × w), 2, sort_merge_max_fan_in)`: the most runs whose windows fit `B` with `n` at its floor |
+| `sort_merge_window_rows` | `n = min(max(B / (3 × k × w), 65536), G / (16 × k × w))`, at least 1. The ceiling is applied last, so it wins when it is below the 65,536-row floor. |
+| `sort_merge_output_bytes` | `clamp(B / 8, 64 MiB, 1 GiB)` |
+| round rows | `max(n, output target / w)`, at most 2^30 - 1: the most rows one round emits, and the rows a run sliced in place offers a round. Equal to `n` when `sort_merge_window_rows` is set. |
+| `sort_merge_one_shot_max_fraction` | 0.20 below 16 GiB of total GPU memory, 0.25 below 64 GiB, otherwise 0.33 |
+
+For a query `ORDER BY`, `wrap_order_by` gives MERGE_SORT a budget provider: `G` comes from the GPU
+memory space that holds most of the partition's bytes (the smallest GPU space when no run is on a
+GPU) and `T` is bounded by the configured `executor.pipeline.num_threads`. A MERGE_SORT without a
+provider uses the default executor width, and a partition with no batch on the GPU reuses the last
+GPU space the operator saw, or sizes for 8 GiB and logs a warning when it has seen none. The
+derived values are logged at DEBUG level (`sort merge config: ...`).
+
+**Validation.** `SET` throws an invalid-input error and keeps the previous value. A config file
+with such a value is rejected, with the key named by its full path (see [Errors](#errors)).
+
+| Setting | Accepted |
+|---------|----------|
+| `sort_merge_mode` | `auto`, `windowed`, `one_shot` |
+| `sort_merge_window_rows` | 0, or at least 1024 (values above 2^31 - 1, the cuDF row limit, are treated as 2^31 - 1) |
+| `sort_merge_output_bytes` | 0, or at least 1 MiB |
+| `sort_merge_one_shot_max_fraction` | 0, or in (0, 1]; NaN and infinity are rejected |
+| `sort_merge_max_fan_in` | at least 2 (values above 4096, the merge kernel's limit, are treated as 4096) |
+| `sort_merge_disabled_rules` | 0 to 1023: a bit set of the ten rules above |
+
+The variables are session settings: `SET GLOBAL` is rejected and `RESET` restores the config-file
+value. After an OOM a windowed task may run with a smaller window and output target than these
+values; see [Shrink Before Retry](memory-management.md#shrink-before-retry).
+
+```sql
+SET sort_merge_mode = 'one_shot';        -- concat-then-merge, for A/B comparison
+SET sort_merge_mode = 'windowed';        -- force the windowed merge
+SET sort_merge_window_rows = 1048576;    -- pin n
+SET sort_merge_window_rows = 0;          -- back to the derived n
+```
 
 ## Telemetry
 
@@ -1432,6 +1528,12 @@ using the same names. Both position-delete limits must be positive integers.
 |----------|---------|-------------|
 | `max_sort_partition_bytes` | 0 (auto) | Max sort partition bytes |
 | `max_sort_partition_memory_fraction` | 0.33 | Auto sort-partition fraction when `max_sort_partition_bytes` is 0 |
+| `sort_merge_mode` | `auto` | MERGE_SORT merge path: `auto`, `windowed` or `one_shot`; see [Sort Merge](#sort-merge) |
+| `sort_merge_window_rows` | 0 (derive) | Maximum rows per input window of the windowed merge; 0 or at least 1024 |
+| `sort_merge_output_bytes` | 0 (derive) | Output chunk target per merge task, in bytes; 0 or at least 1 MiB |
+| `sort_merge_one_shot_max_fraction` | 0 (derive) | Fraction of GPU memory above which `auto` takes the windowed path; 0 or in (0, 1] |
+| `sort_merge_max_fan_in` | 8 | Most sorted runs one merge task reads; at least 2 |
+| `sort_merge_disabled_rules` | 64 | Bit set of merge sizing and planning rules to switch off; see [Sort Merge](#sort-merge) |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default | Hash partition target size; must be greater than zero |
 | `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort boundaries. In a distributed plan, 0 means one `scan_task_batch_size` for a sort whose rows are exchanged between workers |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows × 16 B) |

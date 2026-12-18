@@ -58,6 +58,13 @@ struct spill_compression_settings {
   /// memory space -- the headroom the encoder needs. Not grantable means the batch
   /// spills uncompressed. 0 skips the check (compression.spill_encode_reserve_fraction).
   double encode_reserve_fraction{0.5};
+  /// Largest compressed payload a row-range reader copies whole to the device before it
+  /// decodes row ranges of it; 0 disables the copy (compression.spill_read_cache_max_bytes).
+  std::size_t read_cache_max_bytes{64ULL * 1024 * 1024};
+  /// Largest decoded size of a compressed batch the windowed merge decodes whole when it has at
+  /// most two windows of rows; 0 always reads by row range
+  /// (compression.spill_whole_decode_max_bytes).
+  std::size_t whole_decode_max_bytes{256ULL * 1024 * 1024};
 };
 
 /// Install the process-wide settings. The converters run on downgrade threads with no
