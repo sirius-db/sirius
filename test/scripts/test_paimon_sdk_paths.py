@@ -217,27 +217,33 @@ class FixtureTests(unittest.TestCase):
             for marker in markers[:-1]:
                 write(marker)
             commit()
-            check()  # A planner checkout with no planning directory must fail.
-            table = f"{data}/paimon_planning/plain.db/uncompressed"
-            for name in (
-                "schema/schema-0",
-                "snapshot/snapshot-1",
-                "manifest/manifest-a-0",
-                "manifest/manifest-list-a-0",
-                "manifest/manifest-list-a-1",
-                "bucket-0/data-a.parquet",
-            ):
-                fixtures.append(f"{table}/{name}")
-                write(fixtures[-1])
-            commit()
-            check()  # The old inventory omits all planning files.
-            inventory.write_bytes(manifest())
+            for codec in ("uncompressed", "zstd"):
+                check()  # The inventory matches, but this table is absent.
+                table = f"{data}/paimon_planning/plain.db/{codec}"
+                for name in (
+                    "schema/schema-0",
+                    "snapshot/snapshot-1",
+                    "manifest/manifest-a-0",
+                    "manifest/manifest-list-a-0",
+                    "manifest/manifest-list-a-1",
+                    "bucket-0/data-a.parquet",
+                ):
+                    fixtures.append(f"{table}/{name}")
+                    write(fixtures[-1])
+                commit()
+                check()  # The prior inventory omits the new table.
+                inventory.write_bytes(manifest())
             check([])
             # A corrupt checkout and a matching bad inventory must still fail.
             write(fixtures[-1], "wrong")
             inventory.write_bytes(manifest())
             check()
-            (source / fixtures.pop()).unlink()
-            commit()
-            inventory.write_bytes(manifest())
-            check()  # A committed omission also passes a checksum-only test.
+            write(fixtures[-1])
+            for path in [f for f in fixtures if f.endswith(".parquet")]:
+                fixtures.remove(path)
+                (source / path).unlink()
+                commit()
+                inventory.write_bytes(manifest())
+                check()  # A committed omission also passes a checksum-only test.
+                fixtures.append(path)
+                write(path)

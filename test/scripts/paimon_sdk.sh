@@ -39,10 +39,12 @@ if [[ "$phase" == build || "$phase" == test ]]; then
   inputs=("$warehouse")
   if [[ -n "$native" ]]; then
     # Planning reads metadata, so even a missing Parquet file can go unnoticed.
-    table="$planning/plain.db/uncompressed"
-    git ls-files --error-unmatch -- "${planner[@]}" "$table"/{schema/schema-0,snapshot/snapshot-1} \
-      "$table/bucket-0/data-*.parquet" "$table/manifest/manifest-[0-9a-f]*-0" \
-      "$table/manifest/manifest-list-*-0" "$table/manifest/manifest-list-*-1" >/dev/null
+    git ls-files --error-unmatch -- "${planner[@]}" >/dev/null
+    for table in "$planning/plain.db"/{uncompressed,zstd}; do
+      git ls-files --error-unmatch -- "$table"/{schema/schema-0,snapshot/snapshot-1} \
+        "$table/bucket-0/data-*.parquet" "$table/manifest/manifest-[0-9a-f]*-0" \
+        "$table/manifest/manifest-list-*-0" "$table/manifest/manifest-list-*-1" >/dev/null
+    done
     inputs+=("$planning")
   fi
   git ls-files --error-unmatch -z -- "${inputs[@]}" | xargs -0 sha256sum > "$REPORT_DIR/fixtures.sha256"
