@@ -32,8 +32,10 @@ members. Use this standalone window for independent executions.
 The runtime outlives the window and its workers. The caller supplies one interruption predicate.
 The admission thread polls it while waiting, and the execution owner and scan-preparation
 workers can poll it concurrently. Its captures must stay valid through retirement. The predicate
-must be thread-safe, nonblocking and nonthrowing. Internal cancellation currently raises
-`duckdb::InterruptException`.
+must be thread-safe, nonblocking and nonthrowing. The scan-preparation publication gate
+and explicit coordinator user stop raise `sirius::query_interrupted`. Native `ActiveQuery`
+callers retain that type for this migrated path. Other cancellation producers still raise
+`duckdb::InterruptException`. DuckDB execution translates the Sirius type to a DuckDB interrupt.
 
 Opening creates the query's completion handler, enqueue gate, repositories and task-creator
 entry. A failed open rolls back the registrations for that

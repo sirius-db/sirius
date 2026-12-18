@@ -26,6 +26,7 @@
 #include <duckdb/transaction/transaction_context.hpp>
 
 #include <cstdlib>
+#include <new>
 
 namespace sirius::transparent {
 late_failure_trace::~late_failure_trace() noexcept
@@ -115,6 +116,15 @@ failure_cause classify_failure(std::exception_ptr error, late_failure_cause fall
     return {late_failure_cause::reader_io, e.what()};
   } catch (cucascade::io::object_changed_error const& e) {
     return {late_failure_cause::object_changed, e.what()};
+  } catch (std::bad_alloc const& e) {
+    const auto cause = fallback == late_failure_cause::oom_exhausted
+                         ? fallback
+                         : late_failure_cause::allocation_failure;
+    try {
+      return {cause, e.what()};
+    } catch (std::bad_alloc const&) {
+      return {cause, {}};
+    }
   } catch (std::exception const& e) {
     return {fallback, e.what()};
   } catch (...) {

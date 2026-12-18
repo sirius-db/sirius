@@ -289,23 +289,23 @@ Controls the disk spill tier. Data evicted from host memory is written here. Dis
 | `disk_id` | int | 0 | Identifier for the disk space. |
 | `capacity_bytes` | bytes | 1Ti | Capacity bound for reservations / in-flight conversions, not a quota on stored spill files. The filesystem must have enough free space. |
 | `downgrade_root_dirs` | string | "" | Directory path for spill files. **Must be set** to enable disk spilling. Use a fast local mount (NVMe preferred). |
-| `allow_gds` | bool | true | Whether spills may use GPUDirect Storage. When true, the space uses the shared cuFile context if `downgrade_root_dirs` is on a filesystem the cuFile driver serves through GDS, and the shared io_uring context otherwise. When false, it always uses io_uring and never opens the cuFile driver. |
+| `allow_gds` | bool | false | Allow GPUDirect Storage (GDS) for spills on eligible mounts. By default, spills use io_uring. |
 
-Raw and compressed `.hpln` spills use the DISK space's shared `cucascade::io::ioctx`.
-The default is adopted lazily on first conversion and shared process-wide through a weak
-cache. It is chosen per mount: the shared **cuFile** context when `allow_gds` is true and
-the mount's filesystem is one the cuFile driver serves through GDS (ext4/xfs on NVMe,
-GPFS, Lustre, WekaFS, BeeGFS, NFS), else the shared **io_uring** context. The check is a
-prediction: cuFile can still serve a file on such a mount in compatibility mode, which
-works but is slower than io_uring; set `allow_gds: false` to rule it out. The context
-owns its reactor teardown and its staging; see
-[DISK I/O and ownership](memory-management.md#disk-io-and-ownership).
-On a GDS host it also takes a registered GPU arena per visible GPU when it starts at the
-first spill; Sirius reserves that arena on its GPUs at startup, before the GPU memory pools
-exist, when a space allows GDS on a GDS mount (see
-[arena memory](#scan_managercufile--local-cufile-reads-iocufileconfighpp)). If the cuFile
-context cannot be built then (no room left for an arena, a driver that does not open), a
-warning is logged and the space spills through the shared io_uring context instead.
+By default, raw and compressed `.hpln` spills use the shared **io_uring** context.
+Sirius skips the GDS mount check and cuFile arena reservation for these spills.
+The DISK space adopts its [shared I/O context](memory-management.md#disk-io-and-ownership)
+on first conversion.
+
+Set `allow_gds: true` to restore automatic selection per mount. If the cuFile driver
+serves the filesystem under `downgrade_root_dirs` through GDS (ext4/xfs on NVMe,
+GPFS, Lustre, WekaFS, BeeGFS, NFS), the space selects the shared **cuFile** context.
+Other mounts keep using io_uring. Even on an eligible mount, cuFile can serve
+individual files in compatibility mode.
+
+The cuFile context needs a registered [arena per visible GPU](#scan_managercufile--local-cufile-reads-iocufileconfighpp).
+For eligible spaces with GDS enabled, Sirius tries to reserve that arena on its GPUs
+at startup, before creating the GPU memory pools. If cuFile context creation fails
+at the first spill, cuCascade logs a warning and falls back to io_uring.
 
 The existing `disk_id`, `capacity_bytes`, and `downgrade_root_dirs` keys and spill-file
 layouts are unchanged. Apart from `allow_gds`, there are no DISK-backend or per-mount
@@ -421,7 +421,7 @@ Each tier is a **YAML sequence** of space configs. Byte fields accept suffixes; 
 | `disk_id` | int | -1 | Identifier for the disk space. |
 | `mount_path` | string | "" | Spill directory. |
 | `memory_capacity` | bytes | space default | Reservation / in-flight conversion bound, not a stored-file quota. |
-| `allow_gds` | bool | true | As `sirius.memory.disk.allow_gds`: whether this space's spills may use GPUDirect Storage. |
+| `allow_gds` | bool | false | Set to `true` to allow GPUDirect Storage for spills on this disk, as with `sirius.memory.disk.allow_gds`. |
 
 These spaces use the same [lazy DISK I/O default](#disk-memory-siriusmemorydisk),
 independent of the scan contexts; the low-level YAML surface adds no I/O selection knobs.
@@ -462,7 +462,11 @@ See [Thread Pool Configuration](#thread-pool-configuration) for rounding, limits
 
 Thread pool (fixed default `num_threads: 4`). Task creation
 policy and within-branch priority are internal: Sirius currently creates tasks
-on demand and prioritizes source-side pipelines first. The former
+on demand and prioritizes source-side pipelines first. Setting the environment
+variable `SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1` before Sirius starts reverses that
+ranking, so pipelines closer to the result run first and consume what the scans
+produced before more is read; any other value keeps source-first. The reversal
+also ranks a join's probe-side scan ahead of its build-side scan. The former
 `sirius.executor.task_creator.strategy` and
 `sirius.executor.task_creator.priority_order` keys have been removed;
 configurations that still contain either key must delete it.
@@ -823,9 +827,9 @@ slots and 32 write slots of 8 MiB), `cudaMalloc`ed outside RMM, registered with 
 kept for the life of the process. Lanes take registered slots before any whose
 registration failed. Sirius reserves the arena at startup **before** the GPU memory pools
 are created, so it comes on top of `sirius.memory.gpu.usage_limit_*`; on a small GPU,
-lower the usage limit, `lanes`, `lane_bytes` or `read_slots_per_lane`. The
-[DISK tier's default context](#disk-memory-siriusmemorydisk) on a GDS host is a second
-cuFile context with cuCascade's defaults over every visible GPU. An arena belongs to
+lower the usage limit, `lanes`, `lane_bytes` or `read_slots_per_lane`. With
+[`allow_gds: true`](#disk-memory-siriusmemorydisk) on a GDS mount, the DISK tier uses
+a second cuFile context with cuCascade's defaults over every visible GPU. An arena belongs to
 the GPU, not to a context: it serves every context on the GPU that it covers (at least as
 many lanes, read slots and slot bytes, registered the same way), and their lanes share its
 slots. A context it does not cover gets an arena that covers both (logged as a warning);
@@ -1062,7 +1066,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `enable_compressed_materialization` | true | Store eligible integer and fixed-point DECIMAL values in value-preserving narrower carriers when exact pin-time bounds permit it; restore native carriers at type-sensitive boundaries. |
 | `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
 | `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition. Auto = 33% of GPU memory. |
-| `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers; must be greater than zero |
+| `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers. An INNER or LEFT hash join task produces at most the larger of this and 256 MiB of output, and leaves the rest of its probe batch to further tasks. Must be greater than zero |
 | `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition |
 | `cross_join_task_bytes` | Shared physical/effective GPU batch default described above | Target output size of each cross product task; a larger pair of input batches is split into tasks over row ranges of the left batch |
 | `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort partition boundaries. 0 waits for all the input. In a distributed plan, a sort whose rows are exchanged between workers and that is left at 0 takes one `scan_task_batch_size`; a sort that stays on worker 0 still waits for all its input |
@@ -1689,14 +1693,10 @@ When `LOAD sirius` cannot load a CUDA backend, the loader registers `gpu_executi
 
 Measured 2026-07-31 (72-core GB300, 256 GB HBM, 3 hot iterations, results
 byte-identical to defaults). Relative to the stock config the following
-deltas are worth **-13% suite hot time** (20.8 s → 18.1 s; q9 -19%):
+deltas help:
 
 ```yaml
 sirius:
-  memory:
-    host:
-      block_size: 64Mi       # default 1Mi: ~5000 copy segments per 5 GB batch
-      pool_size: 8           # keep block_size x pool_size at 512Mi per pool
   executor:
     scan_manager:
       memory_prefetcher:     # requires the memory prefetcher (PR #1181)
@@ -1706,22 +1706,14 @@ sirius:
       num_threads: 8         # default was 4 when measured; cliff at 12 (q1/q6 regress)
 ```
 
-Attribution: host `block_size` 1 Mi → 64 Mi removes per-segment submission
-overhead in batched host→GPU copies (~11 ms of every 39 ms five-GB
-conversion); sweep 16-64 Mi if small-host-allocation fragmentation is a
-concern.  Each uring reactor stages through whole host blocks under a fixed
-64 MiB budget, so at `block_size: 64Mi` it pins exactly one block per reactor
-and even a small device miss occupies that whole block for the duration of
-its I/O. On the REST backend physical GET sizing is adaptive within
+On the REST backend physical GET sizing is adaptive within
 `rest.min_segment_bytes` / `rest.max_segment_bytes`, and fragmented cache fills
 respect whole-chunk boundaries. Data GETs are bounded by a stall detector
 (`stall_speed_limit_bytes` / `stall_time_s`) rather than by a whole-transfer
 deadline, so a large transfer does not time out merely because a link is slow.
 `pipeline.num_threads` 4 → 8 helps task-parallel aggregation
 queries (q1 -16%, q12 -14%). The prefetcher block overlaps pinned-cache
-uploads with compute (see `scan_manager.memory_prefetcher` above). Numbers
-include the cuCascade all-valid null-mask conversion fix; without it,
-expect roughly half the converter-side gain.
+uploads with compute (see `scan_manager.memory_prefetcher` above).
 
 The knobs that did NOT help on this hardware, all measured full-suite:
 prefetcher `min_free_fraction` below 0.4, prefetcher threads above 3,

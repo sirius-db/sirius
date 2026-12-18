@@ -203,9 +203,14 @@ if (evt->kind == task_request_kind::device_ready) {
 
 `schedule()` pushes directly into the task queue and also publishes `task_available`. The queue push wakes a matcher waiting for work while a device is already ready; the channel event wakes it when it is waiting for a device signal.
 
-**Per-device match.** The scheduler first selects the highest-priority exact-device task and
-considers the unbound bucket only if no exact-device task is available. Priority ordering applies
-within each bucket; the two bucket heads are not compared. Retry backoff sleeps in the worker
+**Per-device match.** The scheduler visits ready GPUs in signal order. It compares the first
+pinned task for each GPU with the first unbound task. The lower priority value wins, with ties
+going to the pinned task. If an unbound task outranks pinned work on this GPU, the scheduler
+sends it to the first remaining ready GPU with no pinned work, if one exists. It then considers
+the original GPU again. This lets both tasks run concurrently without delaying higher-priority
+unbound work when only one GPU is ready.
+
+Retry backoff sleeps in the worker
 before resubmission, rather than attaching a deadline to a queued task. A device preference remains binding;
 another GPU cannot claim that task. The creator confines tasks to their query's admitted GPU set.
 There is no equal-share or round-robin guarantee.
@@ -213,7 +218,8 @@ There is no equal-share or round-robin guarantee.
 A ready-device credit is consumed only when the executor accepts dispatch. Refusing a canceled
 task leaves that worker capacity available for another query.
 
-`test/cpp/operator/test_task_scheduler_routing.cpp` covers these routing invariants with a task pinned to each available test GPU plus one preference-less task, without relying on scheduling order or timing.
+`test/cpp/operator/test_task_scheduler_routing.cpp` checks CUDA device IDs and verifies that a
+pinned task can run alongside higher-priority unbound work in either ready order.
 
 ### Migration note (Phase 14)
 
@@ -277,9 +283,10 @@ while running:
        (schedule_lookahead(first ready device) — speculatively warms up a
        not-yet-activated scan; no-op unless strategy is `lookahead`)
     3. For each ready device, select a compatible queued task:
-       a. pop the highest-priority exact-preference task
-       b. if none exists, pop the highest-priority unbound task
-    4. Dispatch; consume readiness only if the executor accepts the task
+       pop the lower-valued head of the exact-preference and unbound buckets
+       (exact preference on a tie)
+       if unbound work wins over pinned work, use a ready GPU with no pinned work if available
+    4. Dispatch and consume only the accepting executor's readiness
 ```
 
 Tasks stay in the top-level queue until a ready device can accept them, preserving visibility to
@@ -438,7 +445,7 @@ and only the first call takes effect.
 
 Retryable execution failures are modeled as a small exception hierarchy: `task_reschedule_exception` is the base, with two subclasses —
 
-- `oom_reschedule_exception` — a GPU operator ran out of memory. Carries `intermediate_data` (partial results computed so far) and `_resume_operator_index` (which operator to resume from). A GPU OOM also raises the task's retry reservation floor to at least twice its reservation and records the failure in the pipeline's memory history. A CUDA call of the compression codec or of an expression JIT sink that reports the device out of memory throws `rmm::out_of_memory` as well (`simpatico::throw_if_cuda_error`, `simpatico::throw_if_cu_error`), so the task handles it as a GPU OOM. When preparing the task's input runs out of the pinned HOST memory a cross-GPU copy stages through (`memory::host_staging_out_of_memory`, from `memory::enqueue_device_copy`), the task is rescheduled the same way, but the floor and the history are left unchanged, because a larger GPU reservation would not help.
+- `oom_reschedule_exception` — a GPU operator ran out of memory. Carries `intermediate_data` (partial results computed so far) and `_resume_operator_index` (which operator to resume from). A GPU OOM during preparation or the operator loop raises the retry reservation floor to at least twice the current reservation. A GPU OOM while restoring deferred columns at the sink leaves the floor unchanged. Both paths record the failure unless the input opts out of memory history. A CUDA call of the compression codec or of an expression JIT sink that reports the device out of memory throws `rmm::out_of_memory` as well (`simpatico::throw_if_cuda_error`, `simpatico::throw_if_cu_error`), so the task handles it as a GPU OOM. When a cross-GPU copy runs out of the pinned HOST memory it stages through (`memory::host_staging_out_of_memory`, from `memory::enqueue_device_copy`) while the task prepares its input, runs an operator or restores deferred columns, the task throws its subclass `host_staging_reschedule_exception`. It is rescheduled the same way, but the floor and the history are left unchanged, because a larger GPU reservation would not help.
 - `cuda_launch_reschedule_exception` — a transient CUDA kernel-launch failure. `gpu_pipeline_task` translates retryable `thrust::system_error` codes (`cudaErrorLaunchOutOfResources` / `cudaErrorInvalidValue`, seen from concurrent PDL launches in `cudf::hash_partition`) into this exception rather than failing the query.
 
 The GPU executor catches the **base** `task_reschedule_exception` and:
@@ -451,6 +458,8 @@ The GPU executor catches the **base** `task_reschedule_exception` and:
 6. Resubmits the new task through `task_creator::reschedule()`, so it acquires a fresh reservation
 
 The cap and backoff live in `gpu_pipeline_executor::process_task`.
+
+After step 3, on a GPU OOM only, the executor calls `operator_data::shrink_for_retry()` on the input. An input that makes its next attempt smaller is retried with the reservation floor it had before that OOM. A `host_staging_reschedule_exception` does not ask the input. See [Shrink Before Retry](memory-management.md#shrink-before-retry).
 
 ## Error Handling and Draining
 

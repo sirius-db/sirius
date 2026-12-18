@@ -78,16 +78,21 @@ std::unique_ptr<cudf::table> merged_key_rows(std::vector<cudf::table_view> const
   return cudf::merge(key_tables, key_indices, column_order, null_precedence, stream, mr);
 }
 
-std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundaries,
+std::optional<std::size_t> count_repeated_boundaries(sort_boundaries const& made,
                                                      ::cuda::stream_ref stream)
 {
+  auto const* boundaries = made.table.get();
   if (!boundaries || boundaries->num_rows() == 0) { return 0; }
   auto const view = boundaries->view();
+  // Boundaries that share one row of the table repeat its key.
+  auto const rows   = static_cast<std::size_t>(view.num_rows());
+  auto const shared = made.rows.size() > rows ? made.rows.size() - rows : std::size_t{0};
   // Diagnostic only. Retrying boundary computation would re-enter the completed collective's
   // hook, which rejects the retry and fails the query. So an error the task would retry on
   // leaves the count unavailable; any other error propagates.
   try {
-    return view.num_rows() - cudf::unique_count(view, cudf::null_equality::EQUAL, stream);
+    return shared + rows -
+           static_cast<std::size_t>(cudf::unique_count(view, cudf::null_equality::EQUAL, stream));
   } catch (rmm::out_of_memory const&) {
     return std::nullopt;
   } catch (thrust::system_error const& error) {
@@ -128,7 +133,7 @@ void drop_repeated_boundaries(sort_boundaries& made,
                               rmm::device_async_resource_ref mr)
 {
   if (!made.table || made.table->num_rows() == 0) { return; }
-  if (!made.equal_key_fractions.empty()) { return; }
+  if (!made.equal_key_fractions.empty() || !made.rows.empty()) { return; }
   std::vector<cudf::size_type> all_columns(made.table->num_columns());
   std::iota(all_columns.begin(), all_columns.end(), 0);
   try {
@@ -345,6 +350,7 @@ void sirius_physical_sort_sample::set_cross_worker_boundaries(
       "execution");
   }
   _cross_worker_boundaries = std::move(hook);
+  _layout->set_cross_worker(_cross_worker_boundaries != nullptr);
   if (_sort_sample_bytes == 0) { _sort_sample_bytes = sample_bytes; }
   if (_cross_worker_boundaries) {
     _cross_worker_boundaries->on_ready([wake = _wake] { wake->schedule(); });
@@ -449,7 +455,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
     if (input) {
       auto const& batches =
         dynamic_cast<pipelineable_operator_data const&>(*input).get_data_batches();
-      _input_batches.fetch_add(batches.size(), std::memory_order_relaxed);
+      _layout->add_input_batches(batches.size());
     }
     return input;
   }
@@ -486,7 +492,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
   // Without one it takes one batch.
   std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
   if (auto batch = p->repo->pop_next_data_batch()) {
-    _input_batches.fetch_add(1, std::memory_order_relaxed);
+    _layout->add_input_batches(1);
     input_batch.push_back(std::move(batch));
   }
   if (input_batch.empty()) { return nullptr; }
@@ -543,11 +549,12 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
       return projected >= limit ? std::numeric_limits<std::size_t>::max()
                                 : static_cast<std::size_t>(projected);
     };
-    if (summary.projected_bytes) {
+    if (summary.projection) {
       sizing.est_source            = "projected";
-      sizing.estimated_total_bytes = std::max(*summary.projected_bytes, summary.bytes);
+      sizing.estimated_total_bytes = std::max(summary.projection->bytes, summary.bytes);
     } else if (summary.rows > 0 && estimated_cardinality > 0) {
-      sizing.est_source = "planner";
+      sizing.est_source   = "planner";
+      sizing.from_planner = true;
       auto const scaled =
         std::ceil(static_cast<long double>(summary.bytes) * estimated_cardinality / summary.rows);
       auto const limit = static_cast<long double>(std::numeric_limits<std::size_t>::max());
@@ -559,6 +566,7 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
     rows_for_sizing = std::max(summary.rows, rows_for_bytes(sizing.estimated_total_bytes));
   }
 
+  sizing.estimated_total_rows = rows_for_sizing;
   auto const available_memory = space.get_available_memory(stream);
   sizing.target_range_bytes   = _max_partition_bytes_override > 0
                                   ? _max_partition_bytes_override
@@ -584,13 +592,10 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
 
 void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_stats stats)
 {
-  _num_partitions = 1;
-  _partition_boundaries.reset();
-  _equal_key_fractions.clear();
-  stats.num_ranges          = _num_partitions;
+  stats.num_ranges          = 1;
   stats.repeated_boundaries = 0;
   stats.split_equal_keys    = equal_key_fractions_enabled();
-  _range_stats              = stats;
+  _layout->set_partitions(1, nullptr, {}, stats);
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -621,21 +626,22 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
   auto made = local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
   keep_boundary_keys(made, boundary_key_count());
   // Counted before they are dropped.
-  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  stats.repeated_boundaries = count_repeated_boundaries(made, stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
-  // partition boundaries may be read on another stream as soon as the state is DONE.
+  // partition boundaries may be read on another stream as soon as the layout is ready.
   stream.sync();
-  _num_partitions        = made.num_partitions;
-  _partition_boundaries  = std::move(made.table);
-  _equal_key_fractions   = std::move(made.equal_key_fractions);
   stats.sample_key_rows  = sample_key_rows;
-  stats.num_ranges       = _num_partitions;
+  stats.num_ranges       = made.num_partitions;
   stats.split_equal_keys = equal_key_fractions_enabled();
-  stats.split_boundaries = count_split_boundaries(_equal_key_fractions);
-  _range_stats           = stats;
+  stats.split_boundaries = count_split_boundaries(made.equal_key_fractions);
 
   // sort_partition runs in the same gpu_pipeline_task immediately after execute() returns, so
-  // _partition_boundaries is visible before partition runs.
+  // the layout is ready before partition runs.
+  _layout->set_partitions(made.num_partitions,
+                          std::move(made.table),
+                          std::move(made.equal_key_fractions),
+                          stats,
+                          std::move(made.rows));
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -655,25 +661,33 @@ void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
                            .estimated_total_bytes = sizing.estimated_total_bytes,
                            .est_source            = sizing.est_source,
                            .target_range_bytes    = sizing.target_range_bytes};
-  // No key rows: this process still takes part, since the others wait for it.
-  if (key_tables.empty()) {
-    _cross_worker_boundaries->share(
-      {{}, 0, _sort_sample_bytes, 1, batch_telemetry(), equal_key_fractions_enabled()}, stream);
-    _range_stats = stats;
-    return;
+  exchange::input_estimate input;
+  exchange::input_size const estimate{sizing.estimated_total_bytes, sizing.estimated_total_rows};
+  if (sizing.from_planner || (summary.projection && summary.projection->planner_derived)) {
+    input.local   = {summary.bytes, summary.rows};
+    input.planner = estimate;
+  } else {
+    input.local = estimate;
+    if (!summary.upstream_finished) { input.observed_rows = summary.rows; }
   }
+  // Empty senders contribute zero but still need their local target to size incoming rows.
+  cross_worker_sort_boundaries::request request{.sample_keys         = {},
+                                                .sample_bytes        = summary.bytes,
+                                                .target_sample_bytes = _sort_sample_bytes,
+                                                .num_parts           = sizing.num_parts,
+                                                .telemetry           = batch_telemetry(),
+                                                .split_equal_keys   = equal_key_fractions_enabled(),
+                                                .input              = input,
+                                                .target_range_bytes = sizing.target_range_bytes,
+                                                .plan_rows          = estimated_cardinality};
   auto const merged_keys = merged_key_rows(
     key_tables, keys.column_order, keys.null_precedence, stream, space.get_default_allocator());
-  cudf::table_view const sort_keys_view = merged_keys ? merged_keys->view() : key_tables.front();
-  _cross_worker_boundaries->share({sort_keys_view,
-                                   summary.bytes,
-                                   _sort_sample_bytes,
-                                   sizing.num_parts,
-                                   batch_telemetry(),
-                                   equal_key_fractions_enabled()},
-                                  stream);
-  stats.sample_key_rows = static_cast<std::size_t>(sort_keys_view.num_rows());
-  _range_stats          = stats;
+  if (!key_tables.empty()) {
+    request.sample_keys = merged_keys ? merged_keys->view() : key_tables.front();
+  }
+  _cross_worker_boundaries->share(request, stream);
+  stats.sample_key_rows = static_cast<std::size_t>(request.sample_keys.num_rows());
+  _shared_sample_stats  = stats;
 }
 
 void sirius_physical_sort_sample::set_shared_boundaries(cucascade::memory::memory_space& space,
@@ -681,19 +695,22 @@ void sirius_physical_sort_sample::set_shared_boundaries(cucascade::memory::memor
 {
   auto made = _cross_worker_boundaries->make(stream);
   keep_boundary_keys(made, boundary_key_count());
+  auto stats = _shared_sample_stats;
   // Counted before they are dropped.
-  _range_stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  stats.repeated_boundaries = count_repeated_boundaries(made, stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
-  // partition boundaries may be read on another stream as soon as the state is DONE.
+  // partition boundaries may be read on another stream as soon as the layout is ready.
   stream.sync();
-  _num_partitions               = made.num_partitions;
-  _partition_boundaries         = std::move(made.table);
-  _equal_key_fractions          = std::move(made.equal_key_fractions);
-  _range_stats.num_ranges       = _num_partitions;
-  _range_stats.split_equal_keys = equal_key_fractions_enabled();
-  _range_stats.split_boundaries = count_split_boundaries(_equal_key_fractions);
-  // The range exchange's source holds what the other processes send until this is set, so
-  // sort_partition never cuts a batch before _partition_boundaries is visible.
+  stats.num_ranges       = made.num_partitions;
+  stats.split_equal_keys = equal_key_fractions_enabled();
+  stats.split_boundaries = count_split_boundaries(made.equal_key_fractions);
+  // The range exchange's source holds what the other processes send until the layout is ready,
+  // which is also what sort_partition checks: it never cuts a batch before that.
+  _layout->set_partitions(made.num_partitions,
+                          std::move(made.table),
+                          std::move(made.equal_key_fractions),
+                          stats,
+                          std::move(made.rows));
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -733,9 +750,10 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
       set_shared_boundaries(no_input->get_gpu_memory_space(), stream);
       auto const duration = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::high_resolution_clock::now() - start);
+      auto const* boundaries = _layout->partition_boundaries();
       SIRIUS_LOG_DEBUG("Sort sample: computed {} partitions with {} boundaries in {:.2f} ms",
-                       _num_partitions,
-                       _partition_boundaries ? _partition_boundaries->num_rows() : 0,
+                       _layout->num_partitions(),
+                       boundaries ? boundaries->num_rows() : 0,
                        duration.count() / 1000.0);
       return pass_on();
     }
@@ -785,9 +803,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
   summary.rows      = sample.input.rows;
   summary.bytes     = sample.input.bytes;
   if (!summary.upstream_finished && !port_ids.empty()) {
-    if (auto projected = pipeline::estimate_port_total_input_bytes(*this, port_ids[0])) {
-      summary.projected_bytes = projected->bytes;
-    }
+    summary.projection = pipeline::estimate_port_total_input_bytes(*this, port_ids[0]);
   }
   auto const sizing = size_ranges(summary, *space, stream);
   if (_cross_worker_boundaries) {
@@ -802,7 +818,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
     auto const duration = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::high_resolution_clock::now() - start);
     SIRIUS_LOG_DEBUG("Sort sample: shared {} key rows in {:.2f} ms",
-                     _range_stats.sample_key_rows,
+                     _shared_sample_stats.sample_key_rows,
                      duration.count() / 1000.0);
     return pass_on();
   }
@@ -810,11 +826,12 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
   _key_sample->close();
   _key_sample->clear();
 
-  auto end      = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+  auto end               = std::chrono::high_resolution_clock::now();
+  auto duration          = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+  auto const* boundaries = _layout->partition_boundaries();
   SIRIUS_LOG_DEBUG("Sort sample: computed {} partitions with {} boundaries in {:.2f} ms",
-                   _num_partitions,
-                   _partition_boundaries ? _partition_boundaries->num_rows() : 0,
+                   _layout->num_partitions(),
+                   boundaries ? boundaries->num_rows() : 0,
                    duration.count() / 1000.0);
 
   return pass_on();

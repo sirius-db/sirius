@@ -372,11 +372,7 @@ class GpuExecutionFixture {
   /// and rows, ignoring row order.
   void require_matches_cpu(const std::string& query, duckdb::QueryResult& gpu_result)
   {
-    run_ok("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    run_ok("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    REQUIRE_FALSE(cpu_result->HasError());
+    auto cpu_result = run_cpu_query(*con, query);
 
     REQUIRE(gpu_result.GetTypes() == cpu_result->GetTypes());
     REQUIRE(gpu_result.RowCount() == cpu_result->RowCount());
@@ -406,12 +402,7 @@ class GpuExecutionFixture {
     CHECK(after_gpu_stats.read_view_mismatches == before_gpu_stats.read_view_mismatches);
     sirius::test::require_execution_path(before_gpu_stats, after_gpu_stats, execution_path::gpu);
 
-    // Run on CPU.
-    con->Query("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    con->Query("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    REQUIRE_FALSE(cpu_result->HasError());
+    auto cpu_result = run_cpu_query(*con, query);
 
     REQUIRE(gpu_result->GetTypes() == cpu_result->GetTypes());
     REQUIRE(gpu_result->ColumnCount() == cpu_result->ColumnCount());

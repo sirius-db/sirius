@@ -335,6 +335,79 @@ TEST_CASE("multi_index gpu_index{-1} routes tasks with no preferred device",
   REQUIRE(q.device_bucket_sizes().empty());
 }
 
+TEST_CASE("multi_index try_pop_for_device orders this device and no preference by priority",
+          "[multi_index_priority_queue]")
+{
+  multi_index_priority_queue<payload> q(by_keys());
+  q.push(task(20, keys_of(3, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/0)));
+  q.push(task(21, keys_of(1)));  // no preferred device
+  q.push(task(24, keys_of(5)));  // Arrives first, but the pinned task wins the tie.
+  q.push(task(22, keys_of(5, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/0)));
+  q.push(task(23, keys_of(0, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/1)));
+
+  REQUIRE(q.try_pop_for_device(0).value()->id == 21);
+  REQUIRE(q.try_pop_for_device(0).value()->id == 20);
+  REQUIRE(q.try_pop_for_device(0).value()->id == 22);
+  REQUIRE(q.try_pop_for_device(0).value()->id == 24);
+  // Another device's task is never taken.
+  REQUIRE_FALSE(q.try_pop_for_device(0).has_value());
+  REQUIRE(q.try_pop_for_device(1).value()->id == 23);
+  REQUIRE(q.empty());
+}
+
+TEST_CASE("multi_index leaves the pinned GPU free in either ready order",
+          "[multi_index_priority_queue]")
+{
+  for (int first : {0, 1}) {
+    CAPTURE(first);
+    multi_index_priority_queue<payload> q(by_keys());
+    q.push(task(1, keys_of(1)));
+    q.push(task(2, keys_of(2, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/0)));
+
+    const int ready[] = {first, 1 - first};
+    auto match        = q.try_pop_for_ready_devices(ready);
+    REQUIRE(match.task);
+    CHECK(match.task->id == 1);
+    CHECK(ready[match.ready_index] == 1);
+    REQUIRE(q.try_pop_for_device(0).value()->id == 2);
+    CHECK(q.empty());
+  }
+}
+
+TEST_CASE("multi_index can send newly arrived work to a previously skipped ready GPU",
+          "[multi_index_priority_queue]")
+{
+  multi_index_priority_queue<payload> q(by_keys());
+  const int ready[] = {0, 1};
+  q.push(task(2, keys_of(2, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/1)));
+  REQUIRE_FALSE(q.try_pop_for_ready_devices(ready, 0).task);
+
+  // GPU 0 is still ready when unbound work arrives before GPU 1's turn.
+  q.push(task(1, keys_of(1)));
+  auto match = q.try_pop_for_ready_devices(ready, 1);
+  REQUIRE(match.task);
+  CHECK(match.task->id == 1);
+  CHECK(match.ready_index == 0);
+  REQUIRE(q.try_pop_for_device(1).value()->id == 2);
+}
+
+TEST_CASE("multi_index keeps ready order when all ready GPUs have pinned work",
+          "[multi_index_priority_queue]")
+{
+  multi_index_priority_queue<payload> q(by_keys());
+  q.push(task(1, keys_of(1)));
+  q.push(task(2, keys_of(2, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/0)));
+  q.push(task(3, keys_of(3, SiriusPhysicalOperatorType::FILTER, 0, /*device=*/1)));
+
+  const int ready[] = {1, 0};
+  auto match        = q.try_pop_for_ready_devices(ready);
+  REQUIRE(match.task);
+  CHECK(match.task->id == 1);
+  CHECK(ready[match.ready_index] == 1);
+  REQUIRE(q.try_pop_for_device(0).value()->id == 2);
+  REQUIRE(q.try_pop_for_device(1).value()->id == 3);
+}
+
 TEST_CASE("multi_index device index stays consistent across other-index pops",
           "[multi_index_priority_queue]")
 {

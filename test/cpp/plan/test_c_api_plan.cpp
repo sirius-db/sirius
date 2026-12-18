@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -576,6 +577,7 @@ TEST_CASE("C construction bounds depth and describes shared expressions linearly
   for (size_t i = 1; i < 256; ++i) {
     predicate = compare(predicate.get(), predicate.get());
   }
+  CHECK(predicate->expanded_nodes == std::numeric_limits<size_t>::max());
   auto result = plan(filter(source.get(), predicate.get()).get());
   CHECK(std::string(sirius_plan_describe(result.get())).size() < 20000);
   sirius_expression* overflow = nullptr;

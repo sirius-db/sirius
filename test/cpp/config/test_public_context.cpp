@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
+#include "utils/log_test_utils.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -15,13 +16,17 @@
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -273,3 +278,235 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
   CHECK(unsupported.error().message.find("private") == std::string::npos);
   CHECK((*context)->prepare(missing, local));
 }
+
+TEST_CASE("public prepare bounds expanded filter expressions",
+          "[public_context][isolated_context][prepare]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  const sirius::Field fields[] = {{"keep", sirius::DataType::boolean, false}};
+  auto schema                  = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet("unused.parquet", *schema);
+  REQUIRE(scan);
+  auto literal = sirius::Expression::literal_boolean(true);
+  REQUIRE(literal);
+
+  // A full binary expression with n leaves expands to 2n - 1 nodes.
+  auto expression = [&](auto&& self, size_t leaves) -> sirius::Expression {
+    if (leaves == 1) return *literal;
+    auto half = self(self, leaves / 2);
+    auto pair = half.compare(sirius::Comparison::equal, half);
+    REQUIRE(pair);
+    if (leaves % 2 == 0) return *pair;
+    auto with_leaf = pair->compare(sirius::Comparison::equal, *literal);
+    REQUIRE(with_leaf);
+    return *with_leaf;
+  };
+
+  const auto leaves = GENERATE(50'000u, 50'001u);
+  auto filter       = scan->filter(expression(expression, leaves));
+  REQUIRE(filter);
+  auto plan = sirius::Plan::from_root(*filter);
+  REQUIRE(plan);
+  auto description = plan->describe();
+  REQUIRE(description);
+  CHECK(description->size() < 10'000);
+
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  if (leaves == 50'000) {
+    INFO((prepared ? "" : prepared.error().message));
+    CHECK(prepared);
+  } else {
+    REQUIRE_FALSE(prepared);
+    CHECK(prepared.error().code == sirius::ErrorCode::unsupported);
+    CHECK(prepared.error().message.find("100000") != std::string::npos);
+  }
+}
+
+TEST_CASE("public start and wait reject missing handles", "[public_context][start]")
+{
+  sirius_prepared_plan* prepared = nullptr;
+  sirius_execution* execution    = nullptr;
+  auto* reader                   = reinterpret_cast<sirius_batch_reader*>(&prepared);
+  sirius_error* error            = nullptr;
+  CHECK(sirius_prepared_plan_start(&prepared, &execution, &reader, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(execution == nullptr);
+  CHECK(reader == nullptr);
+  CHECK(error != nullptr);
+  sirius_error_destroy(error);
+
+  sirius_execution_report report{1, 1};
+  CHECK(sirius_execution_wait(&execution, &report, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(report.rows == 0);
+  CHECK(report.batches == 0);
+  sirius_execution_destroy(nullptr);
+}
+
+TEST_CASE("public start executes a prepared Parquet scan and filters",
+          "[public_context][isolated_context][start]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
+  REQUIRE(std::filesystem::is_regular_file(fixture));
+  sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
+  auto schema            = sirius::Schema::create(fields);
+  REQUIRE(schema);
+
+  auto prepare = [&](const std::filesystem::path& path, bool filter_rows) {
+    auto scan = sirius::PlanNode::scan_parquet(path.native(), *schema);
+    REQUIRE(scan);
+    if (filter_rows) {
+      auto count = scan->column(0);
+      auto one   = sirius::Expression::literal_int64(1);
+      REQUIRE(count);
+      REQUIRE(one);
+      // Preserve operand order for a non-commutative comparison.
+      auto predicate = one->compare(sirius::Comparison::less, *count);
+      REQUIRE(predicate);
+      auto filter = scan->filter(*predicate);
+      REQUIRE(filter);
+      auto nested_count = filter->column(0);
+      auto three        = sirius::Expression::literal_int64(3);
+      REQUIRE(nested_count);
+      REQUIRE(three);
+      auto nested_predicate = nested_count->compare(sirius::Comparison::less, *three);
+      REQUIRE(nested_predicate);
+      auto nested = filter->filter(*nested_predicate);
+      REQUIRE(nested);
+      scan = std::move(nested);
+    }
+    auto plan = sirius::Plan::from_root(*scan);
+    REQUIRE(plan);
+    auto prepared = plan->prepare(**context, sirius::Bindings::local());
+    REQUIRE(prepared);
+    return std::move(*prepared);
+  };
+
+  SECTION("wait returns the rows that survived both filters after the context is released")
+  {
+    auto prepared = prepare(fixture, true);
+    context->reset();
+    auto started = std::move(prepared).start();
+    INFO((started ? "" : started.error().message));
+    REQUIRE(started);
+    CHECK(started->outputs.empty());
+
+    auto report = std::move(started->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 1);
+    CHECK(report->batches > 0);
+    auto reused = std::move(started->execution).wait();
+    REQUIRE_FALSE(reused);
+    CHECK(reused.error().code == sirius::ErrorCode::invalid_argument);
+  }
+
+  SECTION("missing source fails during wait and a new execution can still run")
+  {
+    auto missing   = prepare(fixture.parent_path() / "missing.parquet", false);
+    auto execution = std::move(missing).start();
+    REQUIRE(execution);
+    auto result = std::move(execution->execution).wait();
+    REQUIRE_FALSE(result);
+    INFO(result.error().message);
+    CHECK(result.error().code == sirius::ErrorCode::source_mismatch);
+
+    auto scan    = prepare(fixture, false);
+    auto started = std::move(scan).start();
+    REQUIRE(started);
+    auto report = std::move(started->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 3);
+  }
+
+  SECTION("starting reads a relative source from the directory where it was prepared")
+  {
+    struct restore_directory {
+      std::filesystem::path path = std::filesystem::current_path();
+      ~restore_directory()
+      {
+        std::error_code error;
+        std::filesystem::current_path(path, error);
+      }
+    } original;
+    std::filesystem::current_path(fixture.parent_path());
+    auto prepared = prepare(fixture.filename(), false);
+    std::filesystem::current_path(fixture.parent_path().parent_path());
+
+    auto started = std::move(prepared).start();
+    REQUIRE(started);
+    auto report = std::move(started->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 3);
+  }
+
+  SECTION("dropping a transferred execution releases its engine")
+  {
+    auto prepared = prepare(fixture, false);
+    auto started  = std::move(prepared).start();
+    REQUIRE(started);
+    context->reset();
+    std::thread([execution = std::move(started->execution)] {}).join();
+    CHECK(sirius::Context::create(*config));
+  }
+}
+
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_INFO
+TEST_CASE("local execution honors the per-query GPU cap at admission",
+          "[isolated_context][start][multi_gpu]")
+{
+  int devices = 0;
+  REQUIRE(cudaGetDeviceCount(&devices) == cudaSuccess);
+  if (devices < 2) SKIP("requires two GPUs");
+
+  const auto cap = GENERATE(0, 1);
+  CAPTURE(cap);
+  YAML::Node root;
+  root["sirius"]["topology"]["num_gpus"]                       = 2;
+  root["sirius"]["topology"]["gpus_per_query"]                 = cap;
+  root["sirius"]["operator_params"]["admission_bytes_per_gpu"] = 0;
+  auto context = sirius::Context::create(from_yaml(root));
+  REQUIRE(context);
+
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
+  sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
+  auto schema            = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  REQUIRE(scan);
+  auto plan = sirius::Plan::from_root(*scan);
+  REQUIRE(plan);
+
+  sirius::test::scoped_recording_log_sink logs("info");
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  REQUIRE(prepared);
+  auto allocation = [](const auto& record) {
+    return record.message.starts_with("[gpu_alloc] query allocated ");
+  };
+  CHECK(std::ranges::none_of(logs.records(), allocation));
+  auto started = std::move(*prepared).start();
+  REQUIRE(started);
+  auto report = std::move(started->execution).wait();
+  REQUIRE(report);
+  CHECK(report->rows == 3);
+
+  const auto records = logs.records();
+  REQUIRE(std::ranges::count_if(records, allocation) == 1);
+  const auto& message = std::ranges::find_if(records, allocation)->message;
+  CHECK(message.starts_with(cap == 1 ? "[gpu_alloc] query allocated 1 GPU(s)"
+                                     : "[gpu_alloc] query allocated 2 GPU(s)"));
+}
+#endif

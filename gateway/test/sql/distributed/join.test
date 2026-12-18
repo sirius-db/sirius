@@ -69,6 +69,63 @@ query III rowsort dim
 SELECT region, count(*), sum(v) FROM fact JOIN dim USING (d) GROUP BY region;
 ----
 
+# The same read with the coordinator off: each worker plans alone and the workers compare their
+# plans. The answer is the same.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query III rowsort dim
+FROM sirius_gateway_run('SELECT region, count(*), sum(v) FROM fact JOIN dim USING (d) GROUP BY region');
+----
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
+# A read that does not bind fails with a worker's own error in both modes. With the coordinator
+# on it is worker 0's, from the describe, and it does not name the coordinator's switch: each
+# worker's own plan fails alike.
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM fact');
+----
+no_such_column
+
+query I
+SELECT error LIKE 'worker 0: %no_such_column%' AND error NOT LIKE '%sirius_gateway_coordinator%' FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM fact';
+----
+true
+
+statement ok
+SET sirius_gateway_coordinator = false;
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM fact');
+----
+no_such_column
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+# A read that loses a worker runs again on restarted workers, with worker 0's plan, and its
+# answer is DuckDB's. The test hook kills worker 1 when the next statement is about to go to the
+# workers.
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+query III rowsort dim
+FROM sirius_gateway_run('SELECT region, count(*), sum(v) FROM fact JOIN dim USING (d) GROUP BY region');
+----
+
+query TIT
+SELECT phase, attempts, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	2	true
+
 # Both sides are fact: the workers exchange both by the join key.
 query II nosort self
 FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v) FROM fact a JOIN fact b ON a.k = b.k');
@@ -86,6 +143,33 @@ FROM sirius_gateway_run('SELECT name, count(*) FROM fact JOIN dim USING (d) WHER
 query II rowsort region
 SELECT name, count(*) FROM fact JOIN dim USING (d) WHERE region = 3 AND name LIKE 'name_1%' GROUP BY name;
 ----
+
+# A full outer join is never broadcast: both sides are exchanged by the join key.
+query II nosort outer
+FROM sirius_gateway_run('SELECT count(*), sum(coalesce(a.v, 0) + coalesce(b.v, 0)) FROM (SELECT k, v FROM fact WHERE k < 150000) a FULL OUTER JOIN (SELECT k, v FROM fact WHERE k >= 50000) b ON a.k = b.k');
+----
+
+query II nosort outer
+SELECT count(*), sum(coalesce(a.v, 0) + coalesce(b.v, 0)) FROM (SELECT k, v FROM fact WHERE k < 150000) a FULL OUTER JOIN (SELECT k, v FROM fact WHERE k >= 50000) b ON a.k = b.k;
+----
+
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
+# A worker follows the description it is given and decides nothing: given worker 0's description
+# of another join of the same tables, every worker refuses to build it into its plan.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT description FROM sirius_worker_describe(''SELECT count(*), sum(a.v + b.v) FROM fact a JOIN fact b ON a.k = b.k'')';
+
+statement error
+FROM sirius_gateway_run('SELECT a.g, count(*) FROM fact a JOIN fact b ON a.k = b.k GROUP BY a.g');
+----
+the plan's description was made for another plan than this worker's
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
 
 # The queries ran as distributed plans: worker 0 joined the exchange.
 query I

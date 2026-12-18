@@ -54,7 +54,8 @@ namespace sirius::memory {
  * @endcode
  *
  * Freeing under `uncharged` is right for memory allocated either way, as long as the task that
- * allocated it has ended. Every scope must be destroyed on the thread that created it.
+ * allocated it has ended. `try_charge_exact` is the lease for memory of a known size. Every scope
+ * must be destroyed on the thread that created it.
  */
 class held_gpu_memory {
  public:
@@ -89,6 +90,31 @@ class held_gpu_memory {
       std::move(lease),
       std::make_unique<cucascade::memory::ignore_reservation_limit_policy>(),
       std::make_unique<defragmenter_oom_policy>());
+  }
+
+  /**
+   * @brief Charges allocations on @p stream to a lease of exactly @p bytes until the scope ends
+   *
+   * For memory whose size is known before it is allocated and that the caller can do without,
+   * such as a dynamic filter's Bloom arrays. It differs from `try_charge` in two ways: an
+   * allocation that would take the scope past @p bytes throws `rmm::out_of_memory`, and a failed
+   * allocation is not retried after defragmenting. Size the lease as the sum of the allocator's
+   * aligned charge for each allocation.
+   *
+   * @throw std::logic_error if @p space has no GPU reservation-aware allocator
+   * @return The scope, or `std::nullopt` when @p bytes is zero or @p space cannot reserve them
+   */
+  [[nodiscard]] static std::optional<scope> try_charge_exact(cucascade::memory::memory_space& space,
+                                                             std::size_t bytes,
+                                                             ::cuda::stream_ref stream)
+  {
+    if (bytes == 0) { return std::nullopt; }
+    auto lease = space.make_reservation_or_null(bytes);
+    if (!lease) { return std::nullopt; }
+    return adaptor_of(space).override_reservation(
+      stream,
+      std::move(lease),
+      std::make_unique<cucascade::memory::fail_reservation_limit_policy>());
   }
 
   /**

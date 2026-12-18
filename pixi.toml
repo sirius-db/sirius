@@ -153,7 +153,7 @@ depends-on = ["test-gateway", "test-scripts"]
 description = "Run the SQL tests of distributed execution on two GPU workers; needs build-distributed and one GPU."
 cmd = """
 bash -c '. "$PIXI_PROJECT_ROOT/scripts/launcher_env.sh";
-export SIRIUS_TEST_GPU=1 SIRIUS_CONFIG_FILE="${SIRIUS_CONFIG_FILE:-$PIXI_PROJECT_ROOT/test/cpp/integration/integration.yaml}";
+export SIRIUS_TEST_GPU=1 SIRIUS_ENABLE_TEST_OPTIONS=1 SIRIUS_CONFIG_FILE="${SIRIUS_CONFIG_FILE:-$PIXI_PROJECT_ROOT/test/cpp/integration/integration.yaml}";
 cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/sql/distributed/*"'
 """
 

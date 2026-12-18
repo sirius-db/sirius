@@ -1596,6 +1596,84 @@ TEST_CASE("complete CONCAT uses normal cross-device input preparation",
         std::vector<int32_t>{4, 2, 8, 1});
 }
 
+TEST_CASE("distributed kept joins check the worker's measured share before folding it",
+          "[physical_partition][semi_build_left]")
+{
+  auto const type     = GENERATE(duckdb::JoinType::RIGHT_SEMI, duckdb::JoinType::RIGHT_ANTI);
+  auto const scenario = GENERATE(as<std::string>{}, "fits", "hot key", "row overflow");
+  CAPTURE(type, scenario);
+  auto* space  = get_shared_mem_space();
+  auto fixture = create_test_hash_join(type, {duckdb::LogicalType::INTEGER});
+  auto& join   = *fixture.hash_join;
+  join.set_active_gpu_ids({space->get_device_id()});
+  join.set_kept_build_streaming(true);
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition build(
+    types, 4, sirius::test::operator_utils::hash_partition_spec(join, true));
+  sirius_physical_partition probe(
+    types, 9, sirius::test::operator_utils::hash_partition_spec(join, false));
+  sirius_physical_concat build_concat(types, 4, true);
+  sirius_physical_concat probe_concat(types, 9, false);
+  build.add_next_port_after_sink({&build_concat, "input"});
+  probe.add_next_port_after_sink({&probe_concat, "input"});
+  size_t id = 100;
+  number_operator_tree(build, id);
+  number_operator_tree(probe, id);
+  auto producer = create_unfinished_source_pipeline();
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  auto attach = [](sirius_physical_operator& op,
+                   cucascade::shared_data_repository& repo,
+                   std::shared_ptr<mock_gpu_pipeline> source) {
+    auto port          = std::make_unique<sirius_physical_operator::port>();
+    port->type         = source ? MemoryBarrierType::PARTIAL : MemoryBarrierType::FULL;
+    port->repo         = &repo;
+    port->src_pipeline = std::move(source);
+    op.add_port("default", std::move(port));
+  };
+  attach(build, build_repo, nullptr);
+  attach(probe, probe_repo, producer.pipeline);
+  if (scenario == "row overflow") {
+    // Same key across batches. A larger hash partition count cannot split those rows.
+    join.max_build_probe_resident_bytes = std::numeric_limits<uint64_t>::max();
+    build_repo.add_data_batch(make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max()),
+                              0);
+    build_repo.add_data_batch(make_host_metadata_batch(1), 0);
+  } else {
+    // All four equal keys reached this worker. Half the bytes would fit either budget.
+    auto batch =
+      make_numeric_batch<int32_t>(*space, std::vector<int32_t>(4, 1), cudf::type_id::INT32);
+    auto const bytes = batch->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+    join.max_build_probe_resident_bytes = bytes + (scenario == "fits" ? 1 : 0);
+    build_repo.add_data_batch(std::move(batch), 0);
+  }
+  bind_partition_inputs(join, build, probe, &build_concat, false, &probe_concat);
+  bool const fits = scenario == "fits";
+  // Build completion may be the last scheduling request. A READY hint followed by a
+  // null claim would strand the probe producer, so check the very first hint.
+  auto hint = build.get_next_task_hint();
+  REQUIRE(hint);
+  if (!fits) {
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    REQUIRE(hint->producer == producer.upstream_producer.get());
+    auto const batches = build_repo.total_size();
+    REQUIRE(build.get_next_task_input_data() == nullptr);
+    REQUIRE(build_repo.total_size() == batches);
+    probe_repo.add_data_batch(make_int32_batch(*space, 9), 0);
+    producer.pipeline->set_finished(true);
+    hint = probe.get_next_task_hint();
+    REQUIRE(hint);
+  }
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+  REQUIRE(hint->producer == &build);
+  REQUIRE(build.get_next_task_input_data() != nullptr);
+  CHECK(join.kept_build_streaming() == fits);
+  CHECK(join.is_build_probe_mode() == fits);
+  CHECK(build_concat.concat_all() == fits);
+  CHECK(probe_concat.concat_all() == !fits);
+}
+
 TEST_CASE("complete CONCAT checks known row counts before claiming or transferring input",
           "[physical_concat]")
 {

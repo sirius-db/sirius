@@ -21,6 +21,7 @@
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "cuda/gpu_completion.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "data/spill_io_stats.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -43,6 +44,9 @@
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
+#include "op/discard_copy_function.hpp"
+#include "planner/distributed_plan.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
@@ -333,7 +337,16 @@ void SiriusContext::QueryBegin(ClientContext& context)
   }
   if (conn_state) { query_ordinal = conn_state->next_query_ordinal(); }
 
-  // QueryBegin holds no lock and mutates no shared state: slot ownership is
+  // The statement holds the number that a gateway gave its connection, for sirius_worker_cancel:
+  // read here, on the connection's own thread.
+  auto const number = conn_state && conn_state->operator_overrides
+                        ? conn_state->operator_overrides->distributed_query_id
+                        : 0;
+  if (number != 0 || distributed()) {
+    distributed_session_for_use().begin_statement(context.GetConnectionId(), number);
+  }
+
+  // Beyond that, QueryBegin holds no lock and mutates no shared state: slot ownership is
   // scope-bound (StandaloneQueryScope/SlotGuard) and the begin mutations run
   // inside the execution window. Everything below is observation only and
   // best-effort; a logging or allocation failure must not fail the query it
@@ -390,11 +403,34 @@ void SiriusContext::QueryEnd()
 void SiriusContext::QueryEnd(ClientContext& context)
 {
   if (is_internal_query_active(context)) { return; }
+  if (auto* session = distributed()) {
+    // A SET that was cancelled spends its number, as a describe does: no statement follows, and
+    // a cancel that comes late must not reach the connection's next SET.
+    auto const connection = context.GetConnectionId();
+    session->end_statement(connection,
+                           /*spent=*/!session->is_setting(connection) || context.IsInterrupted());
+  }
   QueryEnd();
 }
 
 void SiriusContext::QueryEnd(ClientContext& context, optional_ptr<ErrorData> error)
 {
+  // A statement that fails while it holds a gateway's number fails that query on every worker.
+  // It may have failed before its query was numbered here (a bind error on this worker only),
+  // and a peer would wait for this worker in the all-gather of descriptions. Before the
+  // statement ends, while it holds the number; a no-op for a query that already ended.
+  if (error && error->HasError() && !is_internal_query_active(context)) {
+    try {
+      auto* session    = distributed();
+      auto const query = session ? session->held(context.GetConnectionId()) : std::nullopt;
+      if (auto const service = query ? session->service() : nullptr) {
+        service->abort(*query, error->RawMessage());
+        // The query may have no window here to retire it, as when its plan was refused.
+        service->forget(*query);
+      }
+    } catch (...) {  // best effort: the statement ends anyway
+    }
+  }
   QueryEnd(context);
 }
 
@@ -522,16 +558,6 @@ unique_ptr<QueryResult> SiriusContext::internal_connection::Submit(const string&
   return impl_->connection.Submit(impl_->parse(sql));
 }
 
-void SiriusContext::internal_connection::read_catalog(
-  const std::function<void(ClientContext&)>& read)
-{
-  auto& context = *impl_->connection.context;
-  if (!context.transaction.HasActiveTransaction() || !MetaTransaction::Get(context).IsReadOnly()) {
-    throw InvalidInputException("Sirius internal connection lost its read-only transaction");
-  }
-  context.RunFunctionInTransaction([&] { read(context); });
-}
-
 SiriusContext::internal_connection SiriusContext::open_internal_connection(ClientContext& outer)
 {
   bool read_only = true;
@@ -635,10 +661,7 @@ std::size_t SiriusContext::run_mandatory_cleanup(sirius::query_id_t query_id,
   // Finish physical retirement, then retain checkpoint keys if a reader failed to close.
   if (completion) completion->throw_if_preparation_cleanup_failed();
   auto const keys_released = release_query_state(query_id, inject_failure);
-  try {
-    log_pool_stats(end_tag);
-  } catch (...) {
-  }
+  sirius::log::log_noexcept([&] { log_pool_stats(end_tag); });
   return keys_released;
 }
 
@@ -855,6 +878,19 @@ struct SiriusContext::WindowRegistration {
     });
   }
 
+  void log_end(const char* outcome, bool opened = true) const noexcept
+  {
+    // Take once after cleanup (including any best-effort drain), even if INFO is disabled.
+    // A failed admission that never opened a window must leave other windows' traffic alone.
+    if (opened) {
+      auto const spill_io = sirius::spill::io_stats::get().take();
+      if (spill_io != sirius::spill::io_totals{}) {
+        sirius::log::log_noexcept([&] { SIRIUS_LOG_INFO("[spill_io] {} {}", end_tag, spill_io); });
+      }
+    }
+    log_event("end", outcome);
+  }
+
   void format_tag(char (&tag)[192], const char* event) const noexcept
   {
     std::snprintf(tag,
@@ -923,7 +959,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
           session->fail_window_begin(sirius::value_of(window.id), failure);
       }
       if (gate_open) window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
-      window.log_event("end", outcome);
+      window.log_end(outcome, gate_open);
     }
   } opening{
     std::make_unique<WindowRegistration>(runtime_, std::move(permit), std::move(interrupted_)),
@@ -1036,6 +1072,16 @@ SiriusContext::StandaloneQueryScope::injections() const
   return registration().completion->injections;
 }
 
+SiriusContext::RetiredQuery SiriusContext::StandaloneQueryScope::finish() &&
+{
+  try {
+    return std::move(static_cast<ActiveQuery&>(*this)).finish();
+  } catch (sirius::query_interrupted const&) {
+    // Cleanup can rethrow the original cancellation after a later reader close failure.
+    throw InterruptException();
+  }
+}
+
 SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
 {
   auto& window = registration();
@@ -1048,10 +1094,10 @@ SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
   } catch (...) {
     window.runtime.mark_runtime_unavailable();
     window.runtime.drop_query_runtime_state_best_effort(window.id);
-    window.log_event("end", "cleanup_failed");
+    window.log_end("cleanup_failed");
     throw;
   }
-  window.log_event("end", "ok");
+  window.log_end("ok");
   return RetiredQuery(
     keys,
     window.completion->has_error() ? std::optional(window.completion->failure()) : std::nullopt);
@@ -1062,7 +1108,7 @@ SiriusContext::ActiveQuery::~ActiveQuery() noexcept
   if (registration_) {
     auto& window = *registration_;
     window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
-    window.log_event("end", "unwind");
+    window.log_end("unwind");
   }
 }
 
@@ -1573,6 +1619,113 @@ void SiriusContext::set_exchange_service_for_testing(
   std::shared_ptr<sirius::exchange::exchange_service> service)
 {
   distributed_session_for_use().set_service_for_testing(std::move(service));
+}
+
+namespace {
+
+// A statement is described as its run plans it, which is with GPU execution on: both optimizer
+// hooks and the S3 file system read the setting. The caller of sirius_worker_describe has it off,
+// to keep its own statement with DuckDB. The connection has its own setting back when this goes
+// out of scope.
+class scoped_gpu_execution {
+ public:
+  explicit scoped_gpu_execution(ClientContext& context) : context_(context)
+  {
+    auto& db_config = DBConfig::GetConfig(context);
+    optional_ptr<ConfigurationOption const> option;
+    index_   = db_config.TryGetSettingIndex("gpu_execution", option).GetIndex();
+    was_set_ = context.config.user_settings.IsSet(index_);
+    if (was_set_) {
+      context.config.user_settings.TryGetSetting(db_config.user_settings, index_, previous_);
+    }
+    context.config.user_settings.SetUserSetting(index_, Value::BOOLEAN(true));
+  }
+  ~scoped_gpu_execution()
+  {
+    if (was_set_) {
+      context_.config.user_settings.SetUserSetting(index_, previous_);
+    } else {
+      context_.config.user_settings.ClearSetting(index_);
+    }
+  }
+  scoped_gpu_execution(scoped_gpu_execution const&)            = delete;
+  scoped_gpu_execution& operator=(scoped_gpu_execution const&) = delete;
+
+ private:
+  ClientContext& context_;
+  idx_t index_ = 0;
+  Value previous_;
+  bool was_set_ = false;
+};
+
+}  // namespace
+
+std::string SiriusContext::describe_distributed_plan(ClientContext& context, std::string const& sql)
+{
+  if (!query_operator_options(context)->distributed()) {
+    throw InvalidInputException(
+      "sirius_worker_describe: this connection runs no distributed queries; "
+      "sirius_exchange_peers is not set on it");
+  }
+  auto const conn_state = get_sirius_connection_state(context);
+  scoped_gpu_execution const gpu_execution{context};
+  std::optional<SiriusConnectionState::nested_planning> nested;
+  if (conn_state) { nested.emplace(*conn_state); }
+  auto const plan_statement = [&] {
+    Parser parser(context);
+    parser.ParseQuery(sql);
+    if (parser.statements.size() != 1) {
+      throw InvalidInputException(
+        "sirius_worker_describe takes one statement, and this text holds %d",
+        parser.statements.size());
+    }
+    Planner planner(context);
+    planner.CreatePlan(std::move(parser.statements[0]));
+    // DuckDB plans a statement with a parameter that has no value only once the value is given.
+    if (!planner.plan) {
+      throw InvalidInputException(
+        "sirius_worker_describe: the statement has a parameter without a value");
+    }
+    Optimizer optimizer(*planner.binder, context);
+    return optimizer.Optimize(std::move(planner.plan));
+  };
+  // As OnFinalizePrepare gets the plan of a statement that runs: the one the optimizer hook
+  // captured while DuckDB planned the statement, else the statement planned again from its text.
+  unique_ptr<LogicalOperator> logical_plan;
+  std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
+  if (conn_state) {
+    plan_statement();
+    // No distributed plan to describe: the statement stays with DuckDB when it runs, too
+    // (should_use_duckdb decides both). The empty description says so: encode() never returns
+    // one.
+    if (conn_state->attempt_declined()) { return {}; }
+    logical_plan = conn_state->take_captured_plan_if_current();
+    if (logical_plan) {
+      cte_reader_proofs = conn_state->take_captured_cte_reader_proofs_if_current();
+    }
+  }
+  if (!logical_plan) {
+    InternalQueryGuard guard(context);  // suppress recursive optimizer hooks
+    logical_plan = plan_statement();
+  }
+  // The run lowers a copy of the plan, where the plan can be copied.
+  unique_ptr<LogicalOperator> copy;
+  try {
+    copy = sirius::transparent::copy_logical_plan(*logical_plan, context);
+  } catch (NotImplementedException&) {
+  }
+  SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
+  auto planner = conn_state
+                   ? std::make_unique<sirius::planner::sirius_physical_plan_generator>(
+                       context,
+                       sirius::planner::scan_contract_provenance{std::nullopt,
+                                                                 conn_state->planning_generation()})
+                   : std::make_unique<sirius::planner::sirius_physical_plan_generator>(context);
+  sirius::planner::plan_description description;
+  planner->cte_reader_proofs = std::move(cte_reader_proofs);
+  planner->describe_into     = &description;
+  planner->create_plan(copy ? std::move(copy) : std::move(logical_plan));
+  return sirius::planner::encode(description);
 }
 
 void SiriusContext::adopt_distributed_query(ClientContext& context, uint64_t query)
@@ -2179,6 +2332,7 @@ namespace {
 // COPY FROM (including IMPORT DATABASE), CSV and single-file exports are
 // DuckDB-only operations, not failed GPU attempts. Keep this eligibility gate
 // separate from the option/schema validation of a GPU multipart Parquet COPY.
+// The discard format writes nothing: the planner ends its query in a discard sink.
 bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
 {
   if (!prepared.physical_plan) return false;
@@ -2187,6 +2341,7 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
     root = &root->Cast<PhysicalExecute>().plan;
   if (root->type != PhysicalOperatorType::COPY_TO_FILE) return false;
   auto const& copy = root->Cast<PhysicalCopyToFile>();
+  if (copy.function.name == sirius::op::kDiscardCopyFormat) return true;
   return copy.per_thread_output &&
          StringUtil::Lower(copy.function.name.GetIdentifierName()) == "parquet";
 }
@@ -2334,6 +2489,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     reject_update_to_pinned_table(*this, context, prepared);
   }
   if (is_internal_query_active(context)) { return RebindQueryInfo::DO_NOT_REBIND; }
+  // A gateway sends settings between a query's number and its statement (gpu_execution): a SET
+  // leaves the number it holds to the connection's next statement. It holds it until it ends,
+  // not until here: a SET VARIABLE can run a query, which a cancel of the number must reach.
+  if (statement.statement_type == StatementType::SET_STATEMENT) {
+    if (auto* session = distributed()) { session->mark_setting(context.GetConnectionId()); }
+  }
   auto conn_state = get_sirius_connection_state(context);
 
   // DuckDB has already built its CPU plan, from the logical plan the pre-optimize hook may have
@@ -2495,6 +2656,19 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       cte_reader_proofs,
       current_query_sql,
       conn_state.get());
+    if (context.IsInterrupted()) {
+      // The plan never runs. Its query, if numbered, fails on every worker and retires here, as
+      // when distribute_plan throws: a peer would wait for this worker.
+      auto* session = validated.distributed_query != 0 ? distributed() : nullptr;
+      if (auto const service = session ? session->service() : nullptr) {
+        try {
+          service->abort(validated.distributed_query, "interrupted while planning");
+          service->forget(validated.distributed_query);
+        } catch (...) {  // best effort: the interrupt goes on
+        }
+      }
+      throw InterruptException();
+    }
 
     // Stash DuckDB's CPU plan before overwriting it, wrapped in a minimal
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs

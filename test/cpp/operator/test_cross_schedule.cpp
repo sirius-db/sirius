@@ -303,6 +303,119 @@ TEST_CASE("an early-complete partition frees each batch only after its last pair
   REQUIRE(freed == 5);
 }
 
+TEST_CASE("a partition that retains its probe batches frees only its build batches",
+          "[cross_schedule]")
+{
+  // 2 probe x 2 build batches, both sides complete and every pair scheduled. The consumer still
+  // needs each probe batch for one more task, so pairing must not free them.
+  std::vector<partition_cross_schedule> cross{make_partition({10, 11}, {20, 21}),
+                                              make_partition({12}, {22})};
+  cross[0].retain_probe = true;
+  for (auto& c : cross) {
+    c.probe_complete = true;
+    c.build_complete = true;
+  }
+  (void)drain_all_pairs(cross, true, true);
+
+  auto d = collect_cross_schedule_discards(cross, true, true);
+  REQUIRE(d.size() == 4);
+  REQUIRE(has_discard(d, 0, /*is_build=*/true, 20));
+  REQUIRE(has_discard(d, 0, true, 21));
+  REQUIRE_FALSE(has_discard(d, 0, /*is_build=*/false, 10));
+  REQUIRE_FALSE(has_discard(d, 0, false, 11));
+  // A partition without the flag frees both sides as before.
+  REQUIRE(has_discard(d, 1, false, 12));
+  REQUIRE(has_discard(d, 1, true, 22));
+  REQUIRE(cross[0].probe_popped.empty());
+  REQUIRE(collect_cross_schedule_discards(cross, true, true).empty());
+}
+
+TEST_CASE("a partition that retains its build batches frees only its probe batches",
+          "[cross_schedule]")
+{
+  std::vector<partition_cross_schedule> cross{make_partition({10, 11}, {20, 21})};
+  cross[0].retain_build   = true;
+  cross[0].probe_complete = true;
+  cross[0].build_complete = true;
+  (void)drain_all_pairs(cross, true, true);
+
+  auto d = collect_cross_schedule_discards(cross, true, true);
+  REQUIRE(d.size() == 2);
+  REQUIRE(has_discard(d, 0, /*is_build=*/false, 10));
+  REQUIRE(has_discard(d, 0, false, 11));
+  REQUIRE(cross[0].build_popped.empty());
+}
+
+TEST_CASE("further probe batches are claimed for the build batch of a pair", "[cross_schedule]")
+{
+  // 4 probe x 2 build batches. The first pair is (probe 10, build 20).
+  std::vector<partition_cross_schedule> cross{make_partition({10, 11, 12, 13}, {20, 21})};
+  auto const step = next_cross_schedule_pair(cross, false, false);
+  REQUIRE(step.kind == cross_schedule_kind::emit_pair);
+  REQUIRE(step.probe_idx == 0);
+  REQUIRE(step.build_idx == 0);
+  cross[0].probe_popped.insert(13);  // already freed: never offered
+
+  // The pair's own probe batch is not offered again; of the others, the caller takes probe 12.
+  std::vector<std::size_t> offered;
+  auto const claimed = claim_cross_schedule_probes(cross[0], step.build_idx, [&](std::size_t i) {
+    offered.push_back(i);
+    return i == 2;
+  });
+  REQUIRE(offered == std::vector<std::size_t>{1, 2});
+  REQUIRE(claimed == std::vector<std::size_t>{2});
+  REQUIRE(cross[0].probe_paired_count[2] == 1);
+  REQUIRE(cross[0].build_paired_count[0] == 2);
+
+  // The claimed pair is not issued again: (10,21), (11,20), (11,21), (12,21), (13,20), (13,21).
+  std::size_t pairs = 0;
+  for (;;) {
+    auto const next = next_cross_schedule_pair(cross, false, false);
+    if (next.kind != cross_schedule_kind::emit_pair) { break; }
+    REQUIRE_FALSE((next.probe_idx == 2 && next.build_idx == 0));
+    ++pairs;
+  }
+  REQUIRE(pairs == 6);
+}
+
+TEST_CASE("with complete_build_only a partition's pairs wait for its build side to complete",
+          "[cross_schedule]")
+{
+  // Partition 0 has two build batches so far and may get more; partition 1's build is complete.
+  std::vector<partition_cross_schedule> cross{make_partition({10}, {20, 21}),
+                                              make_partition({11}, {22})};
+  cross[1].build_complete = true;
+
+  REQUIRE(peek_cross_schedule_kind(cross, false, false, /*complete_build_only=*/true) ==
+          cross_schedule_kind::emit_pair);
+  auto step = next_cross_schedule_pair(cross, false, false, /*complete_build_only=*/true);
+  REQUIRE(step.kind == cross_schedule_kind::emit_pair);
+  REQUIRE(step.partition == 1);
+  // Partition 0 has unscheduled pairs, but they wait on the build producer.
+  REQUIRE(peek_cross_schedule_kind(cross, false, false, true) == cross_schedule_kind::wait_build);
+  REQUIRE(next_cross_schedule_pair(cross, false, false, true).kind ==
+          cross_schedule_kind::wait_build);
+  REQUIRE(cross[0].scheduled_pairs.empty());
+  // Without the restriction they are schedulable at once.
+  REQUIRE(peek_cross_schedule_kind(cross, false, false) == cross_schedule_kind::emit_pair);
+
+  // A third build batch arrives and the partition completes: all three pairs are issued.
+  merge_cross_schedule_batch_ids(cross[0], {}, {23});
+  cross[0].build_complete = true;
+  std::size_t pairs       = 0;
+  while (next_cross_schedule_pair(cross, false, false, true).kind ==
+         cross_schedule_kind::emit_pair) {
+    ++pairs;
+  }
+  REQUIRE(pairs == 3);
+  REQUIRE(cross[0].probe_paired_count[0] == 3);
+
+  // A finished build producer completes every partition.
+  std::vector<partition_cross_schedule> late{make_partition({10}, {20, 21})};
+  REQUIRE(peek_cross_schedule_kind(late, false, /*build_finished=*/true, true) ==
+          cross_schedule_kind::emit_pair);
+}
+
 TEST_CASE("a partition completing late frees its already-paired batches at once",
           "[cross_schedule]")
 {

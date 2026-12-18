@@ -18,6 +18,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "exec/thread_util.hpp"
+#include "sirius/exception.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -836,6 +837,8 @@ void preparation_coordinator::arm()
           // particular, user cancellation must not first notify readers as a failure.
           try {
             if (auto original = st->completion->terminal_error()) std::rethrow_exception(original);
+          } catch (query_interrupted const&) {
+            reason = stop_reason::user_cancel;
           } catch (duckdb::InterruptException const&) {
             reason = stop_reason::user_cancel;
           } catch (...) {
@@ -936,7 +939,7 @@ void preparation_coordinator::request_stop(stop_reason reason) noexcept
   // Commit cancellation before waking the owner, which may immediately become quiescent.
   if (reason == stop_reason::user_cancel) {
     try {
-      state_->completion->report_error(std::make_exception_ptr(duckdb::InterruptException()));
+      state_->completion->report_error(std::make_exception_ptr(query_interrupted()));
     } catch (...) {
       state_->completion->report_error(std::current_exception());
     }
