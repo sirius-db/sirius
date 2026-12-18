@@ -120,6 +120,12 @@ SCHEDULING/SCHEDULED: → WAITING_FOR_INPUT_DATA (probe source)
 BUILT: probe_size>0 → READY
 ```
 
+The build task also probes the first batch. While the slot is `SCHEDULED`, a request for a later
+batch can start work on another partition or lead back to the probe producer. After publishing
+`BUILT`, the task schedules the join if its partition still has queued probes. Batches that arrive
+after this check bring their own scheduling requests. Kept-build RIGHT_SEMI and RIGHT_ANTI joins
+have a separate wake-up on completion of the last in-flight probe (see [Operators](operators.md)).
+
 ### HASH_JOIN (STANDARD mode)
 
 Overrides both task-driver methods. The CONCAT inputs are PARTIAL barriers; newly arrived batch IDs extend the per-partition pair schedule in `join_cross_schedule`. Each build/probe pair is issued once, and a batch is retired once the opposite side of its partition is complete (the opposite producer finished, or its CONCAT pushed its last batch for that partition) and all its pairings have been issued.
