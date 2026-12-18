@@ -36,6 +36,8 @@
 #include <array>
 #include <barrier>
 #include <future>
+#include <iostream>
+#include <string>
 #include <thread>
 
 using namespace sirius::transparent;
@@ -591,25 +593,42 @@ void retire_test_reader(sirius::pipeline::completion_handler& completion,
 }  // namespace
 
 TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
-          "[integration][transparent][preparation_cleanup]")
+          "[integration][transparent][preparation_cleanup][child_process]")
 {
-  // Each combination gets a fresh process because failed cleanup poisons the runtime.
-  auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
-  auto variant =
-    child && *child ? std::stoi(child) : GENERATE(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
-  if (sirius::test::run_isolated(std::to_string(variant))) return;
+  // One child process for each execution domain runs its four outcomes. Failed cleanup poisons
+  // the runtime, so each combination rebuilds the child's runtime before it starts. Twelve
+  // rebuilds in one child take half of the child deadline when another shard loads the GPU.
+  // A numeric replay selects exactly one of the original twelve combinations. Only the
+  // explicit domain requests generated here run four outcomes in the same child.
+  auto const* request = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
+  std::string const selection =
+    request && *request ? request : "domain:" + std::to_string(GENERATE(0, 1, 2));
+  if (sirius::test::run_isolated(selection)) return;
+  bool const grouped = selection.starts_with("domain:");
+  auto const index   = std::stoi(grouped ? selection.substr(7) : selection);
+  REQUIRE(index >= 0);
+  REQUIRE(index < (grouped ? 3 : 12));
+  auto const variant = grouped ? 4 * index + GENERATE(0, 1, 2, 3) : index;
+  sirius::test::g_integration_env->pause();
+  sirius::test::g_integration_env->resume();
   using domain = sirius::scan_manager::preparation_coordinator::execution_domain;
   enum class outcome { clean_after_error, close_error_only, error_then_finish, error_then_unwind };
   auto execution =
     std::array{domain::metadata_worker, domain::query_owner, domain::native_reader}[variant / 4];
   auto mode = static_cast<outcome>(variant % 4);
   CAPTURE(execution, mode);
+  // Flushed, so a timeout or a signal in the child still names the combination. Printed after
+  // the rebuild, so a failure tearing down a poisoned runtime names the one that poisoned it.
+  std::cout << "reader cleanup variant=" << variant << " execution=" << static_cast<int>(execution)
+            << " mode=" << static_cast<int>(mode) << std::endl;
   bool const close_error   = mode != outcome::clean_after_error;
   bool const initial_error = mode != outcome::close_error_only;
   sirius::test::duckdb_identity_fixture checkpoint_storage;
   sirius::test::GpuExecutionFixture fixture;
-  auto& con     = fixture.con;
-  auto state    = sirius::test::get_registered_sirius_context(*con);
+  auto& con  = fixture.con;
+  auto state = sirius::test::get_registered_sirius_context(*con);
+  REQUIRE(state->get_runtime_health() == duckdb::SiriusContext::runtime_health::OK);
+  REQUIRE(state->get_scan_manager().checkpoint_key_count() == 0);
   auto before   = state->get_transparent_execution_stats();
   bool failed   = false;
   auto query_id = sirius::make_query_id(0);
