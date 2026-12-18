@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -2351,7 +2352,81 @@ TEST_CASE("sirius_physical_sort_partition sorts the slices of several batches in
     partition_op.execute(pipelineable_operator_data({batches[0]}), cudf::get_default_stream());
   CHECK(dynamic_cast<const sort_partition_output&>(*single).partitions.size() == ranges);
 
+  // So does a retried task for each of its batches: nothing is concatenated and sorted again.
+  pipelineable_operator_data retried(batches);
+  retried.set_delivery({.original_task_id = 1, .retry_count = 1});
+  auto again           = partition_op.execute(retried, cudf::get_default_stream());
+  auto const& separate = dynamic_cast<const sort_partition_output&>(*again);
+  REQUIRE(separate.get_data_batches().size() == separate.partitions.size());
+  CHECK(separate.partitions.size() == ranges * static_cast<std::size_t>(num_batches));
+  std::vector<int32_t> retried_keys;
+  for (std::size_t i = 0; i < separate.partitions.size(); ++i) {
+    auto const table = sirius::get_cudf_table_view(*separate.get_data_batches()[i]);
+    auto const keys  = copy_column_to_host<int32_t>(table.column(0));
+    CHECK(std::is_sorted(keys.begin(), keys.end()));
+    retried_keys.insert(retried_keys.end(), keys.begin(), keys.end());
+  }
+  std::sort(retried_keys.begin(), retried_keys.end());
+  CHECK(retried_keys == all_keys);
+
   partition_op.on_finalize_operator();
+}
+
+TEST_CASE("sirius_physical_sort_partition groups the pieces of a range into runs",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  using piece = sirius_physical_sort_partition::run_piece;
+  using runs  = std::vector<std::size_t>;
+  // 100 bytes a run, 50 characters a string column.
+  auto const plan = [](std::vector<piece> const& pieces, bool separate = false) {
+    return sirius_physical_sort_partition::plan_runs(pieces, separate, 100, 50);
+  };
+  // Pieces are packed in order up to the byte limit.
+  CHECK(plan({{40, 4, {}}, {40, 4, {}}, {40, 4, {}}}) == runs{2, 1});
+  // A piece larger than the limit is a run of its own.
+  CHECK(plan({{500, 4, {}}, {10, 1, {}}}) == runs{1, 1});
+  CHECK(plan({{10, 1, {}}, {500, 4, {}}}) == runs{1, 1});
+  // The measured characters of each string column count apart from the bytes.
+  CHECK(plan({{10, 1, {30, 0}}, {10, 1, {20, 40}}, {10, 1, {1, 20}}}) == runs{2, 1});
+  CHECK(plan({{10, 1, {30}}, {10, 1, {30}}}) == runs{1, 1});
+  CHECK(plan({{10, 1, {25}}, {10, 1, {25}}}) == runs{2});
+  CHECK(plan({{10, 1, {80}}, {10, 1, {1}}}) == runs{1, 1});
+  // cuDF's row limit.
+  auto const most = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  CHECK(plan({{1, most - 1, {}}, {1, 1, {}}, {1, 1, {}}}) == runs{2, 1});
+  // A retried task: every piece is a run.
+  CHECK(plan({{10, 1, {}}, {10, 1, {}}, {10, 1, {}}}, true) == runs{1, 1, 1});
+  CHECK(plan({}).empty());
+}
+
+TEST_CASE("sirius_physical_sort_partition measures the characters of each slice",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = default_stream();
+  auto const mr     = get_resource_ref(*space);
+
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(make_string_column({"a", "bb", "ccc", "dddd", "", "ffffff"}, stream, mr));
+  // Not a string column: its values are never read.
+  columns.push_back(cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, 6, cudf::mask_state::UNALLOCATED, stream, mr));
+  columns.push_back(make_string_column({"", "", "xy", "", "z", ""}, stream, mr));
+  cudf::table const table(std::move(columns));
+  using bytes = std::vector<std::vector<std::size_t>>;
+
+  // One entry per slice, holding the string columns in column order.
+  CHECK(sirius_physical_sort_partition::string_bytes_by_slice(
+          table.view(), {0, 2, 2, 5, 6}, stream, mr) == bytes{{3, 0}, {0, 0}, {7, 3}, {6, 0}});
+  // A view that starts inside the columns.
+  auto const tail = cudf::slice(table.view(), {1, 6}, stream).front();
+  CHECK(sirius_physical_sort_partition::string_bytes_by_slice(tail, {0, 1, 5}, stream, mr) ==
+        bytes{{2, 0}, {13, 3}});
+  // No string column: nothing to measure.
+  auto const numbers = table.view().select({1});
+  CHECK(sirius_physical_sort_partition::string_bytes_by_slice(numbers, {0, 6}, stream, mr) ==
+        bytes(1));
 }
 
 TEST_CASE("sirius_physical_sort_partition sorts a run of several batches on every sort key",
