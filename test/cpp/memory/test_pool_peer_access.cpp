@@ -217,9 +217,8 @@ TEST_CASE("managed pools grant actual allocations without changing a control poo
   }
 }
 
-TEST_CASE(
-  "unknown pools stage replicas and publish accumulated filters through bounded HOST staging",
-  "[pool_peer_access][dynamic_filter][multi_gpu]")
+TEST_CASE("unknown pools stage replicas and publish accumulated filters through pinned HOST memory",
+          "[pool_peer_access][dynamic_filter][multi_gpu]")
 {
   if (!sirius::test::has_gpus(2)) { return; }
   auto manager = sirius::test::operator_utils::initialize_memory_manager(

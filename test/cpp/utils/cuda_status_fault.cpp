@@ -65,6 +65,9 @@ struct thread_fault {
   cudaStream_t delayed_stream = nullptr;
   std::shared_ptr<std::atomic<bool>> delay_holding;
   std::size_t submissions_during_delay = 0;
+  std::vector<status_fault::copy_batch_stream_activity> copy_batches;
+  std::vector<cudaStream_t> delay_dependent_streams;
+  std::vector<cudaEvent_t> delay_dependent_events;
 };
 thread_local std::optional<thread_fault> armed_fault;
 thread_local std::optional<sirius::test::cuda_transfer_observation> observed_transfers;
@@ -75,6 +78,11 @@ thread_local std::size_t initial_host_bytes                                     
 thread_fault const* calling_thread_fault() noexcept
 {
   return armed_fault ? &*armed_fault : nullptr;
+}
+
+thread_fault const* thread_fault_for(status_fault::operation op) noexcept
+{
+  return op == status_fault::acquire_stream ? nullptr : calling_thread_fault();
 }
 
 // Whether this thread's unconsumed fault selects @p operation on @p stream, including skipped calls
@@ -146,6 +154,52 @@ void record_join(cudaStream_t stream, cudaError_t status)
   if (status != cudaSuccess) { return; }
   for (auto& submitted : armed_fault->streams) {
     if (submitted.stream == stream) { submitted.joined = true; }
+  }
+}
+
+bool stream_depends_on_delay(thread_fault const& fault, cudaStream_t stream) noexcept
+{
+  return fault.delayed_stream != nullptr &&
+         (stream == fault.delayed_stream ||
+          std::ranges::find(fault.delay_dependent_streams, stream) !=
+            fault.delay_dependent_streams.end());
+}
+
+void record_event_dependency(cudaEvent_t event, cudaStream_t stream)
+{
+  if (!armed_fault || armed_fault->delayed_stream == nullptr) { return; }
+  auto& events = armed_fault->delay_dependent_events;
+  if (stream_depends_on_delay(*armed_fault, stream)) {
+    if (std::ranges::find(events, event) == events.end()) { events.push_back(event); }
+  } else {
+    std::erase(events, event);
+  }
+}
+
+void record_wait_dependency(cudaStream_t stream, cudaEvent_t event)
+{
+  if (!armed_fault || armed_fault->delayed_stream == nullptr) { return; }
+  auto const& events = armed_fault->delay_dependent_events;
+  if (std::ranges::find(events, event) != events.end() &&
+      !stream_depends_on_delay(*armed_fault, stream)) {
+    armed_fault->delay_dependent_streams.push_back(stream);
+  }
+}
+
+void record_copy_batch(cudaStream_t stream)
+{
+  if (!armed_fault) { return; }
+  auto& entries = armed_fault->copy_batches;
+  auto const found =
+    std::ranges::find(entries, stream, &status_fault::copy_batch_stream_activity::stream);
+  auto& entry = found != entries.end()
+                  ? *found
+                  : entries.emplace_back(status_fault::copy_batch_stream_activity{stream});
+  if (!armed_fault->consumed) {
+    ++entry.before_match;
+  } else if (armed_fault->delay_holding && !stream_depends_on_delay(*armed_fault, stream) &&
+             armed_fault->delay_holding->load(std::memory_order_acquire)) {
+    ++entry.during_delay_unblocked;
   }
 }
 
@@ -237,22 +291,33 @@ cudaStream_t scoped_cuda_status_fault::matched_stream() const noexcept
 }
 std::size_t scoped_cuda_status_fault::observed_stream_count() const noexcept
 {
-  auto const* fault = operation_ == acquire_stream ? nullptr : calling_thread_fault();
+  auto const* fault = thread_fault_for(operation_);
   return fault == nullptr ? 0 : fault->streams.size();
 }
 bool scoped_cuda_status_fault::all_submitted_streams_joined() const noexcept
 {
-  auto const* fault = operation_ == acquire_stream ? nullptr : calling_thread_fault();
+  auto const* fault = thread_fault_for(operation_);
   return fault == nullptr || std::ranges::all_of(fault->streams, &submitted_stream::joined);
 }
 std::size_t scoped_cuda_status_fault::submissions_during_delay() const noexcept
 {
-  auto const* fault = operation_ == acquire_stream ? nullptr : calling_thread_fault();
+  auto const* fault = thread_fault_for(operation_);
   return fault == nullptr ? 0 : fault->submissions_during_delay;
+}
+cudaStream_t scoped_cuda_status_fault::delayed_stream() const noexcept
+{
+  auto const* fault = thread_fault_for(operation_);
+  return fault == nullptr ? nullptr : fault->delayed_stream;
+}
+std::vector<scoped_cuda_status_fault::copy_batch_stream_activity>
+scoped_cuda_status_fault::copy_batch_activity() const
+{
+  auto const* fault = thread_fault_for(operation_);
+  return fault == nullptr ? std::vector<copy_batch_stream_activity>{} : fault->copy_batches;
 }
 bool scoped_cuda_status_fault::invalid_join() const noexcept
 {
-  auto const* fault = operation_ == acquire_stream ? nullptr : calling_thread_fault();
+  auto const* fault = thread_fault_for(operation_);
   return fault != nullptr && fault->invalid_join;
 }
 
@@ -312,7 +377,9 @@ extern "C" cudaError_t __wrap_cudaStreamWaitEvent(cudaStream_t stream,
   if (auto status = take_status(sirius::test::scoped_cuda_status_fault::wait_event, stream);
       status != cudaSuccess)
     return status;
-  return __real_cudaStreamWaitEvent(stream, event, flags);
+  auto const status = __real_cudaStreamWaitEvent(stream, event, flags);
+  if (status == cudaSuccess) { record_wait_dependency(stream, event); }
+  return status;
 }
 
 extern "C" cudaError_t __wrap_cudaDeviceSynchronize()
@@ -477,7 +544,9 @@ extern "C" cudaError_t __wrap_cudaEventRecord(cudaEvent_t event, cudaStream_t st
   auto const injected = take_status(sirius::test::scoped_cuda_status_fault::record_event, stream);
   record_submission(stream);
   if (injected != cudaSuccess) { return injected; }
-  return __real_cudaEventRecord(event, stream);
+  auto const status = __real_cudaEventRecord(event, stream);
+  if (status == cudaSuccess) { record_event_dependency(event, stream); }
+  return status;
 }
 
 extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags)
@@ -497,7 +566,12 @@ extern "C" cudaError_t __wrap__ZNK6sirius4cuda17device_copy_batch7enqueueEN4cuda
     take_status(sirius::test::scoped_cuda_status_fault::enqueue_copy_batch, stream.get());
   record_submission(stream.get());
   if (injected != cudaSuccess) { return injected; }
-  return __real__ZNK6sirius4cuda17device_copy_batch7enqueueEN4cuda3__410stream_refE(batch, stream);
+  auto const status =
+    __real__ZNK6sirius4cuda17device_copy_batch7enqueueEN4cuda3__410stream_refE(batch, stream);
+  if (status == cudaSuccess && batch != nullptr && !batch->empty()) {
+    record_copy_batch(stream.get());
+  }
+  return status;
 }
 
 #if CUDART_VERSION >= 12080

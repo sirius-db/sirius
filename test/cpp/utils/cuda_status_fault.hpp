@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <vector>
 
 namespace cucascade::memory {
 class fixed_size_host_memory_resource;
@@ -67,6 +68,15 @@ class scoped_cuda_status_fault {
     synchronize_event           = 13,
     launch_kernel               = 14
   };
+  // Per-stream counts of successful, non-empty device_copy_batch::enqueue calls observed on this
+  // thread before the armed fault matched and during an active injected delay.
+  struct copy_batch_stream_activity {
+    cudaStream_t stream      = nullptr;
+    std::size_t before_match = 0;
+    // Enqueues on this stream while an injected delay held another stream and before this stream
+    // waited on any event causally ordered after that delay.
+    std::size_t during_delay_unblocked = 0;
+  };
   // When the faulting call has a non-null stream, @p delay queues a host callback that sleeps for
   // that duration, holding up later work on the stream. Most wrappers queue the callback before
   // calling CUDA; synchronize_stream queues it after the real wait. create_event and
@@ -103,6 +113,10 @@ class scoped_cuda_status_fault {
   // Recorded submissions this thread made to other streams while @p delay still held the faulting
   // call's stream
   std::size_t submissions_during_delay() const noexcept;
+  // The stream held by an active or completed injected delay, or nullptr if none was delayed.
+  [[nodiscard]] cudaStream_t delayed_stream() const noexcept;
+  // Per-stream device_copy_batch::enqueue activity recorded on this thread.
+  [[nodiscard]] std::vector<copy_batch_stream_activity> copy_batch_activity() const;
   // Whether a recorded synchronization reported cudaErrorInvalidResourceHandle
   bool invalid_join() const noexcept;
 
