@@ -21,29 +21,100 @@ TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_
   auto& runs = p.groups.front().runs;
   REQUIRE(deduplicate_workspace(p, 3) > 0);
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 2), std::length_error);
-  SECTION("missing file") { p.groups.pop_back(); }
-  SECTION("repeated despite complete membership") { runs.push_back({0}); }
-  SECTION("wrong ordinal") { runs[1] = {9}; }
-  SECTION("missing lower bound") { p.files[0].min_key.reset(); }
-  SECTION("missing upper bound") { p.files[0].max_key.reset(); }
-  SECTION("inverted bounds") { p.files[0].min_key = 5; }
-  SECTION("empty path") { p.files[3].path.clear(); }
-  SECTION("duplicate identity") { p.files[3].path = "b"; }
-  SECTION("singleton with distinct endpoints") { p.files[2].max_key = 2; }
-  SECTION("too many distinct keys for the interval") { p.files[0].row_count = 4; }
-  SECTION("missing rows") { p.files[3].row_count = 0; }
-  SECTION("empty run") { runs[0].clear(); }
-  SECTION("empty group") { runs.clear(); }
-  SECTION("disjoint groups out of order") { std::swap(p.groups[0], p.groups[1]); }
-  SECTION("same key split across groups") { p.files[4].min_key = p.files[4].max_key = 4; }
+  auto expect_invalid = [&] {
+    REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);
+  };
+  SECTION("missing file")
+  {
+    p.groups.pop_back();
+    expect_invalid();
+  }
+  SECTION("repeated despite complete membership")
+  {
+    runs.push_back({0});
+    expect_invalid();
+  }
+  SECTION("wrong ordinal")
+  {
+    runs[1] = {9};
+    expect_invalid();
+  }
+  SECTION("missing lower bound")
+  {
+    p.files[0].min_key.reset();
+    expect_invalid();
+  }
+  SECTION("missing upper bound")
+  {
+    p.files[0].max_key.reset();
+    expect_invalid();
+  }
+  SECTION("inverted bounds")
+  {
+    p.files[0].min_key = 5;
+    expect_invalid();
+  }
+  SECTION("empty path")
+  {
+    p.files[3].path.clear();
+    expect_invalid();
+  }
+  SECTION("duplicate identity")
+  {
+    p.files[3].path = "b";
+    expect_invalid();
+  }
+  SECTION("singleton with distinct endpoints")
+  {
+    p.files[2].max_key = 2;
+    expect_invalid();
+  }
+  SECTION("too many distinct keys for the interval")
+  {
+    p.files[0].row_count = 4;
+    expect_invalid();
+  }
+  SECTION("missing rows")
+  {
+    p.files[3].row_count = 0;
+    expect_invalid();
+  }
+  SECTION("empty run")
+  {
+    runs[0].clear();
+    expect_invalid();
+  }
+  SECTION("empty group")
+  {
+    runs.clear();
+    expect_invalid();
+  }
+  SECTION("disjoint groups out of order")
+  {
+    std::swap(p.groups[0], p.groups[1]);
+    expect_invalid();
+  }
+  SECTION("same key split across groups")
+  {
+    p.files[4].min_key = p.files[4].max_key = 4;
+    expect_invalid();
+  }
   SECTION("only a later run of the next group overlaps")
   {
     p.files.push_back({"f", 1, 3, 3});
     p.groups[1].runs.push_back({5});
+    expect_invalid();
   }
-  SECTION("file order") { runs[0] = {3, 1}; }
-  SECTION("equal adjacent bounds within a run") { p.files[3].min_key = p.files[3].max_key = 2; }
-  REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);
+  SECTION("file order")
+  {
+    runs[0] = {3, 1};
+    expect_invalid();
+  }
+  SECTION("equal adjacent bounds within a run")
+  {
+    p.files[3].min_key = p.files[3].max_key = 2;
+    expect_invalid();
+  }
 }
 
 TEST_CASE("Paimon charges both runs even when very few keys overlap", "[paimon_merge_group]")
