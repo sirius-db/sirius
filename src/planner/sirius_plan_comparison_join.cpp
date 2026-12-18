@@ -15,6 +15,7 @@
  */
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/execution/operator/join/physical_nested_loop_join.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -488,6 +489,9 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   // A small table has few files; each one is opened to count its rows.
   if (files.empty() || files.size() > max_read_files) { return {}; }
+  // read_parquet expands each path again. A literal glob character in a resolved filename
+  // could make the private reader prove uniqueness on a different file.
+  if (std::ranges::any_of(files, duckdb::FileSystem::HasGlob)) { return {}; }
   auto const source_names = scan_source_names(get);
   // Even when pin_table_prove_unique_keys is off, a covering pin can supply older rows.
   // A reread of the current files cannot establish uniqueness for those rows.

@@ -385,6 +385,25 @@ TEST_CASE_METHOD(late_join_fixture,
                  "GROUP BY region, label ORDER BY label",
                  2);
   }
+  SECTION("a resolved filename would expand to a different lookup")
+  {
+    run("SET threads = 1");
+    // dim?1? selects dim[1]. Rebinding dim[1] as a pattern instead selects dim1, where only
+    // the second grouped column is distinct.
+    run(
+      "COPY (SELECT * FROM (VALUES (1::BIGINT, 'R', 'same'), (3, 'R', 'same')) "
+      "t(id, region, label)) TO '" +
+      (dir / "dim[1].parquet").string() + "' (FORMAT parquet)");
+    parquet_table(
+      "dim1", "SELECT * FROM (VALUES (1::BIGINT, 'R', 'A'), (3, 'R', 'B')) t(id, region, label)");
+    run("CREATE VIEW labels AS FROM read_parquet('" + (dir / "dim?1?.parquet").string() + "')");
+    auto const before = sirius::planner::testing::host_parquet_queries;
+    expect_moved(0,
+                 "SELECT region, label, sum(v) FROM facts JOIN labels ON k = id "
+                 "GROUP BY region, label HAVING sum(v) = 0",
+                 1);
+    CHECK(sirius::planner::testing::host_parquet_queries == before);
+  }
   SECTION("one label for two keys")
   {
     parquet_table("labels_shared",
