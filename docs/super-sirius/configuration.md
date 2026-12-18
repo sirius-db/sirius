@@ -1529,6 +1529,7 @@ connected, none of these settings can change, on any connection.
 | `sirius_exchange_send_frames` | 16 | Send frames, shared by all peers; they bound the bytes in flight. Same on every worker. |
 | `sirius_exchange_recv_frames_per_peer` | 8 | Receive frames (credits) each peer may fill; ring memory grows with this times the peers. A TCP lane carries one frame, so fewer frames than lanes leave lanes idle. Same on every worker. |
 | `sirius_exchange_tcp_lanes` | 0 | TCP lanes per worker to workers on other hosts (at most 64). 0 shares 16 among the workers on this host, at least 2 each. Set it before `sirius_exchange_worker`. |
+| `distributed_key_range_splits` | false | Split a Parquet table whose row groups are ascending on a join or grouping key across workers by ranges of that key, so joins and groupings on it exchange fewer rows. See [The plan rewrite](distributed-sirius.md#the-plan-rewrite). Same on every worker. |
 | `sirius_distributed_query_id` | 0 | Number of the next distributed query, which numbers its exchange streams. Set by the [gateway](distributed-gateway.md) on every worker; it must increase, and gaps are fine. 0 numbers queries per process. |
 
 ### Pinned Tables
