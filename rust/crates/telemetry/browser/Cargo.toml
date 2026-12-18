@@ -10,6 +10,7 @@ generate = [
     "sirius-telemetry-store/filesystem",
     "dep:clap",
     "dep:quent-browser-bundle-build",
+    "dep:serde_json",
     "dep:tempfile",
 ]
 
@@ -27,6 +28,7 @@ quent-browser-bundle = { workspace = true }
 quent-browser-bundle-build = { workspace = true, optional = true }
 quent-events = { workspace = true }
 quent-query-engine-browser = { workspace = true, features = ["wasm"] }
+serde_json = { version = "1", optional = true }
 sirius-telemetry-analyzer = { path = "../analyzer", default-features = false }
 sirius-telemetry-store = { path = "../store", default-features = false }
 tempfile = { version = "3", optional = true }

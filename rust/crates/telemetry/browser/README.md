@@ -48,6 +48,18 @@ input is included. `analyzer_revision` in the bundle metadata is the Sirius comm
 this binary was built from, or `unknown+<crate version>` if the build had no
 Git checkout to read it from.
 
+For scripts, pass `--metadata-json` to emit just the JSON summary on stdout.
+Pass a path to write the summary to a separate file instead. Use `--` after the
+Pixi task's positional arguments to forward the flag to the binary:
+
+```bash
+pixi run -e browser quent-browser-bundle telemetry_data trace.quent-browser -- --metadata-json
+pixi run -e browser quent-browser-bundle telemetry_data trace.quent-browser -- --metadata-json metadata.json
+```
+
+The summary contains `model_name`, `schema_digest`, `format_version`,
+`quent_revision`, `engine_id`, `context_count`, and `event_count`.
+
 ## Build the analyzer
 
 ```bash
