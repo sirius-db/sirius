@@ -30,7 +30,6 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DUCKDB="$PROJECT_DIR/sirius-duckdb/build/release/duckdb"
 SIRIUS_EXTENSION="${SIRIUS_EXTENSION_PATH:-$PROJECT_DIR/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension}"
 DUCKDB_ARGS=(-unsigned -bail -cmd "LOAD '${SIRIUS_EXTENSION//\'/\'\'}';")
-QUERY_DIR="$PROJECT_DIR/test/performance/tpch_queries/orig"
 DEFAULT_SIRIUS_TELEMETRY_CONFIG="$SCRIPT_DIR/tpch_telemetry_sirius.yaml"
 SIRIUS_CONFIG="$DEFAULT_SIRIUS_TELEMETRY_CONFIG"
 
@@ -54,6 +53,8 @@ if [ $# -lt 1 ]; then
 fi
 
 SF="$1"; shift
+# q11.sql holds the SF1 fraction; queries.py writes the files with 0.0001 / SF.
+QUERY_DIR="$(python3 "$SCRIPT_DIR/queries.py" render "$SF")" || exit 1
 QUERIES=("$@")
 if [ ${#QUERIES[@]} -eq 0 ]; then
     QUERIES=($(seq 1 22))

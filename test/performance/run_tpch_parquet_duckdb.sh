@@ -17,7 +17,6 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DUCKDB="$PROJECT_DIR/sirius-duckdb/build/release/duckdb"
-QUERY_DIR="$PROJECT_DIR/test/performance/tpch_queries/orig"
 
 PARQUET_DIR=""
 if [ "${1:-}" = "--parquet-dir" ]; then
@@ -33,6 +32,8 @@ fi
 SF="$1"
 shift
 QUERIES=("$@")
+# q11.sql holds the SF1 fraction; queries.py writes the files with 0.0001 / SF.
+QUERY_DIR="$(python3 "$SCRIPT_DIR/queries.py" render "$SF")" || exit 1
 
 if [ -z "$PARQUET_DIR" ]; then
     PARQUET_DIR="$PROJECT_DIR/test_datasets/tpch_parquet_sf${SF}"

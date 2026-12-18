@@ -1,37 +1,38 @@
-select
-  o_year,
-  sum(case
-    when nation = 'EGYPT' then volume
-    else 0
-  end) / sum(volume) as mkt_share
-from
-  (
-    select
-      extract(year from o.o_orderdate) as o_year,
-      l.l_extendedprice * (1 - l.l_discount) as volume,
-      n2.n_name as nation
-    from
-      lineitem l,
-      part p,
-      supplier s,
-      orders o,
-      customer c,
-      nation n1,
-      nation n2,
-      region r
-    where
-      p.p_partkey = l.l_partkey
-      and s.s_suppkey = l.l_suppkey
-      and l.l_orderkey = o.o_orderkey
-      and o.o_custkey = c.c_custkey
-      and c.c_nationkey = n1.n_nationkey
-      and n1.n_regionkey = r.r_regionkey
-      and r.r_name = 'MIDDLE EAST'
-      and s.s_nationkey = n2.n_nationkey
-      and o.o_orderdate between date '1995-01-01' and date '1996-12-31'
-      and p.p_type = 'PROMO BRUSHED COPPER'
-  ) as all_nations
-group by
-  o_year
-order by
-  o_year;
+SELECT
+    o_year,
+    sum(
+        CASE WHEN nation = 'BRAZIL' THEN
+            volume
+        ELSE
+            0
+        END) / sum(volume) AS mkt_share
+FROM (
+    SELECT
+        extract(year FROM o_orderdate) AS o_year,
+        l_extendedprice * (1 - l_discount) AS volume,
+        n2.n_name AS nation
+    FROM
+        part,
+        supplier,
+        lineitem,
+        orders,
+        customer,
+        nation n1,
+        nation n2,
+        region
+    WHERE
+        p_partkey = l_partkey
+        AND s_suppkey = l_suppkey
+        AND l_orderkey = o_orderkey
+        AND o_custkey = c_custkey
+        AND c_nationkey = n1.n_nationkey
+        AND n1.n_regionkey = r_regionkey
+        AND r_name = 'AMERICA'
+        AND s_nationkey = n2.n_nationkey
+        AND o_orderdate BETWEEN CAST('1995-01-01' AS date)
+        AND CAST('1996-12-31' AS date)
+        AND p_type = 'ECONOMY ANODIZED STEEL') AS all_nations
+GROUP BY
+    o_year
+ORDER BY
+    o_year;
