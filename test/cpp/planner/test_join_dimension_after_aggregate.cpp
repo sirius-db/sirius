@@ -524,6 +524,23 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a distinct parent struct does not prove its grouped field distinct",
+                 "[planner][join_dimension_after_aggregate][proof_nested]")
+{
+  run("SET threads = 1");
+  parquet_table("facts",
+                "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::BIGINT AS k, CASE WHEN i % 2 = 0 "
+                "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
+  parquet_table("labels",
+                "SELECT * FROM (VALUES (1::BIGINT, 'R', {'label':'same', 'n':1}), "
+                "(3::BIGINT, 'R', {'label':'same', 'n':2})) t(id, region, detail)");
+  expect_moved(0,
+               "SELECT region, d.detail.label, sum(v) FROM facts JOIN labels d ON k = d.id "
+               "GROUP BY region, d.detail.label HAVING sum(v) = 0",
+               1);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "a two-argument MIN or MAX keeps its lookup join",
                  "[planner][join_dimension_after_aggregate]")
 {

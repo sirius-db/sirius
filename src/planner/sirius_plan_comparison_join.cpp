@@ -176,6 +176,14 @@ static std::optional<std::size_t> through_projection_map(ProjectionMap const& pr
 
 using parquet_pins = std::vector<std::shared_ptr<scan_manager::pinned_entry const>>;
 
+/// A pushed-down field and its parent can share a primary index. A proof about the whole
+/// column says nothing about the values of one field or of a projected expression.
+static bool is_whole_scan_column(duckdb::LogicalGet const& get, duckdb::ColumnIndex const& column)
+{
+  return !get.has_pushed_projection && column.HasPrimaryIndex() && !column.IsPushdownExtract() &&
+         !column.HasChildren();
+}
+
 /// Only pins covering every column of this scan can supply its rows.
 static parquet_pins covering_parquet_pins(duckdb::SiriusContext* sirius_context,
                                           duckdb::LogicalGet& get,
@@ -231,7 +239,8 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
   unique_keys keys;
   for (std::size_t output_idx = 0; output_idx < output_count; ++output_idx) {
-    auto const column_idx           = proj_ids.empty() ? output_idx : proj_ids[output_idx];
+    auto const column_idx = proj_ids.empty() ? output_idx : proj_ids[output_idx];
+    if (!is_whole_scan_column(get, column_ids[column_idx])) { continue; }
     auto const primary_column_index = column_ids[column_idx].GetPrimaryIndex();
     // Virtual and generated columns can differ from a pinned column of the same name.
     if (primary_column_index >= source_names.size() ||
@@ -264,14 +273,10 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
 
       // Build map: table column logical index → LogicalGet output position.
       std::unordered_map<std::uint64_t, std::size_t> col_to_output;
-      if (proj_ids.empty()) {
-        for (std::size_t i = 0; i < column_ids.size(); i++) {
-          col_to_output[column_ids[i].GetPrimaryIndex()] = i;
-        }
-      } else {
-        for (std::size_t i = 0; i < proj_ids.size(); i++) {
-          col_to_output[column_ids[proj_ids[i]].GetPrimaryIndex()] = i;
-        }
+      auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
+      for (std::size_t i = 0; i < output_count; ++i) {
+        auto const& column = column_ids[proj_ids.empty() ? i : proj_ids[i]];
+        if (is_whole_scan_column(get, column)) { col_to_output[column.GetPrimaryIndex()] = i; }
       }
 
       // Find the smallest PRIMARY KEY constraint whose columns are all present in the output.
@@ -523,7 +528,9 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
   std::string checks;
   for (auto const output : outputs) {
     auto const column_idx = proj_ids.empty() ? output : proj_ids[output];
-    if (column_idx >= column_ids.size()) { continue; }
+    if (column_idx >= column_ids.size() || !is_whole_scan_column(get, column_ids[column_idx])) {
+      continue;
+    }
     auto const primary = column_ids[column_idx].GetPrimaryIndex();
     // A generated filename can shadow a virtual column such as file_row_number on the reread.
     if (primary >= source_names.size() || primary >= get.returned_types.size() ||
