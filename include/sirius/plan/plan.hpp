@@ -36,7 +36,8 @@ enum class Comparison : sirius_comparison {
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
   parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
-  filter       = SIRIUS_NODE_FILTER
+  filter       = SIRIUS_NODE_FILTER,
+  output       = SIRIUS_NODE_OUTPUT
 };
 
 /** @brief A typed expression retaining its input scope and children.
@@ -140,7 +141,7 @@ class Expression {
  private:
   explicit Expression(sirius_expression* owned) noexcept : handle_(owned) {}
   sirius_expression* handle_;
-  friend class PlanNode;
+  friend class Relation;
 };
 /** @brief An immutable physical operator retaining its schema, input, and predicate.
  * @par Errors
@@ -156,7 +157,7 @@ class PlanNode {
  public:
   /// Share ownership of the same immutable object.
   /// @code{.cpp}
-  /// sirius::PlanNode copy = *scan;
+  /// sirius::PlanNode copy = scan->node();
   /// @endcode
   PlanNode(const PlanNode& other) noexcept : handle_(other.handle_)
   {
@@ -178,61 +179,6 @@ class PlanNode {
   /// { auto copy = *scan; }
   /// @endcode
   ~PlanNode() noexcept { sirius_plan_node_release(handle_); }
-
-  /// Describe a local Parquet file or an S3 object with an explicit schema.
-  /// Construction copies the location and retains the schema. Preparation checks engine
-  /// support. The file schema is checked at open and optionally during preparation. Relative
-  /// paths use the working directory at preparation time. Plan descriptions redact S3 locations.
-  /// See [sirius_plan_scan_parquet in the C reference](../c/plan_8h.html) for the URI grammar
-  /// and preparation restrictions. Invalid locations return ErrorCode::invalid_argument.
-  /// @code{.cpp}
-  /// auto scan = sirius::PlanNode::scan_parquet("data.parquet", *schema);
-  /// if (!scan) return std::unexpected(scan.error());
-  /// @endcode
-  [[nodiscard]] static std::expected<PlanNode, Error> scan_parquet(std::string_view location,
-                                                                   const Schema& schema) noexcept
-  {
-    sirius_plan_node* result = nullptr;
-    sirius_error* diagnostic = nullptr;
-    const auto status        = sirius_plan_scan_parquet(
-      location.data(), location.size(), schema.handle_, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return PlanNode(result);
-  }
-
-  /// Reference the column at a zero-based position in this node's output. The
-  /// expression retains this node and inherits the field's type and nullability.
-  /// An index at or beyond schema().size() returns ErrorCode::invalid_argument.
-  /// @code{.cpp}
-  /// auto id = scan->column(0);
-  /// if (!id) return std::unexpected(id.error());
-  /// @endcode
-  [[nodiscard]] std::expected<Expression, Error> column(std::size_t index) const noexcept
-  {
-    sirius_expression* result = nullptr;
-    sirius_error* diagnostic  = nullptr;
-    const auto status         = sirius_expression_column(handle_, index, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return Expression(result);
-  }
-
-  /// Keep rows for which the predicate is true. False and NULL both discard a row.
-  /// The returned node retains this input and its predicate and preserves the schema.
-  /// Column references in the predicate must belong to this exact input node.
-  /// A non-boolean predicate, a different input, or a node chain deeper than 256
-  /// levels returns ErrorCode::invalid_argument.
-  /// @code{.cpp}
-  /// auto filtered = scan->filter(*predicate);
-  /// if (!filtered) return std::unexpected(filtered.error());
-  /// @endcode
-  [[nodiscard]] std::expected<PlanNode, Error> filter(const Expression& predicate) const noexcept
-  {
-    sirius_plan_node* result = nullptr;
-    sirius_error* diagnostic = nullptr;
-    const auto status        = sirius_plan_filter(handle_, predicate.handle_, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return PlanNode(result);
-  }
 
   /// Return the operator kind.
   /// @code{.cpp}
@@ -268,7 +214,110 @@ class PlanNode {
   explicit PlanNode(sirius_plan_node* owned) noexcept : handle_(owned) {}
   sirius_plan_node* handle_;
   friend class Plan;
+  friend class Relation;
 };
+/// A terminal that can be used as the root of an executable plan.
+class Terminal {
+ public:
+  /// Share ownership of the node for inspection.
+  [[nodiscard]] PlanNode node() const noexcept { return node_; }
+
+ private:
+  explicit Terminal(PlanNode node) noexcept : node_(node) {}
+  PlanNode node_;
+  friend class Relation;
+  friend class Plan;
+};
+
+/// A row-producing node that can be the input to a relational operator or terminal.
+class Relation {
+ public:
+  /// Recover a relation from an inspected node, including a bare Substrait root.
+  [[nodiscard]] static std::optional<Relation> from_node(const PlanNode& node) noexcept
+  {
+    switch (node.kind()) {
+      case PlanNodeKind::parquet_scan:
+      case PlanNodeKind::filter: return Relation(node);
+      case PlanNodeKind::output: return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  /// Share ownership of the node for inspection.
+  [[nodiscard]] PlanNode node() const noexcept { return node_; }
+  [[nodiscard]] Schema schema() const noexcept { return node_.schema(); }
+
+  /// Describe a local Parquet file or an S3 object with an explicit schema.
+  /// Construction copies the location and retains the schema. Preparation checks engine
+  /// support. The file schema is checked at open and optionally during preparation. Relative
+  /// paths use the working directory at preparation time. Plan descriptions redact S3 locations.
+  /// See [sirius_plan_scan_parquet in the C reference](../c/plan_8h.html) for the URI grammar
+  /// and preparation restrictions. Invalid locations return ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto scan = sirius::Relation::scan_parquet("data.parquet", *schema);
+  /// if (!scan) return std::unexpected(scan.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<Relation, Error> scan_parquet(std::string_view location,
+                                                                   const Schema& schema) noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_scan_parquet(
+      location.data(), location.size(), schema.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Relation(PlanNode(result));
+  }
+
+  /// Reference the column at a zero-based position in this node's output. The
+  /// expression retains this node and inherits the field's type and nullability.
+  /// An index at or beyond schema().size() returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto id = scan->column(0);
+  /// if (!id) return std::unexpected(id.error());
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> column(std::size_t index) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status = sirius_expression_column(node_.handle_, index, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Keep rows for which the predicate is true. False and NULL both discard a row.
+  /// The returned node retains this input and its predicate and preserves the schema.
+  /// Column references in the predicate must belong to this exact input node.
+  /// A non-boolean predicate, a different input, or a node chain deeper than 256
+  /// levels returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto filtered = scan->filter(*predicate);
+  /// if (!filtered) return std::unexpected(filtered.error());
+  /// @endcode
+  [[nodiscard]] std::expected<Relation, Error> filter(const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status = sirius_plan_filter(node_.handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Relation(PlanNode(result));
+  }
+
+  /// Add the terminal node required by prepare(). The output retains this input.
+  [[nodiscard]] std::expected<Terminal, Error> output(std::string_view name) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_output(node_.handle_, name.data(), name.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Terminal(PlanNode(result));
+  }
+
+ private:
+  explicit Relation(PlanNode node) noexcept : node_(node) {}
+  PlanNode node_;
+};
+
 /** @brief An immutable physical plan with a single root.
  * @par Errors
  * Construction returns ErrorCode::allocation_failure if allocation fails and
@@ -306,14 +355,14 @@ class Plan {
   /// Finish a plan and retain its root and all reachable nodes. The caller may
   /// release intermediate handles once construction succeeds.
   /// @code{.cpp}
-  /// auto plan = sirius::Plan::from_root(*filtered);
+  /// auto plan = sirius::Plan::from_root(*output);
   /// if (!plan) return std::unexpected(plan.error());
   /// @endcode
-  [[nodiscard]] static std::expected<Plan, Error> from_root(const PlanNode& root) noexcept
+  [[nodiscard]] static std::expected<Plan, Error> from_root(const Terminal& root) noexcept
   {
     sirius_plan* result      = nullptr;
     sirius_error* diagnostic = nullptr;
-    const auto status        = sirius_plan_from_root(root.handle_, &result, &diagnostic);
+    const auto status        = sirius_plan_from_root(root.node_.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Plan(result);
   }

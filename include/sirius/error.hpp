@@ -46,6 +46,8 @@ enum class ErrorCode {
   binding_mismatch,
   /// A bound source is unreadable or mismatches the plan.
   source_mismatch,
+  /// Execution was cancelled.
+  cancelled,
 };
 
 /// @brief A failure returned through std::expected by the public API.
@@ -88,6 +90,7 @@ struct Error {
       case SIRIUS_UNSUPPORTED: code = ErrorCode::unsupported; break;
       case SIRIUS_BINDING_MISMATCH: code = ErrorCode::binding_mismatch; break;
       case SIRIUS_SOURCE_MISMATCH: code = ErrorCode::source_mismatch; break;
+      case SIRIUS_CANCELLED: code = ErrorCode::cancelled; break;
       default: break;
     }
     try {
@@ -100,11 +103,12 @@ struct Error {
   friend class ContextConfigBuilder;
   friend class Schema;
   friend class Expression;
-  friend class PlanNode;
+  friend class Relation;
   friend class Plan;
   friend class Context;
   friend class PreparedPlan;
   friend class Execution;
+  friend class BatchReader;
   friend class ObjectStoreConfigBuilder;
   friend class ObjectStoreRegistry;
 };
