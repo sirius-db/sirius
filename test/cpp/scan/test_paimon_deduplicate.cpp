@@ -407,6 +407,7 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   REQUIRE(tracker.get_bytes_counter().peak > failed_peak);
   REQUIRE(tracker.get_bytes_counter().peak <= retained + large);
   REQUIRE(download(result->view()) == expected);
+  REQUIRE(retry.get_allocated_bytes() >= expected.size() * 2 * sizeof(int64_t));
   result.reset();
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
   REQUIRE(retry.get_allocated_bytes() == 0);
