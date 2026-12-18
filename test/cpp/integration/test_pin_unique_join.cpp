@@ -28,6 +28,7 @@
 
 #include "op/sirius_physical_hash_join.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
@@ -147,7 +148,10 @@ std::vector<std::string> gpu_answer(duckdb::Connection& con, std::string const& 
 
 /// Plans @p sql with the Sirius plan generator on @p con 's context, without running it.
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(
-  duckdb::Connection& con, std::string const& sql, std::size_t* moved_joins = nullptr)
+  duckdb::Connection& con,
+  std::string const& sql,
+  std::size_t* moved_joins                       = nullptr,
+  sirius::planner::plan_description* description = nullptr)
 {
   auto& context = *con.context;
   con.Query("BEGIN TRANSACTION");
@@ -173,7 +177,9 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(
     duckdb::ColumnBindingResolver resolver;
     resolver.VisitOperator(*plan);
     sirius::planner::sirius_physical_plan_generator generator(context);
-    result = generator.create_plan(std::move(plan));
+    // A description lowers each scan to its worker's shard without connecting the exchange.
+    generator.describe_into = description;
+    result                  = generator.create_plan(std::move(plan));
   } catch (...) {
     con.Query("ROLLBACK");
     throw;
@@ -969,6 +975,90 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
   }
 
   con.Query("CALL unpin_table('pin_unique_join_key_only');");
+}
+
+TEST_CASE("a worker's pin can repeat a lookup label from another shard",
+          "[integration][pin_unique_join][proof_shard]")
+{
+  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
+    sirius::test::g_shared_env->pause();
+  }
+  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
+    sirius::test::g_integration_env->pause();
+  }
+  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
+    sirius::test::g_integration_env_2gpu->pause();
+  }
+  sirius::test::scratch_dir scratch{"pin_unique_join_shard"};
+  auto const& tmp   = scratch.path();
+  auto const a      = tmp / "dim_a.parquet";
+  auto const b      = tmp / "dim_b.parquet";
+  auto const fact   = tmp / "fact.parquet";
+  auto const config = tmp / "pin_unique_join_shard.yaml";
+  auto const write  = [](fs::path const& path, std::string const& select) {
+    sirius::test::scoped_sirius_disable disable;
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection gen(db);
+    run_generator(gen,
+                  "COPY (" + select + ") TO " + sirius::test::sql_literal(path.string()) +
+                    " (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)");
+  };
+  // DuckDB substitutes the fact key for a grouped lookup key on integer equijoins.
+  // Floating-point keys keep the lookup key in the positive control below.
+  write(fact, "SELECT (1 + range % 4)::DOUBLE AS f_k, range AS v FROM range(40)");
+  write(a, "SELECT range::DOUBLE AS k, range + 2 AS payload FROM range(1, 3)");
+  write(b, "SELECT range::DOUBLE AS k, range AS payload FROM range(3, 5)");
+  write_config(config);
+  sirius::test::shared_test_env local_env(config);
+  auto con = local_env.make_connection();
+  set_option(con, "SET enable_duckdb_fallback = false");
+
+  // Each shard is distinct even in the pin. Together the old A and current B repeat 3 and 4.
+  pin(con, a, "pin_unique_join_shard");
+  write(a, "SELECT range::DOUBLE AS k, range AS payload FROM range(1, 3)");
+  REQUIRE(fs::file_size(a) == fs::file_size(b));
+  auto const labels = "SELECT k::BIGINT, payload FROM read_parquet(" +
+                      sirius::test::sql_literal(a.string()) + ") ORDER BY k";
+  auto const before = sirius::test::get_transparent_execution_stats(con);
+  CHECK(gpu_answer(con, labels) == std::vector<std::string>{"1|3|", "2|4|"});
+  sirius::test::require_execution_path(
+    before, sirius::test::get_transparent_execution_stats(con), sirius::test::execution_path::gpu);
+  CHECK(cpu_answer(labels) == std::vector<std::string>{"1|1|", "2|2|"});
+
+  auto const query = [&](std::string const& groups) {
+    return "SELECT d.payload, sum(f.v::DOUBLE) FROM read_parquet(" +
+           sirius::test::sql_literal(fact.string()) + ") f JOIN read_parquet(" +
+           sirius::test::sql_literal((tmp / "dim_*.parquet").string()) +
+           ") d ON f.f_k = d.k GROUP BY " + groups;
+  };
+  // A local scan of both files cannot use the single-file pin.
+  std::size_t moved = 0;
+  REQUIRE(sirius_plan(con, query("d.payload"), &moved));
+  CHECK(moved == 1);
+
+  for (auto const worker : {0, 1}) {
+    CAPTURE(worker);
+    // Set the worker before the peers so SET does not connect.
+    set_option(con, "SET sirius_exchange_worker = " + std::to_string(worker));
+    set_option(con, "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'");
+    sirius::planner::plan_description description;
+    auto const queries = sirius::planner::testing::host_parquet_queries;
+    REQUIRE(sirius_plan(con, query("d.payload"), &moved, &description));
+    CHECK(moved == 0);
+    CHECK(sirius::planner::testing::host_parquet_queries == queries);
+    auto const lookup = std::ranges::find(description.scans,
+                                          std::vector<std::string>{a.string(), b.string()},
+                                          &sirius::planner::plan_description::scan::files);
+    REQUIRE(lookup != description.scans.end());
+    REQUIRE(lookup->shards.size() == 2);
+    REQUIRE(lookup->shards[worker].size() == 1);
+    CHECK(lookup->shards[worker].front().file == worker);
+    // Grouping by the join key itself needs no proof about the labels.
+    REQUIRE(sirius_plan(con, query("d.k, d.payload"), &moved, &description));
+    CHECK(moved == 1);
+    set_option(con, "SET sirius_exchange_peers = ''");
+  }
+  set_option(con, "CALL unpin_table('pin_unique_join_shard')");
 }
 
 TEST_CASE("a scan one pin cannot serve is served from another pin of the same file",

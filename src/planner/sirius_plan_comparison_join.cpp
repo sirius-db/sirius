@@ -493,6 +493,10 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
                                                     duckdb::idx_t max_rows)
 {
   if (outputs.empty() || !returns_raw_parquet_columns(get)) { return {}; }
+  // A worker can serve its shard from a pin that does not match the full file list.
+  // Even distinct labels within each shard can repeat across workers.
+  auto const options = duckdb::query_operator_options(context);
+  if (options->distributed()) { return {}; }
   // A copied scan can lose its initial reader, but keeps the bind data that set its schema.
   // The private reader uses TIMESTAMP for INT96. Other decodings can collapse distinct values.
   auto const& bind = get.bind_data->Cast<duckdb::MultiFileBindData>();
@@ -519,8 +523,6 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
   auto entries              = sirius_context
                                 ? sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files)
                                 : parquet_pins{};
-  bool const use_pin_proofs =
-    !entries.empty() && duckdb::query_operator_options(context)->prove_unique_keys;
 
   auto const& column_ids = get.GetColumnIds();
   auto const& proj_ids   = get.projection_ids;
@@ -535,7 +537,8 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     // A generated filename can shadow a virtual column such as file_row_number on the reread.
     if (primary >= source_names.size() || primary >= get.returned_types.size() ||
         bind.IsGeneratedColumn(primary) ||
-        !pins_allow_unique_column(entries, column_ids[column_idx], source_names, use_pin_proofs) ||
+        !pins_allow_unique_column(
+          entries, column_ids[column_idx], source_names, options->prove_unique_keys) ||
         !duckdb::StringType::GetCollation(get.returned_types[primary]).empty()) {
       continue;
     }

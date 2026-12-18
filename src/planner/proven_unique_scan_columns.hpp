@@ -40,7 +40,8 @@ std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& conte
 /// current files and in every pin of those files holding the column, including partial pins.
 /// Such pins require pin_table_prove_unique_keys. The host's Parquet reader checks only whole
 /// physical columns of a plain scan with default INT96 decoding and at most @p max_rows rows.
-/// Empty when no column qualifies or the read fails.
+/// Empty for distributed scans, where the workers can serve separate pins, or when no column
+/// qualifies or the read fails.
 std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& context,
                                                     duckdb::LogicalGet& get,
                                                     std::vector<duckdb::idx_t> const& outputs,
