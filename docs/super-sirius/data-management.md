@@ -165,7 +165,8 @@ Invariant: once prepared, `_data_batches[i]` is the batch behind accessor `_read
 
 Key methods:
 - `get_data_batches()` — returns `_data_batches`.
-- `get_read_only_batches()` — returns the locks `prepare_for_processing` stored if present, otherwise transient read locks on `_data_batches`.
+- `read_only_batch_view(transient)` borrows the prepared read handles. For unprepared input, it stores temporary locks in the caller's empty vector. Keep the locks alive while using the view.
+- `get_read_only_batches()` returns owning handles. Copying a handle acquires another shared lock, so use the view when the calling thread already holds the lock.
 - `prepare_for_processing(memory_space*, stream)` — **void**, throws on failure. Calls `lock_and_prepare_batch()` for each batch (clones/converts to the target memory space if needed, then acquires a shared lock) and stores the locks in `_read_only_data_batches`. A cross-GPU clone replaces `_data_batches[i]` in place, and the original ID is recorded in `_replaced_batch_ids`. Called by the GPU pipeline executor before `execute()`.
 - `remove_read_only_lock()` — drops `_read_only_data_batches`; `_data_batches` keeps the data alive.
 - `original_batch_ids()` — the IDs of the non-null input batches in input order, as constructed. Preparation may replace a batch with a cross-GPU clone that has a new ID, and a retry reuses the same object, so these IDs identify the logical inputs across both (used by multi-partition dynamic filters). Only a replacement records an ID; other batches answer with their current ID.

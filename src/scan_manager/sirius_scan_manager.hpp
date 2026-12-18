@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "duckdb/planner/table_filter.hpp"
 #include "duckdb_table_identity.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/scoped_dispatcher.hpp"
@@ -83,6 +82,10 @@ class fixed_size_host_memory_resource;
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace duckdb {
+class TableFilterSet;
+}  // namespace duckdb
 
 namespace cucascade::memory {
 class memory_reservation_manager;

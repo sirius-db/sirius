@@ -324,30 +324,16 @@ void task_scheduler::management_eventloop()
         SIRIUS_LOG_INFO("Task queue interrupted, exiting management event loop.");
         break;
       }
+      // Other executors may have signalled readiness while we waited for work.
+      continue;
     }
 
-    // Matcher: for each ready device, try to find a dispatchable task.
-    // A task is dispatchable to device X if:
-    //   (a) its preferred_device_id == X (exact match), OR
-    //   (b) it has no preferred_device_id (any device will do).
-    // Tasks with a preference for a DIFFERENT device must wait — they may
-    // reference GPU-resident data (cache=table_gpu, partitioned batches) that
-    // is only valid on the preferred device. Step (ii) will introduce an
-    // explicit strict-vs-prefer bit; for now, all preferences are treated as
-    // binding to guarantee correctness.
-    for (auto it = _ready_devices.begin(); it != _ready_devices.end();) {
-      const int device_id = *it;
-      std::unique_ptr<sirius::parallel::itask> task;
-
-      // Exact preference match: the device index returns the highest-priority
-      // (lowest value) task preferring exactly this device.
-      task = _task_queue.try_pop_from(exec::gpu_index{device_id}).value_or(nullptr);
-      if (!task) {
-        // Pick a task with no preference (any device will do). Which GPU gets it is decided by
-        // whichever executor signalled ready first, not by any counter.
-        task =
-          _task_queue.try_pop_from(exec::gpu_index{exec::no_preferred_device}).value_or(nullptr);
-      }
+    // Compare each ready GPU's pinned work with unbound work by priority. If the
+    // latter wins, another ready GPU with no pinned work can take it, leaving both busy.
+    // Pinned tasks may reference device-local data and cannot move to another GPU.
+    for (std::size_t i = 0; i < _ready_devices.size();) {
+      auto [target, task]  = _task_queue.try_pop_for_ready_devices(_ready_devices, i);
+      auto const device_id = _ready_devices[target];
       if (!task) {
         // No dispatchable task for this device. Leave device in _ready_devices
         // and move on — it will match when an appropriate task arrives.
@@ -356,7 +342,7 @@ void task_scheduler::management_eventloop()
         if (!_task_queue.empty()) {
           _query_event_publisher->publish_executor_awaiting_task(device_id);
         }
-        ++it;
+        ++i;
         continue;
       }
       auto* attributed     = dynamic_cast<gpu_pipeline_task*>(task.get());
@@ -390,7 +376,9 @@ void task_scheduler::management_eventloop()
         // SIRIUS_LOG_INFO(
         //   "[mgpu-audit] pipeline_task dispatched to GPU {} task_id={}", device_id, task_id);
         if (_gpu_executors.at(device_id)->schedule(std::move(task))) {
-          it = _ready_devices.erase(it);
+          _ready_devices.erase(_ready_devices.begin() + target);
+          // Removing an earlier GPU shifts the current GPU back one position.
+          if (target < i) { --i; }
         }
       } catch (...) {
         if (failure_handler) { failure_handler->report_error(std::current_exception()); }

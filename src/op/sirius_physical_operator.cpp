@@ -70,6 +70,8 @@ void pipelineable_operator_data::adopt_row_identity(pipelineable_operator_data c
   }
   if (auto const device = source.get_preferred_device_id()) { set_preferred_device_id(*device); }
   _position = source._position;
+  // The replacement holds the same rows for the same consumer, so it is read the same way.
+  _materialize_on_gpu = source._materialize_on_gpu;
   _replaced_batch_ids.clear();
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
     if (!_data_batches[position]) { continue; }
@@ -175,10 +177,12 @@ void pipelineable_operator_data::prepare_for_processing(
         "pipelineable_operator_data: null batch encountered during prepare_for_processing");
     }
     try {
+      // An input the consumer reads itself is read-locked where it is: no conversion, no
+      // cross-GPU clone.
       if (std::optional<pipeline::lock_and_prepare_batch_result> maybe_result =
-            pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)) {
-        pipeline::lock_and_prepare_batch_result result = *maybe_result;
-
+            _materialize_on_gpu
+              ? pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)
+              : pipeline::lock_batch_in_place(batch, requested_memory_space, stream)) {
         std::visit(
           cucascade::utils::overloaded{
             [&ro_batches](pipeline::lock_to_existing_batch& result) {
@@ -200,7 +204,7 @@ void pipelineable_operator_data::prepare_for_processing(
               ro_batches.push_back(std::move(result.ro_lock));
             },
           },
-          result);
+          *maybe_result);
       } else {
         throw sirius::internal_exception(
           "pipelineable_operator_data: failed to lock batch {} for processing, state: {}",
@@ -511,6 +515,11 @@ std::unique_ptr<operator_data> sirius_physical_operator::get_next_task_input_dat
   // port), do this repeatedly until all ports are empty
   std::vector<::std::shared_ptr<::cucascade::data_batch>> input_batch;
   std::optional<std::size_t> position;
+  // The materialize flag covers the whole task input, so the input skips GPU materialization only
+  // if every port that contributed a batch opted out (port::residency.materialize_inputs_on_gpu ==
+  // false). One contributing port that wants its batches on the GPU makes the whole input
+  // materialize. Ports that contributed nothing have no say.
+  bool materialize_on_gpu = false;
   for (auto& [port_name, port_ptr] : ports) {
     if (!port_ptr->repo) { continue; }  // dependency-only port; nothing to pop
     // For Pipeline barrier: need at least one data batch in the port's repository
@@ -522,10 +531,16 @@ std::unique_ptr<operator_data> sirius_physical_operator::get_next_task_input_dat
       }
       position = batch_position;
       input_batch.push_back(std::move(batch));
+      materialize_on_gpu = materialize_on_gpu || port_ptr->residency.materialize_inputs_on_gpu;
     }
   }
   if (input_batch.empty()) { return nullptr; }
-  return std::make_unique<pipelineable_operator_data>(input_batch, position);
+  // Deferred columns are restored from GPU tables, so an operator that restores them takes its
+  // input on the GPU whatever its ports ask for.
+  if (!_port_directive.empty()) { materialize_on_gpu = true; }
+  auto input = std::make_unique<pipelineable_operator_data>(input_batch, position);
+  input->set_materialize_on_gpu(materialize_on_gpu);
+  return input;
 }
 
 bool sirius_physical_operator::all_ports_empty()

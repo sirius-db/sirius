@@ -83,6 +83,8 @@ constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES       = 256ULL 
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_COMPARISONS = 4ULL * 1024 * 1024;
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH       = 64;
 
+constexpr uint64_t DEFAULT_ICEBERG_POSITION_DELETE_MAX_FILES = 16;
+
 /// Approximate cuco hash-table bytes per build row: 8-byte hash/index slots at 0.5 occupancy.
 /// Capacity rounding and auxiliary allocations are excluded; this is an admission estimate.
 constexpr uint64_t BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW = 16;
@@ -415,6 +417,9 @@ struct operator_params {
   /// recorded, so a comparison costs no more than this. 0 turns the pruning off.
   uint64_t iceberg_equality_key_bound_max_length{
     config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH};
+
+  /// Maximum position-delete files per batch, subject to DuckDB's thread and file limits.
+  uint64_t iceberg_position_delete_max_files{config::DEFAULT_ICEBERG_POSITION_DELETE_MAX_FILES};
 
   /// Enable DENSE_COUNT_JOIN planning for eligible aggregates.
   bool enable_dense_count_join = config::DEFAULT_ENABLE_DENSE_COUNT_JOIN;

@@ -130,7 +130,7 @@ struct merge_fixture {
   std::shared_ptr<sirius_pipeline> pipeline;
 
   explicit merge_fixture(schema types = {bigint}, expressions aggregates = count_star())
-    : merge(types, std::move(aggregates), 1, duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES),
+    : merge(types, std::move(aggregates), 1),
       collector(std::move(types)),
       upstream(std::make_shared<sirius_pipeline>(context)),
       pipeline(std::make_shared<sirius_pipeline>(context))
@@ -285,8 +285,7 @@ TEST_CASE("ungrouped merge gives equivalent SQL results for zero batches and zer
   };
   merge_fixture fixture(types, make_aggregates());
   if (!zero_batches) {
-    sirius_physical_ungrouped_aggregate local(
-      types, make_aggregates(), 1, duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+    sirius_physical_ungrouped_aggregate local(types, make_aggregates(), 1);
     auto input   = input_type.id() == type_id::INTEGER
                      ? make_numeric_batch<int32_t>(*space, {}, cudf::type_id::INT32)
                      : make_numeric_batch<int64_t>(*space, {}, cudf::type_id::INT64);
@@ -343,8 +342,7 @@ TEST_CASE("ungrouped merge combines ordinary AVG and distinct-count partials onc
   };
   schema types{logical_type::make(type_id::DOUBLE), bigint, bigint};
   merge_fixture fixture(types, make_aggregates());
-  sirius_physical_ungrouped_aggregate local(
-    types, make_aggregates(), 1, duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  sirius_physical_ungrouped_aggregate local(types, make_aggregates(), 1);
   for (auto const& values : std::vector<std::vector<int32_t>>{{1, 2, 1}, {2, 3}}) {
     auto input   = make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32);
     auto partial = local.execute(pipelineable_operator_data({input}), default_stream());

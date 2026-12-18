@@ -31,6 +31,7 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/dynamic_filter_stats.hpp"
+#include "op/join/match_tracker.hpp"
 #include "op/join_cross_schedule.hpp"
 #include "op/partition/partition_sizing.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
@@ -40,11 +41,13 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -249,6 +252,49 @@ class hash_join_probe_range_data : public partitioned_operator_data {
   cudf::size_type probe_end;
 };
 
+/// What a task of a hash join that records matches does (see
+/// sirius_physical_hash_join::records_matches).
+enum class match_task_kind : std::uint8_t {
+  /// Joins one build batch with one or more probe batches, returns the matched rows the join
+  /// outputs, and records which rows of each preserved side matched.
+  pair,
+  /// Returns the rows of one batch of a preserved side that no batch of the other side matched.
+  last_step,
+};
+
+/// Task input of a hash join that records matches: for a pair task, its probe batches followed
+/// by the build batch they are joined with; for a last step, the recorded batch alone.
+class hash_join_match_task_data : public partitioned_operator_data {
+ public:
+  /// @param side The side of the batch a last-step task carries; unused by a pair task.
+  hash_join_match_task_data(std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+                            std::size_t partition_idx,
+                            partition_placement const& placement,
+                            match_task_kind kind,
+                            join::join_side side = join::join_side::probe)
+    : partitioned_operator_data(std::move(batches), partition_idx, placement),
+      kind(kind),
+      side(side)
+  {
+  }
+
+  //! Keeps the kind and side; see `pipelineable_operator_data::with_batches_preserving_rows`.
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const override;
+
+  match_task_kind kind;
+  join::join_side side;
+
+ private:
+  //! A replacement, which takes its partition from the task input it replaces.
+  hash_join_match_task_data(std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+                            match_task_kind kind,
+                            join::join_side side)
+    : partitioned_operator_data(std::move(batches)), kind(kind), side(side)
+  {
+  }
+};
+
 class sirius_physical_hash_join : public sirius_physical_partition_consumer_operator {
  public:
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
@@ -380,12 +426,81 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// RIGHT_SEMI / RIGHT_ANTI keep build rows. A kept-build join builds one hash table per partition
   /// on the build side, streams every probe batch through it while OR-ing per-build-row matched
   /// flags, and emits the matched (SEMI) or unmatched (ANTI) build rows once its probe is done.
-  /// Otherwise the probe side is folded whole per partition. Set by the planner before wrapping.
+  /// Otherwise a RIGHT_SEMI folds its probe side whole per partition, and a RIGHT_ANTI leaves both
+  /// sides in batches and records its build matches (see records_build_matches). Set by the planner
+  /// before wrapping.
   void set_kept_build_streaming(bool enabled) noexcept { _kept_build_streaming = enabled; }
   [[nodiscard]] bool kept_build_streaming() const noexcept
   {
     return _kept_build_streaming &&
            (join_type == duckdb::JoinType::RIGHT_SEMI || join_type == duckdb::JoinType::RIGHT_ANTI);
+  }
+
+  /// An outer join outputs every row of a side it preserves, matched or not: the probe side for
+  /// LEFT and ANTI, the build side for RIGHT and RIGHT ANTI, both for FULL OUTER. Such a join
+  /// needs neither side of a partition as one batch. It pairs each probe batch with each build
+  /// batch, records which rows of a preserved side matched (join::match_tracker), and returns a
+  /// batch's unmatched rows once the batch has been paired with the whole other side. SINGLE is
+  /// excluded: it keeps one match per probe row, which tasks that run at the same time cannot
+  /// agree on. So are SEMI, MARK and RIGHT SEMI, and a RIGHT ANTI that keeps its build. Known
+  /// before the join picks its mode, so the planner can ask.
+  [[nodiscard]] bool records_probe_matches() const { return records_probe_matches(join_type); }
+
+  /// See records_probe_matches.
+  [[nodiscard]] bool records_build_matches() const
+  {
+    return records_build_matches(join_type, kept_build_streaming());
+  }
+
+  /// Whether the join preserves a side it can record matches for.
+  [[nodiscard]] bool can_record_matches() const
+  {
+    return records_probe_matches() || records_build_matches();
+  }
+
+  /// The rule behind records_probe_matches, for code that has no join yet.
+  [[nodiscard]] static constexpr bool records_probe_matches(duckdb::JoinType type) noexcept
+  {
+    return type == duckdb::JoinType::LEFT || type == duckdb::JoinType::ANTI ||
+           type == duckdb::JoinType::OUTER;
+  }
+
+  /// The rule behind records_build_matches, for code that has no join yet.
+  [[nodiscard]] static constexpr bool records_build_matches(duckdb::JoinType type,
+                                                            bool kept_build_streaming) noexcept
+  {
+    return type == duckdb::JoinType::RIGHT || type == duckdb::JoinType::OUTER ||
+           (type == duckdb::JoinType::RIGHT_ANTI && !kept_build_streaming);
+  }
+
+  /// Whether this join runs that way: @ref can_record_matches and no kept hash table, which
+  /// needs the build of a partition whole.
+  [[nodiscard]] bool records_matches() const
+  {
+    return can_record_matches() && _join_mode != HASH_JOIN_MODE::BUILD_PROBE;
+  }
+
+  /// Whether an unmatched row of a recorded batch comes out with the other side's columns NULL
+  /// (LEFT, RIGHT, FULL OUTER) and not alone (ANTI, RIGHT_ANTI).
+  [[nodiscard]] bool pads_unmatched_rows() const
+  {
+    return join_type != duckdb::JoinType::ANTI && join_type != duckdb::JoinType::RIGHT_ANTI;
+  }
+
+  /// Whether the pairs of a partition wait for its build side to be complete. A join that records
+  /// probe matches needs that: it declares how many pairs a probe batch has when it issues the
+  /// first of them.
+  [[nodiscard]] bool pairs_wait_for_build() const
+  {
+    return records_matches() && records_probe_matches();
+  }
+
+  /// Whether a task of a join that records matches can build the table over its build batch once
+  /// and probe it with several probe batches. A mixed join has no such table, and RIGHT ANTI
+  /// builds on each probe batch.
+  [[nodiscard]] bool shares_build_table() const
+  {
+    return _join_mode != HASH_JOIN_MODE::MIXED_JOIN && join_type != duckdb::JoinType::RIGHT_ANTI;
   }
 
   /// SINGLE is a LEFT join that keeps one right match per probe row (DuckDB's join for
@@ -743,6 +858,55 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::vector<pending_probe_ranges> _pending_probe_ranges;
   std::mutex _pending_probe_ranges_mutex;
   [[nodiscard]] bool has_pending_probe_ranges();
+
+  /// Which rows matched, per batch of a preserved side (see records_matches). Has its own lock
+  /// and takes no other, so execute() may call it while holding batch locks, which rules out
+  /// op_state_mutex there.
+  join::match_tracker _matches;
+
+  /// Whether the probe batches of @p c, a partition of a join that records matches, are
+  /// recorded. They are not when a LEFT or ANTI join's build side is one batch: the ordinary task
+  /// then decides every probe row at once. Asked once the partition's build side is complete.
+  [[nodiscard]] bool records_probe_of(partition_cross_schedule const& c) const;
+
+  /// Recorded matches: issue the last-step task of the batch whose pairs completed first. It
+  /// takes the batch out of its repository, where the batch stayed spillable until now. Must be
+  /// called with op_state_mutex held.
+  std::unique_ptr<operator_data> next_last_step_task();
+
+  /// Recorded matches: a pair task (see match_task_kind::pair).
+  std::unique_ptr<operator_data> execute_match_pair(
+    hash_join_match_task_data const& task,
+    std::vector<cucascade::read_only_data_batch> const& input_batches,
+    ::cuda::stream_ref stream);
+
+  /// Recorded matches: a last-step task (see match_task_kind::last_step).
+  std::unique_ptr<operator_data> execute_last_step(
+    hash_join_match_task_data const& task,
+    std::vector<cucascade::read_only_data_batch> const& input_batches,
+    ::cuda::stream_ref stream);
+
+  /// Sets, in the record of the batch @p batch_id of side @p side on the GPU of @p space, the bit
+  /// of every row in @p matched. The first call for a batch makes the bits, @p rows of them.
+  void record_matched_rows(join::join_side side,
+                           std::uint64_t batch_id,
+                           std::size_t rows,
+                           cudf::device_span<cudf::size_type const> matched,
+                           cucascade::memory::memory_space* space,
+                           ::cuda::stream_ref stream);
+
+  /// Zero-row tables with the columns the batches of the probe side and of the build side arrive
+  /// with, each taken from the first batch of its side a pair task joins. A last step pads the
+  /// other side's columns from one: the operator's types do not say what a LIST column holds.
+  std::array<std::shared_ptr<const cudf::table>, 2> _side_schema;
+  std::mutex _side_schema_mutex;
+
+  /// Keeps the columns of @p batch, a batch of @p side, as that side's schema, unless one is kept.
+  void remember_side_schema(join::join_side side, cudf::table_view const& batch);
+
+  /// The schema kept for @p side. A last step runs after a pair task of its batch, which keeps
+  /// both; were none kept, this makes one from the child's types, as far as they describe it.
+  [[nodiscard]] std::shared_ptr<const cudf::table> side_schema(join::join_side side);
 };
 
 }  // namespace op

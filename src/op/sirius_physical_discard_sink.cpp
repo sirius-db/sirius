@@ -249,7 +249,8 @@ std::unique_ptr<operator_data> sirius_physical_discard_sink::execute(
 
   // The read locks are the prepared ones when the task prepared its input; a batch that was not
   // prepared is locked in the tier it is in and counted from its metadata.
-  auto const batches = input->get_read_only_batches();
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = input->read_only_batch_view(transient);
 
   // The count row goes to the task's GPU memory space, or failing that (an input that was not
   // prepared) to the space of the first input batch that is on the GPU.
@@ -339,12 +340,19 @@ MemoryBarrierType sirius_physical_discard_sink::input_barrier_for(
   return MemoryBarrierType::PIPELINE;
 }
 
+port_residency_policy sirius_physical_discard_sink::input_residency_policy(
+  std::string_view /*port_id*/) const
+{
+  return {.materialize_inputs_on_gpu = order_checked()};
+}
+
 std::unique_ptr<operator_data> sirius_physical_discard_sink::get_next_task_input_data()
 {
   auto input = sirius_physical_operator::get_next_task_input_data();
   if (input == nullptr) { return nullptr; }
   auto const& popped = dynamic_cast<const pipelineable_operator_data&>(*input);
   auto own = std::make_unique<discard_sink_input>(popped.get_data_batches(), popped.get_position());
+  own->set_materialize_on_gpu(popped.materializes_on_gpu());
   if (auto const device = popped.get_preferred_device_id()) {
     own->set_preferred_device_id(*device);
   }

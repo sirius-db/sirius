@@ -25,6 +25,7 @@ The public API therefore requires C++23 and standard-library support for
 - @ref sirius::Plan "Physical plans" describe typed scans and filters without creating a context.
 - @ref sirius::PreparedPlan "Prepared plans" bind a plan to an engine for a single run.
 - @ref sirius::Execution "Executions" report completion and row and batch counts.
+- @ref sirius::BatchReader "Batch readers" return materialized Arrow batches in host memory.
 - @ref sirius::Error "Errors" describe failures returned by the API.
 
 The API is under active development. These pages describe the headers on the
@@ -34,6 +35,8 @@ repository's default branch; they do not promise ABI stability.
 
 This example describes a Parquet scan and a filter on its first column. The caller supplies
 the schema for the local file or S3 object. Construction does not open the source or initialize a GPU.
+To make the plan executable, call sirius::Relation::output() on the filtered
+relation and use the named output as the plan root.
 
 ```cpp
 #include <sirius/plan/plan.hpp>
@@ -45,7 +48,7 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
   Field fields[] = {{"id", DataType::int64, false}};
   auto schema = Schema::create(fields);
   if (!schema) return std::unexpected(std::move(schema).error());
-  auto scan = PlanNode::scan_parquet("data.parquet", *schema);
+  auto scan = Relation::scan_parquet("data.parquet", *schema);
   if (!scan) return std::unexpected(std::move(scan).error());
   auto id = scan->column(0);
   if (!id) return std::unexpected(std::move(id).error());
@@ -55,19 +58,22 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
   if (!predicate) return std::unexpected(std::move(predicate).error());
   auto filtered = scan->filter(*predicate);
   if (!filtered) return std::unexpected(std::move(filtered).error());
-  return Plan::from_root(*filtered);
+  auto output = filtered->output("result");
+  if (!output) return std::unexpected(std::move(output).error());
+  return Plan::from_root(*output);
 }
 ```
 
 If the caller already has a serialized Substrait protobuf plan, pass its bytes to
 sirius::Plan::from_substrait(). The factory returns an owned plan that can be
-inspected with `root()` or `describe()` before creating a context. It supports
+inspected with `root()` or `describe()` before creating a context. To run it, use
+`Relation::from_node(imported.root())`, attach an explicit output, and build the executable plan. It supports
 one local Parquet scan with nullable i64 columns and comparison filters. Set both
 byte-range fields (`start` and `length`) to zero for a whole-file scan.
 
 ## Prepare and run the plan
 
-The following example uses `make_plan()` above to count rows where `id > 10`.
+The following example uses `make_plan()` above to read rows where `id > 10`.
 Use a local `data.parquet` with a `REQUIRED INT64` column named `id`. An optional
 column fails the schema check even if it contains no nulls. Preparation
 resolves relative paths against the current working directory. It currently
@@ -97,7 +103,18 @@ std::expected<sirius::ExecutionReport, sirius::Error> run()
   if (!prepared) return std::unexpected(std::move(prepared).error());
   auto started = std::move(*prepared).start();
   if (!started) return std::unexpected(std::move(started).error());
-  return std::move(started->execution).wait();
+  auto report = std::move(started->execution).wait();
+  if (!report) return std::unexpected(std::move(report).error());
+
+  if (started->output) {
+    for (;;) {
+      auto batch = started->output->next();
+      if (!batch) return std::unexpected(std::move(batch).error());
+      if (!*batch) break;
+      std::cout << "Batch of " << (*batch)->array().length << " rows\n";
+    }
+  }
+  return report;
 }
 
 int main()
@@ -107,7 +124,8 @@ int main()
     std::cerr << report.error().message << '\n';
     return 1;
   }
-  std::cout << report->rows << " rows in " << report->batches << " batches\n";
+  std::cout << report->output_name() << " has " << report->rows() << " rows in "
+            << report->batches() << " batches\n";
 }
 ```
 
@@ -119,14 +137,42 @@ schema again when it opens the file.
 sirius::PreparedPlan::start() consumes the prepared plan and reports failures
 to lower or dispatch it. sirius::Execution::wait() consumes the execution and
 reports admission, file-open, or query errors. On success, the
-@ref sirius::ExecutionReport "execution report" counts the rows and batches
-that passed the filter. Sirius currently discards each output batch after
-counting it, so `started->outputs` is empty.
+@ref sirius::ExecutionReport "execution report" gives the output name, row count,
+and number of nonempty batches.
 
-Both the prepared plan and the execution keep the engine alive after the
-context is destroyed. Release both before creating another context in the same
-process. Destroying an execution without waiting requests
-cancellation and blocks until the execution finishes.
+## Read Arrow results
+
+By default, Sirius materializes the result in host memory. `start()` returns
+one reader in `started->output` even when no rows match. It combines results
+across GPUs without guaranteeing row order. You can wait before
+reading, as above, or call sirius::BatchReader::next() directly. The first
+read waits for execution to finish. A successful read returns either an owned
+@ref sirius::RecordBatch "record batch" or an empty optional at end of output.
+
+sirius::RecordBatch::array() borrows the Arrow array until the batch is moved,
+released, or destroyed. In the example, the borrow ends with each loop iteration.
+To transfer ownership, call sirius::RecordBatch::release(). The recipient must
+release the array through its callback.
+
+To interpret the buffers, call sirius::BatchReader::get_schema() with an empty `ArrowSchema`.
+The schema is available before the first read. After a successful call,
+release it with `schema.release(&schema)` when done.
+
+To hand the remaining batches to an Arrow consumer, move the reader into
+sirius::BatchReader::into_arrow_stream(). The consumer must release the
+returned `ArrowArrayStream` and each schema and array it exports through
+their individual release callbacks.
+
+For counts only, pass `PrepareOptions::defaults().with_output_delivery(OutputDelivery::discard)`
+to `prepare_with()`. Keep the named output in the plan. This skips Arrow
+conversion and leaves `started->output` empty.
+
+Prepared plans, executions, readers, and exported streams keep the engine alive.
+Release them and the context before creating another context in the same
+process, even after reading the last batch. Individual record batches can
+outlive the engine.
+Destroying a still-running execution requests cancellation and blocks until
+the worker exits.
 
 ## More documentation
 

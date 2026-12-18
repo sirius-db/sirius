@@ -3205,6 +3205,18 @@ static void SetIcebergEqualityKeyBoundMaxLength(ClientContext& context,
     iceberg_key_bound_limit(parameter, "iceberg_equality_key_bound_max_length");
 }
 
+static void SetIcebergPositionDeleteMaxFiles(ClientContext& context,
+                                             SetScope scope,
+                                             Value& parameter)
+{
+  refuse_null("iceberg_position_delete_max_files", parameter);
+  auto const limit = UBigIntValue::Get(parameter);
+  if (limit == 0) {
+    throw InvalidInputException("iceberg_position_delete_max_files must be greater than zero");
+  }
+  get_operator_params(context, scope)->iceberg_position_delete_max_files = limit;
+}
+
 static void SetEnableRuntimeDistinctBuildProbe(ClientContext& context,
                                                SetScope scope,
                                                Value& parameter)
@@ -4352,6 +4364,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.iceberg_equality_key_bound_max_length),
     SetIcebergEqualityKeyBoundMaxLength);
+
+  config.AddExtensionOption(
+    "iceberg_position_delete_max_files",
+    "Maximum Iceberg position-delete files per batch, subject to DuckDB's thread and file limits",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_position_delete_max_files),
+    SetIcebergPositionDeleteMaxFiles);
 
   add_sirius_option(
     config,
