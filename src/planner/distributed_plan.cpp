@@ -938,8 +938,13 @@ struct complete_group_pass {
         continue;
       }
       auto const& column = info->column_ids[index];
+      // Legacy virtual columns such as file_row_number use ordinary schema positions.
+      // A stored column can even have the same name and position as the generated one.
       if (column.IsRowIdColumn() || column.IsVirtualColumn() || column.HasChildren() ||
-          column.GetPrimaryIndex() >= info->names.size()) {
+          column.GetPrimaryIndex() >= info->names.size() ||
+          std::ranges::any_of(info->virtual_columns, [&](auto const& v) {
+            return v.column_id == column.GetPrimaryIndex();
+          })) {
         skip("group key not a stored column");
         continue;
       }

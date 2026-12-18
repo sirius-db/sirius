@@ -1625,6 +1625,38 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
   }
 }
 
+TEST_CASE("distribute_plan uses footer bounds for HAVING only on a stored file_row_number",
+          "[exchange][planner]")
+{
+  fixture f;
+  // The legacy option puts generated row numbers in the stored column's schema position.
+  // The two [99, 99] ranges meet only at their ends, but neither bounds those row numbers.
+  bool const generated = GENERATE(false, true);
+  f.add_table("ordinals",
+              "SELECT range::INTEGER AS x, 99::BIGINT AS file_row_number FROM range(3)",
+              10'000,
+              ", FIELD_IDS {x: 10, file_row_number: 11}");
+  auto const path = f.shared.path("ordinals");
+  auto const options =
+    generated ? ", schema = MAP {10: {name: 'x', type: 'INTEGER', default_value: NULL}}, "
+                "file_row_number = true"
+              : "";
+  auto const sql = "SELECT file_row_number, count(*) FROM read_parquet([" + path + ", " + path +
+                   "]" + options +
+                   ", hive_partitioning = false) "
+                   "GROUP BY file_row_number HAVING count(*) > 1";
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, sql, 2);
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+          std::vector<std::string>(2));
+  for (auto& p : plans) {
+    auto* grouped = find(*p, T::HASH_GROUP_BY);
+    REQUIRE(grouped);
+    auto const& partial = grouped->Cast<sirius::op::sirius_physical_grouped_aggregate>();
+    CHECK(static_cast<bool>(partial.complete_groups) == !generated);
+  }
+}
+
 TEST_CASE("distribute_plan fails on every worker when a worker sees a file of another size",
           "[exchange][planner]")
 {
