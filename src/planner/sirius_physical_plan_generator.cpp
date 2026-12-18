@@ -97,6 +97,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/gpu_scan_leaf.hpp"
+#include "planner/key_range_split.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/parquet_scan_stats.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
@@ -473,8 +474,12 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
                           ? context.registered_state->Get<plan_scans>(plan_scans::kStateKey)
                           : nullptr;
     try {
-      assign_files_to_worker(
-        *info, std::move(resolved_file_paths), op_params, listed_bytes, scans.get());
+      assign_files_to_worker(*info,
+                             std::move(resolved_file_paths),
+                             op_params,
+                             listed_bytes,
+                             scans.get(),
+                             scan_op.key_range.get());
     } catch (sirius::invalid_input_exception const& e) {
       // This worker's file list is not the one of the plan's description, or a file cannot be
       // sized. The other workers may already wait for this worker in the all-gather of
@@ -1181,6 +1186,7 @@ gpu_scan_leaf_spec leaf_spec_of(const sirius::op::sirius_physical_table_scan& sc
   spec.read_views            = scan.read_views;
   spec.dynamic_filters       = scan.sirius_dynamic_filters;
   if (scan.has_physical_overrides()) { spec.physical_types = scan.get_physical_types(); }
+  spec.key_range             = scan.key_range;
   spec.key_order             = scan.key_order;
   spec.column_bounds         = scan.column_bounds;
   spec.host_export_available = scan.host_export_available;
@@ -1233,6 +1239,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
                                                                   sirius_ctx,
                                                                   spec.read_views,
                                                                   consumer);
+  gpu_scan->key_range     = spec.key_range;
   gpu_scan->key_order     = spec.key_order;
   gpu_scan->column_bounds = spec.column_bounds;
   if (spec.admission_hint) { gpu_scan->set_admission_hint(*spec.admission_hint); }
@@ -2709,6 +2716,14 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (lists.state && given) { lists.state->given = &given->scans; }
   if (lists.state) { lists.state->describing = describe_into != nullptr; }
   prepare_scan_statement(*plan, op_params, context);
+  bool const key_range_splits =
+    op_params.distributed() && op_params.distributed_key_range_splits && sirius_ctx;
+  if (key_range_splits) {
+    planner::plan_key_range_splits(*plan,
+                                   op_params.exchange_worker,
+                                   op_params.exchange_peers.size(),
+                                   planner::parquet_scan_sources(sirius_ctx->get_scan_manager()));
+  }
   if (op_params.enable_batch_properties && sirius_ctx) {
     auto const sources = planner::parquet_scan_sources(sirius_ctx->get_scan_manager());
     planner::plan_scan_key_orders(*plan, sources);
