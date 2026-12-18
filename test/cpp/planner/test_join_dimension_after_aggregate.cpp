@@ -482,6 +482,29 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a lookup proof must use the scan's INT96 timestamp precision",
+                 "[planner][join_dimension_after_aggregate][proof_int96]")
+{
+  run("SET threads = 1");
+  parquet_table("facts",
+                "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::INTEGER AS k, CASE WHEN i % 2 = 0 "
+                "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
+  // Both dates become infinity at nanosecond precision. Reading them as ordinary timestamps
+  // would distinguish the labels and split a sum that cancels to zero into overflowing subtotals.
+  run("COPY (SELECT 1 AS id, TIMESTAMP '2300-01-01' AS label) TO '" +
+      (dir / "lookup_a.parquet").string() + "' (FORMAT parquet, write_timestamp_as_int96 true)");
+  run("COPY (SELECT 3 AS id, TIMESTAMP '2400-01-01' AS label) TO '" +
+      (dir / "lookup_b.parquet").string() + "' (FORMAT parquet, write_timestamp_as_int96 true)");
+  auto const by_label = "SELECT label, sum(v) FROM facts JOIN read_parquet('" +
+                        (dir / "lookup_*.parquet").string() + "'";
+  auto const before = sirius::planner::testing::host_parquet_queries;
+  expect_moved(
+    0, by_label + ", int96_as='timestamp_ns') ON k = id GROUP BY label HAVING sum(v) = 0", 1);
+  CHECK(sirius::planner::testing::host_parquet_queries == before);
+  expect_moved(1, by_label + ") ON k = id GROUP BY label ORDER BY label", 2);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "a lookup proof reads Parquet only when the aggregate can use it",
                  "[planner][join_dimension_after_aggregate]")
 {

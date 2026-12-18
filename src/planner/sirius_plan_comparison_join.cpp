@@ -17,6 +17,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/execution/operator/join/physical_nested_loop_join.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
@@ -52,6 +53,7 @@
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_table_scan.hpp"
+#include "parquet_multi_file_info.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/dynamic_filter/build_filter_evidence.hpp"
 #include "planner/dynamic_filter/build_key_domain.hpp"
@@ -482,6 +484,17 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
                                                     duckdb::idx_t max_rows)
 {
   if (outputs.empty() || !returns_raw_parquet_columns(get)) { return {}; }
+  // A copied scan can lose its initial reader, but keeps the bind data that set its schema.
+  // The private reader uses TIMESTAMP for INT96. Other decodings can collapse distinct values.
+  auto const& bind = get.bind_data->Cast<duckdb::MultiFileBindData>();
+  auto const* wrapped =
+    dynamic_cast<duckdb::TableFunctionMultiFileData const*>(bind.bind_data.get());
+  if (!wrapped || !wrapped->options.schema_bind_data ||
+      !verified_parquet_interface(get.bind_data.get(), context) ||
+      duckdb::ParquetScanFunction::GetFileOptions(*wrapped->options.schema_bind_data).int96_as !=
+        duckdb::ParquetInt96AsOption::TIMESTAMP) {
+    return {};
+  }
   auto const files = resolve_parquet_scan_file_paths(
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   // A small table has few files; each one is opened to count its rows.
@@ -498,7 +511,6 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     return {};
   }
 
-  auto const& bind       = get.bind_data->Cast<duckdb::MultiFileBindData>();
   auto const& column_ids = get.GetColumnIds();
   auto const& proj_ids   = get.projection_ids;
   std::vector<duckdb::idx_t> candidates;
