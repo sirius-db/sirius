@@ -22,6 +22,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,50 @@ TEST_CASE_METHOD(OrderByKeyEncodingFixture,
     "SELECT a, s, d, id FROM oke ORDER BY a DESC NULLS LAST, s ASC NULLS LAST, d DESC, id");
   check_order("SELECT d, a, id FROM oke ORDER BY d ASC NULLS FIRST, a DESC NULLS FIRST, id DESC");
   check_order("SELECT w, t, id FROM oke ORDER BY w DESC, t, id");
+}
+
+TEST_CASE_METHOD(OrderByKeyEncodingFixture,
+                 "sort_key_encoding: signed zeros, NUL bytes, long strings and DECIMAL128 keys "
+                 "match DuckDB",
+                 "[integration][gpu_execution][order_by_key_encoding]")
+{
+  // z: -0.0 and 0.0, which are one key, among values on both sides of them. n: strings with
+  // embedded NUL bytes, some a prefix of others. u: one row in thirteen is 251 to 310 bytes, past
+  // the 256 the encoded sort takes, so cuDF sorts those batches.
+  create_table(
+    "oke_edge",
+    "SELECT CAST(i AS BIGINT) AS id, "
+    "       CASE hash(i) % 5 WHEN 0 THEN CAST('-0.0' AS DOUBLE) WHEN 1 THEN CAST('0.0' AS DOUBLE) "
+    "            WHEN 2 THEN -1.5 WHEN 3 THEN 1.5 ELSE NULL END AS z, "
+    "       CASE hash(i + 1) % 6 WHEN 0 THEN 'a' WHEN 1 THEN 'a' || chr(0) "
+    "            WHEN 2 THEN 'a' || chr(0) || 'b' WHEN 3 THEN 'a' || chr(0) || chr(0) "
+    "            WHEN 4 THEN chr(0) ELSE 'ab' END AS n, "
+    "       CASE WHEN i % 13 = 0 "
+    "            THEN repeat('x', 250 + CAST(hash(i + 2) % 60 AS INTEGER)) || "
+    "                 CAST(hash(i + 3) % 7 AS VARCHAR) "
+    "            ELSE md5(CAST(hash(i + 4) % 5000 AS VARCHAR)) END AS u "
+    "FROM range(150000) AS t(i)");
+
+  check_order("SELECT z, id FROM oke_edge ORDER BY z, id");
+  check_order("SELECT z, id FROM oke_edge ORDER BY z DESC NULLS FIRST, id DESC");
+  check_order("SELECT n, id FROM oke_edge ORDER BY n, id");
+  check_order("SELECT n, id FROM oke_edge ORDER BY n DESC, id");
+  check_order("SELECT u, id FROM oke_edge ORDER BY u, id");
+  check_order("SELECT u, z, id FROM oke_edge ORDER BY u DESC, z NULLS FIRST, id");
+
+  // The native scan does not decode DECIMAL128 storage, so these rows come from parquet. 2000
+  // values on both sides of zero that need both 64-bit halves, and NULLs.
+  auto const path = temp_db_path + ".order_by_key_encoding.parquet";
+  run_ok(
+    "COPY (SELECT CAST(i AS BIGINT) AS id, "
+    "             CASE WHEN i % 41 = 0 THEN NULL "
+    "                  ELSE CAST(CAST(hash(i + 9) % 2000 AS BIGINT) - 1000 AS DECIMAL(38, 4)) * "
+    "                       123456789012345678901234567 END AS w "
+    "      FROM range(150000) AS t(i)) TO '" +
+    path + "' (FORMAT PARQUET);");
+  check_order("SELECT w, id FROM read_parquet('" + path + "') ORDER BY w, id");
+  check_order("SELECT w, id FROM read_parquet('" + path + "') ORDER BY w DESC NULLS LAST, id DESC");
+  std::filesystem::remove(path);
 }
 
 TEST_CASE_METHOD(OrderByKeyEncodingFixture,
