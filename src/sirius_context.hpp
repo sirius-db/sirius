@@ -200,10 +200,10 @@ class SiriusConnectionState : public ClientContextState {
   // Physical discovery can fail before reaching a scan seen by the optimizer.
   void capture_bound_paimon(LogicalOperator& plan, ClientContext& context)
   {
-    // ExtractPlan can run multiple optimizer passes without a QueryEnd or
-    // CanRequestRebind callback. Each pre-hook owns its own original inputs.
+    clear_captured_plan();
     bound_paimon_.emplace().capture(plan, context, paimon_provider_);
   }
+  void clear_bound_paimon() noexcept { bound_paimon_.reset(); }
   void check_bound_paimon(LogicalOperator& plan, ClientContext& context)
   {
     if (!bound_paimon_) {

@@ -1675,7 +1675,18 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   {
     REQUIRE(con.ExtractPlan(scan(1)));
     REQUIRE(con.ExtractPlan(scan(2)));
+    // ExtractPlan has no query boundary. Neither kind of plan can inherit
+    // the previous extraction's marker or GPU candidate.
+    auto state = duckdb::get_sirius_connection_state(*con.context);
+    REQUIRE(state);
+    CHECK(state->has_bound_paimon());
+    REQUIRE(con.ExtractPlan("SELECT 42"));
+    CHECK_FALSE(state->has_bound_paimon());
+    CHECK(state->take_captured_plan_if_current() != nullptr);
+    REQUIRE(con.ExtractPlan("SELECT 43"));
     auto plan = con.ExtractPlan(scan(1));
+    CHECK(state->has_bound_paimon());
+    CHECK(state->take_captured_plan_if_current() == nullptr);
     auto* get = find_policy_get(*plan);
     REQUIRE(get);
     std::unique_ptr<sirius::planner::paimon_metadata_provider const> verified;

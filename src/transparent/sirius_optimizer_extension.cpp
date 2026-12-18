@@ -302,11 +302,14 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   }
   // COPY, including COPY in a CTE, can return CHANGED_ROWS and still run on the GPU.
   // Remember the binding before DuckDB can eliminate it, independently of rewrite eligibility.
-  if (!left_to_duckdb && ctx->is_initialized() &&
-      (conn_state->has_bound_paimon() || contains_paimon_scan(plan))) {
-    conn_state->capture_bound_paimon(plan, context);
-    conn_state->stage_cte_reader_proofs(nullptr);
-    return;
+  if (!left_to_duckdb && ctx->is_initialized()) {
+    // Consecutive ExtractPlan calls have no intervening CanRequestRebind or
+    // QueryEnd. Only this pre-hook's scans can veto this optimizer run.
+    if (contains_paimon_scan(plan)) {
+      conn_state->capture_bound_paimon(plan, context);
+      return;
+    }
+    conn_state->clear_bound_paimon();
   }
   // Only a statement that can reach the GPU is rewritten; anything else must get the plan DuckDB
   // makes alone. That takes a statement that returns rows, and not the second planning pass of a
