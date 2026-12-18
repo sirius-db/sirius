@@ -276,10 +276,10 @@ sirius::exec::bound_plan lower_substrait(duckdb::Connection& conn,
     logical_plan = optimizer.Optimize(std::move(logical_plan));
   }
   logical_plan->ResolveOperatorTypes();
-  duckdb::ColumnBindingResolver resolver;
+  // Keep the bindings until the fragment's physical planner has chosen join sides. A swap
+  // would invalidate positions resolved here.
   duckdb::ColumnBindingResolver verifier(true);
   verifier.VisitOperator(*logical_plan);
-  resolver.VisitOperator(*logical_plan);
 
   return {std::move(logical_plan), std::move(prepared)};
 }

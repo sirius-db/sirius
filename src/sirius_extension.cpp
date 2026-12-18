@@ -459,10 +459,10 @@ struct SiriusTableFunctionData : public TableFunctionData {
       // to ensure types are consistent (some optimizers may have set stale types)
       plan->ResolveOperatorTypes();
 
-      ColumnBindingResolver resolver;
+      // Verify the bindings here. The physical planner resolves them to positions after it
+      // chooses join sides, which can change the order of a join's output columns.
       ColumnBindingResolver verifier(true);
       verifier.VisitOperator(*plan);
-      resolver.VisitOperator(*plan);
     } catch (...) {
       CleanupConnection(context);
       throw;

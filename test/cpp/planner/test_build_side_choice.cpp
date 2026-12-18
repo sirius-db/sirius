@@ -194,6 +194,17 @@ TEST_CASE_METHOD(build_side_fixture,
 }
 
 TEST_CASE_METHOD(build_side_fixture,
+                 "an already resolved aggregate keeps its input columns in order",
+                 "[build_side_choice]")
+{
+  auto const sql = items_by_year("where i_name like '%green%'");
+  expect_swapped(1, sql, 6'000);
+  // ExtractPlan runs the column binding resolver after the optimizer hook above.
+  auto plan = con.ExtractPlan(sql);
+  CHECK(sirius::planner::swap_unfiltered_builds(*con.context, *plan, 6'000) == 0);
+}
+
+TEST_CASE_METHOD(build_side_fixture,
                  "an unfiltered build that can be held keeps its side",
                  "[build_side_choice]")
 {

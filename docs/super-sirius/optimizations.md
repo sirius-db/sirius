@@ -502,6 +502,7 @@ Both feed the same `resolve_mark_join_result()`, which scatters the match indice
 
 **Mechanism:** No estimate of the filtered side is used.
 - At plan time, an INNER equality join whose build side has no filter below it and is not a CTE read, and whose probe side has one, is built on the probe side instead, when the build's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A build that fits in one GPU keeps the side DuckDB chose, and so does a join whose column order a CTE read, a set operation or the query result depends on.
+- The physical planner chooses sides before resolving column bindings to positions. If a fragment already reads columns by position, the planner preserves their order.
 
 The two sides are not compared while the join runs: when the filter keeps more than the scan holds, the join builds on the larger side.
 

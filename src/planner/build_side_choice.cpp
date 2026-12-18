@@ -20,6 +20,8 @@
 
 #include <duckdb/common/enums/expression_type.hpp>
 #include <duckdb/common/enums/join_type.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_filter.hpp>
 #include <duckdb/planner/operator/logical_order.hpp>
@@ -103,6 +105,19 @@ void remap(duckdb::LogicalOperator& op, std::vector<projection_map> const& maps)
   }
 }
 
+/// A fragment can supply an already resolved plan. A second binding pass leaves a positional
+/// reference untouched, even inside an aggregate or a predicate.
+bool reads_by_position(duckdb::LogicalOperator const& op)
+{
+  bool positional = false;
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    op, [&](duckdb::unique_ptr<duckdb::Expression> const* expression) {
+      duckdb::ExpressionIterator::VisitExpressionClass(
+        **expression, duckdb::ExpressionClass::BOUND_REF, [&](auto const&) { positional = true; });
+    });
+  return positional;
+}
+
 /// Whether the output of child @p child of @p op must keep its column order, when @p op's must
 /// (@p keeps): a join that swaps its sides puts its right side's columns first.
 bool child_keeps_order(duckdb::LogicalOperator const& op,
@@ -160,11 +175,14 @@ std::size_t swap_below(duckdb::ClientContext& context,
   // DuckDB's own swap runs before its last column lifetime pass, which rebuilds the projection
   // maps. This one runs after it: a swap below reorders the output of a child of @p plan, in which
   // @p plan's projection maps hold positions.
-  auto const maps     = projection_maps(plan);
-  std::size_t swapped = 0;
+  auto const positional = reads_by_position(plan);
+  auto const maps       = projection_maps(plan);
+  std::size_t swapped   = 0;
   for (std::size_t i = 0; i < plan.children.size(); ++i) {
-    swapped += swap_below(
-      context, *plan.children[i], min_build_bytes, child_keeps_order(plan, i, maps, keeps_order));
+    swapped += swap_below(context,
+                          *plan.children[i],
+                          min_build_bytes,
+                          positional || child_keeps_order(plan, i, maps, keeps_order));
   }
   if (swapped > 0) { remap(plan, maps); }
   if (keeps_order || !swappable(plan)) { return swapped; }
