@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -85,8 +86,8 @@ struct header {
 /// The key a position delete names this file by: delete_key, or location when that is empty.
 [[nodiscard]] std::string_view effective_delete_key(data_file const& file) noexcept;
 
-/// A complete declaration of one scan: what to read, never how to reach it. Built only by
-/// request_builder; immutable afterwards.
+/// A complete declaration of one scan: what to read, never how to reach it. Built by
+/// request_builder; only whole-object move assignment can replace a non-const instance.
 class request {
  public:
   request(request&&) noexcept        = default;
@@ -126,7 +127,22 @@ class request {
 
  private:
   friend class request_builder;
+  friend std::shared_ptr<request const> copy_request(request const& source);
   request() = default;
+  request(lake::header&& head,
+          std::vector<column>&& columns,
+          std::vector<data_file>&& files,
+          std::vector<delete_file>&& deletes,
+          std::uint64_t identity_bytes,
+          std::uint64_t charged_bytes) noexcept
+    : _header(std::move(head)),
+      _columns(std::move(columns)),
+      _files(std::move(files)),
+      _deletes(std::move(deletes)),
+      _identity_bytes(identity_bytes),
+      _charged_bytes(charged_bytes)
+  {
+  }
 
   lake::header _header;
   std::vector<column> _columns;
@@ -141,6 +157,9 @@ class request {
 /// whether or not it passes validation. File order, reference order, labels and advisory row
 /// counts are not part of it.
 [[nodiscard]] std::vector<std::byte> canonical_identity(request const& request);
+
+/// An independent immutable copy with no writable alias, charged for its own capacities.
+[[nodiscard]] std::shared_ptr<request const> copy_request(request const& source);
 
 /// Collects a declaration. A call that refuses its argument throws lake_scan_error in phase
 /// construction, leaves the argument untouched and the builder usable. A bound of the grammar

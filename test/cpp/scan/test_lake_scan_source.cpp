@@ -585,14 +585,24 @@ TEST_CASE_METHOD(fixture,
   lake::on_bind_refusal(*con->context, {});
   REQUIRE(con->Query("SELECT * FROM " + marker(99))->HasError());
   CHECK(reports->size() == 3);
-  auto g = admit({{1, r}});
+  auto g               = admit({{1, r}});
+  auto const installed = lookup(1).value;
+  auto const expected  = lake::canonical_identity(*r);
+  REQUIRE(installed != nullptr);
+  REQUIRE(installed->files().size() == 1);
+  CHECK(installed->files()[0].location == "/abs/p");
+  CHECK(installed->files()[0].size == 128);
+  CHECK(installed->identity_bytes() == r->identity_bytes());
+  CHECK(lake::canonical_identity(*installed) == expected);
   auto reject =
     [&](std::vector<lake::declared_scan> batch, C cls, R reason, lake::lake_limits limits = {}) {
       invalid([&] { admit(batch, limits); }, cls, reason);
       for (int id : {2, 3, 4})
         invalid([&] { (void)lookup(id); }, C::invalid, R::lake_scan_undeclared);
-      REQUIRE(lookup(1).generation == g);
-      REQUIRE(lookup(1).value == r);
+      auto const current = lookup(1);
+      REQUIRE(current.generation == g);
+      REQUIRE(current.value == installed);
+      CHECK(lake::canonical_identity(*current.value) == expected);
     };
   reject({{-1, r}}, C::invalid, R::lake_invalid_field);
   reject({{2, nullptr}}, C::invalid, R::lake_invalid_field);
@@ -1426,6 +1436,158 @@ TEST_CASE_METHOD(fixture,
   fails("SELECT * FROM " + marker(), C::failed, R::lake_file_schema, P::execution);
   CHECK(obs->footers.load() == 1);
   CHECK(obs->decodes.load() == 0);
+}
+
+TEST_CASE_METHOD(fixture,
+                 "An installed lake scan keeps its request when the caller replaces it",
+                 "[integration][lake_scan]")
+{
+  auto const a_file           = local(write("alias_a", "SELECT 11::BIGINT a"));
+  auto const b_file           = local(write("alias_b", "SELECT 22::BIGINT a"));
+  auto const expected_a       = request({a_file});
+  auto const expected_b       = request({b_file});
+  auto const expected_a_bytes = lake::canonical_identity(*expected_a);
+  auto const expected_b_bytes = lake::canonical_identity(*expected_b);
+  REQUIRE(a_file.location != b_file.location);
+  REQUIRE_FALSE(a_file.version.has_value());
+  REQUIRE_FALSE(b_file.version.has_value());
+  REQUIRE(expected_a_bytes != expected_b_bytes);
+
+  auto build_mutable = [](lake::data_file file) {
+    lake::request_builder builder;
+    lake::header h;
+    h.profile_version = 1;
+    builder.set_header(std::move(h));
+    builder.add_column(column("a", T::BIGINT));
+    builder.add_file(std::move(file));
+    return std::move(builder).build();
+  };
+  auto check_describes_a = [&](lake::request const& actual) {
+    REQUIRE(actual.files().size() == 1);
+    CHECK(actual.files()[0].location == a_file.location);
+    CHECK(actual.files()[0].size == a_file.size);
+    CHECK_FALSE(actual.files()[0].version.has_value());
+    CHECK(actual.identity_bytes() == expected_a->identity_bytes());
+    CHECK(lake::canonical_identity(actual) == expected_a_bytes);
+  };
+  auto gpu_query = [&](std::int64_t id) {
+    auto const cpus_before  = obs->cpu_attempts.load();
+    auto const stats_before = get_transparent_execution_stats(*con);
+    auto out                = query("SELECT * FROM " + marker(id));
+    auto const stats_after  = get_transparent_execution_stats(*con);
+    require_execution_path(stats_before, stats_after, execution_path::gpu);
+    CHECK(obs->cpu_attempts.load() == cpus_before);
+    return out;
+  };
+
+  SECTION("replacement after bind keeps bound request, SQL rows and retired handle")
+  {
+    auto caller      = std::make_shared<lake::request>(build_mutable(a_file));
+    auto const gen   = admit({{1, caller}});
+    auto const bound = lake::bind_declared_scan(*con->context, 1);
+    REQUIRE(bound != nullptr);
+    REQUIRE(bound->entry.value != nullptr);
+    CHECK(bound->entry.generation == gen);
+    CHECK(bound->entry.scan_id == 1);
+    check_describes_a(*bound->entry.value);
+    CHECK(obs->open_attempts.load() == 0);
+    CHECK(obs->stat_attempts.load() == 0);
+
+    auto b_versioned    = b_file;
+    b_versioned.version = {lake::version_kind::strong_etag, "\"v1\""};
+    *caller             = build_mutable(b_versioned);
+    REQUIRE(caller->files().size() == 1);
+    CHECK(caller->files()[0].location == b_file.location);
+    CHECK(caller->files()[0].size == b_file.size);
+    REQUIRE(caller->files()[0].version.has_value());
+    CHECK(caller->files()[0].version->value == "\"v1\"");
+    CHECK(lake::canonical_identity(*caller) != expected_a_bytes);
+
+    invalid([&] { admit({{2, caller}}); }, C::unsupported, R::lake_version_local);
+    invalid([&] { (void)lake::find_declared_scan(*con->context, 2); },
+            C::invalid,
+            R::lake_scan_undeclared);
+    CHECK(obs->open_attempts.load() == 0);
+    CHECK(obs->stat_attempts.load() == 0);
+
+    CHECK(bound->entry.generation == gen);
+    check_describes_a(*bound->entry.value);
+    auto const live = lake::find_declared_scan(*con->context, 1);
+    CHECK(live.generation == gen);
+    CHECK(live.scan_id == 1);
+    REQUIRE(live.value != nullptr);
+    check_describes_a(*live.value);
+
+    CHECK(gpu_query(1) == rows{{"11"}});
+    install(expected_b, 3);
+    CHECK(gpu_query(3) == rows{{"22"}});
+
+    lake::retire_scans(*con->context, gen);
+    invalid([&] { (void)lake::find_declared_scan(*con->context, 1); },
+            C::invalid,
+            R::lake_scan_undeclared);
+    invalid([&] { (void)lake::bind_declared_scan(*con->context, 1); },
+            C::invalid,
+            R::lake_scan_undeclared);
+    REQUIRE(con->Query("SELECT * FROM " + marker(1))->HasError());
+    CHECK(bound->entry.generation == gen);
+    REQUIRE(bound->entry.value != nullptr);
+    check_describes_a(*bound->entry.value);
+  }
+
+  SECTION("replacement after bind keeps certified provider identity")
+  {
+    auto caller      = std::make_shared<lake::request>(build_mutable(a_file));
+    auto const gen   = admit({{1, caller}});
+    auto const bound = lake::bind_declared_scan(*con->context, 1);
+    REQUIRE(bound != nullptr);
+    CHECK(bound->entry.generation == gen);
+    CHECK(obs->open_attempts.load() == 0);
+    CHECK(obs->stat_attempts.load() == 0);
+
+    auto b_versioned    = b_file;
+    b_versioned.version = {lake::version_kind::strong_etag, "\"v1\""};
+    *caller             = build_mutable(b_versioned);
+    install(expected_b, 3);
+    auto const b_key = check_plan(3, expected_b);
+    auto const a_key = check_plan(1, expected_a);
+    CHECK(a_key != b_key);
+    CHECK(obs->open_attempts.load() == 0);
+    CHECK(obs->stat_attempts.load() == 0);
+  }
+
+  SECTION("replacement before first lookup or bind keeps admitted request")
+  {
+    auto caller    = std::make_shared<lake::request>(build_mutable(a_file));
+    auto const gen = admit({{1, caller}});
+    CHECK(obs->open_attempts.load() == 0);
+    CHECK(obs->stat_attempts.load() == 0);
+
+    *caller = build_mutable(b_file);
+    REQUIRE(caller->files().size() == 1);
+    CHECK(caller->files()[0].location == b_file.location);
+    CHECK(caller->files()[0].size == b_file.size);
+    CHECK_FALSE(caller->files()[0].version.has_value());
+    CHECK(lake::canonical_identity(*caller) == expected_b_bytes);
+
+    CHECK(gpu_query(1) == rows{{"11"}});
+    admit({{2, caller}});
+    CHECK(gpu_query(2) == rows{{"22"}});
+    auto const b_key = check_plan(2, expected_b);
+    auto const a_key = check_plan(1, expected_a);
+    CHECK(a_key != b_key);
+
+    auto const live = lake::find_declared_scan(*con->context, 1);
+    CHECK(live.generation == gen);
+    REQUIRE(live.value != nullptr);
+    check_describes_a(*live.value);
+
+    lake::retire_scans(*con->context, gen);
+    invalid([&] { (void)lake::find_declared_scan(*con->context, 1); },
+            C::invalid,
+            R::lake_scan_undeclared);
+    CHECK(gpu_query(2) == rows{{"22"}});
+  }
 }
 
 }  // namespace

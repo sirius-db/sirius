@@ -201,8 +201,9 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
   std::vector<request const*> requests;
   requests.reserve(scans.size());
   for (auto const& scan : scans) {
-    if (scan.scan_id < 0 || !scan.value)
-      refuse(reason::lake_invalid_field, "a scan id below 0 or a declaration without a request");
+    if (scan.scan_id < 0 || !scan.value || scan.value->columns().empty())
+      refuse(reason::lake_invalid_field,
+             "a scan id below 0, a declaration without a request, or a moved-from request");
     requests.push_back(scan.value.get());
   }
   auto const serves = engine_capabilities();
@@ -212,12 +213,34 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
   for (auto const* request : requests)
     check_route(*request);
 
+  std::unordered_set<std::int64_t> ids;
+  ids.reserve(scans.size());
+  for (auto const& scan : scans) {
+    if (!ids.insert(scan.scan_id).second)
+      refuse(reason::lake_duplicate_scan,
+             "a scan id is repeated, or not above every id declared on this connection");
+  }
+
+  std::unordered_map<request const*, std::shared_ptr<request const>> copies;
+  copies.reserve(scans.size());
+  std::vector<request const*> copied_requests;
+  copied_requests.reserve(scans.size());
+  std::vector<std::shared_ptr<bound_declaration>> prepared;
+  prepared.reserve(scans.size());
+  for (auto const& scan : scans) {
+    auto& copy = copies[scan.value.get()];
+    if (!copy) copy = copy_request(*scan.value);
+    copied_requests.push_back(copy.get());
+    prepared.push_back(std::make_shared<bound_declaration>(
+      bound_declaration{{0, scan.scan_id, copy}, options.observer}));
+  }
+  validate_statement(copied_requests, limits);
+
   auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
   std::lock_guard lock(catalog->mutex);
-  std::unordered_set<std::int64_t> ids;
   auto highest = catalog->highest_declared;
   for (auto const& scan : scans) {
-    if (scan.scan_id <= catalog->highest_declared || !ids.insert(scan.scan_id).second)
+    if (scan.scan_id <= catalog->highest_declared)
       refuse(reason::lake_duplicate_scan,
              "a scan id is repeated, or not above every id declared on this connection");
     highest = std::max(highest, scan.scan_id);
@@ -225,10 +248,9 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
   auto const generation = catalog->next_generation;
   std::size_t installed = 0;
   try {
-    for (auto const& scan : scans) {
-      catalog->scans.emplace(scan.scan_id,
-                             std::make_shared<bound_declaration const>(bound_declaration{
-                               {generation, scan.scan_id, scan.value}, options.observer}));
+    for (std::size_t i = 0; i < scans.size(); ++i) {
+      prepared[i]->entry.generation = generation;
+      catalog->scans.emplace(scans[i].scan_id, std::move(prepared[i]));
       ++installed;
     }
   } catch (...) {

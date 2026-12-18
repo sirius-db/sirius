@@ -92,9 +92,9 @@ class statement_report {
 /**
  * @brief Installs a batch as one generation or leaves the catalog unchanged.
  *
- * Checks requests, aggregate limits and routes without opening files. IDs may be unordered
- * within a batch but must be distinct and above the connection's previous maximum. A handle
- * bound after retirement must not resolve an old ID to a different request.
+ * Checks requests, aggregate limits and routes without opening files, keeping an immutable copy
+ * of each request. IDs may be unordered within a batch, distinct and above the connection's prior
+ * maximum. A handle bound after retirement must not resolve an old ID to a different request.
  *
  * @return The generation, for retire_scans().
  * @throws lake_scan_error on a validation refusal.

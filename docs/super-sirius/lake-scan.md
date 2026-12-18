@@ -10,8 +10,8 @@ accepts one. The SQL marker `sirius_lake_scan(BIGINT)` names an installed scan.
 
 ## The request
 
-`lake::request_builder` collects a declaration and `build()` returns an immutable
-`lake::request`:
+`lake::request_builder` collects a declaration and `build()` returns a `lake::request` with no
+field mutators:
 
 - a header: the request version, the profile (`parquet_files` or `iceberg`) and its version, the
   file format, an optional selector and a diagnostic label;
@@ -52,11 +52,12 @@ flags does not enable a reader.
 ## Declaring and binding scans
 
 `lake::declare_scans` in `src/op/scan/lake/lake_scan_catalog.hpp` installs the whole batch
-as one generation or leaves the catalog unchanged. IDs are nonnegative `BIGINT` values.
-Within a batch they can appear in any order, but must be distinct and greater than every ID
-previously installed on that connection. `lake::retire_scans` removes a generation from
-lookup without making its IDs reusable. A statement that has already bound an ID keeps its
-request and schema.
+as one generation or leaves the catalog unchanged, keeping an immutable copy of each admitted
+request so replacing a caller's `lake::request` cannot change an installed or bound scan. IDs
+are nonnegative `BIGINT` values. Within a batch they can appear in any order, but must be
+distinct and greater than every ID previously installed on that connection.
+`lake::retire_scans` removes a generation from lookup without making its IDs reusable. A
+statement that has already bound an ID keeps its request and schema.
 
 For example, after the engine installs ID 7, `SELECT * FROM sirius_lake_scan(7)` reads that
 assignment on the same connection. A null, negative, unknown or retired ID fails to bind.
@@ -102,8 +103,13 @@ not split it across workers, substitute pinned rows or replay the statement on t
 | Kind | Beyond it | Where |
 |---|---|---|
 | Structural bounds of grammar version 1: the bytes of one string and the counts of columns, files, delete files, ranges and references | `invalid`, before the value is copied or retained | constants of `lake::lake_limits` |
-| Capability limits of this build: the files, delete files, ranges, references and columns of one request and of one statement, and the charged bytes of a statement | `unsupported` | members of `lake::lake_limits`; the defaults are provisional |
+| Capability limits of this build: the files, delete files, ranges, references and columns per request and per batch, and the charged bytes per batch | `unsupported` | members of `lake::lake_limits`; the defaults are provisional |
 | Resource bounds of the process | `failed` | none yet: no separate process-wide admission limit in this build |
+
+`lake::declare_scans` checks the `statement_*` limits over the requests in that call.
+If a SQL statement uses IDs from different generations, binding them does not recheck
+the combined totals. A caller that needs a limit across generations can pass all the
+participating requests together to `lake::validate_statement` before running the query.
 
 ## Outcomes
 
