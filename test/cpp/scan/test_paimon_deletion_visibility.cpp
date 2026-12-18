@@ -51,7 +51,10 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     std::swap(files[0], files[1]);
     CHECK_THROWS_AS(measure(), std::invalid_argument);
     std::swap(files[0], files[1]);
-    files[0].source.rows = 10;
+    files[1].source.rows = 10;
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
+    // An explicit no-deletions decision is still bound to its own file.
+    files[1] = {{"other", 9}, no_deletions{}};
     CHECK_THROWS_AS(measure(), std::invalid_argument);
   }
   SECTION("extra or missing decision with unchanged input")
@@ -74,6 +77,8 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
       positions = original(files, {{0, 6, 2}, {0, start, 2}, {1, 0, 1}});
       CHECK_THROWS_AS(measure(), std::invalid_argument);
     }
+    positions = original(files, {{0, 6, 3}, {1, 0, 0}, {1, 0, 2}});
+    CHECK_THROWS_AS(measure(), std::invalid_argument);
     positions = original(files, {{0, 6, 3}, {1, std::numeric_limits<int64_t>::max(), 2}});
     CHECK_THROWS_AS(measure(), std::invalid_argument);
     positions = original(files, {{0, 0, 2}, {1, 2, 2}});
@@ -212,8 +217,13 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
     {{"a", 21}, bitmap{0x80, 0x11, 0x0a}}, {{"b", 8}, no_deletions{}}, {{"c", 9}, bitmap{1, 1}}};
   auto positions = original(files, {{0, 6, 3}, {0, 16, 4}, {1, 0, 2}, {2, 0, 2}, {2, 8, 1}});
   values ids{6, 7, 8, 16, 17, 18, 19, 100, 101, 200, 201, 208};
+  std::weak_ptr<owning_table_view> source;
   auto run = [&](deletion_mask_bytes budget) {
-    return apply_deletion_vectors(gpu.upload(ids), positions, files, budget, gpu.stream, gpu.mr);
+    auto owner = std::make_shared<owning_table_view>(gpu.upload(ids));
+    source     = owner;
+    auto view  = owner->view();
+    return apply_deletion_vectors(
+      owning_table_view{std::move(owner), view}, positions, files, budget, gpu.stream, gpu.mr);
   };
   CHECK_THROWS_AS(run({4, 17}), std::length_error);
   CHECK_THROWS_AS(run({5, 16}), std::length_error);
@@ -222,20 +232,15 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
     REQUIRE_THROWS_AS(run({5, 17}), rmm::out_of_memory);
     CHECK(hooks.checkpoint_reached);
     CHECK_FALSE(hooks.retained.has_value());
+    CHECK(source.expired());
   }
   // Both exceptional cleanup and normal completion must retain unjoined reads.
   using point = detail::read_checkpoint;
   for (auto stage :
        std::array<std::optional<point>, 3>{point::COPY, point::PAYLOAD_GATHER, std::nullopt}) {
-    auto owner                              = std::make_shared<owning_table_view>(gpu.upload(ids));
-    std::weak_ptr<owning_table_view> source = owner;
-    auto view                               = owner->view();
     {
       detail::read_retirement_test_hooks hooks(stage, true);
-      REQUIRE_THROWS_AS(
-        apply_deletion_vectors(
-          owning_table_view{std::move(owner), view}, positions, files, {5, 17}, gpu.stream, gpu.mr),
-        sirius::unjoined_gpu_work);
+      REQUIRE_THROWS_AS(run({5, 17}), sirius::unjoined_gpu_work);
       CHECK(hooks.checkpoint_reached == stage.has_value());
       CHECK_FALSE(source.expired());
     }
@@ -278,20 +283,27 @@ TEST_CASE("Paimon deletion vectors hide the old file across reinsertion and rere
   // at row zero with value 78007. Its obsolete value 78002 must stay hidden.
   values original_rows{78002, 102727, 134707, 93106, 102728, 134708, 93107};
   values updated{102728, 134708, 93107};
-  std::vector<file_deletions> files{{{"base", 4}, bitmap{0x0f}}, {{"updates", 3}, no_deletions{}}};
-  auto run = [&](row_lineage const& positions) {
+  std::vector<file_deletions> const four_files{{{"base", 4}, bitmap{0x0f}},
+                                               {{"updates", 3}, no_deletions{}}};
+  auto run = [&](row_lineage const& positions, std::vector<file_deletions> const& files) {
     return gpu.download(apply_deletion_vectors(
       gpu.upload(original_rows), positions, files, {1, 9}, gpu.stream, gpu.mr));
   };
-  auto four = original(files, {{0, 0, 4}, {1, 0, 3}});
-  CHECK(run(four) == updated);
-  files.push_back({{"reinsert", 1}, no_deletions{}});
+  auto four = original(four_files, {{0, 0, 4}, {1, 0, 3}});
+  CHECK(run(four, four_files) == updated);
+  auto six_files = four_files;
+  six_files.push_back({{"reinsert", 1}, no_deletions{}});
   original_rows.push_back(78007);
-  auto six = original(files, {{0, 0, 4}, {1, 0, 3}, {2, 0, 1}});
-  CHECK_THROWS_AS(run(four), std::invalid_argument);
-  CHECK(run(six) == values{102728, 134708, 93107, 78007});
-  files.pop_back();
+  auto six = original(six_files, {{0, 0, 4}, {1, 0, 3}, {2, 0, 1}});
+  {
+    // Only the decisions are stale. The eight decoded rows match the new lineage.
+    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY);
+    CHECK_THROWS_AS(run(six, four_files), std::invalid_argument);
+    CHECK_FALSE(hooks.checkpoint_reached);
+  }
+  CHECK(run(six, six_files) == values{102728, 134708, 93107, 78007});
   original_rows.pop_back();
-  CHECK(run(four) == updated);
+  CHECK_THROWS_AS(run(four, six_files), std::invalid_argument);
+  CHECK(run(four, four_files) == updated);
 }
 }  // namespace
