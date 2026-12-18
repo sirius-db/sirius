@@ -867,13 +867,21 @@ connectionless_run_outcome run_connectionless_bound_scan(
 }
 
 void require_interrupt_failure(std::exception_ptr error,
-                               std::optional<sirius::transparent::failure_cause> const& failure)
+                               std::optional<sirius::transparent::failure_cause> const& failure,
+                               bool owner_polling)
 {
   REQUIRE(error != nullptr);
-  CHECK_THROWS_AS(std::rethrow_exception(error), duckdb::InterruptException);
   REQUIRE(failure.has_value());
   CHECK(failure->cause == sirius::transparent::late_failure_cause::other);
-  CHECK(failure->detail == duckdb::InterruptException{}.what());
+  try {
+    std::rethrow_exception(error);
+  } catch (sirius::query_interrupted const& e) {
+    CHECK(failure->detail == e.what());
+  } catch (duckdb::InterruptException const& e) {
+    // Only the execution owner can win the race against the native preparation gate.
+    CHECK(owner_polling);
+    CHECK(failure->detail == e.what());
+  }
 }
 
 }  // namespace
@@ -1007,7 +1015,7 @@ TEST_CASE_METHOD(
     }
     REQUIRE(status == std::future_status::ready);
     auto out = worker.get();
-    require_interrupt_failure(out.error, out.retired_failure);
+    require_interrupt_failure(out.error, out.retired_failure, /*owner_polling=*/true);
     CHECK(out.quiescent);
     CHECK(out.values.empty());
     CHECK(sync->decoded.load() == 0);
@@ -1143,7 +1151,7 @@ TEST_CASE_METHOD(single_slot_bound_scan_fixture,
     }
 
     auto retired = std::move(window).finish();
-    require_interrupt_failure(prep_error, retired.failure());
+    require_interrupt_failure(prep_error, retired.failure(), /*owner_polling=*/false);
     CHECK(sync->decoded.load() == 0);
     CHECK_FALSE(runtime->window_completion(qid));
     CHECK(runtime->get_scan_manager().num_active_queries() == 0);
