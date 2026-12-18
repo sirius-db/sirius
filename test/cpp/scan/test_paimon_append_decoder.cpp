@@ -492,6 +492,7 @@ struct scheduled_scan {
   std::counting_semaphore<> published{0};
   std::binary_semaphore pressure{0};
   bool relabel = false;
+  std::optional<sm::stop_reason> first_stop;
   sm::preparation_wakeup wake;
   std::shared_ptr<prep::sink> out = std::make_shared<prep::sink>();
   prep::fixture runner;
@@ -507,7 +508,8 @@ struct scheduled_scan {
 
   void start(group_limits limits,
              std::vector<std::shared_ptr<append_split const>> splits,
-             std::function<void(int)> on_open = {})
+             std::function<void(int)> on_open = {},
+             bool observe_stop                = false)
   {
     auto source = make_append_source(
       std::move(splits),
@@ -528,6 +530,21 @@ struct scheduled_scan {
         if (on_open) on_open(i);
         return ctx;
       });
+    if (observe_stop) {
+      // Observe the first notification before cleanup can upgrade the reason.
+      // Frontends may translate cancellation to different exception types.
+      source.try_claim = [this, claim = std::move(source.try_claim)] {
+        auto result = claim();
+        if (auto* job = std::get_if<sm::preparation_job>(&result)) {
+          *job = sm::preparation_job{
+            [this, work = std::move(*job)](sm::preparation_stop_token stop) mutable {
+              std::stop_callback observe(stop.token(), [&] { first_stop = stop.reason(); });
+              return work.run(stop);
+            }};
+        }
+        return result;
+      };
+    }
     runner.coordinator.after_publication_for_testing(
       [this](size_t, auto const&, size_t) { published.release(); });
     runner.register_source({std::move(source.coalescer),
@@ -671,16 +688,15 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
     {
       f.write(279);
       auto held = run.runner.make_hold();
-      run.start(f.limits, {f.split}, [held](int) { held->wait(10s); });
+      run.start(f.limits, {f.split}, [held](int) { held->wait(10s); }, true);
       REQUIRE(held->await(10s));
       run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
       held->release();
       run.runner.finish();
       REQUIRE(run.opened.load() == 1);
       REQUIRE_FALSE(run.published.try_acquire());
-      auto error = run.runner.completion.terminal_error();
-      REQUIRE(error != nullptr);
-      REQUIRE_THROWS_AS(std::rethrow_exception(error), duckdb::InterruptException);
+      REQUIRE(run.runner.completion.terminal_error() != nullptr);
+      REQUIRE(run.first_stop == sm::stop_reason::user_cancel);
     }
     SECTION("later metadata fails while the first output is borrowed")
     {
