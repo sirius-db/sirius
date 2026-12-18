@@ -238,14 +238,18 @@ std::strong_ordering compare_window_keys(window_key_spec const& spec,
   return std::strong_ordering::equal;
 }
 
+window_key_value extract_window_scalar(cudf::scalar const& scalar, ::cuda::stream_ref stream)
+{
+  if (!scalar.is_valid(stream)) { return {scalar.type(), std::monostate{}}; }
+  return cudf::type_dispatcher(scalar.type(), scalar_to_key_value_fn{scalar, stream});
+}
+
 window_key_value extract_key_cell(cudf::column_view col,
                                   cudf::size_type row,
                                   ::cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
-  auto const s = cudf::get_element(col, row, stream, mr);
-  if (!s->is_valid(stream)) { return {col.type(), std::monostate{}}; }
-  return cudf::type_dispatcher(col.type(), scalar_to_key_value_fn{*s, stream});
+  return extract_window_scalar(*cudf::get_element(col, row, stream, mr), stream);
 }
 
 std::pair<window_key_tuple, window_key_tuple> extract_endpoint_keys(

@@ -19,6 +19,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/window/cumulative.hpp"
 #include "op/window/framed.hpp"
+#include "op/window/range_index.hpp"
 #include "op/window/ranking.hpp"
 #include "op/window/whole_partition.hpp"
 
@@ -38,23 +39,34 @@ namespace sirius::op {
 class window_framed_task_data final : public pipelineable_operator_data {
  public:
   window_framed_task_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
-                          std::size_t primary_slot)
-    : pipelineable_operator_data(std::move(batches)), _primary_slot(primary_slot)
+                          std::size_t primary_slot,
+                          window_range_descriptor const* range = nullptr,
+                          window_group_carries const* carries  = nullptr)
+    : pipelineable_operator_data(std::move(batches)),
+      _primary_slot(primary_slot),
+      _range(range),
+      _carries(carries)
   {
   }
 
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
     std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
   {
-    auto replacement = std::make_unique<window_framed_task_data>(std::move(batches), _primary_slot);
+    auto replacement = std::make_unique<window_framed_task_data>(
+      std::move(batches), _primary_slot, _range, _carries);
     replacement->adopt_row_identity(*this);
     return replacement;
   }
 
   [[nodiscard]] std::size_t primary_slot() const noexcept { return _primary_slot; }
 
+  [[nodiscard]] window_range_descriptor const* range() const noexcept { return _range; }
+  [[nodiscard]] window_group_carries const* carries() const noexcept { return _carries; }
+
  private:
   std::size_t _primary_slot;
+  window_range_descriptor const* _range;
+  window_group_carries const* _carries;
 };
 
 /// The input a window needs, and so the exchange the planner puts under it.
@@ -170,6 +182,8 @@ class sirius_physical_window : public sirius_physical_operator {
   /// Framed evaluation plan when in framed mode, or nullptr otherwise.
   [[nodiscard]] framed_window_plan const* framed_plan() const noexcept;
 
+  void set_carry_index(std::shared_ptr<window_range_index> index, bool carry_only);
+
   /// Logical target types for full-key columns that must be widened when indexed (e.g. a RANGE
   /// offset's order key), aligned with `(partition_columns ++ order.columns)`.
   [[nodiscard]] std::vector<std::optional<cudf::data_type>> restore_key_types() const;
@@ -198,6 +212,9 @@ class sirius_physical_window : public sirius_physical_operator {
     framed_window_plan plan;
     framed_cut_mode cut_mode;
     std::size_t next_partition = 0;
+    std::shared_ptr<window_range_index> carry_index{};
+    std::optional<std::vector<window_group_carries>> carries{};
+    bool carry_only = false;
   };
 
   /// Cold-start estimate of the memory a task needs for a bucket.

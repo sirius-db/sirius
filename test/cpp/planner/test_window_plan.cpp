@@ -160,12 +160,23 @@ TEST_CASE("whole-partition window planning admits frames that cover the whole pa
              "PARTITION BY p",
              "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
              "PARTITION BY p RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
-             // The order cannot change an aggregate over the whole partition, so none is sorted.
              "ORDER BY p ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
              "PARTITION BY q ORDER BY p RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING");
-  auto logical = fixture.bind(std::string("SELECT sum(v) OVER (") + clause + ") FROM w");
-  auto plan    = plan_window(find_window(*logical));
-  REQUIRE(plan.expressions.size() == 1);
+  auto logical       = fixture.bind(std::string("SELECT sum(v) OVER (") + clause + ") FROM w");
+  auto plan          = plan_window(find_window(*logical));
+  bool const ordered = std::string_view(clause).find("ORDER BY") != std::string_view::npos;
+  CHECK(plan.kind == (ordered ? window_kind::framed : window_kind::whole_partition));
+  REQUIRE(plan.expressions.size() + plan.framed.size() == 1);
+}
+
+TEST_CASE("whole-partition windows can ignore an unusable order key",
+          "[planner][window_plan][window_carry]")
+{
+  window_fixture fixture;
+  auto logical = fixture.bind(
+    "SELECT sum(v) OVER (ORDER BY [p] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    " FROM w");
+  CHECK(plan_window(find_window(*logical)).kind == window_kind::whole_partition);
 }
 
 TEST_CASE("whole-partition window planning rejects unsupported bound semantics",
@@ -433,15 +444,16 @@ TEST_CASE("running aggregate planning records the order keys and bound types",
     "count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND "
     "CURRENT ROW) FROM w");
   auto plan = plan_window(find_window(*logical));
-  CHECK(plan.kind == window_kind::cumulative);
+  CHECK(plan.kind == window_kind::framed);
+  CHECK(plan_window(find_window(*logical), false).kind == window_kind::cumulative);
   CHECK(plan.rankings.empty());
-  REQUIRE(plan.expressions.size() == 4);
-  CHECK(plan.expressions[0].function == aggregate_id::sum);
-  CHECK(plan.expressions[0].result_type == duckdb::LogicalType::HUGEINT);
-  CHECK(plan.expressions[1].function == aggregate_id::max);
-  CHECK(plan.expressions[1].result_type == duckdb::LogicalType::DECIMAL(18, 2));
-  CHECK(plan.expressions[2].function == aggregate_id::count);
-  CHECK(plan.expressions[3].function == aggregate_id::count_star);
+  REQUIRE(plan.framed.size() == 4);
+  CHECK(plan.framed[0].function == aggregate_id::sum);
+  CHECK(plan.framed[0].result_type == duckdb::LogicalType::HUGEINT);
+  CHECK(plan.framed[1].function == aggregate_id::max);
+  CHECK(plan.framed[1].result_type == duckdb::LogicalType::DECIMAL(18, 2));
+  CHECK(plan.framed[2].function == aggregate_id::count);
+  CHECK(plan.framed[3].function == aggregate_id::count_star);
   CHECK(plan.partition_slots.size() == 1);
   REQUIRE(plan.order.columns.size() == 1);
   CHECK(plan.order.directions[0] == cudf::order::DESCENDING);
@@ -457,10 +469,11 @@ TEST_CASE("running aggregate planning accepts a window without PARTITION BY and 
     "SELECT min(v) OVER (ORDER BY q+1, p ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),"
     "sum(d) OVER (ORDER BY q+1, p ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w");
   auto plan = plan_window(find_window(*logical));
-  CHECK(plan.kind == window_kind::cumulative);
+  CHECK(plan.kind == window_kind::framed);
+  CHECK(plan_window(find_window(*logical), false).kind == window_kind::cumulative);
   CHECK(plan.partition_slots.empty());
   CHECK(plan.order.columns.size() == 2);
-  CHECK(plan.expressions[1].result_type == duckdb::LogicalType::DECIMAL(38, 2));
+  CHECK(plan.framed[1].result_type == duckdb::LogicalType::DECIMAL(38, 2));
 }
 
 TEST_CASE("running aggregate planning rejects unsupported shapes", "[planner][window_plan]")
@@ -986,10 +999,10 @@ TEST_CASE("framed windows split into stages by ORDER BY and kind", "[planner][wi
      "FROM w",
      2},
     {"SELECT sum(v) OVER (PARTITION BY p ORDER BY q),sum(v) OVER (PARTITION BY p) FROM w", 2},
-    // A running aggregate is a stage of its own kind, even with the same ORDER BY.
+    // A running aggregate shares its sort with a bounded sibling.
     {"SELECT sum(v) OVER (PARTITION BY p ORDER BY q ROWS UNBOUNDED PRECEDING),"
      "sum(v) OVER (PARTITION BY p ORDER BY q ROWS 1 PRECEDING) FROM w",
-     2}};
+     1}};
   std::string const source = "FROM (VALUES (1,1,1)) w(p,q,v)";
   for (auto const& [query, windows] : cases) {
     auto sql = query;

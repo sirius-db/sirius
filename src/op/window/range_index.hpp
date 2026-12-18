@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "op/window/carry.hpp"
 #include "op/window/framed.hpp"
 #include "op/window/key_value.hpp"
 
@@ -58,6 +59,7 @@ struct window_range_descriptor {
   std::size_t bytes    = 0;
   window_key_tuple first_key;
   window_key_tuple last_key;
+  window_boundary_states boundary_states{};
 };
 
 /**

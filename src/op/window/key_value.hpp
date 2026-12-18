@@ -19,6 +19,7 @@
 #include "op/window/aggregate_types.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -95,6 +96,10 @@ struct window_key_spec {
 [[nodiscard]] std::strong_ordering compare_window_keys(window_key_spec const& spec,
                                                        window_key_tuple const& lhs,
                                                        window_key_tuple const& rhs);
+
+/// Copy a supported device scalar into host storage.
+[[nodiscard]] window_key_value extract_window_scalar(cudf::scalar const& scalar,
+                                                     ::cuda::stream_ref stream);
 
 /// Extract element @p row of device column @p col into a host key value via `cudf::get_element`.
 [[nodiscard]] window_key_value extract_key_cell(cudf::column_view col,

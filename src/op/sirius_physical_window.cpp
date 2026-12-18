@@ -186,6 +186,14 @@ framed_window_plan const* sirius_physical_window::framed_plan() const noexcept
   return nullptr;
 }
 
+void sirius_physical_window::set_carry_index(std::shared_ptr<window_range_index> index,
+                                             bool carry_only)
+{
+  auto& mode       = std::get<framed_mode>(_mode);
+  mode.carry_index = std::move(index);
+  mode.carry_only  = carry_only;
+}
+
 std::vector<std::optional<cudf::data_type>> sirius_physical_window::restore_key_types() const
 {
   auto const* framed = std::get_if<framed_mode>(&_mode);
@@ -229,6 +237,30 @@ std::unique_ptr<operator_data> sirius_physical_window::get_next_task_input_data(
   }
   if (auto* framed = std::get_if<framed_mode>(&_mode);
       framed && framed->cut_mode == framed_cut_mode::full_key) {
+    std::span<window_range_descriptor const> ranges;
+    if (framed->carry_index) {
+      if (!framed->carries) {
+        framed->carry_index->finalize();
+        framed->carries = scan_window_group_carries({_partition_columns, framed->input_order},
+                                                    framed->plan,
+                                                    framed->carry_index->descriptors());
+      }
+      ranges = framed->carry_index->descriptors();
+    }
+    if (framed->carry_only) {
+      if (framed->next_partition >= ranges.size()) { return nullptr; }
+      auto const i      = framed->next_partition++;
+      auto const& range = ranges[i];
+      auto batch        = port->repo->pop_data_batch_by_position(range.position);
+      if (!batch) {
+        throw internal_exception("Window carry repository is missing position {}", range.position);
+      }
+      return std::make_unique<window_framed_task_data>(
+        std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(batch)},
+        0,
+        &range,
+        &framed->carries->at(i));
+    }
     while (framed->next_partition < port->repo->num_partitions()) {
       auto const p         = framed->next_partition++;
       auto const positions = port->repo->get_positions(p);
@@ -247,6 +279,23 @@ std::unique_ptr<operator_data> sirius_physical_window::get_next_task_input_data(
       }
       if (!primary_slot) {
         throw internal_exception("Window repository partition {} is missing its primary batch", p);
+      }
+      if (framed->carry_index) {
+        auto const range =
+          std::lower_bound(ranges.begin(),
+                           ranges.end(),
+                           p,
+                           [](window_range_descriptor const& descriptor, std::size_t position) {
+                             return descriptor.position < position;
+                           });
+        if (range == ranges.end() || range->position != p) {
+          throw internal_exception("Window carry index is missing position {}", p);
+        }
+        return std::make_unique<window_framed_task_data>(
+          std::move(batches),
+          *primary_slot,
+          &*range,
+          &framed->carries->at(static_cast<std::size_t>(range - ranges.begin())));
       }
       return std::make_unique<window_framed_task_data>(std::move(batches), *primary_slot);
     }
@@ -389,8 +438,15 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
     concat_table = cudf::concatenate(slice_views, stream, mr);
     eval_view    = concat_table->view();
   }
-  std::shared_ptr<cudf::table> results =
-    evaluate_active_framed_window(framed.plan, eval_view, cursor_offset, cursor_rows, stream, mr);
+  std::shared_ptr<cudf::table> results = evaluate_active_framed_window(framed.plan,
+                                                                       eval_view,
+                                                                       cursor_offset,
+                                                                       cursor_rows,
+                                                                       stream,
+                                                                       mr,
+                                                                       task_data.range(),
+                                                                       task_data.carries(),
+                                                                       primary_active);
   concat_table.reset();
 
   for (std::size_t i = 0; i < ro_batches.size(); ++i) {

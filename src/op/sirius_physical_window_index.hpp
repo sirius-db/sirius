@@ -48,7 +48,8 @@ class sirius_physical_window_index : public sirius_physical_operator {
                                std::size_t estimated_cardinality,
                                window_key_spec key_spec,
                                std::vector<std::optional<cudf::data_type>> restore_key_types,
-                               std::shared_ptr<window_range_index> range_index);
+                               std::shared_ptr<window_range_index> range_index,
+                               std::optional<framed_window_plan> carry_plan = std::nullopt);
 
   bool is_source() const override { return false; }
   bool is_sink() const override { return true; }
@@ -68,6 +69,7 @@ class sirius_physical_window_index : public sirius_physical_operator {
   std::vector<cudf::size_type> _key_columns;
   std::vector<std::optional<cudf::data_type>> _restore_key_types;
   std::shared_ptr<window_range_index> _range_index;
+  std::optional<framed_window_plan> _carry_plan;
 };
 
 }  // namespace sirius::op
