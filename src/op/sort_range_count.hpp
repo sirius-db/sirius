@@ -74,6 +74,9 @@ struct sort_range_policy {
   std::size_t merge_concurrency = 0;
   //! GPUs the query runs on.
   std::size_t num_gpus = 1;
+  //! Workers of a distributed sort, 1 in one process. A planner estimate of the sort's input
+  //! covers them all.
+  std::size_t num_workers = 1;
   //! Every range takes the one-shot merge (sort_merge_mode = 'one_shot'), which holds a whole
   //! range, its merge temporaries and its output on one GPU.
   bool one_shot_only = false;
@@ -96,6 +99,9 @@ struct sort_range_inputs {
   std::size_t gpu_available_bytes = 0;  ///< GPU memory free right now
   std::size_t max_range_bytes     = 0;  ///< max_sort_partition_bytes (0 = derive)
   double memory_fraction          = 0;  ///< max_sort_partition_memory_fraction
+  //! Workers whose input total_bytes covers: every worker of a distributed sort for a planner
+  //! estimate, 1 for what this worker measured or projected from its own run.
+  std::size_t estimate_workers = 1;
   sort_range_policy policy;
 };
 
@@ -140,10 +146,10 @@ inline constexpr std::size_t sort_range_one_shot_concurrent_merges = 2;
  * choose_sort_range_count().
  *
  * With auto sizing the count is the largest of
- *  - memory: ceil(data / (`memory_fraction` x GPU memory limit)) while the data and its sorted
- *    copy fit the GPUs (2 x data <= limit x `policy.num_gpus`); beyond that, ceil(data /
- *    (sort_range_spill_fraction x limit)). Both use the limit, not the free memory of one moment,
- *    so the count does not change from run to run;
+ *  - memory: ceil(data / (`memory_fraction` x GPU memory limit)) while this worker's data and
+ *    its sorted copy fit the GPUs (2 x data / `estimate_workers` <= limit x `policy.num_gpus`);
+ *    beyond that, ceil(data / (sort_range_spill_fraction x limit)). Both use the limit, not the
+ *    free memory of one moment, so the count does not change from run to run;
  *  - one-shot (`policy.one_shot_only`): a one-shot merge needs 3 x range bytes + 8 bytes per row
  *    on the GPU, so ranges are at most limit / ((3 + 8 / row width) x 2 concurrent merges);
  *  - concurrency (`policy.windowed_only` on more than one GPU): one range per merge task a GPU
@@ -157,7 +163,7 @@ inline constexpr std::size_t sort_range_one_shot_concurrent_merges = 2;
  * below `policy.auto_one_shot_range_bytes` are only kept when min(ranges,
  * `policy.merge_concurrency`) one-shot merges fit the GPU limit together; otherwise the count
  * becomes the largest one whose ranges are at least sort_range_windowed_route_margin times the
- * threshold, and so are merged in windows.
+ * threshold, and so are merged in windows. The target is then the size of those ranges.
  *
  * Whatever the rule, the count is bounded like choose_sort_range_count() bounds it: by the rows a
  * range may hold and by the rows of the sample.
@@ -197,8 +203,11 @@ inline constexpr std::size_t sort_range_one_shot_concurrent_merges = 2;
     static_cast<std::size_t>(static_cast<double>(limit) * input.memory_fraction);
   const char* memory_rule = "fraction_of_limit";
   // The sort holds the data and its sorted copy. When they do not fit the GPUs, runs are spilled
-  // before the merge starts, and smaller ranges keep more of each merge on the GPU.
-  if (limit > 0 && bytes > (limit / 2) * gpus) {
+  // before the merge starts, and smaller ranges keep more of each merge on the GPU. Of an
+  // estimate that covers several workers, this one sorts an equal share.
+  auto const own_bytes =
+    sort_range_ceil_div(bytes, std::max<std::size_t>(input.estimate_workers, 1));
+  if (limit > 0 && own_bytes > (limit / 2) * gpus) {
     auto const spill_bytes =
       static_cast<std::size_t>(static_cast<double>(limit) * sort_range_spill_fraction);
     if (spill_bytes > 0 && spill_bytes < choice.target_range_bytes) {
@@ -254,7 +263,12 @@ inline constexpr std::size_t sort_range_one_shot_concurrent_merges = 2;
         static_cast<std::size_t>(static_cast<double>(input.policy.auto_one_shot_range_bytes) *
                                  sort_range_windowed_route_margin);
       choice.num_ranges = std::max<std::size_t>(bytes / windowed_bytes, 1);
-      choice.rule       = "windowed_route";
+      // The size of those ranges. A worker of a distributed sort takes its count from the
+      // target, rounded up (size_own_sort_ranges()): from windowed_bytes itself that is one
+      // range more, which can put a handful of ranges back under the threshold.
+      choice.target_range_bytes =
+        std::max(windowed_bytes, sort_range_ceil_div(bytes, choice.num_ranges));
+      choice.rule = "windowed_route";
     }
   }
 

@@ -616,16 +616,22 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
 
   sizing.estimated_total_rows = rows_for_sizing;
   auto const available_memory = space.get_available_memory(stream);
-  auto const choice           = choose_sort_ranges(
+  // In a distributed sort a planner estimate covers every worker's input.
+  auto const planner_estimate =
+    !summary.upstream_finished &&
+    (sizing.from_planner || (summary.projection && summary.projection->planner_derived));
+  auto const choice = choose_sort_ranges(
     {.total_bytes         = sizing.estimated_total_bytes,
-               .total_rows          = rows_for_sizing,
-               .sample_rows         = summary.rows,
-               .avg_batch_bytes     = summary.batches == 0 ? 0 : summary.bytes / summary.batches,
-               .gpu_limit_bytes     = space.get_max_memory(),
-               .gpu_available_bytes = available_memory,
-               .max_range_bytes     = _max_partition_bytes_override,
-               .memory_fraction     = _max_partition_memory_fraction,
-               .policy              = _range_policy});
+     .total_rows          = rows_for_sizing,
+     .sample_rows         = summary.rows,
+     .avg_batch_bytes     = summary.batches == 0 ? 0 : summary.bytes / summary.batches,
+     .gpu_limit_bytes     = space.get_max_memory(),
+     .gpu_available_bytes = available_memory,
+     .max_range_bytes     = _max_partition_bytes_override,
+     .memory_fraction     = _max_partition_memory_fraction,
+     .estimate_workers =
+       _cross_worker_boundaries && planner_estimate ? _range_policy.num_workers : 1,
+     .policy = _range_policy});
   sizing.target_range_bytes = choice.target_range_bytes;
   sizing.num_parts          = choice.num_ranges;
   sizing.rule               = choice.rule;
