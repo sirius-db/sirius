@@ -3,8 +3,10 @@
 
 #include "io/path_utils.hpp"
 #include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/append_source.hpp"
 #include "op/scan/parquet_metadata.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <system_error>
 
@@ -96,24 +98,19 @@ std::size_t prepared_group::estimated_bytes() const noexcept
   return charge.rows * 8 * split->projection_count.value_or(split->fields.size());
 }
 
-std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
-                                        std::size_t first_file,
-                                        scan_contract_id contract,
-                                        group_limits limits,
-                                        reserve_group const& reserve,
-                                        io::ioctx_resolver const& resolve,
-                                        scan_manager::preparation_stop_token stop)
+namespace {
+std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
+                                                 std::size_t first_file,
+                                                 scan_contract_id contract,
+                                                 group_limits limits,
+                                                 group_size charge,
+                                                 io::ioctx_resolver const& resolve,
+                                                 scan_manager::preparation_stop_token stop)
 {
   check_stop(stop);
-  if (!split || !contract || first_file >= split->files.size())
-    throw std::invalid_argument("Invalid Paimon split");
-  validate(*split);
+  auto const& split = owner.split;
   auto const files  = std::span<file const>{split->files}.subspan(first_file);
-  auto const charge = next_group(files, split->projection().size(), limits);
-  auto lease        = reserve(charge);
-  if (!lease)
-    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-  auto domain = std::make_shared<lineage_domain>();
+  auto domain       = std::make_shared<lineage_domain>();
   std::vector<std::string> names;
   for (auto const& f : split->projection())
     names.push_back(f.name);
@@ -181,8 +178,8 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
   check_stop(stop);
   // Retain the local grant until the local sources unwind, including if
   // allocation or construction of scan_info throws.
-  auto result =
-    std::make_unique<prepared_group>(group_owner{lease, std::move(split)}, std::move(hints));
+  auto result = std::make_unique<prepared_group>(group_owner{owner.lease, std::move(owner.split)},
+                                                 std::move(hints));
   result->set_contract_payload(contract, {}, {});
   result->first_file = first_file;
   result->charge     = charge;
@@ -191,6 +188,157 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
   result->positions  = row_lineage{row_position_state::identity, std::move(domain)};
   result->positions.validate(charge.rows);
   return result;
+}
+
+// A scheduled input never lends a datasource to speculative readahead.
+// Forward the whole prepared group once, keeping the scheduler's byte
+// estimates stable even after the task has taken the files and grant.
+class scheduled_group final : public scan_info {
+ public:
+  explicit scheduled_group(std::unique_ptr<prepared_group> value)
+    : host_(value->preparation_bytes()),
+      decoded_(value->estimated_bytes()),
+      generation_(value->generation),
+      value_(std::move(value))
+  {
+    set_contract_payload(value_->contract_id(), {}, {});
+  }
+  size_t preparation_bytes() const noexcept override { return host_; }
+  size_t estimated_bytes() const noexcept override { return decoded_; }
+  std::unique_ptr<prepared_group> take() const
+  {
+    if (taken_.test_and_set()) throw std::logic_error("Paimon group already consumed");
+    return std::move(value_);
+  }
+  uint64_t generation() const { return generation_; }
+
+ private:
+  size_t host_, decoded_;
+  uint64_t generation_;
+  mutable std::atomic_flag taken_{};
+  mutable std::unique_ptr<prepared_group> value_;
+};
+
+class append_coalescer final : public batch_coalescer {
+ public:
+  append_coalescer(size_t bytes, std::shared_ptr<std::atomic_bool> busy)
+    : bytes_(bytes), busy_(std::move(busy))
+  {
+  }
+  bool asynchronous_preparation() const noexcept override { return true; }
+  size_t target_batch_bytes() const noexcept override { return bytes_; }
+  cursor_step advance(scan_info& input, size_t&, size_t) override
+  {
+    auto batch = std::make_unique<scheduled_group>(dynamic_cast<scheduled_group&>(input).take());
+    // One metadata job at a time preserves plan order. Publication can now
+    // overlap the next job, subject to the coordinator window and query budget.
+    *busy_ = false;
+    return {std::move(batch), true};
+  }
+  std::vector<std::unique_ptr<scan_info>> push(std::unique_ptr<scan_info>) override
+  {
+    throw std::logic_error("Paimon append requires bounded coalescing");
+  }
+  std::vector<std::unique_ptr<scan_info>> flush() override { return {}; }
+
+ private:
+  size_t bytes_;
+  std::shared_ptr<std::atomic_bool> busy_;
+};
+}  // namespace
+
+std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
+                                        std::size_t first_file,
+                                        scan_contract_id contract,
+                                        group_limits limits,
+                                        reserve_group const& reserve,
+                                        io::ioctx_resolver const& resolve,
+                                        scan_manager::preparation_stop_token stop)
+{
+  check_stop(stop);
+  if (!split || !contract || first_file >= split->files.size())
+    throw std::invalid_argument("Invalid Paimon split");
+  validate(*split);
+  auto const files  = std::span<file const>{split->files}.subspan(first_file);
+  auto const charge = next_group(files, split->projection().size(), limits);
+  auto lease        = reserve(charge);
+  if (!lease)
+    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+  return prepare_reserved(
+    {std::move(lease), std::move(split)}, first_file, contract, limits, charge, resolve, stop);
+}
+
+gpu_ingestible::preparation_source make_append_source(
+  std::vector<std::shared_ptr<append_split const>> splits,
+  scan_contract_id contract,
+  uint64_t generation,
+  group_limits limits,
+  reserve_group reserve,
+  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+  io::ioctx_resolver resolve)
+{
+  if (!contract || !generation || !reserve || !bind_wakeup || !resolve)
+    throw std::invalid_argument("Invalid Paimon append source");
+  validate_input(splits);
+  auto busy = std::make_shared<std::atomic_bool>(false);
+  gpu_ingestible::preparation_source source;
+  source.bind_wakeup = std::move(bind_wakeup);
+  source.coalescer   = std::make_unique<append_coalescer>(limits.host_bytes, busy);
+  source.try_claim   = [splits = std::move(splits),
+                      contract,
+                      generation,
+                      limits,
+                      busy,
+                      reserve = std::move(reserve),
+                      resolve = std::move(resolve),
+                      index   = size_t{},
+                      first   = size_t{},
+                      unit    = uint64_t{}]() mutable -> gpu_ingestible::metadata_claim {
+    if (index == splits.size()) return {};
+    if (*busy) return scan_manager::preparation_pending{};
+    auto const& split = splits[index];
+    auto files        = std::span<file const>{split->files}.subspan(first);
+    auto charge       = next_group(files, split->projection().size(), limits);
+    auto lease        = reserve(charge);
+    if (!lease) return scan_manager::preparation_pending{};
+    auto job =
+      scan_manager::preparation_job{[owner = group_owner{std::move(lease), split},
+                                     first,
+                                     contract,
+                                     limits,
+                                     charge,
+                                     resolve,
+                                     generation,
+                                     unit](scan_manager::preparation_stop_token stop) mutable {
+        auto group =
+          prepare_reserved(std::move(owner), first, contract, limits, charge, resolve, stop);
+        group->generation = generation;
+        group->unit       = unit;
+        return std::make_unique<scheduled_group>(std::move(group));
+      }};
+    *busy = true;
+    ++unit;
+    first += charge.files;
+    if (first == split->files.size()) {
+      ++index;
+      first = 0;
+    }
+    return job;
+  };
+  return source;
+}
+
+std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
+                                                scan_contract_id contract,
+                                                uint64_t generation,
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr,
+                                                scan_manager::preparation_stop_token stop)
+{
+  auto const* batch = dynamic_cast<scheduled_group const*>(&input);
+  if (!batch || batch->contract_id() != contract || batch->generation() != generation)
+    throw std::invalid_argument("Wrong Paimon append binding");
+  return decode(batch->take(), stream, mr, stop);
 }
 
 decoded_group::decoded_group(std::unique_ptr<prepared_group> group,

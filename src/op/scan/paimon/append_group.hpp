@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -24,6 +25,7 @@ struct field {
   int32_t precision;
   int32_t scale;
   bool nullable;
+  bool operator==(field const&) const = default;
 };
 struct file {
   std::string path;
@@ -61,7 +63,7 @@ struct group_size {
   uint64_t rows{}, compressed_bytes{}, host_bytes{}, device_bytes{};
 };
 
-inline void validate(append_split const& split)
+inline void validate(append_split const& split, std::unordered_set<std::string_view>& paths)
 {
   if (split.admission != append_split::eligibility::independent_append || split.snapshot_id <= 0 ||
       split.schema_id < 0 || split.files.empty() ||
@@ -78,12 +80,35 @@ inline void validate(append_split const& split)
         f.scale > f.precision)
       throw std::invalid_argument("Unsupported Paimon field mapping");
   }
-  names.clear();
   for (auto const& f : split.files) {
     if (f.schema_id != split.schema_id || f.row_count <= 0 || f.file_size < 12 ||
         !f.path.starts_with('/') || f.path.find('\0') != std::string::npos ||
-        !names.insert(f.path).second)
+        !paths.insert(f.path).second)
       throw std::invalid_argument("Unsupported Paimon append file");
+  }
+}
+
+inline void validate(append_split const& split)
+{
+  std::unordered_set<std::string_view> paths;
+  validate(split, paths);
+}
+
+// One input has one snapshot and one projection. Each physical file is
+// decoded whole, so it cannot also belong to a second split of this input.
+inline void validate_input(std::span<std::shared_ptr<append_split const> const> splits)
+{
+  if (splits.empty() || !splits.front()) throw std::invalid_argument("Missing Paimon input");
+  auto const& first = *splits.front();
+  std::unordered_set<size_t> indices;
+  std::unordered_set<std::string_view> paths;
+  for (auto const& split : splits) {
+    if (!split || !indices.insert(split->split_index).second ||
+        split->snapshot_id != first.snapshot_id || split->schema_id != first.schema_id ||
+        split->binding != first.binding || split->fields != first.fields ||
+        split->projection().size() != first.projection().size())
+      throw std::invalid_argument("Inconsistent Paimon append input");
+    validate(*split, paths);
   }
 }
 

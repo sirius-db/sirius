@@ -1,7 +1,8 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/detail/read_retirement.hpp"
-#include "op/scan/paimon/append_decoder.hpp"
+#include "op/scan/paimon/append_source.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "scan_manager/preparation_fixture.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -17,6 +18,8 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
+#include <semaphore>
 #include <stop_token>
 
 namespace {
@@ -476,3 +479,208 @@ TEST_CASE("Paimon append verifies every unnumbered column before decoding a proj
   REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
   REQUIRE(f.lease.expired());
 }
+
+namespace {
+namespace prep = sirius::test::preparation;
+namespace sm   = sirius::scan_manager;
+using namespace std::chrono_literals;
+
+// Model only the external query budget. Jobs, publication, file I/O and
+// materialization use the actual coordinator, connector and decoder.
+struct scheduled_scan {
+  std::atomic<int> capacity{1}, live{}, opened{}, denied{};
+  std::counting_semaphore<> published{0};
+  std::binary_semaphore pressure{0};
+  sm::preparation_wakeup wake;
+  std::shared_ptr<prep::sink> out = std::make_shared<prep::sink>();
+  prep::fixture runner;
+  struct grant {
+    scheduled_scan& scan;
+    explicit grant(scheduled_scan& s) : scan(s) { ++scan.live; }
+    ~grant()
+    {
+      --scan.live;
+      scan.wake();
+    }
+  };
+
+  void start(fixture& f, std::function<void(int)> on_open = {})
+  {
+    auto source = make_append_source(
+      {f.split},
+      42,
+      17,
+      f.limits,
+      [this](group_size const& g) -> std::shared_ptr<void const> {
+        if (!g.host_bytes || !g.device_bytes) throw std::logic_error("Missing charge");
+        if (live >= capacity) {
+          if (++denied == 1) pressure.release();
+          return {};
+        }
+        return std::make_shared<grant>(*this);
+      },
+      [this](auto w) { wake = std::move(w); },
+      [this, ctx = sirius::test::make_test_local_ioctx(), on_open](std::string_view) {
+        auto i = ++opened;
+        if (on_open) on_open(i);
+        return ctx;
+      });
+    runner.coordinator.after_publication_for_testing(
+      [this](size_t, auto const&, size_t) { published.release(); });
+    runner.register_source({std::move(source.coalescer),
+                            std::move(source.try_claim),
+                            [](auto batch) {
+                              auto bytes = batch->estimated_bytes();
+                              return prep::make_publication(std::move(batch), bytes);
+                            },
+                            out->connector,
+                            std::move(source.close),
+                            std::move(source.bind_wakeup),
+                            source.execution},
+                           out);
+    runner.start();
+  }
+
+  auto next()
+  {
+    REQUIRE(published.try_acquire_for(10s));
+    auto result = out->connector->get_next_split();
+    REQUIRE(result.has_value());
+    return std::move(*result);
+  }
+};
+auto const& metadata(sirius::op::operator_data& input)
+{
+  return dynamic_cast<sirius::op::scan::scan_operator_input&>(input).get_scan_info();
+}
+
+TEST_CASE("Paimon append resumes bounded groups without skipping files under pressure",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  for (int rows : {4021, 21, 2120, 202, 317})
+    f.write(rows);
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  scheduled_scan run;
+  run.start(f);
+  for (size_t first = 0; first < 5; first += 2) {
+    auto input       = run.next();
+    auto const& info = metadata(*input);
+    REQUIRE_THROWS_AS(decode_scheduled(info, 42, 18, stream, mr, {}), std::invalid_argument);
+    REQUIRE_THROWS_AS(decode_scheduled(info, 43, 17, stream, mr, {}), std::invalid_argument);
+    auto batch = decode_scheduled(info, 42, 17, stream, mr, {});
+    REQUIRE_THROWS_AS(decode_scheduled(info, 42, 17, stream, mr, {}), std::logic_error);
+    input.reset();
+    if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
+    REQUIRE(run.live.load() == 1);
+    REQUIRE(run.opened.load() == std::min<int>(first + 2, 5));
+    REQUIRE(batch->source().unit == first / 2);
+    REQUIRE(batch->source().first_file == first);
+    REQUIRE(batch->source().charge.files == (first == 4 ? 1 : 2));
+    check_output(*batch, *f.split, first);
+  }
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE(run.out->connector->is_closed());
+  REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon append prepares the next footer during device materialization",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.limits.files = 1;
+  f.write(5000);
+  f.write(3111);
+  rmm::cuda_stream stream;
+  scheduled_scan run;
+  using clock = std::chrono::steady_clock;
+  clock::time_point allocation, footer, ready;
+  std::thread::id worker, consumer;
+  run.start(f, [&](int i) {
+    if (i == 2) {
+      worker = std::this_thread::get_id();
+      footer = clock::now();
+    }
+  });
+  auto guard = run.runner.shutdown_guard();
+  auto first = run.next();
+  REQUIRE(run.pressure.try_acquire_for(10s));
+  // The allocator's first notification is inside actual cuDF work. Only
+  // then may group two enter prepare. Bound this test barrier independently.
+  cancel_on_allocation mr{cudf::get_current_device_resource_ref(), {}};
+  std::stop_callback pulse(mr.stop.get_token(), [&] {
+    consumer     = std::this_thread::get_id();
+    allocation   = clock::now();
+    run.capacity = 2;
+    run.wake();
+    if (run.published.try_acquire_for(10s)) ready = clock::now();
+  });
+  auto a =
+    decode_scheduled(metadata(*first), 42, 17, stream, rmm::device_async_resource_ref{mr}, {});
+  auto done = clock::now();
+  REQUIRE(ready != clock::time_point{});
+  REQUIRE(worker != consumer);
+  REQUIRE(allocation < footer);
+  REQUIRE(footer < ready);
+  REQUIRE(ready <= done);
+  std::cout << "paimon_append next_footer_to_publication_ns="
+            << std::chrono::duration_cast<std::chrono::nanoseconds>(ready - footer).count()
+            << " allocation_to_decode_return_ns="
+            << std::chrono::duration_cast<std::chrono::nanoseconds>(done - allocation).count()
+            << '\n';
+  REQUIRE(run.live.load() == 2);
+  auto second = run.out->connector->get_next_split();
+  REQUIRE(second.has_value());
+  auto b = decode_scheduled(metadata(**second), 42, 17, stream, mr.upstream, {});
+  check_output(*a, *f.split, 0);
+  check_output(*b, *f.split, 1);
+  a.reset();
+  b.reset();
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon append retires a stopped job and late device failure before reopening",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(4097);
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  {
+    scheduled_scan run;
+    SECTION("stop while opening the file")
+    {
+      auto held = run.runner.make_hold();
+      run.start(f, [held](int) { held->wait(10s); });
+      REQUIRE(held->await(10s));
+      run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+      held->release();
+      run.runner.finish();
+      REQUIRE_FALSE(run.published.try_acquire());
+    }
+    SECTION("throw after the device read")
+    {
+      run.start(f);
+      auto input       = run.next();
+      namespace detail = sirius::op::scan::detail;
+      detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH);
+      REQUIRE_THROWS_AS(decode_scheduled(metadata(*input), 42, 17, stream, mr, {}),
+                        rmm::out_of_memory);
+      REQUIRE(hooks.checkpoint_reached);
+      run.runner.finish();
+    }
+    REQUIRE(run.live.load() == 0);
+  }
+  scheduled_scan retry;
+  retry.start(f);
+  auto input = retry.next();
+  auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
+  check_output(*batch, *f.split, 0);
+  retry.runner.finish();
+  REQUIRE_FALSE(retry.runner.completion.has_error());
+}
+}  // namespace

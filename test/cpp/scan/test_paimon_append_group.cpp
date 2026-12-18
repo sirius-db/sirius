@@ -156,3 +156,29 @@ TEST_CASE("Paimon append rejects unknown mappings and invalid projection widths"
   SECTION("negative scale") { s.fields.back().scale = -1; }
   REQUIRE_THROWS_AS(validate(s), std::invalid_argument);
 }
+
+TEST_CASE("Paimon scheduled splits must describe one authorized input",
+          "[scan][paimon_append][paimon_append_host][paimon_append_schedule]")
+{
+  auto first = std::make_shared<append_split>(example());
+  auto next  = std::make_shared<append_split>(*first);
+  next->split_index++;
+  next->files = {{"/p/d", 45, 1, 4}};
+  std::vector<std::shared_ptr<append_split const>> splits{first, next};
+  REQUIRE_NOTHROW(validate_input(splits));
+  SECTION("missing input") { splits.clear(); }
+  SECTION("missing split") { splits.back().reset(); }
+  SECTION("unproven second split") { next->admission = append_split::eligibility::unknown; }
+  SECTION("snapshot") { ++next->snapshot_id; }
+  SECTION("schema")
+  {
+    ++next->schema_id;
+    ++next->files.front().schema_id;
+  }
+  SECTION("mapping") { next->binding = append_split::mapping::same_schema_names; }
+  SECTION("field order") { std::swap(next->fields[0], next->fields[1]); }
+  SECTION("projection") { next->projection_count = 1; }
+  SECTION("split alias") { next->split_index = first->split_index; }
+  SECTION("file alias") { next->files.front() = first->files.back(); }
+  REQUIRE_THROWS_AS(validate_input(splits), std::invalid_argument);
+}

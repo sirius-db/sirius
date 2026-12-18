@@ -24,6 +24,8 @@ struct group_owner {
 
 struct prepared_group final : group_owner, scan_info {
   prepared_group(group_owner owner, std::vector<fadvise_entry> hints);
+  // Scheduled units are numbered in claim order within a contract and generation.
+  uint64_t generation{}, unit{};
   std::size_t first_file{};
   group_size charge{};
   row_lineage positions;
