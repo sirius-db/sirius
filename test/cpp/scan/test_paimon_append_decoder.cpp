@@ -271,7 +271,6 @@ TEST_CASE("Paimon append measures decode allocations and enforces the output gra
     REQUIRE_THROWS_AS(decode(std::move(group), stream, mr, {}), rmm::out_of_memory);
     REQUIRE_FALSE(hooks.checkpoint_reached);
     REQUIRE(f.lease.expired());
-    return;
   }
   SECTION("retained output cannot borrow compressed space")
   {
@@ -280,7 +279,6 @@ TEST_CASE("Paimon append measures decode allocations and enforces the output gra
     REQUIRE_THROWS_WITH(decode(std::move(group), stream, mr, {}),
                         Catch::Matchers::ContainsSubstring("Paimon output exceeds group grant"));
     REQUIRE(f.lease.expired());
-    return;
   }
   SECTION("successful read")
   {
@@ -747,7 +745,6 @@ TEST_CASE("Paimon append fails before publication on claim errors",
     REQUIRE_THROWS_AS(run.start(f.limits, {f.split}), std::length_error);
     REQUIRE(run.claims.load() == 0);
     REQUIRE_FALSE(run.runner.owner.joinable());
-    return;
   }
   SECTION("limit")
   {
@@ -758,19 +755,22 @@ TEST_CASE("Paimon append fails before publication on claim errors",
     run.reserve_error = std::make_exception_ptr(
       std::system_error(std::make_error_code(std::errc::operation_canceled)));
   }
-  int notifications = 0;
-  std::stop_callback observe(run.runner.completion.execution_stop_token(),
-                             [&] { ++notifications; });
-  run.start(f.limits, {f.split});
-  run.runner.finish();
-  REQUIRE(notifications == 1);
-  REQUIRE(run.runner.completion.terminal_error() == run.reserve_error);
-  REQUIRE(run.runner.completion.failure().cause == sirius::transparent::late_failure_cause::other);
-  REQUIRE(run.claims.load() == 1);
-  REQUIRE(run.opened.load() == 0);
-  REQUIRE(run.live.load() == 0);
-  REQUIRE_FALSE(run.published.try_acquire());
-  REQUIRE(run.out->connector->is_closed());
+  if (run.reserve_error) {
+    int notifications = 0;
+    std::stop_callback observe(run.runner.completion.execution_stop_token(),
+                               [&] { ++notifications; });
+    run.start(f.limits, {f.split});
+    run.runner.finish();
+    REQUIRE(notifications == 1);
+    REQUIRE(run.runner.completion.terminal_error() == run.reserve_error);
+    REQUIRE(run.runner.completion.failure().cause ==
+            sirius::transparent::late_failure_cause::other);
+    REQUIRE(run.claims.load() == 1);
+    REQUIRE(run.opened.load() == 0);
+    REQUIRE(run.live.load() == 0);
+    REQUIRE_FALSE(run.published.try_acquire());
+    REQUIRE(run.out->connector->is_closed());
+  }
 }
 
 TEST_CASE("Paimon append rejects a relabeled publication under either contract",
