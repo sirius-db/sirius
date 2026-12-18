@@ -324,3 +324,70 @@ TEST_CASE("sirius_physical_grouped_aggregate evaluates the merge's HAVING only o
   auto const key = copy_column_to_host<int64_t>(sirius::get_cudf_table_view(*batch[0]).column(0));
   CHECK(std::multiset<int64_t>(key.begin(), key.end()) == std::multiset<int64_t>{1, 2});
 }
+
+TEST_CASE("sirius_physical_grouped_aggregate evaluates the merge's HAVING as a filter does",
+          "[physical_grouped_aggregate]")
+{
+  auto memory_manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space         = memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+
+  // SUM(v) by k: 1 -> 1, 2 -> 3e9, 3 -> -3. Key 1 is a row-group bound; keys 2 and 3 are whole.
+  auto keys = make_numeric_batch<int64_t>(*space, {1, 2, 2, 3, 3}, cudf::type_id::INT64);
+  auto value =
+    make_numeric_batch<double>(*space, {1, 1.5e9, 1.5e9, -1, -2}, cudf::type_id::FLOAT64);
+  auto input = concatenate_batches_horizontal({keys, value}, *space);
+
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> groups;
+  groups.push_back(sirius::ast::from_duckdb(BoundReferenceExpression(LogicalType::BIGINT, 0)));
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> arguments;
+  arguments.push_back(make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, 1));
+  BoundAggregateExpression const sum(BoundAggregateFunction(sirius::test::MakeDummyAggregate(
+                                       "sum", {LogicalType::DOUBLE}, LogicalType::DOUBLE)),
+                                     std::move(arguments),
+                                     nullptr,
+                                     nullptr,
+                                     AggregateType::NON_DISTINCT);
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> aggregates;
+  aggregates.push_back(sirius::ast::from_duckdb(sum));
+  auto const bigint  = sirius::logical_type::make(sirius::type_id::BIGINT);
+  auto const dbl     = sirius::logical_type::make(sirius::type_id::DOUBLE);
+  auto const integer = sirius::logical_type::make(sirius::type_id::INTEGER);
+  sirius_physical_grouped_aggregate aggregate(
+    {bigint, dbl}, std::move(aggregates), std::move(groups), 5);
+
+  // HAVING SUM(v) < 1e9 AND CAST(SUM(v) AS INTEGER) > 0. The cast throws on key 2's 3e9, which the
+  // first operand rejects: a filter never casts it.
+  std::vector<std::unique_ptr<sirius::ast::node>> operands;
+  operands.push_back(std::make_unique<sirius::ast::node>(sirius::ast::comparison{
+    sirius::comparison_type::lt,
+    std::make_unique<sirius::ast::node>(sirius::ast::reference{1, dbl}),
+    std::make_unique<sirius::ast::node>(sirius::ast::constant{sirius::value{1e9}, dbl})}));
+  operands.push_back(std::make_unique<sirius::ast::node>(sirius::ast::comparison{
+    sirius::comparison_type::gt,
+    std::make_unique<sirius::ast::node>(sirius::ast::cast{
+      std::make_unique<sirius::ast::node>(sirius::ast::reference{1, dbl}), integer}),
+    std::make_unique<sirius::ast::node>(
+      sirius::ast::constant{sirius::value{int32_t{0}}, integer})}));
+  auto filter       = std::make_shared<complete_group_having>();
+  filter->predicate = std::make_unique<sirius::ast::node>(
+    sirius::ast::conjunction{sirius::ast::conjunction::kind::op_and, std::move(operands)});
+  filter->key = 0;
+  std::vector<int64_t> const bounds{1, 9};
+  filter->row_group_bounds = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT64}, 2, cudf::mask_state::UNALLOCATED, default_stream());
+  cudaMemcpy(filter->row_group_bounds->mutable_view().data<int64_t>(),
+             bounds.data(),
+             sizeof(int64_t) * bounds.size(),
+             cudaMemcpyHostToDevice);
+  aggregate.complete_groups = filter;
+
+  pipelineable_operator_data data({input});
+  data.set_whole_row_groups(true);
+  auto out          = aggregate.execute(data, default_stream());
+  auto const& batch = dynamic_cast<pipelineable_operator_data const&>(*out).get_data_batches();
+  REQUIRE(batch.size() == 1);
+  auto const key = copy_column_to_host<int64_t>(sirius::get_cudf_table_view(*batch[0]).column(0));
+  // Key 1 is open and kept unevaluated; key 2 fails the first operand and key 3 the second.
+  CHECK(std::multiset<int64_t>(key.begin(), key.end()) == std::multiset<int64_t>{1});
+}

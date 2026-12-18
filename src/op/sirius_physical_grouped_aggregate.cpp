@@ -290,8 +290,10 @@ sirius_physical_grouped_aggregate::drop_failed_complete_groups(
                                            expression_evaluator::default_min_ast_size,
                                            like_swar_fastpath_enabled(),
                                            expression_caches());
-    auto const passes = std::move(evaluator.evaluate(whole->view())->release()[0]);
-    auto const passed = sirius::apply_retention_mask(whole->view(), passes->view(), stream, mr);
+    // As in sirius_physical_filter: an AND or OR evaluates each operand only on the rows still
+    // undecided, so a guard such as MAX(v) <> 0 protects the operand after it.
+    evaluator.enable_short_circuit();
+    auto const passed = evaluator.select(whole->view());
     auto const parts  = sirius::apply_retention_mask(view, open->view(), stream, mr);
     kept =
       cudf::concatenate(std::vector<cudf::table_view>{parts->view(), passed->view()}, stream, mr);
