@@ -17,6 +17,8 @@ target_sources(
           join_implied_filters.cpp
           join_key_nullability.cpp
           mark_join_conversion.cpp
+          paimon_metadata_provider.cpp
+          paimon_sql.cpp
           prepared_expression_lowering.cpp
           prepared_plan_lowering.cpp
           query.cpp

@@ -92,10 +92,12 @@ bool contains_paimon_scan(plan_source_policy const& policy)
 
 void require_bound_paimon_fallback(plan_source_policy const& policy,
                                    std::string const& sql,
-                                   bool fallback_enabled)
+                                   bool fallback_enabled,
+                                   std::string const& diagnostic)
 {
-  constexpr auto reason =
-    "GPU plan generation failed: Table function 'paimon_scan' is not supported in Sirius";
+  auto const reason =
+    "GPU plan generation failed: Table function 'paimon_scan' is not supported in Sirius" +
+    diagnostic;
   require_s3_cpu_replay(policy, sql, reason);
   if (!fallback_enabled) throw duckdb::NotImplementedException(reason);
   require_non_s3_cpu_replay(policy, reason);

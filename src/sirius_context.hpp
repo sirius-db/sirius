@@ -32,6 +32,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "planner/delim_cte_proof.hpp"
+#include "planner/paimon_sql.hpp"
 #include "planner/query.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_config.hpp"
@@ -138,8 +139,8 @@ class SiriusConnectionState : public ClientContextState {
     if (is_internal_query_active()) return;
     pinned_update_guard_.reset();
     execution_options.reset();
-    gpu_rewrite_  = gpu_rewrite::none;
-    bound_paimon_ = false;
+    gpu_rewrite_ = gpu_rewrite::none;
+    bound_paimon_.reset();
   }
 
   // Access is serialized by the owning ClientContext. Workers only see execution_options.
@@ -191,14 +192,29 @@ class SiriusConnectionState : public ClientContextState {
     captured_cte_reader_proofs_.reset();
     decline_reason_ = sirius::transparent::decline_reason::none;
     gpu_rewrite_    = gpu_rewrite::none;
-    bound_paimon_   = false;
+    bound_paimon_.reset();
   }
 
   [[nodiscard]] uint64_t planning_generation() const noexcept { return planning_generation_; }
 
   // Physical discovery can fail before reaching a scan seen by the optimizer.
-  void mark_bound_paimon() noexcept { bound_paimon_ = true; }
-  [[nodiscard]] bool has_bound_paimon() const noexcept { return bound_paimon_; }
+  void capture_bound_paimon(LogicalOperator const& plan, ClientContext& context)
+  {
+    if (!bound_paimon_) bound_paimon_.emplace().capture(plan, context, paimon_provider_);
+  }
+  void check_bound_paimon(LogicalOperator const& plan, ClientContext& context)
+  {
+    if (!bound_paimon_) {
+      bound_paimon_.emplace();  // A late sighting has no trusted original.
+      return;
+    }
+    bound_paimon_->check_optimized(plan, context, paimon_provider_.get());
+  }
+  [[nodiscard]] bool has_bound_paimon() const noexcept { return bound_paimon_.has_value(); }
+  [[nodiscard]] std::string paimon_diagnostic() const
+  {
+    return bound_paimon_ ? bound_paimon_->diagnostic() : std::string{};
+  }
 
   /// \brief The pre-optimize hook edited DuckDB's plan in this planning attempt, so the CPU plan
   /// DuckDB builds from it is not the one DuckDB would have made alone.
@@ -405,7 +421,8 @@ class SiriusConnectionState : public ClientContextState {
     replanning_for_cpu,  ///< DuckDB is planning the statement again, without the rewrites
   };
   gpu_rewrite gpu_rewrite_ = gpu_rewrite::none;
-  bool bound_paimon_       = false;
+  std::optional<sirius::planner::paimon_sql_request> bound_paimon_;
+  std::shared_ptr<sirius::planner::paimon_metadata_provider const> paimon_provider_;
   /// Label set by `sirius_set_query_label`, consumed by the next
   /// sirius_interface construction on this connection.
   std::optional<std::string> pending_query_label_;
@@ -430,7 +447,7 @@ class SiriusConnectionState::nested_planning {
   explicit nested_planning(SiriusConnectionState& state) noexcept
     : state_(state),
       rewrite_(std::exchange(state.gpu_rewrite_, gpu_rewrite::none)),
-      bound_paimon_(std::exchange(state.bound_paimon_, false)),
+      bound_paimon_(std::exchange(state.bound_paimon_, std::nullopt)),
       captured_generation_(state.captured_generation_),
       captured_plan_(std::move(state.captured_plan_)),
       captured_original_views_(std::exchange(state.captured_original_views_, std::nullopt)),
@@ -441,7 +458,7 @@ class SiriusConnectionState::nested_planning {
   ~nested_planning() noexcept
   {
     state_.gpu_rewrite_                = rewrite_;
-    state_.bound_paimon_               = bound_paimon_;
+    state_.bound_paimon_               = std::move(bound_paimon_);
     state_.captured_generation_        = captured_generation_;
     state_.captured_plan_              = std::move(captured_plan_);
     state_.captured_original_views_    = std::move(captured_original_views_);
@@ -454,7 +471,7 @@ class SiriusConnectionState::nested_planning {
  private:
   SiriusConnectionState& state_;
   gpu_rewrite rewrite_;
-  bool bound_paimon_;
+  std::optional<sirius::planner::paimon_sql_request> bound_paimon_;
   uint64_t captured_generation_;
   unique_ptr<LogicalOperator> captured_plan_;
   std::optional<sirius::op::scan::logical_bound_read_view_capture> captured_original_views_;

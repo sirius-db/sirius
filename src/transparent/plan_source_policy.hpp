@@ -57,7 +57,8 @@ bool contains_paimon_scan(duckdb::LogicalOperator const&);
 bool contains_paimon_scan(plan_source_policy const&);
 void require_bound_paimon_fallback(plan_source_policy const&,
                                    std::string const& sql,
-                                   bool fallback_enabled);
+                                   bool fallback_enabled,
+                                   std::string const& diagnostic = {});
 plan_source_policy derive_plan_source_policy(duckdb::PhysicalOperator const&,
                                              duckdb::ClientContext&);
 plan_source_policy derive_plan_source_policy(duckdb::LogicalOperator const&,

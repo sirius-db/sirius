@@ -57,6 +57,7 @@
 #include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/paimon_sql.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
@@ -3641,6 +3642,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     "presigned URL",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(false));
+
+  sirius::planner::register_paimon_option(config);
 
   add_sirius_option(
     config,

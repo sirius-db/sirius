@@ -304,7 +304,7 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   // Remember the binding before DuckDB can eliminate it, independently of rewrite eligibility.
   if (!left_to_duckdb && ctx->is_initialized() &&
       (conn_state->has_bound_paimon() || contains_paimon_scan(plan))) {
-    conn_state->mark_bound_paimon();
+    conn_state->capture_bound_paimon(plan, context);
     conn_state->stage_cte_reader_proofs(nullptr);
     return;
   }
@@ -513,7 +513,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
 
   // A table-function copy can rebind the latest snapshot. Keep this exact CPU plan.
   if (conn_state->has_bound_paimon() || contains_paimon_scan(*plan)) {
-    conn_state->mark_bound_paimon();
+    conn_state->check_bound_paimon(*plan, context);
     return;
   }
 

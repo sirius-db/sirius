@@ -1413,6 +1413,34 @@ TEST_CASE("The replan veto only matches explicit Paimon table functions",
   CHECK_FALSE(contains("SELECT * FROM paimon_scan /* paimon_scan() */"));
 }
 
+TEST_CASE("Paimon GPU planning is a session request", "[integration][paimon_sql_policy]")
+{
+  sirius::test::GpuExecutionFixture fixture;
+  auto& con      = *fixture.con;
+  auto requested = [](duckdb::Connection& connection) {
+    duckdb::Value value;
+    auto const present = bool(connection.context->TryGetCurrentSetting("enable_paimon_gpu", value));
+    REQUIRE(present);
+    REQUIRE(value.type() == duckdb::LogicalType::BOOLEAN);
+    REQUIRE_FALSE(value.IsNull());
+    return duckdb::BooleanValue::Get(value);
+  };
+  CHECK_FALSE(requested(con));
+  for (auto sql : {"SET enable_paimon_gpu='invalid'",
+                   "SET enable_paimon_gpu=NULL",
+                   "SET GLOBAL enable_paimon_gpu=true"}) {
+    CAPTURE(sql);
+    CHECK_FALSE(fixture.query_error(sql).empty());
+    CHECK_FALSE(requested(con));
+  }
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  CHECK(requested(con));
+  duckdb::Connection other(*con.context->db);
+  CHECK_FALSE(requested(other));
+  fixture.run_ok("RESET enable_paimon_gpu");
+  CHECK_FALSE(requested(con));
+}
+
 TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
           "[integration][paimon_sql_policy]")
 {
@@ -1583,12 +1611,36 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     rows("EXECUTE removed_scan", {});
   }
   fixture.run_ok("SET enable_duckdb_fallback=false");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  {
+    auto plan = con.ExtractPlan(scan(1));
+    auto* get = find_policy_get(*plan);
+    REQUIRE(get);
+    std::shared_ptr<sirius::planner::paimon_metadata_provider const> verified;
+    sirius::planner::paimon_sql_request request;
+    request.capture(*plan, *con.context, verified);
+    REQUIRE(verified);
+    REQUIRE(request.inputs.size() == 1);
+    REQUIRE(request.inputs.front().binding);
+    CHECK(request.inputs.front().binding->snapshot_id == 1);
+    CHECK(request.inputs.front().binding->schema_id == 0);
+    request.check_optimized(*plan, *con.context, verified.get());
+    CHECK(request.inputs.front().field_ids == std::vector<int32_t>{1, 0});
+
+    // A valid provider and bind cannot authorize a substituted callback.
+    get->function.get_bind_info = [](duckdb::TableFunctionGetBindInfoInput&) -> duckdb::BindInfo {
+      throw std::logic_error("a substituted callback must never run");
+    };
+    CHECK_FALSE(verified->capture(get->function, get->bind_data.get(), *con.context));
+  }
   auto const prior = context->get_transparent_execution_stats();
   auto denied      = con.Query(join);
   REQUIRE(denied->HasError());
   CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
   CHECK(denied->GetError().find("Table function 'paimon_scan' is not supported in Sirius") !=
         std::string::npos);
+  CHECK(denied->GetError().find("[input 0: missing split eligibility] "
+                                "[input 1: missing split eligibility]") != std::string::npos);
   CHECK(denied->RowCount() == 0);
   CHECK_THROWS(denied->Fetch());
   auto const refused = context->get_transparent_execution_stats();

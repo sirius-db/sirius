@@ -12,8 +12,22 @@ read files directly.
 | `gpu_execution=true`, `enable_duckdb_fallback=true` | Keep the original plan only if all sources allow CPU execution. |
 | `gpu_execution=true`, `enable_duckdb_fallback=false` | Refuse the query before execution. |
 
-These rules apply with or without the Paimon planning SDK. There is no
-separate Paimon switch. The current route does not authorize GPU reads.
+These rules apply with or without the Paimon planning SDK.
+The session boolean `enable_paimon_gpu` defaults to false. Setting it to
+true requests a check of the original and optimized bindings. Even a
+verified provider cannot authorize independent reads of the splits.
+Sirius leaves the original plan intact and never opens an SDK reader.
+With fallback disabled the error includes the reason for each captured
+input. A changed binding fails the check even when fallback is enabled.
+
+The supported provider is the signed Linux amd64 Community build for
+DuckDB 8d78114e90, paimon v0.1.4-cyanoptera (587ede24). On first request
+the connection checks the loaded image against its pinned digest, ABI
+and callback addresses. It retries an absent provider after a later load.
+Every capture checks the live binding and callbacks before calling
+`get_bind_info`. Keep the loaded image immutable. In-process code that
+can overwrite memory is outside this trust boundary.
+
 For example, a join cannot keep one input on the GPU and silently
 rebind the Paimon side. An incomplete source inventory or another input
 that forbids fallback can veto the entire query. A discard COPY may stay
