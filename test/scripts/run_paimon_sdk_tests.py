@@ -64,9 +64,17 @@ def unique_names(names):
 
 def check_structure(root, children):
     for node in root.iter():
+        if (node.tail or "").strip() or (
+            children.get(node.tag) and (node.text or "").strip()
+        ):
+            raise ValueError(f"unexpected text in Catch2 {node.tag}")
         allowed = children.get(node.tag, ())
         if any(item.tag not in allowed for item in node):
             raise ValueError(f"unexpected Catch2 child in {node.tag}")
+
+
+def valid_location(filename, line):
+    return bool((filename or "").strip() and re.fullmatch(r"[1-9][0-9]*", line or ""))
 
 
 def matches_group(tags, selector):
@@ -101,6 +109,12 @@ def read_discovery(discovery_path, selector, minimum, required):
         for case in cases
     ):
         raise ValueError(f"discovery returned a case outside {selector}")
+    for case in cases:
+        (source,) = case.findall("SourceInfo")
+        (filename,) = source.findall("File")
+        (line,) = source.findall("Line")
+        if not valid_location(filename.text, line.text):
+            raise ValueError("missing Catch2 test location")
     discovered = unique_names([case.findtext("Name") for case in cases])
     if len(discovered) < minimum:
         raise ValueError(
@@ -166,7 +180,12 @@ def verify_execution(execution_path, selector, discovered):
             raise ValueError(f"case did not pass without skips: {case.get('name')}")
         expressions = case.findall(".//Expression")
         if not expressions or any(
-            node.get("success") != "true" for node in expressions
+            node.get("success") != "true"
+            or not valid_location(node.get("filename"), node.get("line"))
+            or not node.get("type", "").strip()
+            or [item.tag for item in node] != ["Original", "Expanded"]
+            or any(not (item.text or "").strip() for item in node)
+            for node in expressions
         ):
             raise ValueError(f"missing or failed assertions: {case.get('name')}")
         count += len(expressions)

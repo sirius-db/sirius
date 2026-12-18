@@ -22,12 +22,17 @@ from run_paimon_sdk_tests import (
 )
 
 
-DISCOVERY = "<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags></TestCase></MatchingTests>"
+SOURCE = "<SourceInfo><File>plan.cpp</File><Line>10</Line></SourceInfo>"
+EXPRESSION = (
+    '<Expression success="true" filename="plan.cpp" line="12" type="REQUIRE">'
+    "<Original>rows == 3</Original><Expanded>3 == 3</Expanded></Expression>"
+)
+DISCOVERY = f"<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags>{SOURCE}</TestCase></MatchingTests>"
 ASSERTIONS = (
     '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
 )
 EXECUTION = f"""<Catch2TestRun filters="[planner]" xml-format-version="3">
-<TestCase name="planner" tags="[planner]"><Expression success="true"/><OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="planner" tags="[planner]">{EXPRESSION}<OverallResult success="true" skips="0"/></TestCase>
 {ASSERTIONS}
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -95,7 +100,7 @@ class PaimonSdkReportsTest(unittest.TestCase):
 
     def test_conflicting_xml(self):
         for bad in (
-            EXECUTION.replace('success="true"/>', 'success="false"/>'),
+            EXECUTION.replace('success="true"', 'success="false"', 1),
             EXECUTION.replace("</TestCase>", '<TestCase name="foreign"/></TestCase>'),
             EXECUTION.replace("</TestCase>", "<Section/></TestCase>"),
             EXECUTION.replace('filters="[planner]"', 'filters="[other]"'),
@@ -110,6 +115,27 @@ class PaimonSdkReportsTest(unittest.TestCase):
         ):
             with self.subTest(xml=bad), self.assertRaises(ValueError):
                 self.verify(discovery=bad)
+
+    def test_missing_assertion_evidence(self):
+        for invalid in (
+            '<Expression success="true"/>',
+            EXPRESSION.replace('filename="plan.cpp"', ""),
+            EXPRESSION.replace('line="12"', 'line="0"'),
+            EXPRESSION.replace('type="REQUIRE"', ""),
+            EXPRESSION.replace("<Original>rows == 3</Original>", ""),
+            EXPRESSION.replace("3 == 3", "  "),
+            EXPRESSION.replace("</Expanded>", "</Expanded><Expanded>3</Expanded>"),
+            EXPRESSION + "Fatal Error",
+        ):
+            with self.subTest(xml=invalid), self.assertRaises(ValueError):
+                self.verify(execution=EXECUTION.replace(EXPRESSION, invalid))
+        for invalid in (
+            "",
+            SOURCE * 2,
+            SOURCE.replace("</Line>", "</Line><Line>20</Line>"),
+        ):
+            with self.subTest(xml=invalid), self.assertRaises(ValueError):
+                self.verify(discovery=DISCOVERY.replace(SOURCE, invalid))
 
     def test_nested_evidence(self):
         section = '<Section name="input"><OverallResults successes="0" failures="0" expectedFailures="0" skipped="false"/></Section>'
@@ -215,10 +241,16 @@ for name in names:
         node = ET.SubElement(doc, "TestCase")
         ET.SubElement(node, "Name").text = name
         ET.SubElement(node, "Tags").text = tags
+        source = ET.SubElement(node, "SourceInfo")
+        ET.SubElement(source, "File").text = "plan.cpp"
+        ET.SubElement(source, "Line").text = "10"
     else:
         node = ET.SubElement(doc, "TestCase", name=name, tags=tags)
         if mode != "vacant" or name != names[0]:
-            ET.SubElement(node, "Expression", success="true")
+            expr = ET.SubElement(node, "Expression", success="true", filename="plan.cpp", line="12", type="REQUIRE")
+            if mode != "hollow":
+                ET.SubElement(expr, "Original").text = "rows == 3"
+                ET.SubElement(expr, "Expanded").text = "3 == 3"
         if mode == "contradiction":
             ET.SubElement(node, "Failure")
         ET.SubElement(node, "OverallResult", success="true", skips=str(int(mode=="skip")))
@@ -296,6 +328,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "ok",
             "empty",
             "vacant",
+            "hollow",
             "wrong-filter",
             "contradiction",
             "omit",
