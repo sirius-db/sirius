@@ -30,11 +30,12 @@ std::string_view text(duckdb_yyjson::yyjson_val* value)
   return {yyjson_get_str(value), yyjson_get_len(value)};
 }
 
-std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json)
+std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char const*& refusal)
 {
   using namespace duckdb_yyjson;
   // The provider bounded the combined metadata before copying. Bound the parser too.
   if (scan.names.empty() || scan.names.size() != scan.returned_types.size()) mismatch();
+  // Bound the quadratic duplicate-name and field-ID checks independently of JSON bytes.
   if (scan.names.size() > 64)
     throw duckdb::InvalidInputException("Paimon field verification supports at most 64 columns");
   auto bytes = yyjson_read_max_memory_usage(json.size(), 0);
@@ -45,7 +46,16 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json)
   std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
     yyjson_read_opts(json.data(), json.size(), 0, &pool, nullptr), yyjson_doc_free);
   if (!doc) mismatch();
-  auto root   = yyjson_doc_get_root(doc.get());
+  auto root = yyjson_doc_get_root(doc.get());
+  // These are early refusals only. Split planning owns the full option and file checks.
+  if (yyjson_arr_size(yyjson_obj_get(root, "primaryKeys")))
+    refusal = "primary-key table";
+  else if (yyjson_arr_size(yyjson_obj_get(root, "partitionKeys")))
+    refusal = "partitioned table";
+  else {
+    auto dv = yyjson_obj_get(yyjson_obj_get(root, "options"), "deletion-vectors.enabled");
+    if (yyjson_is_str(dv) && text(dv) == "true") refusal = "deletion vectors";
+  }
   auto fields = yyjson_obj_get(root, "fields");
   if (yyjson_arr_size(fields) != scan.names.size()) mismatch();
   std::vector<field> all;
@@ -175,14 +185,17 @@ void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
                                  std::unique_ptr<paimon_metadata_provider const>& provider)
 {
   if (!enabled(context)) return;
+  char const* unavailable = nullptr;
   if (!provider)
-    provider =
-      paimon_metadata_provider::from_loaded(duckdb::DatabaseInstance::GetDatabase(context));
+    provider = paimon_metadata_provider::from_loaded(duckdb::DatabaseInstance::GetDatabase(context),
+                                                     unavailable);
   each_scan(plan, [&](duckdb::LogicalGet& scan) {
     auto read =
       provider ? provider->capture(scan.function, scan.bind_data.get(), context) : std::nullopt;
     // An unverified scan remains opaque. Do not edit its names or callbacks.
-    auto schema = read ? bind_schema(scan, read->schema_json) : std::vector<field>{};
+    char const* reason =
+      read ? nullptr : (provider ? "unverified callback or binding" : unavailable);
+    auto schema = read ? bind_schema(scan, read->schema_json, reason) : std::vector<field>{};
     if (read) {
       // Change only this plan's callback. The immutable definition must hold
       // the same authenticated entry point, including on an empty filter list.
@@ -191,7 +204,6 @@ void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
         mismatch();
       scan.function.pushdown_complex_filter = push_safe_filters;
     }
-    auto reason = read ? "no optimized binding" : "unverified provider or binding";
     inputs.push_back({scan.table_index.index, std::move(read), std::move(schema), {}, reason});
   });
 }
@@ -222,9 +234,10 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator& plan,
       found->field_ids = project(scan, found->schema);
       // There is no authoritative independent-append verdict yet. Do not open a
       // filesystem, plan a split, call the decoder or copy the original get.
-      found->refusal = current->snapshot_id ? "missing split eligibility" : "empty at bind";
+      if (!found->refusal)
+        found->refusal = current->snapshot_id ? "missing split eligibility" : "empty at bind";
     } catch (unsupported_field const&) {
-      found->refusal = "unsupported projection or field type";
+      if (!found->refusal) found->refusal = "unsupported projection or field type";
     }
   });
 }
@@ -233,7 +246,8 @@ std::string paimon_sql_request::diagnostic() const
 {
   std::string result;
   for (size_t i = 0; i < inputs.size(); ++i)
-    result += " [input " + std::to_string(i) + ": " + inputs[i].refusal + "]";
+    result += " [input " + std::to_string(i) + ": " +
+              (inputs[i].refusal ? inputs[i].refusal : "no optimized binding") + "]";
   return result;
 }
 }  // namespace sirius::planner

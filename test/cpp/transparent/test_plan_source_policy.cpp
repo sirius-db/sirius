@@ -1581,6 +1581,11 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("SET autoinstall_known_extensions=false");
   fixture.run_ok("SET autoload_known_extensions=false");
   fixture.run_ok("SET gpu_execution=false");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  char const* reason = nullptr;
+  REQUIRE_FALSE(sirius::planner::paimon_metadata_provider::from_loaded(*con.context->db, reason));
+  REQUIRE(reason);
+  CHECK(std::string(reason) == "provider not loaded");
   fixture.run_ok("LOAD paimon");
   auto provider = con.Query(
     "SELECT installed_from FROM duckdb_extensions() "
@@ -1602,7 +1607,6 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   REQUIRE(context);
   auto table = sirius::test::integration_config_path().parent_path() /
                "data/paimon_conformance/warehouse/reference.db/append_basic";
-  fixture.run_ok("SET enable_paimon_gpu=true");
   check_bound_snapshot(con, table);
   auto scan = [&](int snapshot) {
     return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
@@ -1622,6 +1626,21 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
     CHECK(fixture.collect_rows(*result) == expected);
   };
+  auto const from =
+    " FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() + ", snapshot_from_id=2)";
+  rows("SELECT id" + from + " WHERE amount IS NULL", {{"2"}});
+  rows("SELECT count(*) AS id" + from, {{"4"}});
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  // With this DuckDB and provider, count(*) is folded away before the post-hook.
+  CHECK(fixture.query_error("SELECT count(*)" + from).find("no optimized binding") !=
+        std::string::npos);
+  for (auto const& [name, reason] : {std::pair{"orders_pk", "primary-key table"},
+                                     std::pair{"partitioned_files", "partitioned table"}}) {
+    auto path  = duckdb::Value((table.parent_path() / name).string()).ToSQLString();
+    auto query = "SELECT * FROM paimon_scan(" + path + ", snapshot_from_id=1)";
+    CHECK(fixture.query_error(query).find(reason) != std::string::npos);
+  }
+  fixture.run_ok("SET enable_duckdb_fallback=true");
   rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
          ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
        {{"1"}, {"1"}},
@@ -1724,8 +1743,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   auto denied      = con.Query(join);
   REQUIRE(denied->HasError());
   CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
-  CHECK(denied->GetError().find("Table function 'paimon_scan' is not supported in Sirius") !=
-        std::string::npos);
+  CHECK(denied->GetError().find("Paimon scan declined before execution") != std::string::npos);
   CHECK(denied->GetError().find("[input 0: missing split eligibility] "
                                 "[input 1: missing split eligibility]") != std::string::npos);
   CHECK(denied->RowCount() == 0);
@@ -1851,12 +1869,12 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     CHECK(probe->binds == 1);
     CHECK(probe->latest == 2);
     fixture.run_ok("SET enable_duckdb_fallback=false");
-    CHECK(fixture.query_error(query).find("unverified provider or binding") != std::string::npos);
+    CHECK(fixture.query_error(query).find("Paimon scan declined before execution [input 0:") !=
+          std::string::npos);
     CHECK(probe->binds == 2);
     fixture.run_ok("SET enable_duckdb_fallback=true");
     read("SELECT count(*) FROM paimon_scan()", 1);
     CHECK(probe->binds == 3);
-    return;
   }
   SECTION("The default policy keeps the original DuckDB plan")
   {
@@ -1888,4 +1906,26 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     read(query, 7);
     CHECK(probe->binds == 7);
   }
+}
+
+TEST_CASE("Paimon authentication reports an unavailable or untrusted provider",
+          "[isolated_context][paimon_sql_policy]")
+{
+  auto check = [](char const* option, char const* expected) {
+    duckdb::DBConfig config;
+    if (option) config.SetOptionByName(option, duckdb::Value::BOOLEAN(true));
+    duckdb::DuckDB db(nullptr, &config);
+    char const* reason = nullptr;
+    REQUIRE_FALSE(sirius::planner::paimon_metadata_provider::from_loaded(*db.instance, reason));
+    REQUIRE(reason);
+#if defined(__linux__) && defined(__x86_64__) && defined(__GLIBC__)
+    CHECK(std::string(reason) == expected);
+#else
+    (void)expected;
+    CHECK(std::string(reason) == "unsupported platform");
+#endif
+  };
+  check(nullptr, "provider not loaded");
+  check("allow_unsigned_extensions", "unsigned extensions allowed");
+  check("allow_extensions_metadata_mismatch", "metadata mismatch allowed");
 }

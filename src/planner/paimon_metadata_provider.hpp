@@ -27,7 +27,8 @@ struct paimon_binding {
 class paimon_metadata_provider {
  public:
   // One immutable mapped Community image. A missing provider is never cached.
-  static std::unique_ptr<paimon_metadata_provider const> from_loaded(duckdb::DatabaseInstance&);
+  static std::unique_ptr<paimon_metadata_provider const> from_loaded(duckdb::DatabaseInstance&,
+                                                                     char const*& refusal);
   ~paimon_metadata_provider();
   std::optional<paimon_binding> capture(duckdb::BoundTableFunction const&,
                                         duckdb::FunctionData const*,

@@ -95,9 +95,10 @@ void require_bound_paimon_fallback(plan_source_policy const& policy,
                                    bool fallback_enabled,
                                    std::string const& diagnostic)
 {
-  auto const reason =
-    "GPU plan generation failed: Table function 'paimon_scan' is not supported in Sirius" +
-    diagnostic;
+  std::string const reason =
+    diagnostic.empty()
+      ? "GPU plan generation failed: Table function 'paimon_scan' is not supported in Sirius"
+      : "Paimon scan declined before execution" + diagnostic;
   require_s3_cpu_replay(policy, sql, reason);
   if (!fallback_enabled) throw duckdb::NotImplementedException(reason);
   require_non_s3_cpu_replay(policy, reason);
@@ -131,6 +132,8 @@ void classify(plan_source_policy& policy,
 {
   // A failed inventory must not hide the scan name. With the optimizer off, this
   // may be the only evidence that a query has a binding we cannot reconstruct.
+  // If lookup throws, discovery_complete stays false and vetoes replay regardless
+  // of the partial entry's default permits_cpu_replay value.
   auto& result         = policy.scans.emplace_back();
   result.function_name = function.GetName().GetIdentifierName();
   auto const* entry    = planner::lookup_connector(function, bind, context);

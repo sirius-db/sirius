@@ -421,18 +421,27 @@ paimon_metadata_provider::paimon_metadata_provider(std::unique_ptr<state> value)
 paimon_metadata_provider::~paimon_metadata_provider() = default;
 
 std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
-  duckdb::DatabaseInstance& database)
+  duckdb::DatabaseInstance& database, char const*& refusal)
 {
   using namespace duckdb;
+  refusal = "metadata mismatch allowed";
   if (Settings::Get<AllowExtensionsMetadataMismatchSetting>(database)) return {};
+  refusal = "unsigned extensions allowed";
+  if (Settings::Get<AllowUnsignedExtensionsSetting>(database)) return {};
+  refusal         = "provider not loaded";
   auto const info = ExtensionManager::Get(database).GetExtensionInfo("paimon");
-  if (!info || Settings::Get<AllowUnsignedExtensionsSetting>(database)) return {};
+  if (!info) return {};
   std::string path;
   {
     // FinishLoad sets is_loaded before the non-atomic installation metadata.
     // Do not wait for a concurrent loader or hold its lock while inspecting the DSO.
     std::unique_lock guard(info->lock, std::try_to_lock);
-    if (!guard || !info->is_loaded || !info->install_info) return {};
+    if (!guard) {
+      refusal = "provider loader busy";
+      return {};
+    }
+    if (!info->is_loaded || !info->install_info) return {};
+    refusal             = "not a Community installation";
     auto const& install = *info->install_info;
     if (install.mode != ExtensionInstallMode::REPOSITORY ||
         install.repository_type != ExtensionRepositoryType::COMMUNITY || info->file_path.empty())
@@ -440,6 +449,7 @@ std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_l
     path = info->file_path;
   }
   return sanitized([&]() -> std::unique_ptr<paimon_metadata_provider const> {
+    refusal      = "provider module identity";
     auto value   = std::make_unique<state>();
     auto* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
     if (!handle) return {};
@@ -450,11 +460,15 @@ std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_l
     auto* initialize = ::dlsym(handle, "paimon_duckdb_cpp_init");
     // A dependency can satisfy dlsym(handle); it cannot authenticate this DSO.
     if (!belongs_to(initialize, module)) return {};
-    if (DuckDB::Platform() != "linux_amd64" ||
-        std::string_view(DuckDB::SourceID()) != "8d78114e90" ||
-        !compatible_artifact(path, initialize, community_image) ||
-        !executable_offsets(module, community_callbacks))
-      return {};
+    refusal = "unsupported platform";
+    if (DuckDB::Platform() != "linux_amd64") return {};
+    refusal = "DuckDB source ID";
+    if (std::string_view(DuckDB::SourceID()) != "8d78114e90") return {};
+    refusal = "provider image or digest";
+    if (!compatible_artifact(path, initialize, community_image)) return {};
+    refusal = "provider callback offsets";
+    if (!executable_offsets(module, community_callbacks)) return {};
+    refusal = nullptr;
     value->functions.push_back(fixed_definition({"table_path"}));
     value->functions.push_back(fixed_definition({"warehouse", "database", "table"}));
     return std::unique_ptr<paimon_metadata_provider const>(
@@ -488,8 +502,9 @@ namespace sirius::planner {
 struct paimon_metadata_provider::state {};
 paimon_metadata_provider::~paimon_metadata_provider() = default;
 std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
-  duckdb::DatabaseInstance&)
+  duckdb::DatabaseInstance&, char const*& refusal)
 {
+  refusal = "unsupported platform";
   return {};
 }
 std::optional<paimon_binding> paimon_metadata_provider::capture(duckdb::BoundTableFunction const&,
