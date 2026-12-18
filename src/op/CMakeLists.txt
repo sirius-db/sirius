@@ -131,7 +131,6 @@ target_sources(
           sirius_physical_window_index.cpp
           aggregate/average.cu
           aggregate/wide_integer_sum.cu
-          join/kept_build_marks.cu
           join/match_bits.cu
           join/output_slices.cu
           join/probe_ranges.cu
