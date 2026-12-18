@@ -51,6 +51,42 @@ Key methods on `data_batch`:
 - `data_batch::readonly_to_mutable(std::move(ro))` — upgrade shared → exclusive
 - `data_batch::mutable_to_readonly(std::move(mut))` — downgrade exclusive → shared
 
+### Batch properties
+
+With `enable_batch_properties` (off by default), a batch can carry what is known about its rows
+in cuCascade's `data_batch` properties slot: a `sirius::data::batch_properties`
+(`src/data/batch_properties.hpp`). It is given when the batch is made (`make_data_batch`) and read
+with `properties_of` or `ordering_of`. It survives spilling and clones, since it belongs to the
+batch rather than to a representation.
+
+| Field | Claim |
+|---|---|
+| `keys` | The rows are sorted ascending on these columns. The leading key is null-free, fixed-width and not floating-point. |
+| `leading_unique` | No two rows share a leading key value. |
+| `stream_bounds` | Bounds on the leading key over every batch of the stream, such as a whole pinned table. |
+| `determined` | Columns whose value is a function of the leading key across the stream. |
+| `column_bounds` | Bounds on each integer, `DATE`, timestamp or `DECIMAL` column's non-NULL values (unscaled for decimals). They need not be tight. |
+
+Every claim is about the rows the batch holds, by column position. An operator that keeps all or
+some of a batch's rows keeps what still holds and drops the rest:
+
+- **Sources.** A pinned table gives its pin's order proof and zone maps. A Parquet scan takes
+  column bounds from its files' footers (`plan_scan_column_bounds`). For a join or group key on
+  which its row groups are clustered (`plan_scan_key_orders`), it checks each batch on the GPU and
+  stamps the order only when the batch is sorted. It claims the files in key order, so batches of
+  several files stay sorted.
+- **Carriers.** `FILTER` and `PROJECTION` keep the claims on the columns they keep
+  (`remap_properties`). `PARTITION` keeps the bounds, and keeps the order only for a stable
+  partition. The probe side of a hash join keeps its bounds, and its order for a distinct hash
+  join. A group-by output is ordered and unique on its keys when it took the sorted path.
+- **Users.** The sorted group-by skips its per-batch order check. The merge of grouped partials
+  regroups only the keys where partials meet. A partition that feeds that merge routes by key
+  range. A `SUM` or `AVG` with no plan-time bound takes the batch's bounds instead of measuring
+  them.
+
+`batch_properties_verify` checks, on the GPU, every claim an operator relies on, and fails the
+query with the operator's name when one is wrong (`verify_properties`). It is meant for tests.
+
 ## Data Repositories
 
 Data repositories are thread-safe containers managed by a `shared_data_repository_manager`:
