@@ -373,6 +373,8 @@ It is used three ways:
   For a sort that splits equal keys, each sender includes the bytes and rows its input
   represents in the sample stream's end marker. Each receiver sizes merge partitions for
   its expected share of those totals using its own byte target, even when its scan was empty.
+  With `sort_partition_auto_sizing` that target is chosen for one worker: of a planner
+  estimate, which covers every worker, an equal share decides whether the sort fits its GPUs.
   It also keeps at least the partition count for its own input because disjoint key
   ranges can send all of that input back to it. Query-wide planner estimates, including scan
   projections derived from planner cardinality, count once across workers. The planner

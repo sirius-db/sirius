@@ -189,7 +189,7 @@ starts its own pipeline (see [ORDER_BY](operators.md#sirius_physical_order--orde
 | Method | Behavior |
 |--------|----------|
 | `get_next_task_hint()` | READY when a group of parked batches is complete, or the producer has finished and batches remain, and the group's GPU may sort another run. Otherwise WAITING on the producer, or nothing once the producer has finished: batches left then wait for a sort running on their GPU, whose task schedules the operator when it finishes. |
-| `get_next_task_input_data()` | Claims the next group under the same policy as the hint (`plan_next_run`) and counts its bytes against the group's GPU until the task finishes. |
+| `get_next_task_input_data()` | Claims the next group under the same policy as the hint (`plan_next_run`) and counts its bytes against the group's GPU until the task finishes. A group with no batch on a GPU counts against every GPU until its task runs, and then against the GPU that sorts it. |
 | `input_backlogged()`, `runs_ahead_of_producer()` | With `sort_input_backpressure`: holds the producer back while `max_backlog_bytes` of unsorted input wait, and runs ahead of it. |
 | Why custom | One task sorts several input batches as one run, and the input of the sorts running at once on one GPU is bounded |
 
