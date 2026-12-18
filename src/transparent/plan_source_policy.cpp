@@ -48,6 +48,7 @@ namespace sirius::transparent {
 namespace {
 struct paimon_syntax {
   size_t scans     = 0;
+  size_t calls     = 0;
   bool aliases     = false;
   bool negated_and = false;
   bool unknown     = false;
@@ -74,10 +75,21 @@ struct paimon_syntax {
         // A scalar macro can expand to a negated conjunction absent from
         // the original SQL. Do not trust opaque function expansions.
         if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
-          auto& fn = expr->Cast<FunctionExpression>();
-          if (!fn.IsOperator() && fn.FunctionName() != "paimon_scan" &&
-              fn.FunctionName() != "count_star" && fn.FunctionName() != "count")
-            unknown = true;
+          auto& fn         = expr->Cast<FunctionExpression>();
+          auto const& name = fn.GetQualifiedName();
+          if (!name.Schema().empty() || !name.Catalog().empty()) unknown = true;
+          if (fn.FunctionName() == "paimon_scan") {
+            ++calls;
+          } else if (!fn.IsOperator()) {
+            // Only a top-level count projection is exempt, never a call
+            // with the same name inside a predicate.
+            if (root->type != QueryNodeType::SELECT_NODE ||
+                (fn.FunctionName() != "count_star" && fn.FunctionName() != "count") ||
+                !std::any_of(root->Cast<SelectNode>().select_list.begin(),
+                             root->Cast<SelectNode>().select_list.end(),
+                             [&](auto const& item) { return item.get() == expr.get(); }))
+              unknown = true;
+          }
         }
         if (under_not && expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND)
           negated_and = true;
@@ -130,7 +142,7 @@ void require_safe_paimon_predicates(duckdb::SQLStatement* statement,
     statement = statement->Cast<duckdb::PrepareStatement>().statement.get();
   paimon_syntax syntax;
   if (statement) syntax.inspect(*statement);
-  if (syntax.unknown || syntax.scans != scans)
+  if (syntax.unknown || syntax.calls != syntax.scans || syntax.scans != scans)
     throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");
   if (syntax.negated_and)
     throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");

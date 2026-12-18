@@ -1849,6 +1849,7 @@ void register_snapshot_probe(duckdb::Connection& con, duckdb::shared_ptr<snapsho
 TEST_CASE("A Paimon planning decline returns the snapshot bound before publication",
           "[isolated_context][paimon_sql_policy]")
 {
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
   sirius::test::GpuExecutionFixture fixture;
   REQUIRE(fixture.db);
   auto& con = *fixture.con;
@@ -1971,6 +1972,14 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
                   duckdb::InvalidInputException);
   CHECK_THROWS_AS(check("WITH unused AS (SELECT * FROM paimon_scan()) SELECT * FROM hidden_view"),
                   duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("SELECT id FROM paimon_scan() WHERE h.count(amount,id)"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("SELECT id FROM h.paimon_scan()"), duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("SELECT id FROM paimon_scan() WHERE paimon_scan(id)"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(
+    check("SELECT (SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10) FROM range(1)"),
+    duckdb::InvalidInputException);
   CHECK_THROWS_WITH(check("SELECT * FROM hidden_view"),
                     Catch::Matchers::ContainsSubstring("opaque scan"));
   CHECK_THROWS_AS(require_safe_paimon_predicates(nullptr, "SELECT * FROM paimon_scan()", 2),
