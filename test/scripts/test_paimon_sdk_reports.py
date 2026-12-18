@@ -257,7 +257,9 @@ if mode == "tag-run" and not listing:
     tags = "[unrelated]"
 if mode == "tag-list" and listing:
     tags = "[unrelated]"
-for name in names:
+if mode == "arrow-swapped" and tag == "[arrow_driver]" and not listing:
+    names[0], names[1] = names[1], names[0]
+for line, name in enumerate(names, start=10):
     if listing:
         node = ET.SubElement(doc, "TestCase")
         ET.SubElement(node, "Name").text = name
@@ -265,10 +267,9 @@ for name in names:
         ET.SubElement(node, "Tags").text = tags
         source = ET.SubElement(node, "SourceInfo")
         ET.SubElement(source, "File").text = "plan.cpp"
-        ET.SubElement(source, "Line").text = "10"
+        ET.SubElement(source, "Line").text = str(line)
     else:
-        line = "11" if mode == "arrow-moved" and tag == "[arrow_driver]" else "10"
-        node = ET.SubElement(doc, "TestCase", name=name, tags=tags, filename="plan.cpp", line=line)
+        node = ET.SubElement(doc, "TestCase", name=name, tags=tags, filename="plan.cpp", line=str(line))
         if mode != "vacant" or name != names[0]:
             expr = ET.SubElement(node, "Expression", success="true", filename="plan.cpp", line="12", type="REQUIRE")
             if mode != "hollow":
@@ -339,7 +340,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                if mode == "arrow-moved":
+                if mode == "arrow-swapped":
                     self.assertIn("case location differs from discovery", result.stderr)
                 if mode.startswith("arrow-replace-"):
                     self.assertIn(
@@ -354,7 +355,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "empty",
             "vacant",
             "hollow",
-            "arrow-moved",
+            "arrow-swapped",
             "wrong-filter",
             "contradiction",
             "omit",
