@@ -927,10 +927,15 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   SiriusContext& ctx,
   ClientContext& context,
   std::string_view label,
-  sirius::exec::query_admission::access kind)
-  : ActiveQuery(AdmittedQuery(ctx, ctx.acquire_query_lifecycle_slot(&context, kind), [&context] {
-                  return context.IsInterrupted();
-                }).open(label, &context))
+  sirius::exec::query_admission::access kind,
+  std::optional<sirius::exec::cancel_token> token)
+  : ActiveQuery(
+      AdmittedQuery(ctx,
+                    ctx.acquire_query_lifecycle_slot(&context, kind, token ? &*token : nullptr),
+                    [&context, token]() noexcept {
+                      return context.IsInterrupted() || (token && token->cancelled());
+                    })
+        .open(label, &context))
 {
 }
 
@@ -2686,7 +2691,9 @@ void SiriusContext::throw_if_not_initialized() const
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slot(
-  ClientContext* context, sirius::exec::query_admission::access kind)
+  ClientContext* context,
+  sirius::exec::query_admission::access kind,
+  const sirius::exec::cancel_token* token)
 {
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
@@ -2703,7 +2710,11 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
     }
   }
   return acquire_window_permit(
-    kind, [context] { return context && context->IsInterrupted(); }, writer);
+    kind,
+    [context, token]() noexcept {
+      return (context && context->IsInterrupted()) || (token && token->cancelled());
+    },
+    writer);
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(
