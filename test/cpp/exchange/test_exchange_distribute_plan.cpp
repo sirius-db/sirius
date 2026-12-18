@@ -22,6 +22,8 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/scan/parquet_scan_types.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_discard_sink.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
@@ -57,7 +59,9 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -228,6 +232,16 @@ struct fixture {
     return p;
   }
 
+  /// Reads Parquet footers through the scan manager, as the plan generator does.
+  [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
+  {
+    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return [ctx](std::string const& file,
+                 sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      return ctx->get_scan_manager().parquet_footer(file, planned);
+    };
+  }
+
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
   {
     auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -275,7 +289,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                     std::uint64_t query                             = 7,
                                     std::uint64_t sort_sample_bytes                 = 0,
                                     std::vector<sirius::planner::plan_scans>* scans = nullptr,
-                                    sirius::planner::plan_description const* given  = nullptr)
+                                    sirius::planner::plan_description const* given  = nullptr,
+                                    sirius::planner::parquet_footer_reader const& prefetch = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -290,7 +305,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          c.lifecycle,
                                          sort_sample_bytes,
                                          scans ? &scans->at(r) : nullptr,
-                                         given);
+                                         given,
+                                         prefetch);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -1329,5 +1345,51 @@ TEST_CASE("distribute_plan fails on every worker when a worker sees a file of an
   auto const errors = distribute(plans, c, f, 7, 0, &scans);
   for (auto const& error : errors) {
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+  }
+}
+
+TEST_CASE("distribute_plan reads the footers of a hashed join's probe scan before it runs",
+          "[exchange][planner]")
+{
+  fixture f;
+  // On 3 workers this join is hashed, as in "builds as large as their probe are hashed"; a
+  // broadcast join's probe stays where it is and is not read.
+  workers c(3, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k", 3);
+  auto const files_below = [](sirius_physical_operator& partition) {
+    auto* scan = find(partition, T::GPU_SCAN);
+    REQUIRE(scan);
+    auto const* info = dynamic_cast<sirius::op::scan::parquet_ingestible_table_info const*>(
+      &scan->Cast<sirius::op::scan::sirius_gpu_scan_operator>().get_ingestible().table_info());
+    REQUIRE(info);
+    return info->resolved_file_paths;
+  };
+  auto* join = find(*plans[0], T::HASH_JOIN);
+  REQUIRE(join);
+  auto [probe, build]    = join_sides(*join);
+  auto const probe_files = files_below(*probe);
+  auto const build_files = files_below(*build);
+  REQUIRE_FALSE(probe_files.empty());
+
+  std::mutex mutex;
+  std::map<std::string, int> reads;
+  auto const read = f.footers();
+  sirius::planner::parquet_footer_reader const prefetch =
+    [&](std::string const& file, sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      {
+        std::lock_guard lock(mutex);
+        ++reads[file];
+      }
+      return read(file, planned);
+    };
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, prefetch) == std::vector<std::string>(3));
+  REQUIRE(sink_below(*probe));
+  REQUIRE(sink_below(*probe)->spec().routing == exchange_spec::mode::hash);
+  // Once on each worker, before the query runs; the build side is not read.
+  for (auto const& file : probe_files) {
+    CHECK(reads[file] == 3);
+  }
+  for (auto const& file : build_files) {
+    CHECK(reads[file] == 0);
   }
 }

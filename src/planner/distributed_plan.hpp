@@ -17,14 +17,18 @@
 #pragma once
 
 #include "exchange/fabric.hpp"
+#include "io/scoped_object_store_configs.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
+
+#include <cudf/io/parquet_schema.hpp>
 
 #include <duckdb/main/client_context_state.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,6 +71,11 @@ namespace sirius::planner {
 
 struct connector;
 class plan_scans;
+
+/// Reads the footer of the Parquet file @p path; @p planned, when set, is the S3 configuration the
+/// scan of the file was planned with, which it opens with instead of the path's current one.
+using parquet_footer_reader = std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(
+  std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned)>;
 
 /// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
 /// the table's files). In the shard of a remote table, whose files have no sizes, a split is a
@@ -170,6 +179,8 @@ struct plan_description {
  * boundaries, on @p service, with the stream ids of @p query. It decides nothing.
  *
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param prefetch Reads the footers of each INNER hash join's plain Parquet probe scan into the
+ *        scan manager's cache before the scan needs them; empty reads none.
  * @throws sirius::invalid_input_exception if @p description was made for another plan: its
  *         fingerprint is not this plan's, or one of its records does not fit its place.
  */
@@ -178,7 +189,8 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       std::shared_ptr<exchange::exchange_service> service,
                       cucascade::memory::memory_space& gpu,
                       std::uint64_t query,
-                      exec::query_lifecycle_registry& lifecycle);
+                      exec::query_lifecycle_registry& lifecycle,
+                      parquet_footer_reader prefetch = {});
 
 /**
  * @brief Fails @p query on every worker unless every worker built the same description.
@@ -224,6 +236,7 @@ void require_same_description(plan_description const& description,
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param prefetch As instantiate_plan's.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
@@ -236,7 +249,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      exec::query_lifecycle_registry& lifecycle,
                      std::uint64_t sort_sample_bytes = 0,
                      plan_scans* scans               = nullptr,
-                     plan_description const* given   = nullptr);
+                     plan_description const* given   = nullptr,
+                     parquet_footer_reader prefetch  = {});
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before
