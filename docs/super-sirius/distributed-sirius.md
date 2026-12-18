@@ -536,9 +536,14 @@ Running such an operator on each worker's share would return a wrong answer.
   whose row groups are ascending on a join or grouping key is split by ranges of that key instead
   of by byte range (`plan_key_range_splits`, `src/planner/key_range_split.*`). It runs before the
   scans are lowered and reads only the plan and the files' footers, so every worker plans the same
-  splits. For each key, world − 1 boundaries are cut from the row groups of the largest table
-  clustered on it, at about equal rows per range. Every table of that key clustered on it is split
-  on the same boundaries. Worker `i` holds keys from boundary `i − 1` up to boundary `i`, and
+  splits. For each key, world − 1 boundaries are cut, at about equal rows per range, from the row
+  groups of the largest table clustered on it that has at least one row group per worker. Every
+  table of that key clustered on it is split on the same boundaries. A larger table that is not
+  clustered on the key is not split: it is exchanged on the boundaries where it joins a split
+  table, as a foreign key's table is, such as TPC-H `orders` on `o_custkey` against `customer`.
+  A table of fewer row groups than workers gives no boundaries, so a one-row-group `nation`
+  does not pull its partners onto one worker. Keys are traced through `CTE_SCAN`s to the CTE's
+  materialization, and through a `DENSE_COUNT_JOIN`'s preserved key. Worker `i` holds keys from boundary `i − 1` up to boundary `i`, and
   worker 0 also holds the NULL keys. A worker's shard is the row groups that may hold a key of its
   range, as a one-byte split at each row group's start. The scan's record holds every worker's
   shard, so the description check covers splits as it covers byte ranges. A row group that
@@ -550,8 +555,9 @@ Running such an operator on each worker's share would return a wrong answer.
   and the probe or build columns of a join. A hash join whose two sides are split on like
   boundaries, on a key it joins on, exchanges neither side, and its Bloom filters stay local.
   When only one side is split on a join key, the other side gets a `key_range` exchange on the
-  split's boundaries, after the broadcast check. A `MERGE_GROUP_BY` over rows split on a group
-  key exchanges nothing. A `MARK` join is still hashed: it needs every NULL build key on every
+  split's boundaries, after the broadcast check. A `DENSE_COUNT_JOIN` is placed the same way, and
+  each worker's histogram then spans its own key range. A `MERGE_GROUP_BY` over rows split on a
+  group key exchanges nothing. A `MARK` join is still hashed: it needs every NULL build key on every
   worker. The join's record says which side stays (`plan_description::join::key_range`). A worker
   that follows a description refuses it when its own plan has no side split on that key.
 - **Same files on every worker.** For now every worker reads the same folder path and is assumed

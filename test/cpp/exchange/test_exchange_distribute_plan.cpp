@@ -135,7 +135,8 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
 /// one Sirius database. And, for planning from the Parquet footers, in row groups of 20,000 rows:
 /// `ka`, k ascending 0 to 199,999; `kt`, k ascending over the same keys, three rows each, so a
 /// key's rows can straddle row groups; `kn`, as `ka` with every tenth k NULL; `ku`, 100,000 of
-/// `ka`'s keys in no order; and `kd`, 1,000 rows of an integer, two decimals, a date and a double.
+/// `ka`'s keys in no order; `kw`, each of `ka`'s keys twice in no order; and `kd`, 1,000 rows of an
+/// integer, two decimals, a date and a double.
 struct tables {
   sirius::test::scratch_dir scratch{"distribute_plan"};
   std::unique_ptr<sirius::test::shared_test_env> env;
@@ -167,6 +168,7 @@ struct tables {
               "SELECT CASE WHEN range % 10 = 0 THEN NULL ELSE range END AS k, range % 7 AS v "
               "FROM range(200000)"},
              {"ku", "SELECT (range * 7919) % 200000 AS k, range % 7 AS v FROM range(100000)"},
+             {"kw", "SELECT (range * 7919) % 200000 AS k, range % 7 AS v FROM range(400000)"},
              {"kd",
               "SELECT range AS k, (range - 100)::DECIMAL(15, 2) AS d, range::DECIMAL(38, 3) AS w, "
               "DATE '1970-01-01' + range::INTEGER AS t, range::DOUBLE AS f FROM range(1000)"}}) {
@@ -187,7 +189,7 @@ struct tables {
     env      = std::make_unique<sirius::test::shared_test_env>(config);
     auto con = env->make_connection();
     for (auto const* name :
-         {"big", "big2", "huge", "small", "lines", "ka", "kt", "kn", "ku", "kd"}) {
+         {"big", "big2", "huge", "small", "lines", "ka", "kt", "kn", "ku", "kw", "kd"}) {
       REQUIRE_FALSE(con
                       .Query(std::string{"CREATE VIEW "} + name +
                              " AS SELECT * FROM read_parquet(" + path(name) + ")")
@@ -1839,5 +1841,89 @@ TEST_CASE("distribute_plan keeps rows split by key range where they are", "[exch
     REQUIRE(splits[0].size() == 1);
     CHECK(row_groups_read(*splits[0].front()) == 10);
     CHECK(row_groups_read(*splits[1].front()) < 10);
+  }
+
+  SECTION("a clustered table is split though a larger table that is not clustered joins it")
+  {
+    workers c(4, f.gpu());
+    std::vector<split_list> splits;
+    auto plans =
+      plan_split_on_every_worker(f, "SELECT a.v, w.v FROM ka a JOIN kw w ON a.k = w.k", 4, splits);
+    // ka, on boundaries from its own row groups; kw goes to them.
+    REQUIRE(splits[0].size() == 1);
+    auto const boundaries = splits[0].front()->boundaries;
+    REQUIRE(boundaries.size() == 3);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(4));
+    auto* join = find(*plans[0], T::HASH_JOIN);
+    REQUIRE(join);
+    auto [probe, build]    = join_sides(*join);
+    auto const* probe_sink = sink_below(*probe);
+    auto const* build_sink = sink_below(*build);
+    REQUIRE((probe_sink == nullptr) != (build_sink == nullptr));
+    auto const& spec = (probe_sink ? probe_sink : build_sink)->spec();
+    CHECK(spec.routing == exchange_spec::mode::key_range);
+    CHECK(spec.key_boundaries == boundaries);
+  }
+
+  SECTION("a clustered table of fewer row groups than workers gives no boundaries")
+  {
+    std::vector<split_list> splits;
+    plan_split_on_every_worker(f, "SELECT d.f, u.v FROM kd d JOIN ku u ON d.k = u.k", 2, splits);
+    CHECK(splits[0].empty());
+  }
+
+  SECTION("a dense count join on a split preserved key exchanges only its counted side")
+  {
+    workers c(2, f.gpu());
+    std::vector<split_list> splits;
+    auto plans = plan_split_on_every_worker(
+      f, "SELECT a.k, count(w.v) FROM ka a LEFT JOIN kw w ON a.k = w.k GROUP BY a.k", 2, splits);
+    REQUIRE(splits[0].size() == 1);
+    REQUIRE(find(*plans[0], T::DENSE_COUNT_JOIN));
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto* join = find(*p, T::DENSE_COUNT_JOIN);
+      CHECK_FALSE(sink_below(*join->children.at(0)));
+      auto const* counted = sink_below(*join->children.at(1));
+      REQUIRE(counted);
+      CHECK(counted->spec().routing == exchange_spec::mode::key_range);
+      CHECK(counted->spec().key_boundaries == splits[0].front()->boundaries);
+    }
+  }
+
+  SECTION("a dense count join of two tables split on its key exchanges neither side")
+  {
+    workers c(2, f.gpu());
+    std::vector<split_list> splits;
+    auto plans = plan_split_on_every_worker(
+      f, "SELECT a.k, count(b.v) FROM ka a LEFT JOIN kt b ON a.k = b.k GROUP BY a.k", 2, splits);
+    REQUIRE(splits[0].size() == 2);
+    REQUIRE(find(*plans[0], T::DENSE_COUNT_JOIN));
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto* join = find(*p, T::DENSE_COUNT_JOIN);
+      CHECK_FALSE(sink_below(*join->children.at(0)));
+      CHECK_FALSE(sink_below(*join->children.at(1)));
+    }
+  }
+
+  SECTION("a grouping on the key of a CTE over a clustered table exchanges nothing")
+  {
+    workers c(2, f.gpu());
+    std::vector<split_list> splits;
+    auto plans = plan_split_on_every_worker(f,
+                                            "WITH c AS MATERIALIZED (SELECT k, v FROM ka) "
+                                            "SELECT k, sum(v) FROM c GROUP BY k "
+                                            "HAVING sum(v) > (SELECT avg(v) FROM c)",
+                                            2,
+                                            splits);
+    REQUIRE(find(*plans[0], T::CTE));
+    REQUIRE(splits[0].size() == 1);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto* merge = find(*p, T::MERGE_GROUP_BY);
+      REQUIRE(merge);
+      CHECK_FALSE(sink_below(*merge->children.at(0)));
+    }
   }
 }

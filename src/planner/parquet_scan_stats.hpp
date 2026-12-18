@@ -103,9 +103,9 @@ struct key_classes {
 };
 
 /**
- * @brief The key columns of @p root: the scan columns a hash join's equality condition or a
- * grouping uses, traced through filters, projections, joins and groupings. Columns a join condition
- * equates are one class.
+ * @brief The key columns of @p root: the scan columns a hash join's equality condition, a dense
+ * count join or a grouping uses, traced through filters, projections, joins, groupings and CTE
+ * scans. Columns a join condition equates are one class.
  */
 [[nodiscard]] key_classes scan_keys(op::sirius_physical_operator& root);
 

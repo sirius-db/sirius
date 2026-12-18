@@ -20,6 +20,8 @@
 #include "expression/ast/reference.hpp"
 #include "log/logging.hpp"
 #include "op/scan/parquet_byte_range.hpp"
+#include "op/sirius_physical_cte.hpp"
+#include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -59,8 +61,25 @@ std::optional<std::int64_t> decode(std::optional<std::vector<std::uint8_t>> cons
   return std::nullopt;
 }
 
+/// Each CTE_SCAN's CTE materialization, whose output columns it reads in order.
+using cte_sources = std::map<op::sirius_physical_operator const*, op::sirius_physical_operator*>;
+
+void find_ctes(op::sirius_physical_operator& node, cte_sources& out)
+{
+  if (node.type == T::CTE) {
+    for (auto const& scan : node.Cast<op::sirius_physical_cte>().cte_scans) {
+      out.emplace(&scan.get(), node.children[0].get());
+    }
+  }
+  for (auto& child : node.children) {
+    if (child) { find_ctes(*child, out); }
+  }
+}
+
 /// The scan column that column @p col of @p node's output is, through operators that pass it on.
-std::optional<scan_column> trace(op::sirius_physical_operator& node, std::size_t col)
+std::optional<scan_column> trace(op::sirius_physical_operator& node,
+                                 std::size_t col,
+                                 cte_sources const& ctes)
 {
   switch (node.type) {
     case T::TABLE_SCAN: return scan_column{&node.Cast<op::sirius_physical_table_scan>(), col};
@@ -68,16 +87,28 @@ std::optional<scan_column> trace(op::sirius_physical_operator& node, std::size_t
       auto const& mask = node.Cast<op::sirius_physical_filter>().output_columns;
       if (auto const* indices = std::get_if<std::vector<cudf::size_type>>(&mask)) {
         if (col >= indices->size()) { return std::nullopt; }
-        return trace(*node.children[0], static_cast<std::size_t>((*indices)[col]));
+        return trace(*node.children[0], static_cast<std::size_t>((*indices)[col]), ctes);
       }
-      return trace(*node.children[0], col);
+      return trace(*node.children[0], col, ctes);
     }
     case T::PROJECTION: {
       auto const& list = node.Cast<op::sirius_physical_projection>().select_list;
       if (col >= list.size() || !list[col] || !list[col]->holds<ast::reference>()) {
         return std::nullopt;
       }
-      return trace(*node.children[0], list[col]->get<ast::reference>().column_index);
+      return trace(*node.children[0], list[col]->get<ast::reference>().column_index, ctes);
+    }
+    case T::CTE_SCAN: {
+      auto const it = ctes.find(&node);
+      if (it == ctes.end()) { return std::nullopt; }
+      return trace(*it->second, col, ctes);
+    }
+    // Its output is [preserved key, count].
+    case T::DENSE_COUNT_JOIN: {
+      if (col != 0) { return std::nullopt; }
+      return trace(*node.children[0],
+                   node.Cast<op::sirius_physical_dense_count_join>().preserved_key_idx(),
+                   ctes);
     }
     case T::HASH_JOIN: {
       auto const& join = node.Cast<op::sirius_physical_hash_join>();
@@ -87,25 +118,41 @@ std::optional<scan_column> trace(op::sirius_physical_operator& node, std::size_t
       }
       auto const& lhs = join.lhs_output_columns.col_idxs;
       auto const& rhs = join.rhs_output_columns.col_idxs;
-      if (col < lhs.size()) { return trace(*node.children[0], static_cast<std::size_t>(lhs[col])); }
+      if (col < lhs.size()) {
+        return trace(*node.children[0], static_cast<std::size_t>(lhs[col]), ctes);
+      }
       if (col - lhs.size() < rhs.size()) {
-        return trace(*node.children[1], static_cast<std::size_t>(rhs[col - lhs.size()]));
+        return trace(*node.children[1], static_cast<std::size_t>(rhs[col - lhs.size()]), ctes);
       }
       return std::nullopt;
     }
     case T::HASH_GROUP_BY: {
       auto const& grouped = node.Cast<op::sirius_physical_grouped_aggregate>();
       if (grouped.has_grouping_sets() || col >= grouped.group_idx.size()) { return std::nullopt; }
-      return trace(*node.children[0], static_cast<std::size_t>(grouped.group_idx[col]));
+      return trace(*node.children[0], static_cast<std::size_t>(grouped.group_idx[col]), ctes);
     }
     default: return std::nullopt;
   }
 }
 
-void collect(op::sirius_physical_operator& node, key_classes& keys)
+/// Adds the key columns @p l and @p r, equated by a join, as one class.
+void add_join_keys(key_classes& keys,
+                   std::optional<scan_column> const& l,
+                   std::optional<scan_column> const& r)
+{
+  if (l && r) {
+    keys.join(keys.add(*l), keys.add(*r));
+  } else if (l) {
+    keys.add(*l);
+  } else if (r) {
+    keys.add(*r);
+  }
+}
+
+void collect(op::sirius_physical_operator& node, key_classes& keys, cte_sources const& ctes)
 {
   for (auto& child : node.children) {
-    if (child) { collect(*child, keys); }
+    if (child) { collect(*child, keys, ctes); }
   }
   if (node.type == T::HASH_JOIN) {
     auto& join = node.Cast<op::sirius_physical_hash_join>();
@@ -114,21 +161,23 @@ void collect(op::sirius_physical_operator& node, key_classes& keys)
           !condition.left->holds<ast::reference>() || !condition.right->holds<ast::reference>()) {
         continue;
       }
-      auto const l = trace(*node.children[0], condition.left->get<ast::reference>().column_index);
-      auto const r = trace(*node.children[1], condition.right->get<ast::reference>().column_index);
-      if (l && r) {
-        keys.join(keys.add(*l), keys.add(*r));
-      } else if (l) {
-        keys.add(*l);
-      } else if (r) {
-        keys.add(*r);
-      }
+      add_join_keys(
+        keys,
+        trace(*node.children[0], condition.left->get<ast::reference>().column_index, ctes),
+        trace(*node.children[1], condition.right->get<ast::reference>().column_index, ctes));
     }
+  } else if (node.type == T::DENSE_COUNT_JOIN) {
+    auto const& join = node.Cast<op::sirius_physical_dense_count_join>();
+    add_join_keys(keys,
+                  trace(*node.children[0], join.preserved_key_idx(), ctes),
+                  trace(*node.children[1], join.counted_key_idx(), ctes));
   } else if (node.type == T::HASH_GROUP_BY) {
     auto& grouped = node.Cast<op::sirius_physical_grouped_aggregate>();
     if (grouped.has_grouping_sets()) { return; }
     for (auto const g : grouped.group_idx) {
-      if (auto const c = trace(*node.children[0], static_cast<std::size_t>(g))) { keys.add(*c); }
+      if (auto const c = trace(*node.children[0], static_cast<std::size_t>(g), ctes)) {
+        keys.add(*c);
+      }
     }
   }
 }
@@ -242,7 +291,9 @@ void key_classes::join(std::size_t a, std::size_t b)
 key_classes scan_keys(op::sirius_physical_operator& root)
 {
   key_classes keys;
-  collect(root, keys);
+  cte_sources ctes;
+  find_ctes(root, ctes);
+  collect(root, keys, ctes);
   return keys;
 }
 

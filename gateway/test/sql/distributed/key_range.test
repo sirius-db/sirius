@@ -253,6 +253,18 @@ query III rowsort q_unsorted_partner
 SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL;
 ----
 
+query II rowsort q_13
+select c_count, count(*) as custdist from ( select c.c_custkey, count(o.o_orderkey) as c_count from customer c left outer join orders o on c.c_custkey = o.o_custkey and o.o_comment not like '%special%requests%' group by c.c_custkey ) as c_orders (c_custkey, c_count) group by c_count order by custdist desc, c_count desc;
+----
+
+query II rowsort q_11
+select ps.ps_partkey, sum(ps.ps_supplycost * ps.ps_availqty) as value from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = 'GERMANY' group by ps.ps_partkey having sum(ps.ps_supplycost * ps.ps_availqty) > ( select sum(ps.ps_supplycost * ps.ps_availqty) * 0.00001 from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = 'GERMANY') order by value desc;
+----
+
+query II rowsort q_count_partner
+SELECT c, count(*) FROM (SELECT a.k, count(u.v) AS c FROM kt a LEFT JOIN ku u ON a.k = u.k GROUP BY a.k) GROUP BY c;
+----
+
 statement ok
 SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
 
@@ -490,6 +502,18 @@ FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JO
 
 query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query II rowsort q_13
+FROM sirius_gateway_run('select c_count, count(*) as custdist from ( select c.c_custkey, count(o.o_orderkey) as c_count from customer c left outer join orders o on c.c_custkey = o.o_custkey and o.o_comment not like ''%special%requests%'' group by c.c_custkey ) as c_orders (c_custkey, c_count) group by c_count order by custdist desc, c_count desc');
+----
+
+query II rowsort q_11
+FROM sirius_gateway_run('select ps.ps_partkey, sum(ps.ps_supplycost * ps.ps_availqty) as value from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'' group by ps.ps_partkey having sum(ps.ps_supplycost * ps.ps_availqty) > ( select sum(ps.ps_supplycost * ps.ps_availqty) * 0.00001 from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'') order by value desc');
+----
+
+query II rowsort q_count_partner
+FROM sirius_gateway_run('SELECT c, count(*) FROM (SELECT a.k, count(u.v) AS c FROM kt a LEFT JOIN ku u ON a.k = u.k GROUP BY a.k) GROUP BY c');
 ----
 
 query I
@@ -730,6 +754,18 @@ query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
 ----
 
+query II rowsort q_13
+FROM sirius_gateway_run('select c_count, count(*) as custdist from ( select c.c_custkey, count(o.o_orderkey) as c_count from customer c left outer join orders o on c.c_custkey = o.o_custkey and o.o_comment not like ''%special%requests%'' group by c.c_custkey ) as c_orders (c_custkey, c_count) group by c_count order by custdist desc, c_count desc');
+----
+
+query II rowsort q_11
+FROM sirius_gateway_run('select ps.ps_partkey, sum(ps.ps_supplycost * ps.ps_availqty) as value from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'' group by ps.ps_partkey having sum(ps.ps_supplycost * ps.ps_availqty) > ( select sum(ps.ps_supplycost * ps.ps_availqty) * 0.00001 from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'') order by value desc');
+----
+
+query II rowsort q_count_partner
+FROM sirius_gateway_run('SELECT c, count(*) FROM (SELECT a.k, count(u.v) AS c FROM kt a LEFT JOIN ku u ON a.k = u.k GROUP BY a.k) GROUP BY c');
+----
+
 query I
 SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
 ----
@@ -968,6 +1004,18 @@ query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
 ----
 
+query II rowsort q_13
+FROM sirius_gateway_run('select c_count, count(*) as custdist from ( select c.c_custkey, count(o.o_orderkey) as c_count from customer c left outer join orders o on c.c_custkey = o.o_custkey and o.o_comment not like ''%special%requests%'' group by c.c_custkey ) as c_orders (c_custkey, c_count) group by c_count order by custdist desc, c_count desc');
+----
+
+query II rowsort q_11
+FROM sirius_gateway_run('select ps.ps_partkey, sum(ps.ps_supplycost * ps.ps_availqty) as value from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'' group by ps.ps_partkey having sum(ps.ps_supplycost * ps.ps_availqty) > ( select sum(ps.ps_supplycost * ps.ps_availqty) * 0.00001 from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'') order by value desc');
+----
+
+query II rowsort q_count_partner
+FROM sirius_gateway_run('SELECT c, count(*) FROM (SELECT a.k, count(u.v) AS c FROM kt a LEFT JOIN ku u ON a.k = u.k GROUP BY a.k) GROUP BY c');
+----
+
 query I
 SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
 ----
@@ -1204,6 +1252,18 @@ FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JO
 
 query III rowsort q_unsorted_partner
 FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query II rowsort q_13
+FROM sirius_gateway_run('select c_count, count(*) as custdist from ( select c.c_custkey, count(o.o_orderkey) as c_count from customer c left outer join orders o on c.c_custkey = o.o_custkey and o.o_comment not like ''%special%requests%'' group by c.c_custkey ) as c_orders (c_custkey, c_count) group by c_count order by custdist desc, c_count desc');
+----
+
+query II rowsort q_11
+FROM sirius_gateway_run('select ps.ps_partkey, sum(ps.ps_supplycost * ps.ps_availqty) as value from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'' group by ps.ps_partkey having sum(ps.ps_supplycost * ps.ps_availqty) > ( select sum(ps.ps_supplycost * ps.ps_availqty) * 0.00001 from partsupp ps, supplier s, nation n where ps.ps_suppkey = s.s_suppkey and s.s_nationkey = n.n_nationkey and n.n_name = ''GERMANY'') order by value desc');
+----
+
+query II rowsort q_count_partner
+FROM sirius_gateway_run('SELECT c, count(*) FROM (SELECT a.k, count(u.v) AS c FROM kt a LEFT JOIN ku u ON a.k = u.k GROUP BY a.k) GROUP BY c');
 ----
 
 query I
