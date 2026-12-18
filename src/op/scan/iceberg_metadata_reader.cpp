@@ -693,9 +693,9 @@ using key_bounds_sink =
 /// pruning by them, so that is not an error. The query names no optional field, which a
 /// manifest may not have, and is streamed, so the stream's buffer is held and not every entry.
 /// It can still fail, and a failed query aborts the connection's transaction: nothing may
-/// follow it. `file_index` is the position of a row's manifest in the list, whatever the
-/// spelling `read_avro` reports it under; the caller passes only names `read_avro` opens as
-/// they are written, since any other could open several files and shift the positions.
+/// follow it. `manifest_scan_sql` passes filename structs, so each manifest is opened literally
+/// and `file_index` is its position in the list. The caller still conservatively skips bounds
+/// pruning for pattern-like or relative names.
 /// @p before_fetch, when set, is called before each chunk is fetched, with the number fetched
 /// so far.
 bool read_key_bounds(iceberg_metadata_connection& connection,
@@ -904,16 +904,10 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
     bounds_bytes += bytes;
     return true;
   };
-  // Whether `read_avro` opens every manifest as its name is written: a name without pattern
-  // characters that DuckDB's own path parser calls absolute, a path from the root or a URI. A
-  // pattern may be read from another file than the inventory names. So may a name with a
-  // leading `~`, which is replaced by the home directory before the name is looked at for a
-  // pattern, and one with a backslash, which DuckDB's httpfs takes for a pattern in an S3 name.
-  // Any other name DuckDB resolves against the working directory, the home directory or the
-  // directories of `file_search_path`, where it opens a file in each that has one. In a list
-  // either shifts the positions rows are attributed by. Every read below passes the names as
-  // they are written, so all of them read the same files while this holds; the bounds of a
-  // table with another name are not used.
+  // Keep optional bounds pruning to manifest names DuckDB classifies as absolute, without
+  // glob characters, a leading `~` or backslashes. All manifest queries pass filename structs
+  // and open each path literally; this is a conservative pruning rule. Names outside this
+  // subset disable bounds pruning while preserving sequence and partition applicability.
   auto const named_literally = [](std::unordered_map<std::string_view, listed> const& files) {
     return std::all_of(files.begin(), files.end(), [](auto const& file) {
       auto const name = std::string(file.second.manifest);

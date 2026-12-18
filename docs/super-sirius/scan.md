@@ -250,10 +250,11 @@ still probes a group whenever any file from that group remains on its list.
 
 The planner reads delete bounds with the delete entries. When a delete has usable bounds, the
 planner reads the data bounds alongside partition metadata or, for unpartitioned deletes, in a
-final manifest query. Bounds are optional. The planner keeps sequence and partition applicability
-when bounds cannot be trusted, for example when a manifest name can expand to multiple paths or
-the bounds query fails or returns entries that disagree with the inventory. Reads that supply
-required delete and partition metadata must still succeed. The
+final manifest query. Bounds are optional. All manifest queries open filenames literally, but
+bounds pruning conservatively requires absolute names without glob characters, a leading `~`
+or backslashes. The planner keeps sequence and partition applicability when names fall outside
+that subset or the bounds query fails or returns entries that disagree with the inventory.
+Reads that supply required delete and partition metadata must still succeed. The
 [operator parameters](configuration.md#operator-parameters) cap retained bytes, comparisons per
 scan, and the length of each bound. Once the comparison budget runs out, remaining pairs stay
 on their lists.
