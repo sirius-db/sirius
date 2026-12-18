@@ -225,14 +225,15 @@ std::optional<footer_bounds> chunk_bounds(pq::FileMetaData const& metadata,
 std::optional<std::size_t> key_column_chunk(pq::FileMetaData const& metadata,
                                             std::string const& name,
                                             std::size_t position,
-                                            std::size_t column_count)
+                                            std::size_t column_count,
+                                            cudf::type_id type)
 {
   auto const top_level = top_level_fields(metadata);
   auto const* by_position =
     field_read_as(metadata, top_level, position, std::nullopt, column_count);
   auto const* by_name = field_read_as(metadata, top_level, 0, std::vector<std::string>{name}, 1);
   if (by_position == nullptr || by_position != by_name ||
-      !signed_integer_leaf_type(*by_position).has_value()) {
+      signed_integer_leaf_type(*by_position) != type) {
     return std::nullopt;
   }
   // A top-level leaf has one chunk per row group; more than one under its name is a name two

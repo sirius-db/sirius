@@ -538,10 +538,13 @@ TEST_CASE("key range pruning - a file without a column order is read by its depr
   REQUIRE(bounds.has_value());
   CHECK(bounds->low == 10);
   CHECK(bounds->high == 30);
-  CHECK(scan::key_column_chunk(footer, "k", 0, 1) == std::optional<std::size_t>{0});
+  CHECK(scan::key_column_chunk(footer, "k", 0, 1, cudf::type_id::INT32) ==
+        std::optional<std::size_t>{0});
   // A scan of another width, or that knows the column by another name, reads another field.
-  CHECK_FALSE(scan::key_column_chunk(footer, "k", 0, 2).has_value());
-  CHECK_FALSE(scan::key_column_chunk(footer, "payload", 0, 1).has_value());
+  CHECK_FALSE(scan::key_column_chunk(footer, "k", 0, 2, cudf::type_id::INT32).has_value());
+  CHECK_FALSE(scan::key_column_chunk(footer, "payload", 0, 1, cudf::type_id::INT32).has_value());
+  // A scan that reads the INT32 column as BIGINT gets no bounds of another width.
+  CHECK_FALSE(scan::key_column_chunk(footer, "k", 0, 1, cudf::type_id::INT64).has_value());
 }
 
 // cuDF's reader rewrites the schema it parsed for a repeated group that carries no LIST

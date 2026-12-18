@@ -158,15 +158,16 @@ using key_range = std::pair<std::int64_t, std::int64_t>;
 /// The key ranges, over the row groups of @p file that hold a non-NULL value of it, of the column
 /// a scan of @p column_count columns reads as its column @p position named @p column, in file
 /// order; nullopt when one of them has no exact min and max, or when the file's column under that
-/// name is not the one the scan reads there.
+/// name is not the one the scan reads there as cuDF type @p type.
 std::optional<std::vector<key_range>> row_group_key_ranges(
   cudf::io::parquet::FileMetaData const& file,
   std::string const& column,
   std::size_t position,
-  std::size_t column_count)
+  std::size_t column_count,
+  cudf::type_id type)
 {
   if (file.row_groups.empty()) { return std::vector<key_range>{}; }
-  auto const chunk = op::scan::key_column_chunk(file, column, position, column_count);
+  auto const chunk = op::scan::key_column_chunk(file, column, position, column_count, type);
   if (!chunk) { return std::nullopt; }
   std::vector<key_range> ranges;
   ranges.reserve(file.row_groups.size());
@@ -979,7 +980,12 @@ struct complete_group_pass {
                   footers(files[i],
                           planned == local->scan->s3_configs.end() ? nullptr : &planned->second)) {
               ranges[i] =
-                row_group_key_ranges(*file, local->column, local->position, local->column_count);
+                row_group_key_ranges(*file,
+                                     local->column,
+                                     local->position,
+                                     local->column_count,
+                                     local->type == sirius::type_id::BIGINT ? cudf::type_id::INT64
+                                                                            : cudf::type_id::INT32);
             }
           } catch (...) {
             ranges[i].reset();
