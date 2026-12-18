@@ -1,5 +1,14 @@
-set_target_properties(sirius_objects PROPERTIES POSITION_INDEPENDENT_CODE ON
-                                                CXX_VISIBILITY_PRESET hidden)
+# Device code no other translation unit references, compiled without -rdc=true:
+# the global atomic adds there only lower to a fire-and-forget RED when ptxas
+# sees the whole program.
+add_library(sirius_whole_program_cuda_objects OBJECT
+            src/cuda/dense_count_join_impl.cu)
+set(SIRIUS_OBJECT_TARGETS sirius_objects sirius_whole_program_cuda_objects)
+
+foreach(_target ${SIRIUS_OBJECT_TARGETS})
+  set_target_properties(${_target} PROPERTIES POSITION_INDEPENDENT_CODE ON
+                                              CXX_VISIBILITY_PRESET hidden)
+endforeach()
 # Only the sources that include this header recompile when the option changes.
 if(SIRIUS_DISTRIBUTION_DEFAULTS)
   set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE true)
@@ -41,11 +50,15 @@ target_include_directories(sirius_plan_builder PRIVATE include src)
 target_link_libraries(sirius_plan_builder
                       PUBLIC ${SIRIUS_PLAN_BUILDER_LIBRARIES})
 
-add_library(sirius_core STATIC $<TARGET_OBJECTS:sirius_objects>)
+add_library(
+  sirius_core STATIC $<TARGET_OBJECTS:sirius_objects>
+                     $<TARGET_OBJECTS:sirius_whole_program_cuda_objects>)
 set_target_properties(sirius_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(sirius_shared SHARED src/sirius_library_anchor.cpp
-                                 $<TARGET_OBJECTS:sirius_objects>)
+add_library(
+  sirius_shared SHARED
+  src/sirius_library_anchor.cpp $<TARGET_OBJECTS:sirius_objects>
+  $<TARGET_OBJECTS:sirius_whole_program_cuda_objects>)
 # Shared builds export the entire plan API. Static consumers extract its objects
 # after the embedded Rust archive has introduced its plan-builder references.
 target_sources(sirius_shared PRIVATE $<TARGET_OBJECTS:sirius_plan_builder>)
@@ -123,7 +136,7 @@ if(SIRIUS_ENABLE_MELD_UNITS)
     $<BUILD_INTERFACE:MeldBuiltinExecution>)
 endif()
 
-foreach(_target sirius_objects sirius_core sirius_shared)
+foreach(_target ${SIRIUS_OBJECT_TARGETS} sirius_core sirius_shared)
   set_target_properties(${_target} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
   set_target_properties(
     ${_target}
@@ -132,7 +145,7 @@ foreach(_target sirius_objects sirius_core sirius_shared)
                CUDA_STANDARD 20
                CUDA_STANDARD_REQUIRED ON
                CUDA_SEPARABLE_COMPILATION ON)
-  if(NOT _target STREQUAL "sirius_objects")
+  if(NOT _target IN_LIST SIRIUS_OBJECT_TARGETS)
     set_target_properties(${_target} PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
   endif()
 
@@ -159,7 +172,7 @@ foreach(_target sirius_objects sirius_core sirius_shared)
       PRIVATE
         "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Xfatbin=-compress-all;--compress-mode=size>"
     )
-    if(NOT _target STREQUAL "sirius_objects")
+    if(NOT _target IN_LIST SIRIUS_OBJECT_TARGETS)
       target_link_options(
         ${_target} PRIVATE
         "$<DEVICE_LINK:-Xfatbin=-compress-all;--compress-mode=size>")
@@ -208,6 +221,8 @@ foreach(_target sirius_objects sirius_core sirius_shared)
                                WHOLE_ARCHIVE)
 
 endforeach()
+set_target_properties(sirius_whole_program_cuda_objects
+                      PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
 # Internal tests include engine headers; installed consumers use the public API.
 target_link_libraries(sirius_core
