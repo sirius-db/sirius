@@ -1,14 +1,14 @@
 //! Generated-schema ingestion and UI response tests.
 
-use quent_analyzer::{Entity, Model};
+use crate::schema::{self as s, SiriusEvent as E};
+use quent_analyzer::EntityHandle;
 use quent_events::{EntityRef, Event};
-use quent_query_engine_analyzer::ui::UiAnalyzer;
+use quent_query_engine_analyzer::ui::{UiAnalyzer, UiTimelineAnalyzer};
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
 use quent_ui::timeline::{categorical::CategoricalTimelineRequest, request::TimelineConfig};
-use sirius_telemetry_store::{self as s, SiriusEvent as E};
 use uuid::Uuid;
 
-use crate::{DataBatchExt, SiriusUiAnalyzer};
+use crate::SiriusUiAnalyzer;
 
 const SECOND: u64 = 1_000_000_000;
 const EPOCH: u64 = 1_000_000_000_000;
@@ -224,24 +224,25 @@ fn fixture() -> Vec<Event<E>> {
 #[test]
 fn generated_events_feed_query_bundle() {
     let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
+    let entities = analyzer.query_bundle(id(4)).unwrap().entities;
+    assert_eq!(entities.operators.len(), 1);
+    assert_eq!(entities.resources[&id(8)].parent_group_id, id(7));
+    assert_eq!(entities.resources[&id(9)].parent_group_id, id(7));
     assert_eq!(
-        analyzer
-            .query_bundle(id(4))
-            .unwrap()
-            .entities
-            .operators
-            .len(),
-        1
+        entities.resource_groups[&id(11)].parent_group_id,
+        Some(id(7))
     );
-    assert_eq!(analyzer.model.data_batches[&id(13)].numeric_id(), Some(77));
+    assert_eq!(entities.resources[&id(12)].parent_group_id, id(11));
+    assert_eq!(entities.recorded_fsm_paths, ["Task", "DataBatch"]);
     assert_eq!(
         analyzer
             .model
-            .data_batch_by_number(id(6), 77)
-            .map(|b| b.id()),
-        Some(id(13))
+            .data_batch_on_worker(Some(id(2).into()), 77)
+            .unwrap()
+            .id()
+            .uuid(),
+        id(13)
     );
-    assert!(analyzer.model.try_entity_ref(id(13)).is_ok());
 }
 
 #[test]
@@ -467,7 +468,7 @@ fn resource_timelines_and_entity_listing_use_generated_fsms() {
         start: 0.0,
         end: 10.0,
     };
-    for (entity_type, state) in [("task", "computing"), ("data_batch", "stationary")] {
+    for (entity_type, state) in [("Task", "computing"), ("DataBatch", "stationary")] {
         let response = analyzer
             .single_resource_timeline(SingleTimelineRequest {
                 entry: TimelineRequest::Resource(ResourceTimelineRequest {
@@ -498,7 +499,7 @@ fn resource_timelines_and_entity_listing_use_generated_fsms() {
                     end: 10.0,
                 },
                 filter: EntityListFilter {
-                    entity_type_name: Some("data_batch".into()),
+                    entity_type_name: Some("DataBatch".into()),
                     ..Default::default()
                 },
                 sort: Sort {
@@ -546,9 +547,28 @@ fn duplicate_numeric_batch_id_on_one_worker_is_left_unresolved() {
     ]);
     let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
     // Both batches survive; only the ambiguous number lookup is withheld.
-    assert!(analyzer.model.data_batches.contains_key(&id(13)));
-    assert!(analyzer.model.data_batches.contains_key(&id(15)));
-    assert!(analyzer.model.data_batch_by_number(id(6), 77).is_none());
+    assert!(
+        analyzer
+            .model
+            .store
+            .entity::<s::DataBatch>(id(13))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        analyzer
+            .model
+            .store
+            .entity::<s::DataBatch>(id(15))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        analyzer
+            .model
+            .data_batch_on_worker(Some(id(2).into()), 77)
+            .is_none()
+    );
 }
 
 #[test]
@@ -611,17 +631,17 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
     let model = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
         .unwrap()
         .model;
-    let resolve = |pipeline, number| {
+    let resolve = |pipeline: Uuid, number| {
         model
-            .data_batch_by_number(pipeline, number)
-            .map(|batch| batch.id())
+            .data_batch_on_worker(model.pipeline_worker_id(pipeline.into()), number)
+            .map(|batch| batch.id().uuid())
     };
     assert_eq!(resolve(id(6), 77), Some(id(13)));
     assert_eq!(resolve(id(42), 77), Some(id(43)));
 }
 
 #[test]
-fn invalid_query_is_skipped_with_its_plan_subtree() {
+fn incomplete_query_is_rejected() {
     let mut events = fixture();
     events.extend([
         // Query 30 never reaches a final state, so its FSM is incomplete.
@@ -655,17 +675,14 @@ fn invalid_query_is_skipped_with_its_plan_subtree() {
             }),
         ),
     ]);
-    let model = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
-        .unwrap()
-        .model;
-    assert!(model.queries.contains_key(&id(4)));
-    assert!(!model.queries.contains_key(&id(30)));
-    assert!(!model.plans.contains_key(&id(31)));
-    assert!(!model.operators.contains_key(&id(32)));
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(&id(30).to_string()), "{error}");
 }
 
 #[test]
-fn invalid_data_batch_is_skipped() {
+fn incomplete_data_batch_is_rejected() {
     let mut events = fixture();
     // Batch 16 is constructed but never reaches a final state.
     events.push(ev(
@@ -677,11 +694,10 @@ fn invalid_data_batch_is_skipped() {
             producer_pipeline_id: EntityRef::new(id(6), ()),
         }),
     ));
-    let model = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
-        .unwrap()
-        .model;
-    assert!(model.data_batches.contains_key(&id(13)));
-    assert!(!model.data_batches.contains_key(&id(16)));
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(&id(16).to_string()), "{error}");
 }
 
 #[test]
@@ -702,14 +718,14 @@ fn duplicate_resource_group_declaration_is_rejected() {
 #[test]
 fn memory_space_dimensions_order_by_tier_then_device() {
     let mut labels = vec![
-        crate::UNKNOWN_DIMENSION,
+        "UNKNOWN",
         "memory_space(tier=DISK, device_id=0, limit=1)",
-        crate::IN_TRANSIT_DIMENSION,
+        "IN_TRANSIT",
         "memory_space(tier=HOST, device_id=0, limit=1)",
         "memory_space(tier=GPU, device_id=10, limit=1)",
         "memory_space(tier=GPU, device_id=2, limit=1)",
     ];
-    labels.sort_unstable_by_key(|&label| crate::memory_space_rank(label));
+    labels.sort_unstable_by_key(|&label| crate::data_flow::memory_space_rank(label));
     assert_eq!(
         labels,
         [
@@ -717,8 +733,8 @@ fn memory_space_dimensions_order_by_tier_then_device() {
             "memory_space(tier=GPU, device_id=10, limit=1)",
             "memory_space(tier=HOST, device_id=0, limit=1)",
             "memory_space(tier=DISK, device_id=0, limit=1)",
-            crate::IN_TRANSIT_DIMENSION,
-            crate::UNKNOWN_DIMENSION,
+            "IN_TRANSIT",
+            "UNKNOWN",
         ]
     );
 }
@@ -791,8 +807,8 @@ fn consumer_view_resolves_foreign_producer_batch() {
         ),
     ]);
     let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
-    let view = analyzer.model.query_view(id(4)).unwrap();
-    assert!(view.data_batches().any(|batch| batch.id() == id(23)));
+    let view = analyzer.model.query_view(id(4).into()).unwrap();
+    assert!(view.data_batches().any(|batch| batch.id().uuid() == id(23)));
     assert_eq!(
         analyzer
             .query_bundle(id(4))
@@ -824,15 +840,15 @@ fn consumer_view_resolves_foreign_producer_batch() {
 #[cfg(feature = "filesystem")]
 #[test]
 fn generated_ndjson_imports_into_analyzer() {
+    use quent_analyzer::{
+        context::ContextSet,
+        event::{CombinedEventLoader, filesystem::Loader},
+    };
     use quent_io::{
         ExporterOptions,
         filesystem::{self, Format},
     };
     use quent_query_engine_analyzer::ui::{QuentViewer, ViewerEventStream};
-    use quent_store::{
-        context::ContextSet,
-        event::{CombinedEventLoader, filesystem::Loader},
-    };
     use sirius_telemetry_instrumentation as instrumentation;
 
     let output = tempfile::tempdir().unwrap();
@@ -849,25 +865,21 @@ fn generated_ndjson_imports_into_analyzer() {
         engine.init(Some("Sirius".into())).unwrap();
         let engine_id = engine.id();
         let mut group = context.observer::<instrumentation::QueryGroup>().handle();
-        group
-            .declaration("group".into(), engine.as_entity_ref())
-            .unwrap();
+        group.declaration("group", engine.as_entity_ref()).unwrap();
         let query = context
             .observer::<instrumentation::Query>()
             .handle()
-            .init("select".into(), group.as_entity_ref())
+            .init("select", group.as_entity_ref())
             .planning()
             .executing()
             .finished();
         let query_id = query.id();
         let mut worker = context.observer::<instrumentation::Worker>().handle();
-        worker
-            .init(engine.as_entity_ref(), "42".into(), "worker".into())
-            .unwrap();
+        worker.init(engine.as_entity_ref(), "42", "worker").unwrap();
         let mut plan = context.observer::<instrumentation::Plan>().handle();
         plan.declaration(
             query.as_entity_ref(),
-            "plan".into(),
+            "plan",
             vec![],
             Some(worker.as_entity_ref()),
         )
@@ -876,7 +888,8 @@ fn generated_ndjson_imports_into_analyzer() {
         (context_id, engine_id, query_id)
     };
 
-    let stored = Loader::<s::Sirius>::new(output.path(), ContextSet::one(context_id))
+    let stored = Loader::<s::Sirius>::try_new(output.path(), ContextSet::one(context_id))
+        .unwrap()
         .combined_events()
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -903,8 +916,8 @@ fn generated_ndjson_imports_into_analyzer() {
         worker
             .init(
                 instrumentation::EntityRef::new(engine_id, ()),
-                "43".into(),
-                "remote".into(),
+                "43",
+                "remote",
             )
             .unwrap();
         context.id()
@@ -926,45 +939,171 @@ fn generated_ndjson_imports_into_analyzer() {
     let worker_events = crate::Viewer::import_events(&worker_dir).unwrap();
     let combined =
         SiriusUiAnalyzer::try_new(engine_id, engine_events.chain(worker_events)).unwrap();
-    assert_eq!(combined.model.workers.len(), 2);
-}
-
-#[test]
-fn fsm_diagrams_use_final_states() {
-    use quent_ui::fsm::{FsmTransitionDecl, FsmTypeDeclaration};
-
-    use crate::boilerplate::{DataBatch, Task};
-
-    // UI diagrams must end at the same states as recorded events.
-    for (declaration, terminal) in [
-        (Task::fsm_type_declaration(), "finalizing"),
-        (DataBatch::fsm_type_declaration(), "destructed"),
-    ] {
-        assert!(declaration.states.iter().all(|state| state.name != "exit"));
-        assert!(declaration.transitions.iter().any(
-            |transition| matches!(transition, FsmTransitionDecl::Exit(state) if state == terminal)
-        ));
-        assert!(declaration.transitions.iter().all(
-            |transition| !matches!(transition, FsmTransitionDecl::Transition(source, _) if source == terminal)
-        ));
-    }
+    assert_eq!(
+        combined
+            .model
+            .store
+            .entity_ids::<s::Worker>()
+            .unwrap()
+            .count(),
+        2
+    );
 }
 
 #[test]
 fn query_groups_use_ui_attributes() {
-    use quent_query_engine_analyzer::QueryEntity;
-
     let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
-    let query = analyzer.model.queries[&id(4)].to_ui().unwrap();
+    let query = analyzer.queries().unwrap().pop().unwrap();
     assert_eq!(query.custom_attributes.len(), 1);
     let attribute = &query.custom_attributes[0];
-    assert_eq!(attribute.key, crate::boilerplate::QUERY_GROUP_ATTRIBUTE);
+    assert_eq!(attribute.key, crate::ui::QUERY_GROUP_ATTRIBUTE);
     assert!(matches!(
         &attribute.value,
         Some(quent_dynamic_attributes::DynamicValue::String(label)) if label == "group"
     ));
     assert_eq!(
         analyzer.query_initial_group_by_attribute().as_deref(),
-        Some(crate::boilerplate::QUERY_GROUP_ATTRIBUTE)
+        Some(crate::ui::QUERY_GROUP_ATTRIBUTE)
     );
+}
+
+#[test]
+fn incomplete_task_is_rejected() {
+    let events = fixture()
+        .into_iter()
+        .filter(|event| !matches!(event.data, E::Task(s::TaskEvent::Finalizing { .. })));
+    let error = SiriusUiAnalyzer::try_new(id(1), events).err().unwrap();
+    assert!(
+        error.to_string().contains(&format!("Task {}", id(14))),
+        "{error}"
+    );
+}
+
+#[test]
+fn chunked_gpu_memory_includes_residency_and_reservations() {
+    use quent_ui::timeline::{
+        request::{
+            BulkChunkedTimelineRequest, EntityFilter, ResourceGroupTimelineRequest, TimelineRequest,
+        },
+        response::{BulkTimelinesResponseEntry, ResourceTimeline},
+    };
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
+    let first = TimelineConfig {
+        start: 3.0,
+        end: 5.0,
+        num_bins: 2,
+    };
+    let second = TimelineConfig {
+        start: 5.0,
+        end: 8.0,
+        num_bins: 3,
+    };
+    let entry = |kind: Option<&str>| {
+        TimelineRequest::ResourceGroup(ResourceGroupTimelineRequest {
+            resource_group_id: id(7),
+            resource_type_name: "MemorySpace".into(),
+            long_entities_threshold_s: None,
+            entity_filter: EntityFilter {
+                entity_type_name: kind.map(str::to_owned),
+            },
+            app_params: OperatorFilter {
+                operator_ids: vec![id(6)],
+            },
+            config: first,
+        })
+    };
+    let response = analyzer
+        .bulk_chunked_resource_timeline(BulkChunkedTimelineRequest {
+            app_params: QueryFilter { query_id: id(4) },
+            entries: [
+                ("total".into(), entry(None)),
+                ("batch".into(), entry(Some("DataBatch"))),
+            ]
+            .into(),
+            configs: vec![first, second],
+        })
+        .unwrap();
+    let totals = response.entries["total"]
+        .iter()
+        .map(|entry| {
+            let BulkTimelinesResponseEntry::Ok {
+                data: ResourceTimeline::Binned(timeline),
+                ..
+            } = entry
+            else {
+                panic!("{entry:?}")
+            };
+            timeline.capacities_values["bytes"].as_slice()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(totals, [&[400.0; 2][..], &[500.0; 3][..]]);
+    let BulkTimelinesResponseEntry::Ok {
+        data: ResourceTimeline::BinnedByState(timeline),
+        ..
+    } = &response.entries["batch"][1]
+    else {
+        panic!("expected state timeline")
+    };
+    let states = &timeline.capacities_states_values["bytes"];
+    assert_eq!(states.len(), 1);
+    assert_eq!(states["stationary"], vec![400.0; 3]);
+}
+
+#[test]
+fn missing_plan_worker_is_rejected() {
+    let mut events = fixture();
+    for event in &mut events {
+        if let E::Plan(s::PlanEvent::Declaration { worker_id, .. }) = &mut event.data {
+            *worker_id = Some(EntityRef::new(id(99), ()));
+        }
+    }
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(&id(99).to_string()), "{error}");
+}
+
+#[test]
+fn queue_claim_cannot_target_memory() {
+    let mut events = fixture();
+    for event in &mut events {
+        if let E::Task(s::TaskEvent::Queued { queue, .. }) = &mut event.data {
+            queue.target = id(8);
+        }
+    }
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("TaskQueue"), "{error}");
+    assert!(error.to_string().contains(&id(8).to_string()), "{error}");
+}
+
+#[test]
+fn query_bundle_excludes_resources_on_unrelated_workers() {
+    let mut events = fixture();
+    events.extend([
+        ev(
+            40,
+            0,
+            E::Worker(s::WorkerEvent::Init {
+                parent_engine_id: EntityRef::new(id(1), ()),
+                process_id: "43".into(),
+                tag: "other".into(),
+            }),
+        ),
+        ev(
+            41,
+            0,
+            E::TaskQueue(s::TaskQueueEvent::Created {
+                worker_id: EntityRef::new(id(40), ()),
+                gpu_device_id: None,
+                label: "other queue".into(),
+            }),
+        ),
+    ]);
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
+    let entities = analyzer.query_bundle(id(4)).unwrap().entities;
+    assert!(!entities.workers.contains_key(&id(40)));
+    assert!(!entities.resources.contains_key(&id(41)));
+    assert!(entities.resources.contains_key(&id(9)));
 }

@@ -15,7 +15,7 @@ bundle unless:
 - `format_version` is supported and `model_name` is `sirius`;
 - `schema_digest` equals the SHA-256 digest of this build's parsed schema
   (from [`model.yaml`](../model.yaml), serialized as JSON and exported by
-  `sirius-telemetry-store` as `SCHEMA_DIGEST` in `sha256:<hex>` form);
+  `sirius-telemetry-analyzer::schema` as `SCHEMA_DIGEST` in `sha256:<hex>` form);
 - `quent_revision` exactly matches this analyzer's Quent revision;
 - `codec` is `postcard`;
 - the events contain an engine initialization whose ID equals the metadata's
@@ -83,6 +83,6 @@ the `model.qmi` like git remote URL and branch.
 |---------|--------|
 | `generate` | Native bundle generation and the CLI. Off for the WASM build. |
 
-`sirius-telemetry-store` and `sirius-telemetry-analyzer` have a default-on
+`sirius-telemetry-analyzer` has a default-on
 `filesystem` feature for loading collector output; this crate disables it so
-both compile for `wasm32-unknown-unknown`.
+it compiles for `wasm32-unknown-unknown`.
