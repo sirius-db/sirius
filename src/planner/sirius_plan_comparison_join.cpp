@@ -215,16 +215,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
     });
   };
 
-  // A Hive partition column takes its value from the directory name, even when the files also hold
-  // a column of that name, so what the pin proved about the file column says nothing about it.
-  std::unordered_set<std::uint64_t> hive_partition_columns;
-  if (auto const* multi_file =
-        dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get())) {
-    for (auto const& partition : multi_file->reader_bind.hive_partitioning_indexes) {
-      hive_partition_columns.insert(partition.index);
-    }
-  }
-
+  auto const& bind        = get.bind_data->Cast<duckdb::MultiFileBindData>();
   auto const& column_ids  = get.GetColumnIds();
   auto const& proj_ids    = get.projection_ids;
   auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
@@ -232,9 +223,11 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   for (std::size_t output_idx = 0; output_idx < output_count; ++output_idx) {
     auto const column_idx           = proj_ids.empty() ? output_idx : proj_ids[output_idx];
     auto const primary_column_index = column_ids[column_idx].GetPrimaryIndex();
-    // Virtual columns (row ids and the like) have no pinned counterpart.
-    if (primary_column_index >= get.names.size()) { continue; }
-    if (hive_partition_columns.contains(primary_column_index)) { continue; }
+    // Virtual and generated columns can differ from a pinned column of the same name.
+    if (primary_column_index >= source_names.size() ||
+        bind.IsGeneratedColumn(primary_column_index)) {
+      continue;
+    }
     auto const& column_name = source_names[primary_column_index];
     if (proven_unique(column_name)) {
       SIRIUS_LOG_DEBUG("[join] column '{}' proven distinct by the pinned table", column_name);
@@ -500,6 +493,28 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     return {};
   }
 
+  auto const& bind       = get.bind_data->Cast<duckdb::MultiFileBindData>();
+  auto const& column_ids = get.GetColumnIds();
+  auto const& proj_ids   = get.projection_ids;
+  std::vector<duckdb::idx_t> candidates;
+  std::string checks;
+  for (auto const output : outputs) {
+    auto const column_idx = proj_ids.empty() ? output : proj_ids[output];
+    if (column_idx >= column_ids.size()) { continue; }
+    auto const primary = column_ids[column_idx].GetPrimaryIndex();
+    // A generated filename can shadow a virtual column such as file_row_number on the reread.
+    if (primary >= source_names.size() || primary >= get.returned_types.size() ||
+        bind.IsGeneratedColumn(primary) ||
+        !duckdb::StringType::GetCollation(get.returned_types[primary]).empty()) {
+      continue;
+    }
+    auto const column = duckdb::KeywordHelper::WriteQuotedAndEscaped(source_names[primary], '"');
+    if (!checks.empty()) { checks += ", "; }
+    checks += "count(DISTINCT " + column + ") = count(*) AND count(" + column + ") = count(*)";
+    candidates.push_back(output);
+  }
+  if (candidates.empty()) { return {}; }
+
   // One scan of the bound file list uses the same column names and first-file types as the
   // lookup. Binding the list as a parameter also works without core_functions' list_value.
   auto const file_list = duckdb::Value::LIST(
@@ -521,34 +536,6 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     return {};
   }
 
-  // A Hive partition column takes its value from the directory name, not from the files.
-  std::unordered_set<duckdb::idx_t> hive_partition_columns;
-  if (auto const* multi_file =
-        dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get())) {
-    for (auto const& partition : multi_file->reader_bind.hive_partitioning_indexes) {
-      hive_partition_columns.insert(partition.index);
-    }
-  }
-  auto const& column_ids = get.GetColumnIds();
-  auto const& proj_ids   = get.projection_ids;
-  std::vector<duckdb::idx_t> candidates;
-  std::string checks;
-  for (auto const output : outputs) {
-    auto const column_idx = proj_ids.empty() ? output : proj_ids[output];
-    if (column_idx >= column_ids.size()) { continue; }
-    auto const primary = column_ids[column_idx].GetPrimaryIndex();
-    // Virtual columns have no file column; a collated column groups values the files hold apart.
-    if (primary >= source_names.size() || primary >= get.returned_types.size() ||
-        hive_partition_columns.contains(primary) ||
-        !duckdb::StringType::GetCollation(get.returned_types[primary]).empty()) {
-      continue;
-    }
-    auto const column = duckdb::KeywordHelper::WriteQuotedAndEscaped(source_names[primary], '"');
-    if (!checks.empty()) { checks += ", "; }
-    checks += "count(DISTINCT " + column + ") = count(*) AND count(" + column + ") = count(*)";
-    candidates.push_back(output);
-  }
-  if (candidates.empty()) { return {}; }
   auto const result = query(checks, candidates.size());
   if (!result) { return {}; }
   std::vector<duckdb::idx_t> unique;

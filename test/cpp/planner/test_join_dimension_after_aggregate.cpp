@@ -385,6 +385,20 @@ TEST_CASE_METHOD(late_join_fixture,
                  "GROUP BY region, label ORDER BY label",
                  2);
   }
+  SECTION("a generated filename shadows the virtual row number")
+  {
+    run("SET threads = 1");
+    parquet_table("labels", "SELECT * FROM (VALUES (1::BIGINT), (3)) t(id)");
+    // The filename repeats. A scan without the filename option would see distinct row numbers.
+    auto const before = sirius::planner::testing::host_parquet_queries;
+    expect_moved(0,
+                 "SELECT d.file_row_number, sum(v) FROM facts JOIN read_parquet('" +
+                   (dir / "labels.parquet").string() +
+                   "', filename='file_row_number') d ON k = d.id "
+                   "GROUP BY d.file_row_number HAVING sum(v) = 0",
+                 1);
+    CHECK(sirius::planner::testing::host_parquet_queries == before);
+  }
   SECTION("a resolved filename would expand to a different lookup")
   {
     run("SET threads = 1");
@@ -443,17 +457,19 @@ TEST_CASE_METHOD(late_join_fixture,
   parquet_table("facts",
                 "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::BIGINT AS k, CASE WHEN i % 2 = 0 "
                 "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
-  std::size_t moved = 0;
+  auto const by_label = "SELECT label, sum(v) FROM facts JOIN read_parquet('" +
+                        (dir / "lookup_*.parquet").string() + "') ON k = id GROUP BY label";
   SECTION("a repeated label changes position")
   {
     parquet_table("lookup_a", "SELECT 1::BIGINT AS id, 'same' AS label, 'A' AS extra");
     parquet_table("lookup_b", "SELECT 3::BIGINT AS id, 'B' AS extra, 'same' AS label");
+    expect_moved(0, by_label + " HAVING sum(v) = 0", 1);
   }
   SECTION("distinct labels change position")
   {
     parquet_table("lookup_a", "SELECT 1::BIGINT AS id, 'one' AS label, 'A' AS extra");
     parquet_table("lookup_b", "SELECT 3::BIGINT AS id, 'one' AS extra, 'three' AS label");
-    moved = 1;
+    expect_moved(1, by_label + " ORDER BY label", 2);
   }
   SECTION("labels coincide in the first file's type")
   {
@@ -461,18 +477,7 @@ TEST_CASE_METHOD(late_join_fixture,
     request->min_carried_bytes = 0;
     parquet_table("lookup_a", "SELECT 1::BIGINT AS id, 1::INTEGER AS label");
     parquet_table("lookup_b", "SELECT 3::BIGINT AS id, 1.25::DOUBLE AS label");
-  }
-  run("CREATE VIEW labels AS FROM read_parquet('" + (dir / "lookup_*.parquet").string() + "')");
-  if (moved == 0) {
-    expect_moved(0,
-                 "SELECT label, sum(v) FROM facts JOIN labels ON k = id "
-                 "GROUP BY label HAVING sum(v) = 0",
-                 1);
-  } else {
-    expect_moved(1,
-                 "SELECT label, sum(v) FROM facts JOIN labels ON k = id "
-                 "GROUP BY label ORDER BY label",
-                 2);
+    expect_moved(0, by_label + " HAVING sum(v) = 0", 1);
   }
 }
 
