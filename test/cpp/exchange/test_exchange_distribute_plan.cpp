@@ -1537,6 +1537,22 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     }
   }
 
+  SECTION("a worker that finds no key alone still takes part, and nothing is proven")
+  {
+    // Physical types come from a worker's own GPU pins, which no other worker sees. Worker 1's
+    // partial has them, so it finds no key alone; worker 0 must not wait for it in the gather.
+    workers c(2, f.gpu());
+    auto plans     = plan_on_every_worker(f, having("sorted"), 2);
+    auto& narrowed = *find(*plans[1], T::HASH_GROUP_BY);
+    narrowed.set_physical_types(
+      std::vector<cudf::data_type>(narrowed.types.size(), cudf::data_type{cudf::type_id::INT64}));
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
   SECTION("one worker without a footer reader keeps every worker out of the proof")
   {
     // Worker 1 has enable_complete_group_having off. Worker 0 must not wait for it in the

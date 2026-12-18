@@ -836,13 +836,44 @@ struct complete_group_pass {
     }
   }
 
+  /// What one worker found alone for a HAVING: the group key it would prove whole, and where it
+  /// is read from.
+  struct candidate {
+    op::sirius_physical_grouped_aggregate* grouped      = nullptr;
+    cudf::size_type key                                 = 0;
+    sirius::type_id type                                = sirius::type_id::INVALID;
+    op::scan::parquet_ingestible_table_info const* scan = nullptr;
+    std::string column;
+  };
+
   /// Gives the partial aggregate under @p merge the HAVING @p having above it, when the
   /// condition of complete_group_having holds on every worker for one of its group keys.
   void push_having_to_partials(op::sirius_physical_filter const& having,
                                op::sirius_physical_operator const& merge)
   {
-    auto const skip = [](std::string_view why) {
+    // Every worker gathers once for each HAVING above a merge, whatever it found alone: its own
+    // GPU pins and its own share of the files can make it judge a key unlike the others, and a
+    // worker that skipped the gather would leave the others waiting in it.
+    auto const local  = candidate_of(having, merge);
+    auto const bounds = row_group_bounds(local ? &*local : nullptr);
+    if (!bounds) { return; }
+    auto filter              = std::make_shared<op::complete_group_having>();
+    filter->predicate        = sirius::ast::clone(*having.expression);
+    filter->key              = local->key;
+    filter->row_group_bounds = device_column(
+      *bounds,
+      local->type == sirius::type_id::BIGINT ? cudf::type_id::INT64 : cudf::type_id::INT32);
+    local->grouped->complete_groups = std::move(filter);
+  }
+
+  /// The group key of the partial under @p merge that this worker could prove whole for
+  /// @p having, from its own plan alone; nullopt when it has none.
+  static std::optional<candidate> candidate_of(op::sirius_physical_filter const& having,
+                                               op::sirius_physical_operator const& merge)
+  {
+    auto const skip = [](std::string_view why) -> std::optional<candidate> {
       SIRIUS_LOG_INFO("[complete-group HAVING] not applied: {}", why);
+      return std::nullopt;
     };
     auto* below = merge.children[0]->children[0].get();
     while (below->type == T::EXCHANGE_SOURCE || below->type == T::EXCHANGE_SINK) {
@@ -905,81 +936,88 @@ struct complete_group_pass {
         skip("group key not a stored column");
         continue;
       }
-      auto bounds = row_group_bounds(*info, info->names[column.GetPrimaryIndex()]);
-      if (!bounds) { return; }
-      auto filter              = std::make_shared<op::complete_group_having>();
-      filter->predicate        = sirius::ast::clone(*having.expression);
-      filter->key              = static_cast<cudf::size_type>(k);
-      filter->row_group_bounds = device_column(
-        *bounds, type == sirius::type_id::BIGINT ? cudf::type_id::INT64 : cudf::type_id::INT32);
-      grouped.complete_groups = std::move(filter);
-      return;
+      return candidate{.grouped = &grouped,
+                       .key     = static_cast<cudf::size_type>(k),
+                       .type    = type,
+                       .scan    = info,
+                       .column  = info->names[column.GetPrimaryIndex()]};
     }
-    skip("no integer group key");
+    return skip("no integer group key");
   }
 
-  /// The sorted mins and maxes of @p column over the row groups of @p scan, when on every worker
-  /// the row groups of every file of the scan meet at most at the ends of their key ranges.
-  std::optional<std::vector<std::int64_t>> row_group_bounds(
-    op::scan::parquet_ingestible_table_info const& scan, std::string const& column)
+  /// The sorted mins and maxes of the key of @p local over the row groups of its scan, when every
+  /// worker chose the same key and on every worker the row groups of every file of the scan meet
+  /// at most at the ends of their key ranges. Every worker calls it once per HAVING, @p local null
+  /// on a worker that found no key alone.
+  std::optional<std::vector<std::int64_t>> row_group_bounds(candidate const* local)
   {
-    auto const& files   = scan.resolved_file_paths;
-    auto const& indices = scan.distributed_file_indices;
-    auto const began    = std::chrono::steady_clock::now();
-    std::vector<std::optional<std::vector<key_range>>> ranges(files.size());
-    std::atomic<std::size_t> next{0};
-    auto const read = [&] {
-      for (auto i = next++; i < files.size(); i = next++) {
-        try {
-          if (auto const file = footers(files[i])) {
-            ranges[i] = row_group_key_ranges(*file, column);
+    auto const began = std::chrono::steady_clock::now();
+    // A row: the key the worker chose (-1 for none), a file's position in the agreed file list,
+    // and that file's lowest and highest key. {key, 0, 1, 0} says a file proved nothing.
+    std::vector<std::array<std::int64_t, 4>> mine;
+    std::vector<std::int64_t> bounds;
+    if (local == nullptr) {
+      mine = {{-1, 0, 1, 0}};
+    } else {
+      auto const& files   = local->scan->resolved_file_paths;
+      auto const& indices = local->scan->distributed_file_indices;
+      std::vector<std::optional<std::vector<key_range>>> ranges(files.size());
+      std::atomic<std::size_t> next{0};
+      auto const read = [&] {
+        for (auto i = next++; i < files.size(); i = next++) {
+          try {
+            if (auto const file = footers(files[i])) {
+              ranges[i] = row_group_key_ranges(*file, local->column);
+            }
+          } catch (...) {
+            ranges[i].reset();
           }
-        } catch (...) {
-          ranges[i].reset();
+        }
+      };
+      {
+        std::vector<std::jthread> readers(std::min<std::size_t>(16, files.size()));
+        for (auto& reader : readers) {
+          reader = std::jthread(read);
         }
       }
-    };
-    {
-      std::vector<std::jthread> readers(std::min<std::size_t>(16, files.size()));
-      for (auto& reader : readers) {
-        reader = std::jthread(read);
-      }
-    }
-    // Every worker agreed on the file list before this pass. Deduplicate the footer of a
-    // split file by its position in that list. A repeated path is another input whose range
-    // must still participate in the overlap check. An unsharded scan has the full list.
-    std::vector<std::array<std::int64_t, 3>> mine;
-    std::vector<std::int64_t> bounds;
-    for (std::size_t i = 0; i < files.size(); ++i) {
-      if (!ranges[i] || !meet_at_most_at_ends(*ranges[i])) {
-        mine   = {{0, 1, 0}};
-        bounds = {};
-        break;
-      }
-      if (ranges[i]->empty()) { continue; }
-      mine.push_back({static_cast<std::int64_t>(indices.empty() ? i : indices[i]),
-                      ranges[i]->front().first,
-                      ranges[i]->back().second});
-      for (auto const& [lo, hi] : *ranges[i]) {
-        bounds.push_back(lo);
-        bounds.push_back(hi);
+      // Every worker agreed on the file list before this pass. Deduplicate the footer of a
+      // split file by its position in that list. A repeated path is another input whose range
+      // must still participate in the overlap check. An unsharded scan has the full list.
+      std::int64_t const key = local->key;
+      for (std::size_t i = 0; i < files.size(); ++i) {
+        if (!ranges[i] || !meet_at_most_at_ends(*ranges[i])) {
+          mine   = {{key, 0, 1, 0}};
+          bounds = {};
+          break;
+        }
+        if (ranges[i]->empty()) { continue; }
+        mine.push_back({key,
+                        static_cast<std::int64_t>(indices.empty() ? i : indices[i]),
+                        ranges[i]->front().first,
+                        ranges[i]->back().second});
+        for (auto const& [lo, hi] : *ranges[i]) {
+          bounds.push_back(lo);
+          bounds.push_back(hi);
+        }
       }
     }
     auto files_ranges = gather_rows(mine);
-    bool proven =
-      std::ranges::none_of(files_ranges, [](auto const& row) { return row[1] > row[2]; });
+    bool proven       = std::ranges::none_of(files_ranges, [&](auto const& row) {
+      return row[0] < 0 || row[0] != files_ranges.front()[0] || row[2] > row[3];
+    });
     std::sort(files_ranges.begin(), files_ranges.end());
     files_ranges.erase(std::unique(files_ranges.begin(), files_ranges.end()), files_ranges.end());
     std::vector<key_range> hulls;
     for (auto const& row : files_ranges) {
-      hulls.emplace_back(row[1], row[2]);
+      hulls.emplace_back(row[2], row[3]);
     }
     proven = proven && meet_at_most_at_ends(hulls);
+    if (local == nullptr) { return std::nullopt; }
     std::sort(bounds.begin(), bounds.end());
     bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
     SIRIUS_LOG_INFO(
       "[complete-group HAVING] {}: {} over {} files of {} workers, {} row-group bounds here, {} ms",
-      column,
+      local->column,
       proven ? "proven" : "not proven",
       hulls.size(),
       service->world_size(),
@@ -992,11 +1030,11 @@ struct complete_group_pass {
   }
 
   /// Every worker's @p rows, in worker order.
-  std::vector<std::array<std::int64_t, 3>> gather_rows(
-    std::vector<std::array<std::int64_t, 3>> const& rows)
+  std::vector<std::array<std::int64_t, 4>> gather_rows(
+    std::vector<std::array<std::int64_t, 4>> const& rows)
   {
     std::vector<std::unique_ptr<cudf::column>> columns;
-    for (std::size_t c = 0; c < 3; ++c) {
+    for (std::size_t c = 0; c < 4; ++c) {
       std::vector<std::int64_t> values;
       values.reserve(rows.size());
       for (auto const& row : rows) {
@@ -1010,21 +1048,21 @@ struct complete_group_pass {
                                         telemetry::batch_telemetry_info{});
     auto const all =
       exchange::all_gather(*service, stream(), mine, *gpu, cudf::get_default_stream());
-    std::vector<std::array<std::int64_t, 3>> out;
+    std::vector<std::array<std::int64_t, 4>> out;
     for (auto const& theirs : all) {
       if (!theirs) { continue; }
       auto ro         = theirs->to_read_only();
       auto const view = get_cudf_table_view(ro);
       auto const n    = static_cast<std::size_t>(view.num_rows());
-      std::vector<std::int64_t> values(3 * n);
-      for (cudf::size_type c = 0; c < 3 && n != 0; ++c) {
+      std::vector<std::int64_t> values(4 * n);
+      for (cudf::size_type c = 0; c < 4 && n != 0; ++c) {
         RMM_CUDA_TRY(cudaMemcpy(values.data() + c * n,
                                 view.column(c).data<std::int64_t>(),
                                 n * sizeof(std::int64_t),
                                 cudaMemcpyDeviceToHost));
       }
       for (std::size_t i = 0; i < n; ++i) {
-        out.push_back({values[i], values[n + i], values[2 * n + i]});
+        out.push_back({values[i], values[n + i], values[2 * n + i], values[3 * n + i]});
       }
     }
     return out;
