@@ -155,20 +155,24 @@ std::optional<std::pair<op::scan::sirius_gpu_scan_operator const*, std::size_t>>
 /// statistics for it.
 using key_range = std::pair<std::int64_t, std::int64_t>;
 
-/// The key ranges of @p column over the row groups of @p file that hold a non-NULL value of it,
-/// in file order; nullopt when one of them has no exact min and max.
+/// The key ranges, over the row groups of @p file that hold a non-NULL value of it, of the column
+/// a scan of @p column_count columns reads as its column @p position named @p column, in file
+/// order; nullopt when one of them has no exact min and max, or when the file's column under that
+/// name is not the one the scan reads there.
 std::optional<std::vector<key_range>> row_group_key_ranges(
-  cudf::io::parquet::FileMetaData const& file, std::string const& column)
+  cudf::io::parquet::FileMetaData const& file,
+  std::string const& column,
+  std::size_t position,
+  std::size_t column_count)
 {
   if (file.row_groups.empty()) { return std::vector<key_range>{}; }
-  if (!op::scan::signed_integer_column(file, column)) { return std::nullopt; }
-  auto const leaves = op::scan::detail::leaf_indices_for_column(file, column);
-  if (leaves.size() != 1) { return std::nullopt; }
+  auto const chunk = op::scan::key_column_chunk(file, column, position, column_count);
+  if (!chunk) { return std::nullopt; }
   std::vector<key_range> ranges;
   ranges.reserve(file.row_groups.size());
   for (auto const& row_group : file.row_groups) {
-    if (leaves[0] >= row_group.columns.size()) { return std::nullopt; }
-    auto const& meta  = row_group.columns[leaves[0]].meta_data;
+    if (*chunk >= row_group.columns.size()) { return std::nullopt; }
+    auto const& meta  = row_group.columns[*chunk].meta_data;
     auto const& stats = meta.statistics;
     if (row_group.num_rows == 0 || (stats.null_count && *stats.null_count == row_group.num_rows)) {
       continue;
@@ -176,7 +180,7 @@ std::optional<std::vector<key_range>> row_group_key_ranges(
     if (stats.is_min_value_exact == false || stats.is_max_value_exact == false) {
       return std::nullopt;
     }
-    auto const bounds = op::scan::chunk_bounds(file, row_group, leaves[0]);
+    auto const bounds = op::scan::chunk_bounds(file, row_group, *chunk);
     if (!bounds) { return std::nullopt; }
     ranges.emplace_back(bounds->low, bounds->high);
   }
@@ -844,6 +848,8 @@ struct complete_group_pass {
     sirius::type_id type                                = sirius::type_id::INVALID;
     op::scan::parquet_ingestible_table_info const* scan = nullptr;
     std::string column;
+    std::size_t position     = 0;  ///< The key's place among the scan's columns
+    std::size_t column_count = 0;  ///< How many columns the scan has
   };
 
   /// Gives the partial aggregate under @p merge the HAVING @p having above it, when the
@@ -936,11 +942,13 @@ struct complete_group_pass {
         skip("group key not a stored column");
         continue;
       }
-      return candidate{.grouped = &grouped,
-                       .key     = static_cast<cudf::size_type>(k),
-                       .type    = type,
-                       .scan    = info,
-                       .column  = info->names[column.GetPrimaryIndex()]};
+      return candidate{.grouped      = &grouped,
+                       .key          = static_cast<cudf::size_type>(k),
+                       .type         = type,
+                       .scan         = info,
+                       .column       = info->names[column.GetPrimaryIndex()],
+                       .position     = static_cast<std::size_t>(column.GetPrimaryIndex()),
+                       .column_count = info->names.size()};
     }
     return skip("no integer group key");
   }
@@ -970,7 +978,8 @@ struct complete_group_pass {
             if (auto const file =
                   footers(files[i],
                           planned == local->scan->s3_configs.end() ? nullptr : &planned->second)) {
-              ranges[i] = row_group_key_ranges(*file, local->column);
+              ranges[i] =
+                row_group_key_ranges(*file, local->column, local->position, local->column_count);
             }
           } catch (...) {
             ranges[i].reset();

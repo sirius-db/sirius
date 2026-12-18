@@ -114,17 +114,30 @@ struct footer_bounds {
  * `min_value`/`max_value` count only when the footer's `column_orders` gives the leaf TYPE_ORDER:
  * the format leaves them undefined otherwise. The deprecated `min`/`max`, which writers compared
  * as signed values, serve then. nullopt when neither pair is usable. The bounds are those of a
- * signed column; check that the column is one with @ref signed_integer_column.
+ * signed column: take @p chunk from @ref key_column_chunk.
  */
 [[nodiscard]] std::optional<footer_bounds> chunk_bounds(
   cudf::io::parquet::FileMetaData const& metadata,
   cudf::io::parquet::RowGroup const& row_group,
   std::size_t chunk);
 
-/// Whether @p metadata's top-level column @p name is a signed INT32 or INT64 leaf (plain integers
-/// or DATE), whose footer bounds order as signed values.
-[[nodiscard]] bool signed_integer_column(cudf::io::parquet::FileMetaData const& metadata,
-                                         std::string const& name);
+/**
+ * @brief The chunk of the column a scan reads as its column @p position, named @p name, when that
+ * is one signed INT32 or INT64 leaf whichever way a read binds it
+ *
+ * A read takes a scan's columns by name or, without names, by position in file order (see
+ * `row_groups_within_key_ranges`). The two can bind different fields of a file, as when DuckDB's
+ * `schema` option renames its columns by field id, and the statistics of one say nothing about the
+ * rows of the other. nullopt unless both bind the same top-level field, a signed INT32 or INT64
+ * leaf (plain integers or DATE).
+ *
+ * @param column_count How many columns the scan has
+ */
+[[nodiscard]] std::optional<std::size_t> key_column_chunk(
+  cudf::io::parquet::FileMetaData const& metadata,
+  std::string const& name,
+  std::size_t position,
+  std::size_t column_count);
 
 [[nodiscard]] key_range_selection row_groups_within_key_ranges(
   cudf::io::parquet::FileMetaData const& metadata,

@@ -245,16 +245,19 @@ struct fixture {
   }
 
   /// Adds table @p name, the rows of @p select written to Parquet in row groups of
-  /// @p row_group_size rows.
-  void add_table(std::string const& name, std::string const& select, int row_group_size)
+  /// @p row_group_size rows, with the COPY options @p options.
+  void add_table(std::string const& name,
+                 std::string const& select,
+                 int row_group_size,
+                 std::string const& options = "")
   {
     {
       sirius::test::scoped_sirius_disable disable_sirius;
       duckdb::DuckDB db(nullptr);
       duckdb::Connection gen(db);
-      auto r =
-        gen.Query("COPY (" + select + ") TO " + shared.path(name) +
-                  " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) + ")");
+      auto r = gen.Query("COPY (" + select + ") TO " + shared.path(name) +
+                         " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) +
+                         options + ")");
       REQUIRE_FALSE(r->HasError());
     }
     REQUIRE_FALSE(con
@@ -1547,6 +1550,30 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     auto& narrowed = *find(*plans[1], T::HASH_GROUP_BY);
     narrowed.set_physical_types(
       std::vector<cudf::data_type>(narrowed.types.size(), cudf::data_type{cudf::type_id::INT64}));
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("a key the scan reads from another file column than the one of its name proves nothing")
+  {
+    // DuckDB's `schema` option names a file's columns by field id. Here the scan calls the file's
+    // first column `k` and its second `payload`, while the file calls them `payload` and `k`, and
+    // the file's own `k` is 0 in every row. Unprojected, the scan reads by position, so its `k` is
+    // the file's `payload`, whose row groups the statistics of the file's `k` say nothing about.
+    f.add_table("renamed",
+                "SELECT range::INTEGER AS payload, 0::INTEGER AS k FROM range(40000) ORDER BY 1",
+                10'000,
+                ", FIELD_IDS {payload: 10, k: 11}");
+    auto const renamed = "read_parquet(" + f.shared.path("renamed") +
+                         ", schema = MAP {10: {name: 'k', type: 'INTEGER', default_value: NULL}, "
+                         "11: {name: 'payload', type: 'INTEGER', default_value: NULL}})";
+    workers c(2, f.gpu());
+    REQUIRE_FALSE(f.con->Query("SET disabled_optimizers = 'unused_columns'")->HasError());
+    auto plans = plan_on_every_worker(f, having(renamed), 2);
+    REQUIRE_FALSE(f.con->Query("RESET disabled_optimizers")->HasError());
     REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
             std::vector<std::string>(2));
     for (auto& p : plans) {

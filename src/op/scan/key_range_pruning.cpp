@@ -222,14 +222,24 @@ std::optional<footer_bounds> chunk_bounds(pq::FileMetaData const& metadata,
   return bounds_of(meta.statistics, meta.type, type_ordered(metadata, chunk));
 }
 
-bool signed_integer_column(pq::FileMetaData const& metadata, std::string const& name)
+std::optional<std::size_t> key_column_chunk(pq::FileMetaData const& metadata,
+                                            std::string const& name,
+                                            std::size_t position,
+                                            std::size_t column_count)
 {
   auto const top_level = top_level_fields(metadata);
-  auto const found =
-    std::ranges::find(top_level, name, [&](std::size_t index) -> std::string const& {
-      return metadata.schema[index].name;
-    });
-  return found != top_level.end() && signed_integer_leaf_type(metadata.schema[*found]).has_value();
+  auto const* by_position =
+    field_read_as(metadata, top_level, position, std::nullopt, column_count);
+  auto const* by_name = field_read_as(metadata, top_level, 0, std::vector<std::string>{name}, 1);
+  if (by_position == nullptr || by_position != by_name ||
+      !signed_integer_leaf_type(*by_position).has_value()) {
+    return std::nullopt;
+  }
+  // A top-level leaf has one chunk per row group; more than one under its name is a name two
+  // fields share.
+  auto const chunks = detail::leaf_indices_for_column(metadata, by_position->name);
+  if (chunks.size() != 1) { return std::nullopt; }
+  return chunks.front();
 }
 
 std::vector<key_range_column> key_range_columns(
