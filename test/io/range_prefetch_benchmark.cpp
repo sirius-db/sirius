@@ -440,9 +440,8 @@ int main(int argc, char** argv)
     .set_host_pool_features(HOST_BLOCK_SIZE, HOST_POOL_SIZE, host_initial_pools);
   auto mgr = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
 
-  rmm::mr::cuda_async_memory_resource async_mr;
-  ::cuda::mr::device_resource_ref device_mr{async_mr};
-  rmm::mr::set_current_device_resource(::cuda::mr::any_device_resource{device_mr});
+  rmm::mr::set_current_device_resource(rmm::mr::cuda_async_memory_resource{});
+  auto const device_mr = rmm::mr::get_current_device_resource_ref();
 
   rmm::cuda_stream stream;
 

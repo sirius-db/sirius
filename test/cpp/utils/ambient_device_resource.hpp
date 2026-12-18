@@ -48,10 +48,7 @@ class ambient_device_resource {
   }
 
   /** @brief Makes this the current device resource until it is destroyed. */
-  void install()
-  {
-    _previous.emplace(cudf::set_current_device_resource(::cuda::mr::device_resource_ref{_stats}));
-  }
+  void install() { _previous.emplace(cudf::set_current_device_resource(_stats)); }
 
   /** @brief Bytes allocated from this resource and not yet freed. */
   [[nodiscard]] std::int64_t allocated_bytes() const { return _stats.get_bytes_counter().value; }

@@ -2531,9 +2531,8 @@ TEST_CASE("iceberg equality deletes are built on the configured GPU rather than 
   rmm::mr::limiting_resource_adaptor reject_excluded{
     ::cuda::mr::any_device_resource{rmm::mr::get_per_device_resource_ref(rmm::cuda_device_id{0})},
     0};
-  auto previous = rmm::mr::set_per_device_resource(
-    rmm::cuda_device_id{0},
-    ::cuda::mr::any_device_resource{::cuda::mr::device_resource_ref{reject_excluded}});
+  auto previous =
+    rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(reject_excluded));
   absl::Cleanup restore_resource = [&] {
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(previous));
   };

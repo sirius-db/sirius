@@ -163,7 +163,7 @@ void add_group(IcebergDeleteData& data, EqualityDeleteGroup group)
 /// Routes cuDF's default device allocations through @p stats for a scope.
 struct scoped_device_resource {
   explicit scoped_device_resource(rmm::mr::statistics_resource_adaptor& stats)
-    : previous(cudf::set_current_device_resource(::cuda::mr::device_resource_ref{stats}))
+    : previous(cudf::set_current_device_resource(stats))
   {
   }
   ~scoped_device_resource() { cudf::set_current_device_resource(std::move(previous)); }

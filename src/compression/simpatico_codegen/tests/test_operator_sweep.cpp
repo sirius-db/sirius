@@ -110,11 +110,10 @@ using simpatico::try_operator;
 
 // ── RMM pool guard (mirrors bench/compress_with_plan_benchmark.cpp) ───────────
 struct pool_mr_guard {
-  rmm::mr::cuda_async_memory_resource mr{};
   std::optional<::cuda::mr::any_device_resource> previous;
   void install()
   {
-    previous.emplace(cudf::set_current_device_resource(::cuda::mr::device_resource_ref{mr}));
+    previous.emplace(cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{}));
   }
   ~pool_mr_guard()
   {
