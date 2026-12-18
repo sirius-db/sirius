@@ -532,6 +532,28 @@ Running such an operator on each worker's share would return a wrong answer.
   files take no byte ranges: file `i` goes to worker `i mod world`. The record is part of the
   plan description, so a worker that follows a description reads the shard that the description
   gives it. Every worker binds every file, so DuckDB plans every worker from the same statistics.
+- **Key-range splits.** With `distributed_key_range_splits` (off by default), a Parquet table
+  whose row groups are ascending on a join or grouping key is split by ranges of that key instead
+  of by byte range (`plan_key_range_splits`, `src/planner/key_range_split.*`). It runs before the
+  scans are lowered and reads only the plan and the files' footers, so every worker plans the same
+  splits. For each key, world − 1 boundaries are cut from the row groups of the largest table
+  clustered on it, at about equal rows per range. Every table of that key clustered on it is split
+  on the same boundaries. Worker `i` holds keys from boundary `i − 1` up to boundary `i`, and
+  worker 0 also holds the NULL keys. A worker's shard is the row groups that may hold a key of its
+  range, as a one-byte split at each row group's start. The scan's record holds every worker's
+  shard, so the description check covers splits as it covers byte ranges. A row group that
+  straddles a boundary is read by both workers. A `FILTER` above the scan keeps the worker's
+  keys, placed above the scan's `DYNAMIC_FILTER` so that the dynamic filter is still applied in
+  the scan's decode.
+
+  The walk tracks which column holds a split key through `FILTER`, `PROJECTION`, `HASH_GROUP_BY`
+  and the probe or build columns of a join. A hash join whose two sides are split on like
+  boundaries, on a key it joins on, exchanges neither side, and its Bloom filters stay local.
+  When only one side is split on a join key, the other side gets a `key_range` exchange on the
+  split's boundaries, after the broadcast check. A `MERGE_GROUP_BY` over rows split on a group
+  key exchanges nothing. A `MARK` join is still hashed: it needs every NULL build key on every
+  worker. The join's record says which side stays (`plan_description::join::key_range`). A worker
+  that follows a description refuses it when its own plan has no side split on that key.
 - **Same files on every worker.** For now every worker reads the same folder path and is assumed
   to have the same content there, as copies or on a shared file system. If a worker sees other
   files (another path, count, order or size), the query returns an error. It never runs on one
