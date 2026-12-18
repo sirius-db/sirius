@@ -1163,7 +1163,8 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
   std::vector<merge::run_gpu_batch> gpu_batches;
   for (std::size_t r = 0; r < num_runs; ++r) {
     // The largest batch of the run that may be converted whole to the GPU tier on any device.
-    // The converted batches of different runs are on the GPU at once, so the runs add up.
+    // The converted batches of different runs are on the GPU at once, so the runs add up. One
+    // batch per run is charged: a second one the task converts before it commits is not.
     std::size_t run_fallback_bytes = 0;
     bool any_compressed            = false;
     bool all_in_place              = !plan.batches[r].empty();
