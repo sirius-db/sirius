@@ -878,9 +878,13 @@ their DuckDB rules.
 
 The router binary-searches the fragment sequence for the owners reached by the source's
 extreme cuts. Across a group of B fragments, the resulting consecutive intervals contain
-at most 2B−1 owner edges in total. Each source uploads its interval once per attempt and
-reuses it across workspace chunks. Route counters distinguish host comparisons, uploaded
-edges, and device searches per edge per chunk.
+at most 2B−1 owner edges in total. ROUTE finds these intervals at admission. For a frame
+without bounded siblings, it sizes the edge tables and cuts by candidate count and bounds
+remote payloads by the crossing rows. The estimate includes full-column restoration,
+overlapping edge uploads and requests that remain live after publication. Each source
+uploads its interval once per attempt and reuses it across workspace chunks. Route
+counters distinguish host comparisons at admission, uploaded edges and device searches
+per edge per chunk.
 
 A remote request copies one order column from the requester, including its validity and
 prepared temporal encoding. A same-batch request carries a length with the start in the

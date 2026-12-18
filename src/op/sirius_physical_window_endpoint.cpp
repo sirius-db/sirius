@@ -48,6 +48,8 @@
 namespace sirius::op {
 namespace {
 
+using range_route_owners = std::span<window_range_fragment const>;
+
 std::size_t chunk_slot(std::size_t ranges, std::size_t source, std::size_t chunk)
 {
   auto const limit = std::numeric_limits<std::size_t>::max() - ranges;
@@ -65,11 +67,13 @@ class endpoint_input final : public pipelineable_operator_data,
   endpoint_input(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
                  std::size_t range,
                  std::vector<std::size_t> positions,
-                 std::optional<std::size_t> workspace)
+                 std::optional<std::size_t> workspace,
+                 std::vector<range_route_owners> route_candidates)
     : pipelineable_operator_data(std::move(batches)),
       gpu_task_workspace(workspace),
       range(range),
-      positions(std::move(positions))
+      positions(std::move(positions)),
+      route_candidates(std::move(route_candidates))
   {
   }
 
@@ -77,7 +81,7 @@ class endpoint_input final : public pipelineable_operator_data,
     std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
   {
     auto result = std::make_unique<endpoint_input>(
-      std::move(batches), range, positions, estimated_workspace_bytes());
+      std::move(batches), range, positions, estimated_workspace_bytes(), route_candidates);
     result->batch_rows = batch_rows;
     result->adopt_row_identity(*this);
     return result;
@@ -85,10 +89,14 @@ class endpoint_input final : public pipelineable_operator_data,
 
   std::size_t range;
   std::vector<std::size_t> positions;
+  // The fragment index is immutable after the FULL barrier. Admission and replay use the
+  // same candidate intervals without repeating the host extrema searches.
+  std::vector<range_route_owners> route_candidates;
   // Once a task publishes a slice, retries use the same slice boundaries.
-  // Route uses one entry. Reply uses one entry per request position.
+  // RANGE ROUTE uses one entry per fragment. REPLY uses one per request position.
   std::shared_ptr<std::vector<cudf::size_type>> batch_rows =
-    std::make_shared<std::vector<cudf::size_type>>(positions.size(), 0);
+    std::make_shared<std::vector<cudf::size_type>>(
+      std::max(positions.size(), route_candidates.size()), 0);
 };
 
 std::vector<window_owner_requests> make_ordinal_requests(
@@ -219,15 +227,84 @@ void size_crossing_string_keys(window_workspace_layout& layout,
   }
 }
 
-std::size_t route_workspace_bytes(window_range_descriptor const& range, bool scalar_range)
+std::size_t ordinal_route_workspace_bytes(window_range_descriptor const& range)
 {
-  // RANGE stores candidate bounds, their cuts and output intervals.
-  if (scalar_range) {
-    return memory::saturating_mul(range.rows, 3 * cudf::size_of(range.first_key.back().type) + 32);
-  }
   // Grouped ROWS needs group discovery and positioned interval descriptors.
   return memory::saturating_add(memory::saturating_mul(range.bytes, 3),
                                 memory::saturating_mul(range.rows, 32));
+}
+
+struct range_route_workspace {
+  window_workspace_column key;
+  std::size_t bounds;
+  std::size_t cuts;
+  std::size_t remote_owners;
+  bool self;
+
+  [[nodiscard]] std::size_t payloads(std::size_t rows) const
+  {
+    using memory::saturating_add;
+    using memory::saturating_mul;
+    auto const slices  = std::min(rows, remote_owners);
+    std::size_t remote = 0;
+    if (slices != 0) {
+      // Until the device cuts are known, every row could be remote. Splitting that
+      // span across owners adds at most one alignment unit per extra data or mask buffer.
+      auto const alignment = window_allocation_bytes(1) * (key.nullable ? 2 : 1);
+      remote               = saturating_add(key.bytes(rows), saturating_mul(slices - 1, alignment));
+    }
+    auto const descriptor =
+      self && rows != 0 ? window_allocation_bytes(sizeof(cudf::size_type)) : 0;
+    return saturating_add(remote, descriptor);
+  }
+
+  [[nodiscard]] std::size_t chunk(std::size_t rows) const
+  {
+    // The self descriptor is built from a device scalar with separate data and validity.
+    auto const scalar = self && rows != 0 ? 2 * window_allocation_bytes(1) : 0;
+    return memory::saturating_add(cuts, memory::saturating_add(payloads(rows), scalar));
+  }
+};
+
+range_route_workspace describe_range_route(window_workspace_column key,
+                                           window_range_fragment const& source,
+                                           std::span<window_range_fragment const> owners,
+                                           window_endpoint_side side)
+{
+  auto const self =
+    std::ranges::find(owners, source.batch, &window_range_fragment::batch) != owners.end();
+  auto const has_null_edge = std::ranges::any_of(owners, [&](auto const& owner) {
+    return (side == window_endpoint_side::prefix ? owner.first_order : owner.last_order).is_null();
+  });
+  return {key,
+          window_workspace_column{key.type, has_null_edge}.bytes(owners.size()),
+          window_allocation_bytes(memory::saturating_mul(owners.size(), sizeof(cudf::size_type))),
+          owners.size() - self,
+          self};
+}
+
+std::size_t estimate_range_route(window_workspace_column key,
+                                 std::span<window_range_fragment const> fragments,
+                                 std::span<range_route_owners const> candidates,
+                                 window_endpoint_side side)
+{
+  using memory::saturating_add;
+  std::size_t peak        = 0;
+  std::size_t published   = 0;
+  std::size_t last_bounds = 0;
+  for (std::size_t i = 0; i < fragments.size(); ++i) {
+    if (candidates[i].empty()) { continue; }
+    auto const& source = fragments[i];
+    auto const work    = describe_range_route(key, source, candidates[i], side);
+    auto const rows    = source.end - source.begin;
+    // The old bounds live until the new upload succeeds. The cuts also remain live
+    // while the request columns for this fragment are built.
+    auto const overlap = std::max(last_bounds, work.chunk(rows));
+    peak        = std::max(peak, saturating_add(published, saturating_add(work.bounds, overlap)));
+    last_bounds = work.bounds;
+    published   = saturating_add(published, work.payloads(rows));
+  }
+  return peak;
 }
 
 }  // namespace
@@ -391,6 +468,20 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::get_next_task_in
     if (!batch) { throw internal_exception("Missing window endpoint batch at slot {}", position); }
     batches.push_back(std::move(batch));
   }
+  std::vector<range_route_owners> route_candidates;
+  std::span<window_range_fragment const> source_fragments;
+  if (_mode == phase::route && finite && !local_range) {
+    auto const& spans = fragments->batches[b];
+    source_fragments  = std::span{fragments->fragments}.subspan(
+      spans.fragment_begin, spans.fragment_end - spans.fragment_begin);
+    route_candidates.reserve(source_fragments.size());
+    for (auto const& fragment : source_fragments) {
+      auto const candidates =
+        prune_window_range_owners(*fragments, fragment, *_fragment_spec, *finite, _frame.side);
+      _owner_bound_comparisons.fetch_add(candidates.host_comparisons, std::memory_order_relaxed);
+      route_candidates.push_back(candidates.owners);
+    }
+  }
   std::optional<std::size_t> workspace;
   if (local_range) {
     workspace = 0;
@@ -434,15 +525,41 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::get_next_task_in
                                memory::saturating_add(16, memory::saturating_mul(state_bytes, 2))));
       workspace = memory::saturating_add(scan, max_request_workspace);
     }
+  } else if (_ghost_plans.empty() && finite) {
+    workspace = 0;
+    if (!source_fragments.empty()) {
+      auto const layout = describe_window_workspace(_plan, types, *batches.front(), ranges[b].rows);
+      auto const key    = layout.columns[_plan.order.columns.front()];
+      auto const routing =
+        estimate_range_route(key, source_fragments, route_candidates, _frame.side);
+      // The raw temporal carrier check runs before routing. SQL's normalized temporal
+      // keys already encode the mathematical order and skip this validation.
+      auto const validation =
+        cudf::is_timestamp(key.type) && !finite->normalized_temporal
+          ? memory::saturating_add(
+              4096, window_allocation_bytes(memory::saturating_mul(ranges[b].rows / 128 + 1, 32)))
+          : 0;
+      workspace = memory::saturating_add(layout.restoration_bytes, std::max(validation, routing));
+      auto const& spans = fragments->batches[b];
+      SIRIUS_LOG_TRACE(
+        "Window RANGE route admission source {} rows {} crossing {} restored {} routing {} "
+        "workspace {}",
+        b,
+        ranges[b].rows,
+        ranges[b].rows - (spans.contained_end - spans.contained_begin),
+        layout.restoration_bytes,
+        routing,
+        *workspace);
+    }
   } else if (_ghost_plans.empty()) {
-    // Key restoration and the descriptor table are live before the lookup begins.
+    // The ordinal router keeps its existing workspace allowance.
     auto const bounds_bytes = memory::saturating_mul(
-      ranges.size(), finite ? 32 : 32 * (_plan.group_columns.size() + _plan.order.columns.size()));
-    workspace = memory::saturating_add(route_workspace_bytes(ranges[b], finite != nullptr),
+      ranges.size(), 32 * (_plan.group_columns.size() + _plan.order.columns.size()));
+    workspace = memory::saturating_add(ordinal_route_workspace_bytes(ranges[b]),
                                        memory::saturating_add(ranges[b].bytes, bounds_bytes));
   }
-  auto input =
-    std::make_unique<endpoint_input>(std::move(batches), b, std::move(positions), workspace);
+  auto input = std::make_unique<endpoint_input>(
+    std::move(batches), b, std::move(positions), workspace, std::move(route_candidates));
   auto const primary = input->get_data_batches().front()->to_read_only();
   auto const* space  = primary.get_memory_space();
   if (space && space->get_tier() == cucascade::memory::Tier::GPU) {
@@ -463,6 +580,10 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
   std::vector<output_type::destination> destinations{{b, 0}};
   if (ranges.size() == 1 &&
       std::holds_alternative<framed_window_plan::range_endpoint>(_frame.finite)) {
+    return std::make_unique<output_type>(std::move(output), std::move(destinations));
+  }
+  if (_mode == phase::route && _fragment_spec && input.route_candidates.empty() &&
+      _ghost_plans.empty()) {
     return std::make_unique<output_type>(std::move(output), std::move(destinations));
   }
   std::size_t first_request = 1;
@@ -539,12 +660,16 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
     }
     std::optional<window_ordered_range_route> ordered;
     window_range_fragment const* source_fragment = nullptr;
-    auto& batch_rows                             = input.batch_rows->front();
-    if (batch_rows == 0) {
-      auto const workspace = route_workspace_bytes(ranges[b], finite != nullptr);
-      batch_rows           = window_range_batch_rows(
+    bool const legacy_budget                     = offset || !_ghost_plans.empty();
+    auto& legacy_rows                            = input.batch_rows->front();
+    if (legacy_budget && legacy_rows == 0) {
+      auto const workspace =
+        offset ? ordinal_route_workspace_bytes(ranges[b])
+               : memory::saturating_mul(ranges[b].rows, 3 * cudf::size_of(order.type()) + 32);
+      legacy_rows = window_range_batch_rows(
         input.available_workspace(space, stream), workspace, active.num_rows());
     }
+    auto const first_fragment = finite ? fragment_index->batches[b].fragment_begin : 0;
     for (cudf::size_type start = 0; start < active.num_rows();) {
       if (start == local_begin && local_begin != local_end) {
         start = local_end;
@@ -552,17 +677,43 @@ std::unique_ptr<operator_data> sirius_physical_window_endpoint::execute(
       }
       nvtx_scoped_range route_batch{"window_endpoint_route_batch"};
       auto limit = active.num_rows();
+      auto batch_rows = legacy_rows;
       if (finite) {
         auto const* fragment = window_fragment_at(*fragment_index, b, start);
         if (!fragment) { throw internal_exception("Window route row outside crossing spans"); }
         limit = fragment->end;
+        auto const ordinal =
+          static_cast<std::size_t>(fragment - (fragment_index->fragments.data() + first_fragment));
+        auto const& candidates = input.route_candidates[ordinal];
+        if (candidates.empty()) {
+          start = limit;
+          continue;
+        }
         if (source_fragment != fragment) {
           source_fragment = fragment;
-          ordered         = make_window_ordered_range_route(
-            *fragment_index, *fragment, spec, *finite, _frame.side, stream, mr);
+          ordered = make_window_ordered_range_route(candidates, *finite, _frame.side, stream, mr);
           _owner_bounds_uploaded.fetch_add(ordered->owners.size(), std::memory_order_relaxed);
-          _owner_bound_comparisons.fetch_add(ordered->host_comparisons, std::memory_order_relaxed);
+          if (!legacy_budget) {
+            auto& fragment_rows = input.batch_rows->at(ordinal);
+            if (fragment_rows == 0) {
+              auto const work = describe_range_route(
+                {order.type(), order.nullable()}, *fragment, candidates, _frame.side);
+              auto const available = input.available_workspace(space, stream);
+              fragment_rows        = fit_window_lookup_chunk(
+                available, limit - start, [&](std::size_t rows) { return work.chunk(rows); });
+              SIRIUS_LOG_TRACE(
+                "Window RANGE route source {} fragment {} rows {} candidate edges {} chunk rows {} "
+                "arena available {}",
+                b,
+                ordinal,
+                limit - start,
+                candidates.size(),
+                fragment_rows,
+                available);
+            }
+          }
         }
+        if (!legacy_budget) { batch_rows = input.batch_rows->at(ordinal); }
       }
       auto const end = start + std::min(batch_rows, limit - start);
       std::vector<window_owner_requests> outgoing;

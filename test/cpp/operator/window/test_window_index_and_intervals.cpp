@@ -554,8 +554,8 @@ TEST_CASE("A straddling RANGE group routes a same-batch interval and remote keys
   auto const index     = index_window_fragments(ranges, spec);
   auto const* fragment = window_fragment_at(index, 1, 0);
   REQUIRE(fragment);
-  auto const route =
-    make_window_ordered_range_route(index, *fragment, spec, endpoint, side, stream, mr);
+  auto const candidates = prune_window_range_owners(index, *fragment, spec, endpoint, side);
+  auto const route = make_window_ordered_range_route(candidates.owners, endpoint, side, stream, mr);
   REQUIRE(route.bounds->size() == 2);
   auto const orders   = make_nullable_i32({10, 20, 30, 40}, stream, mr);
   auto const outgoing = slice_window_range_requests(orders->view(),
@@ -840,7 +840,8 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
     }
     stream.sync();
     for (int i = 0; i <= 3; ++i) {
-      std::size_t const route_budget = i == 3 && !small_groups ? 2 * 1024 * 1024 : 0;
+      // The constrained run is smaller than a dense remote payload for any batch count.
+      std::size_t const route_budget = i == 3 && !small_groups ? 128 * 1024 : 0;
       auto const index               = std::make_shared<window_range_index>();
       sirius_physical_window_index index_op(types, rows, {groups, order}, {}, index, plan);
       stage route(types, rows, plan, index, *displaced, stage::phase::route);
@@ -997,10 +998,11 @@ TEST_CASE("Ordered RANGE cuts match the predecessor and successor oracle",
   for (std::size_t source = 0; source < ranges.size(); ++source) {
     auto const* fragment = window_fragment_at(index, source, 0);
     REQUIRE(fragment);
+    auto const candidates = prune_window_range_owners(index, *fragment, spec, endpoint, side);
     auto const route =
-      make_window_ordered_range_route(index, *fragment, spec, endpoint, side, stream, mr);
+      make_window_ordered_range_route(candidates.owners, endpoint, side, stream, mr);
     uploaded += route.owners.size();
-    comparisons += route.host_comparisons;
+    comparisons += candidates.host_comparisons;
     for (auto start = cuts[source]; start < cuts[source + 1]; start += chunk_rows) {
       auto const end      = std::min(start + chunk_rows, cuts[source + 1]);
       auto const chunk    = cudf::slice(sorted->view(), {start, end}, stream).front();
@@ -1973,7 +1975,33 @@ TEST_CASE("A hot displaced endpoint streams spillable chunks and replays split r
     };
     std::size_t b = 0;
     while (auto input = route.get_next_task_input_data()) {
-      execute(route, *input, b++ % 2 == 0 ? gpu0 : gpu1, true);
+      auto& space = b % 2 == 0 ? gpu0 : gpu1;
+      if (!ordinal && !split && b == 1) {
+        // For this source every row is remote. Enforce the admission estimate after
+        // materialization, as the route must hold the entire published key column.
+        rmm::cuda_set_device_raii device(rmm::cuda_device_id{space.get_device_id()});
+        auto stream = space.acquire_stream();
+        input->prepare_for_processing(&space, stream);
+        auto& workspace = dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*input);
+        REQUIRE(workspace.estimated_workspace_bytes());
+        auto const bytes = *workspace.estimated_workspace_bytes();
+        CHECK(bytes < 2 * rows * sizeof(std::int32_t));
+        auto* allocator = space.get_memory_resource_of<tier::GPU>();
+        auto arena      = space.make_reservation(bytes);
+        REQUIRE(arena);
+        auto attachment = allocator->override_reservation(
+          stream,
+          std::move(arena),
+          std::make_unique<cucascade::memory::fail_reservation_limit_policy>());
+        workspace.set_workspace_reservation(bytes);
+        auto const output = route.execute(*input, stream);
+        route.sink(*output, stream);
+        CHECK(allocator->get_allocated_bytes(stream) >= rows * sizeof(std::int32_t));
+        CHECK(allocator->get_peak_allocated_bytes(stream) <= bytes);
+      } else {
+        execute(route, *input, space, true);
+      }
+      ++b;
     }
     REQUIRE(b == n_ranges);
     auto const hot_positions     = requests.get_positions(0);

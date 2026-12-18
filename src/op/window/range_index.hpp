@@ -171,22 +171,24 @@ struct window_ordered_range_route {
   std::span<window_range_fragment const> owners;
   std::unique_ptr<cudf::column> bounds;
   framed_window_plan::range_endpoint endpoint;
+};
+
+struct window_range_route_candidates {
+  std::span<window_range_fragment const> owners;
   std::size_t host_comparisons;
 };
 
 /// Search the first and last cuts of a source against its group, returning the
 /// inclusive candidate interval as a span and the number of host comparisons.
-[[nodiscard]] std::pair<std::span<window_range_fragment const>, std::size_t>
-prune_window_range_owners(window_fragment_index const& index,
-                          window_range_fragment const& source,
-                          window_key_spec const& spec,
-                          framed_window_plan::range_endpoint const& endpoint,
-                          window_endpoint_side side);
-
-[[nodiscard]] window_ordered_range_route make_window_ordered_range_route(
+[[nodiscard]] window_range_route_candidates prune_window_range_owners(
   window_fragment_index const& index,
   window_range_fragment const& source,
   window_key_spec const& spec,
+  framed_window_plan::range_endpoint const& endpoint,
+  window_endpoint_side side);
+
+[[nodiscard]] window_ordered_range_route make_window_ordered_range_route(
+  std::span<window_range_fragment const> owners,
   framed_window_plan::range_endpoint const& endpoint,
   window_endpoint_side side,
   ::cuda::stream_ref stream,

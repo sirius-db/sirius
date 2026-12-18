@@ -447,7 +447,7 @@ cudf::size_type dense_window_range_request_rows(window_range_request_domain cons
   return count;
 }
 
-std::pair<std::span<window_range_fragment const>, std::size_t> prune_window_range_owners(
+window_range_route_candidates prune_window_range_owners(
   window_fragment_index const& index,
   window_range_fragment const& source,
   window_key_spec const& spec,
@@ -486,23 +486,19 @@ std::pair<std::span<window_range_fragment const>, std::size_t> prune_window_rang
 }
 
 window_ordered_range_route make_window_ordered_range_route(
-  window_fragment_index const& index,
-  window_range_fragment const& source,
-  window_key_spec const& spec,
+  std::span<window_range_fragment const> owners,
   framed_window_plan::range_endpoint const& endpoint,
   window_endpoint_side side,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  auto const [owners, host_comparisons] =
-    prune_window_range_owners(index, source, spec, endpoint, side);
-  if (owners.empty()) { return {owners, nullptr, endpoint, host_comparisons}; }
+  if (owners.empty()) { return {owners, nullptr, endpoint}; }
   std::vector<window_key_value const*> edges;
   edges.reserve(owners.size());
   for (auto const& owner : owners) {
     edges.push_back(side == window_endpoint_side::prefix ? &owner.first_order : &owner.last_order);
   }
-  return {owners, make_window_key_column(edges, stream, mr), endpoint, host_comparisons};
+  return {owners, make_window_key_column(edges, stream, mr), endpoint};
 }
 
 std::vector<window_owner_requests> slice_window_range_requests(

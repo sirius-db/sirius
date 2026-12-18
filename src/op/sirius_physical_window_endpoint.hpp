@@ -80,7 +80,7 @@ class sirius_physical_window_endpoint final : public sirius_physical_operator {
     std::size_t peak_chunk_bytes;
     std::size_t payloads;
     std::size_t remote_payloads;
-    // Route work counts attempts, including retries. Search work is per workspace chunk.
+    // Host comparisons are counted at admission. Uploads and device searches include retries.
     std::size_t owner_bounds_uploaded;
     std::size_t owner_bound_comparisons;
     std::size_t owner_bound_searches;
