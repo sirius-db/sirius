@@ -1571,6 +1571,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
           "[.][paimon_signed_sql]")
 {
   sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::scoped_temp_directory temp;
   sirius::test::GpuExecutionFixture fixture;
   REQUIRE(fixture.db);
   auto& con = *fixture.con;
@@ -1587,6 +1588,14 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   REQUIRE_FALSE(provider->HasError());
   REQUIRE(provider->RowCount() == 1);
   REQUIRE(provider->Collection().GetValue(0, 0).ToString() == "community");
+  // Equal physical types make a predicate on the wrong field silently discard real rows.
+  auto warehouse = std::filesystem::path(temp.directory) / "warehouse";
+  fixture.run_ok("ATTACH " + duckdb::Value(warehouse.string()).ToSQLString() +
+                 " AS pm (TYPE paimon)");
+  fixture.run_ok("CREATE SCHEMA pm.d");
+  fixture.run_ok("CREATE TABLE pm.d.same_types (id BIGINT, amount BIGINT)");
+  fixture.run_ok("INSERT INTO pm.d.same_types VALUES (1,10),(2,20),(8,2)");
+  fixture.run_ok("DETACH pm");
   fixture.run_ok("SET gpu_execution=true");
   fixture.run_ok("SET enable_duckdb_fallback=true");
   auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -1601,24 +1610,49 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   };
   // Reusing either snapshot or swapping the scans changes this result.
   auto join = "SELECT x.id*10+y.id AS id FROM (" + scan(1) + ") x CROSS JOIN (" + scan(2) + ") y";
-  auto rows = [&](std::string const& sql, std::vector<std::vector<std::string>> const& expected) {
+  auto rows = [&](std::string const& sql,
+                  std::vector<std::vector<std::string>> const& expected,
+                  std::string const& name = "id") {
     CAPTURE(sql);
     auto result = con.Query(sql);
     INFO((result->HasError() ? result->GetError() : ""));
     REQUIRE_FALSE(result->HasError());
     REQUIRE(result->ColumnCount() == 1);
+    CHECK(result->GetNames().at(0).GetIdentifierName() == name);
     REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
     CHECK(fixture.collect_rows(*result) == expected);
   };
   rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
          ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
-       {{"1"}, {"1"}});
+       {{"1"}, {"1"}},
+       "x");
+  auto same = " FROM paimon_scan(" +
+              duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
+              ", snapshot_from_id=1) AS t(amount,id)";
+  rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
+  rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
+  {
+    auto sql = "SELECT *" + same + " ORDER BY amount";
+    CAPTURE(sql);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 2);
+    CHECK(result->GetNames().at(0).GetIdentifierName() == "amount");
+    CHECK(result->GetNames().at(1).GetIdentifierName() == "id");
+    CHECK(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(result->GetTypes().at(1) == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result) ==
+          std::vector<std::vector<std::string>>{{"1", "10"}, {"2", "20"}, {"8", "2"}});
+  }
   rows(scan(1), {{"1"}, {"1"}});
   rows(scan(2), {{"1"}, {"1"}, {"3"}});
   std::vector<std::vector<std::string>> const expected{
     {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
   {
     sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+    CHECK(fixture.query_error("SELECT amount" + same + " WHERE id = 10")
+            .find("Cannot verify Paimon fields before filter pushdown") != std::string::npos);
     fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
     fixture.run_ok("SET enable_duckdb_fallback=false");
     CHECK(fixture.query_error("EXECUTE removed_scan")
@@ -1657,6 +1691,10 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
       throw std::logic_error("a substituted callback must never run");
     };
     CHECK_FALSE(verified->capture(get->function, get->bind_data.get(), *con.context));
+    sirius::planner::paimon_sql_request unverified;
+    CHECK_THROWS_WITH(
+      unverified.capture(*plan, *con.context, verified),
+      Catch::Matchers::ContainsSubstring("Cannot verify Paimon fields before filter pushdown"));
   }
   auto const prior = context->get_transparent_execution_stats();
   auto denied      = con.Query(join);
@@ -1688,7 +1726,8 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(missing->RowCount() == 0);
   rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
          ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
-       {{"1"}, {"1"}});
+       {{"1"}, {"1"}},
+       "x");
   rows(scan(1), {{"1"}, {"1"}});
   fixture.run_ok("SET enable_duckdb_fallback=false");
   fixture.run_ok("SET gpu_execution=false");

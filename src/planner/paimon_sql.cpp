@@ -14,10 +14,7 @@
 namespace sirius::planner {
 namespace {
 struct unsupported_field {};
-struct field {
-  int32_t id;
-  std::string name;
-};
+using field = paimon_sql_request::field;
 [[noreturn]] void mismatch()
 {
   throw duckdb::InvalidInputException("Paimon read does not match the bound scan");
@@ -28,23 +25,22 @@ struct field {
 std::string_view text(duckdb_yyjson::yyjson_val* value)
 {
   using namespace duckdb_yyjson;
-  if (!yyjson_is_str(value)) unsupported();
+  if (!yyjson_is_str(value)) mismatch();
   return {yyjson_get_str(value), yyjson_get_len(value)};
 }
 
-std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::string& json)
+std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json)
 {
   using namespace duckdb_yyjson;
   // The provider bounded the combined metadata before copying. Bound the parser too.
-  if (scan.names.empty() || scan.names.size() > 64 ||
-      scan.names.size() != scan.returned_types.size() || scan.GetColumnIds().empty() ||
-      scan.GetColumnIds().size() > scan.names.size())
-    unsupported();
+  if (scan.names.empty() || scan.names.size() != scan.returned_types.size()) mismatch();
+  if (scan.names.size() > 64)
+    throw duckdb::InvalidInputException("Paimon field verification supports at most 64 columns");
   auto bytes = yyjson_read_max_memory_usage(json.size(), 0);
-  if (!bytes) unsupported();
+  if (!bytes) mismatch();
   auto storage = std::make_unique<char[]>(bytes);
   yyjson_alc pool{};
-  if (!yyjson_alc_pool_init(&pool, storage.get(), bytes)) unsupported();
+  if (!yyjson_alc_pool_init(&pool, storage.get(), bytes)) mismatch();
   std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
     yyjson_read_opts(json.data(), json.size(), 0, &pool, nullptr), yyjson_doc_free);
   if (!doc) mismatch();
@@ -53,24 +49,49 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::string& json)
   if (yyjson_arr_size(fields) != scan.names.size()) mismatch();
   std::vector<field> all;
   for (size_t i = 0; i < scan.names.size(); ++i) {
-    auto field = yyjson_arr_get(fields, i);
-    auto id    = yyjson_obj_get(field, "id");
+    auto column = yyjson_arr_get(fields, i);
+    auto id     = yyjson_obj_get(column, "id");
     if (!yyjson_is_int(id) || yyjson_get_uint(id) > INT32_MAX) mismatch();
     auto number = static_cast<int32_t>(yyjson_get_uint(id));
-    auto name   = text(yyjson_obj_get(field, "name"));
+    auto name   = text(yyjson_obj_get(column, "name"));
+    if (name.empty() || name.find('\0') != std::string_view::npos) mismatch();
     if (std::any_of(
           all.begin(), all.end(), [&](auto const& f) { return f.id == number || f.name == name; }))
       mismatch();
-    // The binder may replace display names with SQL aliases. Storage IDs and
-    // names come only from the authenticated schema, in physical column order.
-    auto type     = text(yyjson_obj_get(field, "type"));
-    bool nullable = !type.ends_with(" NOT NULL");
-    if (!nullable) type.remove_suffix(9);
-    if (type != "BIGINT" && type != "DECIMAL(12, 2)") unsupported();
-    auto expected = type == "BIGINT" ? duckdb::LogicalType(duckdb::LogicalType::BIGINT)
-                                     : duckdb::LogicalType::DECIMAL(12, 2);
+    auto value = yyjson_obj_get(column, "type");
+    auto type  = yyjson_is_str(value) ? text(value) : std::string_view{};
+    if (type.ends_with(" NOT NULL")) type.remove_suffix(9);
+    auto kind = field::kind::unsupported;
+    if (type == "BIGINT") kind = field::kind::bigint;
+    if (type == "DECIMAL(12, 2)") kind = field::kind::decimal;
+    if ((kind == field::kind::bigint && scan.returned_types[i] != duckdb::LogicalType::BIGINT) ||
+        (kind == field::kind::decimal &&
+         scan.returned_types[i] != duckdb::LogicalType::DECIMAL(12, 2)))
+      mismatch();
+    all.push_back({number, std::string(name), kind});
+  }
+  // Binding has already resolved SQL aliases to ordinals. The signed provider
+  // builds its pruning predicates from LogicalGet::GetColumnName, including
+  // when aliases exchange two same-typed fields. Keep the SQL result names
+  // on the bound statement and give this scan its physical names for pushdown.
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (scan.names[i].GetIdentifierName() != all[i].name)
+      scan.names[i] = duckdb::Identifier(all[i].name);
+  }
+  return all;
+}
+
+std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> const& all)
+{
+  if (scan.names.size() != all.size() || scan.returned_types.size() != all.size()) mismatch();
+  if (scan.GetColumnIds().empty() || scan.GetColumnIds().size() > all.size()) unsupported();
+  for (size_t i = 0; i < all.size(); ++i) {
+    auto const& f = all[i];
+    if (scan.names[i].GetIdentifierName() != f.name) mismatch();
+    if (f.type == field::kind::unsupported) unsupported();
+    auto expected = f.type == field::kind::bigint ? duckdb::LogicalType(duckdb::LogicalType::BIGINT)
+                                                  : duckdb::LogicalType::DECIMAL(12, 2);
     if (scan.returned_types[i] != expected) mismatch();
-    all.push_back({number, std::string(name)});
   }
   std::vector<int32_t> result;
   for (auto const& column : scan.GetColumnIds()) {
@@ -86,11 +107,11 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::string& json)
     if (index.GetIndex() >= result.size()) mismatch();
   return result;
 }
-template <class F>
-void each_scan(duckdb::LogicalOperator const& op, F const& visit)
+template <class Op, class F>
+void each_scan(Op& op, F const& visit)
 {
   if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
-    auto const& scan = op.Cast<duckdb::LogicalGet>();
+    auto& scan = op.template Cast<duckdb::LogicalGet>();
     if (scan.function.GetName() == "paimon_scan") visit(scan);
   }
   for (auto const& child : op.children)
@@ -111,22 +132,29 @@ void register_paimon_option(duckdb::DBConfig& config)
     });
 }
 
-void paimon_sql_request::capture(duckdb::LogicalOperator const& plan,
+bool paimon_sql_request::enabled(duckdb::ClientContext& context)
+{
+  duckdb::Value setting;
+  return context.TryGetCurrentSetting("enable_paimon_gpu", setting) && !setting.IsNull() &&
+         duckdb::BooleanValue::Get(setting);
+}
+
+void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
                                  duckdb::ClientContext& context,
                                  std::unique_ptr<paimon_metadata_provider const>& provider)
 {
-  duckdb::Value enabled;
-  if (!context.TryGetCurrentSetting("enable_paimon_gpu", enabled) || enabled.IsNull() ||
-      !duckdb::BooleanValue::Get(enabled))
-    return;
+  if (!enabled(context)) return;
   if (!provider)
     provider =
       paimon_metadata_provider::from_loaded(duckdb::DatabaseInstance::GetDatabase(context));
-  each_scan(plan, [&](duckdb::LogicalGet const& scan) {
+  each_scan(plan, [&](duckdb::LogicalGet& scan) {
     auto read =
       provider ? provider->capture(scan.function, scan.bind_data.get(), context) : std::nullopt;
+    if (!read && scan.function.pushdown_complex_filter)
+      throw duckdb::InvalidInputException("Cannot verify Paimon fields before filter pushdown");
+    auto schema = read ? bind_schema(scan, read->schema_json) : std::vector<field>{};
     auto reason = read ? "no optimized binding" : "unverified provider or binding";
-    inputs.push_back({scan.table_index.index, std::move(read), {}, reason});
+    inputs.push_back({scan.table_index.index, std::move(read), std::move(schema), {}, reason});
   });
 }
 
@@ -150,7 +178,7 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator const& plan,
     auto current = provider->capture(scan.function, scan.bind_data.get(), context);
     if (!current || current != found->binding || !found->field_ids.empty()) mismatch();
     try {
-      found->field_ids = project(scan, current->schema_json);
+      found->field_ids = project(scan, found->schema);
       // There is no authoritative independent-append verdict yet. Do not open a
       // filesystem, plan a split, call the decoder or copy the original get.
       found->refusal = current->snapshot_id ? "missing split eligibility" : "empty at bind";

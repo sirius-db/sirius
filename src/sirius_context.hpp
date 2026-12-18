@@ -198,7 +198,7 @@ class SiriusConnectionState : public ClientContextState {
   [[nodiscard]] uint64_t planning_generation() const noexcept { return planning_generation_; }
 
   // Physical discovery can fail before reaching a scan seen by the optimizer.
-  void capture_bound_paimon(LogicalOperator const& plan, ClientContext& context)
+  void capture_bound_paimon(LogicalOperator& plan, ClientContext& context)
   {
     // ExtractPlan can run multiple optimizer passes without a QueryEnd or
     // CanRequestRebind callback. Each pre-hook owns its own original inputs.
@@ -213,6 +213,10 @@ class SiriusConnectionState : public ClientContextState {
     bound_paimon_->check_optimized(plan, context, paimon_provider_.get());
   }
   [[nodiscard]] bool has_bound_paimon() const noexcept { return bound_paimon_.has_value(); }
+  [[nodiscard]] bool has_paimon_inputs() const noexcept
+  {
+    return bound_paimon_ && !bound_paimon_->inputs.empty();
+  }
   [[nodiscard]] std::string paimon_diagnostic() const
   {
     return bound_paimon_ ? bound_paimon_->diagnostic() : std::string{};

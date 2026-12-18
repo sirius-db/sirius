@@ -15,15 +15,22 @@ void register_paimon_option(duckdb::DBConfig&);
 
 // A request only. No source can be authorized by a setting or table function name.
 struct paimon_sql_request {
+  struct field {
+    int32_t id;
+    std::string name;
+    enum class kind { bigint, decimal, unsupported } type;
+  };
   struct input {
     uint64_t table_index;
     std::optional<paimon_binding> binding;
+    std::vector<field> schema;
     std::vector<int32_t> field_ids;
     char const* refusal;
   };
   std::vector<input> inputs;
 
-  void capture(duckdb::LogicalOperator const&,
+  static bool enabled(duckdb::ClientContext&);
+  void capture(duckdb::LogicalOperator&,
                duckdb::ClientContext&,
                std::unique_ptr<paimon_metadata_provider const>&);
   void check_optimized(duckdb::LogicalOperator const&,

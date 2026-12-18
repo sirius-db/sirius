@@ -16,7 +16,7 @@ These rules apply with or without the Paimon planning SDK.
 The session boolean `enable_paimon_gpu` defaults to false. Setting it to
 true requests a check of the original and optimized bindings. Even a
 verified provider cannot authorize independent reads of the splits.
-Sirius leaves the original plan intact and never opens an SDK reader.
+Sirius keeps the original binding and never opens an SDK reader.
 With fallback disabled the error includes the reason for each captured
 input. A changed binding fails the check even when fallback is enabled.
 
@@ -27,6 +27,18 @@ and callback addresses. It retries an absent provider after a later load.
 Every capture checks the live binding and callbacks before calling
 `get_bind_info`. Keep the loaded image immutable. In-process code that
 can overwrite memory is outside this trust boundary.
+
+With this provider, column aliases can affect storage predicates. A query
+such as `SELECT amount FROM paimon_scan(...) AS t(amount,id) WHERE id = 10`
+can silently lose rows when the physical columns are `(id, amount)` and
+both are BIGINT. With planning requested, Sirius restores physical field
+names on the bound scan by ordinal before predicate pushdown. SQL output
+names and the complete filter remain in place. The check supports at most
+64 fields. An unverifiable provider with a pushdown callback, or a live
+physical scan first observed after optimization, fails closed.
+With the request off or GPU execution disabled, DuckDB uses the provider
+unchanged. Avoid column alias lists on filtered scans in those modes.
+Use physical names in predicates and alias the output in the SELECT list.
 
 For example, a join cannot keep one input on the GPU and silently
 rebind the Paimon side. An incomplete source inventory or another input
@@ -80,6 +92,8 @@ The first filter selects four cases, including session setting validation,
 an eliminated scan, COPY and a COPY inside a CTE. The second selects one
 signed SQL case. It publishes snapshot 2 after binding snapshot 1, checks
 a prepared request after snapshot 1 expires, refuses an unpaired inlined
-CTE, accepts SQL aliases, and runs a join in both snapshot orders. The predicate reads `amount` while only `id` is projected.
+CTE, and runs a join in both snapshot orders. The predicate reads `amount`
+while only `id` is projected. A temporary Paimon table checks swapped
+BIGINT aliases in both predicate directions and the output column names.
 It also checks refusal with fallback disabled and a forced CPU control.
 These tests check planning refusal and CPU results.
