@@ -265,8 +265,11 @@ TEST_CASE("Paimon append measures decode allocations and enforces the output gra
   auto mr = cudf::get_current_device_resource_ref();
   SECTION("insufficient output space cannot borrow workspace")
   {
+    namespace detail = sirius::op::scan::detail;
+    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH);
     group->buffer_limit = 1;
     REQUIRE_THROWS_AS(decode(std::move(group), stream, mr, {}), rmm::out_of_memory);
+    REQUIRE_FALSE(hooks.checkpoint_reached);
     REQUIRE(f.lease.expired());
     return;
   }
