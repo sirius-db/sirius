@@ -31,6 +31,7 @@
 #include <cudf/types.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -101,6 +102,30 @@ struct key_range_selection {
  * @param column_count How many columns the scan takes from the reader
  * (`scan_plan::data_columns`), which `key_range_column::batch_index` counts in
  */
+/// The smallest and largest value a footer records for a chunk.
+struct footer_bounds {
+  std::int64_t low  = 0;
+  std::int64_t high = 0;
+};
+
+/**
+ * @brief The bounds the footer gives chunk @p chunk of @p row_group, an INT32 or INT64 chunk
+ *
+ * `min_value`/`max_value` count only when the footer's `column_orders` gives the leaf TYPE_ORDER:
+ * the format leaves them undefined otherwise. The deprecated `min`/`max`, which writers compared
+ * as signed values, serve then. nullopt when neither pair is usable. The bounds are those of a
+ * signed column; check that the column is one with @ref signed_integer_column.
+ */
+[[nodiscard]] std::optional<footer_bounds> chunk_bounds(
+  cudf::io::parquet::FileMetaData const& metadata,
+  cudf::io::parquet::RowGroup const& row_group,
+  std::size_t chunk);
+
+/// Whether @p metadata's top-level column @p name is a signed INT32 or INT64 leaf (plain integers
+/// or DATE), whose footer bounds order as signed values.
+[[nodiscard]] bool signed_integer_column(cudf::io::parquet::FileMetaData const& metadata,
+                                         std::string const& name);
+
 [[nodiscard]] key_range_selection row_groups_within_key_ranges(
   cudf::io::parquet::FileMetaData const& metadata,
   std::span<cudf::size_type const> row_groups,

@@ -143,12 +143,6 @@ template <typename T>
   return std::nullopt;
 }
 
-/// The smallest and largest value a footer records for a chunk.
-struct footer_bounds {
-  std::int64_t low  = 0;
-  std::int64_t high = 0;
-};
-
 /// The bounds of a signed INT32 or INT64 chunk, or nullopt when the footer has no pair to trust.
 ///
 /// `min_value`/`max_value` are in the order the footer names for the column and mean nothing
@@ -218,6 +212,25 @@ struct footer_verdict {
 }
 
 }  // namespace
+
+std::optional<footer_bounds> chunk_bounds(pq::FileMetaData const& metadata,
+                                          pq::RowGroup const& row_group,
+                                          std::size_t chunk)
+{
+  if (chunk >= row_group.columns.size()) { return std::nullopt; }
+  auto const& meta = row_group.columns[chunk].meta_data;
+  return bounds_of(meta.statistics, meta.type, type_ordered(metadata, chunk));
+}
+
+bool signed_integer_column(pq::FileMetaData const& metadata, std::string const& name)
+{
+  auto const top_level = top_level_fields(metadata);
+  auto const found =
+    std::ranges::find(top_level, name, [&](std::size_t index) -> std::string const& {
+      return metadata.schema[index].name;
+    });
+  return found != top_level.end() && signed_integer_leaf_type(metadata.schema[*found]).has_value();
+}
 
 std::vector<key_range_column> key_range_columns(
   sirius::op::dynamic_filter_snapshot const& filters,

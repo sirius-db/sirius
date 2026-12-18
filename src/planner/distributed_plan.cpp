@@ -27,6 +27,7 @@
 #include "op/distributed/bloom_all_gather_merge.hpp"
 #include "op/distributed/sample_all_gather_boundaries.hpp"
 #include "op/dynamic_filter/bloom_sizing.hpp"
+#include "op/scan/key_range_pruning.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/scan/parquet_schema_mapping.hpp"
 #include "op/scan/scan_plan.hpp"
@@ -154,29 +155,13 @@ std::optional<std::pair<op::scan::sirius_gpu_scan_operator const*, std::size_t>>
 /// statistics for it.
 using key_range = std::pair<std::int64_t, std::int64_t>;
 
-std::optional<std::int64_t> decode_integer(std::optional<std::vector<std::uint8_t>> const& bytes,
-                                           cudf::io::parquet::Type type)
-{
-  if (!bytes) { return std::nullopt; }
-  if (type == cudf::io::parquet::Type::INT64 && bytes->size() == sizeof(std::int64_t)) {
-    std::int64_t value = 0;
-    std::memcpy(&value, bytes->data(), sizeof(value));
-    return value;
-  }
-  if (type == cudf::io::parquet::Type::INT32 && bytes->size() == sizeof(std::int32_t)) {
-    std::int32_t value = 0;
-    std::memcpy(&value, bytes->data(), sizeof(value));
-    return value;
-  }
-  return std::nullopt;
-}
-
 /// The key ranges of @p column over the row groups of @p file that hold a non-NULL value of it,
 /// in file order; nullopt when one of them has no exact min and max.
 std::optional<std::vector<key_range>> row_group_key_ranges(
   cudf::io::parquet::FileMetaData const& file, std::string const& column)
 {
   if (file.row_groups.empty()) { return std::vector<key_range>{}; }
+  if (!op::scan::signed_integer_column(file, column)) { return std::nullopt; }
   auto const leaves = op::scan::detail::leaf_indices_for_column(file, column);
   if (leaves.size() != 1) { return std::nullopt; }
   std::vector<key_range> ranges;
@@ -191,10 +176,9 @@ std::optional<std::vector<key_range>> row_group_key_ranges(
     if (stats.is_min_value_exact == false || stats.is_max_value_exact == false) {
       return std::nullopt;
     }
-    auto const lo = decode_integer(stats.min_value ? stats.min_value : stats.min, meta.type);
-    auto const hi = decode_integer(stats.max_value ? stats.max_value : stats.max, meta.type);
-    if (!lo || !hi || *lo > *hi) { return std::nullopt; }
-    ranges.emplace_back(*lo, *hi);
+    auto const bounds = op::scan::chunk_bounds(file, row_group, leaves[0]);
+    if (!bounds) { return std::nullopt; }
+    ranges.emplace_back(bounds->low, bounds->high);
   }
   return ranges;
 }

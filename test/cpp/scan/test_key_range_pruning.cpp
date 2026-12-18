@@ -532,6 +532,13 @@ TEST_CASE("key range pruning - a file without a column order is read by its depr
   CHECK(inside.compared == 1);
   // The deprecated bounds, 10..30, still prove what they can.
   CHECK(select_by_name(footer, only, {{"k", int32, ints(40, 50)}}).row_groups.empty());
+
+  // The same rule as the distributed planner takes it, chunk by chunk.
+  auto const bounds = scan::chunk_bounds(footer, footer.row_groups.front(), 0);
+  REQUIRE(bounds.has_value());
+  CHECK(bounds->low == 10);
+  CHECK(bounds->high == 30);
+  CHECK(scan::signed_integer_column(footer, "k"));
 }
 
 // cuDF's reader rewrites the schema it parsed for a repeated group that carries no LIST
