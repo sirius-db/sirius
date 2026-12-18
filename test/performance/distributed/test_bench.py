@@ -2,6 +2,7 @@
 """The parts of bench.py that run without Slurm or a GPU: inputs, SQL and the reports."""
 
 import csv
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -101,6 +102,20 @@ class SqlTest(unittest.TestCase):
             views = (out / "run.sql").read_text()
             self.assertIn("SET parquet_footer_statistics = true;", views)
             self.assertIn("read_parquet('/data/scale-30000/lineitem/*.parquet')", views)
+
+    def test_pre_sql_settings_follow_the_setup_sql_and_precede_the_views(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            plan = make_plan(out)
+            plan["pre_sql"] = "SET a = 1; SET b = 'x';"
+            write_queries(out)
+            bench.write_sql(plan, out, ["Q1"], out / "answers")
+            lines = (out / "run.sql").read_text().splitlines()
+            setup = lines.index("SET parquet_footer_statistics = true;")
+            self.assertEqual(
+                lines[setup + 1 : setup + 3], ["SET a = 1;", "SET b = 'x';"]
+            )
+            self.assertTrue(lines[setup + 3].startswith("CREATE OR REPLACE VIEW"))
 
     def test_a_query_without_its_text_stops_before_any_sql(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,21 +265,40 @@ class AnswerCheckTest(unittest.TestCase):
         return bench.check_answers(self.plan, self.out, ["s1"])
 
     def test_answers_without_differences_match(self):
-        line, problems = self.check({"Q1-run1": None, "Q11-run1": None})
+        line, problems, status = self.check({"Q1-run1": None, "Q11-run1": None})
         self.assertEqual(problems, [])
+        self.assertEqual(status, {"Q1": "success", "Q11": "success"})
         self.assertIn("2 of 2 match the expected answers in `/ref/scale-30000`", line)
 
     def test_a_difference_is_a_wrong_answer(self):
-        _, problems = self.check(
+        _, problems, status = self.check(
             {"Q1-run1": None, "Q11-run1": "9365097 rows, expected 9365098"}
         )
+        self.assertEqual(status["Q11"], "validation")
         self.assertEqual(
             problems, ["Q11 run 1: wrong answer: 9365097 rows, expected 9365098"]
         )
 
     def test_an_answer_the_node_did_not_compare_is_a_problem(self):
-        _, problems = self.check({"Q1-run1": None})
+        _, problems, status = self.check({"Q1-run1": None})
         self.assertEqual(problems, ["Q11 run 1: answer not checked"])
+        self.assertEqual(status["Q11"], "error")
+
+    def test_a_missing_expected_answer_is_not_checked_rather_than_wrong(self):
+        _, problems, status = self.check(
+            {"Q1-run1": None, "Q11-run1": "no expected answer q11.parquet"}
+        )
+        self.assertEqual(
+            problems, ["Q11 run 1: answer not checked: no expected answer q11.parquet"]
+        )
+        self.assertEqual(status["Q11"], "error")
+
+    def test_the_worst_run_sets_the_status_of_a_query(self):
+        self.plan["runs"] = 2
+        _, _, status = self.check(
+            {"Q1-run1": None, "Q1-run2": "1 of 4 rows differ", "Q11-run1": None}
+        )
+        self.assertEqual(status, {"Q1": "validation", "Q11": "error"})
 
     def test_a_wrong_answer_fails_the_report(self):
         session = self.out / "full" / "s1"
@@ -291,6 +325,11 @@ class AnswerCheckTest(unittest.TestCase):
         self.assertTrue(summary.startswith("# TPC-H full: FAIL"))
         self.assertIn("1 of 2 match", summary)
         self.assertIn("Q11 run 1: wrong answer", summary)
+        with open(self.out / "validation.csv", newline="") as file:
+            self.assertEqual(
+                list(csv.reader(file)),
+                [["query", "status"], ["Q1", "success"], ["Q11", "validation"]],
+            )
 
 
 @unittest.skipUnless(importlib.util.find_spec("duckdb"), "needs duckdb")
@@ -335,6 +374,64 @@ class CompareAnswersTest(unittest.TestCase):
             self.assertIn("1 of 1 rows differ", found["Q3-run2"])
             self.assertIn("1 of 1 rows differ", found["Q5-run1"])
             self.assertEqual(found["Q7-run1"], "no expected answer q07.parquet")
+
+
+class ReferenceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        (self.out / "queries").mkdir()
+        for n in range(1, 23):
+            (self.out / "queries" / f"q{n}.sql").write_text(f"SELECT {n}")
+        self.plan = make_plan(self.out)
+
+    def manifest(self, sf=30000, folder=None):
+        fingerprint = bench.reference_fingerprint(sf, folder or self.out / "queries")
+        return json.dumps({"fingerprint": fingerprint, "labels": []})
+
+    def test_a_manifest_of_this_scale_and_these_texts_fits(self):
+        self.assertEqual(bench.reference_problems(self.plan, self.manifest()), [])
+
+    def test_a_manifest_of_another_scale_is_refused(self):
+        problems = bench.reference_problems(self.plan, self.manifest(sf=10000))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("it says SF 10000, this run is SF 30000", problems[0])
+
+    def test_a_manifest_of_other_query_texts_is_refused(self):
+        other = self.out / "other"
+        other.mkdir()
+        for n in range(1, 23):
+            (other / f"q{n}.sql").write_text(f"SELECT {n} + 1")
+        problems = bench.reference_problems(self.plan, self.manifest(folder=other))
+        self.assertIn("queries_sha256 differ", problems[0])
+
+    def test_no_manifest_names_the_command_that_writes_it(self):
+        problems = bench.reference_problems(self.plan, None)
+        self.assertIn(
+            "bench.py reference --expected /ref/scale-30000 --sf 30000", problems[0]
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("duckdb"), "needs duckdb")
+    def test_the_reference_command_writes_what_preflight_accepts(self):
+        import duckdb
+
+        ref = self.out / "ref"
+        ref.mkdir()
+        con = duckdb.connect()
+        for n in range(1, 23):
+            con.execute(f"COPY (SELECT {n} AS x) TO '{ref}/q{n:02d}.parquet'")
+        con.execute("INSTALL tpch")
+        con.execute("LOAD tpch")
+        for n, text in con.execute(
+            "SELECT query_nr, query FROM tpch_queries()"
+        ).fetchall():
+            (self.out / "queries" / f"q{n}.sql").write_text(text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.cmd_reference(argparse.Namespace(expected=str(ref), sf=30000))
+        manifest = (ref / "manifest.json").read_text()
+        self.assertEqual(json.loads(manifest)["fingerprint"]["sf"], 30000)
+        self.assertEqual(bench.reference_problems(self.plan, manifest), [])
 
 
 class WorkerLogTest(unittest.TestCase):

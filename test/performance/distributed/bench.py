@@ -14,7 +14,9 @@ run_tpch.sh calls these steps. Standard library only: the head node has no duckd
 
 import argparse
 import csv
+import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -119,6 +121,7 @@ def cmd_plan(args):
         "env": env,
         "statement_timeout": args.statement_timeout,
         "setup_sql": args.setup_sql,
+        "pre_sql": args.pre_sql,
         "queries": [qid for group in sessions for qid in group],
         "sessions": sessions,
         "runs": args.runs,
@@ -158,6 +161,8 @@ def node_facts(plan):
             f"echo DIRTY=$(git -C {c} status --porcelain --untracked-files=no | wc -l) && "
             f"echo HEAD=$(git -C {c} rev-parse HEAD)",
             f"[ -d {o} ] && echo OUT=yes || echo OUT=no",
+            f"[ -f {q(plan['expected'])}/manifest.json ] && "
+            f"echo \"REF_MANIFEST=$(tr -d '\\n' < {q(plan['expected'])}/manifest.json)\"",
             *[
                 f"[ -f {q(plan['expected'])}/q{n:02d}.parquet ] || echo NO_EXPECTED=q{n:02d}.parquet"
                 for n in sorted({int(qid[1:]) for qid in plan["queries"]})
@@ -188,11 +193,15 @@ con.execute("INSTALL tpch")
 con.execute("LOAD tpch")
 for n, text in con.execute("SELECT query_nr, query FROM tpch_queries()").fetchall():
     (Path(sys.argv[1]) / f"q{n}.sql").write_text(text)
+data = sys.argv[2].replace("'", "''")
+print("SUPPLIERS=%d" % con.execute(f"SELECT count(*) FROM read_parquet('{data}/supplier/*.parquet')").fetchone()[0])
 """
 
 
 def fetch_queries(plan):
-    """Writes DuckDB's 22 TPC-H query texts (the standard parameters) to <out>/queries."""
+    """Writes DuckDB's 22 TPC-H query texts (the standard parameters) to <out>/queries, and
+    returns the row count of the dataset's supplier table (10,000 per unit of scale factor).
+    """
     folder = Path(plan["out"]) / "queries"
     folder.mkdir(exist_ok=True)
     env = [
@@ -204,7 +213,7 @@ def fetch_queries(plan):
         [
             *env,
             PIXI_PATH,
-            f"cd {q(plan['checkout'])} && pixi run python -I - {q(str(folder))} << 'PY'",
+            f"cd {q(plan['checkout'])} && pixi run python -I - {q(str(folder))} {q(plan['data'])} << 'PY'",
             DUMP_QUERIES.strip(),
             "PY",
         ]
@@ -216,6 +225,76 @@ def fetch_queries(plan):
             f"could not get the TPC-H queries from DuckDB's tpch extension on {plan['node']}: "
             f"{result.stderr.strip()[-400:]}"
         )
+    found = re.search(r"^SUPPLIERS=(\d+)$", result.stdout, re.M)
+    return int(found.group(1)) if found else None
+
+
+def queries_sha256(folder):
+    """The identity of the 22 query texts in folder (q1.sql to q22.sql), for REF's manifest."""
+    texts = [[n, (Path(folder) / f"q{n}.sql").read_text()] for n in range(1, 23)]
+    return hashlib.sha256(json.dumps(texts).encode()).hexdigest()
+
+
+def reference_fingerprint(sf, folder):
+    return {
+        "format": 1,
+        "benchmark": "tpch",
+        "sf": int(sf),
+        "queries_sha256": queries_sha256(folder),
+    }
+
+
+def reference_problems(plan, manifest_text):
+    """Why REF cannot check this run: its manifest names another scale factor or other query
+    texts, or it has none. The run's texts are in <out>/queries by now."""
+    fix = f"bench.py reference --expected {plan['expected']} --sf {plan['sf']}"
+    if not manifest_text:
+        return [f"{plan['expected']} has no manifest.json: write it once with `{fix}`"]
+    try:
+        stored = json.loads(manifest_text)["fingerprint"]
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"{plan['expected']}/manifest.json is unreadable: {e}"]
+    current = reference_fingerprint(plan["sf"], Path(plan["out"]) / "queries")
+    differ = sorted(
+        k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
+    )
+    if differ:
+        return [
+            f"{plan['expected']} was made for another run: {', '.join(differ)} differ "
+            f"(it says SF {stored.get('sf')}, this run is SF {plan['sf']})"
+        ]
+    return []
+
+
+def cmd_reference(args):
+    """Writes REF's manifest.json. Needs duckdb, for DuckDB's query texts."""
+    import tempfile
+
+    import duckdb
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import expected_answers
+
+    missing = [
+        n
+        for n in range(1, 23)
+        if not (Path(args.expected) / f"q{n:02d}.parquet").is_file()
+    ]
+    if missing:
+        die(f"{args.expected} lacks the expected answers of queries {missing}")
+    con = duckdb.connect()
+    con.execute("INSTALL tpch")
+    con.execute("LOAD tpch")
+    with tempfile.TemporaryDirectory() as folder:
+        for n, text in con.execute(
+            "SELECT query_nr, query FROM tpch_queries()"
+        ).fetchall():
+            (Path(folder) / f"q{n}.sql").write_text(text)
+        fingerprint = reference_fingerprint(args.sf, folder)
+    expected_answers.write_manifest(
+        args.expected, fingerprint, [f"q{n:02d}" for n in range(1, 23)]
+    )
+    say(f"wrote {args.expected}/manifest.json: SF {args.sf}")
 
 
 def slurm_gpus(node):
@@ -264,6 +343,13 @@ def cmd_preflight(args):
         f"{host}: dataset {'incomplete' if empty else 'ok'}, {gpus or '?'} GPU(s), "
         f"build {facts.get('COMMIT', 'absent')}"
     )
+    suppliers = fetch_queries(plan)
+    if suppliers != 10000 * int(plan["sf"]):
+        problems.append(
+            f"{plan['data']}: supplier has {suppliers} rows, SF {plan['sf']} has "
+            f"{10000 * int(plan['sf'])}: DATA is not the dataset of this scale"
+        )
+    problems += reference_problems(plan, facts.get("REF_MANIFEST"))
     if problems:
         plan["preflight"] = "failed"
         save(plan)
@@ -283,7 +369,6 @@ def cmd_preflight(args):
             "dirty_files": facts.get("DIRTY", "?"),
         },
     )
-    fetch_queries(plan)
     save(plan)
     say(f"preflight ok: {gpus} ranks. Next: full --out {plan['out']}")
 
@@ -339,6 +424,10 @@ def write_sql(plan, run_dir, ids, answers):
     lines = [".mode csv", ".timer on"]
     if plan["setup_sql"]:
         lines.append(Path(plan["setup_sql"]).read_text().strip())
+    # The gateway runs a SET on every worker; one it refuses fails the run (the client bails).
+    lines += [
+        f"{s.strip()};" for s in (plan.get("pre_sql") or "").split(";") if s.strip()
+    ]
     data = plan["data"].replace("'", "''")
     lines += [
         f"CREATE OR REPLACE VIEW \"{t}\" AS FROM read_parquet('{data}/{t}/*.parquet');"
@@ -583,6 +672,7 @@ def write_runtimes(plan, out, times):
         "nodes": 1,
         "ranks": plan["ranks"],
         "config": plan["config_label"],
+        "pre_sql": plan.get("pre_sql"),
     }
     (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
@@ -625,9 +715,14 @@ def report(plan):
             f"{ready} of {plan['ranks']} ranks were up and ready in the final status "
             f"of session {', '.join(short)}"
         )
-    answer_line, answer_problems = check_answers(plan, run_dir, parts)
+    answer_line, answer_problems, answer_status = check_answers(plan, run_dir, parts)
     if done:
         problems += answer_problems
+        # The form of performance_test.py's validation.csv, so one reader takes both.
+        with open(out / "validation.csv", "w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["query", "status"])
+            writer.writerows([qid, answer_status[qid]] for qid in plan["queries"])
     write_runtimes(plan, out, times)
 
     state = "in progress" if not done else ("FAIL" if problems else "PASS")
@@ -703,6 +798,9 @@ LIMIT_TIES = {
     "Q18": [("o_totalprice", "DESC"), ("o_orderdate", "ASC")],
 }
 ANSWER_FILE = re.compile(r"Q(\d+)-run(\d+)\.parquet")
+NO_EXPECTED_ANSWER = "no expected answer"
+# The statuses of validation.csv, from best to worst; a query takes its worst run's.
+STATUS_RANK = ("success", "error", "validation")
 
 
 def compare_answers(answers, expected):
@@ -725,13 +823,16 @@ def compare_answers(answers, expected):
         found[f"{qid}-run{int(match.group(2))}"] = (
             expected_answers.compare_parquet(con, path, want, LIMIT_TIES.get(qid))
             if want.is_file()
-            else f"no expected answer {want.name}"
+            else f"{NO_EXPECTED_ANSWER} {want.name}"
         )
     return found
 
 
 def check_answers(plan, run_dir, parts):
-    """(summary line, problems): the compare results that the node wrote for each session."""
+    """(summary line, problems, status of each query) from the compare results that the node
+    wrote for each session. A query's status is that of performance_test.py's validation.csv:
+    success, validation (a run's answer differs) or error (a run's answer was not compared).
+    """
     got, problems = {}, []
     for name in parts:
         path = run_dir / name / "answer-check.json"
@@ -750,17 +851,23 @@ def check_answers(plan, run_dir, parts):
                 f"{name}: the answer check did not finish ({path.name} holds no result)"
             )
     wanted = [(qid, r) for qid in plan["queries"] for r in range(1, plan["runs"] + 1)]
-    matched = 0
+    matched, status = 0, {}
     for qid, run in wanted:
         key = f"{qid}-run{run}"
-        if key not in got:
-            problems.append(f"{qid} run {run}: answer not checked")
+        if key not in got or (got[key] or "").startswith(NO_EXPECTED_ANSWER):
+            problems.append(
+                f"{qid} run {run}: answer not checked{': ' + got[key] if got.get(key) else ''}"
+            )
+            found = "error"
         elif got[key]:
             problems.append(f"{qid} run {run}: wrong answer: {got[key]}")
+            found = "validation"
         else:
             matched += 1
+            found = "success"
+        status[qid] = max(status.get(qid, "success"), found, key=STATUS_RANK.index)
     line = f"Answers: {matched} of {len(wanted)} match the expected answers in `{plan['expected']}`"
-    return line, problems
+    return line, problems, status
 
 
 def fetch_answer_checks(plan, run_dir, answers, parts):
@@ -819,6 +926,12 @@ def main():
     plan.add_argument(
         "--setup-sql", help="statements to run before the views, such as SET lines"
     )
+    plan.add_argument(
+        "--pre-sql",
+        default=os.environ.get("SIRIUS_PRE_SQL"),
+        help="engine settings, statements separated by ';', sent after the setup SQL "
+        "(default: $SIRIUS_PRE_SQL, as performance_test.py takes it)",
+    )
     plan.add_argument("--config", required=True, help="Sirius YAML config")
     plan.add_argument(
         "--spill-dir", help="spill folder; replaces @SPILL@ in the config"
@@ -863,6 +976,14 @@ def main():
     )
     compare.add_argument("--expected", required=True, help="folder of qNN.parquet")
     compare.set_defaults(run=cmd_compare)
+
+    reference = sub.add_parser(
+        "reference",
+        help="write REF's manifest.json: its scale factor and query texts (needs duckdb)",
+    )
+    reference.add_argument("--expected", required=True, help="folder of qNN.parquet")
+    reference.add_argument("--sf", required=True, type=int, help="their scale factor")
+    reference.set_defaults(run=cmd_reference)
 
     for name, function, text in [
         ("preflight", cmd_preflight, "check tools, node, dataset and build"),

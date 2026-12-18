@@ -15,8 +15,8 @@
 # Settings: DATA, REF, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME in settings.sh.
 # Env: CONFIG (Sirius yaml; default per scale), TIMEOUT (statement timeout in s), TIME_LIMIT (Slurm limit of one
 #   session; default 00:30:00 at sf10k, 01:00:00 above), CAND (candidate nodes, comma separated; default: idle nodes
-#   of nvidia-part), CLEAN=0 to keep the spill files.
-# Result: $OUT_ROOT/<run name>/full/summary.md, csv/runtimes.csv and metadata.json. Progress: $OUT_ROOT/progress.txt.
+#   of nvidia-part), CLEAN=0 to keep the spill files, SIRIUS_PRE_SQL (engine settings, as performance_test.py takes it).
+# Result: $OUT_ROOT/<run name>/full/summary.md, csv/runtimes.csv, metadata.json and validation.csv. Progress: $OUT_ROOT/progress.txt.
 export PATH=/cm/local/apps/slurm/current/bin:$PATH SLURM_CONF=${SLURM_CONF:-/cm/shared/apps/slurm/etc/slurm/slurm.conf}
 KIT=${KIT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$KIT/settings.sh"

@@ -36,8 +36,22 @@ does not count. Float and decimal values match within a relative 1e-6: GPU sums 
 expected ones in the last digits. In Q3 and Q18, the rows tied with the last row on the sort keys
 (`revenue, o_orderdate` and `o_totalprice, o_orderdate`) are compared on those keys only, and the
 other rows in full: among rows tied at the `LIMIT` boundary, correct runs return different ones.
-`preflight` stops if `REF` lacks the file of a query of the run. A wrong answer fails the run, and
-`summary.md` names the query and what differs.
+`preflight` stops before any query if `REF` lacks the file of a query of the run, if `REF`'s
+`manifest.json` names another scale factor or other query texts, or if `DATA`'s `supplier` table
+does not have 10,000 rows per unit of the scale factor. A wrong answer fails the run, and
+`summary.md` names the query and what differs. Write the manifest once per `REF` folder, where
+`duckdb` is installed:
+
+```bash
+pixi run python test/performance/distributed/bench.py reference --expected <REF> --sf <SF>
+```
+
+## Engine settings
+
+The YAML config of the scale sets memory, threads and operators. `SIRIUS_PRE_SQL`, statements
+separated by `;` as `../performance_test.py` takes it, is sent through the client after the setup SQL
+and before the views; the gateway runs a `SET` on every worker. A setting the gateway refuses
+(`gpu_execution`, `enable_duckdb_fallback`, `sirius_exchange_*`) fails the run.
 
 ## Set up, once
 
@@ -81,6 +95,7 @@ Under `$OUT_ROOT/<run name>/` (default `~/d-sirius-tpch-runs/<run name>/`):
 | File | Content |
 |---|---|
 | `metadata.json`, `csv/runtimes.csv` | the layout of `../performance_test.py`: engine `d-sirius`, query, iteration from 0, seconds, and a `TOTAL` row per iteration |
+| `validation.csv` | `query,status` as `../performance_test.py` writes it: `success`, `validation` (a run's answer differs) or `error` (an answer was not compared); the worst run of a query sets its status |
 | `full/summary.md` | seconds per query, the total, PASS or FAIL, the checks |
 | `full/s1/` (`s2`, ...) | one folder per session: `job.out`, `session.sh`, the SQL, the client output, `worker-logs/` |
 
