@@ -24,6 +24,7 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -42,6 +43,9 @@ namespace op {
  */
 class gpu_order_impl {
  public:
+  /// The encoded sort is used while its working memory is at most 1/N of the memory space.
+  static constexpr std::size_t kEncodedSortMaxSpaceFraction = 4;
+
   /**
    * @brief Perform local order-by on the input data batch.
    *
