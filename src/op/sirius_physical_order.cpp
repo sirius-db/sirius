@@ -173,6 +173,18 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(input_batches.size());
 
+  if (_coalesce) {
+    // The group was claimed before its task had a GPU: it counts against the one that sorts it.
+    if (auto const claimed = input.original_batch_ids(); !claimed.empty()) {
+      for (auto const& batch : input_batches) {
+        if (auto* space = batch.get_memory_space()) {
+          place_claim(claimed.front(), space->get_device_id());
+          break;
+        }
+      }
+    }
+  }
+
   auto const sort_one = [&](cucascade::read_only_data_batch const& batch,
                             cucascade::memory::memory_space& space) {
     auto sorted_batch = gpu_order_impl::local_order_by(batch,
@@ -376,13 +388,24 @@ std::vector<std::size_t> sirius_physical_order::plan_next_run(
   auto const full = [&](group const& g) {
     return g.bytes >= max_bytes || g.rows >= max_rows || g.string_bytes >= max_string_bytes;
   };
-  // A device with nothing being sorted takes any group, or a run larger than the limit would
-  // never be sorted.
+  // A group counts against the GPU that holds it. One with no batch on a GPU (device -1) gets
+  // its GPU when its task is created, so until that task runs it counts against every GPU, and
+  // it is admitted only beside the GPU that sorts the most. A GPU with nothing being sorted
+  // takes any group, or a run larger than the limit would never be sorted.
   auto const admitted = [&](int device, std::size_t bytes) {
     if (limits.max_concurrent_bytes == 0) { return true; }
-    auto const it = sorting.find(device);
-    if (it == sorting.end() || it->second == 0) { return true; }
-    return bytes <= limits.max_concurrent_bytes - std::min(it->second, limits.max_concurrent_bytes);
+    std::size_t unplaced = 0;
+    std::size_t own      = 0;
+    for (auto const& [gpu, held] : sorting) {
+      if (gpu < 0) {
+        unplaced = memory::saturating_add(unplaced, held);
+      } else if (device < 0 || gpu == device) {
+        own = std::max(own, held);
+      }
+    }
+    auto const busy = memory::saturating_add(unplaced, own);
+    if (busy == 0) { return true; }
+    return bytes <= limits.max_concurrent_bytes - std::min(busy, limits.max_concurrent_bytes);
   };
 
   // One open group per location, in order of first appearance.
@@ -538,6 +561,26 @@ void sirius_physical_order::finish_claim(uint64_t first_batch_id)
     sorting -= std::min(sorting, it->second.bytes);
     _claims.erase(it);
   }
+  schedule_next_task();
+}
+
+void sirius_physical_order::place_claim(uint64_t first_batch_id, int device)
+{
+  {
+    std::lock_guard<std::mutex> lg(lock);
+    auto const it = _claims.find(first_batch_id);
+    if (it == _claims.end() || it->second.device == device) { return; }
+    auto& from = _sorting_bytes[it->second.device];
+    from -= std::min(from, it->second.bytes);
+    _sorting_bytes[device] = memory::saturating_add(_sorting_bytes[device], it->second.bytes);
+    it->second.device      = device;
+  }
+  // A group held back by this one may fit now.
+  schedule_next_task();
+}
+
+void sirius_physical_order::schedule_next_task()
+{
   // No producer task schedules this operator for a group that was held back, or for the
   // producer it stopped: ask for the next task here.
   if (_limits.max_concurrent_bytes == 0 && _limits.max_backlog_bytes == 0) { return; }

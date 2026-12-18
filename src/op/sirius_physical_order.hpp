@@ -233,7 +233,10 @@ class sirius_physical_order : public sirius_physical_operator {
    *
    * A complete group is returned only if its device may sort another run: nothing is being
    * sorted there, or the group fits in what `max_concurrent_bytes` leaves beside @p sorting.
-   * Otherwise the group stays parked and the groups of the other devices are considered.
+   * Otherwise the group stays parked and the groups of the other devices are considered. A
+   * group with no batch on a GPU is given one only when its task is created: what @p sorting
+   * holds under -1 counts against every GPU, and such a group needs room beside the GPU that
+   * sorts the most.
    *
    * When @p producer_finished is true nothing more will arrive: if no group is complete, the
    * remaining batches are grouped in repository order regardless of device, under the same
@@ -259,6 +262,11 @@ class sirius_physical_order : public sirius_physical_operator {
   //! batches is on a GPU.
   [[nodiscard]] static int run_device(const std::vector<parked_batch>& parked,
                                       const std::vector<std::size_t>& members);
+
+  //! Counts the claim of the task whose first input batch had @p first_batch_id against
+  //! @p device, the GPU that sorts it, which need not be where the group was when it was
+  //! claimed. execute() calls it before it sorts; exposed for tests.
+  void place_claim(uint64_t first_batch_id, int device);
 
   //! Bytes per row that are not string characters: the fixed-width columns and the 32-bit offset
   //! of every string column. A physical type narrower than the logical one counts at its own
@@ -290,6 +298,10 @@ class sirius_physical_order : public sirius_physical_operator {
   //! Ends the claim of the task whose first input batch is @p first_batch_id and asks the task
   //! creator for the next task. The caller must not hold `lock`.
   void finish_claim(uint64_t first_batch_id);
+
+  //! With a limit that can hold a group or the producer back, asks the task creator for this
+  //! operator's next task. The caller must not hold `lock`.
+  void schedule_next_task();
 
   [[nodiscard]] bool feeds_sort_key_sample() const noexcept
   {

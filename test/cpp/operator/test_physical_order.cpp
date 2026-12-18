@@ -19,6 +19,8 @@
 #include "utils/log_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
 
+#include <rmm/cuda_stream.hpp>
+
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
@@ -687,6 +689,27 @@ TEST_CASE("sirius_physical_order run planning holds a group back while its GPU s
   CHECK(sirius_physical_order::plan_next_run(tail, limits, false, true, sorting{{1, 150}}).empty());
   CHECK(sirius_physical_order::plan_next_run(tail, limits, false, true, sorting{{0, 150}}) ==
         indices({0, 1, 2}));
+
+  // A group with no batch on a GPU gets its GPU when its task is created: it needs room beside
+  // the GPU that sorts the most.
+  std::vector<parked_batch> spilled{parked(1, 60, 1, -1), parked(2, 60, 1, -1)};
+  CHECK(sirius_physical_order::plan_next_run(spilled, limits, false, false, sorting{}) ==
+        indices({0}));
+  CHECK(sirius_physical_order::plan_next_run(
+          spilled, limits, false, false, sorting{{0, 140}, {1, 20}}) == indices({0}));
+  CHECK(
+    sirius_physical_order::plan_next_run(spilled, limits, false, false, sorting{{0, 20}, {1, 141}})
+      .empty());
+  // Until its task runs, what was claimed there counts against every GPU.
+  CHECK(
+    sirius_physical_order::plan_next_run(spilled, limits, false, false, sorting{{-1, 100}, {0, 41}})
+      .empty());
+  CHECK(sirius_physical_order::plan_next_run(
+          spilled, limits, false, false, sorting{{-1, 100}, {0, 40}}) == indices({0}));
+  CHECK(sirius_physical_order::plan_next_run(batches, limits, false, false, sorting{{-1, 141}})
+          .empty());
+  CHECK(sirius_physical_order::plan_next_run(
+          batches, limits, false, false, sorting{{-1, 100}, {0, 40}, {1, 500}}) == indices({0}));
 }
 
 TEST_CASE("sirius_physical_order run limits from the engine sizes", "[physical_order][coalesce]")
@@ -1103,6 +1126,37 @@ TEST_CASE("sirius_physical_order retries a claimed group as separate runs and re
         std::vector<int64_t>{2, 4, 8});
   CHECK(op.counters().concatenated_bytes == 0);
   REQUIRE(op.get_next_task_input_data());
+}
+
+TEST_CASE("sirius_physical_order counts a spilled group against the GPU that sorts it",
+          "[physical_order][coalesce]")
+{
+  tiered_memory_fixture fixture;
+  REQUIRE(fixture.setup());
+  rmm::cuda_stream stream;  // the GPU -> HOST conversion needs a stream of its own
+
+  // Every batch is a full run, and no run fits beside one that is being sorted.
+  auto limits                 = limits_of(1);
+  limits.max_concurrent_bytes = 1;
+  coalescing_sort sort(limits);
+  auto& op           = sort.op;
+  auto const spilled = fixture.make_host_batch(stream);
+  op.push_data_batch("default", spilled);
+  op.push_data_batch("default", fixture.make_gpu_batch(stream));
+
+  // The spilled batch is claimed where it is: on no GPU.
+  auto first = op.get_next_task_input_data();
+  REQUIRE(first);
+  REQUIRE(coalescing_sort::batches_of(*first).size() == 1);
+  CHECK(coalescing_sort::batches_of(*first)[0].get() == spilled.get());
+  // Its task may be sent to any GPU, so the run that is on a GPU waits for it.
+  CHECK(op.get_next_task_input_data() == nullptr);
+
+  // The task runs on another GPU: this one may sort its own run.
+  op.place_claim(spilled->get_batch_id(), fixture.gpu0->get_device_id() + 1);
+  auto second = op.get_next_task_input_data();
+  REQUIRE(second);
+  CHECK(sort.repo.total_size() == 0);
 }
 
 TEST_CASE("sirius_physical_order reports a backlog of unsorted input", "[physical_order][coalesce]")
