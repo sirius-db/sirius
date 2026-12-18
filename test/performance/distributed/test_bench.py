@@ -3,6 +3,7 @@
 
 import csv
 import contextlib
+import importlib.util
 import io
 import json
 import shlex
@@ -28,6 +29,7 @@ def make_plan(out, queries=("Q1", "Q11"), runs=2, sf="30000"):
         "queries": list(queries),
         "sessions": [list(queries)],
         "runs": runs,
+        "expected": "/ref/scale-30000",
         "ranks": 4,
         "build": {"commit": "abc1234 msg", "head": "abc1234def", "branch": "main"},
         "out": str(out),
@@ -130,6 +132,10 @@ class ReportTest(unittest.TestCase):
         )
         if times is not None:
             (session / "client2.txt").write_text(client_output(times, ready))
+            # Every answer that has a time is right: these tests are about the times.
+            (session / "answer-check.json").write_text(
+                json.dumps({f"{qid}-run{run}": None for qid, run in times})
+            )
         (out / "full" / "rc").write_text(rc + "\n")
         with contextlib.redirect_stdout(io.StringIO()):
             ok = bench.report(plan)
@@ -213,6 +219,97 @@ class SessionScriptTest(unittest.TestCase):
                 ["sh", "-n", "-c", inner], capture_output=True, text=True
             )
             self.assertEqual(check.returncode, 0, check.stderr)
+
+
+class AnswerCheckTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.plan = make_plan(self.out, runs=1)
+        (self.out / "s1").mkdir()
+
+    def check(self, results):
+        (self.out / "s1" / "answer-check.json").write_text(json.dumps(results))
+        return bench.check_answers(self.plan, self.out, ["s1"])
+
+    def test_answers_without_differences_match(self):
+        line, problems = self.check({"Q1-run1": None, "Q11-run1": None})
+        self.assertEqual(problems, [])
+        self.assertIn("2 of 2 match the expected answers in `/ref/scale-30000`", line)
+
+    def test_a_difference_is_a_wrong_answer(self):
+        _, problems = self.check(
+            {"Q1-run1": None, "Q11-run1": "9365097 rows, expected 9365098"}
+        )
+        self.assertEqual(
+            problems, ["Q11 run 1: wrong answer: 9365097 rows, expected 9365098"]
+        )
+
+    def test_an_answer_the_node_did_not_compare_is_a_problem(self):
+        _, problems = self.check({"Q1-run1": None})
+        self.assertEqual(problems, ["Q11 run 1: answer not checked"])
+
+    def test_a_wrong_answer_fails_the_report(self):
+        session = self.out / "full" / "s1"
+        session.mkdir(parents=True)
+        times = {("Q1", 1): 2.0, ("Q11", 1): 3.0}
+        (session / "client2.txt").write_text(client_output(times))
+        (session / "answer-check.json").write_text(
+            json.dumps(
+                {
+                    "Q1-run1": None,
+                    "Q11-run1": "1 of 9 rows differ, the first at sorted row 4",
+                }
+            )
+        )
+        (self.out / "full" / "meta.json").write_text(
+            json.dumps(
+                {"answers": "/a", "parts": ["s1"], "started": "2026-12-19T02:00:00"}
+            )
+        )
+        (self.out / "full" / "rc").write_text("0\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(bench.report(self.plan))
+        summary = (self.out / "full" / "summary.md").read_text()
+        self.assertTrue(summary.startswith("# TPC-H full: FAIL"))
+        self.assertIn("1 of 2 match", summary)
+        self.assertIn("Q11 run 1: wrong answer", summary)
+
+
+@unittest.skipUnless(importlib.util.find_spec("duckdb"), "needs duckdb")
+class CompareAnswersTest(unittest.TestCase):
+    def test_each_run_answer_is_compared_with_its_expected_file(self):
+        import duckdb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            answers, expected = Path(tmp) / "answers", Path(tmp) / "expected"
+            answers.mkdir()
+            expected.mkdir()
+            con = duckdb.connect()
+
+            def write(path, rows):
+                con.execute(
+                    f"COPY (SELECT * FROM (VALUES {rows}) t(l_orderkey, revenue, o_orderdate)) TO '{path}'"
+                )
+
+            # Q3: another order among ties on (revenue, o_orderdate) is a correct answer.
+            write(
+                expected / "q03.parquet",
+                "(15723769511, 503732.3318, DATE '1995-02-25')",
+            )
+            write(
+                answers / "Q3-run1.parquet",
+                "(32903638691, 503732.3318, DATE '1995-02-25')",
+            )
+            # Q5 has no tie rule: a different key is a wrong answer.
+            write(expected / "q05.parquet", "(1, 2.0, DATE '1995-02-25')")
+            write(answers / "Q5-run1.parquet", "(2, 2.0, DATE '1995-02-25')")
+            write(answers / "Q7-run1.parquet", "(1, 2.0, DATE '1995-02-25')")
+            found = bench.compare_answers(answers, expected)
+            self.assertIsNone(found["Q3-run1"])
+            self.assertIn("1 of 1 rows differ", found["Q5-run1"])
+            self.assertEqual(found["Q7-run1"], "no expected answer q07.parquet")
 
 
 class WorkerLogTest(unittest.TestCase):

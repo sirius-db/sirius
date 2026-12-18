@@ -75,7 +75,7 @@ def tpch_ids(text):
 
 
 def cmd_plan(args):
-    for name in ("checkout", "data", "out"):
+    for name in ("checkout", "data", "expected", "out"):
         if not getattr(args, name).startswith("/"):
             die(f"--{name.replace('_', '-')}: give an absolute path")
     config = Path(args.config)
@@ -109,6 +109,7 @@ def cmd_plan(args):
         "commit": args.commit,
         "checkout": args.checkout.rstrip("/"),
         "data": args.data.rstrip("/"),
+        "expected": args.expected.rstrip("/"),
         "sf": str(args.sf),
         "node": args.node,
         "partition": args.partition,
@@ -157,12 +158,21 @@ def node_facts(plan):
             f"echo DIRTY=$(git -C {c} status --porcelain --untracked-files=no | wc -l) && "
             f"echo HEAD=$(git -C {c} rev-parse HEAD)",
             f"[ -d {o} ] && echo OUT=yes || echo OUT=no",
+            *[
+                f"[ -f {q(plan['expected'])}/q{n:02d}.parquet ] || echo NO_EXPECTED=q{n:02d}.parquet"
+                for n in sorted({int(qid[1:]) for qid in plan["queries"]})
+            ],
         ]
     )
     result = node_sh(plan, script)
     facts = dict(
         line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
     )
+    facts["NO_EXPECTED"] = [
+        line.split("=", 1)[1]
+        for line in result.stdout.splitlines()
+        if line.startswith("NO_EXPECTED=")
+    ]
     if result.returncode != 0 or "HOST" not in facts:
         die(f"could not run a check on {plan['node']}: {result.stderr.strip()[-400:]}")
     return facts
@@ -230,6 +240,11 @@ def cmd_preflight(args):
     if empty:
         problems.append(
             f"{host}: no Parquet files in {plan['data']}/<table>/ for {', '.join(empty)}"
+        )
+    if facts["NO_EXPECTED"]:
+        problems.append(
+            f"{host}: no expected answer in {plan['expected']} for "
+            + ", ".join(facts["NO_EXPECTED"])
         )
     if facts.get("OUT") != "yes":
         problems.append(f"{host}: the run folder {plan['out']} is not visible there")
@@ -468,6 +483,7 @@ def cmd_full(args):
         rc = subprocess.call(["bash", str(run_dir / name / "session.sh")])
         if rc:  # do not start the next session on a node where this one failed
             break
+    fetch_answer_checks(plan, run_dir, answers, [name for name, _ in parts])
     (run_dir / "rc").write_text(f"{rc}\n")
     sys.exit(0 if report(plan) else 1)
 
@@ -609,6 +625,9 @@ def report(plan):
             f"{ready} of {plan['ranks']} ranks were up and ready in the final status "
             f"of session {', '.join(short)}"
         )
+    answer_line, answer_problems = check_answers(plan, run_dir, parts)
+    if done:
+        problems += answer_problems
     write_runtimes(plan, out, times)
 
     state = "in progress" if not done else ("FAIL" if problems else "PASS")
@@ -657,7 +676,7 @@ def report(plan):
             + ("; ".join(f"{k} ({v})" for k, v in paths.items()) or "none logged")
         )
     lines.append(
-        f"- Answers: Parquet files under `{meta['answers']}/s*/answers`, not compared here"
+        f"- {answer_line}; the answers are under `{meta['answers']}/s*/answers`"
     )
     if problems:
         lines += ["", "## Problems", *[f"- {p}" for p in problems]]
@@ -673,6 +692,88 @@ def cmd_report(args):
     if not (Path(plan["out"]) / "full" / "meta.json").is_file():
         die("nothing has run yet in this folder")
     report(plan)
+
+
+# ---------------------------------------------------------------------------- answers
+
+# Correct runs can return different rows among those with equal sort keys at the LIMIT boundary of
+# these queries, so their answers are compared on the sort keys only.
+SORT_KEYS_ONLY = {
+    "Q3": ["revenue", "o_orderdate"],
+    "Q18": ["o_totalprice", "o_orderdate"],
+}
+ANSWER_FILE = re.compile(r"Q(\d+)-run(\d+)\.parquet")
+
+
+def compare_answers(answers, expected):
+    """{"Q1-run1": None or what differs} for a run's answers against <expected>/qNN.parquet. It
+    needs duckdb, so it runs on the node with the checkout's Python."""
+    import duckdb
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import stored_reference
+
+    con = duckdb.connect()
+    con.execute("SET enable_progress_bar = false")  # the output is the JSON on stdout
+    found = {}
+    for path in sorted(Path(answers).glob("*.parquet")):
+        match = ANSWER_FILE.fullmatch(path.name)
+        if not match:
+            continue
+        qid = f"Q{int(match.group(1))}"
+        want = Path(expected) / f"q{int(match.group(1)):02d}.parquet"
+        found[f"{qid}-run{int(match.group(2))}"] = (
+            stored_reference.compare_parquet(con, path, want, SORT_KEYS_ONLY.get(qid))
+            if want.is_file()
+            else f"no expected answer {want.name}"
+        )
+    return found
+
+
+def check_answers(plan, run_dir, parts):
+    """(summary line, problems): the compare results that the node wrote for each session."""
+    got = {}
+    for name in parts:
+        path = run_dir / name / "answer-check.json"
+        if path.is_file():
+            got.update(json.loads(path.read_text()))
+    wanted = [(qid, r) for qid in plan["queries"] for r in range(1, plan["runs"] + 1)]
+    problems, matched = [], 0
+    for qid, run in wanted:
+        key = f"{qid}-run{run}"
+        if key not in got:
+            problems.append(f"{qid} run {run}: answer not checked")
+        elif got[key]:
+            problems.append(f"{qid} run {run}: wrong answer: {got[key]}")
+        else:
+            matched += 1
+    line = f"Answers: {matched} of {len(wanted)} match the expected answers in `{plan['expected']}`"
+    return line, problems
+
+
+def fetch_answer_checks(plan, run_dir, answers, parts):
+    """Writes <session>/answer-check.json, comparing each session's answers on the node."""
+    env = [
+        f"export {key}={q(value)}"
+        for key, value in sorted(plan["env"].items())
+        if key.startswith(("PIXI_", "RATTLER_"))
+    ]
+    me = q(str(Path(__file__).resolve()))
+    steps = [
+        f"pixi run python {me} compare --answers {q(str(answers / name / 'answers'))} "
+        f"--expected {q(plan['expected'])} > {q(str(run_dir / name / 'answer-check.json'))}"
+        for name in parts
+    ]
+    script = "\n".join([*env, PIXI_PATH, f"cd {q(plan['checkout'])} || exit 1", *steps])
+    result = node_sh(plan, script, minutes=30)
+    if result.returncode != 0:
+        say(
+            f"the answer check failed on {plan['node']}: {result.stderr.strip()[-400:]}"
+        )
+
+
+def cmd_compare(args):
+    print(json.dumps(compare_answers(args.answers, args.expected), indent=1))
 
 
 # ---------------------------------------------------------------------------- command line
@@ -697,6 +798,11 @@ def main():
     )
     plan.add_argument(
         "--sf", required=True, type=int, help="scale factor of the dataset"
+    )
+    plan.add_argument(
+        "--expected",
+        required=True,
+        help="folder with the expected answers q01.parquet to q22.parquet",
     )
     plan.add_argument(
         "--setup-sql", help="statements to run before the views, such as SET lines"
@@ -735,6 +841,16 @@ def main():
         "--out", required=True, help="new run folder, visible on the node"
     )
     plan.set_defaults(run=cmd_plan)
+
+    compare = sub.add_parser(
+        "compare",
+        help="compare a run's Parquet answers with the expected ones (needs duckdb)",
+    )
+    compare.add_argument(
+        "--answers", required=True, help="folder of Q<n>-run<r>.parquet"
+    )
+    compare.add_argument("--expected", required=True, help="folder of qNN.parquet")
+    compare.set_defaults(run=cmd_compare)
 
     for name, function, text in [
         ("preflight", cmd_preflight, "check tools, node, dataset and build"),

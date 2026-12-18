@@ -6,12 +6,13 @@
 # Run it on the Slurm head node from a copy of test/performance under $HOME: the head node does not mount
 # /scratch (README.md).
 #
-# Usage: DATA=<dataset folder> run_tpch.sh <run name> <scale: sf10k | sf30k | sf100k> [queries] [runs per query]
+# Usage: DATA=<dataset folder> REF=<expected answers> run_tpch.sh <run name> <scale: sf10k | sf30k | sf100k> [queries] [runs per query]
 #   DATA: the TPC-H Parquet dataset of that scale, one subfolder per table, on a file system the node mounts.
+#   REF: the expected answers of that dataset, q01.parquet to q22.parquet; every answer is compared with them.
 #   queries: "all" (default: the 22 queries in the sessions below), or sessions of your own separated by
 #            ";", for example "9" (Q9 alone), "1,6,12" or "1-8;9;10-22".
 #   runs per query: default 2 at sf10k and sf30k, 1 at sf100k.
-# Settings: DATA, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME in settings.sh.
+# Settings: DATA, REF, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME in settings.sh.
 # Env: CONFIG (Sirius yaml; default per scale), TIMEOUT (statement timeout in s), TIME_LIMIT (Slurm limit of one
 #   session; default 00:30:00 at sf10k, 01:00:00 above), CAND (candidate nodes, comma separated; default: idle nodes
 #   of nvidia-part), CLEAN=0 to keep the spill files.
@@ -20,9 +21,10 @@ export PATH=/cm/local/apps/slurm/current/bin:$PATH SLURM_CONF=${SLURM_CONF:-/cm/
 KIT=${KIT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$KIT/settings.sh"
 die() { echo "run_tpch: $*" >&2; exit 2; }
-[ $# -ge 2 ] || { sed -n 2,17p "${BASH_SOURCE[0]}"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,18p "${BASH_SOURCE[0]}"; exit 2; }
 N=$1 SCALE=$2 QUERIES=${3:-all}
 [ -n "$DATA" ] || die "set DATA to the dataset folder of the scale (settings.sh)"
+[ -n "$REF" ] || die "set REF to the folder of the expected answers (settings.sh)"
 [ -n "$CHECKOUT" ] || die "set CHECKOUT (settings.sh)"
 [ -n "$SPILL_ROOT" ] || die "set SPILL_ROOT (settings.sh)"
 case $SCALE in
@@ -99,7 +101,7 @@ log "$N: TPC-H $SCALE, queries $QUERIES, 1 node, $RUNS run(s) per query, limit $
 pick_node || { log "$N NOT STARTED: no healthy idle node: ${NODE:-none} (node check: $H)"; exit 1; }
 log "$N node: $NODE ($(grep "^$NODE " "$H" | grep 'GiB in' | awk '{print $(NF-1)}') GB/s)"
 $B plan --branch "$BRANCH" ${COMMIT:+--commit "$COMMIT"} --checkout "$CHECKOUT" \
-  --data "$DATA" --sf "$SF" --setup-sql "$KIT/setup/footer_statistics.sql" \
+  --data "$DATA" --expected "$REF" --sf "$SF" --setup-sql "$KIT/setup/footer_statistics.sql" \
   --config "$CONFIG" \
   --env SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1 --env UCX_TLS=cuda_copy,cuda_ipc,tcp,self --env 'UCX_MODULES=^ib,rdmacm' \
   --env UCX_NET_DEVICES=bond0 --env UCX_RCACHE_ENABLE=n \

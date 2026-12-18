@@ -6,6 +6,10 @@
 # so DATA must be the dataset of that scale.
 DATA=${DATA:-}
 
+# EDIT: the expected answers of that dataset, q01.parquet to q22.parquet, made with the standard TPC-H
+# parameters. Every answer of the run is compared with them, on the node.
+REF=${REF:-}
+
 # EDIT: your Sirius checkout. On /scratch: the compute nodes build it and run it from there.
 CHECKOUT=${CHECKOUT:-}
 
