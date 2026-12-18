@@ -1146,7 +1146,9 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     }
   } rollback{this};
 
+  // Initialize Quent before topology discovery to capture NVTX events emitted during discovery.
   auto quent_context = sirius::telemetry::make_quent_context(config.get_telemetry_config());
+
   cucascade::memory::topology_discovery discovery;
   if (!discovery.discover(cucascade::memory::NetworkDeviceVerification::EXISTS_ACTIVE_IP,
                           /*with_runtime_attributes=*/true)) {
@@ -1226,10 +1228,12 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // manager so an index build can reserve its GPU footprint through Sirius.
   cuvs_index_cache_ = std::make_unique<sirius::vss::cuvs_index_cache>(*memory_manager_);
 
-  // Declare one telemetry device group per GPU so thread/queue telemetry can
-  // nest under its device instead of piling up flat under the engine.
-  telemetry_context_ = sirius::telemetry::telemetry_context::create(
-    std::move(quent_context), config_.get_telemetry_config(), memory_manager_.get());
+  // Group threads and queues under their worker's GPU in Quent.
+  telemetry_context_ =
+    sirius::telemetry::telemetry_context::create(std::move(quent_context),
+                                                 config_.get_telemetry_config(),
+                                                 memory_manager_.get(),
+                                                 sirius::telemetry::engine_binding_from_env());
 
   {
     auto disk_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);

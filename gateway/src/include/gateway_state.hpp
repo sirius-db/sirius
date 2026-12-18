@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "gateway_telemetry.hpp"
 
 #include <sys/types.h>
 
@@ -191,6 +192,8 @@ struct run_settings {
   uint64_t grace_s = 30;
   /// The setting that carries the query number to each worker; empty sends none.
   std::string number_setting;
+  /// Only Sirius workers accept the telemetry settings.
+  bool sirius_worker = false;
   /// How many times a read that lost a worker runs again.
   uint64_t read_retries = 0;
   /// The statement that cancels the query on a worker, run on the worker's second session, with
@@ -264,6 +267,8 @@ class gateway_state {
     gateway_state& gateway_;
     uint64_t ticket_;
   };
+  /// Start the trace before admission so it includes time spent waiting.
+  query begin_query(duckdb::ClientContext& context, std::string const& sql) const;
   /// Before a statement takes its turn, while the registered workers wait to start: waits until
   /// `sirius_gateway_min_workers` are registered, for at most `sirius_gateway_join_wait` seconds,
   /// or until the client interrupts. Registering takes the turn, so the wait must not hold it.
@@ -361,6 +366,8 @@ class gateway_state {
                   std::string const& init_sql);
   uint64_t waiting();
   std::vector<log_entry> ddl_log();
+  [[nodiscard]] std::vector<std::string> worker_connect_sql(start_options const& options,
+                                                            std::string const& name) const;
   /// The DDL log for a reader that keeps a copy of what it defines.
   struct log_view {
     log_position end;
@@ -454,6 +461,7 @@ class gateway_state {
   void auto_start_locked(duckdb::ClientContext& context);
 
   duckdb::DatabaseInstance& db_;
+  std::shared_ptr<const telemetry_context> telemetry_ = telemetry_context::create();
   /// The calls on the workers' first sessions: the dispatcher's, and the session setup's.
   std::unique_ptr<worker_calls> calls_;
   /// How a query runs on the workers.

@@ -223,7 +223,8 @@ sirius::io::ioctx_resolver make_datasource_resolver(sirius_scan_manager& manager
 sirius::planner::query make_empty_query(sirius::query_id_t query_id = sirius::make_query_id(1))
 {
   auto tctx = sirius::test::make_test_telemetry_context();
-  sirius::telemetry::query_telemetry_info tinfo{quent::now_v7(), tctx->worker_id().raw(), query_id};
+  sirius::telemetry::query_telemetry_info tinfo{
+    quent::worker_query::WorkerQueryId{quent::now_v7()}, tctx->worker_id(), query_id};
   return sirius::planner::query(std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{},
                                 tctx->context(),
                                 query_id,

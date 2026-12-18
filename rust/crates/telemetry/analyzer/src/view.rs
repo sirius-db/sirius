@@ -14,8 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     boilerplate::{
-        DataBatch, DataBatchExt, Engine, Operator, Plan, Port, Query, QueryGroup, Task, TaskExt,
-        Worker,
+        DataBatch, DataBatchExt, Engine, Operator, Plan, Port, Query, Task, TaskExt, Worker,
     },
     model::SiriusModel,
 };
@@ -30,7 +29,6 @@ pub(crate) struct SiriusModelQueryView<'a> {
     resource_types: HashMap<String, &'a ResourceTypeDecl>,
     resource_group_types: HashMap<String, &'a ResourceGroupTypeDecl>,
     engine: &'a Engine,
-    query_group: &'a QueryGroup,
     query: &'a Query,
     workers: HashMap<Uuid, &'a Worker>,
     plans: HashMap<Uuid, &'a Plan>,
@@ -71,6 +69,14 @@ impl<'a> SiriusModelQueryView<'a> {
             .chain(std::iter::once(query_group.id()))
             .chain(std::iter::once(query.id()))
             .chain(workers.keys().copied())
+            .chain(
+                model
+                    .query_attempts
+                    .values()
+                    .filter(|attempt| attempt.query_id() == Some(query_id))
+                    .map(Entity::id),
+            )
+            .chain(model.worker_queries_for(query_id).map(Entity::id))
             .chain(plans.keys().copied())
             .chain(operators.keys().copied())
             .chain(ports.keys().copied())
@@ -141,7 +147,6 @@ impl<'a> SiriusModelQueryView<'a> {
                 .map(|(name, declaration)| (name.clone(), declaration))
                 .collect(),
             engine: &model.engine,
-            query_group,
             query,
             workers,
             plans,
@@ -304,6 +309,16 @@ impl QueryEngineModel for SiriusModelQueryView<'_> {
         self.plans.values().copied()
     }
 
+    fn query_plans(&self, query_id: Uuid) -> AnalyzerResult<impl Iterator<Item = &Plan>> {
+        self.query(query_id)?;
+        Ok(self.plans())
+    }
+
+    fn query_workers(&self, query_id: Uuid) -> AnalyzerResult<impl Iterator<Item = &Worker>> {
+        self.query(query_id)?;
+        Ok(self.workers())
+    }
+
     fn operators(&self) -> impl Iterator<Item = &Operator> {
         self.operators.values().copied()
     }
@@ -321,41 +336,15 @@ impl Model for SiriusModelQueryView<'_> {
     type EntityIdType = EntityRef;
 
     fn try_entity_ref(&self, entity_id: Uuid) -> AnalyzerResult<Self::EntityIdType> {
-        if self.engine.id() == entity_id {
-            Ok(EntityRef::Engine(entity_id))
-        } else if self.workers.contains_key(&entity_id) {
-            Ok(EntityRef::Worker(entity_id))
-        } else if self.query_group.id() == entity_id {
-            Ok(EntityRef::ResourceGroup(entity_id))
-        } else if self.query.id() == entity_id {
-            Ok(EntityRef::Query(entity_id))
-        } else if self.plans.contains_key(&entity_id) {
-            Ok(EntityRef::Plan(entity_id))
-        } else if self.operators.contains_key(&entity_id) {
-            Ok(EntityRef::Operator(entity_id))
-        } else if self.ports.contains_key(&entity_id) {
-            Ok(EntityRef::Port(entity_id))
-        } else if self.resources.contains_key(&entity_id) {
-            Ok(EntityRef::Resource(entity_id))
-        } else if self.resource_groups.contains_key(&entity_id) {
-            Ok(EntityRef::ResourceGroup(entity_id))
-        } else {
-            self.tasks
-                .get(&entity_id)
-                .map(|task| EntityRef::Application {
-                    type_name: task.type_name().to_owned(),
-                    id: entity_id,
-                })
-                .or_else(|| {
-                    self.data_batches
-                        .get(&entity_id)
-                        .map(|data_batch| EntityRef::Application {
-                            type_name: data_batch.type_name().to_owned(),
-                            id: entity_id,
-                        })
-                })
-                .ok_or(AnalyzerError::InvalidId(entity_id))
+        // Consumer-only batches belong to this view even when
+        // their producer is outside it.
+        if !self.ref_tree_entities.contains_key(&entity_id)
+            && !self.data_batches.contains_key(&entity_id)
+        {
+            return Err(AnalyzerError::InvalidId(entity_id));
         }
+
+        self.model.try_entity_ref(entity_id)
     }
 }
 

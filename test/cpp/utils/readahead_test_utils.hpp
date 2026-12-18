@@ -101,7 +101,8 @@ class single_scan_query {
       std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{pipeline},
       _telemetry->context(),
       id,
-      sirius::telemetry::query_telemetry_info{quent::now_v7(), _telemetry->worker_id().raw(), id});
+      sirius::telemetry::query_telemetry_info{
+        quent::worker_query::WorkerQueryId{quent::now_v7()}, _telemetry->worker_id(), id});
   }
 
   [[nodiscard]] const sirius::planner::query& get() const { return *_query; }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gateway_state.hpp"
+#include "gateway_telemetry.hpp"
 #include "shadow_catalog.hpp"
 
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace sirius_gateway {
@@ -33,17 +35,27 @@ struct planned_query {
 
 /// One statement of a client, from its text to its end.
 struct query {
-  /// K, the same on each worker; 0 until the query runs.
+  query() = default;
+  explicit query(std::string text, query_telemetry trace = {})
+    : sql(std::move(text)), telemetry(std::move(trace))
+  {
+  }
+
+  // Retry limits depend on the count even when telemetry is disabled.
+  void begin_attempt() { telemetry.begin_attempt(number, ++attempts_); }
+  [[nodiscard]] std::uint32_t attempts() const noexcept { return attempts_; }
+
+  /// Gateway-wide execution number K. All workers share it for one attempt.
+  /// Each retry gets a new K. Zero until the first attempt.
   std::uint64_t number = 0;
   std::string sql;
+  query_telemetry telemetry;
   phase at = phase::received;
   /// Empty: the statement names something the gateway does not keep, and `unbound` says what.
   /// It runs all the same: the workers bind it, and worker 0's result gives its schema.
   std::optional<planned_query> planned;
   std::string unbound;
-  /// How many times it ran on the workers.
-  unsigned attempts = 0;
-  failure why       = failure::none;
+  failure why = failure::none;
   /// Why it failed or was cancelled, as its client was told; empty if it did not, or was told
   /// nothing.
   std::string error;
@@ -60,6 +72,9 @@ struct query {
   /// When its first run started: the describe, the statement and a run after a lost worker
   /// count the timeout from here.
   std::chrono::steady_clock::time_point started;
+
+ private:
+  std::uint32_t attempts_ = 0;
 };
 
 /// Where worker 0's result goes.

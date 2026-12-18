@@ -61,6 +61,8 @@
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
 #include "telemetry/nvtx.hpp"
+#include "telemetry/telemetry_context.hpp"
+#include "telemetry/uuid.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -2924,9 +2926,66 @@ static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& par
   params->exchange_worker = next.exchange_worker;
 }
 
+/// Binds this worker's telemetry to the gateway's Engine, e.g.
+/// SET sirius_telemetry_engine_uuid = '01a25f68-abd9-7075-b3fe-3b99361ff238'. Empty does nothing.
+/// Set after sirius_telemetry_worker_tag, before the worker's first query: a query before the
+/// bind gives the worker its own Engine for good.
+static void SetTelemetryEngineUuid(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_telemetry_engine_uuid", parameter);
+  auto const text = StringValue::Get(parameter);
+  if (text.empty()) { return; }
+
+  auto const id = sirius::telemetry::parse_uuid(text);
+  if (!id) { throw InvalidInputException("sirius_telemetry_engine_uuid '%s' is not a UUID", text); }
+
+  auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  auto telemetry  = sirius_ctx ? sirius_ctx->get_telemetry_context() : nullptr;
+  if (!telemetry) {
+    throw InvalidInputException("sirius_telemetry_engine_uuid: Sirius is not initialized");
+  }
+
+  // Refused under local binding; surface that as a SET error, not an internal one.
+  auto const& tag = get_operator_params(context, scope)->telemetry_worker_tag;
+  try {
+    telemetry->bind_engine(quent::engine::EngineId{*id}, tag);
+  } catch (sirius::invalid_input_exception const& e) {
+    throw InvalidInputException(e.what());
+  }
+}
+
+/// This worker's telemetry tag, e.g. SET sirius_telemetry_worker_tag = 'worker_2'.
+static void SetTelemetryWorkerTag(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_telemetry_worker_tag", parameter);
+  get_operator_params(context, scope)->telemetry_worker_tag = StringValue::Get(parameter);
+}
+
 static void SetDistributedQueryId(ClientContext& context, SetScope scope, Value& parameter)
 {
   get_operator_params(context, scope)->distributed_query_id = UBigIntValue::Get(parameter);
+}
+
+static std::string ValidateTelemetryUuid(const char* setting, Value& parameter)
+{
+  refuse_null(setting, parameter);
+  auto text = StringValue::Get(parameter);
+  if (!text.empty() && !sirius::telemetry::parse_uuid(text)) {
+    throw InvalidInputException("%s '%s' is not a UUID", setting, text);
+  }
+  return text;
+}
+
+static void SetTelemetryQueryUuid(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->telemetry_query_uuid =
+    ValidateTelemetryUuid("sirius_telemetry_query_uuid", parameter);
+}
+
+static void SetTelemetryQueryAttemptUuid(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->telemetry_query_attempt_uuid =
+    ValidateTelemetryUuid("sirius_telemetry_query_attempt_uuid", parameter);
 }
 
 static void SetHashPartitionBytes(ClientContext& context, SetScope scope, Value& parameter)
@@ -4200,6 +4259,39 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::UBIGINT,
                     Value::UBIGINT(0),
                     SetDistributedQueryId);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_telemetry_worker_tag",
+                    "Distributed execution: this worker's telemetry tag, set by a gateway "
+                    "before sirius_telemetry_engine_uuid; empty: 'worker'",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetTelemetryWorkerTag);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_telemetry_engine_uuid",
+                    "Distributed execution: UUID of the gateway's telemetry Engine, set by a "
+                    "gateway before the worker's first query; refused unless "
+                    "SIRIUS_TELEMETRY_ENGINE_BINDING=gateway",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetTelemetryEngineUuid);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_telemetry_query_uuid",
+                    "Distributed execution: gateway Query UUID, shared across retries. "
+                    "Set with sirius_telemetry_query_attempt_uuid",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetTelemetryQueryUuid);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_telemetry_query_attempt_uuid",
+                    "Distributed execution: gateway QueryAttempt UUID, renewed on each retry. "
+                    "Leave both query UUIDs empty for standalone execution",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetTelemetryQueryAttemptUuid);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",

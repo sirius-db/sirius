@@ -187,7 +187,8 @@ struct scan_query {
     }
     sirius::pipeline::assign_operator_ids(pipelines);
     tctx = sirius::test::make_test_telemetry_context();
-    sirius::telemetry::query_telemetry_info tinfo{quent::now_v7(), tctx->worker_id().raw(), id};
+    sirius::telemetry::query_telemetry_info tinfo{
+      quent::worker_query::WorkerQueryId{quent::now_v7()}, tctx->worker_id(), id};
     query = std::make_unique<sirius::planner::query>(pipelines, tctx->context(), id, tinfo);
   }
 };

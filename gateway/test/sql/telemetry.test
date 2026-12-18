@@ -1,0 +1,42 @@
+# name: test/sql/telemetry.test
+# description: with gateway telemetry on, a Sirius worker is attached to the gateway's Engine when it connects
+# group: [sirius_gateway]
+
+require sirius_gateway
+
+require-env SIRIUS_GATEWAY_TELEMETRY_ENABLE_QUENT true 1
+
+# Without Sirius on the workers there is nothing to attach.
+query T
+SELECT sql FROM sirius_gateway_test_worker_connect('worker_0');
+----
+SELECT 1
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '/nowhere/sirius.duckdb_extension';
+
+# The tag first: the Engine SET reads it.
+query IT
+SELECT step, regexp_replace(sql, '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', '<uuid>')
+FROM sirius_gateway_test_worker_connect('worker_0');
+----
+1	SET sirius_telemetry_worker_tag = 'worker_0'
+2	SET sirius_telemetry_engine_uuid = '<uuid>'
+3	SELECT 1
+
+query T
+SELECT sql FROM sirius_gateway_test_worker_connect('node''s host') WHERE step = 1;
+----
+SET sirius_telemetry_worker_tag = 'node''s host'
+
+# Every worker gets the same Engine.
+query I
+SELECT count(DISTINCT sql)
+FROM (
+  FROM sirius_gateway_test_worker_connect('worker_0')
+  UNION ALL
+  FROM sirius_gateway_test_worker_connect('node-a')
+)
+WHERE step = 2;
+----
+1

@@ -244,9 +244,9 @@ if(CMAKE_LINKER_TYPE STREQUAL "MOLD")
   set_target_properties(sirius_shared PROPERTIES LINKER_TYPE LLD)
 endif()
 
-# Keep the embedded DuckDB private when the host exposes another DuckDB
-# globally.
-foreach(target duckdb_static core_functions_extension parquet_extension)
+# Keep DuckDB and Quent private when the host exports its own copies.
+foreach(target duckdb_static core_functions_extension parquet_extension
+               sirius_engine-static)
   target_link_options(sirius_shared PRIVATE
                       "LINKER:--exclude-libs,$<TARGET_FILE_NAME:${target}>")
 endforeach()

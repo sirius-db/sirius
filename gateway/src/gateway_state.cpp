@@ -143,7 +143,8 @@ std::filesystem::path ddl_file(ClientContext& context)
   return dir.empty() ? std::filesystem::path{} : std::filesystem::path{dir} / "ddl.sql";
 }
 
-constexpr std::string_view entry_mark = "-- entry ";
+constexpr std::string_view entry_mark     = "-- entry ";
+constexpr std::string_view REDACTED_LABEL = "[redacted]";
 
 /// Replaces @p file with @p log, less the entries that carry credentials: written to a new
 /// file, mode 600, then renamed, so a crash leaves the old log or the new one.
@@ -697,16 +698,28 @@ void gateway_state::restart(ClientContext& context)
   recover_locked(context);
 }
 
+query gateway_state::begin_query(ClientContext& context, std::string const& sql) const
+{
+  if (!telemetry_->enabled()) { return query{sql}; }
+
+  // Never export text the gateway cannot inspect for credentials.
+  auto const redact = statement_count(sql) != 1 || holds_credentials(sql);
+  return query{sql,
+               telemetry_->begin_query(context, redact ? REDACTED_LABEL : std::string_view(sql))};
+}
+
 std::shared_ptr<worker_result> gateway_state::run(ClientContext& context, std::string const& sql)
 {
+  auto q = begin_query(context, sql);
   refuse_several_statements(sql);
   wait_for_workers(context, sql);
+  q.telemetry.queued();
   turn t{*this, context};
-  query q;
-  q.sql = sql;
+  q.telemetry.running();
   client_sink out{context};
   auto const ran = run_locked(context, q, false, out);
   if (ran.error) { ran.error->Throw(); }
+  q.telemetry.finished(true);
   return out.result;
 }
 
@@ -966,6 +979,19 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
   }
 }
 
+std::vector<std::string> gateway_state::worker_connect_sql(start_options const& options,
+                                                           std::string const& name) const
+{
+  constexpr auto probe = "SELECT 1";
+  auto const id        = telemetry_->engine_id();
+  if (options.sirius_extension.empty() || id.empty()) { return {probe}; }
+
+  // Binding reads the tag. Probing first would give the worker its own Engine.
+  return {"SET sirius_telemetry_worker_tag = " + duckdb::Value(name).ToSQLString(),
+          "SET sirius_telemetry_engine_uuid = " + duckdb::Value(id).ToSQLString(),
+          probe};
+}
+
 void gateway_state::connect_worker(worker& r,
                                    start_options const& options,
                                    std::chrono::seconds patience,
@@ -994,7 +1020,8 @@ void gateway_state::connect_worker(worker& r,
   // so a call waits as long as the join can, and 10 s at least, as a control call has, or until
   // another join fails or the client leaves. One that gets no answer keeps its connection, and
   // ends the join.
-  auto const deadline = steady_clock::now() + patience;
+  auto const connect_sql = worker_connect_sql(options, r.name);
+  auto const deadline    = steady_clock::now() + patience;
   auto const ask = [&](std::shared_ptr<Connection>& on, std::string const& sql, char const* what) {
     auto answer = answer_by(std::max(deadline, steady_clock::now() + 10s), give_up, [on, sql] {
       call_answer left;
@@ -1034,7 +1061,10 @@ void gateway_state::connect_worker(worker& r,
     auto attached = ask(admin, attach, "ATTACH");
     auto result =
       attached->HasError() ? std::move(attached) : ask(channel, "CONNECT " + r.catalog, "CONNECT");
-    if (!result->HasError()) { result = ask(channel, "SELECT 1", "SELECT 1"); }
+    for (auto const& sql : connect_sql) {
+      if (result->HasError()) { break; }
+      result = ask(channel, sql, "worker connection setup");
+    }
     // A registered worker's exchange peers are fixed once it joins. While it still runs the
     // process the gateway last saw, and that process has joined, ask it to exit; its launcher
     // starts a new one. A process that never joined serves as it is.
@@ -1276,12 +1306,15 @@ void gateway_state::recover_locked(ClientContext& context)
   for (std::size_t i = 0; i < log.size(); ++i) {
     auto why = failure::none;
     try {
-      query replayed;
-      replayed.sql = log[i].sql;
+      // Replay has its own QueryGroup and never inherits the client's attempt.
+      auto const label = log[i].secret ? REDACTED_LABEL : std::string_view(log[i].sql);
+      query replayed{log[i].sql, telemetry_->begin_replay(label)};
+      replayed.telemetry.running();
       client_sink unread{context};
       auto const ran = run_locked(context, replayed, true, unread);
       why            = ran.why;
       if (ran.error) { ran.error->Throw(); }
+      replayed.telemetry.finished(true);
       kept.push_back(log[i]);
     } catch (std::exception& e) {
       auto const error = duckdb::ErrorData(e).RawMessage();
@@ -1457,6 +1490,7 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
     return duckdb::ErrorData(duckdb::ExceptionType::IO, message);
   };
   if (q.description.empty()) {
+    q.telemetry.describing_plan();
     run_outcome described;
     try {
       described = dispatcher_->describe(q, workers_, watch, !options_.sirius_extension.empty());
@@ -1490,6 +1524,7 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
   }
   // Worker 0's word that the read has no distributed plan: it runs as any statement does.
   if (q.description.empty()) { return {}; }
+  q.telemetry.sharing_plan();
   static char const digits[] = "0123456789abcdef";
   std::string hex;
   hex.reserve(q.description.size() * 2);
@@ -1741,11 +1776,12 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     q.number          = ++query_id_;
     running_query_id_ = q.number;
   }
-  q.settings        = run_settings_of(context);
-  q.settings.on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(q.sql);
+  q.settings               = run_settings_of(context);
+  q.settings.sirius_worker = !options_.sirius_extension.empty();
+  q.settings.on_cpu        = q.settings.sirius_worker && reads_only_catalog(q.sql);
   // A worker without Sirius has no sirius_worker_cancel, and one that is not sent the query's
   // number has no statement that the cancel could name.
-  bool const numbered = !options_.sirius_extension.empty() && !q.settings.number_setting.empty();
+  bool const numbered = q.settings.sirius_worker && !q.settings.number_setting.empty();
   if (q.settings.cancel_sql == "auto") {
     q.settings.cancel_sql = numbered ? "CALL sirius_worker_cancel({query})" : "";
   }
@@ -1754,7 +1790,7 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     q.settings.describe_sql =
       numbered ? "SELECT description FROM sirius_worker_describe({sql})" : "";
   }
-  ++q.attempts;
+  q.begin_attempt();
   struct on_workers {
     gateway_state& gateway;
     on_workers(gateway_state& g, query& q) : gateway(g)
@@ -1780,7 +1816,7 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   q.shared_plan = false;
   // One deadline for the statement: a read that runs again has the time that is left of its
   // timeout, not a new one.
-  if (q.attempts == 1) { q.started = steady_clock::now(); }
+  if (q.attempts() == 1) { q.started = steady_clock::now(); }
   run_outcome ran;
   {
     on_workers shown{*this, q};
@@ -1793,6 +1829,7 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     if (shares) {
       if (auto stopped = share_plan(q, out); stopped.error) { return stopped; }
     }
+    q.telemetry.executing();
     ran = dispatch(q, out);
   }
   auto const io = [](std::string const& message) {

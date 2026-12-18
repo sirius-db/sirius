@@ -18,9 +18,11 @@
 #include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "scan/test_utils.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 #include "sirius_extension.hpp"
 #include "telemetry/nvtx_injection.hpp"
+#include "telemetry/query_telemetry.hpp"
 #include "telemetry/telemetry_context.hpp"
 #include "utils/child_process_environment.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -294,11 +296,12 @@ TEST_CASE("emit_plan_telemetry declares a pipeline with what its operators add",
     sirius::pipeline::assign_operator_ids({pipeline});
     pipeline_id = uuid_str(pipeline->pipeline_uuid());
 
-    emit_plan_telemetry(
-      context->context(),
-      {pipeline},
-      quent::now_v7(),
-      query_telemetry_info{quent::now_v7(), context->worker_id().raw(), sirius::query_id_t{0}});
+    emit_plan_telemetry(context->context(),
+                        {pipeline},
+                        quent::now_v7(),
+                        query_telemetry_info{quent::worker_query::WorkerQueryId{quent::now_v7()},
+                                             context->worker_id(),
+                                             sirius::query_id_t{0}});
   }
   const auto lines = read_all_telemetry_lines(out_dir, "Operator");
   INFO("Operator lines: " << (lines.empty() ? std::string{} : lines.front()));
@@ -379,4 +382,241 @@ TEST_CASE("telemetry_context nests threads under per-GPU device groups",
   REQUIRE(any_line_with_all(lines, {"gpu_pipeline-task-queue", gpu0_id}));
 
   std::filesystem::remove_all(out_dir);
+}
+
+namespace {
+
+// One telemetry output directory per test, removed on both ends.
+struct telemetry_dir {
+  explicit telemetry_dir(std::string const& name)
+    : path(std::filesystem::temp_directory_path() / (name + "_" + std::to_string(::getpid())))
+  {
+    std::filesystem::remove_all(path);
+    config.enable_quent     = true;
+    config.output_directory = path.string();
+    config.engine_name      = "test-engine";
+  }
+  ~telemetry_dir() { std::filesystem::remove_all(path); }
+
+  std::filesystem::path path;
+  telemetry_config config;
+};
+
+constexpr char const* TEST_WORKER_TAG = "node-a";
+
+}  // namespace
+
+TEST_CASE("standalone execution owns all three query lifecycles",
+          "[telemetry_context][query_telemetry]")
+{
+  telemetry_dir dir("local_query");
+  std::string query_id, attempt_id, worker_query_id;
+  {
+    auto context = telemetry_context::create(
+      make_quent_context(dir.config), dir.config, nullptr, engine_binding::local);
+    auto trace      = query_telemetry::create(operator_params{}, *context, "local", std::nullopt);
+    query_id        = uuid_str(trace.query_id().raw());
+    attempt_id      = uuid_str(trace.attempt_id().raw());
+    worker_query_id = uuid_str(trace.worker_query_id().raw());
+    trace.planning();
+    trace.executing();
+    trace.finished(true);
+  }
+
+  auto const queries  = read_all_telemetry_lines(dir.path, "Query");
+  auto const attempts = read_all_telemetry_lines(dir.path, "QueryAttempt");
+  auto const workers  = read_all_telemetry_lines(dir.path, "WorkerQuery");
+  CHECK(any_line_with_all(queries, {query_id, "local"}));
+  CHECK(any_line_with_all(attempts, {attempt_id, query_id}));
+  CHECK(any_line_with_all(workers, {worker_query_id, attempt_id}));
+  CHECK(any_line_with_all(queries, {query_id, "success", "true"}));
+  CHECK(any_line_with_all(attempts, {attempt_id, "success", "true"}));
+  CHECK(any_line_with_all(workers, {worker_query_id, "success", "true"}));
+  // Destruction must not emit a second finish after success.
+  for (auto const* lines : {&queries, &attempts, &workers}) {
+    CHECK_FALSE(any_line_with_all(*lines, {"success", "false"}));
+  }
+}
+
+TEST_CASE("unwinding finishes each local query lifecycle once",
+          "[telemetry_context][query_telemetry]")
+{
+  telemetry_dir dir("interrupted_query");
+  {
+    auto context = telemetry_context::create(
+      make_quent_context(dir.config), dir.config, nullptr, engine_binding::local);
+    auto interrupt = [&] {
+      auto trace = query_telemetry::create(operator_params{}, *context, {}, {});
+      throw invalid_input_exception("interrupted before planning");
+    };
+    REQUIRE_THROWS_AS(interrupt(), invalid_input_exception);
+  }
+
+  // Each lifecycle emitted only its initial event and an unsuccessful finish.
+  for (auto const* entity : {"Query", "QueryAttempt", "WorkerQuery"}) {
+    auto const lines = read_all_telemetry_lines(dir.path, entity);
+    CHECK(lines.size() == 2);
+    CHECK(any_line_with_all(lines, {"success", "false"}));
+  }
+}
+
+TEST_CASE("gateway workers own only the WorkerQuery", "[telemetry_context][query_telemetry]")
+{
+  telemetry_dir dir("gateway_query");
+  operator_params options;
+  options.telemetry_query_uuid = uuid_str(quent::now_v7());
+  std::string worker_query_id;
+  {
+    auto context = telemetry_context::create(
+      make_quent_context(dir.config), dir.config, nullptr, engine_binding::gateway);
+    context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_TAG);
+    REQUIRE_THROWS_AS(query_telemetry::create(options, *context, {}, {}), invalid_input_exception);
+
+    options.telemetry_query_attempt_uuid = uuid_str(quent::now_v7());
+    auto trace                           = query_telemetry::create(options, *context, {}, {});
+    CHECK(uuid_str(trace.query_id().raw()) == options.telemetry_query_uuid);
+    CHECK(uuid_str(trace.attempt_id().raw()) == options.telemetry_query_attempt_uuid);
+    worker_query_id = uuid_str(trace.worker_query_id().raw());
+    trace.planning();
+  }
+
+  CHECK(read_all_telemetry_lines(dir.path, "Query").empty());
+  CHECK(read_all_telemetry_lines(dir.path, "QueryAttempt").empty());
+  auto const workers = read_all_telemetry_lines(dir.path, "WorkerQuery");
+  CHECK(any_line_with_all(workers, {worker_query_id, options.telemetry_query_attempt_uuid}));
+  CHECK(any_line_with_all(workers, {worker_query_id, "success", "false"}));
+}
+
+TEST_CASE("local binding emits its own Engine and Worker at construction",
+          "[telemetry_context][engine_binding]")
+{
+  telemetry_dir dir("sirius_telemetry_local");
+
+  std::string engine_id;
+  {
+    auto context = telemetry_context::create(
+      make_quent_context(dir.config), dir.config, nullptr, engine_binding::local);
+    engine_id = uuid_str(context->engine_id().raw());
+  }
+
+  CHECK(any_line_with_all(read_all_telemetry_lines(dir.path, "Engine"), {engine_id}));
+  CHECK(any_line_with_all(read_all_telemetry_lines(dir.path, "Worker"), {engine_id, "\"worker\""}));
+}
+
+TEST_CASE("gateway binding parents the Worker on the gateway's Engine",
+          "[telemetry_context][engine_binding]")
+{
+  telemetry_dir dir("sirius_telemetry_gateway");
+  auto const gateway_engine = quent::engine::EngineId{quent::now_v7()};
+  auto const gateway_id     = uuid_str(gateway_engine.raw());
+
+  std::string group_id;
+  {
+    auto context = telemetry_context::create(
+      make_quent_context(dir.config), dir.config, nullptr, engine_binding::gateway);
+    context->bind_engine(gateway_engine, TEST_WORKER_TAG);
+
+    CHECK(context->engine_id() == gateway_engine);
+    // The default group of untagged queries lands under the gateway's Engine.
+    group_id = uuid_str(context->default_query_group_id().raw());
+  }
+
+  // No Engine of its own: the gateway declares it.
+  CHECK(read_all_telemetry_lines(dir.path, "Engine").empty());
+  CHECK(
+    any_line_with_all(read_all_telemetry_lines(dir.path, "Worker"), {gateway_id, TEST_WORKER_TAG}));
+  CHECK(
+    any_line_with_all(read_all_telemetry_lines(dir.path, "QueryGroup"), {group_id, gateway_id}));
+}
+
+TEST_CASE("an unbound gateway worker falls back to its own Engine",
+          "[telemetry_context][engine_binding]")
+{
+  telemetry_dir dir("sirius_telemetry_fallback");
+
+  std::string local_id;
+  {
+    auto context = telemetry_context::create(
+      make_quent_context(dir.config), dir.config, nullptr, engine_binding::gateway);
+
+    // A query before the gateway's SET binds a local Engine.
+    std::ignore             = context->default_query_group_id();
+    auto const local_engine = context->engine_id();
+    local_id                = uuid_str(local_engine.raw());
+
+    // A later gateway bind only warns: the first bind wins.
+    context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_TAG);
+    CHECK(context->engine_id() == local_engine);
+  }
+
+  CHECK(any_line_with_all(read_all_telemetry_lines(dir.path, "Engine"), {local_id}));
+  CHECK(any_line_with_all(read_all_telemetry_lines(dir.path, "Worker"), {local_id, "\"worker\""}));
+}
+
+TEST_CASE("a local worker refuses a gateway Engine", "[telemetry_context][engine_binding]")
+{
+  telemetry_dir dir("sirius_telemetry_refuse");
+  auto context = telemetry_context::create(
+    make_quent_context(dir.config), dir.config, nullptr, engine_binding::local);
+
+  CHECK_THROWS_AS(context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_TAG),
+                  sirius::invalid_input_exception);
+}
+
+TEST_CASE("SIRIUS_TELEMETRY_ENGINE_BINDING selects the binding",
+          "[telemetry_context][engine_binding]")
+{
+  constexpr char const* env_name = "SIRIUS_TELEMETRY_ENGINE_BINDING";
+  scoped_env_restore restore(env_name);
+
+  ::unsetenv(env_name);
+  CHECK(engine_binding_from_env() == engine_binding::local);
+
+  ::setenv(env_name, "local", 1);
+  CHECK(engine_binding_from_env() == engine_binding::local);
+
+  ::setenv(env_name, "gateway", 1);
+  CHECK(engine_binding_from_env() == engine_binding::gateway);
+
+  ::setenv(env_name, "nonsense", 1);
+  CHECK_THROWS_AS(engine_binding_from_env(), sirius::invalid_input_exception);
+}
+
+TEST_CASE("telemetry UUID settings validate their input", "[telemetry_context][engine_binding]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  auto con = sirius::test::g_integration_env->make_connection();
+
+  auto const valid = "'" + uuid_str(quent::now_v7()) + "'";
+
+  SECTION("sirius_telemetry_query_uuid takes a UUID or empty")
+  {
+    CHECK_FALSE(con.Query("SET sirius_telemetry_query_uuid = " + valid)->HasError());
+    CHECK_FALSE(con.Query("SET sirius_telemetry_query_uuid = ''")->HasError());
+    CHECK(con.Query("SET sirius_telemetry_query_uuid = 'not-a-uuid'")->HasError());
+  }
+
+  SECTION("sirius_telemetry_query_attempt_uuid takes a UUID or empty")
+  {
+    CHECK_FALSE(con.Query("SET sirius_telemetry_query_attempt_uuid = " + valid)->HasError());
+    CHECK_FALSE(con.Query("SET sirius_telemetry_query_attempt_uuid = ''")->HasError());
+    CHECK(con.Query("SET sirius_telemetry_query_attempt_uuid = 'not-a-uuid'")->HasError());
+  }
+
+  SECTION("sirius_telemetry_worker_tag takes text, not NULL")
+  {
+    CHECK_FALSE(con.Query("SET sirius_telemetry_worker_tag = 'worker_2'")->HasError());
+    CHECK_FALSE(con.Query("SET sirius_telemetry_worker_tag = ''")->HasError());
+    CHECK(con.Query("SET sirius_telemetry_worker_tag = NULL")->HasError());
+  }
+
+  SECTION("sirius_telemetry_engine_uuid is refused under local binding")
+  {
+    CHECK(con.Query("SET sirius_telemetry_engine_uuid = 'not-a-uuid'")->HasError());
+
+    auto const refused = con.Query("SET sirius_telemetry_engine_uuid = " + valid);
+    REQUIRE(refused->HasError());
+    CHECK(refused->GetError().find("this process owns its telemetry Engine") != std::string::npos);
+  }
 }

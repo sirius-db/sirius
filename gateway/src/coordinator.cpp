@@ -63,6 +63,12 @@ class coordinator::record {
 
   void move(phase at)
   {
+    switch (at) {
+      case phase::bound: q_.telemetry.bound(); break;
+      case phase::queued: q_.telemetry.queued(); break;
+      case phase::running: q_.telemetry.running(); break;
+      default: break;  // Creation and end() own the initial and terminal events.
+    }
     q_.at = at;
     std::lock_guard lock{owner_.mutex_};
     owner_.live_[arrival_] = row();
@@ -72,6 +78,7 @@ class coordinator::record {
   void end(failure why)
   {
     if (ended_) { return; }
+    q_.telemetry.finished(why == failure::none);
     ended_                     = true;
     q_.why                     = why;
     q_.at                      = why == failure::none        ? phase::done
@@ -102,7 +109,7 @@ class coordinator::record {
   {
     return {q_.number,
             q_.at,
-            q_.attempts,
+            q_.attempts(),
             q_.why,
             q_.sql,
             q_.unbound,
@@ -123,8 +130,7 @@ class coordinator::record {
 /// are read.
 class coordinator::accepted final : public statement, private chunk_sink {
  public:
-  accepted(coordinator& owner, std::string const& sql)
-    : owner_(owner), q_{0, sql}, shown_(owner, q_)
+  accepted(coordinator& owner, query q) : owner_(owner), q_(std::move(q)), shown_(owner, q_)
   {
     q_.coordinated = true;
   }
@@ -227,6 +233,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
                names_[column],
                types_[column].ToString())));
       }
+      q_.telemetry.streaming();
       // The run's own cancel ladder has ended: from here the monitor watches the result too.
       std::lock_guard lock{owner_.reading_mutex_};
       owner_.reading_ = this;
@@ -369,10 +376,12 @@ class coordinator::accepted final : public statement, private chunk_sink {
       // A read left nothing behind on the workers, so it can run again. The workers are failed
       // now: the next run restarts them and replays the DDL log first, under this same turn.
       bool const read = q_.planned ? q_.planned->read_only : !changes_state(q_.sql);
-      if (ran.why != failure::worker_lost || !read || q_.attempts > q_.settings.read_retries ||
+      if (ran.why != failure::worker_lost || !read || q_.attempts() > q_.settings.read_retries ||
           out.closed()) {
         fail(ran.why, *ran.error);
       }
+      // Recovery and replay belong to neither execution attempt.
+      q_.telemetry.finish_attempt(false);
       shown_.move(phase::queued);
     }
   }
@@ -433,11 +442,11 @@ class coordinator::accepted final : public statement, private chunk_sink {
     } catch (std::exception& e) {
       // Thrown, not given as a verdict: the gateway refused it, no workers could run it, or the
       // cluster failed right after it ran. A statement that fail() ended has ended already.
-      finish(q_.attempts == 0 ? failure::refused : failure::worker_lost,
+      finish(q_.attempts() == 0 ? failure::refused : failure::worker_lost,
              duckdb::ErrorData(e).RawMessage());
       throw;
     } catch (...) {
-      finish(q_.attempts == 0 ? failure::refused : failure::worker_lost);
+      finish(q_.attempts() == 0 ? failure::refused : failure::worker_lost);
       throw;
     }
   }
@@ -558,7 +567,7 @@ std::shared_ptr<statement> coordinator::accept(duckdb::ClientContext& context,
                                                std::string const& sql)
 {
   start_monitor();
-  auto taken = std::make_shared<accepted>(*this, sql);
+  auto taken = std::make_shared<accepted>(*this, gateway_.begin_query(context, sql));
   if (auto whole = taken->admit(context)) {
     return std::make_shared<whole_result>(std::move(whole));
   }

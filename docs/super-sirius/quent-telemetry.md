@@ -12,9 +12,11 @@ and renders as an interactive timeline in your browser.
 
 ## 1. Enable the exporter
 
-Telemetry is controlled entirely by the Sirius YAML config (see the
-[Configuration reference](configuration.md#telemetry) for where config files are resolved). Enable
-the Quent exporter and choose an output directory:
+For [distributed gateway telemetry](distributed-gateway.md#quent-telemetry), enable the
+gateway exporter separately and collect each worker's trace in the same directory.
+
+Standalone Sirius and workers use the [Sirius YAML config](configuration.md#telemetry)
+to enable the Quent exporter and choose an output directory.
 
 ```yaml
 sirius:
@@ -42,6 +44,9 @@ Load the config through the normal resolution path — usually by setting
 `enable_quent: true` then writes ndjson files into `output_directory` as NDJSON.
 
 ## 2. Label your queries (optional)
+
+The gateway labels queries with their SQL text and redacts statements it identifies as
+containing credentials. The following labels apply to standalone execution.
 
 Per-query labels are configured separately from the YAML config and make individual queries easy to find while analyzing multiple queries. A label can be set with the `sirius_set_query_label` SQL function or inline with
 the `query_label` named parameter on `gpu_execution(...)`:
@@ -103,7 +108,7 @@ Start the Quent analyzer server over the telemetry directory. The `quent` Pixi t
 telemetry server with the UI enabled and defaults to `./telemetry_data` as the telemetry data directory:
 
 ```bash
-pixi run quent                          # serves Quent UI, reading data from /telemetry_data
+pixi run quent                          # serves Quent UI, reading data from ./telemetry_data
 pixi run quent /path/to/telemetry_data  # if you used a different output_directory
 ```
 

@@ -92,6 +92,11 @@ host=${4:-${listen_host:-$(hostname -f)}}
 dir=${5:-${dir:-/tmp/sirius_worker_$port}}
 build="$here/../sirius-duckdb/build/release"
 duckdb="$here/../gateway/build/release/duckdb"
+# The worker binary also loads the gateway extension.
+for setting in "${!SIRIUS_GATEWAY_TELEMETRY_@}"; do
+  unset "$setting"
+done
+export SIRIUS_TELEMETRY_ENGINE_BINDING=gateway
 # Under Slurm the task's own binding is already in CUDA_VISIBLE_DEVICES.
 [ "$gpu" = slurm ] || export CUDA_VISIBLE_DEVICES=$gpu
 mkdir -p "$dir"
