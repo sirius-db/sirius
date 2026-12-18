@@ -405,10 +405,9 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
   return merged;
 }
 
-/// Whether a group above the late join draws from one lookup key: one of its lookup columns is
-/// the key, or is proven to hold no value twice in the lookup table (a pinned column found
-/// distinct, a PRIMARY KEY, or a column of a small Parquet table read now), so its value picks
-/// out one row.
+/// Whether a group above the late join draws from one lookup key. A grouped lookup column
+/// must be the key, a PRIMARY KEY or a Parquet column proven distinct in the files and in
+/// every pin that can serve the scan.
 bool one_key_per_group(duckdb::ClientContext& context, late_join const& match)
 {
   auto& scan          = (*match.lookup)->children[1]->Cast<duckdb::LogicalGet>();
@@ -419,8 +418,11 @@ bool one_key_per_group(duckdb::ClientContext& context, late_join const& match)
   };
   if (is_group(match.lookup_key)) { return true; }
   try {
-    for (auto const position : planner::proven_unique_scan_outputs(context, scan)) {
-      if (position < scanned.size() && is_group(scanned[position])) { return true; }
+    if (scan.GetTable()) {
+      for (auto const position : planner::proven_unique_scan_outputs(context, scan)) {
+        if (position < scanned.size() && is_group(scanned[position])) { return true; }
+      }
+      return false;
     }
     std::vector<duckdb::idx_t> grouped;
     for (std::size_t position = 0; position < scanned.size(); ++position) {

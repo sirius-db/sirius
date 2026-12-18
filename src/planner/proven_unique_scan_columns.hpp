@@ -36,11 +36,10 @@ namespace sirius::planner {
 std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& context,
                                                     duckdb::LogicalGet& get);
 
-/// The positions among @p outputs of the scan @p get that hold no value twice and no NULL in its
-/// files, read now through the host's Parquet reader: the same fact as a pin's, proven by reading
-/// the column. Only a plain Parquet scan of at most @p max_rows rows, which its footers count, is
-/// read. A covering pin can serve older rows, so the current files prove nothing for that scan.
-/// Empty when nothing is proven or the files cannot be read.
+/// Positions among @p outputs of the scan @p get that hold no value twice and no NULL in the
+/// current files and in every pin that can serve this scan. A covering pin requires
+/// pin_table_prove_unique_keys. The host's Parquet reader checks only physical columns of a
+/// plain scan of at most @p max_rows rows. Empty when no column qualifies or the read fails.
 std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& context,
                                                     duckdb::LogicalGet& get,
                                                     std::vector<duckdb::idx_t> const& outputs,
