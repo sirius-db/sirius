@@ -183,6 +183,26 @@ side_bits side_of(cudf::column_view const* map, side_cost const& cost)
           cost.null_row_bits};
 }
 
+//! The fewest bits a row of this side adds to an output row, for a side whose table rows are all
+//! of one size: a table row's bits or the NULL row's, whichever is fewer.
+int64_t smallest_row_bits(side_cost const& cost)
+{
+  return cost.gathered ? std::min(cost.equal_row_bits + cost.added_row_bits, cost.null_row_bits)
+                       : 0;
+}
+
+//! The slice ends of @p num_rows rows cut every @p rows_per_slice rows.
+std::vector<cudf::size_type> equal_row_slice_ends(cudf::size_type num_rows, int64_t rows_per_slice)
+{
+  std::vector<cudf::size_type> ends;
+  ends.reserve(static_cast<std::size_t>((num_rows + rows_per_slice - 1) / rows_per_slice));
+  for (auto end = rows_per_slice; end < num_rows; end += rows_per_slice) {
+    ends.push_back(static_cast<cudf::size_type>(end));
+  }
+  ends.push_back(num_rows);
+  return ends;
+}
+
 //! Walks the running byte totals from cut to cut: a slice takes rows while they fit in
 //! @p per_slice bytes past the previous cut, and at least one row.
 __global__ void greedy_slice_ends(int64_t const* running,
@@ -234,15 +254,12 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
     std::max<std::size_t>(max_bytes, 1), std::numeric_limits<int64_t>::max()));
   auto const policy     = rmm::exec_policy(stream, cudf::get_current_device_resource_ref());
 
-  rmm::device_uvector<int64_t> running_bytes(num_rows, stream);
-  thrust::transform_inclusive_scan(
-    policy,
-    thrust::counting_iterator<cudf::size_type>(0),
-    thrust::counting_iterator<cudf::size_type>(num_rows),
-    running_bytes.begin(),
-    output_row_bytes{side_of(left_map, left_cost), side_of(right_map, right_cost)},
-    thrust::plus<int64_t>{});
-  auto const total = running_bytes.back_element(stream);
+  output_row_bytes const bytes{side_of(left_map, left_cost), side_of(right_map, right_cost)};
+  thrust::counting_iterator<cudf::size_type> const rows(0);
+  // The sum takes no memory per row; the running totals below take eight bytes per output row,
+  // which only an output that is cut into rows of different sizes needs.
+  auto const total = thrust::transform_reduce(
+    policy, rows, rows + num_rows, bytes, int64_t{0}, thrust::plus<int64_t>{});
   // Every slice copies the dictionary keys. When the keys and an average row fit in the target,
   // the rows get what the keys leave; otherwise half the target.
   auto const key_bytes   = left_cost.slice_bytes + right_cost.slice_bytes;
@@ -251,6 +268,19 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
                              ? std::max<int64_t>(target - key_bytes, 1)
                              : std::max<int64_t>(target / 2, 1);
   if (total <= per_slice) { return {num_rows}; }
+
+  if (!left_cost.row_bits && !right_cost.row_bits) {
+    // No row is smaller than this, so a total of this many bytes per row means every row has
+    // this size, and each slice takes the same number of rows.
+    auto const smallest = (smallest_row_bits(left_cost) + smallest_row_bits(right_cost) + 7) / 8;
+    if (total == smallest * num_rows) {
+      return equal_row_slice_ends(num_rows, std::max<int64_t>(per_slice / smallest, 1));
+    }
+  }
+
+  rmm::device_uvector<int64_t> running_bytes(num_rows, stream);
+  thrust::transform_inclusive_scan(
+    policy, rows, rows + num_rows, running_bytes.begin(), bytes, thrust::plus<int64_t>{});
   return cut_running_totals(running_bytes, per_slice, stream);
 }
 
