@@ -3,7 +3,7 @@
 #include "op/scan/paimon/paimon_append_plan.hpp"
 #include "op/scan/paimon/paimon_query_budget.hpp"
 #include "scan/paimon_test_inputs.hpp"
-#include "scan_manager/preparation_test_support.hpp"
+#include "scan_manager/preparation_fixture.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
 #include <paimon/fs/file_system_factory.h>
@@ -281,8 +281,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   provider.grant_bytes = 2 * pool + 16;
   auto gate            = std::make_shared<sm::preparation_gate>();
   planner a, b;
-  a.env.reserve_pool = [query](uint64_t n) { return query.reserve_pool(0, n); };
-  b.env.reserve_pool = [query](uint64_t n) { return query.reserve_pool(1, n); };
+  a.env.reserve_pool = [&query](uint64_t n) { return query.reserve_pool(0, n); };
+  b.env.reserve_pool = [&query](uint64_t n) { return query.reserve_pool(1, n); };
   std::shared_ptr<sm::preparation_admission> admission;
   std::shared_ptr<paimon_append_plan const> probe, build;
   auto request = [&](size_t slot, planner& scan, auto& plan) -> sm::preparation_request {
@@ -307,17 +307,114 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   std::array envelope{sm::scan_envelope{{}, {64}, true}};
   REQUIRE(unrelated.admit(envelope, host).deferred);
   REQUIRE_THROWS_AS(query.prepare(unrelated), std::logic_error);
+  auto reopen = [&] {
+    REQUIRE(provider.outstanding() == 0);
+    query = budget(provider.grant_bytes, 20, limits);
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    CHECK(provider.seen->requests == 2);
+    REQUIRE(probe);
+    REQUIRE(build);
+    CHECK(provider.outstanding() == 1);
+  };
   SECTION("A failed second binding releases the first plan and the statement grant")
   {
-    b.metadata.snapshot_id = 42;
-    bool rolled_back       = false;
-    REQUIRE_THROWS_WITH(sm::prepare_statement_resources(provider, requests, host, 1, &rolled_back),
-                        Catch::Matchers::ContainsSubstring("snapshot"));
+    bool rolled_back = false;
+    auto bind        = [&] {
+      return sm::prepare_statement_resources(provider, requests, host, 1, &rolled_back);
+    };
+    SECTION("Expired snapshot")
+    {
+      b.metadata.snapshot_id = 42;
+      REQUIRE_THROWS_WITH(bind(), Catch::Matchers::ContainsSubstring("snapshot"));
+      b.metadata.snapshot_id = 2;
+    }
+    SECTION("Permanent pool limit")
+    {
+      b.env.limits.max_pool_bytes = pool + 1;
+      refuses(paimon_refusal::limit, bind);
+      b.env.limits.max_pool_bytes = pool;
+    }
     REQUIRE(rolled_back);
     CHECK_FALSE(probe);
     CHECK_FALSE(build);
     CHECK_FALSE(admission);
-    CHECK(provider.outstanding() == 0);
+    reopen();
+  }
+  SECTION("The coordinator parks a pressured scan without starving its peer")
+  {
+    namespace pt      = sirius::test::preparation;
+    using coordinator = sm::preparation_coordinator;
+    auto cancel       = GENERATE(false, true);
+    CAPTURE(cancel);
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    REQUIRE(admission);
+    auto runtime = admission->consume();
+    REQUIRE(probe);
+    REQUIRE(build);
+    REQUIRE(probe->admission == paimon_append_plan::decision::missing_split_eligibility);
+    REQUIRE(build->admission == paimon_append_plan::decision::missing_split_eligibility);
+
+    // Exercise scheduling with synthetic jobs only. Neither plan authorizes a file read.
+    std::array outputs{std::make_shared<pt::sink>(), std::make_shared<pt::sink>()};
+    bool parked = false;
+    sm::preparation_stop_token peer_stop;
+    std::shared_ptr<void const> held;
+    pt::fixture f(1);
+    for (size_t slot = 0; slot < outputs.size(); ++slot) {
+      f.source(
+        std::make_shared<pt::accumulator>(1),
+        outputs[slot],
+        [query, slot, &peer_stop, sent = false]() mutable -> coordinator::claim_result {
+          if (sent) return sm::preparation_exhausted{};
+          auto claim = query.reserve_group(slot, 6, 8);
+          if (!claim) return sm::preparation_pending{};
+          sent = true;
+          return coordinator::job{
+            [claim = std::move(claim), slot, &peer_stop](sm::preparation_stop_token stop) {
+              if (slot == 1) peer_stop = stop;
+              return std::make_unique<pt::tagged>(static_cast<int>(slot));
+            }};
+        },
+        {},
+        [query](auto wake) { query.bind_wakeup(std::move(wake)); });
+    }
+    held = query.reserve_group(0, 6, 8);
+    REQUIRE(held);
+    // Once the peer closes there is no other job, consumer notification or timer
+    // to wake the driver. Release at the wait boundary to catch a lost wakeup.
+    f.coordinator.before_control_wait_for_testing([&] {
+      if (!outputs[1]->closed || std::exchange(parked, true)) return;
+      if (cancel)
+        f.coordinator.request_stop(sm::stop_reason::user_cancel);
+      else
+        held.reset();
+    });
+    f.start();
+    REQUIRE(outputs[0]->await_closed());
+    f.finish();
+    CHECK(parked);
+    CHECK(f.coordinator.snapshot().phase == coordinator::lifecycle::quiescent);
+    CHECK(outputs[1]->published == std::vector<int>{1});
+    if (cancel) {
+      CHECK(f.completion.has_error());
+      CHECK(peer_stop.stop_requested());
+      CHECK(peer_stop.reason() == sm::stop_reason::user_cancel);
+      CHECK(outputs[0]->published.empty());
+    } else {
+      CHECK_FALSE(f.completion.has_error());
+      CHECK(outputs[0]->published == std::vector<int>{0});
+    }
+    CHECK(outputs[0]->close_calls == 1);
+    CHECK(outputs[1]->close_calls == 1);
+    CHECK(runtime->permits_in_flight() == 0);
+    CHECK(runtime->tracked_units() == 0);
+    runtime->close();
+    runtime.reset();
+    probe.reset();
+    build.reset();
+    CHECK(provider.outstanding() == (cancel ? 1 : 0));
+    held.reset();
+    if (cancel) reopen();
   }
   SECTION("Scans share spare capacity until final release")
   {
