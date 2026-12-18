@@ -459,9 +459,9 @@ std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& conte
 static duckdb::Value single_row_value(duckdb::unique_ptr<duckdb::QueryResult> const& result,
                                       duckdb::idx_t column)
 {
-  if (!result) { return {}; }
+  if (!result) { return duckdb::Value(); }
   auto const chunk = result->FetchRaw();
-  if (!chunk || chunk->size() != 1 || column >= chunk->ColumnCount()) { return {}; }
+  if (!chunk || chunk->size() != 1 || column >= chunk->ColumnCount()) { return duckdb::Value(); }
   return chunk->GetValue(column, 0);
 }
 
