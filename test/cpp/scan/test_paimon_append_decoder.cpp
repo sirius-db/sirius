@@ -691,11 +691,14 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
       run.start(f.limits, {f.split}, [held](int) { held->wait(10s); }, true);
       REQUIRE(held->await(10s));
       run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+      // The worker cannot have supplied its later I/O error while held.
+      auto cancellation = run.runner.completion.terminal_error();
       held->release();
       run.runner.finish();
       REQUIRE(run.opened.load() == 1);
       REQUIRE_FALSE(run.published.try_acquire());
-      REQUIRE(run.runner.completion.terminal_error() != nullptr);
+      REQUIRE(cancellation != nullptr);
+      REQUIRE(run.runner.completion.terminal_error() == cancellation);
       REQUIRE(run.first_stop == sm::stop_reason::user_cancel);
     }
     SECTION("later metadata fails while the first output is borrowed")
