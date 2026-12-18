@@ -116,6 +116,9 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     names.push_back(f.name);
   auto options = cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
   options.set_column_names(names);
+  // Bound the sum across all projected chunks, files and row groups.
+  // This is a footer admission check, not a cap on cuDF's internal scratch.
+  auto workspace_left = limits.workspace_bytes;
   std::vector<parquet_source> sources;
   std::vector<scan_info::fadvise_entry> hints;
   for (auto const& f : files.first(charge.files)) {
@@ -152,6 +155,14 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
             col.type != field.type || col.num_values != rg.num_rows ||
             col.path_in_schema.size() != 1 || col.path_in_schema.front() != field.name)
           throw std::invalid_argument("Unsupported Paimon column chunk");
+        if (std::find(names.begin(), names.end(), field.name) != names.end()) {
+          if (col.total_uncompressed_size <= 0)
+            throw std::invalid_argument("Invalid Paimon uncompressed chunk size");
+          auto const bytes = static_cast<uint64_t>(col.total_uncompressed_size);
+          if (bytes > workspace_left)
+            throw std::length_error("Paimon projected chunks exceed decode workspace");
+          workspace_left -= bytes;
+        }
       }
       src.row_group_indices.push_back(static_cast<cudf::size_type>(src.row_group_indices.size()));
       domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
@@ -181,11 +192,13 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   auto result = std::make_unique<prepared_group>(group_owner{owner.lease, std::move(owner.split)},
                                                  std::move(hints));
   result->set_contract_payload(contract, {}, {});
-  result->first_file = first_file;
-  result->charge     = charge;
-  result->sources    = std::move(sources);
-  result->options    = std::move(options);
-  result->positions  = row_lineage{row_position_state::identity, std::move(domain)};
+  result->first_file   = first_file;
+  result->charge       = charge;
+  result->buffer_limit = charge.device_bytes - limits.workspace_bytes;
+  if (!prefers_bulk_materialize(sources, options)) result->buffer_limit -= charge.compressed_bytes;
+  result->sources   = std::move(sources);
+  result->options   = std::move(options);
+  result->positions = row_lineage{row_position_state::identity, std::move(domain)};
   result->positions.validate(charge.rows);
   return result;
 }
@@ -198,12 +211,17 @@ class scheduled_group final : public scan_info {
   explicit scheduled_group(std::unique_ptr<prepared_group> value)
     : host_(value->preparation_bytes()),
       decoded_(value->estimated_bytes()),
-      contract_(value->contract_id()),
+      issued_contract_(value->contract_id()),
       generation_(value->generation),
       value_(std::move(value))
   {
+    set_contract_payload(issued_contract_, {}, {});
   }
-  scan_contract_id contract_id() const override { return contract_; }
+  bool matches(scan_contract_id contract, uint64_t generation) const
+  {
+    return generation == generation_ && contract == issued_contract_ && contract_id() == contract &&
+           certificates().empty() && dependencies().empty();
+  }
   size_t preparation_bytes() const noexcept override { return host_; }
   size_t estimated_bytes() const noexcept override { return decoded_; }
   std::unique_ptr<prepared_group> take() const
@@ -211,11 +229,10 @@ class scheduled_group final : public scan_info {
     if (taken_.test_and_set()) throw std::logic_error("Paimon group already consumed");
     return std::move(value_);
   }
-  uint64_t generation() const { return generation_; }
 
  private:
   size_t host_, decoded_;
-  const scan_contract_id contract_;
+  const scan_contract_id issued_contract_;
   const uint64_t generation_;
   mutable std::atomic_flag taken_{};
   mutable std::unique_ptr<prepared_group> value_;
@@ -249,13 +266,13 @@ class append_coalescer final : public batch_coalescer {
 };
 }  // namespace
 
-std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
-                                        std::size_t first_file,
-                                        scan_contract_id contract,
-                                        group_limits limits,
-                                        reserve_group const& reserve,
-                                        io::ioctx_resolver const& resolve,
-                                        scan_manager::preparation_stop_token stop)
+std::unique_ptr<prepared_group> testing::prepare(std::shared_ptr<append_split const> split,
+                                                 std::size_t first_file,
+                                                 scan_contract_id contract,
+                                                 group_limits limits,
+                                                 reserve_group const& reserve,
+                                                 io::ioctx_resolver const& resolve,
+                                                 scan_manager::preparation_stop_token stop)
 {
   check_stop(stop);
   if (!split || !contract || first_file >= split->files.size())
@@ -281,7 +298,7 @@ gpu_ingestible::preparation_source make_append_source(
 {
   if (!contract || !generation || !reserve || !bind_wakeup || !resolve)
     throw std::invalid_argument("Invalid Paimon append source");
-  validate_input(splits);
+  validate_input(splits, limits);
   auto busy = std::make_shared<std::atomic_bool>(false);
   gpu_ingestible::preparation_source source;
   source.bind_wakeup = std::move(bind_wakeup);
@@ -338,7 +355,7 @@ std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
                                                 scan_manager::preparation_stop_token stop)
 {
   auto const* batch = dynamic_cast<scheduled_group const*>(&input);
-  if (!batch || batch->contract_id() != contract || batch->generation() != generation)
+  if (!batch || !batch->matches(contract, generation))
     throw std::invalid_argument("Wrong Paimon append binding");
   return decode(batch->take(), stream, mr, stop);
 }
@@ -346,7 +363,7 @@ std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
 decoded_group::decoded_group(std::unique_ptr<prepared_group> group,
                              rmm::device_async_resource_ref mr)
   : input(std::move(group)),
-    device(cuda::mr::any_resource<cuda::mr::device_accessible>{mr}, input->charge.device_bytes)
+    device(cuda::mr::any_resource<cuda::mr::device_accessible>{mr}, input->buffer_limit)
 {
 }
 std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,

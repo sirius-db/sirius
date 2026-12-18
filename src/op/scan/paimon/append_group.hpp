@@ -145,4 +145,19 @@ inline group_size next_group(std::span<file const> files, std::size_t columns, g
   if (!g.files && !files.empty()) throw std::length_error("Paimon file exceeds decode budget");
   return g;
 }
+
+// Reject deterministic file-size and row-count failures before admitting
+// any work. This does not reserve capacity or advance the live cursor.
+inline void validate_input(std::span<std::shared_ptr<append_split const> const> splits,
+                           group_limits limits)
+{
+  validate_input(splits);
+  for (auto const& split : splits) {
+    auto remaining = std::span<file const>{split->files};
+    while (!remaining.empty()) {
+      auto const group = next_group(remaining, split->projection().size(), limits);
+      remaining        = remaining.subspan(group.files);
+    }
+  }
+}
 }  // namespace sirius::op::scan::paimon_parquet

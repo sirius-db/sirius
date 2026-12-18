@@ -7,6 +7,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <catch.hpp>
 #include <core_functions_extension.hpp>
@@ -45,7 +46,7 @@ struct fixture {
   auto open(std::size_t first                         = 0,
             std::shared_ptr<cucascade::io::ioctx> ctx = sirius::test::make_test_local_ioctx())
   {
-    return prepare(
+    return testing::prepare(
       split,
       first,
       42,
@@ -77,14 +78,16 @@ struct fixture {
     std::error_code ec;
     fs::remove_all(dir, ec);
   }
-  void write(int rows, std::string codec = "ZSTD")
+  void write(int rows, std::string codec = "ZSTD", std::string key = "i%13")
   {
-    auto index = std::to_string(split->files.size());
-    auto path  = (dir / (index + ".parquet")).string();
-    auto res   = con.Query("COPY (SELECT i%13 AS k, i AS unused, CASE WHEN i%5!=0 THEN (i%17-7+" +
-                         index + ")::DECIMAL(15,2) END AS v FROM range(" + std::to_string(rows) +
-                         ") t(i)) TO '" + path + "' (FORMAT PARQUET, COMPRESSION " + codec +
-                         ", ROW_GROUP_SIZE 2048, FIELD_IDS {k:41,unused:5,v:11})");
+    auto index     = std::to_string(split->files.size());
+    auto path      = (dir / (index + ".parquet")).string();
+    auto precision = std::to_string(split->fields.front().precision);
+    auto res =
+      con.Query("COPY (SELECT " + key + " AS k, i AS unused, CASE WHEN i%5!=0 THEN (i%17-7+" +
+                index + ")::DECIMAL(" + precision + ",2) END AS v FROM range(" +
+                std::to_string(rows) + ") t(i)) TO '" + path + "' (FORMAT PARQUET, COMPRESSION " +
+                codec + ", ROW_GROUP_SIZE 2048, FIELD_IDS {k:41,unused:5,v:11})");
     if (res->HasError()) { FAIL(res->GetError()); }
     split->files.push_back({path, static_cast<int64_t>(fs::file_size(path)), rows, 4});
   }
@@ -172,6 +175,120 @@ TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with ex
   REQUIRE((download<cudf::bitmask_type>(view.column(1).null_mask(), 1)[0] & 15) == 11);
 }
 
+TEST_CASE("Paimon append reads decimal precision endpoints with nullable BIGINT",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  SECTION("precision 10") { f.split->fields.front().precision = 10; }
+  SECTION("precision 18") { f.split->fields.front().precision = 18; }
+  f.write(3, "ZSTD", "NULLIF(i, 1)");
+  rmm::cuda_stream stream;
+  auto batch = decode(f.open(), stream, cudf::get_current_device_resource_ref(), {});
+  auto view  = batch->view();
+  REQUIRE(view.num_rows() == 3);
+  auto k = view.column(1);
+  REQUIRE(k.null_count() == 1);
+  REQUIRE((download<cudf::bitmask_type>(k.null_mask(), 1)[0] & 7) == 5);
+  REQUIRE(download<int64_t>(k.head(), 3)[2] == 2);
+  auto cents = download<int64_t>(view.column(0).head(), 3);
+  REQUIRE(cents[1] == -600);
+  REQUIRE(cents[2] == -500);
+}
+
+TEST_CASE("Paimon append bounds projected workspace across files and row groups",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  f.write(5017);
+  f.split->projection_count = 1;
+  uint64_t projected        = 0;
+  {
+    auto group = f.open();
+    for (auto const& src : group->sources) {
+      REQUIRE(src.metadata->row_groups.size() > 1);
+      for (auto const& rg : src.metadata->row_groups) {
+        // DuckDB wrote k, unused, v. Only v was requested.
+        auto const& v = rg.columns.at(2).meta_data;
+        REQUIRE(v.path_in_schema.at(0) == "v");
+        projected += v.total_uncompressed_size;
+      }
+    }
+  }
+  REQUIRE(f.lease.expired());
+  f.limits.workspace_bytes = projected - 1;
+  REQUIRE_THROWS_AS(f.open(), std::length_error);
+  REQUIRE(f.lease.expired());
+  f.limits.workspace_bytes = projected;
+  auto exact               = f.open();
+  REQUIRE(exact->charge.files == 2);
+  REQUIRE(exact->buffer_limit + projected + exact->charge.compressed_bytes ==
+          exact->charge.device_bytes);
+}
+
+TEST_CASE("Paimon append measures decode allocations and enforces the output grant",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(5000);
+  f.write(5017);
+  rmm::cuda_stream stream;
+  using clock       = std::chrono::steady_clock;
+  auto const start  = clock::now();
+  auto group        = f.open();
+  auto const ready  = clock::now();
+  auto const grant  = group->buffer_limit;
+  auto const budget = group->charge.device_bytes;
+  uint64_t chunks   = 0;
+  for (auto const& src : group->sources)
+    for (auto const& rg : src.metadata->row_groups)
+      for (auto const i : {0, 2})
+        chunks += rg.columns.at(i).meta_data.total_compressed_size;
+  REQUIRE(chunks > 0);
+  REQUIRE(chunks <= group->charge.compressed_bytes);
+  REQUIRE(grant < budget);
+  auto mr = cudf::get_current_device_resource_ref();
+  SECTION("insufficient output space cannot borrow workspace")
+  {
+    group->buffer_limit = 1;
+    REQUIRE_THROWS_AS(decode(std::move(group), stream, mr, {}), rmm::out_of_memory);
+    REQUIRE(f.lease.expired());
+    return;
+  }
+  SECTION("successful read")
+  {
+    // Test only. Count both allocations routed through the explicit
+    // resource and cuDF scratch on the current device, without double counting.
+    cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{mr};
+    rmm::mr::statistics_resource_adaptor total{upstream};
+    rmm::mr::statistics_resource_adaptor handed{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::device_async_resource_ref{total}}};
+    struct restore_device {
+      cuda::mr::any_resource<cuda::mr::device_accessible> previous;
+      ~restore_device() { cudf::set_current_device_resource(std::move(previous)); }
+    } restore{cudf::set_current_device_resource(rmm::device_async_resource_ref{total})};
+    auto const begin = clock::now();
+    auto batch       = decode(std::move(group), stream, rmm::device_async_resource_ref{handed}, {});
+    auto const end   = clock::now();
+    auto const peak  = total.get_bytes_counter().peak;
+    auto const supplied = handed.get_bytes_counter().peak;
+    std::cout << "paimon_append prepare_ns="
+              << std::chrono::duration_cast<std::chrono::nanoseconds>(ready - start).count()
+              << " read_decode_join_ns="
+              << std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()
+              << " projected_compressed_bytes=" << chunks << " explicit_mr_peak=" << supplied
+              << " observed_device_peak=" << peak << " device_grant=" << budget << '\n';
+    REQUIRE(supplied > 0);
+    REQUIRE(static_cast<uint64_t>(supplied) <= grant);
+    REQUIRE(peak >= supplied);
+    REQUIRE(static_cast<uint64_t>(peak) <= budget);
+    check_output(*batch, *f.split, 0);
+    batch.reset();
+    REQUIRE(handed.get_bytes_counter().value == 0);
+    REQUIRE(f.lease.expired());
+  }
+}
+
 TEST_CASE("Paimon append rejects mismatched footer evidence and returns its grant",
           "[scan][paimon_append]")
 {
@@ -212,6 +329,16 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
   SECTION("codec")
   {
     f.write(2048, "GZIP");
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("timestamp annotation")
+  {
+    f.write(100, "ZSTD", "TIMESTAMP '2024-01-01'");
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  }
+  SECTION("unsigned annotation")
+  {
+    f.write(100, "ZSTD", "i::UBIGINT");
     REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
   }
   SECTION("footer")
@@ -492,6 +619,8 @@ struct scheduled_scan {
   std::counting_semaphore<> published{0};
   std::binary_semaphore pressure{0};
   bool relabel = false;
+  std::exception_ptr reserve_error;
+  std::atomic<int> claims{};
   std::optional<sm::stop_reason> first_stop;
   sm::preparation_wakeup wake;
   std::shared_ptr<prep::sink> out = std::make_shared<prep::sink>();
@@ -517,6 +646,8 @@ struct scheduled_scan {
       17,
       limits,
       [this](group_size const& g) -> std::shared_ptr<void const> {
+        ++claims;
+        if (reserve_error) std::rethrow_exception(reserve_error);
         if (!g.host_bytes || !g.device_bytes) throw std::logic_error("Missing charge");
         if (live >= capacity) {
           if (++denied == 1) pressure.release();
@@ -575,6 +706,63 @@ auto const& metadata(sirius::op::operator_data& input)
   return dynamic_cast<sirius::op::scan::scan_operator_input&>(input).get_scan_info();
 }
 
+TEST_CASE("Paimon append fails before publication on claim errors",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(10);
+  scheduled_scan run;
+  SECTION("late impossible file is rejected before scheduling")
+  {
+    f.limits.files = 1;
+    f.write(20);
+    f.split->files.back().file_size = f.limits.compressed_bytes + 1;
+    REQUIRE_THROWS_AS(run.start(f.limits, {f.split}), std::length_error);
+    REQUIRE(run.claims.load() == 0);
+    REQUIRE_FALSE(run.runner.owner.joinable());
+    return;
+  }
+  SECTION("limit")
+  {
+    run.reserve_error = std::make_exception_ptr(std::length_error("query grant limit"));
+  }
+  SECTION("cancellation")
+  {
+    run.reserve_error = std::make_exception_ptr(
+      std::system_error(std::make_error_code(std::errc::operation_canceled)));
+  }
+  run.start(f.limits, {f.split});
+  run.runner.finish();
+  REQUIRE(run.runner.completion.terminal_error() == run.reserve_error);
+  REQUIRE(run.claims.load() == 1);
+  REQUIRE(run.opened.load() == 0);
+  REQUIRE(run.live.load() == 0);
+  REQUIRE_FALSE(run.published.try_acquire());
+  REQUIRE(run.out->connector->is_closed());
+}
+
+TEST_CASE("Paimon append rejects a relabeled publication under either contract",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(10);
+  scheduled_scan run;
+  run.relabel = true;
+  run.start(f.limits, {f.split});
+  auto input       = run.next();
+  auto const& info = metadata(*input);
+  REQUIRE(info.contract_id() == 43);
+  rmm::cuda_stream stream;
+  for (auto contract : {42, 43}) {
+    REQUIRE_THROWS_AS(
+      decode_scheduled(info, contract, 17, stream, cudf::get_current_device_resource_ref(), {}),
+      std::invalid_argument);
+  }
+  input.reset();
+  run.runner.finish();
+  REQUIRE(run.live.load() == 0);
+}
+
 TEST_CASE("Paimon append resumes bounded groups without skipping files under pressure",
           "[scan][paimon_append][paimon_append_schedule]")
 {
@@ -589,7 +777,6 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   left->files.resize(3);
   right->files.erase(right->files.begin(), right->files.begin() + 3);
   ++right->split_index;
-  run.relabel = true;
   run.start(f.limits, {left, right});
   size_t unit = 0;
   for (size_t first : {0, 2, 3}) {

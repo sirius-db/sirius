@@ -182,3 +182,21 @@ TEST_CASE("Paimon scheduled splits must describe one authorized input",
   SECTION("file alias") { next->files.front() = first->files.back(); }
   REQUIRE_THROWS_AS(validate_input(splits), std::invalid_argument);
 }
+
+TEST_CASE("Paimon rejects an oversized later file before the first grant",
+          "[scan][paimon_append][paimon_append_host][paimon_append_schedule]")
+{
+  auto split = std::make_shared<append_split>(example());
+  std::vector<std::shared_ptr<append_split const>> splits{split};
+  group_limits limits{1, 110, 142, 1646, 32, 512};
+  REQUIRE_NOTHROW(validate_input(splits, limits));
+  SECTION("same split") { split->files.back().file_size = 111; }
+  SECTION("later split")
+  {
+    auto tail = std::make_shared<append_split>(*split);
+    tail->split_index++;
+    tail->files = {{"/p/d", 90, 33, 4}};
+    splits.push_back(tail);
+  }
+  REQUIRE_THROWS_AS(validate_input(splits, limits), std::length_error);
+}

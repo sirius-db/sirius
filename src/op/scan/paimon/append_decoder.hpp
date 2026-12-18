@@ -28,6 +28,9 @@ struct prepared_group final : group_owner, scan_info {
   uint64_t generation{}, unit{};
   std::size_t first_file{};
   group_size charge{};
+  // General reads supply the resource for output. Bulk reads also use it
+  // for the compressed chunks. Neither may borrow the workspace allowance.
+  uint64_t buffer_limit{};
   row_lineage positions;
   std::vector<parquet_source> sources;
   cudf::io::parquet_reader_options options =
@@ -37,9 +40,9 @@ struct prepared_group final : group_owner, scan_info {
   std::size_t preparation_bytes() const noexcept override { return charge.host_bytes; }
 };
 
-// The caller submits one group per preparation task and advances by charge.files
-// on success. All aliases of the split must stay immutable through last use.
-// Retry and worker scheduling belong to the caller.
+// Direct fixture entry for tests of the worker and file lifetime. Production
+// scans use make_append_source and decode_scheduled in append_source.hpp.
+namespace testing {
 std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
                                         std::size_t first_file,
                                         scan_contract_id contract,
@@ -47,6 +50,8 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
                                         reserve_group const& reserve,
                                         io::ioctx_resolver const& resolve,
                                         scan_manager::preparation_stop_token stop);
+
+}  // namespace testing
 
 // The table's buffers retain a reference to device. Keep both at stable
 // addresses and lend only a view to downstream operations.
