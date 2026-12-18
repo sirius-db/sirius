@@ -171,6 +171,19 @@ static std::optional<std::size_t> through_projection_map(ProjectionMap const& pr
   return std::nullopt;
 }
 
+/// Only pins covering every column of this scan can supply its rows.
+static auto covering_parquet_pins(duckdb::SiriusContext& sirius_context,
+                                  duckdb::LogicalGet& get,
+                                  std::vector<std::string> const& files,
+                                  duckdb::vector<std::string> const& source_names)
+{
+  auto entries = sirius_context.get_scan_manager().find_pinned_entries_for_parquet_files(files);
+  std::erase_if(entries, [&](auto const& entry) {
+    return entry->cache_info.column_projection_for(get.GetColumnIds(), source_names).empty();
+  });
+  return entries;
+}
+
 /// Output positions of a parquet scan's columns that the pinned copy of the same files proved
 /// distinct at pin time (see late_mat::unique_probe: no nulls and no repeated value across the
 /// whole table), each a single-column key. Only the scan's own files count, so a filter or
@@ -188,11 +201,8 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const files = resolve_parquet_scan_file_paths(
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   if (files.empty()) { return {}; }
-  auto entries = sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files);
   auto const source_names = scan_source_names(get);
-  std::erase_if(entries, [&](auto const& entry) {
-    return entry->cache_info.column_projection_for(get.GetColumnIds(), source_names).empty();
-  });
+  auto const entries      = covering_parquet_pins(*sirius_context, get, files, source_names);
   if (entries.empty()) { return {}; }
   auto const proven_unique = [&](std::string const& name) {
     return std::ranges::all_of(entries, [&](auto const& entry) {
@@ -478,6 +488,14 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   // A small table has few files; each one is opened to count its rows.
   if (files.empty() || files.size() > max_read_files) { return {}; }
+  auto const source_names = scan_source_names(get);
+  // Even when pin_table_prove_unique_keys is off, a covering pin can supply older rows.
+  // A reread of the current files cannot establish uniqueness for those rows.
+  auto const sirius_context = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  if (sirius_context && !covering_parquet_pins(*sirius_context, get, files, source_names).empty()) {
+    return {};
+  }
+
   // One read_parquet per file: a list of files needs list_value, which a host that loads
   // core_functions as an extension does not give the private reader.
   std::string source = "(";
@@ -504,7 +522,6 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
       hive_partition_columns.insert(partition.index);
     }
   }
-  auto const source_names = scan_source_names(get);
   auto const& column_ids  = get.GetColumnIds();
   auto const& proj_ids    = get.projection_ids;
   std::vector<duckdb::idx_t> candidates;

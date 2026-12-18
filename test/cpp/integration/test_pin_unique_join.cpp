@@ -30,6 +30,7 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#include "transparent/join_dimension_after_aggregate.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -144,8 +145,8 @@ std::vector<std::string> gpu_answer(duckdb::Connection& con, std::string const& 
 }
 
 /// Plans @p sql with the Sirius plan generator on @p con 's context, without running it.
-duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(duckdb::Connection& con,
-                                                                     std::string const& sql)
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(
+  duckdb::Connection& con, std::string const& sql, std::size_t* moved_joins = nullptr)
 {
   auto& context = *con.context;
   con.Query("BEGIN TRANSACTION");
@@ -161,6 +162,11 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(duckdb::Con
     if (duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context)) {
       duckdb::Optimizer optimizer(*planner.binder, context);
       plan = optimizer.Optimize(std::move(plan));
+    }
+    if (moved_joins) {
+      // Exercise the pass on this small fixture even when key and label have the same width.
+      *moved_joins =
+        sirius::transparent::join_dimensions_after_aggregate(context, plan, *planner.binder, 0);
     }
     plan->ResolveOperatorTypes();
     duckdb::ColumnBindingResolver resolver;
@@ -846,6 +852,41 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
     CHECK(join_proven_unique(con, reads_payload));
     CHECK(gpu_answer(con, reads_payload) == cpu_answer(reads_payload));
     con.Query("CALL unpin_table('pin_unique_join_whole');");
+  }
+
+  SECTION("the current file cannot prove a pinned lookup label distinct")
+  {
+    // Only the second pin covers the label, which repeats there. The replacement file has
+    // distinct labels under the same names and types.
+    write_dim(unique_dim, "range AS k, range // 2 AS payload");
+    pin(con, unique_dim, "pin_unique_join_whole");
+    auto const sql =
+      "SELECT count(*), sum(total) FROM (SELECT d.payload, sum(f.v::DOUBLE) AS total "
+      "FROM read_parquet(" +
+      sirius::test::sql_literal(fact.string()) + ") f JOIN read_parquet(" +
+      sirius::test::sql_literal(unique_dim.string()) + ") d ON f.f_k = d.k GROUP BY d.payload)";
+    auto const pinned = cpu_answer(sql);
+    write_dim(unique_dim, "range AS k, range AS payload");
+    REQUIRE(cpu_answer(sql) != pinned);
+
+    auto const moves = [&] {
+      std::size_t moved = 0;
+      REQUIRE(sirius_plan(con, sql, &moved));
+      return moved;
+    };
+    CHECK(moves() == 0);
+    set_option(con, "SET pin_table_prove_unique_keys = false;");
+    CHECK(moves() == 0);
+    auto const before = sirius::test::get_transparent_execution_stats(con);
+    CHECK(gpu_answer(con, sql) == pinned);
+    sirius::test::require_execution_path(before,
+                                         sirius::test::get_transparent_execution_stats(con),
+                                         sirius::test::execution_path::gpu);
+    set_option(con, "RESET pin_table_prove_unique_keys;");
+
+    // The remaining key-only pin cannot serve this scan. Its label now comes from the file.
+    set_option(con, "CALL unpin_table('pin_unique_join_whole');");
+    CHECK(moves() == 1);
   }
 
   con.Query("CALL unpin_table('pin_unique_join_key_only');");
