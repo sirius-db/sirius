@@ -948,19 +948,26 @@ plan_description decode(std::string_view bytes)
   return description;
 }
 
-std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan)
+std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan,
+                               std::span<std::uint64_t const> swapped_joins)
 {
   std::string shape;
   fingerprint_of(plan, shape);
+  // A self-join can exchange the same files on the same keys with a pushed filter on just
+  // one side. All workers must send the filtered shards to the same exchange.
+  for (auto const position : swapped_joins) {
+    shape += std::format("/swap/{}", position);
+  }
   return fnv(shape);
 }
 
 plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                                std::size_t world,
-                               std::uint64_t sort_sample_bytes)
+                               std::uint64_t sort_sample_bytes,
+                               std::span<std::uint64_t const> swapped_joins)
 {
   plan_description description;
-  description.fingerprint = plan_fingerprint(*plan);
+  description.fingerprint = plan_fingerprint(*plan, swapped_joins);
   rewriter r;
   r.described         = &description;
   r.world             = world;
@@ -975,9 +982,10 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       cucascade::memory::memory_space& gpu,
                       std::uint64_t query,
                       exec::query_lifecycle_registry& lifecycle,
-                      parquet_footer_reader prefetch)
+                      parquet_footer_reader prefetch,
+                      std::span<std::uint64_t const> swapped_joins)
 {
-  if (plan_fingerprint(*plan) != description.fingerprint) {
+  if (plan_fingerprint(*plan, swapped_joins) != description.fingerprint) {
     throw sirius::invalid_input_exception(
       "distributed execution: the plan's description was made for another plan than this "
       "worker's");
@@ -1010,7 +1018,8 @@ std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_o
                                         std::uint64_t sort_sample_bytes,
                                         plan_scans* scans,
                                         plan_description const* given,
-                                        parquet_footer_reader prefetch)
+                                        parquet_footer_reader prefetch,
+                                        std::span<std::uint64_t const> swapped_joins)
 {
   if (given) {
     // Another worker decided, for every worker: nothing to decide here. Each scan took its
@@ -1022,13 +1031,15 @@ std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_o
         given->scans.size());
     }
     SIRIUS_LOG_INFO("distributed plan: query {} follows a given description", query);
-    instantiate_plan(plan, *given, service, gpu, query, lifecycle, std::move(prefetch));
+    instantiate_plan(
+      plan, *given, service, gpu, query, lifecycle, std::move(prefetch), swapped_joins);
     return std::nullopt;
   }
   // Each worker decides for itself, and the workers then compare what they decided.
-  auto description = describe_plan(plan, service->world_size(), sort_sample_bytes);
+  auto description = describe_plan(plan, service->world_size(), sort_sample_bytes, swapped_joins);
   if (scans) { description.scans = std::move(scans->made); }
-  instantiate_plan(plan, description, service, gpu, query, lifecycle, std::move(prefetch));
+  instantiate_plan(
+    plan, description, service, gpu, query, lifecycle, std::move(prefetch), swapped_joins);
   return description;
 }
 
@@ -1059,11 +1070,20 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::uint64_t sort_sample_bytes,
                      plan_scans* scans,
                      plan_description const* given,
-                     parquet_footer_reader prefetch)
+                     parquet_footer_reader prefetch,
+                     std::span<std::uint64_t const> swapped_joins)
 {
   try {
-    auto const own = prepare(
-      plan, service, gpu, query, lifecycle, sort_sample_bytes, scans, given, std::move(prefetch));
+    auto const own = prepare(plan,
+                             service,
+                             gpu,
+                             query,
+                             lifecycle,
+                             sort_sample_bytes,
+                             scans,
+                             given,
+                             std::move(prefetch),
+                             swapped_joins);
     start(own ? *own : *given, *service, gpu, query);
   } catch (...) {
     // The query is numbered, so a peer that planned it may already wait for this worker in the

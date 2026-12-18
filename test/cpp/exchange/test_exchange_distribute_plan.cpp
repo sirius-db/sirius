@@ -32,6 +32,7 @@
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "operator/sort_range_test_utils.hpp"
+#include "planner/build_side_choice.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -46,7 +47,9 @@
 #include <duckdb.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/planner/logical_operator.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -215,7 +218,9 @@ struct fixture {
   /// The one-process plan of @p sql that GPU execution runs: the copy of DuckDB's plan that
   /// `sirius_optimizer_hook` captures after Sirius's logical rewrites, such as the subquery
   /// aggregate reuse.
-  plan lowered_after_rewrites(std::string const& sql)
+  plan lowered_after_rewrites(
+    std::string const& sql,
+    std::function<void(duckdb::LogicalOperator&)> const& before_binding = {})
   {
     REQUIRE_FALSE(con->Query("SET gpu_execution = true")->HasError());
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
@@ -225,6 +230,7 @@ struct fixture {
     REQUIRE(state);
     auto captured = state->take_captured_plan_if_current();
     REQUIRE(captured);
+    if (before_binding) { before_binding(*captured); }
     physical_planner planner(*con->context);
     auto p = planner.lowered(std::move(captured));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
@@ -853,6 +859,30 @@ TEST_CASE("instantiate_plan builds a description only into a plan whose joins it
   auto const instantiate = [&](plan& p, sirius::planner::plan_description const& description) {
     sirius::planner::instantiate_plan(p, description, c.all[1].service, f.gpu(), 7, c.lifecycle);
   };
+
+  SECTION("a self-join cannot follow a description made with the opposite build side")
+  {
+    sirius::test::disabled_optimizers_guard shape{
+      *f.con, "statistics_propagation,join_order,build_side_probe_side"};
+    sirius::test::scoped_sirius_setting no_dynamic_filter{*f.con, "enable_dynamic_filter", false};
+    auto const sql = "SELECT sum(a.v - b.v) FROM big a JOIN big b ON a.k = b.k WHERE a.v < 5";
+    // Each worker plans the same SQL. The 100,000-row build is between their GPU budgets.
+    std::vector<std::uint64_t> swaps;
+    auto described = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      swaps = sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 1);
+    });
+    auto mine      = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      REQUIRE(
+        sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 10'000'000).empty());
+    });
+    REQUIRE(swaps == std::vector<std::uint64_t>{0});
+    REQUIRE(operators_of(*described) == operators_of(*mine));
+    auto const description = sirius::planner::describe_plan(described, 3, 0, swaps);
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring("made for another plan"));
+    CHECK_NOTHROW(sirius::planner::instantiate_plan(
+      described, description, c.all[1].service, f.gpu(), 7, c.lifecycle, {}, swaps));
+  }
 
   SECTION("the same operators with a join that publishes filters are another plan")
   {

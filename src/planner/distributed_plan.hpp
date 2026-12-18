@@ -156,9 +156,11 @@ struct plan_description {
 [[nodiscard]] plan_description decode(std::string_view bytes);
 
 /// A number for the operators of @p plan and how they nest, before any exchange is in it.
-/// A hash join adds its type and the dynamic filter keys it publishes: what its record depends
-/// on besides the estimates.
-[[nodiscard]] std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan);
+/// A hash join adds its type and the dynamic filter keys it publishes. The logical joins in
+/// @p swapped_joins changed sides before lowering (swap_unfiltered_builds). The physical shape
+/// alone cannot distinguish the two orientations of a self-join.
+[[nodiscard]] std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan,
+                                             std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief Decides how @p plan, after insert_gpu_pipeline_operators, runs on @p world workers.
@@ -167,12 +169,14 @@ struct plan_description {
  * rewrite" in docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange.
  *
  * @param sort_sample_bytes As distribute_plan's.
+ * @param swapped_joins As plan_fingerprint's.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer.
  */
 [[nodiscard]] plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                                              std::size_t world,
-                                             std::uint64_t sort_sample_bytes = 0);
+                                             std::uint64_t sort_sample_bytes              = 0,
+                                             std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief Builds @p description into @p plan: this worker's exchanges, filter merges and sort
@@ -181,6 +185,7 @@ struct plan_description {
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
  * @param prefetch Reads the footers of each INNER hash join's plain Parquet probe scan into the
  *        scan manager's cache before the scan needs them; empty reads none.
+ * @param swapped_joins As plan_fingerprint's, from this worker's own plan.
  * @throws sirius::invalid_input_exception if @p description was made for another plan: its
  *         fingerprint is not this plan's, or one of its records does not fit its place.
  */
@@ -190,7 +195,8 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       cucascade::memory::memory_space& gpu,
                       std::uint64_t query,
                       exec::query_lifecycle_registry& lifecycle,
-                      parquet_footer_reader prefetch = {});
+                      parquet_footer_reader prefetch               = {},
+                      std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief Fails @p query on every worker unless every worker built the same description.
@@ -237,6 +243,7 @@ void require_same_description(plan_description const& description,
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
  * @param prefetch As instantiate_plan's.
+ * @param swapped_joins As plan_fingerprint's, from this worker's own plan.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
@@ -247,10 +254,11 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0,
-                     plan_scans* scans               = nullptr,
-                     plan_description const* given   = nullptr,
-                     parquet_footer_reader prefetch  = {});
+                     std::uint64_t sort_sample_bytes              = 0,
+                     plan_scans* scans                            = nullptr,
+                     plan_description const* given                = nullptr,
+                     parquet_footer_reader prefetch               = {},
+                     std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before

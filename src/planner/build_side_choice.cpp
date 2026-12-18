@@ -28,6 +28,7 @@
 #include <log/logging.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -36,10 +37,8 @@ namespace sirius::planner {
 
 namespace {
 
-bool swappable(duckdb::LogicalOperator const& op)
+bool swappable(duckdb::LogicalComparisonJoin const& join)
 {
-  if (op.type != duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) { return false; }
-  auto const& join = op.Cast<duckdb::LogicalComparisonJoin>();
   return join.join_type == duckdb::JoinType::INNER && join.duplicate_eliminated_columns.empty() &&
          std::all_of(join.conditions.begin(),
                      join.conditions.end(),
@@ -166,31 +165,42 @@ bool at_least(std::uint64_t rows, std::uint64_t width, std::uint64_t bytes)
   return rows >= bytes / width + (bytes % width == 0 ? 0 : 1);
 }
 
+struct build_choices {
+  std::uint64_t next_join = 0;
+  std::vector<std::uint64_t> swapped;
+};
+
 /// swap_unfiltered_builds on @p plan, whose output keeps its column order if @p keeps_order.
-std::size_t swap_below(duckdb::ClientContext& context,
-                       duckdb::LogicalOperator& plan,
-                       std::uint64_t min_build_bytes,
-                       bool keeps_order)
+void swap_below(duckdb::ClientContext& context,
+                duckdb::LogicalOperator& plan,
+                std::uint64_t min_build_bytes,
+                bool keeps_order,
+                build_choices& choices)
 {
   // DuckDB's own swap runs before its last column lifetime pass, which rebuilds the projection
   // maps. This one runs after it: a swap below reorders the output of a child of @p plan, in which
   // @p plan's projection maps hold positions.
-  auto const positional = reads_by_position(plan);
   auto const maps       = projection_maps(plan);
-  std::size_t swapped   = 0;
+  auto const positional = reads_by_position(plan);
+  auto const before     = choices.swapped.size();
   for (std::size_t i = 0; i < plan.children.size(); ++i) {
-    swapped += swap_below(context,
-                          *plan.children[i],
-                          min_build_bytes,
-                          positional || child_keeps_order(plan, i, maps, keeps_order));
+    swap_below(context,
+               *plan.children[i],
+               min_build_bytes,
+               positional || child_keeps_order(plan, i, maps, keeps_order),
+               choices);
   }
-  if (swapped > 0) { remap(plan, maps); }
-  if (keeps_order || !swappable(plan)) { return swapped; }
+  if (choices.swapped.size() != before) { remap(plan, maps); }
+  if (plan.type != duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) { return; }
+  // Number every comparison join before checking its eligibility or this worker's threshold.
+  auto const position = choices.next_join++;
+  auto& join          = plan.Cast<duckdb::LogicalComparisonJoin>();
+  if (keeps_order || !swappable(join)) { return; }
   auto& probe = *plan.children[0];
   auto& build = *plan.children[1];
   if (build_subtree_is_filtering(build) || build_relation_is_opaque(build) ||
       !build_subtree_is_filtering(probe)) {
-    return swapped;
+    return;
   }
   auto const build_rows  = build.EstimateCardinality(context);
   auto const build_width = row_bytes(build);
@@ -203,20 +213,21 @@ std::size_t swap_below(duckdb::ClientContext& context,
     min_build_bytes,
     swap ? "swapped" : "kept");
   if (swap) {
-    flip(plan.Cast<duckdb::LogicalComparisonJoin>());
-    ++swapped;
+    flip(join);
+    choices.swapped.push_back(position);
   }
-  return swapped;
 }
 
 }  // namespace
 
-std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
-                                   duckdb::LogicalOperator& plan,
-                                   std::uint64_t min_build_bytes)
+std::vector<std::uint64_t> swap_unfiltered_builds(duckdb::ClientContext& context,
+                                                  duckdb::LogicalOperator& plan,
+                                                  std::uint64_t min_build_bytes)
 {
   // The plan's output is the query's result, whose columns are in order.
-  return swap_below(context, plan, min_build_bytes, true);
+  build_choices choices;
+  swap_below(context, plan, min_build_bytes, true, choices);
+  return std::move(choices.swapped);
 }
 
 }  // namespace sirius::planner

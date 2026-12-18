@@ -19,8 +19,8 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 
-#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace sirius::planner {
 
@@ -39,9 +39,10 @@ namespace sirius::planner {
 /// The two sides' sizes are not compared: DuckDB's estimate for the filtered side is too high
 /// (7 times for q9 at SF100000).
 ///
-/// @return The number of swapped joins.
-std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
-                                   duckdb::LogicalOperator& plan,
-                                   std::uint64_t min_build_bytes);
+/// @return The zero-based positions of the swapped comparison joins, in postorder of the
+/// original tree. Distributed workers compare these even when both sides scan the same files.
+std::vector<std::uint64_t> swap_unfiltered_builds(duckdb::ClientContext& context,
+                                                  duckdb::LogicalOperator& plan,
+                                                  std::uint64_t min_build_bytes);
 
 }  // namespace sirius::planner

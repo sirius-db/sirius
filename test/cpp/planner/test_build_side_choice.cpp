@@ -59,7 +59,7 @@ void rewrite(duckdb::OptimizerExtensionInput& input,
     from = from->children[0].get();
   }
   request.swapped =
-    sirius::planner::swap_unfiltered_builds(input.context, *from, request.min_build_bytes);
+    sirius::planner::swap_unfiltered_builds(input.context, *from, request.min_build_bytes).size();
   request.plan = plan->ToString();
 }
 
@@ -201,7 +201,7 @@ TEST_CASE_METHOD(build_side_fixture,
   expect_swapped(1, sql, 6'000);
   // ExtractPlan runs the column binding resolver after the optimizer hook above.
   auto plan = con.ExtractPlan(sql);
-  CHECK(sirius::planner::swap_unfiltered_builds(*con.context, *plan, 6'000) == 0);
+  CHECK(sirius::planner::swap_unfiltered_builds(*con.context, *plan, 6'000).empty());
 }
 
 TEST_CASE_METHOD(build_side_fixture,
