@@ -27,12 +27,12 @@ EXPRESSION = (
     '<Expression success="true" filename="plan.cpp" line="12" type="REQUIRE">'
     "<Original>rows == 3</Original><Expanded>3 == 3</Expanded></Expression>"
 )
-DISCOVERY = f"<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags>{SOURCE}</TestCase></MatchingTests>"
+DISCOVERY = f"<MatchingTests><TestCase><Name>planner</Name><ClassName/><Tags>[planner]</Tags>{SOURCE}</TestCase></MatchingTests>"
 ASSERTIONS = (
     '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
 )
 EXECUTION = f"""<Catch2TestRun filters="[planner]" xml-format-version="3">
-<TestCase name="planner" tags="[planner]">{EXPRESSION}<OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="planner" tags="[planner]" filename="plan.cpp" line="10">{EXPRESSION}<OverallResult success="true" skips="0"/></TestCase>
 {ASSERTIONS}
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -86,6 +86,18 @@ class PaimonSdkReportsTest(unittest.TestCase):
                     "</MatchingTests>", DISCOVERY.removeprefix("<MatchingTests>")
                 )
             )
+
+    def test_case_location_must_match_discovery(self):
+        for bad in (
+            EXECUTION.replace('filename="plan.cpp"', "", 1),
+            EXECUTION.replace('filename="plan.cpp"', 'filename="other.cpp"', 1),
+            EXECUTION.replace('line="10"', ""),
+            EXECUTION.replace('line="10"', 'line="12"'),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(execution=bad)
+        with self.assertRaises(ValueError):
+            self.verify(discovery=DISCOVERY.replace("<ClassName/>", ""))
 
     def test_failure_or_skip_with_successful_totals(self):
         for bad_outcome in ('success="false" skips="0"', 'success="true" skips="1"'):
@@ -249,12 +261,14 @@ for name in names:
     if listing:
         node = ET.SubElement(doc, "TestCase")
         ET.SubElement(node, "Name").text = name
+        ET.SubElement(node, "ClassName")
         ET.SubElement(node, "Tags").text = tags
         source = ET.SubElement(node, "SourceInfo")
         ET.SubElement(source, "File").text = "plan.cpp"
         ET.SubElement(source, "Line").text = "10"
     else:
-        node = ET.SubElement(doc, "TestCase", name=name, tags=tags)
+        line = "11" if mode == "arrow-moved" and tag == "[arrow_driver]" else "10"
+        node = ET.SubElement(doc, "TestCase", name=name, tags=tags, filename="plan.cpp", line=line)
         if mode != "vacant" or name != names[0]:
             expr = ET.SubElement(node, "Expression", success="true", filename="plan.cpp", line="12", type="REQUIRE")
             if mode != "hollow":
@@ -325,6 +339,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
+                if mode == "arrow-moved":
+                    self.assertIn("case location differs from discovery", result.stderr)
                 if mode.startswith("arrow-replace-"):
                     self.assertIn(
                         "required Catch2 cases were not discovered", result.stderr
@@ -338,6 +354,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "empty",
             "vacant",
             "hollow",
+            "arrow-moved",
             "wrong-filter",
             "contradiction",
             "omit",

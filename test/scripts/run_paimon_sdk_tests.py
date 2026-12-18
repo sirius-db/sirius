@@ -105,18 +105,20 @@ def read_discovery(discovery_path, selector, minimum, required):
     if any(
         len(case.findall("Name")) != 1
         or len(case.findall("Tags")) != 1
-        or len(case.findall("ClassName")) > 1
+        or len(case.findall("ClassName")) != 1
         or not matches_group(case.findtext("Tags") or "", selector)
         for case in cases
     ):
         raise ValueError(f"discovery returned a case outside {selector}")
+    discovered = unique_names([case.findtext("Name") for case in cases])
+    locations = {}
     for case in cases:
         (source,) = case.findall("SourceInfo")
         (filename,) = source.findall("File")
         (line,) = source.findall("Line")
         if not valid_location(filename.text, line.text):
             raise ValueError("missing Catch2 test location")
-    discovered = unique_names([case.findtext("Name") for case in cases])
+        locations[case.findtext("Name")] = (filename.text, line.text)
     if len(discovered) < minimum:
         raise ValueError(
             f"discovered {len(discovered)} cases, expected at least {minimum}"
@@ -126,10 +128,11 @@ def read_discovery(discovery_path, selector, minimum, required):
             f"required Catch2 cases were not discovered: {sorted(missing)}"
         )
 
-    return discovered
+    return locations
 
 
-def verify_execution(execution_path, selector, discovered):
+def verify_execution(execution_path, selector, locations):
+    discovered = locations.keys()
     execution = ET.parse(execution_path).getroot()
     if (
         execution.tag != "Catch2TestRun"
@@ -175,6 +178,9 @@ def verify_execution(execution_path, selector, discovered):
     # leaves its assertions to the surrounding test body.
     count = 0
     for case in cases:
+        name = case.get("name")
+        if (case.get("filename"), case.get("line")) != locations[name]:
+            raise ValueError(f"Catch2 case location differs from discovery: {name}")
         outcomes = case.findall("OverallResult")
         if len(outcomes) != 1 or outcomes[0].attrib != {
             "success": "true",
@@ -245,11 +251,11 @@ def main():
         subprocess.run(
             [*command, "--list-tests", "--out", str(discovery)], env=env, check=True
         )
-        discovered = read_discovery(discovery, selector, minimum, required)
+        locations = read_discovery(discovery, selector, minimum, required)
         subprocess.run(
             [*command, "--success", "--out", str(execution)], env=env, check=True
         )
-        count = verify_execution(execution, selector, discovered)
+        count = verify_execution(execution, selector, locations)
         print(f"{group}: {count} cases passed", flush=True)
     message = (
         "Stock SDK and Arrow passed. Native planning NOT RUN."
