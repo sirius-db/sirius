@@ -28,7 +28,10 @@ struct version {
   int64_t value;
 };
 
-std::unique_ptr<cudf::table> upload(std::vector<version> const& data, int null_column = -1)
+std::unique_ptr<cudf::table> upload(
+  std::vector<version> const& data,
+  int null_column                   = -1,
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   auto stream = cudf::get_default_stream();
   std::vector<std::unique_ptr<cudf::column>> cols;
@@ -41,7 +44,8 @@ std::unique_ptr<cudf::table> upload(std::vector<version> const& data, int null_c
                                              null_column == static_cast<int>(cols.size())
                                                ? cudf::mask_state::ALL_NULL
                                                : cudf::mask_state::UNALLOCATED,
-                                             stream);
+                                             stream,
+                                             mr);
     REQUIRE(cudaMemcpyAsync(col->mutable_view().head(),
                             host.data(),
                             host.size() * sizeof(T),
@@ -161,6 +165,13 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   {
     data[5].sequence = -2;
     REQUIRE_THROWS_WITH(run(), "Paimon MERGE ambiguous sequence");
+  }
+  SECTION("a delete tied with an update must fail before retry")
+  {
+    data[5] = {1, -2, 3, 107};
+    REQUIRE_THROWS_WITH(run(), "Paimon MERGE ambiguous sequence");
+    data[5].sequence = -3;
+    verify_reopen();
   }
   SECTION("failure in a later group publishes no partial count")
   {
@@ -333,5 +344,75 @@ TEST_CASE("Paimon Q15 resolves a repeated key before value filtering", "[paimon_
   verify({0, 2, 1}, restored, {{2, 607}});
   verify({3}, restored, {{2, 607}});
   verify({0, 1}, changed, {{4, 407}});
+}
+
+TEST_CASE("Paimon releases partial merge allocations while retaining decoded inputs",
+          "[paimon_deduplicate]")
+{
+  // Two fragmented runs. The additional grant can hold one joined run
+  // (25 bytes/row) but not both. No returned table exists at this point.
+  constexpr int n = 65536;
+  merge_layout plan{{{"base", n, 0, n - 1}, {"delta", n, 0, n - 1}}, {{{{0}, {1}}}}};
+  auto const workspace = deduplicate_workspace(plan, 2);
+  auto stream          = cudf::get_default_stream();
+  using resource       = cuda::mr::any_resource<cuda::mr::device_accessible>;
+  rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
+  auto mr = rmm::device_async_resource_ref{tracker};
+  std::vector<version> data;
+  rows expected;
+  for (int i = 0; i < n; ++i)
+    data.push_back({i, 1, 0, 107});
+  for (int i = 0; i < n; ++i) {
+    auto const kind = static_cast<int8_t>(i % 2 ? 2 : 3);
+    data.push_back({i, 2, kind, 108});
+  }
+  for (int i = 1; i < n; i += 2)
+    expected.emplace_back(i, 108);
+  auto input          = upload(data, -1, mr);
+  auto const retained = tracker.get_bytes_counter().value;
+  REQUIRE(retained >= 2 * n * 25);
+  auto batches = cudf::slice(input->view(), {0, n / 2, n / 2, n, n, n + 1, n + 1, 2 * n}, stream);
+  std::vector<decoded_merge_file> files{{"base", {batches[0], batches[1]}},
+                                        {"delta", {batches[2], batches[3]}}};
+  merge_stats stats{99};
+  // The logical check admits both attempts. Limit the actual requests
+  // above the retained input and measure only bytes routed through mr.
+  auto run = [&](rmm::mr::limiting_resource_adaptor& limit) {
+    std::unique_ptr<cudf::table> result;
+    try {
+      result = deduplicate(
+        plan, files, 2, workspace, stream, rmm::device_async_resource_ref{limit}, {}, &stats);
+    } catch (...) {
+      if (cudaStreamSynchronize(stream.get()) != cudaSuccess)
+        throw std::runtime_error("failed to drain MERGE stream");
+      throw;
+    }
+    REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+    return result;
+  };
+  constexpr int64_t small = 32 * n;
+  rmm::mr::limiting_resource_adaptor tight{resource{mr}, small};
+  REQUIRE_THROWS_AS(run(tight), rmm::out_of_memory);
+  REQUIRE(stats.runs == 99);
+  REQUIRE(tight.get_allocated_bytes() == 0);
+  REQUIRE(tracker.get_bytes_counter().value == retained);
+  auto const failed_peak = tracker.get_bytes_counter().peak;
+  REQUIRE(failed_peak >= retained + 25 * n);
+  REQUIRE(failed_peak <= retained + small);
+
+  constexpr int64_t large = 64 * 1024 * 1024;
+  rmm::mr::limiting_resource_adaptor retry{resource{mr}, large};
+  auto result = run(retry);
+  REQUIRE(stats.runs == 2);
+  REQUIRE(tracker.get_bytes_counter().peak > failed_peak);
+  REQUIRE(tracker.get_bytes_counter().peak <= retained + large);
+  REQUIRE(download(result->view()) == expected);
+  result.reset();
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  REQUIRE(retry.get_allocated_bytes() == 0);
+  REQUIRE(tracker.get_bytes_counter().value == retained);
+  input.reset();
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  REQUIRE(tracker.get_bytes_counter().value == 0);
 }
 }  // namespace
