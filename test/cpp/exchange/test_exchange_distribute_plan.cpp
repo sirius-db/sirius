@@ -27,6 +27,7 @@
 #include "op/sirius_physical_discard_sink.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
@@ -205,11 +206,14 @@ struct fixture {
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
-  plan lowered(std::string const& sql, bool allow_full_key_window_cuts = true)
+  plan lowered(std::string const& sql,
+               bool allow_full_key_window_cuts                  = true,
+               sirius::planner::plan_description* describe_into = nullptr)
   {
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
     physical_planner planner(*con->context);
     planner.allow_full_key_window_cuts = allow_full_key_window_cuts;
+    planner.describe_into              = describe_into;
     auto p                             = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
@@ -236,6 +240,25 @@ struct fixture {
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
     return p;
+  }
+
+  /// Adds table @p name, the rows of @p select written to Parquet in row groups of
+  /// @p row_group_size rows.
+  void add_table(std::string const& name, std::string const& select, int row_group_size)
+  {
+    {
+      sirius::test::scoped_sirius_disable disable_sirius;
+      duckdb::DuckDB db(nullptr);
+      duckdb::Connection gen(db);
+      auto r =
+        gen.Query("COPY (" + select + ") TO " + shared.path(name) +
+                  " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) + ")");
+      REQUIRE_FALSE(r->HasError());
+    }
+    REQUIRE_FALSE(con
+                    ->Query("CREATE OR REPLACE VIEW " + name + " AS SELECT * FROM read_parquet(" +
+                            shared.path(name) + ")")
+                    ->HasError());
   }
 
   /// Reads Parquet footers through the scan manager, as the plan generator does.
@@ -292,10 +315,11 @@ struct workers {
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
-                                    std::uint64_t query                             = 7,
-                                    std::uint64_t sort_sample_bytes                 = 0,
-                                    std::vector<sirius::planner::plan_scans>* scans = nullptr,
-                                    sirius::planner::plan_description const* given  = nullptr,
+                                    std::uint64_t query                                   = 7,
+                                    std::uint64_t sort_sample_bytes                       = 0,
+                                    std::vector<sirius::planner::plan_scans>* scans       = nullptr,
+                                    sirius::planner::plan_description const* given        = nullptr,
+                                    sirius::planner::parquet_footer_reader const& footers = {},
                                     sirius::planner::parquet_footer_reader const& prefetch = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
@@ -312,6 +336,7 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          sort_sample_bytes,
                                          scans ? &scans->at(r) : nullptr,
                                          given,
+                                         footers,
                                          prefetch);
       } catch (std::exception const& e) {
         errors[r] = e.what();
@@ -1361,6 +1386,154 @@ TEST_CASE("distribute_plan places a TPC-H Q18 shape whose IN-subquery sums are r
   }
 }
 
+TEST_CASE("distribute_plan drops failing partial groups when the footers prove them whole",
+          "[exchange][planner]")
+{
+  fixture f;
+  // 4 row groups of 10,000 rows. In `sorted` each holds its own key range; in `shuffled` every
+  // row group spans almost all keys.
+  f.add_table("sorted", "SELECT range AS k, range % 7 AS v FROM range(40000)", 10'000);
+  f.add_table(
+    "shuffled", "SELECT (range * 7919) % 40000 AS k, range % 7 AS v FROM range(40000)", 10'000);
+  auto const having = [](std::string const& table) {
+    return "SELECT k, count(*) FROM " + table + " GROUP BY k HAVING count(*) > 1";
+  };
+  auto const partial =
+    [](sirius_physical_operator& root) -> sirius::op::sirius_physical_grouped_aggregate& {
+    auto* grouped = find(root, T::HASH_GROUP_BY);
+    REQUIRE(grouped);
+    return grouped->Cast<sirius::op::sirius_physical_grouped_aggregate>();
+  };
+
+  SECTION("disjoint row-group key ranges: every worker's partial gets the HAVING")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto const& groups = partial(*p).complete_groups;
+      REQUIRE(groups);
+      CHECK(groups->key == 0);
+      // Each row group's min and max: 0, 9999, 10000, ..., 39999.
+      CHECK(groups->row_group_bounds->size() == 8);
+    }
+  }
+
+  SECTION("workers that were given a description prove it too")
+  {
+    workers c(2, f.gpu());
+    auto described         = f.lowered(having("sorted"));
+    auto const description = sirius::planner::describe_plan(described, 2);
+    auto plans             = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, &description, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("two splits of one file differ from two occurrences of the same file")
+  {
+    // With two occurrences each worker reads the whole file. Every key passes HAVING
+    // globally, but the count on each worker is only one.
+    bool const repeated = GENERATE(false, true);
+    auto const path     = f.shared.path("sorted");
+    auto const sql = having(repeated ? "read_parquet([" + path + ", " + path + "])" : "sorted");
+    workers c(2, f.gpu());
+    std::vector<plan> plans;
+    std::vector<sirius::planner::plan_scans> scans(2);
+    for (worker_t r = 0; r < 2; ++r) {
+      fixture worker;
+      REQUIRE_FALSE(
+        worker.con->Query("SET sirius_exchange_worker = " + std::to_string(r))->HasError());
+      REQUIRE_FALSE(
+        worker.con->Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
+      // Lower the real shard without connecting. The loopback services run the exchanges below.
+      sirius::planner::plan_description description;
+      plans.push_back(worker.lowered(sql, true, &description));
+      REQUIRE(description.scans.size() == 1);
+      REQUIRE(description.scans[0].files.size() == (repeated ? 2 : 1));
+      scans[r].made = std::move(description.scans);
+    }
+    REQUIRE(distribute(plans, c, f, 7, 0, &scans, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == !repeated);
+    }
+  }
+
+  SECTION("a FIRST before an ordinary aggregate, which the partial carries last, proves nothing")
+  {
+    // The partial's columns are k, count(*), first(v): HAVING's count(*) is not where the
+    // merge's output has it.
+    bool const first_last = GENERATE(false, true);
+    auto const aggregates = first_last ? "count(*), first(v)" : "first(v), count(*)";
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(
+      f, std::string("SELECT k, ") + aggregates + " FROM sorted GROUP BY k HAVING count(*) > 1", 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == first_last);
+    }
+  }
+
+  SECTION("overlapping row-group key ranges prove nothing")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("shuffled"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("one worker without a footer reader keeps every worker out of the proof")
+  {
+    // Worker 1 has enable_complete_group_having off. Worker 0 must not wait for it in the
+    // all-gather of key ranges.
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    std::vector<std::string> errors(2);
+    std::vector<std::thread> threads;
+    for (worker_t r = 0; r < 2; ++r) {
+      threads.emplace_back([&, r] {
+        try {
+          sirius::planner::distribute_plan(
+            plans[r],
+            c.all[r].service,
+            f.gpu(),
+            7,
+            c.lifecycle,
+            0,
+            nullptr,
+            nullptr,
+            r == 0 ? f.footers() : sirius::planner::parquet_footer_reader{});
+        } catch (std::exception const& e) {
+          errors[r] = e.what();
+        }
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    REQUIRE(errors == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("without a footer reader nothing is pushed")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    CHECK_FALSE(partial(*plans[0]).complete_groups);
+  }
+}
+
 TEST_CASE("distribute_plan fails on every worker when a worker sees a file of another size",
           "[exchange][planner]")
 {
@@ -1412,7 +1585,8 @@ TEST_CASE("distribute_plan reads the footers of a hashed join's probe scan befor
       }
       return read(file, planned);
     };
-  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, prefetch) == std::vector<std::string>(3));
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, {}, prefetch) ==
+          std::vector<std::string>(3));
   REQUIRE(sink_below(*probe));
   REQUIRE(sink_below(*probe)->spec().routing == exchange_spec::mode::hash);
   // Once on each worker, before the query runs; the build side is not read.
