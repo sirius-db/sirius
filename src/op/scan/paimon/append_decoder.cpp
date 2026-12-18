@@ -198,11 +198,12 @@ class scheduled_group final : public scan_info {
   explicit scheduled_group(std::unique_ptr<prepared_group> value)
     : host_(value->preparation_bytes()),
       decoded_(value->estimated_bytes()),
+      contract_(value->contract_id()),
       generation_(value->generation),
       value_(std::move(value))
   {
-    set_contract_payload(value_->contract_id(), {}, {});
   }
+  scan_contract_id contract_id() const override { return contract_; }
   size_t preparation_bytes() const noexcept override { return host_; }
   size_t estimated_bytes() const noexcept override { return decoded_; }
   std::unique_ptr<prepared_group> take() const
@@ -214,7 +215,8 @@ class scheduled_group final : public scan_info {
 
  private:
   size_t host_, decoded_;
-  uint64_t generation_;
+  const scan_contract_id contract_;
+  const uint64_t generation_;
   mutable std::atomic_flag taken_{};
   mutable std::unique_ptr<prepared_group> value_;
 };

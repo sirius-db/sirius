@@ -491,6 +491,7 @@ struct scheduled_scan {
   std::atomic<int> capacity{1}, live{}, opened{}, denied{};
   std::counting_semaphore<> published{0};
   std::binary_semaphore pressure{0};
+  bool relabel = false;
   sm::preparation_wakeup wake;
   std::shared_ptr<prep::sink> out = std::make_shared<prep::sink>();
   prep::fixture runner;
@@ -504,13 +505,15 @@ struct scheduled_scan {
     }
   };
 
-  void start(fixture& f, std::function<void(int)> on_open = {})
+  void start(group_limits limits,
+             std::vector<std::shared_ptr<append_split const>> splits,
+             std::function<void(int)> on_open = {})
   {
     auto source = make_append_source(
-      {f.split},
+      std::move(splits),
       42,
       17,
-      f.limits,
+      limits,
       [this](group_size const& g) -> std::shared_ptr<void const> {
         if (!g.host_bytes || !g.device_bytes) throw std::logic_error("Missing charge");
         if (live >= capacity) {
@@ -529,7 +532,8 @@ struct scheduled_scan {
       [this](size_t, auto const&, size_t) { published.release(); });
     runner.register_source({std::move(source.coalescer),
                             std::move(source.try_claim),
-                            [](auto batch) {
+                            [this](auto batch) {
+                              if (relabel) batch->set_contract_payload(43, {}, {});
                               auto bytes = batch->estimated_bytes();
                               return prep::make_publication(std::move(batch), bytes);
                             },
@@ -563,10 +567,18 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   rmm::cuda_stream stream;
   auto mr = cudf::get_current_device_resource_ref();
   scheduled_scan run;
-  run.start(f);
-  for (size_t first = 0; first < 5; first += 2) {
+  auto left  = std::make_shared<append_split>(*f.split);
+  auto right = std::make_shared<append_split>(*f.split);
+  left->files.resize(3);
+  right->files.erase(right->files.begin(), right->files.begin() + 3);
+  ++right->split_index;
+  run.relabel = true;
+  run.start(f.limits, {left, right});
+  size_t unit = 0;
+  for (size_t first : {0, 2, 3}) {
     auto input       = run.next();
     auto const& info = metadata(*input);
+    REQUIRE(info.contract_id() == 42);
     REQUIRE_THROWS_AS(decode_scheduled(info, 42, 18, stream, mr, {}), std::invalid_argument);
     REQUIRE_THROWS_AS(decode_scheduled(info, 43, 17, stream, mr, {}), std::invalid_argument);
     auto batch = decode_scheduled(info, 42, 17, stream, mr, {});
@@ -574,10 +586,13 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
     input.reset();
     if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
     REQUIRE(run.live.load() == 1);
-    REQUIRE(run.opened.load() == std::min<int>(first + 2, 5));
-    REQUIRE(batch->source().unit == first / 2);
-    REQUIRE(batch->source().first_file == first);
-    REQUIRE(batch->source().charge.files == (first == 4 ? 1 : 2));
+    const size_t count = first == 2 ? 1 : 2;
+    REQUIRE(run.opened.load() == static_cast<int>(first + count));
+    REQUIRE(batch->source().unit == unit);
+    ++unit;
+    REQUIRE(batch->source().split == (first == 3 ? right : left));
+    REQUIRE(batch->source().first_file == (first == 3 ? 0 : first));
+    REQUIRE(batch->source().charge.files == count);
     check_output(*batch, *f.split, first);
   }
   run.runner.finish();
@@ -598,7 +613,7 @@ TEST_CASE("Paimon append prepares the next footer during device materialization"
   using clock = std::chrono::steady_clock;
   clock::time_point allocation, footer, ready;
   std::thread::id worker, consumer;
-  run.start(f, [&](int i) {
+  run.start(f.limits, {f.split}, [&](int i) {
     if (i == 2) {
       worker = std::this_thread::get_id();
       footer = clock::now();
@@ -654,17 +669,46 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
     scheduled_scan run;
     SECTION("stop while opening the file")
     {
+      f.write(279);
       auto held = run.runner.make_hold();
-      run.start(f, [held](int) { held->wait(10s); });
+      run.start(f.limits, {f.split}, [held](int) { held->wait(10s); });
       REQUIRE(held->await(10s));
       run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
       held->release();
       run.runner.finish();
+      REQUIRE(run.opened.load() == 1);
       REQUIRE_FALSE(run.published.try_acquire());
+      auto error = run.runner.completion.terminal_error();
+      REQUIRE(error != nullptr);
+      REQUIRE_THROWS_AS(std::rethrow_exception(error), duckdb::InterruptException);
+    }
+    SECTION("later metadata fails while the first output is borrowed")
+    {
+      f.write(279);
+      f.limits.files = 1;
+      auto held      = run.runner.make_hold();
+      run.capacity   = 2;
+      run.start(f.limits, {f.split}, [held](int i) {
+        if (i == 2) {
+          held->wait(10s);
+          throw std::runtime_error("second Paimon footer");
+        }
+      });
+      auto input = run.next();
+      auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
+      REQUIRE(held->await(10s));
+      held->release();
+      run.runner.finish();
+      REQUIRE(run.runner.completion.has_error());
+      REQUIRE(run.runner.completion.failure().detail == "second Paimon footer");
+      REQUIRE_FALSE(run.published.try_acquire());
+      REQUIRE(run.live.load() == 1);
+      check_output(*batch, *f.split, 0);
+      f.limits.files = 2;
     }
     SECTION("throw after the device read")
     {
-      run.start(f);
+      run.start(f.limits, {f.split});
       auto input       = run.next();
       namespace detail = sirius::op::scan::detail;
       detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH);
@@ -676,7 +720,7 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
     REQUIRE(run.live.load() == 0);
   }
   scheduled_scan retry;
-  retry.start(f);
+  retry.start(f.limits, {f.split});
   auto input = retry.next();
   auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
   check_output(*batch, *f.split, 0);

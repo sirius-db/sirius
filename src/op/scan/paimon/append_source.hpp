@@ -6,8 +6,8 @@
 
 namespace sirius::op::scan::paimon_parquet {
 // One ordered source per bound input and attempt. Supply immutable, already
-// authorized splits. The query budget binds its wakeup to this coordinator
-// and retains the plan in each grant through the consumer's last device use.
+// authorized splits. Bind the query budget wakeup to this coordinator. The
+// caller must retain both the plan and budget claim in each returned lease.
 gpu_ingestible::preparation_source make_append_source(
   std::vector<std::shared_ptr<append_split const>> splits,
   scan_contract_id contract,
@@ -19,6 +19,7 @@ gpu_ingestible::preparation_source make_append_source(
 
 // Pass input.get_scan_info(). One task takes the group, including on failure.
 // The task keeps the returned owner through stream completion, as for decode().
+// A failed take/decode is terminal for this input. Never retry it in place.
 std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
                                                 scan_contract_id contract,
                                                 uint64_t generation,
