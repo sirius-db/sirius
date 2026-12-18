@@ -19,6 +19,8 @@ on:
       - "src/op/scan/arrow_materializer.*"
       - "src/op/scan/paimon/**"
       - "src/scan_manager/**"
+      - "src/transparent/plan_source_policy.*"
+      - "test/cpp/transparent/test_plan_source_policy.cpp"
       - "test/cpp/unittest.cpp"
       - "test/cpp/scan/memory.yaml"
       - "test/cpp/integration/integration*.yaml"
@@ -118,6 +120,22 @@ jobs:
       - name: Build and package SDK-enabled Sirius
         id: package
         run: bash test/scripts/paimon_sdk.sh build
+
+      # The unit-test target already builds this DuckDB-only host.
+      - name: Execute signed Paimon CPU control
+        run: |
+          provider_home=$(mktemp -d "$PAIMON_CI_ROOT/provider.XXXXXXXX")
+          export HOME="$provider_home"
+          trap 'rm -rf -- "$provider_home"' EXIT
+          corpus=test/cpp/integration/data/paimon_conformance
+          host="$PAIMON_CI_ROOT/sirius-build/test/cpp/sirius_extension_host"
+          timeout 180s python -I -c 'import duckdb; duckdb.sql("INSTALL paimon FROM community")'
+          export SIRIUS_PAIMON_TEST_EXTENSION="$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+          export SIRIUS_METADATA_TEST_WAREHOUSE="$(realpath "$corpus/warehouse")"
+          SIRIUS_DISABLE=1 python "$corpus/run_e2e.py" --group signed-cpu \
+            --binary "$host" --sha256 "$(sha256sum "$host" | cut -d' ' -f1)" \
+            --provider-sha256 79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed \
+            --output "$REPORT_DIR/signed-cpu"
 
       - name: Upload the test runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -78,8 +78,10 @@ decode from SDK reads followed by GPU import. The harness tests above include
 per-scan events. They do not run a decoder or qualify the installed build.
 
 `direct_decode.check_pair` checks the same SQL, ordered inputs and independent
-typed answer for the two executions. Supply the expected generation for each
-execution separately from its observations. For each nonempty scan, supply the
+typed answer for the two executions. Supply distinct execution generations
+independently of the observations. The current checker only accepts operators
+on tasks tied to a scan input. A separate downstream task needs independent
+lineage before it can be attributed to the same query. For each nonempty scan, supply the
 planned units in binding order from the file plan, independently of decode and
 consumer records. Restrict all observations to the measured execution. Compare
 the ordered field IDs, file and row-group identities, completed device work
@@ -131,8 +133,10 @@ SIRIUS_DISABLE=1 pixi run --locked python3 "$corpus/run_e2e.py" \
 
 The existing Test workflow checks the reader recipe against the built DuckDB CLI
 and verifies this hidden case in the host's Catch2 XML on the default Linux x64
-builder. This checks registration only. Executing the signed test still requires
-the installed extension above.
+builder. The Integration build also installs the signed provider in a fresh
+home and runs the CPU control on Linux x64 with the digest above. Its build
+artifact retains the discovery and execution XML and the launcher report.
+A missing or changed provider fails the job.
 
 Discovery is mandatory for the signed control and all runs with an input
 receipt. The fixed cases must carry exactly the selected group, hidden and
@@ -156,6 +160,10 @@ uses the repository Pixi lock and runs alongside Test on relevant pull requests,
 weekly and on manual dispatch. The build job compiles the pinned stock SDK and
 `sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`. The GPU job verifies the
 archive, revisions and fixtures, then lists and executes each selected group.
+Changes to the scan source policy and its tests trigger this workflow.
+When the bound Paimon scan veto is present, CI also requires the three
+SQL policy cases. Add `--sql-policy` to run those cases locally. These cases
+check routing decisions and do not establish GPU decode.
 Keep the build and test checkouts at the same commit.
 
 For a local SDK-enabled build in `build/release`, use the CMake options in

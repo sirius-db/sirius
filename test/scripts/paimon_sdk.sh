@@ -103,6 +103,13 @@ elif [[ "$phase" == test ]]; then
   if [[ ! -e cmake/sirius-paimon.cmake && ! -e src/op/scan/paimon/paimon_append_plan.cpp && ! -e test/cpp/scan/test_paimon_append_plan.cpp ]]; then
     args+=(--stock-controls)
   fi
+  # Require the policy cases when the bound-scan veto is part of the source.
+  if grep -qF contains_paimon_scan src/transparent/plan_source_policy.hpp; then
+    args+=(--sql-policy)
+  else
+    test "$?" = 1
+    echo "SQL policy: NOT RUN (no bound-scan veto)"
+  fi
   python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases" "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"
   (

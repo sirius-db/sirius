@@ -176,10 +176,11 @@ def check_work(scans, plans, decoded, inputs, operators, *, window, start_ns, en
             isinstance(op.name, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", op.name),
             "invalid operator name",
         )
+        # A matching window and an increased task counter do not tie an
+        # independent task to any of the SQL inputs.
+        require(op.task in tasks, "unattributed operator task")
         if op.name == "GPU_SCAN":
-            require(
-                op.task in tasks and op.task not in scans_done, "unrelated GPU scan"
-            )
+            require(op.task not in scans_done, "unrelated GPU scan")
             item = tasks[op.task]
             require(
                 number(item.rows, 1)
@@ -280,6 +281,12 @@ def check_execution(case, sql, bindings, plans, generation, result):
 
 
 def check_pair(case, sql, bindings, plans, gpu_generation, gpu, cpu_generation, cpu):
+    require(
+        number(gpu_generation, 1)
+        and number(cpu_generation, 1)
+        and gpu_generation != cpu_generation,
+        "expected distinct execution generations",
+    )
     check_execution(case, sql, bindings, plans, gpu_generation, gpu)
     try:
         check_execution(case, sql, bindings, plans, cpu_generation, cpu)

@@ -90,6 +90,23 @@ class DirectDecode(unittest.TestCase):
             with self.assertRaises(ForcedCPU):
                 check_execution(*args, 21, cpu)
 
+    def test_reused_generation_and_non_decode_routes(self):
+        args, gpu, cpu = sample(2)
+        reused = replace(
+            cpu, generation=20, scans=(replace(cpu.scans[0], generation=20),)
+        )
+        with self.assertRaisesRegex(AssertionError, "generation"):
+            check_pair(*args, 20, gpu, 20, reused)
+        for change in [
+            dict(gpu_tasks=0, decoded=(), inputs=(), operators=()),
+            dict(operators=(), gpu_tasks=0),
+            dict(sdk_batches=1, arrow_imports=1),
+            dict(scans=(replace(gpu.scans[0], decision="forced_cpu"),)),
+            dict(decoded=(replace(gpu.decoded[0], backend="arrow"),)),
+        ]:
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                check_pair(*args, 20, replace(gpu, **change), 21, cpu)
+
     def test_empty_plan_cannot_hide_missing_scan(self):
         args, gpu, cpu = sample(2)
         missing = replace(gpu, gpu_tasks=0, inputs=(), decoded=(), operators=())
@@ -134,7 +151,19 @@ class DirectDecode(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 check_pair(*args, 20, gpu, 21, replace(cpu, **change))
         with self.assertRaisesRegex(AssertionError, "CPU control passed"):
-            check_pair(*args, 20, gpu, 20, gpu)
+            check_pair(
+                *args,
+                20,
+                gpu,
+                21,
+                replace(
+                    gpu,
+                    generation=21,
+                    scans=(replace(gpu.scans[0], generation=21),),
+                    decoded=(replace(gpu.decoded[0], key=Unit(1, 21, 0)),),
+                    inputs=(replace(gpu.inputs[0], key=Unit(1, 21, 0)),),
+                ),
+            )
 
     def test_no_implicit_zero_or_reference_import(self):
         args, gpu, _ = sample(1)
@@ -198,7 +227,12 @@ class DirectDecode(unittest.TestCase):
             op = Operator((4, 1, 2), name, 26)
             return replace(gpu, gpu_tasks=2, operators=(*gpu.operators, op))
 
-        check_pair(*args, 20, with_extra("FILTER"), 21, cpu)
+        with self.assertRaisesRegex(AssertionError, "unattributed"):
+            check_pair(*args, 20, with_extra("FILTER"), 21, cpu)
+        # A second operator on the observed consumer task is attributable.
+        op = Operator(gpu.inputs[0].task, "FILTER", 26)
+        observed = replace(gpu, operators=(*gpu.operators, op))
+        check_pair(*args, 20, observed, 21, cpu)
         for name in (None, "", "  ", "GPU_SCAN", " GPU_SCAN ", "gpu_scan", 42):
             with self.subTest(name=name), self.assertRaises(AssertionError):
                 check_pair(*args, 20, with_extra(name), 21, cpu)

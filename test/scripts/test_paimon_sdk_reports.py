@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from run_paimon_sdk_tests import GROUPS, read_discovery, verify_execution
+from run_paimon_sdk_tests import GROUPS, POLICY_CASES, read_discovery, verify_execution
 
 
 DISCOVERY = "<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags></TestCase></MatchingTests>"
@@ -170,6 +170,8 @@ if mode.startswith("tag-") and tag != "[arrow_driver]":
     mode = "ok"
 if tag == "[arrow_driver]" and not mode.startswith(("arrow-", "tag-")):
     mode = "ok"
+if tag == "[paimon_sql_policy]" and mode == "policy-omit":
+    names[0] = "unrelated policy"
 if mode == "empty":
     names = []
 if mode == "omit":
@@ -222,12 +224,14 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 + [f"extra {i}" for i in range(minimum - len(required))]
                 for tag, minimum, required in GROUPS.values()
             }
+            names["[paimon_sql_policy]"] = sorted(POLICY_CASES)
             result = subprocess.run(
                 [
                     sys.executable,
                     str(Path(__file__).with_name("run_paimon_sdk_tests.py")),
                     str(binary),
                     str(reports),
+                    "--sql-policy",
                 ],
                 env={
                     **os.environ,
@@ -241,8 +245,16 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             self.assertTrue((reports / "plan/discover.xml").exists(), result.stderr)
             if mode in ("empty", "omit", "discovery-exit"):
                 self.assertFalse((reports / "plan/run.xml").exists())
-            if mode == "ok":
+            if mode == "policy-omit":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "required Catch2 cases were not discovered", result.stderr
+                )
+                self.assertFalse((reports / "policy/run.xml").exists())
+                self.assertFalse((root / "summary").exists())
+            elif mode == "ok":
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("policy: 3 cases passed", result.stdout)
                 for group, (_, minimum, _) in GROUPS.items():
                     self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
@@ -267,6 +279,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "exit",
             "discovery-exit",
             "arrow-exit",
+            "policy-omit",
             "arrow-short",
             "arrow-replace-0",
             "arrow-replace-1",

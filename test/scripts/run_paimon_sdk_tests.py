@@ -22,6 +22,12 @@ PLAN_CASES = {
     "Paimon preserves corrupt input failures through later refusals and reopens",
 }
 
+POLICY_CASES = {
+    "A failed physical inventory cannot erase a bound Paimon veto",
+    "The replan veto only matches explicit Paimon table functions",
+    "A Paimon name can only veto acceleration and cannot override sibling policies",
+}
+
 ORACLE_CASES = {
     "Paimon SDK copies append rows at the bound snapshot before closing the reader",
     "Paimon SDK optimized PK planning omits a live row at the same snapshot",
@@ -181,9 +187,13 @@ def main():
         action="store_true",
         help="Test only the stock SDK and shared Arrow when native planning is absent",
     )
+    parser.add_argument("--sql-policy", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    for group, (selector, minimum, required) in GROUPS.items():
+    groups = GROUPS.copy()
+    if args.sql_policy:
+        groups["policy"] = ("[paimon_sql_policy]", len(POLICY_CASES), POLICY_CASES)
+    for group, (selector, minimum, required) in groups.items():
         if group == "plan" and args.stock_controls:
             print("plan: NOT RUN (stock controls only)", flush=True)
             continue
