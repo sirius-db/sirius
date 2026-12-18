@@ -57,9 +57,10 @@ pixi run -e browser build-quent-browser build/quent-browser
 The task builds the crate for `wasm32-unknown-unknown` and runs `wasm-bindgen`
 ([`scripts/build_quent_browser.sh`](../../../../scripts/build_quent_browser.sh)).
 The `wasm-bindgen` CLI must match the `wasm-bindgen` crate version in
-[`Cargo.lock`](../../../Cargo.lock); the script fails if the `wasm-bindgen-cli`
-pinned in the `browser` feature of `pixi.toml` drifts from it. Update both
-together.
+[`Cargo.lock`](../../../Cargo.lock). The script checks the active CLI version.
+When the crate version changes, update the `wasm-bindgen-cli` pins in both the
+`browser` and `dev-libs` features of [`pixi.toml`](../../../../pixi.toml).
+The native server uses `dev-libs` to build the embedded UI's WASM schema inspector.
 
 ## Hosting Guidance
 
