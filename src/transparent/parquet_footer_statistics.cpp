@@ -711,7 +711,7 @@ struct scan_outcome {
   std::shared_ptr<value_span_list const> value_spans;
   /// The `column_statistics` value, or NULL for a one-file scan or files that say nothing it can
   /// carry.
-  duckdb::Value statistics;
+  duckdb::Value statistics{};
 };
 
 /// Keyed by the reader options' identity and the scan's parameters.
