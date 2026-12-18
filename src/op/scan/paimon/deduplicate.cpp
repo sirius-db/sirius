@@ -68,8 +68,8 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
     auto key = cudf::get_element(batch.column(0), row, stream, resources);
     return static_cast<cudf::numeric_scalar<int64_t> const&>(*key).value(stream);
   };
-  cudf::numeric_scalar<int8_t> insert_kind(0, true, stream, mr), max_kind(3, true, stream, mr),
-    update_after_kind(2, true, stream, mr);
+  cudf::numeric_scalar<int8_t> insert_kind(0, true, stream, resources),
+    max_kind(3, true, stream, resources), update_after_kind(2, true, stream, resources);
   merge_stats completed;
   std::vector<std::unique_ptr<cudf::table>> outputs;
   for (auto const& group : plan.groups) {

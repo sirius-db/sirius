@@ -24,6 +24,27 @@
 namespace {
 using namespace sirius::op::scan::paimon_parquet;
 using rows = std::vector<std::pair<int64_t, int64_t>>;
+struct interrupt_state {
+  rmm::device_async_resource_ref upstream;
+  std::stop_source& source;
+  size_t threshold;
+};
+auto interrupt_resource(interrupt_state& state)
+{
+  return rmm::mr::callback_memory_resource{
+    [](::cuda::stream_ref s, std::size_t n, std::size_t align, void* arg) -> void* {
+      auto& c = *static_cast<interrupt_state*>(arg);
+      auto p  = c.upstream.allocate(s, n, align);
+      if (n >= c.threshold) c.source.request_stop();
+      return p;
+    },
+    [](::cuda::stream_ref s, void* p, std::size_t n, std::size_t align, void* arg) {
+      static_cast<interrupt_state*>(arg)->upstream.deallocate(s, p, n, align);
+    },
+    &state,
+    &state};
+}
+
 struct version {
   int64_t key, sequence;
   int8_t kind;
@@ -212,7 +233,10 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     data[3].kind = 3;
     data[2].kind = 1;
     rows expected{{5, 8}};
-    REQUIRE(download(run()) == expected);
+    auto groups = run();
+    REQUIRE(groups.size() == 2);
+    REQUIRE(groups.front()->num_rows() == 0);
+    REQUIRE(download(groups.back()->view()) == expected);
     REQUIRE(stats.runs == 4);
   }
   SECTION("allocator refuses a request, then a fresh grant succeeds")
@@ -251,6 +275,11 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     REQUIRE(groups[0]->view().column(1).null_count() == 2);
     REQUIRE(groups[1]->view().column(1).null_count() == 1);
   }
+  SECTION("equal keys inside a batch with unchanged file endpoints")
+  {
+    data[1].key = data[2].key;
+    REQUIRE_THROWS_WITH(run(), "Paimon MERGE unordered run");
+  }
   SECTION("cross-batch disorder")
   {
     data[1].key = 0;
@@ -288,27 +317,16 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   {
     for (auto& row : data)
       row.kind = 3;
-    REQUIRE(download(run()).empty());
+    auto groups = run();
+    REQUIRE(groups.size() == 2);
+    REQUIRE(groups.front()->num_rows() == 0);
+    REQUIRE(groups.back()->num_rows() == 0);
   }
   SECTION("stop requested from the device allocator")
   {
-    struct context {
-      rmm::device_async_resource_ref upstream;
-      std::stop_source& source;
-    } state{mr, stop};
-    rmm::mr::callback_memory_resource interrupt{
-      [](::cuda::stream_ref s, std::size_t n, std::size_t align, void* arg) -> void* {
-        auto& c = *static_cast<context*>(arg);
-        auto p  = c.upstream.allocate(s, n, align);
-        c.source.request_stop();
-        return p;
-      },
-      [](::cuda::stream_ref s, void* p, std::size_t n, std::size_t align, void* arg) {
-        static_cast<context*>(arg)->upstream.deallocate(s, p, n, align);
-      },
-      &state,
-      &state};
-    mr = rmm::device_async_resource_ref{interrupt};
+    interrupt_state state{mr, stop, 1};
+    auto interrupt = interrupt_resource(state);
+    mr             = rmm::device_async_resource_ref{interrupt};
     REQUIRE_THROWS_AS(run(), std::system_error);
     REQUIRE(stop.stop_requested());
     stop = std::stop_source{};
@@ -408,11 +426,18 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   merge_stats stats{99};
   // The logical check admits both attempts. Limit the actual requests
   // above the retained input and measure only bytes routed through mr.
-  auto run = [&](rmm::mr::limiting_resource_adaptor& limit) {
+  std::stop_source stop;
+  auto run = [&](auto& limit) {
     std::unique_ptr<cudf::table> result;
     try {
-      result = deduplicate(
-        plan, files, 2, workspace, stream, rmm::device_async_resource_ref{limit}, {}, &stats);
+      result = deduplicate(plan,
+                           files,
+                           2,
+                           workspace,
+                           stream,
+                           rmm::device_async_resource_ref{limit},
+                           sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                           &stats);
     } catch (...) {
       if (cudaStreamSynchronize(stream.get()) != cudaSuccess)
         throw std::runtime_error("failed to drain MERGE stream");
@@ -433,6 +458,16 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
 
   auto const large = static_cast<int64_t>(workspace);
   rmm::mr::limiting_resource_adaptor retry{resource{mr}, workspace};
+  // Wait for an allocation as large as a full merged BIGINT column. The
+  // earlier scalar and per-chunk validation buffers are much smaller.
+  interrupt_state state{rmm::device_async_resource_ref{retry}, stop, 2 * n * sizeof(int64_t)};
+  auto interrupt = interrupt_resource(state);
+  REQUIRE_THROWS_AS(run(interrupt), std::system_error);
+  REQUIRE(stop.stop_requested());
+  REQUIRE(stats.runs == 99);
+  REQUIRE(retry.get_allocated_bytes() == 0);
+  REQUIRE(tracker.get_bytes_counter().value == retained);
+  stop        = std::stop_source{};
   auto result = run(retry);
   REQUIRE(stats.runs == 2);
   REQUIRE(tracker.get_bytes_counter().peak > failed_peak);

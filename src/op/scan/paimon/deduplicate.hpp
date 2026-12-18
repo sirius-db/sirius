@@ -31,7 +31,8 @@ struct merge_stats {
 //
 // Submit independently reserved groups separately for parallel execution.
 // For one grant spanning disjoint groups, retain one result per group in
-// descriptor order. Nothing is published on a late failure.
+// descriptor order. Throws leave stats unchanged. Publish outputs and stats
+// only after the caller verifies successful stream completion.
 std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
   merge_layout const& plan,
   std::vector<decoded_merge_file> const& files,
