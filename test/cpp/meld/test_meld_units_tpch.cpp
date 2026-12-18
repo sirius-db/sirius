@@ -144,9 +144,9 @@ class MeldTpchFixture : public sirius::test::GpuExecutionFixture {
     run_ok("SET meld_units = true;");
     if (spec.float_tolerance) {
       // Q1's averages, which the GPU sums in another order.
-      compare_gpu_vs_cpu_approx(std::string(spec.sql), {6, 7, 8}, *spec.float_tolerance);
+      compare_gpu_vs_cpu_approx(spec.sql(), {6, 7, 8}, *spec.float_tolerance);
     } else {
-      compare_gpu_vs_cpu(std::string(spec.sql));
+      compare_gpu_vs_cpu(spec.sql());
     }
     auto const observed = report_of(sirius::meld::latest_placements());
     auto const wanted   = expected(label + "_" + scan, label);
