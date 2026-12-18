@@ -22,6 +22,7 @@
 #include "catch.hpp"
 #include "cudf/bitmask_buffer.hpp"
 #include "op/order/encoded_sort_order.hpp"
+#include "utils/scan_resource_test_utils.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -739,6 +740,17 @@ TEST_CASE("encoded sort order: working memory is bounded and freed", "[encoded_s
   rmm::mr::statistics_resource_adaptor counted{
     cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
   const rmm::device_async_resource_ref mr{counted};
+  // What the sort takes from anywhere else comes from the current device resource. Its upstream
+  // is a copy of the resource that was current, not a reference to it: that would point into
+  // the slot the guard below replaces.
+  rmm::mr::statistics_resource_adaptor ambient{
+    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+  sirius::test::tracked_scan_resource elsewhere(rmm::device_async_resource_ref{ambient}, stream);
+  struct resource_guard {
+    ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous;
+    ~resource_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
+  } guard{cudf::set_current_device_resource(
+    ::cuda::mr::any_resource<::cuda::mr::device_accessible>{elsewhere})};
   std::mt19937 rng(31);
   const cudf::size_type rows = 300000;
   // Histograms and other per-sort scratch of the radix sort, not proportional to the rows.
@@ -775,13 +787,15 @@ TEST_CASE("encoded sort order: working memory is bounded and freed", "[encoded_s
     const std::vector<cudf::order> column_order(s.columns.size(), cudf::order::ASCENDING);
     const std::vector<cudf::null_order> null_precedence(s.columns.size(), cudf::null_order::AFTER);
     stream.sync();
-    const auto before = counted.get_bytes_counter();
+    const auto before           = counted.get_bytes_counter();
+    const auto elsewhere_before = elsewhere.state->attempts;
     encoded_sort_stats stats;
     auto order = encoded_sorted_order(
       table->view(), column_order, null_precedence, stream, mr, no_minimum(), &stats);
     REQUIRE(order != nullptr);
     stream.sync();
     const auto after = counted.get_bytes_counter();
+    CHECK(elsewhere.state->attempts == elsewhere_before);
     if (s.later_steps) { CHECK(stats.radix_sorts >= 2); }
     // Peak above what was held before the call: within the documented bound.
     CHECK(after.peak - before.value <=
