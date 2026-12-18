@@ -58,8 +58,8 @@ pixi run python -B test/sort_performance/sort_merge_bench.py \
   (git-ignored). If you run the benchmark on another machine through a wrapper of your own that
   syncs the checkout there, pass an `--out-dir` outside the synced tree so that the next sync
   does not delete the results.
-- **Spill directory.** `--spill-dir` defaults to `/mnt/disk_2/sirius_spill`; pass a directory of
-  the machine's own fast disk.
+- **Spill directory.** `--spill-dir` defaults to `sirius_spill` under the temporary directory
+  (`$TMPDIR`, or `/tmp`); for a benchmark pass a directory of the machine's own fast disk.
 - **One GPU.** `--device` is an `nvidia-smi` index. Each run gets `CUDA_VISIBLE_DEVICES=<device>`
   with `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so the GPU the run uses is the one whose memory is sampled
   (CUDA's default order is fastest first, which need not be `nvidia-smi`'s). A full matrix
