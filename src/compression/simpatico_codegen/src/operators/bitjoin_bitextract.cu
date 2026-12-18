@@ -23,6 +23,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -294,7 +295,7 @@ std::unique_ptr<cudf::column> bitextract_compressed_representation::decompress(
 // ── bitextract_compressor::compress ──────────────────────────────────────────
 
 std::unique_ptr<compressed_representation> bitextract_compressor::compress(
-  cudf::column_view column, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view column, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   if (spec.fields.empty()) { throw std::invalid_argument("bitextract compress: empty spec"); }
 

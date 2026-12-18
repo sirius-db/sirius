@@ -74,6 +74,8 @@
 #include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/main/attached_database.hpp>
+#include <duckdb/planner/table_filter.hpp>
+#include <duckdb/planner/table_filter_set.hpp>
 #include <duckdb/storage/data_table.hpp>
 #include <duckdb/storage/single_file_block_manager.hpp>
 #include <duckdb/storage/storage_manager.hpp>
@@ -3128,7 +3130,7 @@ std::vector<std::size_t> gather_by_primary_index(
   duckdb::vector<duckdb::ColumnIndex> const& cached_ids,
   std::vector<std::size_t> const& requested_primary_indices)
 {
-  std::unordered_map<duckdb::idx_t, std::size_t> pos;
+  std::unordered_map<std::uint64_t, std::size_t> pos;
   pos.reserve(cached_ids.size());
   for (std::size_t i = 0; i < cached_ids.size(); ++i) {
     pos.emplace(cached_ids[i].GetPrimaryIndex(), i);
@@ -3584,7 +3586,7 @@ std::vector<std::string> sirius_scan_manager::insert_pinned_entry(
       // primary index) — the re-pin recovery path for entries pinned while capture was off.
       // Safe because the merge guards above proved identical chunk boundaries.
       if (!entry.zone_maps.has_stats() && pin_zone_maps.has_stats()) {
-        std::unordered_map<duckdb::idx_t, std::size_t> incoming_pos_by_primary;
+        std::unordered_map<std::uint64_t, std::size_t> incoming_pos_by_primary;
         incoming_pos_by_primary.reserve(cache_info.column_ids.size());
         for (std::size_t i = 0; i < cache_info.column_ids.size(); ++i) {
           incoming_pos_by_primary.emplace(cache_info.column_ids[i].GetPrimaryIndex(), i);
@@ -4022,7 +4024,7 @@ bool pinned_native_types_match_columns(pinned_entry const& entry,
 {
   if (entry.column_storage.empty()) { return true; }
 
-  std::unordered_map<duckdb::idx_t, std::size_t> entry_pos_by_primary;
+  std::unordered_map<std::uint64_t, std::size_t> entry_pos_by_primary;
   entry_pos_by_primary.reserve(entry.cache_info.column_ids.size());
   for (std::size_t i = 0; i < entry.cache_info.column_ids.size(); ++i) {
     entry_pos_by_primary.emplace(entry.cache_info.column_ids[i].GetPrimaryIndex(), i);
@@ -4329,7 +4331,7 @@ cached_scan_plan build_cached_scan_plan(pinned_entry const& entry,
   // Filter keys are positions into the QUERY's column_ids (remapped at plan time by
   // create_table_filter_set); map each to its primary/storage index, then to the entry's positional
   // column.
-  std::unordered_map<duckdb::idx_t, std::size_t> entry_pos_by_primary;
+  std::unordered_map<std::uint64_t, std::size_t> entry_pos_by_primary;
   entry_pos_by_primary.reserve(entry.cache_info.column_ids.size());
   for (std::size_t i = 0; i < entry.cache_info.column_ids.size(); ++i) {
     entry_pos_by_primary.emplace(entry.cache_info.column_ids[i].GetPrimaryIndex(), i);
@@ -4393,7 +4395,7 @@ bool pinned_native_types_match_scan(pinned_entry const& entry,
 {
   if (entry.column_storage.empty()) { return true; }
 
-  std::unordered_map<duckdb::idx_t, std::size_t> entry_pos_by_primary;
+  std::unordered_map<std::uint64_t, std::size_t> entry_pos_by_primary;
   entry_pos_by_primary.reserve(entry.cache_info.column_ids.size());
   for (std::size_t i = 0; i < entry.cache_info.column_ids.size(); ++i) {
     entry_pos_by_primary.emplace(entry.cache_info.column_ids[i].GetPrimaryIndex(), i);

@@ -41,6 +41,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -60,7 +61,7 @@ namespace {
 /// untouched when a partial is empty or its key has nulls.
 bool order_partials_by_first_key(std::vector<cudf::table_view>& views,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::column_view> first_rows;
   first_rows.reserve(views.size());

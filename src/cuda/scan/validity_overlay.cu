@@ -22,6 +22,7 @@
 #include <rmm/device_uvector.hpp>
 
 #include <cuda/cmath>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -91,7 +92,7 @@ void overlay_validity_run(gpu_codec_run const& run,
                           uint32_t total_rows,
                           char const* caller,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   if (run.codec != duckdb::CompressionType::COMPRESSION_UNCOMPRESSED) {
     throw std::runtime_error(std::string{caller} +

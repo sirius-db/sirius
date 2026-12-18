@@ -22,8 +22,8 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -77,8 +77,8 @@ inline constexpr char const* kStoredPlan = "input -> identity\n";
 inline compressed_table compress_column_with_plan(
   cudf::column_view column,
   std::string plan_dsl,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   ::cuda::stream_ref const sref = stream;
   return compress_with_plan(cudf::table_view{{column}}, plan_dsl, sref, mr);
@@ -88,8 +88,8 @@ inline compressed_table compress_column_with_plan(
 inline std::unique_ptr<cudf::column> full_decode(
   compressed_table const& table,
   std::size_t column,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   std::array<std::size_t, 1> const selected{column};
   ::cuda::stream_ref const sref = stream;
@@ -188,8 +188,8 @@ inline std::uint64_t payload_size(hpln_column_description const& column)
 inline rmm::device_buffer flatten_payload(
   compressed_table const& table,
   std::size_t column,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   auto const description        = describe_from_table(table, column, stream);
   auto const& tree              = *table.columns[column].plan_tree;
@@ -255,9 +255,10 @@ class device_leaf_access : public chunk::leaf_access {
   using validity_request = std::pair<std::uint64_t, std::uint64_t>;
 
   /// `payload` must be laid out as `column`'s payload offsets say (see flatten_payload).
-  device_leaf_access(hpln_column_description column,
-                     rmm::device_buffer payload,
-                     rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
+  device_leaf_access(
+    hpln_column_description column,
+    rmm::device_buffer payload,
+    ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref())
     : _column(std::move(column)), _payload(std::move(payload)), _mr(mr)
   {
     if (payload_size(_column) > _payload.size()) {
@@ -266,10 +267,11 @@ class device_leaf_access : public chunk::leaf_access {
   }
 
   /// Describes and flattens column `column` of `table`.
-  device_leaf_access(compressed_table const& table,
-                     std::size_t column,
-                     ::cuda::stream_ref stream         = cudf::get_default_stream(),
-                     rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
+  device_leaf_access(
+    compressed_table const& table,
+    std::size_t column,
+    ::cuda::stream_ref stream          = cudf::get_default_stream(),
+    ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref())
     : device_leaf_access(
         describe_from_table(table, column, stream), flatten_payload(table, column, stream, mr), mr)
   {
@@ -319,7 +321,7 @@ class device_leaf_access : public chunk::leaf_access {
     return base() + _column.validity_payload_offset + offset;
   }
 
-  [[nodiscard]] rmm::device_async_resource_ref mr() const noexcept override { return _mr; }
+  [[nodiscard]] ::cuda::mr::device_resource_ref mr() const noexcept override { return _mr; }
 
   /// Every device_bytes and host_bytes request, in call order.
   [[nodiscard]] std::vector<request> const& requests() const noexcept { return _requests; }
@@ -389,7 +391,7 @@ class device_leaf_access : public chunk::leaf_access {
 
   hpln_column_description _column;
   rmm::device_buffer _payload;
-  rmm::device_async_resource_ref _mr;
+  ::cuda::mr::device_resource_ref _mr;
   std::vector<request> _requests;
   std::vector<request> _device_requests;
   std::vector<request> _host_requests;

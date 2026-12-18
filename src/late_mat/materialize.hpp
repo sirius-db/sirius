@@ -40,8 +40,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -109,7 +108,7 @@ struct pinned_column_view {
 std::unique_ptr<cudf::column> materialize(pinned_column_view const& column,
                                           prepared_selection const& selection,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
+                                          ::cuda::mr::device_resource_ref mr,
                                           transfer_context transfers = {});
 
 /// Batches materialized from a GPU other than the consumer's, process-wide. A

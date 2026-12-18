@@ -33,6 +33,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -300,7 +301,7 @@ TEST_CASE("same-GPU batch preparation orders reads and reuse after the producer"
   cucascade::memory::memory_space space(cucascade::memory::gpu_memory_space_config{
     .device_id = 0, .memory_capacity = 64 * 1024 * 1024, .per_stream_reservation = false});
   auto const pool  = space.get_default_allocator();
-  auto make_column = [&](::cuda::stream_ref stream, rmm::device_async_resource_ref resource) {
+  auto make_column = [&](::cuda::stream_ref stream, ::cuda::mr::device_resource_ref resource) {
     return cudf::make_numeric_column(
       cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, resource);
   };

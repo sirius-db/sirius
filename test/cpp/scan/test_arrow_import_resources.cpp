@@ -11,6 +11,8 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 
 #include <algorithm>
@@ -39,7 +41,7 @@ class observed_device_resource {
     std::atomic<int> completed_deallocations{0};
     cudaError_t callback_error = cudaSuccess;
   };
-  explicit observed_device_resource(rmm::device_async_resource_ref upstream)
+  explicit observed_device_resource(::cuda::mr::device_resource_ref upstream)
     : state(std::make_shared<observations>()), upstream_(upstream)
   {
   }
@@ -105,7 +107,7 @@ class observed_device_resource {
     if (state->fail_at == -2 || attempt == state->fail_at)
       throw rmm::out_of_memory("injected Arrow allocation refusal");
   }
-  rmm::device_async_resource_ref upstream_;
+  ::cuda::mr::device_resource_ref upstream_;
 };
 
 struct host_resource_lifetime {
@@ -290,20 +292,18 @@ thread_local completion_fault* completion_fault::active = nullptr;
 // Negative control only; the production importer never changes this process-wide resource.
 class current_resource_guard {
  public:
-  explicit current_resource_guard(rmm::device_async_resource_ref resource)
-    : previous_(cudf::set_current_device_resource(
-        ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource}))
+  explicit current_resource_guard(::cuda::mr::device_resource_ref resource)
+    : previous_(cudf::set_current_device_resource(::cuda::mr::any_device_resource{resource}))
   {
   }
   explicit current_resource_guard(observed_device_resource const& resource)
-    : previous_(cudf::set_current_device_resource(
-        ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource}))
+    : previous_(cudf::set_current_device_resource(::cuda::mr::any_device_resource{resource}))
   {
   }
   ~current_resource_guard() { (void)cudf::set_current_device_resource(std::move(previous_)); }
 
  private:
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous_;
+  ::cuda::mr::any_device_resource previous_;
 };
 }  // namespace
 
@@ -333,7 +333,7 @@ TEST_CASE("Arrow migration normalizes combined Boolean and UTF8 windows on the s
   auto input =
     std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
   auto batch =
-    import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device});
+    import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device});
   input.reset();
   producer.reset();
   CHECK(host.used > 0);
@@ -393,7 +393,7 @@ TEST_CASE("Arrow migration refuses invalid final columns and host exhaustion bef
   auto input =
     std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
   REQUIRE_THROWS(
-    import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}));
+    import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}));
   CHECK(device.state->attempts == 0);
   CHECK(host.used == 0);
   CHECK(lane.idle());
@@ -455,10 +455,10 @@ TEST_CASE("Arrow import retains pinned inputs and staging while H2D copies are p
   } gate;
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource upstream;
-  rmm::device_buffer backing(1 << 20, stream, rmm::device_async_resource_ref{upstream});
+  rmm::device_buffer backing(1 << 20, stream, ::cuda::mr::device_resource_ref{upstream});
   stream.synchronize();
   fixed_device_resource device_arena(backing.data(), backing.size());
-  observed_device_resource device(rmm::device_async_resource_ref{device_arena});
+  observed_device_resource device(::cuda::mr::device_resource_ref{device_arena});
   device.state->expected_stream = stream.value();
   sirius::exec::retire_lane lane(stream.value());
   // This state outlives the lane. Every exit releases the gate before the lane
@@ -508,13 +508,14 @@ TEST_CASE("Arrow import retains pinned inputs and staging while H2D copies are p
     SECTION("successful submission returns before pending copies complete")
     {
       batch.emplace(import_arrow_host(
-        input, program_for_batch(), lane, rmm::device_async_resource_ref{device}));
+        input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}));
     }
     SECTION("allocation failure after the first H2D enqueue retains its inputs")
     {
       device.state->fail_at = 1;
       REQUIRE_THROWS_AS(
-        import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}),
+        import_arrow_host(
+          input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}),
         rmm::out_of_memory);
       CHECK(device.state->attempts == 2);
     }
@@ -523,7 +524,8 @@ TEST_CASE("Arrow import retains pinned inputs and staging while H2D copies are p
     {
       host.fail_at = host.attempts;
       REQUIRE_THROWS_AS(
-        import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}),
+        import_arrow_host(
+          input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}),
         std::bad_alloc);
       CHECK(device.state->attempts == 0);
       CHECK(lane.idle());
@@ -693,8 +695,8 @@ TEST_CASE("Arrow migration host and device allocation refusals preserve ownershi
     auto input =
       std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
     {
-      auto batch =
-        import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device});
+      auto batch = import_arrow_host(
+        input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device});
     }
     REQUIRE(lane.quiesce() == cudaSuccess);
     allocations      = device.state->attempts;
@@ -716,7 +718,7 @@ TEST_CASE("Arrow migration host and device allocation refusals preserve ownershi
     auto input =
       std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
     REQUIRE_THROWS_AS(
-      import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}),
+      import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}),
       rmm::out_of_memory);
     CHECK(device.state->attempts == fail_at + 1);
     input.reset();
@@ -743,7 +745,7 @@ TEST_CASE("Arrow migration host and device allocation refusals preserve ownershi
     auto input =
       std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
     REQUIRE_THROWS_AS(
-      import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}),
+      import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}),
       std::bad_alloc);
     CHECK(host.attempts == fail_at + 1);
     CHECK(host.used == 0);
@@ -764,10 +766,10 @@ TEST_CASE("Arrow migration does not route allocations through the process defaul
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource upstream;
   // Match Sirius's resource-ref default. Replacing it must not invalidate our supplied resource.
-  current_resource_guard installed_default(rmm::device_async_resource_ref{upstream});
+  current_resource_guard installed_default(::cuda::mr::device_resource_ref{upstream});
   sirius::exec::retire_lane lane(stream.value());
-  observed_device_resource supplied(rmm::device_async_resource_ref{upstream});
-  observed_device_resource rejecting(rmm::device_async_resource_ref{upstream});
+  observed_device_resource supplied(::cuda::mr::device_resource_ref{upstream});
+  observed_device_resource rejecting(::cuda::mr::device_resource_ref{upstream});
   supplied.state->expected_stream = stream.value();
   rejecting.state->fail_at        = -2;
   auto producer                   = std::make_shared<producer_batch>(released);
@@ -784,7 +786,7 @@ TEST_CASE("Arrow migration does not route allocations through the process defaul
     std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
   {
     current_resource_guard guard(rejecting);
-    auto batch = import_arrow_host(input, program, lane, rmm::device_async_resource_ref{supplied});
+    auto batch = import_arrow_host(input, program, lane, ::cuda::mr::device_resource_ref{supplied});
     REQUIRE(batch.table.view().column(0).type() == program.output_types[0]);
     REQUIRE(lane.quiesce() == cudaSuccess);
     __int128 value = 0;
@@ -823,14 +825,14 @@ TEST_CASE("Arrow migration failed completion retains roots and staging until ver
   SECTION("explicit commit fails after output construction")
   {
     REQUIRE_THROWS(
-      import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}));
+      import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}));
   }
   SECTION("automatic commit fails while preserving the allocation exception")
   {
     device.state->fail_at =
       1;  // The first validity copy precedes refusal of its values allocation.
     REQUIRE_THROWS_AS(
-      import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}),
+      import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}),
       rmm::out_of_memory);
     CHECK(device.state->attempts == 2);
   }
@@ -870,7 +872,7 @@ TEST_CASE("Arrow migration final quiesce covers frees queued after failed commit
   auto input =
     std::make_shared<owned_arrow_batch>(producer->schema, producer->array, producer, host);
   REQUIRE_THROWS(
-    import_arrow_host(input, program_for_batch(), lane, rmm::device_async_resource_ref{device}));
+    import_arrow_host(input, program_for_batch(), lane, ::cuda::mr::device_resource_ref{device}));
   CHECK(fault.sync_calls == 1);  // Commit's recovery sync preceded destruction of its output.
   CHECK(device.state->deallocations > 0);
   input.reset();

@@ -22,8 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <chrono>
@@ -93,7 +92,7 @@ class meld_unit {
    */
   [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   /**
    * @brief Runs the plan over a compressed batch on the GPU, whose column `i` is column
@@ -106,13 +105,13 @@ class meld_unit {
   [[nodiscard]] std::unique_ptr<cudf::table> run(simpatico::compressed_table const& batch,
                                                  std::span<std::size_t const> columns,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   /// Runs the plan over a batch's data: a table on the GPU, or a compressed one there, whose
   /// encodings are kept with its chunk for the next batch of it.
   [[nodiscard]] std::unique_ptr<cudf::table> run(cucascade::idata_representation const& batch,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
@@ -147,7 +146,7 @@ class meld_unit {
                                                  compressed_device_blob const* blob,
                                                  std::span<std::size_t const> columns,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   std::string _plan;
   std::vector<std::string> _column_names;

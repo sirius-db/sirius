@@ -35,6 +35,7 @@
 // rmm
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -158,7 +159,7 @@ std::vector<cudf::size_type> build_null_indices(size_t num_rows,
 void apply_null_mask(cudf::column& column,
                      std::vector<cudf::size_type> const& null_rows,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   if (null_rows.empty() || column.size() == 0) { return; }
 
@@ -253,7 +254,7 @@ std::unique_ptr<cudf::table> make_timestamp_table(std::vector<int64_t> const& ti
                                                   cudf::type_id ts_type_id,
                                                   std::vector<cudf::size_type> const& null_rows,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   auto col = cudf::make_timestamp_column(cudf::data_type{ts_type_id},
                                          static_cast<cudf::size_type>(ticks.size()),

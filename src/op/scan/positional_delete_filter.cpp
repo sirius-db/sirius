@@ -18,6 +18,7 @@
 
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <op/scan/iceberg_delete_filter.hpp>
@@ -64,7 +65,7 @@ bool positional_delete_filter::affects(batch_layout layout) const
 std::unique_ptr<cudf::table> positional_delete_filter::apply(std::unique_ptr<cudf::table> tbl,
                                                              batch_layout layout,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr)
+                                                             ::cuda::mr::device_resource_ref mr)
 {
   return apply_positional_visibility(
     std::move(tbl),

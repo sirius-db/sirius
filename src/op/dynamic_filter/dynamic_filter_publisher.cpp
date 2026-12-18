@@ -43,6 +43,7 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <absl/cleanup/cleanup.h>
@@ -1082,7 +1083,7 @@ std::size_t device_l2_cache_bytes(
 std::unique_ptr<cudf::scalar> restore_scalar(cudf::scalar const& bound,
                                              cudf::data_type target,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   auto const one      = cudf::make_column_from_scalar(bound, 1, stream, mr);
   auto const restored = sirius::cast_through_rep(one->view(), target, stream, mr);

@@ -41,7 +41,7 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
   Field fields[] = {{"id", DataType::int64, false}};
   auto schema = Schema::create(fields);
   if (!schema) return std::unexpected(schema.error());
-  auto scan = PlanNode::scan_parquet("data.parquet", *schema);
+  auto scan = Relation::scan_parquet("data.parquet", *schema);
   if (!scan) return std::unexpected(scan.error());
   auto id = scan->column(0);
   if (!id) return std::unexpected(id.error());
@@ -51,13 +51,16 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
   if (!predicate) return std::unexpected(predicate.error());
   auto filtered = scan->filter(*predicate);
   if (!filtered) return std::unexpected(filtered.error());
-  return Plan::from_root(*filtered);
+  auto output = filtered->output("result");
+  if (!output) return std::unexpected(output.error());
+  return Plan::from_root(*output);
 }
 ```
 
 If the caller already has a serialized Substrait protobuf plan, pass its bytes to
 sirius::Plan::from_substrait(). The factory returns an owned plan that can be
-inspected with `root()` or `describe()` before creating a context. It supports
+inspected with `root()` or `describe()` before creating a context. To run it, use
+`Relation::from_node(imported.root())`, attach an explicit output, and build the executable plan. It supports
 one local Parquet scan with nullable i64 columns and comparison filters. Set both
 byte-range fields (`start` and `length`) to zero for a whole-file scan.
 

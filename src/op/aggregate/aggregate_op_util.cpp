@@ -34,6 +34,8 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -428,7 +430,7 @@ class pinned_host_buffer {
   int64_t* data() const { return static_cast<int64_t*>(data_); }
 
  private:
-  rmm::host_device_async_resource_ref mr_;
+  ::cuda::mr::host_device_resource_ref mr_;
   ::cuda::stream_ref stream_;
   size_t bytes_;
   void* data_;
@@ -454,7 +456,7 @@ std::optional<cudf::data_type> widened_sum_type(cudf::data_type type)
 std::unordered_set<int> sums_needing_widening(cudf::table_view const& table,
                                               std::vector<int> const& candidates,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   for (int col_id : candidates) {
     if (!widened_sum_type(table.column(col_id).type())) {
@@ -596,7 +598,7 @@ bool decimal_sum_fits_int64(cudf::size_type num_rows, unsigned __int128 max_abs)
 /// count, but partial sums from different batches can have different lengths.
 std::vector<unsigned __int128> decimal128_max_abs(std::span<cudf::column_view const> columns,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   auto const has_values = [](cudf::column_view const& column) {
     return column.type().id() == cudf::type_id::DECIMAL128 && column.null_count() < column.size();
@@ -652,7 +654,7 @@ std::vector<unsigned __int128> decimal128_max_abs(std::span<cudf::column_view co
 std::unordered_set<int> sums_to_widen(cudf::table_view const& table,
                                       std::vector<sum_candidate> const& candidates,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   std::unordered_set<int> widen;
   if (candidates.empty() || table.num_rows() == 0) { return widen; }
@@ -677,7 +679,7 @@ std::optional<cudf::data_type> narrowed_decimal_sum_type(cudf::data_type type)
 std::unordered_set<int> decimal_sums_to_narrow(cudf::table_view const& table,
                                                std::vector<sum_candidate> const& candidates,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   for (auto const& candidate : candidates) {
     if (!narrowed_decimal_sum_type(table.column(candidate.column).type())) {
@@ -724,7 +726,7 @@ struct decimal128_magnitude_total {
 /// column (fewer than 2^31 rows) leaves 128 bits.
 decimal128_magnitude_total decimal128_magnitude_sum(cudf::column_view const& column,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    ::cuda::mr::device_resource_ref mr)
 {
   auto const coarse_type = cudf::data_type{cudf::type_id::DECIMAL128, column.type().scale() + 10};
   // v = whole + rest, whole a multiple of 10^10 and rest of v's sign: |v| = |whole| + |rest|.
@@ -749,7 +751,7 @@ decimal128_magnitude_total decimal128_magnitude_sum(cudf::column_view const& col
 
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr,
+                                              ::cuda::mr::device_resource_ref mr,
                                               std::size_t max_rows_per_key)
 {
   constexpr auto limit     = static_cast<unsigned __int128>(std::numeric_limits<__int128_t>::max());
@@ -794,7 +796,7 @@ void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> con
 
 bool partial_sums_may_overflow(cudf::column_view const& column,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               ::cuda::mr::device_resource_ref mr)
 {
   if (column.type().id() != cudf::type_id::INT64) {
     throw sirius::internal_exception("partial_sums_may_overflow: expected an INT64 column");
@@ -807,7 +809,7 @@ bool partial_sums_may_overflow(cudf::column_view const& column,
 
 std::unique_ptr<cudf::column> to_hugeint_carrier(std::unique_ptr<cudf::column> column,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   auto const type = column->type();
   if (type == wide_integer_sum_type()) { return column; }

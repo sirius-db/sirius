@@ -53,6 +53,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cub/device/device_scan.cuh>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -319,7 +320,7 @@ void count_masked_rows(uint32_t const* const* src_words,
 
 int64_t run_selection_cnt(selection_mask& mask,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr,
+                          ::cuda::mr::device_resource_ref mr,
                           counter_readback counters)
 {
   if (mask.words == nullptr || mask.chunk_offsets == nullptr || mask.num_rows <= 0)

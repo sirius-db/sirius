@@ -21,8 +21,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <memory>
@@ -51,7 +50,7 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
   cudf::device_span<cudf::size_type const> build_indices,
   cudf::size_type n_rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /// Clears @p mask[i] where @p build_indices[i] names a match, in place: a row any probe deleted
 /// stays deleted. @p mask is a BOOL8 column no longer than @p build_indices.
@@ -62,6 +61,6 @@ void clear_matched_rows(cudf::device_span<cudf::size_type const> build_indices,
 /// Number of rows the BOOL8 @p mask keeps.
 [[nodiscard]] cudf::size_type count_kept_rows(cudf::column_view const& mask,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::scan

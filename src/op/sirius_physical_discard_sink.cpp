@@ -31,6 +31,8 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/memory/memory_space.hpp>
 
 #include <cmath>
@@ -128,7 +130,7 @@ struct host_key_reader {
 host_key_row read_key_row(const cudf::table_view& keys,
                           cudf::size_type row,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   host_key_row result;
   result.reserve(static_cast<std::size_t>(keys.num_columns()));

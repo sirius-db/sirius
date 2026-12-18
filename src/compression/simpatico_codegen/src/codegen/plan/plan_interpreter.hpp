@@ -12,6 +12,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -64,7 +66,7 @@ bool is_codegen_compressor(std::string const& op);
 std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
                                           std::string_view plan_dsl,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
+                                          ::cuda::mr::device_resource_ref mr,
                                           std::string* error_out);
 
 /// Compress a single column with ONE operator and return the resulting
@@ -81,7 +83,7 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
 std::unique_ptr<compressed_representation> compress_single_op(std::string const& op_name,
                                                               cudf::column_view input,
                                                               ::cuda::stream_ref stream,
-                                                              rmm::device_async_resource_ref mr,
+                                                              ::cuda::mr::device_resource_ref mr,
                                                               std::string* error_out);
 
 /// Per-column decode-time row selection
@@ -180,7 +182,7 @@ struct decode_selection {
 ///              loudly (never corrupts).
 std::unique_ptr<cudf::column> decompress_column(PlanTree const& tree,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 std::string* error_out,
                                                 decode_predicate const* pred = nullptr,
                                                 decode_selection const* sel  = nullptr);
@@ -288,7 +290,7 @@ bool decompress_column_selection_mask(PlanTree const& tree,
                                       sirius::codegen::range_predicate pred,
                                       std::uint32_t* mask_words,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr,
+                                      ::cuda::mr::device_resource_ref mr,
                                       std::string* error_out);
 
 /// Reconstruct a compressed_representation from named output columns: validate the names, arity,
@@ -304,7 +306,7 @@ std::unique_ptr<compressed_representation> reconstruct_representation(
   std::vector<std::string> const& output_names,
   std::vector<std::unique_ptr<cudf::column>> outputs,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out,
   leaf_meta_v const& meta = leaf_meta::none{});
 

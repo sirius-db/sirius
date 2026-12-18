@@ -23,7 +23,7 @@
 
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <cuvs/distance/distance.hpp>
 
@@ -80,6 +80,6 @@ knn_result brute_force_knn(
   dataset_matrix_view queries,
   int64_t k,
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2SqrtUnexpanded,
-  rmm::device_async_resource_ref mr   = cudf::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr  = cudf::get_current_device_resource_ref());
 
 }  // namespace sirius::vss

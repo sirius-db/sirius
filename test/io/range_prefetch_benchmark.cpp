@@ -44,7 +44,8 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/byte_range.hpp>
@@ -125,7 +126,7 @@ struct read_result {
  */
 read_result read_ranges_to_device(cucascade::io::datasource& ds,
                                   std::span<const cudf::io::text::byte_range_info> ranges,
-                                  rmm::device_async_resource_ref mr,
+                                  ::cuda::mr::device_resource_ref mr,
                                   ::cuda::stream_ref stream,
                                   std::chrono::milliseconds decode_wait)
 {
@@ -439,10 +440,8 @@ int main(int argc, char** argv)
     .set_host_pool_features(HOST_BLOCK_SIZE, HOST_POOL_SIZE, host_initial_pools);
   auto mgr = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
 
-  rmm::mr::cuda_async_memory_resource async_mr;
-  rmm::device_async_resource_ref device_mr{async_mr};
-  rmm::mr::set_current_device_resource(
-    cuda::mr::any_resource<cuda::mr::device_accessible>{device_mr});
+  rmm::mr::set_current_device_resource(rmm::mr::cuda_async_memory_resource{});
+  auto const device_mr = rmm::mr::get_current_device_resource_ref();
 
   rmm::cuda_stream stream;
 

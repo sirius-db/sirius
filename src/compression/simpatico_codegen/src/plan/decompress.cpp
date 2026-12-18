@@ -26,8 +26,8 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1403,7 +1403,7 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
 
 std::unique_ptr<cudf::column> decompress_column(PlanTree const& tree,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 std::string* error_out,
                                                 decode_predicate const* pred,
                                                 decode_selection const* sel)
@@ -1746,7 +1746,7 @@ bool decompress_column_selection_mask(PlanTree const& tree,
                                       sirius::codegen::range_predicate pred,
                                       std::uint32_t* mask_words,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr,
+                                      ::cuda::mr::device_resource_ref mr,
                                       std::string* error_out)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_column_selection_mask"};

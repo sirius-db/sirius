@@ -16,11 +16,13 @@
 
 #include "expression_evaluator/regex/regex_playground.hpp"
 
+#include <cuda/memory_resource>
+
 namespace sirius {
 namespace regex {
 
 std::unique_ptr<cudf::column> regex_playground::jit_transform_clickbench_q28_regex(
-  const cudf::column_view& input, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  const cudf::column_view& input, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   auto udf = R"***(
 __device__ void extract_domain(cuda::std::optional<cudf::string_view>* out, cuda::std::optional<cudf::string_view> const url_opt) {

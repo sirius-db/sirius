@@ -22,6 +22,7 @@
 #include <rmm/detail/error.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <op/scan/host_keep_mask.hpp>
@@ -39,7 +40,7 @@ static_assert(sizeof(std::uint32_t) == sizeof(cudf::bitmask_type),
 std::unique_ptr<cudf::table> apply_host_keep_mask(cudf::table_view const& view,
                                                   std::span<std::uint8_t const> keep,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   auto const num_rows = view.num_rows();
   if (keep.size() != static_cast<std::size_t>(num_rows)) {
@@ -63,7 +64,7 @@ std::unique_ptr<cudf::table> apply_host_keep_bitmask(cudf::table_view const& vie
                                                      std::span<std::uint32_t const> keep_words,
                                                      std::size_t row_count,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   auto const num_rows = view.num_rows();
   if (row_count != static_cast<std::size_t>(num_rows)) {

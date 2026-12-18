@@ -135,6 +135,15 @@ impl PlanNode {
         .map(Self)
     }
 
+    /// Attach a terminal collector for local Arrow results.
+    pub fn output(&self, name: &str) -> Result<Self, Error> {
+        // SAFETY: self stays live while the collector retains its input.
+        factory(|out, err| unsafe {
+            c_api::sirius_plan_output(self.0.as_ptr(), name.as_ptr().cast(), name.len(), out, err)
+        })
+        .map(Self)
+    }
+
     /// Return the native operator kind identifier.
     pub fn kind(&self) -> u32 {
         // SAFETY: self holds a live plan node.

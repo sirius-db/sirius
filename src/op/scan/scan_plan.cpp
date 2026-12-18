@@ -33,6 +33,8 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
+
 // standard library
 #include <algorithm>
 #include <cstdint>
@@ -201,7 +203,7 @@ std::vector<cudf::size_type> output_data_positions(scan_plan const& plan)
 owning_table_view select_scan_columns(owning_table_view&& table,
                                       std::span<std::size_t const> positions,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   auto const repeats_earlier = [&](std::size_t k) {
     return std::find(positions.begin(), positions.begin() + k, positions[k]) !=
@@ -239,7 +241,7 @@ owning_table_view assemble_scan_output(scan_plan const& plan,
                                        owning_table_view&& table,
                                        std::vector<std::string> const& partition_values,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       ::cuda::mr::device_resource_ref mr)
 {
   if (!table) { return std::move(table); }
 

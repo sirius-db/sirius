@@ -20,6 +20,7 @@
 #include "data/data_repository_manager_registry.hpp"
 #include "downgrade/downgrade_executor.hpp"
 #include "event/query_event_publisher.hpp"
+#include "exec/cancel_token.hpp"
 #include "exec/query_admission.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "log/sink.hpp"
@@ -39,7 +40,7 @@
 #include "transparent/connection_provenance.hpp"
 #include "util/env_guard.hpp"
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <duckdb/common/enums/optimizer_type.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -833,13 +834,15 @@ class SiriusContext : public ClientContextState {
   };
 
   /// DuckDB supplies the connection association and query settings to the same opening path.
+  /// An optional token adds cancellation alongside the connection's interrupt.
   class StandaloneQueryScope : private ActiveQuery {
    public:
     StandaloneQueryScope(
       SiriusContext& ctx,
       ClientContext& context,
       std::string_view label,
-      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
+      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
+      std::optional<sirius::exec::cancel_token> token = std::nullopt);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;
@@ -1114,7 +1117,9 @@ class SiriusContext : public ClientContextState {
   /// connection's cancellation: a cancelled waiter never late-enters the
   /// window (it releases and throws instead of running any shared mutation).
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
-    ClientContext* context, sirius::exec::query_admission::access kind);
+    ClientContext* context,
+    sirius::exec::query_admission::access kind,
+    const sirius::exec::cancel_token* token = nullptr);
   sirius::exec::query_admission::permit acquire_window_permit(
     sirius::exec::query_admission::access kind,
     const std::function<bool()>& interrupted,
@@ -1179,7 +1184,7 @@ class SiriusContext : public ClientContextState {
     small_pinned_allocator_view_{};
   // Previous cuDF pinned resource and threshold — restored in release_resources() before the view
   // and allocator are destroyed to prevent dangling references.
-  std::optional<rmm::host_device_async_resource_ref> prev_pinned_mr_{};
+  std::optional<::cuda::mr::host_device_resource_ref> prev_pinned_mr_{};
   std::size_t prev_pinned_threshold_{0};
   std::shared_ptr<const sirius::telemetry::telemetry_context> telemetry_context_;
   /// One data repository manager per in-flight query, keyed by query_id.

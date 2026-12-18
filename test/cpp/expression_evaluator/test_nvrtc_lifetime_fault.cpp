@@ -31,8 +31,8 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
@@ -148,7 +148,7 @@ namespace {
 /** Returns an INT32 column holding 0, 1, ... with no nulls. */
 std::unique_ptr<cudf::column> make_sequence(cudf::size_type num_rows,
                                             rmm::cuda_stream const& stream,
-                                            rmm::device_async_resource_ref mr)
+                                            ::cuda::mr::device_resource_ref mr)
 {
   return cudf::sequence(
     num_rows, cudf::numeric_scalar<std::int32_t>(0, true, stream, mr), stream, mr);

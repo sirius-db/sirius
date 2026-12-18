@@ -19,8 +19,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -46,7 +45,7 @@ namespace sirius::op::scan {
 std::unique_ptr<cudf::table> apply_host_keep_mask(cudf::table_view const& view,
                                                   std::span<std::uint8_t const> keep,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr);
+                                                  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Filter @p view by a host-computed bit-packed keep-mask.
@@ -66,6 +65,6 @@ std::unique_ptr<cudf::table> apply_host_keep_bitmask(cudf::table_view const& vie
                                                      std::span<std::uint32_t const> keep_words,
                                                      std::size_t row_count,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr);
+                                                     ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::scan

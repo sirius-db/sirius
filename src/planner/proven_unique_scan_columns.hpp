@@ -16,8 +16,7 @@
 
 #pragma once
 
-#include "duckdb/common/typedefs.hpp"
-
+#include <cstddef>
 #include <vector>
 
 namespace duckdb {
@@ -32,7 +31,7 @@ namespace sirius::planner {
 /// counts only with pin_table_prove_unique_keys, or a native table's single-column PRIMARY KEY.
 /// Empty when nothing is proven. A filter or a projection above the scan keeps the fact: a subset
 /// of distinct values is distinct.
-std::vector<duckdb::idx_t> proven_unique_scan_outputs(duckdb::ClientContext& context,
-                                                      duckdb::LogicalGet& get);
+std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& context,
+                                                    duckdb::LogicalGet& get);
 
 }  // namespace sirius::planner

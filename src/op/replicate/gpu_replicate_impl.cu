@@ -27,6 +27,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/algorithm>
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
@@ -158,7 +159,7 @@ std::vector<std::int64_t> output_boundary_cuts(std::int64_t const* row_prefix,
                                                std::int64_t total_rows,
                                                std::int64_t max_bytes,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   if (total_rows == 1) { return {}; }
   rmm::device_uvector<Index> device_cuts(total_rows - 1, stream, mr);
@@ -184,7 +185,7 @@ plan plan_slices(cudf::table_view const& data,
                  cudf::column_view const& counts,
                  limits const& caps,
                  ::cuda::stream_ref stream,
-                 rmm::device_async_resource_ref mr)
+                 ::cuda::mr::device_resource_ref mr)
 {
   if (!cudf::is_integral_not_bool(counts.type())) {
     throw sirius::internal_exception("REPLICATE: the count column is not an integer column");
@@ -335,7 +336,7 @@ std::unique_ptr<cudf::table> materialize(cudf::table_view const& data,
                                          plan const& expansion,
                                          slice const& part,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   auto const rows        = static_cast<cudf::size_type>(part.output_end - part.output_begin);
   auto const* row_prefix = expansion.row_prefix->view().data<std::int64_t>();
