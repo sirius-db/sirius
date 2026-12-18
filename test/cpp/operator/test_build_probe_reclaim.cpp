@@ -903,6 +903,50 @@ TEST_CASE("hash_join allocates its match bits from the batch's space",
 // The rows a batch's last step returns go out in batches of the join's output size, as its matches
 // do. A row of the padded side is NULL in every column and still takes the slots of its
 // fixed-width ones, so the output of one input batch can be several times the batch.
+TEST_CASE("hash_join stopped early frees a batch's match bits or counts uncharged",
+          "[hash_join][outer_join][held_gpu_state]")
+{
+  // A pair task records one build batch; the join then finalizes before the batch's last step,
+  // as a LIMIT above it does. Its bits, or a counting join's counts, must leave the allocator's
+  // total, also while a reservation is attached to this thread's stream.
+  constexpr std::size_t rows = std::size_t{1} << 16;
+  bool const counting        = GENERATE(false, true);
+  bool const attached        = GENERATE(false, true);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto h = make_recorded_right_join(
+    *space,
+    rows,
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      *space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32));
+  if (counting) {
+    h->hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+  }
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  run_next_join_task(*h, *allocator, *space, inputs);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  if (attached) {
+    REQUIRE(allocator->attach_reservation_to_tracker(
+      stream, space->make_reservation_or_null(std::size_t{1} << 20)));
+  }
+  auto const before = allocator->get_total_allocated_bytes();
+  h->hash_join->on_finalize_operator();
+  auto const after    = allocator->get_total_allocated_bytes();
+  auto const expected = counting ? rows * sizeof(std::int64_t) : rows / 8;
+  CAPTURE(counting, attached, before, after, expected);
+  CHECK(before >= after);
+  CHECK(before - after >= expected);
+  if (attached) { allocator->reset_stream_reservation(stream); }
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
 TEST_CASE("hash_join last step slices a batch's unmatched rows by hash_partition_bytes",
           "[hash_join][outer_join]")
 {

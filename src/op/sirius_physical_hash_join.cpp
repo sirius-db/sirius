@@ -4397,24 +4397,26 @@ void sirius_physical_hash_join::on_finalize_operator()
   std::scoped_lock lg(op_state_mutex);
 
   // A join that stops early (a LIMIT above it was met) leaves recorded batches without a last
-  // step. No task of this join is running: free their bits on the GPU that holds them, without
-  // crediting whatever reservation this thread holds.
+  // step. No task of this join is running: free their bits, or a counting join's counts, on the
+  // GPU that holds them, without crediting whatever reservation this thread holds.
   std::size_t freed = 0;
   for (auto const& bits : _matches.release_all()) {
     std::scoped_lock lock(bits->mutex);
-    if (!bits->words) { continue; }
+    if (!bits->words && !bits->counts) { continue; }
     std::optional<rmm::cuda_set_device_raii> device_guard;
     if (bits->space != nullptr) {
       device_guard.emplace(rmm::cuda_device_id{bits->space->get_device_id()});
     }
     auto const release = uncharge_kept_memory(bits->space, cudf::get_default_stream());
     bits->words.reset();
+    bits->counts.reset();
     ++freed;
   }
   if (freed != 0) {
-    SIRIUS_LOG_DEBUG("hash join: operator {} stopped early and freed the match bits of {} batches",
-                     this->get_operator_id(),
-                     freed);
+    SIRIUS_LOG_DEBUG(
+      "hash join: operator {} stopped early and freed the match bits or counts of {} batches",
+      this->get_operator_id(),
+      freed);
   }
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
