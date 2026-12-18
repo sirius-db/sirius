@@ -17,6 +17,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -1306,6 +1307,10 @@ void validate_request(column_decode_request const& request)
     throw unsupported_nullable_selection("decode: selection on a null-masked column unsupported");
   if (predicate && !predicate->predicate.active())
     throw std::invalid_argument("decode: empty predicate request");
+  // A selected predicate's flags are in survivor order, but the stored bitmask describes every
+  // row, so the ballot cannot drop null rows.
+  if (predicate && predicate->ballot && request.selection && !tree->get().validity.empty())
+    throw unsupported_nullable_selection("decode: selected ballot on a null-masked column");
   if (predicate && request.selection &&
       request.selection->get().route != sirius::codegen::decode_route::dict_codes &&
       request.selection->get().route != sirius::codegen::decode_route::full) {
@@ -1390,12 +1395,15 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
           (destination.num_rows > 0 && !destination.words)) {
         throw std::invalid_argument("decode: predicate ballot shape mismatch");
       }
-      if (output->null_count() != 0)
-        throw unsupported_nullable_selection("decode: nullable predicate ballot unsupported");
       sc::mask_from_bool8(output->view().data<std::uint8_t>(),
                           destination.num_rows,
                           destination.words,
                           frame.stream());
+      // An equality on a null row is null, which a filter drops; the flag under it is arbitrary.
+      if (!tree.validity.empty() && destination.num_rows > 0) {
+        sc::and_validity_into_mask(
+          destination.words, tree.validity.words(), destination.num_rows, frame.stream());
+      }
     }
   }
   return output;
@@ -1559,16 +1567,13 @@ column_decode_caps probe_column(PlanTree const& tree)
 {
   namespace sc = sirius::codegen;
   column_decode_caps caps;
-  // A nullable column is never compacted (decompress_column refuses a selection on it), so it
-  // reports the `full` route and a caller reserves for a full-width decode. Equality is
-  // unaffected: the predicate result is null-free and decompress_column reattaches the
-  // column's validity to it, which is the null propagation the predicate promises.
-  bool const nullable = !tree.validity.empty();
+  // Validity does not change the route: the walk decodes the stripped, null-free values, ballots
+  // AND the stored bitmask in, and a selecting caller compacts that bitmask itself
+  // (decode_selection::caller_reattaches_validity).
+  //
   // The shapes are mutually exclusive: a plan has exactly one (0,0)-producer,
   // so the route is a classification, not a set of overlapping flags.
-  if (nullable) {
-    // route stays `full`
-  } else if (bitpack_selection_root(tree)) {
+  if (bitpack_selection_root(tree)) {
     caps.compact_route = sc::decode_route::bitpack_mask;
     // A root without a representation is refused later, when the ballot binds it.
     if (auto const* rep = node_rep(root_value_producer(tree), tree)) {
@@ -1706,25 +1711,49 @@ mask_source_status decode_request(mask_decode_request const& request, decode_fra
     if (destination.num_rows > 0) {
       launch_decode_fused_tree_mask_out(
         *region.built.tree, region.labeled, region.dtype, region.num_rows, *range, mask, frame);
+      // A comparison on a null row is null, which a filter drops; the value under it is arbitrary.
+      if (!request.plan.validity.empty()) {
+        sirius::codegen::and_validity_into_mask(
+          destination.words, request.plan.validity.words(), destination.num_rows, frame.stream());
+      }
     }
     return mask_source_status::ACCEPTED;
   }
   auto const& source = std::get<membership_source>(request.source);
-  auto const keys    = walk.run();
+  auto keys          = walk.run();
   if (keys->size() != destination.num_rows) {
     throw std::invalid_argument("decode: membership key row count mismatch");
   }
-  auto key_view = keys->view();
-  if (key_view.type() != source.stored_type &&
-      cudf::is_bit_castable(key_view.type(), source.stored_type)) {
-    key_view = cudf::column_view{source.stored_type,
-                                 key_view.size(),
-                                 key_view.head<void>(),
-                                 key_view.null_mask(),
-                                 key_view.null_count(),
-                                 key_view.offset()};
+  auto key_view       = keys->view();
+  auto const key_type = key_view.type() != source.stored_type &&
+                            cudf::is_bit_castable(key_view.type(), source.stored_type)
+                          ? source.stored_type
+                          : key_view.type();
+  // The probe sees the keys' validity, so each filter applies its own NULL policy to a null row
+  // (a NULL-preserving key keeps it) rather than probing the arbitrary value under it.
+  auto const& validity = request.plan.validity;
+  std::optional<::cuda::device_buffer<cudf::bitmask_type>> all_null_mask;
+  auto const* key_nulls = reinterpret_cast<cudf::bitmask_type const*>(validity.words());
+  if (validity.kind == validity_kind::all_null) {
+    all_null_mask.emplace(cudf::create_null_mask(
+      key_view.size(), cudf::mask_state::ALL_NULL, frame.stream(), frame.mr()));
+    key_nulls = all_null_mask->data();
   }
+  std::vector<cudf::column_view> key_children;
+  for (cudf::size_type i = 0; i < key_view.num_children(); ++i) {
+    key_children.push_back(key_view.child(i));
+  }
+  key_view         = cudf::column_view{key_type,
+                               key_view.size(),
+                               key_view.head<void>(),
+                               key_nulls,
+                               static_cast<cudf::size_type>(validity.null_count),
+                               key_view.offset(),
+                               key_children};
   auto const flags = source.probe(key_view, source.prior_mask_words, frame.stream(), frame.mr());
+  if (source.decoded_keys != nullptr) {
+    *source.decoded_keys = restore_type(std::move(keys), source.stored_type);
+  }
   if (!flags) {
     auto const bytes = static_cast<std::size_t>(
                          sirius::codegen::selection_mask::AllocWordsFor(destination.num_rows)) *

@@ -270,7 +270,7 @@ TEST_CASE("experimental thresholds are ordinary connection-local immutable setti
   check("fused_scan_index_walk_max_selectivity", 0.15, 1.5, [](auto const& p) {
     return p.fused_scan.index_walk_max_selectivity;
   });
-  check("fused_scan_max_membership_sources", uint64_t{1}, uint64_t{0}, [](auto const& p) {
+  check("fused_scan_max_membership_sources", uint64_t{3}, uint64_t{0}, [](auto const& p) {
     return p.fused_scan.max_membership_sources;
   });
 

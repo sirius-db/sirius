@@ -83,6 +83,13 @@ The `parquet` pin tier continues to cache file bytes without this decode/compres
 When pinned zone-map capture is enabled, supported native min/max statistics are
 retained for compressed chunks on both tiers, so entire chunks can be pruned before decode.
 
+A GPU-tier chunk's filtered decode (`simpatico::decompress_scan_filter`) accepts null-masked
+columns. A range or equality filter never selects a NULL row, since the scan pushes down no
+`IS NULL` shape: each ballot is ANDed with the column's stored validity. A join filter's probe
+receives the key chunk with that validity attached, so it applies its own NULL policy. Each
+selected nullable column gets its validity compacted by the same selection mask, and its null
+count rides on the decode's one survivor-count readback.
+
 Fully raw automatic GPU results use ordinary column-major storage and can merge compatible
 raw columns. If the previous GPU pin stored chunks in compressed form, a fully raw re-pin
 replaces that entry instead of attempting a column merge. GPU pins containing compressed
@@ -212,7 +219,7 @@ than decoding when enough rows are dropped:
 - below `fused_scan_index_walk_max_selectivity` (0.15) the decode walks a survivor index list
   instead of the mask bits.
 
-These thresholds and `fused_scan_max_membership_sources` (default 1) accept connection-local
+These thresholds and `fused_scan_max_membership_sources` (default 3) accept connection-local
 `SET` overrides and YAML startup defaults under `sirius.operator_params`. A query snapshots its
 policy, including diagnostics, so later settings changes do not affect work already submitted.
 
