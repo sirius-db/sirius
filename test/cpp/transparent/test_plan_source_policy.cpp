@@ -1900,6 +1900,24 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     CHECK(probe->binds == 2);
     read(query, 3);
   }
+  SECTION("A search path macro cannot hide risky Paimon pruning")
+  {
+    fixture.run_ok("SET gpu_execution=false");
+    fixture.run_ok("CREATE SCHEMA h");
+    fixture.run_ok("CREATE MACRO h.count(a,b) AS NOT ((a IS NOT NULL AND b%2=0) OR b=84)");
+    fixture.run_ok("SET search_path='h,main'");
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    fixture.run_ok("SET gpu_execution=true");
+    CHECK(fixture.query_error("SELECT count(amount,id) AS p FROM paimon_scan() WHERE p")
+            .find("opaque scan") != std::string::npos);
+    fixture.run_ok("SET gpu_execution=false");
+    fixture.run_ok(
+      "CREATE MACRO h.paimon_scan() AS TABLE SELECT amount FROM main.paimon_scan() AS t(amount,id) "
+      "WHERE id=10");
+    fixture.run_ok("SET gpu_execution=true");
+    CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("table macro") !=
+          std::string::npos);
+  }
   SECTION("The default policy keeps the original DuckDB plan")
   {
     read(query, 1);

@@ -21,6 +21,8 @@
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "data/spill_io_stats.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -2550,6 +2552,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
         });
       sirius::transparent::require_safe_paimon_predicates(
         underlying->unbound_statement.get(), current_query_sql, std::max<size_t>(scans, captured));
+      // A search-path macro can hide a filtered, aliased scan behind the
+      // very same name. Resolve its catalog kind without rebinding the scan.
+      if (Catalog::GetEntry(
+            context, CatalogType::TABLE_FUNCTION_ENTRY, QualifiedName(Identifier("paimon_scan")))
+            .type != CatalogType::TABLE_FUNCTION_ENTRY)
+        throw InvalidInputException("Cannot verify Paimon predicates through a table macro");
     }
     record_transparent_fallback();
     return RebindQueryInfo::DO_NOT_REBIND;

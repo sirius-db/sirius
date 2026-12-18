@@ -84,7 +84,7 @@ struct paimon_syntax {
             // Only a top-level count projection is exempt, never a call
             // with the same name inside a predicate.
             if (root->type != QueryNodeType::SELECT_NODE ||
-                (fn.FunctionName() != "count_star" && fn.FunctionName() != "count") ||
+                fn.FunctionName() != "count_star" || !fn.GetArguments().empty() ||
                 !std::any_of(root->Cast<SelectNode>().select_list.begin(),
                              root->Cast<SelectNode>().select_list.end(),
                              [&](auto const& item) { return item.get() == expr.get(); }))
