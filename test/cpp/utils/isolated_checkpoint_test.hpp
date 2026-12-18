@@ -31,6 +31,11 @@ struct child_result {
   std::string output;
 };
 
+inline child_result run_test_child(std::string const& test_name,
+                                   child_process_environment& environment,
+                                   std::filesystem::path const& output_path,
+                                   std::chrono::seconds timeout);
+
 inline child_result run_test_child(std::string const& test_name, std::string const& variant = {})
 {
   // The child owns its own runtime. Release the parent's idle GPU pools first.
@@ -58,6 +63,16 @@ inline child_result run_test_child(std::string const& test_name, std::string con
   auto const output_path =
     fs::temp_directory_path() / ("sirius_native_lease_child_" + std::to_string(::getpid()) + "_" +
                                  std::to_string(next_id.fetch_add(1)) + ".log");
+  child_process_environment environment({{"SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT", variant},
+                                         {"SIRIUS_NATIVE_LEASE_CHILD_CASE", test_name}});
+  return run_test_child(test_name, environment, output_path, 90s);
+}
+
+inline child_result run_test_child(std::string const& test_name,
+                                   child_process_environment& environment,
+                                   std::filesystem::path const& output_path,
+                                   std::chrono::seconds timeout)
+{
   auto const fd = ::open(output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
   REQUIRE(fd >= 0);
 
@@ -67,9 +82,6 @@ inline child_result run_test_child(std::string const& test_name, std::string con
     argv.push_back(argument.data());
   }
   argv.push_back(nullptr);
-  sirius::test::child_process_environment environment(
-    {{"SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT", variant},
-     {"SIRIUS_NATIVE_LEASE_CHILD_CASE", test_name}});
 
   posix_spawn_file_actions_t actions;
   REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
@@ -86,7 +98,7 @@ inline child_result run_test_child(std::string const& test_name, std::string con
   int status      = 0;
   bool timed_out  = true;
   bool wait_error = false;
-  auto const stop = std::chrono::steady_clock::now() + 90s;
+  auto const stop = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < stop) {
     auto const waited = ::waitpid(pid, &status, WNOHANG);
     if (waited == pid) {
@@ -109,7 +121,7 @@ inline child_result run_test_child(std::string const& test_name, std::string con
   std::ostringstream output;
   output << input.rdbuf();
   std::error_code remove_error;
-  fs::remove(output_path, remove_error);
+  std::filesystem::remove(output_path, remove_error);
   return {timed_out,
           !timed_out && !wait_error && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
           !timed_out && !wait_error && WIFSIGNALED(status) ? WTERMSIG(status) : -1,

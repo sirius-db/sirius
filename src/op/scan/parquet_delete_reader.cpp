@@ -67,7 +67,7 @@ struct delete_read_failure {
   std::exception_ptr descriptor_error;
   std::exception_ptr stop_error;
 
-  void capture()
+  delete_read_error capture()
   {
     auto current = std::current_exception();
     auto kind    = delete_read_error::non_retryable;
@@ -86,6 +86,7 @@ struct delete_read_failure {
       if (!slot) slot = std::move(current);
     }
     failed.store(true, std::memory_order_release);
+    return kind;
   }
 };
 
@@ -153,20 +154,18 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
   using prefetch_job = ScanReadAheadJobWrapper<ParquetReadLocalState>;
   auto produce       = [&](duckdb::vector<duckdb::unique_ptr<AsyncTask>>& tasks)
     -> duckdb::unique_ptr<ScanReadAheadJob> {
+    duckdb::unique_ptr<prefetch_job> job;
     try {
-      auto job = make_uniq<prefetch_job>();
+      job = make_uniq<prefetch_job>();
       if (!claim(*job)) return nullptr;
-      job->batch_index = job->group_index;
-      AsyncResult io;
-      try {
-        io = schedule_io(*job);
-      } catch (parquet_delete_read_stopped const&) {
-        // A later group may already be waiting for this index in ScanReadAhead.
-        // Publish the stop before returning a taskless job so no worker decodes it.
-        failure.capture();
-        tasks.clear();
-        return std::move(job);
-      }
+    } catch (...) {
+      failure.capture();
+      throw;
+    }
+
+    job->batch_index = job->group_index;
+    try {
+      auto io = schedule_io(*job);
       if (io.HasTasks()) {
         tasks = io.ExtractAsyncTasks();
         for (auto& task : tasks)
@@ -174,11 +173,13 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
       } else if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT) {
         throw IOException("Parquet delete I/O did not complete");
       }
-      return std::move(job);
     } catch (...) {
-      failure.capture();
-      throw;
+      // A later job may already be waiting for this index. Preserve the slot on
+      // recoverable exits so a gap error cannot prevent the outer serial retry.
+      if (failure.capture() == delete_read_error::non_retryable) throw;
+      tasks.clear();
     }
+    return std::move(job);
   };
   std::atomic<uint64_t> admitted{0};
   const auto expected = reader.NumRows();
@@ -204,7 +205,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
         if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT)
           throw IOException("Parquet delete I/O did not complete");
       }
-      // The claim sets this index even if a cooperative stop interrupted PrepareScan.
+      // The claim sets this index even if scheduling failed and the job has no tasks.
       auto const row_group = state->group_index;
       while (true) {
         if (failure.failed.load(std::memory_order_acquire)) return;
