@@ -81,8 +81,10 @@ A per-batch sort runs in its producer's pipeline. A [coalescing sort](../../src/
 starts a pipeline and uses `plan_next_run` for both the readiness hint and the input claim.
 It can claim a full group, or the last partial group after the producer finishes, only when
 the group's GPU has room to sort another run. The claim counts the group's bytes against
-that GPU until the task finishes. If the producer has finished and the GPU is busy, the
-sort task that frees capacity schedules the operator again.
+that GPU until the task finishes. If every batch in a group has spilled, the claim counts
+against all GPUs until the task starts, then only against the GPU sorting the group.
+If the producer has finished and the GPU is busy, the sort task that frees capacity
+schedules the operator again.
 
 ### Input backlog
 
