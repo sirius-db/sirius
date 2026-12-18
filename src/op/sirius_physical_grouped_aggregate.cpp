@@ -310,9 +310,12 @@ complete_group_having::~complete_group_having()
 {
   auto const seen = groups_seen.load(std::memory_order_relaxed);
   if (seen != 0) {
-    SIRIUS_LOG_INFO("[complete-group HAVING] kept {} of {} partial groups",
-                    groups_kept.load(std::memory_order_relaxed),
-                    seen);
+    // A destructor must not throw, and formatting the message may fail to allocate.
+    sirius::log::log_noexcept([&] {
+      SIRIUS_LOG_INFO("[complete-group HAVING] kept {} of {} partial groups",
+                      groups_kept.load(std::memory_order_relaxed),
+                      seen);
+    });
   }
 }
 }  // namespace op
