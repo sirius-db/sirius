@@ -337,6 +337,12 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
 def check_xml_structure(root, allowed, phase):
     # A descendant ignored by findall() must not hide a failed or extra case.
     for parent in root.iter():
+        if (parent.tail or "").strip() or (
+            parent.tag
+            not in {"Name", "Tags", "ClassName", "File", "Line", "StdOut", "StdErr"}
+            and (parent.text or "").strip()
+        ):
+            raise ValueError(f"Unexpected text in E2E {phase} {parent.tag}")
         for child in parent:
             if child.tag not in allowed.get(parent.tag, ()):
                 raise ValueError(
@@ -353,6 +359,12 @@ def check_tags(tags, selector, phase):
         raise ValueError(f"Unexpected E2E {phase} tags for {selector}: {tags}")
 
 
+def source_location(filename, line, phase):
+    if not (filename or "").strip() or not re.fullmatch(r"[1-9][0-9]*", line or ""):
+        raise ValueError(f"Invalid E2E {phase} case location")
+    return filename, line
+
+
 def verify_discovery(raw, expected, selector):
     root = ET.fromstring(raw)
     check_xml_structure(
@@ -364,7 +376,7 @@ def verify_discovery(raw, expected, selector):
         },
         "discovery",
     )
-    names = []
+    locations = {}
     for case in root.findall("TestCase"):
         fields = case.findall("Name")
         if len(fields) != 1 or not fields[0].text:
@@ -373,17 +385,25 @@ def verify_discovery(raw, expected, selector):
         if len(tags) != 1:
             raise ValueError("Expected one tag list in E2E discovery")
         check_tags(tags[0].text or "", selector, "discovery")
-        names.append(fields[0].text)
-    if (
-        root.tag != "MatchingTests"
-        or len(names) != len(expected)
-        or set(names) != expected
-    ):
-        raise ValueError(f"Incomplete or unexpected E2E case discovery: {names}")
-    return names
+        name = fields[0].text
+        if name in locations or len(case.findall("ClassName")) != 1:
+            raise ValueError("Ambiguous E2E discovery case")
+        sources = case.findall("SourceInfo")
+        if len(sources) != 1 or any(
+            len(sources[0].findall(tag)) != 1 for tag in ("File", "Line")
+        ):
+            raise ValueError("Expected one E2E discovery case location")
+        locations[name] = source_location(
+            sources[0].findtext("File"), sources[0].findtext("Line"), "discovery"
+        )
+    if root.tag != "MatchingTests" or locations.keys() != expected:
+        raise ValueError(
+            f"Incomplete or unexpected E2E case discovery: {list(locations)}"
+        )
+    return locations
 
 
-def verify_xml(raw, expected, selector):
+def verify_xml(raw, expected, selector, locations=None):
     root = ET.fromstring(raw)
     if root.tag != "Catch2TestRun" or root.get("xml-format-version") != "3":
         raise ValueError("Expected Catch2 XML format 3")
@@ -406,6 +426,9 @@ def verify_xml(raw, expected, selector):
         raise ValueError(f"Incomplete or unexpected E2E case execution: {names}")
     for case in cases:
         check_tags(case.get("tags", ""), selector, "execution")
+        location = source_location(case.get("filename"), case.get("line"), "execution")
+        if locations is not None and locations[case.get("name")] != location:
+            raise ValueError("E2E execution location differs from discovery")
         results = case.findall("OverallResult")
         if len(results) != 1 or results[0].attrib != {"success": "true", "skips": "0"}:
             raise ValueError("E2E case failed, skipped or lacks a complete result")
@@ -701,6 +724,7 @@ def main(argv=None):
             raise ValueError("Test binary SHA256 mismatch")
         if require_identity:
             expected_images = runtime_expectations(report["inputs"], binary)
+        locations = None
         if args.discover or signed_cpu or args.input_receipt is not None:
             discovery = directory / "discovery"
             discovery.mkdir()
@@ -731,9 +755,8 @@ def main(argv=None):
             with regular_reader(xml) as stream:
                 raw_xml = stream.read()
             discovery_report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
-            discovery_report["cases"] = verify_discovery(
-                raw_xml, expected_cases, selector
-            )
+            locations = verify_discovery(raw_xml, expected_cases, selector)
+            discovery_report["cases"] = list(locations)
         command = [
             str(binary),
             selector,
@@ -752,7 +775,7 @@ def main(argv=None):
             raise ValueError("Test binary changed during execution")
         with regular_reader(directory / "tests.xml") as stream:
             raw_xml = stream.read()
-        report["cases"] = verify_xml(raw_xml, expected_cases, selector)
+        report["cases"] = verify_xml(raw_xml, expected_cases, selector, locations)
         if (
             signed_cpu
             and signed_inputs(args.provider_sha256) != report["signed_inputs"]

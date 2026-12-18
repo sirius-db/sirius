@@ -17,9 +17,10 @@ from run_e2e import runtime_expectations, verify_build_revisions
 
 
 RUNNER = Path(__file__).with_name("run_e2e.py")
+SOURCE = "<ClassName/><SourceInfo><File>test.cpp</File><Line>4</Line></SourceInfo>"
 XML = """<Catch2TestRun catch2-version="3.16.1" xml-format-version="3" filters="[paimon_e2e]">
-<TestCase name="Paimon E2E append snapshot GPU" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>
-<TestCase name="Paimon E2E forced CPU rejects GPU qualification" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="Paimon E2E append snapshot GPU" filename="test.cpp" line="4" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="Paimon E2E forced CPU rejects GPU qualification" filename="test.cpp" line="4" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>
 <OverallResults successes="8" failures="0" expectedFailures="0" skips="0"/>
 <OverallResultsCases successes="2" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -47,9 +48,9 @@ class E2ERunnerTests(unittest.TestCase):
         discovery=(
             "<MatchingTests>"
             "<TestCase><Name>Paimon E2E append snapshot GPU</Name>"
-            "<Tags>[.][isolated_context][paimon_e2e]</Tags></TestCase>"
+            "<Tags>[.][isolated_context][paimon_e2e]</Tags>" + SOURCE + "</TestCase>"
             "<TestCase><Name>Paimon E2E forced CPU rejects GPU qualification</Name>"
-            "<Tags>[.][isolated_context][paimon_e2e]</Tags></TestCase>"
+            "<Tags>[.][isolated_context][paimon_e2e]</Tags>" + SOURCE + "</TestCase>"
             "</MatchingTests>"
         ),
         runner=RUNNER,
@@ -141,10 +142,12 @@ class E2ERunnerTests(unittest.TestCase):
         name = "Signed Paimon CPU scan delegates the bound snapshot"
         found = (
             f"<MatchingTests><TestCase><Name>{name}</Name>"
-            "<Tags>[.][isolated_context][paimon_signed_cpu]</Tags></TestCase></MatchingTests>"
+            "<Tags>[.][isolated_context][paimon_signed_cpu]</Tags>"
+            + SOURCE
+            + "</TestCase></MatchingTests>"
         )
         ran = f"""<Catch2TestRun xml-format-version="3" filters="[paimon_signed_cpu]">
-<TestCase name="{name}" tags="[.][isolated_context][paimon_signed_cpu]"><OverallResult success="true" skips="0"/></TestCase>
+<TestCase name="{name}" filename="test.cpp" line="4" tags="[.][isolated_context][paimon_signed_cpu]"><OverallResult success="true" skips="0"/></TestCase>
 <OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
@@ -152,9 +155,41 @@ class E2ERunnerTests(unittest.TestCase):
         extension.write_bytes(b"fixture")
         Path(str(extension) + ".info").write_bytes(b"metadata")
         pin = hashlib.sha256(extension.read_bytes()).hexdigest()
-        for digest, xml, status in [(pin, ran, 0), (pin, XML, 1), ("0" * 64, ran, 1)]:
+        for digest, discovery, xml, status in [
+            (pin, found, ran, 0),
+            (pin, found, XML, 1),
+            ("0" * 64, found, ran, 1),
+            (pin, found.replace(SOURCE, ""), ran, 1),
+            (
+                pin,
+                found.replace("<ClassName/>", "<ClassName/><ClassName>X</ClassName>"),
+                ran,
+                1,
+            ),
+            (pin, found.replace("<File>test.cpp</File>", "<File/>"), ran, 1),
+            (
+                pin,
+                found.replace("<Line>4</Line>", "<Line>0</Line><Line>no</Line>"),
+                ran,
+                1,
+            ),
+            (pin, found.replace("<Line>4</Line>", "<Line>0</Line>"), ran, 1),
+            (pin, found, ran.replace('line="4"', 'line="5"'), 1),
+            (pin, found, ran.replace('filename="test.cpp"', ""), 1),
+            (pin, found, ran.replace('line="4"', 'line="+4"'), 1),
+            (pin, found, ran.replace("</TestCase>", "</TestCase>fatal error"), 1),
+            (
+                pin,
+                found,
+                ran.replace(
+                    "/>\n<OverallResultsCases",
+                    ">fatal error</OverallResults>\n<OverallResultsCases",
+                ),
+                1,
+            ),
+        ]:
             with self.subTest(
-                digest=digest, status=status
+                discovery=discovery, xml=xml, digest=digest, status=status
             ), tempfile.TemporaryDirectory() as tmp:
                 self.root = Path(tmp)
                 self.binary = self.root / "test-binary"
@@ -163,7 +198,7 @@ class E2ERunnerTests(unittest.TestCase):
                     extra=("--group", "signed-cpu", "--provider-sha256", digest),
                     expected=status,
                     selector="[paimon_signed_cpu]",
-                    discovery=found,
+                    discovery=discovery,
                     env=dict(
                         os.environ,
                         SIRIUS_DISABLE="1",
@@ -176,7 +211,12 @@ class E2ERunnerTests(unittest.TestCase):
                 for key in ("reference", "history", "forced_cpu", "direct_decode"):
                     self.assertEqual(report[key], "NOT RUN")
                 if digest == pin:
-                    self.assertEqual(report["discovery"]["cases"], [name])
+                    if discovery == found:
+                        self.assertEqual(report["discovery"]["cases"], [name])
+                    else:
+                        self.assertEqual(
+                            report["process"]["termination"], "not_started"
+                        )
                 else:
                     self.assertIn("provider SHA256", report["error"])
                     self.assertEqual(report["process"]["termination"], "not_started")
@@ -227,11 +267,13 @@ class E2ERunnerTests(unittest.TestCase):
         name = "Paimon E2E binds a retained historical snapshot"
         discovery = (
             f"<MatchingTests><TestCase><Name>{name}</Name>"
-            "<Tags>[.][isolated_context][paimon_e2e_history]</Tags></TestCase></MatchingTests>"
+            "<Tags>[.][isolated_context][paimon_e2e_history]</Tags>"
+            + SOURCE
+            + "</TestCase></MatchingTests>"
         )
         execution = (
             '<Catch2TestRun xml-format-version="3" filters="[paimon_e2e_history]">'
-            f'<TestCase name="{name}" tags="[.][isolated_context][paimon_e2e_history]"><OverallResult success="true" skips="0"/></TestCase>'
+            f'<TestCase name="{name}" filename="test.cpp" line="4" tags="[.][isolated_context][paimon_e2e_history]"><OverallResult success="true" skips="0"/></TestCase>'
             '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
             '<OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>'
             "</Catch2TestRun>"
