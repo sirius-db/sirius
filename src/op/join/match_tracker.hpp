@@ -52,6 +52,10 @@ enum class join_side : std::uint8_t { probe, build };
  * same time. A completion is counted once per batch of the other side, and setting a bit twice
  * changes nothing, so a pair that runs twice is harmless.
  *
+ * A join that keeps its build side's table across probe tasks (a kept build) records that one
+ * build batch. Its pairs are its probe tasks, which arrive one by one, so their number is not
+ * known from the other side's batches: close_issued() declares it once no more can come.
+ *
  * A batch is named by its side and its id. An id is unique within a side only: a join of an input
  * with itself can receive the same batch on both sides, and records it once for each.
  *
@@ -97,6 +101,21 @@ class match_tracker {
   bool close(join_side side, std::uint64_t batch_id, std::size_t partition, std::size_t pairs);
 
   /**
+   * @brief Declares that the pairs issued so far are all the pairs of a recorded batch
+   *
+   * For a batch whose pairs are not counted from the other side's batches. Called once no further
+   * pair can be issued; a batch with no pair at all is ready at once. Repeating the call changes
+   * nothing.
+   *
+   * @param side The side the batch is on
+   * @param batch_id The recorded batch
+   * @param partition The partition of the batch
+   * @return Whether this call made the batch ready
+   * @throws std::logic_error if the batch was started with another partition
+   */
+  bool close_issued(join_side side, std::uint64_t batch_id, std::size_t partition);
+
+  /**
    * @brief Counts a pair task of a recorded batch that completed
    *
    * The task has set its matches in the batch's bits and synchronized its stream.
@@ -135,6 +154,10 @@ class match_tracker {
   /// Batches with a record: started and not yet finished.
   [[nodiscard]] std::size_t pending() const;
 
+  /// Batches with a record that no claim_ready() has returned yet: their last step is still to be
+  /// issued.
+  [[nodiscard]] std::size_t unclaimed() const;
+
  private:
   /// A recorded batch: its side, then its id.
   using key = std::pair<join_side, std::uint64_t>;
@@ -148,6 +171,8 @@ class match_tracker {
     std::optional<std::size_t> pairs;
     /// Whether the batch has been put in `_ready`.
     bool queued = false;
+    /// Whether claim_ready() has returned the batch.
+    bool claimed = false;
     std::shared_ptr<match_bits> bits;
   };
 
