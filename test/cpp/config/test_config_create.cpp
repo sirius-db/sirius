@@ -132,7 +132,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
         "host.pool", h->pool_size)("host.pools", h->initial_number_pools)("host.threads",
                                                                           h->initial_pool_threads);
     } else if (auto const* k = std::get_if<cucascade::memory::disk_memory_space_config>(&space)) {
-      d("disk.id", k->disk_id)("disk.capacity", k->memory_capacity)("disk.paths", k->mount_paths);
+      d("disk.id", k->disk_id)("disk.capacity", k->memory_capacity)("disk.paths", k->mount_paths)(
+        "disk.allow_gds", k->allow_gds);
     } else {
       d("space", "other");
     }
@@ -445,7 +446,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
       CHECK(k->disk_id == 1);
       CHECK(k->memory_capacity == 2 * TiB);
       CHECK(k->mount_paths == "/tmp");
-      CHECK_FALSE(k->allow_gds);
+      CHECK(k->allow_gds);
     }
   }
   CHECK(gpus == 1);

@@ -203,9 +203,14 @@ if (evt->kind == task_request_kind::device_ready) {
 
 `schedule()` pushes directly into the task queue and also publishes `task_available`. The queue push wakes a matcher waiting for work while a device is already ready; the channel event wakes it when it is waiting for a device signal.
 
-**Per-device match.** The scheduler first selects the highest-priority exact-device task and
-considers the unbound bucket only if no exact-device task is available. Priority ordering applies
-within each bucket; the two bucket heads are not compared. Retry backoff sleeps in the worker
+**Per-device match.** The scheduler visits ready GPUs in signal order. It compares the first
+pinned task for each GPU with the first unbound task. The lower priority value wins, with ties
+going to the pinned task. If an unbound task outranks pinned work on this GPU, the scheduler
+sends it to the first remaining ready GPU with no pinned work, if one exists. It then considers
+the original GPU again. This lets both tasks run concurrently without delaying higher-priority
+unbound work when only one GPU is ready.
+
+Retry backoff sleeps in the worker
 before resubmission, rather than attaching a deadline to a queued task. A device preference remains binding;
 another GPU cannot claim that task. The creator confines tasks to their query's admitted GPU set.
 There is no equal-share or round-robin guarantee.
@@ -213,7 +218,8 @@ There is no equal-share or round-robin guarantee.
 A ready-device credit is consumed only when the executor accepts dispatch. Refusing a canceled
 task leaves that worker capacity available for another query.
 
-`test/cpp/operator/test_task_scheduler_routing.cpp` covers these routing invariants with a task pinned to each available test GPU plus one preference-less task, without relying on scheduling order or timing.
+`test/cpp/operator/test_task_scheduler_routing.cpp` checks CUDA device IDs and verifies that a
+pinned task can run alongside higher-priority unbound work in either ready order.
 
 ### Migration note (Phase 14)
 
@@ -277,9 +283,10 @@ while running:
        (schedule_lookahead(first ready device) — speculatively warms up a
        not-yet-activated scan; no-op unless strategy is `lookahead`)
     3. For each ready device, select a compatible queued task:
-       a. pop the highest-priority exact-preference task
-       b. if none exists, pop the highest-priority unbound task
-    4. Dispatch; consume readiness only if the executor accepts the task
+       pop the lower-valued head of the exact-preference and unbound buckets
+       (exact preference on a tie)
+       if unbound work wins over pinned work, use a ready GPU with no pinned work if available
+    4. Dispatch and consume only the accepting executor's readiness
 ```
 
 Tasks stay in the top-level queue until a ready device can accept them, preserving visibility to

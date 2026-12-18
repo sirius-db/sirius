@@ -492,6 +492,26 @@ NULL build key makes an unmatched probe row's mark NULL rather than false, on wh
 row is. Each worker also sends one row of its build input to every worker, so a worker's share is empty
 only when the whole build is: a NULL probe key's mark is NULL against any non-empty build. That
 row matches nothing off its home worker, since every probe row with its key hashes there.
+A `RIGHT_SEMI` or `RIGHT_ANTI` join builds on its kept side, and streams its probe side instead of
+collecting it, when one worker's share of the kept side fits that worker's
+`max_build_probe_resident_bytes` budget: the planner divides the estimated size of the whole kept
+side by the worker count. Equal join keys go to the same worker, so a worker can receive much
+more than this average. Before partitioning, each worker checks the decoded bytes and row
+count it actually received. If the bytes reach the budget, the rows exceed the cuDF table
+limit, or either measurement is unavailable, that worker waits for the probe and sizes its
+partitions from it. It then folds the probe and processes the kept side in batches. Other
+workers can still stream their probes.
+For a single Parquet scan with a constant range on an integer or `DATE` column, Sirius multiplies
+the unfiltered row count by the fraction of the column's min-to-max range that the filter keeps.
+It uses this estimate only when it is lower than DuckDB's estimate for the filtered scan.
+Sirius prefers the footer row count when available. With supplied `column_statistics`, Sirius
+skips the footer pass for multiple files but can still read a single file's footer for its row
+count. If no footer count is available, Sirius uses DuckDB's unfiltered row estimate with the
+supplied bounds. For a single file, Sirius retains the footer endpoints alongside the row
+count so that a copied plan can still estimate the range after it loses the open reader.
+This calculation assumes values are spread evenly from min to max, so a single outlier can
+widen the span and make the estimate too low. An integer column wider than 64 bits and a
+`DATE` column whose min or max is `infinity` keep DuckDB's estimate.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 

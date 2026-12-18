@@ -2057,12 +2057,10 @@ void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op, bool probe
   auto& probe_concat = join_op.children[0]->Cast<sirius::op::sirius_physical_concat>();
   auto& probe        = probe_concat.children[0]->Cast<sirius::op::sirius_physical_partition>();
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    sirius::op::bind_partition_inputs(join_op.Cast<sirius::op::sirius_physical_hash_join>(),
-                                      build,
-                                      probe,
-                                      &build_concat,
-                                      probe_drives,
-                                      &probe_concat);
+    auto& join              = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    auto* kept_probe_concat = join.kept_build_streaming() ? &probe_concat : nullptr;
+    sirius::op::bind_partition_inputs(
+      join, build, probe, &build_concat, probe_drives, &probe_concat, kept_probe_concat);
   } else {
     sirius::op::bind_partition_inputs(
       join_op.Cast<sirius::op::sirius_physical_nested_loop_join>(), build, probe);

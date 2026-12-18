@@ -78,10 +78,10 @@ default is process-shared but cached only through a weak pointer: live
 spaces and in-flight conversions hold strong references, not a static owning singleton or
 a separate reactor pool per mount. An unused DISK space starts no I/O workers.
 
-The default is chosen per space from its mount: the process-shared **cuFile** context when
-the space allows GDS (`memory.disk.allow_gds`, default true) and the mount is on a
-filesystem the cuFile driver serves through GDS, else the process-shared **io_uring**
-context. A space with `allow_gds: false` never opens the cuFile driver. Both need a usable
+Sirius defaults both `sirius.memory.disk.allow_gds` and `sirius.space.disk[].allow_gds`
+to `false`. Spills use the shared **io_uring** context without opening the cuFile driver.
+Set `allow_gds: true` to let a space select the shared **cuFile** context when the
+driver serves its mount through GDS. Other mounts still use io_uring. Both need a usable
 io_uring (the cuFile context serves host I/O through an io_uring reactor of its own), and
 the factory fails when the process cannot create a ring. cuFile compatibility
 mode alone is not real GDS. The cuCascade DISK factory supports `automatic`, `uring`, and

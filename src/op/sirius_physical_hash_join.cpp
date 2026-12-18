@@ -1101,6 +1101,9 @@ partition_strategy sirius_physical_hash_join::get_partition_strategy(
   const partition_sizing_input& in)
 {
   std::lock_guard<std::mutex> lg(op_state_mutex);
+  // A kept build may have switched to a whole probe after measurement.
+  // Publish the mode and the side that must arrive whole under the same state lock.
+  if (!in.is_build_side) { set_kept_build_streaming(false); }
   const std::size_t probe_card_est = children.size() > 0 ? children[0]->estimated_cardinality : 0;
   std::size_t build_card_est       = children.size() > 1 ? children[1]->estimated_cardinality : 0;
   build_card_est                   = std::max(build_card_est, 1UL);
