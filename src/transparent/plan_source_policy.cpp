@@ -89,7 +89,9 @@ struct paimon_syntax {
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
         auto& table = ref.Cast<BaseTableRef>();
-        if (table.GetQualifiedName().IsQualified() || !root->cte_map.map.contains(table.Table()))
+        if (!table.GetQualifiedName().Schema().empty() ||
+            !table.GetQualifiedName().Catalog().empty() ||
+            !root->cte_map.map.contains(table.Table()))
           unknown = true;
       }
       if (ref.type != TableReferenceType::TABLE_FUNCTION) return;
