@@ -829,7 +829,8 @@ bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::Client
 }
 
 duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance& db,
-                                                           std::string const& sql)
+                                                           std::string const& sql,
+                                                           duckdb::Value const& files)
 {
 #ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
   ++testing::host_parquet_queries;
@@ -848,7 +849,7 @@ duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInsta
   }();
   if (reader == nullptr) return nullptr;
   duckdb::Connection connection(*reader);
-  auto result = connection.Query(sql);
+  auto result = connection.Query(sql, files);
   if (result->HasError()) return nullptr;
   return result;
 }

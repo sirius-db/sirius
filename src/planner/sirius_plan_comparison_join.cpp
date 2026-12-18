@@ -496,19 +496,20 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     return {};
   }
 
-  // One read_parquet per file: a list of files needs list_value, which a host that loads
-  // core_functions as an extension does not give the private reader.
-  std::string source = "(";
-  for (std::size_t i = 0; i < files.size(); ++i) {
-    source += (i == 0 ? "FROM read_parquet(" : " UNION ALL FROM read_parquet(") +
-              duckdb::KeywordHelper::WriteQuotedAndEscaped(files[i], '\'') +
-              ", hive_partitioning = false)";
-  }
-  source += ")";
-  auto& db = duckdb::DatabaseInstance::GetDatabase(context);
+  // One scan of the bound file list uses the same column names and first-file types as the
+  // lookup. Binding the list as a parameter also works without core_functions' list_value.
+  auto const file_list = duckdb::Value::LIST(
+    duckdb::LogicalType::VARCHAR, duckdb::vector<duckdb::Value>(files.begin(), files.end()));
+  auto& db         = duckdb::DatabaseInstance::GetDatabase(context);
+  auto const query = [&](std::string const& select, duckdb::idx_t columns) {
+    return single_row(
+      query_host_parquet(
+        db, "SELECT " + select + " FROM read_parquet(?, hive_partitioning = false)", file_list),
+      columns);
+  };
 
   // The footers count the rows; no column is read unless the table is small enough.
-  auto const count = single_row(query_host_parquet(db, "SELECT count(*) FROM " + source), 1);
+  auto const count = query("count(*)", 1);
   if (!count) { return {}; }
   auto const rows = count->GetValue(0, 0);
   if (rows.IsNull() || rows.GetValue<std::int64_t>() < 0 ||
@@ -524,8 +525,8 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
       hive_partition_columns.insert(partition.index);
     }
   }
-  auto const& column_ids  = get.GetColumnIds();
-  auto const& proj_ids    = get.projection_ids;
+  auto const& column_ids = get.GetColumnIds();
+  auto const& proj_ids   = get.projection_ids;
   std::vector<duckdb::idx_t> candidates;
   std::string checks;
   for (auto const output : outputs) {
@@ -544,8 +545,7 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     candidates.push_back(output);
   }
   if (candidates.empty()) { return {}; }
-  auto const result =
-    single_row(query_host_parquet(db, "SELECT " + checks + " FROM " + source), candidates.size());
+  auto const result = query(checks, candidates.size());
   if (!result) { return {}; }
   std::vector<duckdb::idx_t> unique;
   for (std::size_t i = 0; i < candidates.size(); ++i) {

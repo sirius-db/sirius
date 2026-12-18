@@ -417,6 +417,47 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a multi-file lookup proves labels in the scan's column order and types",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  run("SET threads = 1");
+  parquet_table("facts",
+                "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::BIGINT AS k, CASE WHEN i % 2 = 0 "
+                "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
+  std::size_t moved = 0;
+  SECTION("a repeated label changes position")
+  {
+    parquet_table("lookup_a", "SELECT 1::BIGINT AS id, 'same' AS label, 'A' AS extra");
+    parquet_table("lookup_b", "SELECT 3::BIGINT AS id, 'B' AS extra, 'same' AS label");
+  }
+  SECTION("distinct labels change position")
+  {
+    parquet_table("lookup_a", "SELECT 1::BIGINT AS id, 'one' AS label, 'A' AS extra");
+    parquet_table("lookup_b", "SELECT 3::BIGINT AS id, 'one' AS extra, 'three' AS label");
+    moved = 1;
+  }
+  SECTION("labels coincide in the first file's type")
+  {
+    // The scan reads 1.25 as INTEGER 1. The label is narrower than the key.
+    request->min_carried_bytes = 0;
+    parquet_table("lookup_a", "SELECT 1::BIGINT AS id, 1::INTEGER AS label");
+    parquet_table("lookup_b", "SELECT 3::BIGINT AS id, 1.25::DOUBLE AS label");
+  }
+  run("CREATE VIEW labels AS FROM read_parquet('" + (dir / "lookup_*.parquet").string() + "')");
+  if (moved == 0) {
+    expect_moved(0,
+                 "SELECT label, sum(v) FROM facts JOIN labels ON k = id "
+                 "GROUP BY label HAVING sum(v) = 0",
+                 1);
+  } else {
+    expect_moved(1,
+                 "SELECT label, sum(v) FROM facts JOIN labels ON k = id "
+                 "GROUP BY label ORDER BY label",
+                 2);
+  }
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "a lookup proof reads Parquet only when the aggregate can use it",
                  "[planner][join_dimension_after_aggregate]")
 {
