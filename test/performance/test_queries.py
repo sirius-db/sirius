@@ -137,6 +137,8 @@ class TestScaleAwareQueries(unittest.TestCase):
                 q11_sql = f.read()
 
         self.assertEqual(metadata["scale_factor"], 100)
+        self.assertEqual(metadata["query_set"], "tpch-validation")
+        self.assertRegex(metadata["queries_sha256"], "^[0-9a-f]{64}$")
         self.assertIn("* 0.000001\n", q11_sql)
 
     def test_external_runner_scripts_use_rendered_query(self):
