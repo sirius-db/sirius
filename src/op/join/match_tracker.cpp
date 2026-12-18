@@ -16,6 +16,7 @@
 
 #include "op/join/match_tracker.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -76,6 +77,15 @@ bool match_tracker::close(join_side side,
   return queue_if_ready(batch, rec);
 }
 
+bool match_tracker::close_issued(join_side side, std::uint64_t batch_id, std::size_t partition)
+{
+  std::lock_guard<std::mutex> lg(_mutex);
+  key const batch{side, batch_id};
+  auto& rec = record_of(batch, partition);
+  if (!rec.pairs) { rec.pairs = rec.issued; }
+  return queue_if_ready(batch, rec);
+}
+
 bool match_tracker::complete_pair(join_side side,
                                   std::uint64_t batch_id,
                                   std::uint64_t other_batch_id)
@@ -110,7 +120,9 @@ std::optional<match_tracker::ready_batch> match_tracker::claim_ready()
   if (_ready.empty()) { return std::nullopt; }
   auto const batch = _ready.front();
   _ready.pop_front();
-  return ready_batch{batch.second, _records.at(batch).partition, batch.first};
+  auto& rec   = _records.at(batch);
+  rec.claimed = true;
+  return ready_batch{batch.second, rec.partition, batch.first};
 }
 
 void match_tracker::finish(join_side side, std::uint64_t batch_id)
@@ -136,6 +148,13 @@ std::size_t match_tracker::pending() const
 {
   std::lock_guard<std::mutex> lg(_mutex);
   return _records.size();
+}
+
+std::size_t match_tracker::unclaimed() const
+{
+  std::lock_guard<std::mutex> lg(_mutex);
+  return static_cast<std::size_t>(
+    std::ranges::count_if(_records, [](auto const& entry) { return !entry.second.claimed; }));
 }
 
 }  // namespace sirius::op::join

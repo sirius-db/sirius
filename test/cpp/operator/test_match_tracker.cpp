@@ -33,6 +33,7 @@
 #include <catch.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -214,6 +215,126 @@ TEST_CASE("match tracker: misuse is an error", "[match_tracker]")
   CHECK_THROWS_AS(tracker.note_pair_issued(join_side::probe, 1, 0), std::logic_error);
   CHECK(tracker.complete_pair(join_side::probe, 1, 9));
   CHECK_THROWS_AS(tracker.complete_pair(join_side::probe, 1, 8), std::logic_error);
+}
+
+// A kept build is one recorded build batch. Its pairs are its probe tasks, which are issued one
+// by one, so close_issued() declares them once no more can come.
+TEST_CASE("match tracker: a kept build is ready once it is closed and its probe tasks completed",
+          "[match_tracker][kept_build]")
+{
+  match_tracker tracker;
+  for (int probe = 0; probe < 3; ++probe) {
+    tracker.note_pair_issued(join_side::build, 40, 1);
+  }
+  CHECK_FALSE(tracker.complete_pair(join_side::build, 40, 100));
+  CHECK_FALSE(tracker.complete_pair(join_side::build, 40, 101));
+  CHECK(tracker.unclaimed() == 1);
+
+  SECTION("closed before the last probe task completes")
+  {
+    CHECK_FALSE(tracker.close_issued(join_side::build, 40, 1));
+    CHECK_FALSE(tracker.has_ready());
+    CHECK(tracker.complete_pair(join_side::build, 40, 102));
+  }
+  SECTION("closed after the last probe task completed")
+  {
+    // Every issued task has completed, but more could still be issued: not ready.
+    CHECK_FALSE(tracker.complete_pair(join_side::build, 40, 102));
+    CHECK_FALSE(tracker.has_ready());
+    CHECK(tracker.close_issued(join_side::build, 40, 1));
+    CHECK_FALSE(tracker.close_issued(join_side::build, 40, 1));  // repeated: nothing changes
+  }
+
+  auto const ready = tracker.claim_ready();
+  REQUIRE(ready.has_value());
+  CHECK(ready->batch_id == 40);
+  CHECK(ready->partition == 1);
+  CHECK(ready->side == join_side::build);
+  // Claimed once, and counted as issued from then on though its record stays until it finishes.
+  CHECK_FALSE(tracker.claim_ready().has_value());
+  CHECK(tracker.unclaimed() == 0);
+  CHECK(tracker.pending() == 1);
+  CHECK_FALSE(tracker.close_issued(join_side::build, 40, 1));
+  CHECK_FALSE(tracker.has_ready());
+  tracker.finish(join_side::build, 40);
+  CHECK(tracker.pending() == 0);
+}
+
+TEST_CASE("match tracker: a kept build no probe task reached is ready when closed",
+          "[match_tracker][kept_build]")
+{
+  match_tracker tracker;
+  CHECK(tracker.close_issued(join_side::build, 8, 0));
+  CHECK(tracker.unclaimed() == 1);
+  auto const ready = tracker.claim_ready();
+  REQUIRE(ready.has_value());
+  CHECK(ready->batch_id == 8);
+  // No task made its bits.
+  CHECK(tracker.bits(join_side::build, 8)->words == nullptr);
+  CHECK_THROWS_AS(tracker.note_pair_issued(join_side::build, 8, 0), std::logic_error);
+}
+
+TEST_CASE("match tracker: a kept build's probe task that runs twice counts once",
+          "[match_tracker][kept_build]")
+{
+  match_tracker tracker;
+  tracker.note_pair_issued(join_side::build, 2, 0);
+  tracker.note_pair_issued(join_side::build, 2, 0);
+  CHECK_FALSE(tracker.close_issued(join_side::build, 2, 0));
+  // The task of probe batch 11 ran out of memory after it had completed once, and ran again.
+  CHECK_FALSE(tracker.complete_pair(join_side::build, 2, 11));
+  CHECK_FALSE(tracker.complete_pair(join_side::build, 2, 11));
+  CHECK_FALSE(tracker.has_ready());
+  CHECK(tracker.complete_pair(join_side::build, 2, 12));
+  REQUIRE(tracker.claim_ready().has_value());
+  CHECK_FALSE(tracker.claim_ready().has_value());
+}
+
+TEST_CASE("match tracker: a kept build is made ready once by probe tasks completing at once",
+          "[match_tracker][kept_build]")
+{
+  constexpr std::uint64_t probes  = 64;
+  constexpr std::size_t threads_n = 8;
+  match_tracker tracker;
+  for (std::uint64_t probe = 0; probe < probes; ++probe) {
+    tracker.note_pair_issued(join_side::build, 5, 3);
+  }
+  // Closing races with the completions, as the poll that closes a build does with its tasks.
+  std::atomic<int> made_ready{0};
+  std::vector<std::thread> threads;
+  for (std::size_t t = 0; t < threads_n; ++t) {
+    threads.emplace_back([&, t] {
+      for (std::uint64_t probe = t; probe < probes; probe += threads_n) {
+        if (tracker.complete_pair(join_side::build, 5, probe)) { ++made_ready; }
+      }
+    });
+  }
+  threads.emplace_back([&] {
+    if (tracker.close_issued(join_side::build, 5, 3)) { ++made_ready; }
+  });
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  CHECK(made_ready.load() == 1);
+  REQUIRE(tracker.claim_ready().has_value());
+  CHECK_FALSE(tracker.claim_ready().has_value());
+}
+
+TEST_CASE("match tracker: a kept build that stops early gives its bits back",
+          "[match_tracker][kept_build]")
+{
+  match_tracker tracker;
+  tracker.note_pair_issued(join_side::build, 30, 0);
+  tracker.note_pair_issued(join_side::build, 30, 0);
+  auto const bits = tracker.bits(join_side::build, 30);
+  CHECK_FALSE(tracker.complete_pair(join_side::build, 30, 1));
+  // A LIMIT above the join was met: its second probe task never completes.
+  auto const released = tracker.release_all();
+  REQUIRE(released.size() == 1);
+  CHECK(released.front() == bits);
+  CHECK(tracker.pending() == 0);
+  CHECK(tracker.unclaimed() == 0);
+  CHECK_FALSE(tracker.has_ready());
 }
 
 TEST_CASE("mark_row_bits sets the bit of every named row, from several streams at once",
