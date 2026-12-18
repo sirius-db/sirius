@@ -272,8 +272,8 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     partition && partition->children.size() == 1 &&
     partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
 
-  // A single combined batch still needs a merge.
-  bool const skip_merge = input_batches.size() == 1 && max_inputs <= 1;
+  // A grouped PARTITION or an exchange can put repeated keys in a single batch.
+  bool const skip_merge = input_batches.size() == 1 && max_inputs == 1;
   if (skip_merge && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
     return std::make_unique<pipelineable_operator_data>(input.get_data_batches());

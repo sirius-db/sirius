@@ -122,6 +122,14 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
     return _range_layout;
   }
 
+  /// PIPELINE behind a partial aggregate, so its output is sent while the scans below it still
+  /// run; the base rule otherwise. Behind the default FULL barrier a worker first held everything
+  /// its partial aggregate made, which for a key with many groups is about the size of the
+  /// table, and spilled it before sending the first row. Not PARTIAL: the spill order ranks a
+  /// PARTIAL input with its unfinished producer until the consumer has created a task.
+  [[nodiscard]] MemoryBarrierType input_barrier_for(
+    sirius_physical_operator const& producer) const override;
+
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
   /// may already have sent earlier slices.
