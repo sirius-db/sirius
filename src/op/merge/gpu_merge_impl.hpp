@@ -29,6 +29,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace sirius {
@@ -97,17 +98,17 @@ class gpu_merge_impl {
    * corresponding to `aggregates`, followed by `num_carried` carried columns.
    *
    * @throw std::runtime_error if `input` has fewer than two batches, its width is not
-   * `num_group_cols + aggregates.size() + num_carried`, or a position of `carried_order` is not
-   * below `num_carried`
+   * `num_group_cols + aggregates.size() + num_carried`, or `selectors` fail
+   * `detail::require_valid_selectors` over `num_carried`
    *
    * @param input The input batches to be merged.
    * @param num_group_cols The number of group columns.
    * @param aggregates The aggregate functions.
    * @param num_carried The number of trailing carried columns. The output keeps one row per group
-   * for them, all from the same input row: the first under `carried_order`, or an arbitrary row
-   * when it is empty.
-   * @param carried_order Row order that picks the carried row; its positions index the carried
-   * columns.
+   * for them.
+   * @param selectors Row choices whose positions index the carried columns. Each takes the columns
+   * at its positions from one partial row of each group: the first eligible row under its order,
+   * or an arbitrary eligible row without one.
    * @param stream CUDA stream used for device memory operations and kernel launches.
    * @param memory_space The memory space used to allocate memory for the output data batch.
    * @param telemetry_info Per-batch telemetry sink.
@@ -124,7 +125,7 @@ class gpu_merge_impl {
     int num_group_cols,
     const std::vector<cudf::aggregation::Kind>& aggregates,
     int num_carried,
-    const carried_row_order& carried_order,
+    std::span<carried_selector const> selectors,
     ::cuda::stream_ref stream,
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {},

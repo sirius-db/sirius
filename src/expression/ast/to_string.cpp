@@ -231,11 +231,12 @@ std::string function_call::to_string() const
 
 std::string aggregate::to_string() const
 {
-  // ORDER BY keys trail the aggregate's own arguments.
-  auto const& args = arguments();
-  auto const& keys = order();
-  assert(args.size() >= keys.size());
-  auto const own_args = args.size() - keys.size();
+  // ORDER BY keys trail the aggregate's own arguments, then the FILTER mask when filtered().
+  auto const& args    = arguments();
+  auto const& keys    = order();
+  auto const trailing = keys.size() + (filtered() ? 1 : 0);
+  assert(args.size() >= trailing);
+  auto const own_args = args.size() - trailing;
   auto const name     = text::name(function());
   std::string result  = (name ? text::identifier(*name) : std::string{"?"}) + "(";
   if (distinct()) { result += "DISTINCT "; }
@@ -249,7 +250,9 @@ std::string aggregate::to_string() const
       result += keys[i].nulls == null_placement::first ? " NULLS FIRST" : " NULLS LAST";
     }
   }
-  return result + ")";
+  result += ")";
+  if (filtered()) { result += " FILTER (WHERE " + text::of(args.back()) + ")"; }
+  return result;
 }
 
 }  // namespace sirius::ast

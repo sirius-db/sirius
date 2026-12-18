@@ -84,6 +84,9 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
   /// (see wide_integer_sum_mask), whose partial result may be DECIMAL128.
   std::vector<bool> cudf_aggregate_is_wide_integer_sum;
 
+  /// `make_carried_block_layout(aggregate_slots)`, built once with the slots.
+  carried_block_layout carried_layout;
+
   /// Max groups in the previous batch for a widened BIGINT SUM to be summed as two INT64 halves
   /// instead of over DECIMAL128. From a group-count sweep on an RTX PRO 6000: the halves win up to
   /// 10K groups (contention on cuDF's 128-bit CAS), tie at 100K-300K, and lose from 1M on (a second
@@ -104,9 +107,10 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
  public:
   [[nodiscard]] bool has_first() const { return has_slot<first_slot>(aggregate_slots); }
 
-  [[nodiscard]] grouped_aggregate_layout partial_layout() const
+  [[nodiscard]] grouped_aggregate_layout partial_layout() const noexcept
   {
-    return {num_output_group_columns(), cudf_aggregates.size(), aggregate_slots};
+    return {
+      num_output_group_columns(), cudf_aggregates.size(), carried_layout.source_columns.size()};
   }
 
   /// Whether the aggregate computes several grouping sets or GROUPING() functions. The local

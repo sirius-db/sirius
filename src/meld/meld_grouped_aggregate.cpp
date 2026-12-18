@@ -35,8 +35,9 @@ namespace sirius::meld {
 // holds a mutex and an atomic, and sirius_physical_grouped_aggregate an atomic of its own. So each
 // field is moved here, and a field added to sirius_physical_grouped_aggregate has to be added here
 // too, or it is dropped; cudf_aggregate_input_max_abs and cudf_aggregate_is_wide_integer_sum, which
-// the planner sets after construction, are such fields. Gathering the fields from grouping_sets
-// to has_count_distinct into a struct the aggregate inherits from would let them be moved at once.
+// the planner sets after construction, are such fields, and so is carried_layout, which the
+// constructor derives from the slots. Gathering the fields from grouping_sets to has_count_distinct
+// into a struct the aggregate inherits from would let them be moved at once.
 meld_grouped_aggregate::meld_grouped_aggregate(op::sirius_physical_grouped_aggregate&& aggregate,
                                                std::shared_ptr<meld_unit const> unit)
   : op::sirius_physical_grouped_aggregate(
@@ -53,6 +54,7 @@ meld_grouped_aggregate::meld_grouped_aggregate(op::sirius_physical_grouped_aggre
   cudf_aggregate_input_max_abs       = std::move(aggregate.cudf_aggregate_input_max_abs);
   cudf_aggregate_is_wide_integer_sum = std::move(aggregate.cudf_aggregate_is_wide_integer_sum);
   aggregate_slots                    = std::move(aggregate.aggregate_slots);
+  carried_layout                     = std::move(aggregate.carried_layout);
   local_types                        = std::move(aggregate.local_types);
   has_avg                            = aggregate.has_avg;
   has_count_distinct                 = aggregate.has_count_distinct;

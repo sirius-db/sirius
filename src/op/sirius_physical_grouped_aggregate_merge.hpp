@@ -99,6 +99,9 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   /// Derived from aggregate_slots (wide_integer_sum_mask).
   std::vector<bool> cudf_aggregate_is_wide_integer_sum;
 
+  /// `make_carried_block_layout(aggregate_slots)`, built once with the slots.
+  carried_block_layout carried_layout;
+
   /// Number of group columns after the `group_idx` keys: the set id and GROUPING() columns of
   /// an aggregate over several grouping sets, see
   /// `sirius_physical_grouped_aggregate::has_grouping_sets()`.
@@ -128,9 +131,10 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
 
   [[nodiscard]] bool has_first() const { return has_slot<first_slot>(aggregate_slots); }
 
-  [[nodiscard]] grouped_aggregate_layout partial_layout() const
+  [[nodiscard]] grouped_aggregate_layout partial_layout() const noexcept
   {
-    return {num_output_group_columns(), cudf_aggregates.size(), aggregate_slots};
+    return {
+      num_output_group_columns(), cudf_aggregates.size(), carried_layout.source_columns.size()};
   }
 
   // Source interface
