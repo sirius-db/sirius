@@ -2523,11 +2523,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       sirius::transparent::contains_paimon_scan(source_policy) ||
       (!logical_plan && underlying->unbound_statement &&
        sirius::transparent::contains_paimon_scan(*underlying->unbound_statement))) {
+    auto const allow_fallback = duckdb_fallback_enabled(context);
     sirius::transparent::require_bound_paimon_fallback(
       source_policy,
       current_query_sql,
-      duckdb_fallback_enabled(context),
-      conn_state ? conn_state->paimon_diagnostic() : std::string{});
+      allow_fallback,
+      !allow_fallback && conn_state ? conn_state->paimon_diagnostic() : std::string{});
     if (conn_state && conn_state->plan_rewritten()) {
       throw NotImplementedException("Cannot replay a rewritten Paimon plan");
     }

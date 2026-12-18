@@ -26,6 +26,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <mutex>
 #include <new>
 #include <span>
 #include <sstream>
@@ -39,10 +40,10 @@ namespace detail {
 
 // Keep a common list for callback identity by actual function address and by a
 // qualified module-relative offset. Presentation/profiling hooks are excluded.
-template <class Reference, class Candidate, class Compare>
-bool match_scan_callbacks(Reference const& reference, Candidate const& candidate, Compare compare)
+template <class Candidate, class Compare>
+bool match_scan_callbacks(Candidate const& candidate, Compare compare)
 {
-#define SIRIUS_SAME_SCAN_CALLBACK(name) compare(#name, reference.name, candidate.name)
+#define SIRIUS_SAME_SCAN_CALLBACK(name) compare(#name, candidate.name)
   return SIRIUS_SAME_SCAN_CALLBACK(function) && SIRIUS_SAME_SCAN_CALLBACK(bind) &&
          SIRIUS_SAME_SCAN_CALLBACK(bind_replace) && SIRIUS_SAME_SCAN_CALLBACK(bind_operator) &&
          SIRIUS_SAME_SCAN_CALLBACK(init_global) && SIRIUS_SAME_SCAN_CALLBACK(init_local) &&
@@ -363,14 +364,17 @@ auto sanitized(Operation&& operation)
 struct paimon_metadata_provider::state {
   // References and their destructors must run before dlclose. There is no
   // reference to the original database, so a per-database cache cannot cycle.
-  std::shared_ptr<void> module;
+  struct close_module {
+    void operator()(void* handle) const noexcept { ::dlclose(handle); }
+  };
+  std::unique_ptr<void, close_module> module;
   link_map const* origin = nullptr;
   std::vector<duckdb::TableFunction> functions;
   template <typename Function>
   bool matches_definition(duckdb::TableFunction const& reference, Function const& candidate) const
   {
     constexpr callback_offsets offsets(community_callbacks);
-    if (candidate.function_info || candidate.to_sql || candidate.GetName() != reference.GetName() ||
+    if (candidate.to_sql || candidate.GetName() != reference.GetName() ||
         !detail::same_paimon_return_contract(reference, candidate) ||
         !detail::same_scan_contract(reference, candidate))
       return false;
@@ -379,17 +383,16 @@ struct paimon_metadata_provider::state {
           return parameter.HasDefaultValue() || !parameter.IsNamed();
         }))
       return false;
-    return detail::match_scan_callbacks(
-      reference, candidate, [&](std::string_view name, auto, auto callback) {
-        auto known = std::find_if(offsets.begin(), offsets.end(), [&](auto const& expected) {
-          return expected.first == name;
-        });
-        if (known == offsets.end()) return callback == nullptr;
-        auto const* address = reinterpret_cast<void const*>(callback);
-        auto actual         = reinterpret_cast<uintptr_t>(address);
-        return actual >= origin->l_addr && actual - origin->l_addr == known->second &&
-               belongs_to(address, origin);
+    return detail::match_scan_callbacks(candidate, [&](std::string_view name, auto callback) {
+      auto known = std::find_if(offsets.begin(), offsets.end(), [&](auto const& expected) {
+        return expected.first == name;
       });
+      if (known == offsets.end()) return callback == nullptr;
+      auto const* address = reinterpret_cast<void const*>(callback);
+      auto actual         = reinterpret_cast<uintptr_t>(address);
+      return actual >= origin->l_addr && actual - origin->l_addr == known->second &&
+             belongs_to(address, origin);
+    });
   }
 
   bool owns_binding(duckdb::FunctionData const* bind) const
@@ -417,24 +420,30 @@ paimon_metadata_provider::paimon_metadata_provider(std::unique_ptr<state> value)
 }
 paimon_metadata_provider::~paimon_metadata_provider() = default;
 
-std::shared_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
+std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
   duckdb::DatabaseInstance& database)
 {
   using namespace duckdb;
   if (Settings::Get<AllowExtensionsMetadataMismatchSetting>(database)) return {};
   auto const info = ExtensionManager::Get(database).GetExtensionInfo("paimon");
-  if (!info || !info->is_loaded || !info->install_info) return {};
-  auto const& install  = *info->install_info;
-  bool const community = install.mode == ExtensionInstallMode::REPOSITORY &&
-                         install.repository_type == ExtensionRepositoryType::COMMUNITY;
-  if (!community || Settings::Get<AllowUnsignedExtensionsSetting>(database)) return {};
-  auto const& path = info->file_path;
-  if (path.empty()) return {};
-  return sanitized([&]() -> std::shared_ptr<paimon_metadata_provider const> {
+  if (!info || Settings::Get<AllowUnsignedExtensionsSetting>(database)) return {};
+  std::string path;
+  {
+    // FinishLoad sets is_loaded before the non-atomic installation metadata.
+    // Do not wait for a concurrent loader or hold its lock while inspecting the DSO.
+    std::unique_lock guard(info->lock, std::try_to_lock);
+    if (!guard || !info->is_loaded || !info->install_info) return {};
+    auto const& install = *info->install_info;
+    if (install.mode != ExtensionInstallMode::REPOSITORY ||
+        install.repository_type != ExtensionRepositoryType::COMMUNITY || info->file_path.empty())
+      return {};
+    path = info->file_path;
+  }
+  return sanitized([&]() -> std::unique_ptr<paimon_metadata_provider const> {
     auto value   = std::make_unique<state>();
     auto* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
     if (!handle) return {};
-    value->module    = std::shared_ptr<void>(handle, [](void* pointer) { ::dlclose(pointer); });
+    value->module.reset(handle);
     link_map* module = nullptr;
     if (::dlinfo(handle, RTLD_DI_LINKMAP, &module) != 0 || !module) return {};
     value->origin    = module;
@@ -448,7 +457,7 @@ std::shared_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_l
       return {};
     value->functions.push_back(fixed_definition({"table_path"}));
     value->functions.push_back(fixed_definition({"warehouse", "database", "table"}));
-    return std::shared_ptr<paimon_metadata_provider const>(
+    return std::unique_ptr<paimon_metadata_provider const>(
       new paimon_metadata_provider(std::move(value)));
   });
 }
@@ -478,7 +487,7 @@ std::optional<paimon_binding> paimon_metadata_provider::capture(
 namespace sirius::planner {
 struct paimon_metadata_provider::state {};
 paimon_metadata_provider::~paimon_metadata_provider() = default;
-std::shared_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
+std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
   duckdb::DatabaseInstance&)
 {
   return {};

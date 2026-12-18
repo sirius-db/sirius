@@ -25,7 +25,7 @@ struct paimon_sql_request {
 
   void capture(duckdb::LogicalOperator const&,
                duckdb::ClientContext&,
-               std::shared_ptr<paimon_metadata_provider const>&);
+               std::unique_ptr<paimon_metadata_provider const>&);
   void check_optimized(duckdb::LogicalOperator const&,
                        duckdb::ClientContext&,
                        paimon_metadata_provider const*);

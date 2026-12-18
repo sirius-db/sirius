@@ -52,6 +52,8 @@ Paimon C++ SDK. When testing alongside the optional planning component,
 use separate build directories for SDK-off and SDK-on builds.
 Run the signed case in its own process with the matching Community extension
 already installed. The test disables extension installation and autoloading.
+Keep the signed fixture under `data/paimon_conformance` alongside the
+integration configuration on the machine running the test.
 For a fresh test user, use the matching DuckDB CLI to verify the version
 and platform, then install the signed extension once.
 
@@ -74,10 +76,10 @@ pixi run "$build/test/cpp/sirius_unittest" '[paimon_sql_policy]'
 pixi run "$build/test/cpp/sirius_unittest" '[paimon_signed_sql]'
 ```
 
-The first filter selects three cases, including an integration check for
+The first filter selects four cases, including session setting validation,
 an eliminated scan, COPY and a COPY inside a CTE. The second selects one
 signed SQL case. It publishes snapshot 2 after binding snapshot 1, checks
-a prepared request after snapshot 1 expires, and runs a join in both
-snapshot orders. The predicate reads `amount` while only `id` is projected.
+a prepared request after snapshot 1 expires, refuses an unpaired inlined
+CTE, accepts SQL aliases, and runs a join in both snapshot orders. The predicate reads `amount` while only `id` is projected.
 It also checks refusal with fallback disabled and a forced CPU control.
 These tests check planning refusal and CPU results.

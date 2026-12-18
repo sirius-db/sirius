@@ -1539,6 +1539,18 @@ void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& 
   check(source + filter, {1, 1});
   REQUIRE(state->published);
   check(source + filter, {1, 1, 3});
+  // Inlining may assign fresh table indices and rebind both copies to the
+  // newly published snapshot. An unpaired read must not reach CPU fallback.
+  fs::rename(state->snapshot / "snapshot-2", copy / "held");
+  REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
+  state->published = false;
+  auto copied =
+    con.Query("WITH x AS NOT MATERIALIZED (" + source + ")) SELECT * FROM x a CROSS JOIN x b");
+  REQUIRE(state->published);
+  REQUIRE(copied->HasError());
+  CHECK(copied->GetError().find("does not match the bound scan") != std::string::npos);
+  CHECK(copied->RowCount() == 0);
+
   // DuckDB can rebind a prepared statement. An explicit snapshot must never
   // become an unqualified read during that rebind.
   auto prepare = con.Query("PREPARE pinned AS " + source + ", snapshot_from_id=1" + filter);
@@ -1579,8 +1591,9 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("SET enable_duckdb_fallback=true");
   auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   REQUIRE(context);
-  auto table = std::filesystem::path(__FILE__).parent_path().parent_path() /
-               "integration/data/paimon_conformance/warehouse/reference.db/append_basic";
+  auto table = sirius::test::integration_config_path().parent_path() /
+               "data/paimon_conformance/warehouse/reference.db/append_basic";
+  fixture.run_ok("SET enable_paimon_gpu=true");
   check_bound_snapshot(con, table);
   auto scan = [&](int snapshot) {
     return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
@@ -1597,6 +1610,9 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
     CHECK(fixture.collect_rows(*result) == expected);
   };
+  rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+         ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
+       {{"1"}, {"1"}});
   rows(scan(1), {{"1"}, {"1"}});
   rows(scan(2), {{"1"}, {"1"}, {"3"}});
   std::vector<std::vector<std::string>> const expected{
@@ -1611,12 +1627,13 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     rows("EXECUTE removed_scan", {});
   }
   fixture.run_ok("SET enable_duckdb_fallback=false");
-  fixture.run_ok("SET enable_paimon_gpu=true");
   {
+    REQUIRE(con.ExtractPlan(scan(1)));
+    REQUIRE(con.ExtractPlan(scan(2)));
     auto plan = con.ExtractPlan(scan(1));
     auto* get = find_policy_get(*plan);
     REQUIRE(get);
-    std::shared_ptr<sirius::planner::paimon_metadata_provider const> verified;
+    std::unique_ptr<sirius::planner::paimon_metadata_provider const> verified;
     sirius::planner::paimon_sql_request request;
     request.capture(*plan, *con.context, verified);
     REQUIRE(verified);
@@ -1661,6 +1678,9 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   REQUIRE(missing->HasError());
   CHECK(missing->GetError().find("snapshot does not exist: 999") != std::string::npos);
   CHECK(missing->RowCount() == 0);
+  rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+         ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
+       {{"1"}, {"1"}});
   rows(scan(1), {{"1"}, {"1"}});
   fixture.run_ok("SET enable_duckdb_fallback=false");
   fixture.run_ok("SET gpu_execution=false");

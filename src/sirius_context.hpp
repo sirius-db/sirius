@@ -200,7 +200,9 @@ class SiriusConnectionState : public ClientContextState {
   // Physical discovery can fail before reaching a scan seen by the optimizer.
   void capture_bound_paimon(LogicalOperator const& plan, ClientContext& context)
   {
-    if (!bound_paimon_) bound_paimon_.emplace().capture(plan, context, paimon_provider_);
+    // ExtractPlan can run multiple optimizer passes without a QueryEnd or
+    // CanRequestRebind callback. Each pre-hook owns its own original inputs.
+    bound_paimon_.emplace().capture(plan, context, paimon_provider_);
   }
   void check_bound_paimon(LogicalOperator const& plan, ClientContext& context)
   {
@@ -422,7 +424,7 @@ class SiriusConnectionState : public ClientContextState {
   };
   gpu_rewrite gpu_rewrite_ = gpu_rewrite::none;
   std::optional<sirius::planner::paimon_sql_request> bound_paimon_;
-  std::shared_ptr<sirius::planner::paimon_metadata_provider const> paimon_provider_;
+  std::unique_ptr<sirius::planner::paimon_metadata_provider const> paimon_provider_;
   /// Label set by `sirius_set_query_label`, consumed by the next
   /// sirius_interface construction on this connection.
   std::optional<std::string> pending_query_label_;

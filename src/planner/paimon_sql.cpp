@@ -58,10 +58,11 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::string& json)
     if (!yyjson_is_int(id) || yyjson_get_uint(id) > INT32_MAX) mismatch();
     auto number = static_cast<int32_t>(yyjson_get_uint(id));
     auto name   = text(yyjson_obj_get(field, "name"));
-    if (name != scan.names[i].GetIdentifierName() ||
-        std::any_of(
+    if (std::any_of(
           all.begin(), all.end(), [&](auto const& f) { return f.id == number || f.name == name; }))
       mismatch();
+    // The binder may replace display names with SQL aliases. Storage IDs and
+    // names come only from the authenticated schema, in physical column order.
     auto type     = text(yyjson_obj_get(field, "type"));
     bool nullable = !type.ends_with(" NOT NULL");
     if (!nullable) type.remove_suffix(9);
@@ -112,7 +113,7 @@ void register_paimon_option(duckdb::DBConfig& config)
 
 void paimon_sql_request::capture(duckdb::LogicalOperator const& plan,
                                  duckdb::ClientContext& context,
-                                 std::shared_ptr<paimon_metadata_provider const>& provider)
+                                 std::unique_ptr<paimon_metadata_provider const>& provider)
 {
   duckdb::Value enabled;
   if (!context.TryGetCurrentSetting("enable_paimon_gpu", enabled) || enabled.IsNull() ||
@@ -139,10 +140,9 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator const& plan,
     auto found = std::find_if(inputs.begin(), inputs.end(), [&](auto const& in) {
       return in.table_index == scan.table_index.index;
     });
-    if (found == inputs.end()) {
-      inputs.push_back({scan.table_index.index, std::nullopt, {}, "unmatched optimized scan"});
-      return;
-    }
+    // DuckDB can inline a CTE by rebinding its table function. The resulting
+    // CPU plan may already refer to a newer snapshot. Do not execute it.
+    if (found == inputs.end()) mismatch();
     if (!found->binding) return;
     auto current = provider->capture(scan.function, scan.bind_data.get(), context);
     if (!current || current != found->binding || !found->field_ids.empty()) mismatch();
