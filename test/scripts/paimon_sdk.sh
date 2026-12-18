@@ -23,9 +23,20 @@ install_provider() {
 if [[ "$phase" == build || "$phase" == test ]]; then
   data=test/cpp/integration/data
   planning="$data/paimon_planning"
-  planner=(cmake/sirius-paimon.cmake src/op/scan/paimon/paimon_append_plan.cpp test/cpp/scan/test_paimon_append_plan.cpp)
+  planner=(
+    cmake/sirius-paimon.cmake
+    src/op/scan/paimon/paimon_append_plan.cpp
+    test/cpp/scan/test_paimon_append_plan.cpp
+  )
   native=$(git ls-tree -r --name-only HEAD -- "${planner[@]}" "$planning")
-  inputs=("$data/paimon_conformance/warehouse")
+  warehouse="$data/paimon_conformance/warehouse"
+  configs=(test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml)
+  changes=$(git status --porcelain --untracked-files=all -- "${planner[@]}" "$planning" "$warehouse" "${configs[@]}")
+  if [[ -n "$changes" ]]; then
+    printf 'Unexpected SDK checkout changes:\n%s\n' "$changes" >&2
+    exit 1
+  fi
+  inputs=("$warehouse")
   if [[ -n "$native" ]]; then
     # Planning reads metadata, so even a missing Parquet file can go unnoticed.
     table="$planning/plain.db/uncompressed"
@@ -34,8 +45,6 @@ if [[ "$phase" == build || "$phase" == test ]]; then
       "$table/manifest/manifest-list-*-0" "$table/manifest/manifest-list-*-1" >/dev/null
     inputs+=("$planning")
   fi
-  configs=(test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml)
-  git diff --exit-code --name-status HEAD -- "${planner[@]}" "${inputs[@]}" "${configs[@]}"
   git ls-files --error-unmatch -z -- "${inputs[@]}" | xargs -0 sha256sum > "$REPORT_DIR/fixtures.sha256"
   sha256sum "${configs[@]}" >> "$REPORT_DIR/fixtures.sha256"
 fi
@@ -138,7 +147,7 @@ elif [[ "$phase" == test ]]; then
   ' "$REPORT_DIR/sirius-loader.txt"
   # The stock controls are independently buildable before the optional
   # planner lands. Never infer the required groups from the binary listing.
-  args=()
+  args=("$executable" "$REPORT_DIR/cases")
   if [[ -z "$native" ]]; then
     args+=(--stock-controls)
   fi
@@ -153,7 +162,7 @@ elif [[ "$phase" == test ]]; then
     test "$?" = 1
     echo "SQL policy and signed joins: NOT RUN (no bound-scan veto)"
   fi
-  python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases" "${args[@]}" \
+  python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"
   if [[ -n ${provider_home:-} ]]; then
     sha256sum --check "$REPORT_DIR/provider.sha256"

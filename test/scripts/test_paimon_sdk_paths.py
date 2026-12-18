@@ -1,5 +1,5 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
-"""Exercise the actual C++ fixture resolver without CUDA or the SDK."""
+"""Exercise the fixture resolver and SDK checkout without CUDA or the SDK."""
 
 import os
 from pathlib import Path
@@ -204,11 +204,17 @@ class FixtureTests(unittest.TestCase):
             inventory = package / "fixtures.sha256"
             inventory.write_bytes(manifest())
             check(["--stock-controls"])
-            for marker in (
+            markers = (
                 "cmake/sirius-paimon.cmake",
                 "src/op/scan/paimon/paimon_append_plan.cpp",
                 "test/cpp/scan/test_paimon_append_plan.cpp",
-            ):
+            )
+            # Even a partial source delivery must not silently select stock.
+            write(markers[-1])
+            check()  # Untracked sources cannot opt out of planner tests either.
+            commit()
+            check()
+            for marker in markers[:-1]:
                 write(marker)
             commit()
             check()  # A planner checkout with no planning directory must fail.
@@ -227,7 +233,11 @@ class FixtureTests(unittest.TestCase):
             check()  # The old inventory omits all planning files.
             inventory.write_bytes(manifest())
             check([])
+            # A corrupt checkout and a matching bad inventory must still fail.
             write(fixtures[-1], "wrong")
+            inventory.write_bytes(manifest())
             check()
-            (source / fixtures[-1]).unlink()
-            check()
+            (source / fixtures.pop()).unlink()
+            commit()
+            inventory.write_bytes(manifest())
+            check()  # A committed omission also passes a checksum-only test.
