@@ -53,7 +53,6 @@
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_table_scan.hpp"
-#include "parquet_multi_file_info.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/dynamic_filter/build_filter_evidence.hpp"
 #include "planner/dynamic_filter/build_key_domain.hpp"
@@ -498,14 +497,14 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
   auto const options = duckdb::query_operator_options(context);
   if (options->distributed()) { return {}; }
   // A copied scan can lose its initial reader, but keeps the bind data that set its schema.
-  // The private reader uses TIMESTAMP for INT96. Other decodings can collapse distinct values.
+  // The private reader uses defaults. Lossy UTF-8 handling and INT96 precision changes
+  // can collapse values it sees as distinct.
   auto const& bind = get.bind_data->Cast<duckdb::MultiFileBindData>();
   auto const* wrapped =
     dynamic_cast<duckdb::TableFunctionMultiFileData const*>(bind.bind_data.get());
   if (!wrapped || !wrapped->options.schema_bind_data ||
       !verified_parquet_interface(get.bind_data.get(), context) ||
-      duckdb::ParquetScanFunction::GetFileOptions(*wrapped->options.schema_bind_data).int96_as !=
-        duckdb::ParquetInt96AsOption::TIMESTAMP) {
+      !has_default_parquet_reader_options(*wrapped->options.schema_bind_data)) {
     return {};
   }
   auto const files = resolve_parquet_scan_file_paths(

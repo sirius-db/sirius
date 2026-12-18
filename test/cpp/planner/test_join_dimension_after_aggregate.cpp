@@ -505,6 +505,31 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a lookup proof cannot distinguish labels merged by lossy UTF-8 decoding",
+                 "[planner][join_dimension_after_aggregate][proof_utf8]")
+{
+  run("SET threads = 1");
+  parquet_table("facts",
+                "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::INTEGER AS k, CASE WHEN i % 2 = 0 "
+                "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
+  parquet_table("labels",
+                "SELECT * FROM (VALUES (1, unhex('41ff')), (3, unhex('41fe'))) t(id, label)");
+  // Both labels decode to 'A'. Splitting their group by key first would lose its HAVING row.
+  auto const before = sirius::planner::testing::host_parquet_queries;
+  expect_moved(0,
+               "SELECT label, sum(v) FROM facts JOIN read_parquet('" +
+                 (dir / "labels.parquet").string() +
+                 "', binary_as_string=true, utf8_validation='ignore') ON k = id "
+                 "GROUP BY label HAVING sum(v) = 0",
+               1);
+  CHECK(sirius::planner::testing::host_parquet_queries == before);
+  // The default reader keeps the two BLOB values distinct.
+  expect_moved(
+    1, "SELECT label, sum(v) FROM facts JOIN labels ON k = id GROUP BY label ORDER BY label", 2);
+  CHECK(sirius::planner::testing::host_parquet_queries > before);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "a lookup proof reads Parquet only when the aggregate can use it",
                  "[planner][join_dimension_after_aggregate]")
 {

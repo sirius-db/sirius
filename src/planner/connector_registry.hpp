@@ -199,6 +199,10 @@ void widen_scan_for_equality_keys(op::scan::parquet_ingestible_table_info& info,
 /// Does not verify the outer provider's function_info or binding identity.
 bool verified_parquet_interface(duckdb::FunctionData const*, duckdb::ClientContext&);
 
+/// Whether a verified Parquet reader uses the default options of the private reader and pins.
+/// Pass the single-file bind data that set the schema or belong to the initial reader.
+bool has_default_parquet_reader_options(duckdb::FunctionData const& bind_data);
+
 /// Runs @p sql with @p files bound as a VARCHAR[] parameter in a private DuckDB that holds only
 /// the host's Parquet reader: no Sirius, no user catalog, one thread. It is created on first use
 /// and shared by the process. Nullptr when the host has no Parquet reader or the query fails.

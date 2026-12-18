@@ -828,6 +828,20 @@ bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::Client
   return false;
 }
 
+bool has_default_parquet_reader_options(duckdb::FunctionData const& bind_data)
+{
+  auto const& options = duckdb::ParquetScanFunction::GetFileOptions(bind_data);
+  duckdb::ParquetOptions const defaults;
+  return options.binary_as_string == defaults.binary_as_string &&
+         options.variant_legacy_encoding == defaults.variant_legacy_encoding &&
+         !options.encryption_config &&
+         options.explicit_cardinality == defaults.explicit_cardinality &&
+         options.can_have_nan == defaults.can_have_nan &&
+         options.prefetch_strategy == defaults.prefetch_strategy &&
+         options.utf8_validation_option == defaults.utf8_validation_option &&
+         options.int96_as == defaults.int96_as;
+}
+
 duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance& db,
                                                            std::string const& sql,
                                                            duckdb::Value const& files)
