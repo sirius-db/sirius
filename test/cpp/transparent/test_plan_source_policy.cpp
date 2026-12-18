@@ -1662,8 +1662,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
   {
     sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
-    CHECK(fixture.query_error("SELECT amount" + same + " WHERE id = 10")
-            .find("Cannot verify Paimon fields before filter pushdown") != std::string::npos);
+    rows(scan(1), {{"1"}, {"1"}});
     fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
     fixture.run_ok("SET enable_duckdb_fallback=false");
     CHECK(fixture.query_error("EXECUTE removed_scan")
@@ -1714,9 +1713,12 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     };
     CHECK_FALSE(verified->capture(get->function, get->bind_data.get(), *con.context));
     sirius::planner::paimon_sql_request unverified;
-    CHECK_THROWS_WITH(
-      unverified.capture(*plan, *con.context, verified),
-      Catch::Matchers::ContainsSubstring("Cannot verify Paimon fields before filter pushdown"));
+    unverified.capture(*plan, *con.context, verified);
+    REQUIRE(unverified.inputs.size() == 1);
+    CHECK_FALSE(unverified.inputs.front().binding);
+    CHECK(unverified.inputs.front().schema.empty());
+    unverified.check_optimized(*plan, *con.context, verified.get());
+    CHECK(unverified.inputs.front().field_ids.empty());
   }
   auto const prior = context->get_transparent_execution_stats();
   auto denied      = con.Query(join);
@@ -1796,7 +1798,11 @@ void register_snapshot_probe(duckdb::Connection& con, duckdb::shared_ptr<snapsho
        duckdb::TableFunctionInitInput&) -> duckdb::unique_ptr<duckdb::GlobalTableFunctionState> {
       return duckdb::make_uniq<replay_source_state>();
     });
-  function.function_info = probe;
+  function.pushdown_complex_filter = [](duckdb::ClientContext&,
+                                        duckdb::LogicalGet&,
+                                        duckdb::FunctionData*,
+                                        duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>&) {};
+  function.function_info           = probe;
   duckdb::ExtensionLoader loader(*con.context->db, "snapshot_probe");
   loader.RegisterFunction(std::move(function));
   duckdb::OptimizerExtension hook;
@@ -1838,31 +1844,48 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     CHECK(after.executions == before.executions);
   };
   std::string const query = "SELECT id FROM paimon_scan() WHERE amount IS NULL";
-  read(query, 1);
-  CHECK(probe->binds == 1);
-  CHECK(probe->latest == 2);
-  read("WITH x AS (" + query + ") SELECT * FROM x", 2);
-  CHECK(probe->binds == 2);
-  CHECK(probe->latest == 3);
-  fixture.run_ok("PREPARE held AS " + query);
-  read("EXECUTE held", 3);
-  read("EXECUTE held", 3);
-  CHECK(probe->binds == 3);
-  CHECK(probe->latest == 4);
-  // COPY returns the number of rows written. Only the bound version passes.
-  read("COPY (" + query + " AND id=4) TO '/dev/null' (FORMAT sirius_discard)", 1);
-  CHECK(probe->binds == 4);
-  CHECK(probe->latest == 5);
+  SECTION("An unverified provider cannot authorize GPU execution")
   {
-    sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
-    read(query, 5);
-    CHECK(probe->binds == 5);
-    CHECK(probe->latest == 5);
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    read(query, 1);
+    CHECK(probe->binds == 1);
+    CHECK(probe->latest == 2);
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error(query).find("unverified provider or binding") != std::string::npos);
+    CHECK(probe->binds == 2);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    read("SELECT count(*) FROM paimon_scan()", 1);
+    CHECK(probe->binds == 3);
+    return;
   }
-  fixture.run_ok("SET enable_duckdb_fallback=false");
-  CHECK(fixture.query_error(query).find("paimon_scan") != std::string::npos);
-  CHECK(probe->binds == 6);
-  fixture.run_ok("SET enable_duckdb_fallback=true");
-  read(query, 7);
-  CHECK(probe->binds == 7);
+  SECTION("The default policy keeps the original DuckDB plan")
+  {
+    read(query, 1);
+    CHECK(probe->binds == 1);
+    CHECK(probe->latest == 2);
+    read("WITH x AS (" + query + ") SELECT * FROM x", 2);
+    CHECK(probe->binds == 2);
+    CHECK(probe->latest == 3);
+    fixture.run_ok("PREPARE held AS " + query);
+    read("EXECUTE held", 3);
+    read("EXECUTE held", 3);
+    CHECK(probe->binds == 3);
+    CHECK(probe->latest == 4);
+    // COPY returns the number of rows written. Only the bound version passes.
+    read("COPY (" + query + " AND id=4) TO '/dev/null' (FORMAT sirius_discard)", 1);
+    CHECK(probe->binds == 4);
+    CHECK(probe->latest == 5);
+    {
+      sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+      read(query, 5);
+      CHECK(probe->binds == 5);
+      CHECK(probe->latest == 5);
+    }
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error(query).find("paimon_scan") != std::string::npos);
+    CHECK(probe->binds == 6);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    read(query, 7);
+    CHECK(probe->binds == 7);
+  }
 }

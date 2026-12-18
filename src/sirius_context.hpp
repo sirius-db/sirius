@@ -213,10 +213,6 @@ class SiriusConnectionState : public ClientContextState {
     bound_paimon_->check_optimized(plan, context, paimon_provider_.get());
   }
   [[nodiscard]] bool has_bound_paimon() const noexcept { return bound_paimon_.has_value(); }
-  [[nodiscard]] bool has_paimon_inputs() const noexcept
-  {
-    return bound_paimon_ && !bound_paimon_->inputs.empty();
-  }
   [[nodiscard]] std::string paimon_diagnostic() const
   {
     return bound_paimon_ ? bound_paimon_->diagnostic() : std::string{};

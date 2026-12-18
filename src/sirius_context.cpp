@@ -2529,11 +2529,6 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       current_query_sql,
       allow_fallback,
       !allow_fallback && conn_state ? conn_state->paimon_diagnostic() : std::string{});
-    // A late sighting cannot prove which names the provider used for pruning.
-    if (physical_paimon && (!conn_state || !conn_state->has_paimon_inputs()) &&
-        sirius::planner::paimon_sql_request::enabled(context)) {
-      throw InvalidInputException("Cannot verify Paimon fields before filter pushdown");
-    }
     if (conn_state && conn_state->plan_rewritten()) {
       throw NotImplementedException("Cannot replay a rewritten Paimon plan");
     }

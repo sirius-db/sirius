@@ -181,8 +181,7 @@ void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
   each_scan(plan, [&](duckdb::LogicalGet& scan) {
     auto read =
       provider ? provider->capture(scan.function, scan.bind_data.get(), context) : std::nullopt;
-    if (!read && scan.function.pushdown_complex_filter)
-      throw duckdb::InvalidInputException("Cannot verify Paimon fields before filter pushdown");
+    // An unverified scan remains opaque. Do not edit its names or callbacks.
     auto schema = read ? bind_schema(scan, read->schema_json) : std::vector<field>{};
     if (read) {
       // Change only this plan's callback. The immutable definition must hold
