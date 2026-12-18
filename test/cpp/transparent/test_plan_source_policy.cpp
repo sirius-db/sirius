@@ -1945,7 +1945,7 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     CHECK(fixture.query_error(query).find("paimon_scan") != std::string::npos);
     CHECK(probe->binds == 6);
     fixture.run_ok("SET enable_duckdb_fallback=true");
-    read(query, 7);
+    read(query, 6);  // The disabled optimizer skipped one publication.
     CHECK(probe->binds == 7);
   }
 }
