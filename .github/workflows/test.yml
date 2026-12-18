@@ -83,7 +83,7 @@ jobs:
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
             -s test/performance/distributed -p 'test_bench.py'
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
-            -s test/performance -p 'test_stored_reference.py'
+            -s test/performance -p 'test_expected_answers.py'
 
       - name: Test Simpatico cache identity without a GPU
         run: |

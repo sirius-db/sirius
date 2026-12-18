@@ -6,15 +6,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import stored_reference
+import expected_answers
 
 
 class ManifestTest(unittest.TestCase):
     def test_a_written_manifest_reads_back(self):
         with tempfile.TemporaryDirectory() as ref:
-            stored_reference.write_manifest(ref, {"sf": 1}, ["power"])
+            expected_answers.write_manifest(ref, {"sf": 1}, ["power"])
             self.assertEqual(
-                stored_reference.read_manifest(ref),
+                expected_answers.read_manifest(ref),
                 {"fingerprint": {"sf": 1}, "labels": ["power"]},
             )
             self.assertFalse(os.path.exists(os.path.join(ref, "manifest.json.tmp")))
@@ -23,17 +23,17 @@ class ManifestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as ref:
             Path(ref, "manifest.json").write_text(json.dumps({"labels": []}))
             with self.assertRaises(SystemExit) as stop:
-                stored_reference.read_manifest(ref)
+                expected_answers.read_manifest(ref)
             self.assertIn("--reference: unreadable", str(stop.exception))
 
     def test_mismatch_names_the_keys_that_differ(self):
         self.assertEqual(
-            stored_reference.mismatch(
+            expected_answers.mismatch(
                 {"sf": 1, "input": 2}, {"sf": 1, "input": 3, "x": 0}
             ),
             ["input", "x"],
         )
-        self.assertEqual(stored_reference.mismatch({"sf": 1}, {"sf": 1}), [])
+        self.assertEqual(expected_answers.mismatch({"sf": 1}, {"sf": 1}), [])
 
     def test_a_file_keeps_its_size_and_mtime_identity(self):
         # References saved before this module carry this form for a database file.
@@ -42,17 +42,17 @@ class ManifestTest(unittest.TestCase):
             path.write_bytes(b"abc")
             st = path.stat()
             self.assertEqual(
-                stored_reference.path_identity(path),
+                expected_answers.path_identity(path),
                 {"size": 3, "mtime_ns": st.st_mtime_ns},
             )
 
     def test_a_folder_identity_changes_when_a_file_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "a").write_bytes(b"abc")
-            before = stored_reference.path_identity(tmp)
+            before = expected_answers.path_identity(tmp)
             self.assertEqual((before["files"], before["size"]), (1, 3))
             Path(tmp, "a").write_bytes(b"abcd")
-            self.assertNotEqual(stored_reference.path_identity(tmp), before)
+            self.assertNotEqual(expected_answers.path_identity(tmp), before)
 
 
 @unittest.skipUnless(importlib.util.find_spec("duckdb"), "needs duckdb")
@@ -73,7 +73,7 @@ class CompareParquetTest(unittest.TestCase):
         return path
 
     def compare(self, got, expected, **kw):
-        return stored_reference.compare_parquet(self.con, got, expected, **kw)
+        return expected_answers.compare_parquet(self.con, got, expected, **kw)
 
     def test_rows_in_another_order_and_other_names_match(self):
         want = self.parquet("e.parquet", "(1, 2.5, 'a'), (2, 4.0, 'b')")
@@ -98,11 +98,27 @@ class CompareParquetTest(unittest.TestCase):
         )
         self.assertEqual(self.compare(short, want), "1 rows, expected 2")
 
-    def test_keys_ignore_the_other_columns(self):
-        want = self.parquet("e.parquet", "(15723769511, 503732.3318, 'x')")
-        tie = self.parquet("t.parquet", "(32903638691, 503732.3318, 'x')")
+    def test_rows_tied_with_the_last_one_are_compared_on_the_sort_keys_only(self):
+        ties = [("v", "DESC"), ("s", "ASC")]
+        want = self.parquet(
+            "e.parquet", "(7, 600000.0, 'a'), (15723769511, 503732.3318, 'x')"
+        )
+        tie = self.parquet(
+            "t.parquet", "(7, 600000.0, 'a'), (32903638691, 503732.3318, 'x')"
+        )
         self.assertIsNotNone(self.compare(tie, want))
-        self.assertIsNone(self.compare(tie, want, keys=["v", "s"]))
+        self.assertIsNone(self.compare(tie, want, ties=ties))
+        before = self.parquet(
+            "b.parquet", "(8, 600000.0, 'a'), (15723769511, 503732.3318, 'x')"
+        )
+        self.assertEqual(
+            self.compare(before, want, ties=ties),
+            "rows before the tie at the LIMIT: 1 of 1 rows differ, the first at sorted row 1",
+        )
+        lower = self.parquet(
+            "l.parquet", "(7, 600000.0, 'a'), (15723769511, 503000.0, 'x')"
+        )
+        self.assertIsNotNone(self.compare(lower, want, ties=ties))
 
     def test_nulls_match_nulls(self):
         want = self.parquet("e.parquet", "(1, NULL, NULL)")

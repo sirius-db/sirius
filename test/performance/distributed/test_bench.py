@@ -114,7 +114,7 @@ class SqlTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def run_report(self, times, rc="0", ready=4):
+    def run_report(self, times, rc="0", ready=4, answer_check=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         out = Path(tmp.name)
@@ -135,6 +135,8 @@ class ReportTest(unittest.TestCase):
             # Every answer that has a time is right: these tests are about the times.
             (session / "answer-check.json").write_text(
                 json.dumps({f"{qid}-run{run}": None for qid, run in times})
+                if answer_check is None
+                else answer_check
             )
         (out / "full" / "rc").write_text(rc + "\n")
         with contextlib.redirect_stdout(io.StringIO()):
@@ -182,6 +184,20 @@ class ReportTest(unittest.TestCase):
         self.assertIn("exited with 1", summary)
         self.assertIn("d-sirius,q1,0,nan", (out / "csv" / "runtimes.csv").read_text())
         self.assertTrue((out / "metadata.json").is_file())
+
+    def test_an_answer_check_that_died_on_the_node_still_reports_fail(self):
+        # The shell's redirect creates answer-check.json before the compare runs, so a compare
+        # that died leaves it empty or cut short.
+        times = {("Q1", 1): 2.0, ("Q1", 2): 1.5, ("Q11", 1): 3.0, ("Q11", 2): 2.5}
+        for text in ("", '{\n "Q1-run1": null,\n', "null"):
+            with self.subTest(text=text):
+                ok, out = self.run_report(times, answer_check=text)
+                self.assertFalse(ok)
+                summary = (out / "full" / "summary.md").read_text()
+                self.assertTrue(summary.startswith("# TPC-H full: FAIL"))
+                self.assertIn("s1: the answer check did not finish", summary)
+                self.assertIn("Q1 run 1: answer not checked", summary)
+                self.assertTrue((out / "csv" / "runtimes.csv").is_file())
 
 
 class SessionScriptTest(unittest.TestCase):
@@ -293,14 +309,22 @@ class CompareAnswersTest(unittest.TestCase):
                     f"COPY (SELECT * FROM (VALUES {rows}) t(l_orderkey, revenue, o_orderdate)) TO '{path}'"
                 )
 
-            # Q3: another order among ties on (revenue, o_orderdate) is a correct answer.
+            # Q3: another order among those tied with the last row on (revenue, o_orderdate) is
+            # a correct answer; a wrong order in a row before the tie is not.
             write(
                 expected / "q03.parquet",
+                "(7, 600000.0, DATE '1995-01-01'), "
                 "(15723769511, 503732.3318, DATE '1995-02-25')",
             )
             write(
                 answers / "Q3-run1.parquet",
+                "(7, 600000.0, DATE '1995-01-01'), "
                 "(32903638691, 503732.3318, DATE '1995-02-25')",
+            )
+            write(
+                answers / "Q3-run2.parquet",
+                "(8, 600000.0, DATE '1995-01-01'), "
+                "(15723769511, 503732.3318, DATE '1995-02-25')",
             )
             # Q5 has no tie rule: a different key is a wrong answer.
             write(expected / "q05.parquet", "(1, 2.0, DATE '1995-02-25')")
@@ -308,6 +332,7 @@ class CompareAnswersTest(unittest.TestCase):
             write(answers / "Q7-run1.parquet", "(1, 2.0, DATE '1995-02-25')")
             found = bench.compare_answers(answers, expected)
             self.assertIsNone(found["Q3-run1"])
+            self.assertIn("1 of 1 rows differ", found["Q3-run2"])
             self.assertIn("1 of 1 rows differ", found["Q5-run1"])
             self.assertEqual(found["Q7-run1"], "no expected answer q07.parquet")
 

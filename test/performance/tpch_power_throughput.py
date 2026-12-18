@@ -94,7 +94,7 @@ from performance_test import (
     log,
 )
 from queries import queries_for_scale_factor
-import stored_reference
+import expected_answers
 from tpch_pin_columns import QUERY_COLUMNS, union_columns_by_table
 from tpch_query_streams import load_stream
 from tpch_stream_permutations import default_streams, stream_order
@@ -596,8 +596,8 @@ def stash_gpu_rows(run_dir, label, rows_by_q):
 # reference directory holds one <label>.pickle per state plus manifest.json,
 # written last, carrying the fingerprint of what the states were built from.
 
-REFERENCE_FORMAT = stored_reference.FORMAT
-REFERENCE_MANIFEST = stored_reference.MANIFEST
+REFERENCE_FORMAT = expected_answers.FORMAT
+REFERENCE_MANIFEST = expected_answers.MANIFEST
 
 
 def reference_refresh_files(throughput_streams):
@@ -618,7 +618,7 @@ def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams)
     enough to hash.
     """
     refresh = {
-        name: stored_reference.sha256_file(refresh_file(refresh_dir, name))
+        name: expected_answers.sha256_file(refresh_file(refresh_dir, name))
         for name in reference_refresh_files(throughput_streams)
     }
     queries = json.dumps(
@@ -629,7 +629,7 @@ def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams)
         "sf": sf,
         "throughput_streams": throughput_streams,
         "queries_sha256": hashlib.sha256(queries.encode()).hexdigest(),
-        "input": stored_reference.path_identity(input_path),
+        "input": expected_answers.path_identity(input_path),
         "refresh_sha256": refresh,
     }
 
@@ -645,7 +645,7 @@ def save_reference_state(ref_dir, label, rows_by_q):
 
 
 def write_reference_manifest(ref_dir, fingerprint, labels):
-    stored_reference.write_manifest(ref_dir, fingerprint, labels)
+    expected_answers.write_manifest(ref_dir, fingerprint, labels)
     log(f"Reference written to {ref_dir} ({len(labels)} states)")
 
 
@@ -655,7 +655,7 @@ def load_reference_manifest(ref_dir):
     Runs before the benchmark, so an incomplete reference is rejected before
     any timing instead of after it.
     """
-    manifest = stored_reference.read_manifest(ref_dir)
+    manifest = expected_answers.read_manifest(ref_dir)
     try:
         streams = manifest["fingerprint"]["throughput_streams"]
     except KeyError as e:
@@ -728,7 +728,7 @@ def _compare_with_reference(args, run_dir, throughput_streams):
     current = reference_fingerprint(
         args.input, args.refresh_dir, args.sf, plan, stored["throughput_streams"]
     )
-    diff = stored_reference.mismatch(stored, current)
+    diff = expected_answers.mismatch(stored, current)
     if diff:
         return reference_rejection(
             f"fingerprint mismatch in {diff}; rebuild with --save-reference",

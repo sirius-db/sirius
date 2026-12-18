@@ -696,11 +696,11 @@ def cmd_report(args):
 
 # ---------------------------------------------------------------------------- answers
 
-# Correct runs can return different rows among those with equal sort keys at the LIMIT boundary of
-# these queries, so their answers are compared on the sort keys only.
-SORT_KEYS_ONLY = {
-    "Q3": ["revenue", "o_orderdate"],
-    "Q18": ["o_totalprice", "o_orderdate"],
+# The ORDER BY of the queries whose correct answers can hold different rows among those tied with
+# the last row at the LIMIT: those rows are compared on these sort keys only.
+LIMIT_TIES = {
+    "Q3": [("revenue", "DESC"), ("o_orderdate", "ASC")],
+    "Q18": [("o_totalprice", "DESC"), ("o_orderdate", "ASC")],
 }
 ANSWER_FILE = re.compile(r"Q(\d+)-run(\d+)\.parquet")
 
@@ -711,7 +711,7 @@ def compare_answers(answers, expected):
     import duckdb
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    import stored_reference
+    import expected_answers
 
     con = duckdb.connect()
     con.execute("SET enable_progress_bar = false")  # the output is the JSON on stdout
@@ -723,7 +723,7 @@ def compare_answers(answers, expected):
         qid = f"Q{int(match.group(1))}"
         want = Path(expected) / f"q{int(match.group(1)):02d}.parquet"
         found[f"{qid}-run{int(match.group(2))}"] = (
-            stored_reference.compare_parquet(con, path, want, SORT_KEYS_ONLY.get(qid))
+            expected_answers.compare_parquet(con, path, want, LIMIT_TIES.get(qid))
             if want.is_file()
             else f"no expected answer {want.name}"
         )
@@ -732,13 +732,25 @@ def compare_answers(answers, expected):
 
 def check_answers(plan, run_dir, parts):
     """(summary line, problems): the compare results that the node wrote for each session."""
-    got = {}
+    got, problems = {}, []
     for name in parts:
         path = run_dir / name / "answer-check.json"
-        if path.is_file():
-            got.update(json.loads(path.read_text()))
+        if not path.is_file():
+            continue
+        # The shell's redirect creates the file before the compare runs on the node, so a compare
+        # that died leaves it empty or cut short.
+        try:
+            results = json.loads(path.read_text())
+        except ValueError:
+            results = None
+        if isinstance(results, dict):
+            got.update(results)
+        else:
+            problems.append(
+                f"{name}: the answer check did not finish ({path.name} holds no result)"
+            )
     wanted = [(qid, r) for qid in plan["queries"] for r in range(1, plan["runs"] + 1)]
-    problems, matched = [], 0
+    matched = 0
     for qid, run in wanted:
         key = f"{qid}-run{run}"
         if key not in got:

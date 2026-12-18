@@ -31,12 +31,13 @@ differ.
 
 After the queries, `bench.py compare` runs on the node with the checkout's Python and compares
 every answer with its file in `REF`, row by row, in DuckDB (`compare_parquet()` of
-`../stored_reference.py`). Columns pair by position and rows after a sort, so the order of the rows
+`../expected_answers.py`). Columns pair by position and rows after a sort, so the order of the rows
 does not count. Float and decimal values match within a relative 1e-6: GPU sums differ from the
-expected ones in the last digits. Q3 and Q18 are compared on their sort keys only (`revenue,
-o_orderdate` and `o_totalprice, o_orderdate`): among rows with equal keys at the `LIMIT` boundary,
-correct runs return different ones. `preflight` stops if `REF` lacks the file of a query of the
-run. A wrong answer fails the run, and `summary.md` names the query and what differs.
+expected ones in the last digits. In Q3 and Q18, the rows tied with the last row on the sort keys
+(`revenue, o_orderdate` and `o_totalprice, o_orderdate`) are compared on those keys only, and the
+other rows in full: among rows tied at the `LIMIT` boundary, correct runs return different ones.
+`preflight` stops if `REF` lacks the file of a query of the run. A wrong answer fails the run, and
+`summary.md` names the query and what differs.
 
 ## Set up, once
 

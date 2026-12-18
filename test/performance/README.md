@@ -1011,7 +1011,7 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 | `rewrite_parquet.py` | Rewrite parquet with GPU-optimized row groups (cudf or pyarrow fallback) |
 | `performance_test.py` | Python-based benchmark with result verification |
 | `queries.py` | TPC-H query definitions (base SQL) |
-| `stored_reference.py` | Stored references (manifest, input identity) shared by `tpch_power_throughput.py` and `distributed/bench.py`, and `compare_parquet()`: a row compare of two Parquet answers in DuckDB with a float tolerance and optional key columns |
+| `expected_answers.py` | Expected answers of the benchmarks: `compare_parquet()`, a row compare of a run's Parquet answer with the expected one in DuckDB (float tolerance, and a rule for rows tied at a `LIMIT`), used by `distributed/bench.py`; and the manifest of stored expected answers with the identity of the inputs they were made from, used by `tpch_power_throughput.py` |
 | `tpch_pin_columns.py` | Per-query and union column → table mapping for `--pinning-mode per-query` / `pinned-hot` (union helpers also used by the round-robin orderings, i.e. `--profile cold|lukewarm`); emits `CALL pin_table(...)` / `CALL unpin_table(...)` SQL |
 | `generate_test_data.py` | Generate test data via dbgen |
 | `generate_test_data_tpchgen-rs.py` | Generate test data via tpchgen-rs Python wrapper + query files |
