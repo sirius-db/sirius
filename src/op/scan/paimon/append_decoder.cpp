@@ -6,6 +6,7 @@
 #include "op/scan/paimon/append_source.hpp"
 #include "op/scan/parquet_metadata.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <system_error>
@@ -143,6 +144,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     int64_t offset = 0;
     for (auto const& rg : src.metadata->row_groups) {
       check_stop(stop);
+      // This decoder requires a nonempty lineage run for each row group.
       if (rg.num_rows <= 0 || rg.num_rows > f.row_count - offset ||
           rg.columns.size() != src.metadata->schema.size() - 1)
         throw std::runtime_error("Invalid Paimon row group");
