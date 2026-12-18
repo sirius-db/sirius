@@ -35,6 +35,7 @@
 #include <duckdb/parser/statement/copy_statement.hpp>
 #include <duckdb/parser/statement/prepare_statement.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
+#include <duckdb/parser/tableref/basetableref.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/operator/logical_copy_to_file.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
@@ -49,6 +50,7 @@ struct paimon_syntax {
   size_t scans     = 0;
   bool aliases     = false;
   bool negated_and = false;
+  bool unknown     = false;
 
   void inspect(duckdb::SQLStatement& statement)
   {
@@ -69,6 +71,14 @@ struct paimon_syntax {
           auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
           if (subquery) inspect(*subquery);
         }
+        // A scalar macro can expand to a negated conjunction absent from
+        // the original SQL. Do not trust opaque function expansions.
+        if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+          auto& fn = expr->Cast<FunctionExpression>();
+          if (!fn.IsOperator() && fn.FunctionName() != "paimon_scan" &&
+              fn.FunctionName() != "count_star" && fn.FunctionName() != "count")
+            unknown = true;
+        }
         if (under_not && expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND)
           negated_and = true;
         auto const previous = under_not;
@@ -77,12 +87,19 @@ struct paimon_syntax {
         under_not = previous;
       };
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
+      if (ref.type == TableReferenceType::BASE_TABLE) {
+        auto& table = ref.Cast<BaseTableRef>();
+        if (table.GetQualifiedName().IsQualified() || !root->cte_map.map.contains(table.Table()))
+          unknown = true;
+      }
       if (ref.type != TableReferenceType::TABLE_FUNCTION) return;
       auto& fn = ref.Cast<TableFunctionRef>().function;
       if (fn && fn->GetExpressionClass() == ExpressionClass::FUNCTION &&
           fn->Cast<FunctionExpression>().FunctionName() == "paimon_scan") {
         ++scans;
         aliases |= !ref.column_name_alias.empty();
+      } else {
+        unknown = true;
       }
     });
   }
@@ -107,9 +124,11 @@ void require_safe_paimon_predicates(duckdb::SQLStatement* statement,
     parser.ParseQuery(sql);
     if (parser.statements.size() == 1) statement = parser.statements.front().get();
   }
+  if (statement && statement->type == duckdb::StatementType::PREPARE_STATEMENT)
+    statement = statement->Cast<duckdb::PrepareStatement>().statement.get();
   paimon_syntax syntax;
   if (statement) syntax.inspect(*statement);
-  if (syntax.scans < scans)
+  if (syntax.unknown || syntax.scans != scans)
     throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");
   if (syntax.negated_and)
     throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");

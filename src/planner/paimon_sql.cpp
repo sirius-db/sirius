@@ -204,7 +204,9 @@ void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
         mismatch();
       scan.function.pushdown_complex_filter = push_safe_filters;
     }
-    inputs.push_back({scan.table_index.index, std::move(read), std::move(schema), {}, reason});
+    auto const opaque_bind = read ? 0 : reinterpret_cast<uintptr_t>(scan.bind_data.get());
+    inputs.push_back(
+      {scan.table_index.index, std::move(read), std::move(schema), {}, reason, opaque_bind});
   });
 }
 
@@ -223,7 +225,14 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator& plan,
     if (found == inputs.end()) mismatch();
     // A busy loader can make provider checks unavailable on the first bind.
     // That cannot waive the correspondence check above.
-    if (!found->binding) return;
+    if (!found->binding) {
+      auto const& definition = scan.function.GetDefinition();
+      if (found->opaque_bind != reinterpret_cast<uintptr_t>(scan.bind_data.get()) || !definition ||
+          definition->get_bind_info != scan.function.get_bind_info ||
+          definition->pushdown_complex_filter != scan.function.pushdown_complex_filter)
+        mismatch();
+      return;
+    }
     if (!provider || scan.function.pushdown_complex_filter != push_safe_filters ||
         !scan.function.GetDefinition())
       mismatch();

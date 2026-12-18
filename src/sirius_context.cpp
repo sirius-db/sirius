@@ -2491,6 +2491,12 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     statement_type == StatementType::SELECT_STATEMENT ||
     (statement_type == StatementType::COPY_STATEMENT && is_gpu_copy_candidate(prepared));
   if (!sirius_runs_it) {
+    // A captured opaque scan must not bypass the predicate check through a
+    // write statement that will never reach GPU planning.
+    if (conn_state && conn_state->has_bound_paimon() && !conn_state->all_paimon_inputs_verified() &&
+        sirius::planner::paimon_sql_request::enabled(context) &&
+        statement_type != StatementType::EXPLAIN_STATEMENT)
+      throw InvalidInputException("Cannot verify Paimon predicates for an opaque write");
     // A plain EXPLAIN keeps a rewritten plan: it describes what the GPU is given and executes
     // nothing. A statement that executes (EXPLAIN ANALYZE, DML with RETURNING, a COPY Sirius does
     // not take) gets the plan DuckDB makes alone.

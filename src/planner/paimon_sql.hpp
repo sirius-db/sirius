@@ -26,6 +26,9 @@ struct paimon_sql_request {
     std::vector<field> schema;
     std::vector<int32_t> field_ids;
     char const* refusal;
+    // Opaque inputs cannot be re-authenticated. Compare the original handle
+    // within this planning attempt, without retaining or dereferencing it.
+    uintptr_t opaque_bind = 0;
   };
   std::vector<input> inputs;
 

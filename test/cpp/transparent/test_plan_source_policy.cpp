@@ -1742,7 +1742,12 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     REQUIRE(unverified.inputs.size() == 1);
     CHECK_FALSE(unverified.inputs.front().binding);
     CHECK(unverified.inputs.front().schema.empty());
-    unverified.check_optimized(*plan, *con.context, verified.get());
+    CHECK_THROWS_AS(unverified.check_optimized(*plan, *con.context, verified.get()),
+                    duckdb::InvalidInputException);
+    get->function.get_bind_info = get->function.GetDefinition()->get_bind_info;
+    unverified.inputs.front().opaque_bind++;
+    CHECK_THROWS_AS(unverified.check_optimized(*plan, *con.context, verified.get()),
+                    duckdb::InvalidInputException);
     CHECK(unverified.inputs.front().field_ids.empty());
   }
   auto const prior = context->get_transparent_execution_stats();
@@ -1961,6 +1966,11 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
   CHECK_THROWS_WITH(
     check("SELECT id FROM paimon_scan() WHERE NOT ((amount IS NOT NULL AND id % 2=0) OR id=84)"),
     Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_NOTHROW(check("PREPARE held AS SELECT x FROM paimon_scan() AS t(x,y)"));
+  CHECK_THROWS_AS(check("SELECT id FROM paimon_scan() WHERE risk(amount,id)"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("WITH unused AS (SELECT * FROM paimon_scan()) SELECT * FROM hidden_view"),
+                  duckdb::InvalidInputException);
   CHECK_THROWS_WITH(check("SELECT * FROM hidden_view"),
                     Catch::Matchers::ContainsSubstring("opaque scan"));
   CHECK_THROWS_AS(require_safe_paimon_predicates(nullptr, "SELECT * FROM paimon_scan()", 2),
