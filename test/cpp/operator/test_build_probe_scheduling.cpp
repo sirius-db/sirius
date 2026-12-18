@@ -1432,14 +1432,9 @@ partition_strategy kept_strategy(uint64_t total_bytes,
   return result;
 }
 
-build_probe_slot_view kept_slot(BUILD_HASH_TABLE_STATE state,
-                                bool has_build,
-                                bool has_probe,
-                                bool in_flight = false)
+build_probe_slot_view kept_slot(BUILD_HASH_TABLE_STATE state, bool has_build, bool has_probe)
 {
-  auto v            = slot(state, has_build, has_probe);
-  v.probe_in_flight = in_flight;
-  return v;
+  return slot(state, has_build, has_probe);
 }
 
 }  // namespace
@@ -1497,50 +1492,39 @@ TEST_CASE("kept-build strategy requires a foldable build",
                     std::logic_error);
 }
 
-TEST_CASE("select_kept_build_action builds, probes, then emits after the probe drains",
+TEST_CASE("select_kept_build_action builds, probes, then waits for the slot's last step",
           "[hash_join][build_probe][unit][semi_build_left]")
 {
   using S = BUILD_HASH_TABLE_STATE;
-  REQUIRE(select_kept_build_action({}, false).action == build_probe_action::none);
+  REQUIRE(select_kept_build_action({}).action == build_probe_action::none);
 
-  auto d = select_kept_build_action({kept_slot(S::NOT_BUILT, true, true)}, false);
+  auto d = select_kept_build_action({kept_slot(S::NOT_BUILT, true, true)});
   REQUIRE(d.action == build_probe_action::schedule_build);
   REQUIRE(d.partition == 0u);
 
-  d = select_kept_build_action({kept_slot(S::BUILT, false, true, true)}, false);
+  d = select_kept_build_action({kept_slot(S::BUILT, false, true)});
   REQUIRE(d.action == build_probe_action::schedule_probe);
 
-  // The probe stream is still open: a drained slot must not emit yet.
-  d = select_kept_build_action({kept_slot(S::BUILT, false, false)}, false);
+  // A drained slot is in flight until its last-step task, which the match tracker makes ready,
+  // has destroyed it.
+  d = select_kept_build_action({kept_slot(S::BUILT, false, false)});
   REQUIRE(d.action == build_probe_action::wait_for_probe);
 
-  // Probe finished but a probe task is still marking flags.
-  d = select_kept_build_action({kept_slot(S::BUILT, false, false, true)}, true);
-  REQUIRE(d.action == build_probe_action::wait_for_probe);
-
-  d = select_kept_build_action({kept_slot(S::BUILT, false, false)}, true);
-  REQUIRE(d.action == build_probe_action::schedule_emit);
-  REQUIRE(d.partition == 0u);
-
-  d = select_kept_build_action({kept_slot(S::EMIT_SCHEDULED, false, false)}, true);
-  REQUIRE(d.action == build_probe_action::wait_for_probe);
-
-  d = select_kept_build_action({kept_slot(S::DESTROYED, false, false)}, true);
+  d = select_kept_build_action({kept_slot(S::DESTROYED, false, false)});
   REQUIRE(d.action == build_probe_action::none);
 }
 
-TEST_CASE("select_kept_build_action emits a never-probed build",
+TEST_CASE("select_kept_build_action keeps a never-probed build in flight",
           "[hash_join][build_probe][unit][semi_build_left]")
 {
   using S = BUILD_HASH_TABLE_STATE;
-  // RIGHT_ANTI keeps every row of a partition the probe never reached.
-  auto d = select_kept_build_action({kept_slot(S::NOT_BUILT, true, false)}, false);
+  // RIGHT_ANTI keeps every row of a partition the probe never reached. The join records that
+  // build once the probe has finished, and its last-step task returns the rows.
+  auto d = select_kept_build_action({kept_slot(S::NOT_BUILT, true, false)});
   REQUIRE(d.action == build_probe_action::wait_for_probe);
-  d = select_kept_build_action({kept_slot(S::NOT_BUILT, true, false)}, true);
-  REQUIRE(d.action == build_probe_action::schedule_emit);
 
   // A build without a batch still waits on the build producer.
-  d = select_kept_build_action({kept_slot(S::NOT_BUILT, false, true)}, true);
+  d = select_kept_build_action({kept_slot(S::NOT_BUILT, false, true)});
   REQUIRE(d.action == build_probe_action::wait_for_build);
 }
 
@@ -1549,17 +1533,16 @@ TEST_CASE("select_kept_build_action prefers runnable work across partitions",
 {
   using S = BUILD_HASH_TABLE_STATE;
   std::vector<build_probe_slot_view> slots{kept_slot(S::BUILT, false, false),
-                                           kept_slot(S::BUILT, false, true, true),
+                                           kept_slot(S::BUILT, false, true),
                                            kept_slot(S::NOT_BUILT, true, true)};
-  auto d = select_kept_build_action(slots, true);
+  auto d = select_kept_build_action(slots);
   REQUIRE(d.action == build_probe_action::schedule_build);
   REQUIRE(d.partition == 2u);
-  slots[2] = kept_slot(S::SCHEDULED, false, false, true);
-  d        = select_kept_build_action(slots, true);
+  slots[2] = kept_slot(S::SCHEDULED, false, false);
+  d        = select_kept_build_action(slots);
   REQUIRE(d.action == build_probe_action::schedule_probe);
   REQUIRE(d.partition == 1u);
-  slots[1] = kept_slot(S::BUILT, false, false, true);
-  d        = select_kept_build_action(slots, true);
-  REQUIRE(d.action == build_probe_action::schedule_emit);
-  REQUIRE(d.partition == 0u);
+  slots[1] = kept_slot(S::BUILT, false, false);
+  d        = select_kept_build_action(slots);
+  REQUIRE(d.action == build_probe_action::wait_for_probe);
 }

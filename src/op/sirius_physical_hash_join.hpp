@@ -76,16 +76,7 @@ class sirius_dynamic_filter_set;
 // for better pipelining with other operators, and allows reusing the hash table. MIXED_JOIN uses
 // cudf's mixed_join API for joins with both equality and inequality conditions.
 enum class HASH_JOIN_MODE { STANDARD, BUILD_PROBE, MIXED_JOIN };
-// EMIT_SCHEDULED is used only by kept-build joins: the slot's final task, which emits the kept rows
-// from the accumulated match bits, has been issued.
-enum class BUILD_HASH_TABLE_STATE {
-  NOT_BUILT,
-  SCHEDULING,
-  SCHEDULED,
-  BUILT,
-  EMIT_SCHEDULED,
-  DESTROYED
-};
+enum class BUILD_HASH_TABLE_STATE { NOT_BUILT, SCHEDULING, SCHEDULED, BUILT, DESTROYED };
 
 //===----------------------------------------------------------------------===//
 // BUILD_PROBE scheduling helpers - BUILD_PROBE keeps one hash table per partition.
@@ -95,7 +86,6 @@ enum class BUILD_HASH_TABLE_STATE {
 enum class build_probe_action {
   schedule_build,  ///< Build the hash table for `partition` (and probe its first batch).
   schedule_probe,  ///< Probe an already-built `partition` with its next probe batch.
-  schedule_emit,   ///< Kept-build joins: emit `partition`'s kept rows; its probe stream is done.
   wait_for_build,  ///< No schedulable work; a partition is still awaiting its build batch.
   wait_for_probe,  ///< No schedulable work; awaiting probe batches (or the op is draining).
   none             ///< No partitions exist / all are destroyed.
@@ -106,7 +96,6 @@ struct build_probe_slot_view {
   BUILD_HASH_TABLE_STATE state = BUILD_HASH_TABLE_STATE::NOT_BUILT;
   bool has_build_batch         = false;  ///< The build repo holds this partition's build batch.
   bool has_probe_batch         = false;  ///< The probe repo holds >=1 batch for this partition.
-  bool probe_in_flight = false;  ///< Kept-build joins: a probe task for this slot has not finished.
 };
 
 struct build_probe_decision {
@@ -129,12 +118,11 @@ struct build_probe_decision {
   std::vector<build_probe_slot_view> const& slots, bool probe_finished);
 
 /// Kept-build (RIGHT_SEMI / RIGHT_ANTI streaming) counterpart of select_build_probe_action. Builds
-/// and probes like BUILD_PROBE, but a slot's output is decided only after its whole probe stream:
-/// once @p probe_finished, a BUILT slot with no queued and no in-flight probe, or a NOT_BUILT slot
-/// that still holds its never-probed build, is scheduled to emit. Emitted slots are not complete
-/// until their task finishes (EMIT_SCHEDULED counts as in flight).
+/// and probes like BUILD_PROBE, but a slot's output is decided only after its whole probe stream,
+/// by the task the join's match_tracker makes ready (see close_drained_kept_builds). So a slot
+/// stays in flight until that task has destroyed it, also once the probe pipeline has finished.
 [[nodiscard]] build_probe_decision select_kept_build_action(
-  std::vector<build_probe_slot_view> const& slots, bool probe_finished);
+  std::vector<build_probe_slot_view> const& slots);
 
 /// Pure decision for how a PARTITION operator should partition its input for a hash join, folding
 /// the natural-count, broadcast-candidacy, and BUILD_PROBE-eligibility logic into one place.
@@ -733,15 +721,11 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     // GPU space the slot's kept memory was allocated in. Its tables are leased from it, and its
     // kept memory is freed through it uncharged (see memory/held_gpu_memory.hpp).
     cucascade::memory::memory_space* kept_space = nullptr;
-    // Kept-build joins: one bit per build row, set once any probe row matches it.
-    std::unique_ptr<rmm::device_uvector<join::match_word>> kept_matched;
     // Kept-build joins: the prepared kept keys, over build_table and built_table_cast_columns.
     cudf::table_view kept_keys;
-    // Kept-build joins: the folded build batch, handed to the emit task so it carries input.
+    // Kept-build joins: the folded build batch, which `_matches` records under its id and the
+    // slot's last-step task carries as its input.
     std::shared_ptr<cucascade::data_batch> kept_build_batch;
-    // Kept-build joins: probe tasks issued for this slot whose execute() has not completed. The
-    // emit task waits for zero so it reads every probe batch's flags.
-    std::atomic<int> probes_in_flight{0};
   };
   // Sized to num_partitions when BUILD_PROBE is entered (see get_partition_strategy). Elements are
   // non-movable (atomic member), so the vector is default-constructed at the target size and only
@@ -835,15 +819,21 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
  protected:
   bool _kept_build_streaming = false;
 
-  /// Kept-build BUILD_PROBE task for one slot: build (SCHEDULED) and probe, or emit
-  /// (EMIT_SCHEDULED).
+  /// Kept-build BUILD_PROBE task for one slot: build it (SCHEDULED), then mark the kept rows that
+  /// match the probe batch, whose id as issued is @p probe_batch_id.
   std::unique_ptr<operator_data> execute_kept_build(
     std::vector<cucascade::read_only_data_batch> const& input_batches,
     per_partition_build_state& slot,
+    std::uint64_t probe_batch_id,
     ::cuda::stream_ref stream);
 
-  /// Kept-build: issue the emit task for the first slot whose probe stream is complete. Must be
-  /// called with op_state_mutex held.
+  /// Kept-build: once the probe pipeline has finished, tells `_matches` of every slot with no
+  /// probe batch left that its probe tasks have all been issued. A build no probe batch reached
+  /// is recorded here, with no probe task. Must be called with op_state_mutex held.
+  void close_drained_kept_builds();
+
+  /// Kept-build: the last-step task of a slot whose probe tasks have all completed, or nullptr.
+  /// Must be called with op_state_mutex held.
   std::unique_ptr<operator_data> next_kept_build_emit_task();
 
   /// The probe ranges of one probe batch that are still to be issued as tasks.

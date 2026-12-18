@@ -878,3 +878,64 @@ TEST_CASE("hash_join kept build slices its kept rows by hash_partition_bytes",
   // A join that keeps no row still returns one batch, with no rows.
   CHECK(batches.size() >= std::max<std::size_t>(1, expected.size() * sizeof(int32_t) / max_bytes));
 }
+
+// One creation pass issues a kept build's last step together with another slot's build, so that
+// the two run side by side on their GPUs. The hint decides the build first: it claims the slot.
+TEST_CASE("hash_join kept build issues a slot's last step beside another slot's build",
+          "[hash_join][build_probe][kept_build]")
+{
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+
+  // A build of twice the hash-table budget keeps two slots on the one GPU.
+  constexpr uint64_t slot_bytes = sirius::config::DEFAULT_MAX_BUILD_HASH_TABLE_BYTES;
+  auto h = make_reclaim_join_harness(duckdb::JoinType::RIGHT_ANTI, slot_bytes);
+  h->hash_join->set_kept_build_streaming(true);
+  auto sizing          = measured_build_sizing(2 * slot_bytes);
+  sizing.total_rows    = 2 * slot_bytes / 16;
+  sizing.measured_rows = sizing.total_rows;
+  auto const strategy  = h->hash_join->get_partition_strategy(sizing);
+  REQUIRE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 2);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+
+  for (std::size_t partition = 0; partition < 2; ++partition) {
+    h->hash_join->push_data_batch_partitioned(
+      "build", make_build_keys_batch(*space, 100, /*narrow=*/false), partition);
+    h->hash_join->push_data_batch_partitioned(
+      "default",
+      sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+        *space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32),
+      partition);
+  }
+  h->probe_src_pipeline->finished = true;
+  h->build_src_pipeline->finished = true;
+
+  // The first slot builds and probes its only probe batch: its last step is due.
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  run_next_join_task(*h, *allocator, *space, inputs);
+
+  auto const hint = h->hash_join->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+  // The pass a task creator makes on that hint: tasks until the join has none.
+  auto const second_build = h->hash_join->get_next_task_input_data();
+  auto const last_step    = h->hash_join->get_next_task_input_data();
+  REQUIRE(second_build != nullptr);
+  REQUIRE(last_step != nullptr);
+  CHECK(h->hash_join->get_next_task_input_data() == nullptr);
+
+  auto const& build_task = dynamic_cast<const partitioned_operator_data&>(*second_build);
+  CHECK(dynamic_cast<const hash_join_match_task_data*>(second_build.get()) == nullptr);
+  CHECK(build_task.get_partition_idx() == std::optional<std::size_t>{1});
+  CHECK(build_task.get_data_batches().size() == 2);
+
+  auto const* step_task = dynamic_cast<const hash_join_match_task_data*>(last_step.get());
+  REQUIRE(step_task != nullptr);
+  CHECK(step_task->kind == match_task_kind::last_step);
+  CHECK(step_task->get_partition_idx() == std::optional<std::size_t>{0});
+}

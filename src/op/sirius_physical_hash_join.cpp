@@ -861,8 +861,7 @@ build_probe_decision select_build_probe_action(std::vector<build_probe_slot_view
         if (!s.has_probe_batch && !probe_finished) { waiting_on_probe = true; }
         continue;
       case BUILD_HASH_TABLE_STATE::SCHEDULING:
-      case BUILD_HASH_TABLE_STATE::SCHEDULED:
-      case BUILD_HASH_TABLE_STATE::EMIT_SCHEDULED: waiting_on_probe = true; continue;
+      case BUILD_HASH_TABLE_STATE::SCHEDULED: waiting_on_probe = true; continue;
     }
   }
   if (waiting_on_build) { return {build_probe_action::wait_for_build, std::nullopt}; }
@@ -870,8 +869,7 @@ build_probe_decision select_build_probe_action(std::vector<build_probe_slot_view
   return {build_probe_action::none, std::nullopt};
 }
 
-build_probe_decision select_kept_build_action(std::vector<build_probe_slot_view> const& slots,
-                                              bool probe_finished)
+build_probe_decision select_kept_build_action(std::vector<build_probe_slot_view> const& slots)
 {
   if (slots.empty()) { return {build_probe_action::none, std::nullopt}; }
   for (std::size_t p = 0; p < slots.size(); ++p) {
@@ -886,16 +884,8 @@ build_probe_decision select_kept_build_action(std::vector<build_probe_slot_view>
       return {build_probe_action::schedule_probe, p};
     }
   }
-  if (probe_finished) {
-    for (std::size_t p = 0; p < slots.size(); ++p) {
-      auto const& s = slots[p];
-      bool const drained_built =
-        s.state == BUILD_HASH_TABLE_STATE::BUILT && !s.has_probe_batch && !s.probe_in_flight;
-      bool const never_probed =
-        s.state == BUILD_HASH_TABLE_STATE::NOT_BUILT && s.has_build_batch && !s.has_probe_batch;
-      if (drained_built || never_probed) { return {build_probe_action::schedule_emit, p}; }
-    }
-  }
+  // A slot's rows go out in the task the match tracker makes ready, which destroys the slot.
+  // Until then the slot is in flight, also once the probe pipeline has finished.
   bool waiting_on_build = false;
   bool waiting_on_probe = false;
   for (auto const& s : slots) {
@@ -910,8 +900,7 @@ build_probe_decision select_kept_build_action(std::vector<build_probe_slot_view>
         continue;
       case BUILD_HASH_TABLE_STATE::BUILT:
       case BUILD_HASH_TABLE_STATE::SCHEDULING:
-      case BUILD_HASH_TABLE_STATE::SCHEDULED:
-      case BUILD_HASH_TABLE_STATE::EMIT_SCHEDULED: waiting_on_probe = true; continue;
+      case BUILD_HASH_TABLE_STATE::SCHEDULED: waiting_on_probe = true; continue;
     }
   }
   if (waiting_on_build) { return {build_probe_action::wait_for_build, std::nullopt}; }
@@ -1203,8 +1192,6 @@ std::vector<build_probe_slot_view> sirius_physical_hash_join::snapshot_build_pro
     slots[p].state = _partition_build_states[p].build_state.load(std::memory_order_acquire);
     slots[p].has_build_batch = build_port->repo->size(p) > 0;
     slots[p].has_probe_batch = probe_port->repo->size(p) > 0;
-    slots[p].probe_in_flight =
-      _partition_build_states[p].probes_in_flight.load(std::memory_order_acquire) > 0;
   }
   return slots;
 }
@@ -1303,10 +1290,18 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
         }
       }
     }
+    if (kept_build_streaming()) { close_drained_kept_builds(); }
     auto const decision =
       kept_build_streaming()
-        ? select_kept_build_action(snapshot_build_probe_slots(), probe_finished)
+        ? select_kept_build_action(snapshot_build_probe_slots())
         : select_build_probe_action(snapshot_build_probe_slots(), probe_finished);
+    // A slot whose probe tasks have all completed is waiting for its last-step task. A build or
+    // a probe of another slot is decided first: its SCHEDULING claim is made here, so that the
+    // creation pass issues it together with the last step and the two run side by side.
+    if (kept_build_streaming() && decision.action != build_probe_action::schedule_build &&
+        decision.action != build_probe_action::schedule_probe && _matches.has_ready()) {
+      return task_creation_hint{TaskCreationHint::READY, this};
+    }
     switch (decision.action) {
       case build_probe_action::schedule_build:
         // Claim this partition's slot so exactly one build task is issued for it. The paired
@@ -1315,7 +1310,6 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
           BUILD_HASH_TABLE_STATE::SCHEDULING, std::memory_order_release);
         return task_creation_hint{TaskCreationHint::READY, this};
       case build_probe_action::schedule_probe:
-      case build_probe_action::schedule_emit:
         return task_creation_hint{TaskCreationHint::READY, this};
       case build_probe_action::wait_for_build: {
         auto* producer = &build_port->src_pipeline->get_operators()[0].get();
@@ -1396,8 +1390,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
     input_batch.push_back(build_port->repo->pop_next_data_batch(p));
     // Count in execute() with a blocking accessor because this batch is not observed after pop.
     if (kept_build_streaming()) {
+      // The build batch is recorded from its first probe task on.
       _partition_build_states[p].kept_build_batch = input_batch.back();
-      _partition_build_states[p].probes_in_flight.fetch_add(1, std::memory_order_acq_rel);
+      _matches.note_pair_issued(join::join_side::build, input_batch.back()->get_batch_id(), p);
     }
     _partition_build_states[p].build_state.store(BUILD_HASH_TABLE_STATE::SCHEDULED,
                                                  std::memory_order_release);
@@ -1418,7 +1413,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
     if (batch) {
       input_batch.push_back(std::move(batch));
       if (kept_build_streaming()) {
-        _partition_build_states[p].probes_in_flight.fetch_add(1, std::memory_order_acq_rel);
+        _matches.note_pair_issued(
+          join::join_side::build, _partition_build_states[p].kept_build_batch->get_batch_id(), p);
       }
     } else {
       SIRIUS_LOG_WARN(
@@ -1449,12 +1445,13 @@ bool sirius_physical_hash_join::all_ports_empty()
   if (has_pending_probe_ranges()) { return false; }
   std::lock_guard<std::mutex> lg(op_state_mutex);
   if (!kept_build_streaming() || _join_mode != HASH_JOIN_MODE::BUILD_PROBE) { return true; }
-  // An issued emit task is counted by the pipeline, which cannot finish until it completes.
+  // Every build has its last-step task issued or behind it. An issued task is counted by the
+  // pipeline, which cannot finish until it completes.
+  if (_matches.unclaimed() != 0) { return false; }
   return std::all_of(
     _partition_build_states.begin(), _partition_build_states.end(), [](auto const& slot) {
       auto const state = slot.build_state.load(std::memory_order_acquire);
-      return state == BUILD_HASH_TABLE_STATE::DESTROYED ||
-             state == BUILD_HASH_TABLE_STATE::EMIT_SCHEDULED;
+      return state == BUILD_HASH_TABLE_STATE::DESTROYED || state == BUILD_HASH_TABLE_STATE::BUILT;
     });
 }
 
@@ -1489,33 +1486,46 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::next_probe_range_task(
   return std::make_unique<hash_join_probe_range_data>(std::move(batches), begin, end);
 }
 
-std::unique_ptr<operator_data> sirius_physical_hash_join::next_kept_build_emit_task()
+void sirius_physical_hash_join::close_drained_kept_builds()
 {
   auto* build_port = get_port("build");
   auto* probe_port = get_port("default");
-  if (!probe_port->src_pipeline || !probe_port->src_pipeline->is_pipeline_finished()) {
-    return nullptr;
-  }
+  if (!probe_port->src_pipeline || !probe_port->src_pipeline->is_pipeline_finished()) { return; }
   for (std::size_t p = 0; p < _partition_build_states.size(); ++p) {
-    auto& slot       = _partition_build_states[p];
-    auto const state = slot.build_state.load(std::memory_order_acquire);
+    auto& slot = _partition_build_states[p];
+    // A probe batch is popped and counted as issued under op_state_mutex, so with the pipeline
+    // finished and none left, every probe task of the partition has been issued.
     if (probe_port->repo->size(p) != 0) { continue; }
-    bool const drained_built = state == BUILD_HASH_TABLE_STATE::BUILT &&
-                               slot.probes_in_flight.load(std::memory_order_acquire) == 0;
-    bool const never_probed =
-      state == BUILD_HASH_TABLE_STATE::NOT_BUILT && build_port->repo->size(p) == 1;
-    if (!drained_built && !never_probed) { continue; }
-    // The task creator drops tasks without batches, so the emit task carries the folded build.
-    std::vector<std::shared_ptr<cucascade::data_batch>> input_batch;
-    input_batch.push_back(never_probed ? build_port->repo->pop_next_data_batch(p)
-                                       : std::move(slot.kept_build_batch));
-    slot.kept_build_batch.reset();
-    // Release the slot's accessor so the emit task can claim the batch; no probe reads it again.
-    slot.build_table = std::nullopt;
-    slot.build_state.store(BUILD_HASH_TABLE_STATE::EMIT_SCHEDULED, std::memory_order_release);
-    return std::make_unique<partitioned_operator_data>(std::move(input_batch), p, *placement());
+    auto const state = slot.build_state.load(std::memory_order_acquire);
+    if (state == BUILD_HASH_TABLE_STATE::NOT_BUILT && build_port->repo->size(p) == 1) {
+      // Never probed: no table is built, and the build's record has no probe task to wait for.
+      slot.kept_build_batch = build_port->repo->pop_next_data_batch(p);
+      slot.build_state.store(BUILD_HASH_TABLE_STATE::DESTROYED, std::memory_order_release);
+    } else if (state != BUILD_HASH_TABLE_STATE::BUILT) {
+      continue;
+    }
+    // Null once the slot's last-step task has taken it.
+    if (!slot.kept_build_batch) { continue; }
+    _matches.close_issued(join::join_side::build, slot.kept_build_batch->get_batch_id(), p);
   }
-  return nullptr;
+}
+
+std::unique_ptr<operator_data> sirius_physical_hash_join::next_kept_build_emit_task()
+{
+  auto const ready = _matches.claim_ready();
+  if (!ready) { return nullptr; }
+  auto& slot = _partition_build_states[ready->partition];
+  // The task creator drops tasks without batches, so the last step carries the folded build.
+  std::vector<std::shared_ptr<cucascade::data_batch>> input_batch;
+  input_batch.push_back(std::move(slot.kept_build_batch));
+  slot.kept_build_batch.reset();
+  // Release the slot's accessor so the task can claim the batch; no probe reads it again.
+  slot.build_table = std::nullopt;
+  return std::make_unique<hash_join_match_task_data>(std::move(input_batch),
+                                                     ready->partition,
+                                                     *placement(),
+                                                     match_task_kind::last_step,
+                                                     join::join_side::build);
 }
 
 bool sirius_physical_hash_join::records_probe_of(partition_cross_schedule const& c) const
@@ -2657,6 +2667,7 @@ static constexpr std::size_t k_max_kept_build_pairs_per_probe_row = 8;
 std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
   std::vector<cucascade::read_only_data_batch> const& input_batches,
   per_partition_build_state& slot,
+  std::uint64_t probe_batch_id,
   ::cuda::stream_ref stream)
 {
   auto make_output = [&](std::unique_ptr<cudf::table> table,
@@ -2665,61 +2676,6 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
       std::vector<std::shared_ptr<::cucascade::data_batch>>{
         make_data_batch(std::move(table), space, stream, batch_telemetry())});
   };
-
-  if (slot.build_state.load(std::memory_order_acquire) == BUILD_HASH_TABLE_STATE::EMIT_SCHEDULED) {
-    // Every probe task for this slot has finished and synchronized its bits.
-    auto const* build_ro = input_batches.empty() ? nullptr : &input_batches[0];
-    if (build_ro == nullptr || build_ro->get_memory_space() == nullptr) {
-      throw std::runtime_error(
-        "In sirius_physical_hash_join::execute: kept-build emit has no build batch in operator " +
-        std::to_string(this->get_operator_id()));
-    }
-    auto const build_full = get_cudf_table_view(*build_ro);
-    std::unique_ptr<operator_data> result;
-    if (!slot.kept_matched) {
-      // Never probed: no build row matched.
-      auto const kept = build_full.select(rhs_output_columns.col_idxs);
-      result          = make_output(join_type == duckdb::JoinType::RIGHT_ANTI
-                             ? std::make_unique<cudf::table>(kept, stream)
-                             : cudf::empty_like(kept),
-                           *build_ro->get_memory_space());
-    } else {
-      // The kept rows go out through the path a join's matches take, which gathers them in
-      // batches of at most `_hash_partition_bytes`.
-      cudf::device_span<join::match_word const> const bits{slot.kept_matched->data(),
-                                                           slot.kept_matched->size()};
-      auto const mr                    = cudf::get_current_device_resource_ref();
-      auto const kept_rows             = join_type == duckdb::JoinType::RIGHT_SEMI
-                                           ? join::set_row_indices(bits, build_full.num_rows(), stream, mr)
-                                           : join::unset_row_indices(bits, build_full.num_rows(), stream, mr);
-      cudf::column_view const kept_map = as_gather_map(kept_rows);
-      result                           = gather_join_output_from_maps(join_type,
-                                            cudf::table_view{},
-                                            build_full,
-                                            lhs_output_columns.col_idxs,
-                                            rhs_output_columns.col_idxs,
-                                            nullptr,
-                                            &kept_map,
-                                            *build_ro->get_memory_space(),
-                                            stream,
-                                            batch_telemetry(),
-                                            _hash_partition_bytes);
-    }
-    // The slot's buffers were allocated on the build task's stream; retire this task's reads first.
-    stream.sync();
-    {
-      // The build task that allocated these has ended: free them without crediting this task.
-      auto const release = uncharge_kept_memory(slot.kept_space, stream);
-      slot.hash_table.reset();
-      slot.kept_matched.reset();
-      slot.kept_keys = cudf::table_view{};
-      slot.built_table_cast_columns.clear();
-    }
-    slot.build_table = std::nullopt;
-    slot.kept_space  = nullptr;
-    slot.build_state.store(BUILD_HASH_TABLE_STATE::DESTROYED, std::memory_order_release);
-    return result;
-  }
 
   if (input_batches.empty()) {
     throw std::runtime_error(
@@ -2731,6 +2687,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
     note_probe_bytes_counted(input_batches[0].get_batch_id(),
                              probe_data->get_uncompressed_data_size_in_bytes());
   }
+  // Set when this task was issued; the slot's last-step task takes it after every probe task.
+  auto const build_id = slot.kept_build_batch->get_batch_id();
 
   if (slot.build_state.load(std::memory_order_acquire) == BUILD_HASH_TABLE_STATE::SCHEDULED) {
     if (input_batches.size() != 2) {
@@ -2770,8 +2728,13 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
         }
       }
       stream.sync();
-      slot.kept_matched = std::move(matched);
-      slot.hash_table   = std::move(table);
+      // The build's record keeps the bits, as it does for a batch of a batch-pair join.
+      auto const bits = _matches.bits(join::join_side::build, build_id);
+      std::scoped_lock lock(bits->mutex);
+      bits->rows      = static_cast<std::size_t>(build_rows);
+      bits->space     = build_space;
+      bits->words     = std::move(matched);
+      slot.hash_table = std::move(table);
     });
     // The slot takes the key copies with its bits and table: a build that fails keeps none.
     slot.kept_keys                = keys;
@@ -2788,9 +2751,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
 
   auto const build_full = get_cudf_table_view(slot.build_table.value());
   auto const probe_full = get_cudf_table_view(input_batches[0]);
-  cudf::device_span<join::match_word> const bits{slot.kept_matched->data(),
-                                                 slot.kept_matched->size()};
-  if (!bits.empty() && probe_full.num_rows() > 0) {
+  if (build_full.num_rows() > 0 && probe_full.num_rows() > 0) {
     // Mark the kept rows that match this probe batch, without materializing (probe, kept) pairs.
     auto probe_keys =
       prepare_join_keys(input_batches[0], left_key_col_indices, _hash_key_types, stream);
@@ -2838,21 +2799,25 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
                                              stream);
       }
     }
-    join::mark_row_bits(bits, *matched, stream);
+    join::mark_row_bits(*_matches.bits(join::join_side::build, build_id)->words, *matched, stream);
   }
-  // The emit task runs on another stream once every probe task has finished.
+  // Made before the task counts as completed: nothing after that may throw, since a retry would
+  // find the slot's last step issued, or already run.
+  auto output = make_output(cudf::empty_like(build_full.select(rhs_output_columns.col_idxs)),
+                            *input_batches[0].get_memory_space());
+  // The last step runs on another stream once every probe task has completed.
   stream.sync();
-  bool const drained = slot.probes_in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1;
-  // Nothing else polls this join once its probe pipeline has finished, so the last probe task
-  // requests the emit task. If the probe pipeline finishes later, its completion polls instead.
+  _matches.complete_pair(join::join_side::build, build_id, probe_batch_id);
+  // Nothing else polls this join once its probe pipeline has finished, so a probe task that ends
+  // after that asks for a poll, which closes the build's record and issues its last step. If the
+  // probe pipeline finishes later, its completion polls instead.
   if (auto* probe_port = get_port("default");
-      drained && probe_port->src_pipeline && probe_port->src_pipeline->is_pipeline_finished()) {
+      probe_port->src_pipeline && probe_port->src_pipeline->is_pipeline_finished()) {
     if (auto pipeline = get_pipeline(); pipeline && pipeline->get_task_creator()) {
       pipeline->get_task_creator()->schedule(this);
     }
   }
-  return make_output(cudf::empty_like(build_full.select(rhs_output_columns.col_idxs)),
-                     *input_batches[0].get_memory_space());
+  return output;
 }
 
 void sirius_physical_hash_join::remember_side_schema(join::join_side side,
@@ -3106,64 +3071,97 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_last_step(
   auto const batch_id = task.original_batch_ids().front();
   auto const bits     = _matches.bits(task.side, batch_id);
   auto const full     = get_cudf_table_view(input_batches[0]);
-  if (!bits->words || bits->rows != static_cast<std::size_t>(full.num_rows())) {
-    throw std::logic_error("In sirius_physical_hash_join::execute: the matched bits of batch " +
-                           std::to_string(batch_id) + " cover " + std::to_string(bits->rows) +
-                           " rows, the batch has " + std::to_string(full.num_rows()) +
-                           " in operator " + std::to_string(this->get_operator_id()));
-  }
-  if (bits->space != input_batches[0].get_memory_space()) {
-    // See record_matched_rows: the last step reads the bits on the GPU the pair tasks set them on.
-    throw std::logic_error(
-      "In sirius_physical_hash_join::execute: batch " + std::to_string(batch_id) +
-      " reached its last step on another GPU than its pair tasks in operator " +
-      std::to_string(this->get_operator_id()));
-  }
+  // A kept build is one recorded build batch, whose pairs are its probe tasks.
+  bool const kept = kept_build_streaming();
+  std::unique_ptr<operator_data> output;
+  if (kept && !bits->words) {
+    // No probe batch reached the build, so no table was built and no build row matched: RIGHT
+    // ANTI returns every row, as one batch, and RIGHT SEMI none.
+    auto const rows = full.select(rhs_output_columns.col_idxs);
+    output          = std::make_unique<pipelineable_operator_data>(
+      std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
+        join_type == duckdb::JoinType::RIGHT_ANTI ? std::make_unique<cudf::table>(rows, stream)
+                                                  : cudf::empty_like(rows),
+                 *input_batches[0].get_memory_space(),
+                 stream,
+                 batch_telemetry())});
+  } else {
+    if (!bits->words || bits->rows != static_cast<std::size_t>(full.num_rows())) {
+      throw std::logic_error("In sirius_physical_hash_join::execute: the matched bits of batch " +
+                             std::to_string(batch_id) + " cover " + std::to_string(bits->rows) +
+                             " rows, the batch has " + std::to_string(full.num_rows()) +
+                             " in operator " + std::to_string(this->get_operator_id()));
+    }
+    if (bits->space != input_batches[0].get_memory_space()) {
+      // See record_matched_rows: the last step reads the bits on the GPU the pair tasks set them
+      // on.
+      throw std::logic_error(
+        "In sirius_physical_hash_join::execute: batch " + std::to_string(batch_id) +
+        " reached its last step on another GPU than its pair tasks in operator " +
+        std::to_string(this->get_operator_id()));
+    }
 
-  // The rows no batch of the other side matched go out through the path the matches take, which
-  // gathers them in batches of at most `_hash_partition_bytes`. The probe side's columns come
-  // first, as in the batches the pair tasks return.
-  auto const own_rows = join::unset_row_indices(
-    *bits->words, full.num_rows(), stream, cudf::get_current_device_resource_ref());
-  cudf::column_view const own = as_gather_map(own_rows);
-  // LEFT, RIGHT and FULL OUTER: the other side's columns of an unmatched row are NULL. They are
-  // gathered from a zero-row table with that side's columns, where every index is out of bounds.
-  // The table comes from a batch of that side, so a LIST column keeps its element type, also in
-  // the batch of a side with no unmatched row. The map has a row per unmatched row whatever
-  // columns the join outputs, so the rows are counted even when it outputs none of this side.
-  std::shared_ptr<const cudf::table> other_schema;
-  std::unique_ptr<cudf::column> other_map;
-  std::optional<cudf::column_view> other;
-  if (pads_unmatched_rows()) {
-    other_schema = side_schema(is_build ? join::join_side::probe : join::join_side::build);
-    other_map    = cudf::make_column_from_scalar(
-      cudf::numeric_scalar<cudf::size_type>(0, true, stream), own.size(), stream);
-    other = other_map->view();
+    // The batch's rows that are due go out through the path the matches take, which gathers them
+    // in batches of at most `_hash_partition_bytes`: the rows some batch of the other side
+    // matched for RIGHT SEMI, the rows none matched for every other join. The probe side's
+    // columns come first, as in the batches the pair tasks return.
+    auto const mr               = cudf::get_current_device_resource_ref();
+    auto const own_rows         = join_type == duckdb::JoinType::RIGHT_SEMI
+                                    ? join::set_row_indices(*bits->words, full.num_rows(), stream, mr)
+                                    : join::unset_row_indices(*bits->words, full.num_rows(), stream, mr);
+    cudf::column_view const own = as_gather_map(own_rows);
+    // LEFT, RIGHT and FULL OUTER: the other side's columns of an unmatched row are NULL. They are
+    // gathered from a zero-row table with that side's columns, where every index is out of
+    // bounds. The table comes from a batch of that side, so a LIST column keeps its element type,
+    // also in the batch of a side with no unmatched row. The map has a row per unmatched row
+    // whatever columns the join outputs, so the rows are counted even when it outputs none of
+    // this side.
+    std::shared_ptr<const cudf::table> other_schema;
+    std::unique_ptr<cudf::column> other_map;
+    std::optional<cudf::column_view> other;
+    if (pads_unmatched_rows()) {
+      other_schema = side_schema(is_build ? join::join_side::probe : join::join_side::build);
+      other_map    = cudf::make_column_from_scalar(
+        cudf::numeric_scalar<cudf::size_type>(0, true, stream), own.size(), stream);
+      other = other_map->view();
+    }
+    // Each side as the table to gather from and the map into it; the probe side is the left one.
+    using gathered = std::pair<cudf::table_view, cudf::column_view const*>;
+    gathered left{full, &own};
+    gathered right{other_schema ? other_schema->view() : cudf::table_view{},
+                   other ? &*other : nullptr};
+    if (is_build) { std::swap(left, right); }
+    output = gather_join_output_from_maps(join_type,
+                                          left.first,
+                                          right.first,
+                                          lhs_output_columns.col_idxs,
+                                          rhs_output_columns.col_idxs,
+                                          left.second,
+                                          right.second,
+                                          *input_batches[0].get_memory_space(),
+                                          stream,
+                                          batch_telemetry(),
+                                          _hash_partition_bytes);
   }
-  // Each side as the table to gather from and the map into it; the probe side is the left one.
-  using gathered = std::pair<cudf::table_view, cudf::column_view const*>;
-  gathered left{full, &own};
-  gathered right{other_schema ? other_schema->view() : cudf::table_view{},
-                 other ? &*other : nullptr};
-  if (is_build) { std::swap(left, right); }
-  auto output = gather_join_output_from_maps(join_type,
-                                             left.first,
-                                             right.first,
-                                             lhs_output_columns.col_idxs,
-                                             rhs_output_columns.col_idxs,
-                                             left.second,
-                                             right.second,
-                                             *input_batches[0].get_memory_space(),
-                                             stream,
-                                             batch_telemetry(),
-                                             _hash_partition_bytes);
-  // Dropped last, so a retry of this task still finds the bits. The pair tasks that made them
-  // have ended: free them without crediting this task.
+  // Dropped last, so a retry of this task still finds the bits and, for a kept build, its table.
+  // The tasks that made them have ended: free them without crediting this task.
   stream.sync();
-  {
+  if (bits->words) {
     auto const release = uncharge_kept_memory(bits->space, stream);
     std::scoped_lock lock(bits->mutex);
     bits->words.reset();
+  }
+  if (kept) {
+    auto& slot = _partition_build_states.at(task.get_partition_idx().value());
+    {
+      auto const release = uncharge_kept_memory(slot.kept_space, stream);
+      slot.hash_table.reset();
+      slot.kept_keys = cudf::table_view{};
+      slot.built_table_cast_columns.clear();
+    }
+    slot.build_table = std::nullopt;
+    slot.kept_space  = nullptr;
+    slot.build_state.store(BUILD_HASH_TABLE_STATE::DESTROYED, std::memory_order_release);
   }
   _matches.finish(task.side, batch_id);
   return output;
@@ -3365,7 +3363,12 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         std::to_string(this->get_operator_id()));
     }
     auto& slot = _partition_build_states[partition];
-    if (kept_build_streaming()) { return execute_kept_build(input_batches, slot, stream); }
+    if (kept_build_streaming()) {
+      // The id the probe batch was issued with, which a batch replacing it for a retry keeps.
+      auto const issued_ids = partitioned->original_batch_ids();
+      return execute_kept_build(
+        input_batches, slot, issued_ids.empty() ? 0 : issued_ids.front(), stream);
+    }
 
     // BUILD_PROBE sees each popped probe once, so count it through this blocking accessor. Dedup
     // handles OOM rescheduling. Take only _probe_bytes_mutex to avoid inverting the batch-lock /
@@ -4010,7 +4013,6 @@ void sirius_physical_hash_join::on_finalize_operator()
         slot.hash_table.reset();
         slot.distinct_hash_table.reset();
         slot.filtered_table.reset();
-        slot.kept_matched.reset();
         slot.correlated_mark.reset();
         slot.built_table_cast_columns.clear();
       }
