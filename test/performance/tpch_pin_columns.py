@@ -4,14 +4,15 @@
 Used by run_tpch_parquet.sh (--pinning-mode per-query/pinned-hot) and imported by
 performance_test.py for both parquet and duckdb sources.
 
-For parquet, the path argument passed to pin_table is a glob whose
-FileSystem::GlobFiles expansion must match the file list in the corresponding
-CREATE VIEW read_parquet([...]) call — otherwise the scan_manager path-equality
-check in src/scan_manager/sirius_scan_manager.cpp will fall through to disk. For
+For parquet, the path argument passed to pin_table is a glob. For a gpu/host pin,
+its FileSystem::GlobFiles expansion must match the file list in the corresponding
+CREATE VIEW read_parquet([...]) call, otherwise the pin does not match in
+src/scan_manager/sirius_scan_manager.cpp; unless another pin matches, the scan takes
+the ordinary path. A parquet-tier pin serves whichever cached chunks the scan reads. For
 duckdb there is no path: the table is resolved from the attached catalog by name
 and the source is selected with format='duckdb'.
 
-Pin tier: defaults to 'gpu'; both 'gpu' and 'host' are supported. Set
+Pin tier: defaults to 'gpu'. Set
 SIRIUS_PIN_TIER=host|parquet to select another tier; host converts the pinned
 table into NUMA-local pinned host memory. Any other tier raises
 NotImplementedException at bind time (src/sirius_extension.cpp).
@@ -24,10 +25,10 @@ import sys
 
 # Columns each TPC-H query reads from each table it references.
 # Must be a SUPERSET of every column the planner pulls (filter, join,
-# projection, group-by, aggregation). A missing column makes
-# create_provider_for throw and silently fall back to parquet_split_provider
-# (see sirius_scan_manager.cpp:138-178 — exception is caught and logged
-# as "not all the columns are pinned for this query").
+# projection, group-by, aggregation). A pinned entry missing a requested
+# column is skipped without a log line; only if no entry serves the scan
+# does it take the ordinary scan path, with no "assigned pinned entry" line
+# in sirius.log.
 QUERY_COLUMNS: dict[int, dict[str, list[str]]] = {
     1: {
         "lineitem": [

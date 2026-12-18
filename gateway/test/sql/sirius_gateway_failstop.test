@@ -15,6 +15,10 @@ SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
 statement ok
 SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
 
+# The monitor only reports here: these sections say what the next statement finds.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 0;
+
 statement ok
 SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_failstop';
 

@@ -3,12 +3,16 @@
 # (#2545).
 add_library(
   sirius_duckdb_free_objects OBJECT
-  EXCLUDE_FROM_ALL logical_type.cpp
+  EXCLUDE_FROM_ALL
+  logical_type.cpp
+  plan_snapshot.cpp
+  ${PROJECT_SOURCE_DIR}/src/expression/aggregate_id.cpp
+  ${PROJECT_SOURCE_DIR}/src/expression/function_id.cpp
   ${PROJECT_SOURCE_DIR}/src/output/parquet_session.cpp
   ${PROJECT_SOURCE_DIR}/src/helper/timestamp_semantics.cpp)
 target_compile_features(sirius_duckdb_free_objects PRIVATE cxx_std_20)
 set_target_properties(sirius_duckdb_free_objects PROPERTIES CXX_SCAN_FOR_MODULES
-                                                            OFF)
+                                                            OFF UNITY_BUILD OFF)
 target_include_directories(sirius_duckdb_free_objects
                            PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(sirius_duckdb_free_objects PRIVATE cudf::cudf rmm::rmm)

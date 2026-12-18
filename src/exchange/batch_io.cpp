@@ -18,6 +18,7 @@
 
 #include "cuda/device_copy_batch.hpp"
 #include "data/data_batch_utils.hpp"
+#include "data/spill_io_stats.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -316,10 +317,10 @@ std::shared_ptr<cucascade::data_batch> incoming_batch::seal(::cuda::stream_ref s
     auto probe          = telemetry::quent_data_batch_probe::create({}, batch_id);
     auto table          = cucascade::memory::host_table_allocation::create(
       std::move(_host_blocks), _header.columns, _header.stream_bytes);
-    return cucascade::data_batch::make(
-      batch_id,
-      std::make_unique<cucascade::host_data_representation>(std::move(table), _space),
-      std::move(probe));
+    auto data = std::make_unique<cucascade::host_data_representation>(std::move(table), _space);
+    // The task that reads this batch counts a read from host, which no downgrade stored.
+    spill::io_stats::get().record_exchange_landing(data->get_size_in_bytes());
+    return cucascade::data_batch::make(batch_id, std::move(data), std::move(probe));
   }
   // Freed later on one of the space's streams; the copies are ordered before the batch's writer
   // event, recorded on @p stream.

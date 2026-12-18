@@ -60,6 +60,18 @@ query IIIII rowsort groups
 SELECT g, count(*), sum(v), min(k), max(k) FROM fact GROUP BY g;
 ----
 
+# The same read with the coordinator off: each worker plans alone and the workers compare their
+# plans. The answer is the same.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query IIIII rowsort groups
+FROM sirius_gateway_run('SELECT g, count(*), sum(v), min(k), max(k) FROM fact GROUP BY g');
+----
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
 # With no group, each worker aggregates its share and worker 0 combines the partial results.
 query III nosort total
 FROM sirius_gateway_run('SELECT count(*), sum(v), max(d) FROM fact');

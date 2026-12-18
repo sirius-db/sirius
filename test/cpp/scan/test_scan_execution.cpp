@@ -1300,7 +1300,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Iceberg residual errors preserve deletion before unsafe evaluation",
                  "[scan][execution_record][iceberg][integration]")
 {
-  auto const deleted_row = GENERATE(-1, 0, 9);  // Empty set, bad row, or an unrelated row.
+  auto const deleted_row = GENERATE(-1, 5, 9);  // Empty set, bad row, or an unrelated row.
   auto const authority   = GENERATE(false, true);
   auto const virtual_row = GENERATE(false, true);
   // Without virtual columns or deletes, preserve the already-enabled reader filter.
@@ -1314,7 +1314,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     for (int i = 0; i < 32; ++i)
       payload += ", i::BIGINT payload" + std::to_string(i);
     auto written = con->Query(
-      "COPY (SELECT i::INTEGER id, CASE WHEN i=0 THEN DATE '10000-01-01' ELSE DATE '2024-01-01' "
+      "COPY (SELECT i::INTEGER id, CASE WHEN i=5 THEN DATE '10000-01-01' ELSE DATE '2024-01-01' "
       "END d" +
       payload + " FROM range(10) t(i)) TO " + directory.file_literal("input.parquet") +
       " (FORMAT PARQUET)");
@@ -1392,9 +1392,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     reader->materialize_metadata_to_table(*splits.front(), *space, stream, false, nullptr);
   REQUIRE(batch.execution);
   batch.execution->authoritative = authority;
-  if (deleted_row == 0 || reader_filtered) {
+  // `id > 0` keeps the bad row, so only deleting it spares the cast. A row that filter excluded
+  // would not raise: a scan's filter skips the rows its other filters exclude.
+  if (deleted_row == 5) {
     auto output = reader->post_filter_and_project(std::move(batch), *space, stream);
-    CHECK(output->num_rows() == 9);
+    CHECK(output->num_rows() == 8);
   } else {
     REQUIRE_THROWS_MATCHES(reader->post_filter_and_project(std::move(batch), *space, stream),
                            sirius::invalid_input_exception,

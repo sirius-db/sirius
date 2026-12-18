@@ -747,7 +747,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto plan = generate_sirius_plan(*con, aggregate_key_query, keep_shape);
     INFO(tree_to_string(plan.get()));
 
-    // Disabled statistics prevent selection of the separate perfect-hash aggregate path.
     REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY) != nullptr);
 
     auto endpoints = collect(plan.get(), SiriusPhysicalOperatorType::DYNAMIC_FILTER);
@@ -3682,7 +3681,8 @@ duckdb::unique_ptr<sirius_physical_operator> make_projection_leaf(
 // An INNER hash join on column 0 of both sides with a 4-column INTEGER output.
 duckdb::unique_ptr<sirius_physical_operator> make_wrap_hash_join(
   duckdb::unique_ptr<sirius_physical_operator> left,
-  duckdb::unique_ptr<sirius_physical_operator> right)
+  duckdb::unique_ptr<sirius_physical_operator> right,
+  duckdb::JoinType join_type = duckdb::JoinType::INNER)
 {
   duckdb::LogicalDummyScan stub(duckdb::TableIndex(0));
   stub.types = {duckdb::LogicalType::INTEGER,
@@ -3699,7 +3699,7 @@ duckdb::unique_ptr<sirius_physical_operator> make_wrap_hash_join(
     std::move(left),
     std::move(right),
     std::move(conditions),
-    duckdb::JoinType::INNER,
+    join_type,
     /*left_projection_map=*/duckdb::vector<std::size_t>{},
     /*right_projection_map=*/duckdb::vector<std::size_t>{},
     /*delim_types=*/duckdb::vector<sirius::logical_type>{},
@@ -3784,6 +3784,52 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
     require_wrap_sidecars(plan->children[0].get(), {});
     require_wrap_sidecars(plan->children[1].get(), {});
+  }
+}
+
+// A join that records matches (LEFT, ANTI, RIGHT, FULL OUTER, and a RIGHT ANTI that keeps no build)
+// takes both sides of a partition in batches. Every other join still gets the side its rows are
+// decided against as one batch.
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - hash-join wrap folds a side only for a join that records no "
+                 "matches",
+                 "[plan_tree_shape]")
+{
+  struct expectation {
+    duckdb::JoinType join_type;
+    bool kept_build;
+    bool fold_build;
+    bool fold_probe;
+  };
+  for (auto const& e : {expectation{duckdb::JoinType::INNER, false, false, false},
+                        expectation{duckdb::JoinType::LEFT, false, false, false},
+                        expectation{duckdb::JoinType::ANTI, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT, false, false, false},
+                        expectation{duckdb::JoinType::OUTER, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT_ANTI, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT_ANTI, true, true, false},
+                        expectation{duckdb::JoinType::SEMI, false, true, false},
+                        expectation{duckdb::JoinType::SINGLE, false, true, false},
+                        expectation{duckdb::JoinType::RIGHT_SEMI, false, false, true},
+                        expectation{duckdb::JoinType::RIGHT_SEMI, true, true, false}}) {
+    DYNAMIC_SECTION(duckdb::JoinTypeToString(e.join_type)
+                    << (e.kept_build ? " that keeps its build" : ""))
+    {
+      sirius::planner::sirius_physical_plan_generator gen(*con->context);
+      auto plan =
+        make_wrap_hash_join(make_projection_leaf(2), make_projection_leaf(2), e.join_type);
+      plan->Cast<sirius::op::sirius_physical_hash_join>().set_kept_build_streaming(e.kept_build);
+
+      gen.insert_gpu_pipeline_operators(plan);
+
+      REQUIRE(plan->type == SiriusPhysicalOperatorType::HASH_JOIN);
+      require_wrap_sidecars(plan->children[0].get(), {});
+      require_wrap_sidecars(plan->children[1].get(), {});
+      CHECK(plan->children[0]->Cast<sirius::op::sirius_physical_concat>().concat_all() ==
+            e.fold_probe);
+      CHECK(plan->children[1]->Cast<sirius::op::sirius_physical_concat>().concat_all() ==
+            e.fold_build);
+    }
   }
 }
 
@@ -4222,25 +4268,31 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
   REQUIRE(window_op != nullptr);
   auto& window = window_op->Cast<sirius::op::sirius_physical_window>();
-  CHECK(window.input_exchange() == sirius::op::window_exchange::sorted);
+  CHECK(window.input_exchange() == sirius::op::window_exchange::sorted_full_key);
   REQUIRE(window.partition_columns().size() == 1);
   auto const partition_slot = static_cast<duckdb::idx_t>(window.partition_columns()[0]);
   REQUIRE(window.order().columns.size() == 1);
   auto const order_slot = static_cast<duckdb::idx_t>(window.order().columns[0]);
 
   REQUIRE(window.children.size() == 1);
-  auto* merge = window.children[0].get();
-  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
-  // MERGE_SORT ends the merge pipeline, so WINDOW sources its own and streams merged ranges.
-  CHECK(merge->is_sink());
+  auto* slicer = window.children[0].get();
+  REQUIRE(slicer->type == SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE);
+  CHECK(slicer->is_sink());
   CHECK_FALSE(window.is_sink());
-  CHECK(window.input_barrier_for(*merge) == sirius::op::MemoryBarrierType::PIPELINE);
+  CHECK(window.input_barrier_for(*slicer) == sirius::op::MemoryBarrierType::FULL);
+  REQUIRE(slicer->children.size() == 1);
+  auto* index_op = slicer->children[0].get();
+  REQUIRE(index_op->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  CHECK(index_op->is_sink());
+  CHECK(slicer->input_barrier_for(*index_op) == sirius::op::MemoryBarrierType::FULL);
+  auto* merge = index_op->children[0].get();
+  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+  CHECK_FALSE(merge->is_sink());
   auto* partition = merge->children[0].get();
   REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
   auto& sample = partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
-  CHECK(sample.boundary_key_count() == 1);
-  // A partition must stay whole in one range.
-  CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
+  CHECK(sample.boundary_key_count() == 2);
+  CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::yes);
   REQUIRE(sample.children[0]->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
   auto& local_sort = sample.children[0]->children[0]->Cast<sirius::op::sirius_physical_order>();
   REQUIRE(local_sort.orders.size() == 2);
@@ -4277,18 +4329,25 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     return partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
   };
 
-  // The outer ORDER BY may split rows equal on its full key and cuts on every key.
+  // The outer ORDER BY ends its own merge pipeline without WINDOW_INDEX.
   auto* outer_merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_SORT);
-  auto& outer       = sample_of(outer_merge);
+  REQUIRE(outer_merge != nullptr);
+  CHECK(outer_merge->is_sink());
+  auto& outer = sample_of(outer_merge);
   CHECK(outer.split_equal_keys() == sirius::op::split_equal_keys::yes);
   CHECK(outer.boundary_key_count() == outer.orders.size());
 
-  // The sort under the window keeps each partition whole and cuts on the partition key.
+  // The sort under the window feeds WINDOW_GHOST_SLICE above the fused MERGE_SORT -> WINDOW_INDEX
+  // pipeline and cuts on the full window key.
   auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
   REQUIRE(window_op != nullptr);
   REQUIRE(window_op->children.size() == 1);
-  auto& inner = sample_of(window_op->children[0].get());
+  REQUIRE(window_op->children[0]->type == SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE);
+  REQUIRE(window_op->children[0]->children[0]->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  auto* inner_merge = window_op->children[0]->children[0]->children[0].get();
+  CHECK_FALSE(inner_merge->is_sink());
+  auto& inner = sample_of(inner_merge);
   CHECK(&inner != &outer);
-  CHECK(inner.split_equal_keys() == sirius::op::split_equal_keys::no);
-  CHECK(inner.boundary_key_count() == 1);
+  CHECK(inner.split_equal_keys() == sirius::op::split_equal_keys::yes);
+  CHECK(inner.boundary_key_count() == 2);
 }

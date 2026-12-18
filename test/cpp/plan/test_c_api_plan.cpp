@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "c_api/engine_type.hpp"
 #include "c_api/plan_internal.hpp"
 
 #include <catch2/catch_message.hpp>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -424,6 +426,14 @@ TEST_CASE("C expressions enforce types and exact input scopes", "[public_plan]")
   CHECK(sirius_expression_column(first.get(), 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
+TEST_CASE("Plan types map to engine types without a Boolean fallback", "[public_plan]")
+{
+  using sirius::c_api::engine_type;
+  CHECK(engine_type(SIRIUS_TYPE_BOOLEAN).id() == sirius::type_id::BOOLEAN);
+  CHECK(engine_type(SIRIUS_TYPE_INT64).id() == sirius::type_id::BIGINT);
+  CHECK_THROWS_AS(engine_type(0), sirius::not_implemented_exception);
+}
+
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")
 {
   const std::array<std::string, 10> invalid_names{"",
@@ -567,6 +577,7 @@ TEST_CASE("C construction bounds depth and describes shared expressions linearly
   for (size_t i = 1; i < 256; ++i) {
     predicate = compare(predicate.get(), predicate.get());
   }
+  CHECK(predicate->expanded_nodes == std::numeric_limits<size_t>::max());
   auto result = plan(filter(source.get(), predicate.get()).get());
   CHECK(std::string(sirius_plan_describe(result.get())).size() < 20000);
   sirius_expression* overflow = nullptr;

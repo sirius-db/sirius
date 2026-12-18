@@ -17,6 +17,7 @@
 #include "op/plan_snapshot.hpp"
 
 #include "op/plan_walk.hpp"
+#include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_replicate.hpp"
 
@@ -69,6 +70,12 @@ plan_snapshot::node plan_snapshot::capture_node(sirius_physical_operator const& 
   if (auto const* replicate = dynamic_cast<sirius_physical_replicate const*>(&op)) {
     auto const& limits = replicate->output_limits();
     params             = replicate_params{limits.max_rows, limits.max_bytes};
+  }
+  if (auto const* join = dynamic_cast<sirius_physical_dense_count_join const*>(&op)) {
+    params = dense_count_join_params{join->preserved_key_idx(),
+                                     join->counted_key_idx(),
+                                     join->counted_value_idx(),
+                                     join->max_bins_bytes()};
   }
   return node{op.type,
               op.get_name(),
