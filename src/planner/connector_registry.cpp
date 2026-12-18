@@ -57,6 +57,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <typeinfo>
@@ -825,6 +826,28 @@ bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::Client
     if (verified_callbacks(reference).matches_info(&candidate, 0)) return true;
   }
   return false;
+}
+
+duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance& db,
+                                                           std::string const& sql)
+{
+  // Built once, from the first host that asks: every host in a process shares one Parquet
+  // reader. Never destroyed, so no exit-time destructor order applies to it.
+  static duckdb::DuckDB* const reader = [&]() -> duckdb::DuckDB* {
+    auto init = host_parquet_descriptor(db);
+    if (!init) return nullptr;
+    duckdb::DBConfig config;
+    config.options.load_extensions = false;
+    config.options.maximum_threads = 1;
+    auto* instance                 = new duckdb::DuckDB(nullptr, &config);
+    instance->LoadStaticExtension(init);
+    return instance;
+  }();
+  if (reader == nullptr) return nullptr;
+  duckdb::Connection connection(*reader);
+  auto result = connection.Query(sql);
+  if (result->HasError()) return nullptr;
+  return result;
 }
 
 template <class Function>

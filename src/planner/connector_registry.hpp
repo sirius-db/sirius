@@ -25,11 +25,13 @@
 
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace duckdb {
 class DatabaseInstance;
 class LogicalGet;
+class QueryResult;
 class PhysicalTableScan;
 }  // namespace duckdb
 namespace sirius {
@@ -193,5 +195,11 @@ void widen_scan_for_equality_keys(op::scan::parquet_ingestible_table_info& info,
 /// Verify the nested multi-file wrapper against this host's Parquet implementation.
 /// Does not verify the outer provider's function_info or binding identity.
 bool verified_parquet_interface(duckdb::FunctionData const*, duckdb::ClientContext&);
+
+/// Runs @p sql in a private DuckDB that holds only the host's Parquet reader: no Sirius, no user
+/// catalog, one thread. It is created on first use and shared by the process. Nullptr when the
+/// host has no Parquet reader or the query fails.
+duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance&,
+                                                           std::string const& sql);
 
 }  // namespace sirius::planner

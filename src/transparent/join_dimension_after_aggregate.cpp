@@ -407,7 +407,8 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
 
 /// Whether a group above the late join draws from one lookup key: one of its lookup columns is
 /// the key, or is proven to hold no value twice in the lookup table (a pinned column found
-/// distinct, or a PRIMARY KEY), so its value picks out one row.
+/// distinct, a PRIMARY KEY, or a column of a small Parquet table read now), so its value picks
+/// out one row.
 bool one_key_per_group(duckdb::ClientContext& context, late_join const& match)
 {
   auto& scan          = (*match.lookup)->children[1]->Cast<duckdb::LogicalGet>();
@@ -420,6 +421,16 @@ bool one_key_per_group(duckdb::ClientContext& context, late_join const& match)
   try {
     for (auto const position : planner::proven_unique_scan_outputs(context, scan)) {
       if (position < scanned.size() && is_group(scanned[position])) { return true; }
+    }
+    std::vector<duckdb::idx_t> grouped;
+    for (std::size_t position = 0; position < scanned.size(); ++position) {
+      if (is_group(scanned[position])) { grouped.push_back(position); }
+    }
+    if (!planner::read_unique_scan_outputs(context, scan, grouped, max_read_lookup_rows).empty()) {
+      SIRIUS_LOG_INFO(
+        "Proved a grouped lookup column distinct by reading the lookup table (at most {} rows)",
+        max_read_lookup_rows);
+      return true;
     }
   } catch (...) {
     // A scan whose facts cannot be read proves nothing.
@@ -449,11 +460,13 @@ std::optional<late_join> find_late_join(duckdb::ClientContext& context,
                            path,
                            child);
   if (!match) { return std::nullopt; }
-  auto merged = merging_aggregates(context,
-                                   aggregate,
-                                   one_key_per_group(context, *match)
-                                     ? planner::sum_grouping::SINGLE_KEY_PER_GROUP
-                                     : planner::sum_grouping::MULTIPLE_KEYS_PER_GROUP);
+  // The proofs of one key per group can read the lookup table, so they run only for an aggregate
+  // that needs them: one with a floating-point sum.
+  auto merged =
+    merging_aggregates(context, aggregate, planner::sum_grouping::MULTIPLE_KEYS_PER_GROUP);
+  if (!merged && one_key_per_group(context, *match)) {
+    merged = merging_aggregates(context, aggregate, planner::sum_grouping::SINGLE_KEY_PER_GROUP);
+  }
   if (!merged) { return std::nullopt; }
   match->merged = std::move(*merged);
   return match;

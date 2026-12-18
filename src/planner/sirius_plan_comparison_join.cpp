@@ -18,8 +18,11 @@
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/execution/operator/join/physical_nested_loop_join.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -48,6 +51,7 @@
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_table_scan.hpp"
+#include "planner/connector_registry.hpp"
 #include "planner/dynamic_filter/build_filter_evidence.hpp"
 #include "planner/dynamic_filter/build_key_domain.hpp"
 #include "planner/dynamic_filter/dynamic_filter_key_admission.hpp"
@@ -449,6 +453,85 @@ std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& conte
     if (key.size() == 1) { outputs.push_back(*key.begin()); }
   }
   return outputs;
+}
+
+/// The single value of the one-row result @p result, column @p column; NULL when there is none.
+static duckdb::Value single_row_value(duckdb::unique_ptr<duckdb::QueryResult> const& result,
+                                      duckdb::idx_t column)
+{
+  if (!result) { return {}; }
+  auto const chunk = result->FetchRaw();
+  if (!chunk || chunk->size() != 1 || column >= chunk->ColumnCount()) { return {}; }
+  return chunk->GetValue(column, 0);
+}
+
+/// The most files of a table read_unique_scan_outputs() reads.
+static constexpr std::size_t max_read_files = 64;
+
+std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& context,
+                                                    duckdb::LogicalGet& get,
+                                                    std::vector<duckdb::idx_t> const& outputs,
+                                                    duckdb::idx_t max_rows)
+{
+  if (outputs.empty() || !returns_raw_parquet_columns(get)) { return {}; }
+  auto const files = resolve_parquet_scan_file_paths(
+    get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
+  // A small table has few files; each one is opened to count its rows.
+  if (files.empty() || files.size() > max_read_files) { return {}; }
+  // One read_parquet per file: a list of files needs list_value, which a host that loads
+  // core_functions as an extension does not give the private reader.
+  std::string source = "(";
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    source += (i == 0 ? "FROM read_parquet(" : " UNION ALL FROM read_parquet(") +
+              duckdb::KeywordHelper::WriteQuotedAndEscaped(files[i], '\'') +
+              ", hive_partitioning = false)";
+  }
+  source += ")";
+  auto& db = duckdb::DatabaseInstance::GetDatabase(context);
+
+  // The footers count the rows; no column is read unless the table is small enough.
+  auto const rows = single_row_value(query_host_parquet(db, "SELECT count(*) FROM " + source), 0);
+  if (rows.IsNull() || rows.GetValue<std::int64_t>() < 0 ||
+      static_cast<duckdb::idx_t>(rows.GetValue<std::int64_t>()) > max_rows) {
+    return {};
+  }
+
+  // A Hive partition column takes its value from the directory name, not from the files.
+  std::unordered_set<duckdb::idx_t> hive_partition_columns;
+  if (auto const* multi_file =
+        dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get())) {
+    for (auto const& partition : multi_file->reader_bind.hive_partitioning_indexes) {
+      hive_partition_columns.insert(partition.index);
+    }
+  }
+  auto const source_names = scan_source_names(get);
+  auto const& column_ids  = get.GetColumnIds();
+  auto const& proj_ids    = get.projection_ids;
+  std::vector<duckdb::idx_t> candidates;
+  std::string checks;
+  for (auto const output : outputs) {
+    auto const column_idx = proj_ids.empty() ? output : proj_ids[output];
+    if (column_idx >= column_ids.size()) { continue; }
+    auto const primary = column_ids[column_idx].GetPrimaryIndex();
+    // Virtual columns have no file column; a collated column groups values the files hold apart.
+    if (primary >= source_names.size() || primary >= get.returned_types.size() ||
+        hive_partition_columns.contains(primary) ||
+        !duckdb::StringType::GetCollation(get.returned_types[primary]).empty()) {
+      continue;
+    }
+    auto const column = duckdb::KeywordHelper::WriteQuotedAndEscaped(source_names[primary], '"');
+    checks += ", count(DISTINCT " + column + ") = count(*) AND count(" + column + ") = count(*)";
+    candidates.push_back(output);
+  }
+  if (candidates.empty()) { return {}; }
+  auto const result = query_host_parquet(db, "SELECT true" + checks + " FROM " + source);
+  std::vector<duckdb::idx_t> unique;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    if (single_row_value(result, i + 1) == duckdb::Value::BOOLEAN(true)) {
+      unique.push_back(candidates[i]);
+    }
+  }
+  return unique;
 }
 
 /// Narrows @p low to @p high to the values @p condition keeps, when it is comparisons of the

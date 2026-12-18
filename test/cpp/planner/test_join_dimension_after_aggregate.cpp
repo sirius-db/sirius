@@ -305,7 +305,14 @@ TEST_CASE_METHOD(late_join_fixture,
   {
     expect_moved(1, tpch_q9("lineitem_double", "partsupp_double", "nation_keyed"), 5 * 2);
   }
-  SECTION("TPC-H Q9, names not proven unique")
+  SECTION("TPC-H Q9, Parquet names read distinct")
+  {
+    parquet_table("nation_distinct",
+                  "SELECT i::BIGINT AS n_nationkey, 'N' || i AS n_name, (i % 2)::BIGINT AS "
+                  "n_regionkey FROM range(5) t(i)");
+    expect_moved(1, tpch_q9("lineitem_double", "partsupp_double", "nation_distinct"), 5 * 2);
+  }
+  SECTION("TPC-H Q9, a name read twice")
   {
     expect_moved(0, tpch_q9("lineitem_double", "partsupp_double"), names_and_years);
   }
@@ -343,6 +350,55 @@ TEST_CASE_METHOD(late_join_fixture,
                "SELECT label, sum(v) FROM facts JOIN labels_keyed ON k = id GROUP BY label ORDER "
                "BY label",
                2);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
+                 "a floating-point SUM moves when reading the lookup table proves its label "
+                 "distinct",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  parquet_table("facts",
+                "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::BIGINT AS k, CASE WHEN i % 2 = 0 "
+                "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
+  auto const by_label = [](std::string const& labels) {
+    return "SELECT label, sum(v) FROM facts JOIN " + labels +
+           " ON k = id GROUP BY label ORDER BY label";
+  };
+  SECTION("each label once in a Parquet file")
+  {
+    parquet_table("labels_once",
+                  "SELECT * FROM (VALUES (1::BIGINT, 'one'), (3, 'three')) t(id, label)");
+    expect_moved(1, by_label("labels_once"), 2);
+  }
+  SECTION("one label for two keys")
+  {
+    parquet_table("labels_shared",
+                  "SELECT * FROM (VALUES (1::BIGINT, 'same'), (3, 'same')) t(id, label)");
+    expect_moved(0, by_label("labels_shared"), 1);
+  }
+  SECTION("NULL labels, which group together")
+  {
+    parquet_table("labels_null",
+                  "SELECT * FROM (VALUES (1::BIGINT, NULL::VARCHAR), (3, NULL)) t(id, label)");
+    expect_moved(0, by_label("labels_null"), 1);
+  }
+  SECTION("distinct labels in a table over the read limit")
+  {
+    // More facts than labels, over every key, so the labels stay the unfiltered build side.
+    auto const labels = std::to_string(sirius::transparent::max_read_lookup_rows + 1);
+    parquet_table("labels_large",
+                  "SELECT i::BIGINT AS id, 'L' || i AS label FROM range(" + labels + ") t(i)");
+    parquet_table("facts_large",
+                  "SELECT (i % " + labels + ")::BIGINT AS k, (i % 7)::DOUBLE AS v FROM range(2 * " +
+                    labels + ") t(i)");
+    auto const totals = [](std::string const& sum) {
+      return "SELECT count(*), sum(s) FROM (SELECT label, " + sum +
+             " AS s FROM facts_large JOIN labels_large ON k = id GROUP BY label)";
+    };
+    expect_moved(0, totals("sum(v)"), 1);
+    // Only the floating-point sum needs the read: an integer sum moves.
+    expect_moved(1, totals("sum(k)"), 1);
+  }
 }
 
 TEST_CASE_METHOD(late_join_fixture,
