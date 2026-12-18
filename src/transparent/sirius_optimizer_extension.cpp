@@ -30,6 +30,7 @@
 #include "transparent/connection_provenance.hpp"
 #include "transparent/narrow_outer_join_counts.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
+#include "transparent/push_narrowing_expressions.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
@@ -529,7 +530,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     std::size_t pushed_aggregates = 0;
     using plan_ptr                = duckdb::unique_ptr<duckdb::LogicalOperator>;
     using step                    = optimizer_pass_step<plan_ptr>;
-    std::array<step, 6> const steps{{
+    std::array<step, 7> const steps{{
       {"delim aggregate reuse",
        plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),
        nullptr,
@@ -572,6 +573,14 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
        nullptr,
        [&](plan_ptr& p) -> std::size_t {
          narrow_outer_join_counts(*p, input.optimizer.binder);
+         return 0;
+       }},
+      {"narrowing expression pushdown",
+       plan_optimization_enabled(context,
+                                 &sirius::operator_params::enable_narrowing_expression_pushdown),
+       nullptr,
+       [&](plan_ptr& p) -> std::size_t {
+         push_narrowing_expressions(*p, input.optimizer.binder);
          return 0;
        }},
       // Keep sharing after pushdown. A region that pushdown rewrote now has an aggregate leaf,

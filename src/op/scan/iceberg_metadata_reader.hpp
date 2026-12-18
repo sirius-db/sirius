@@ -281,6 +281,8 @@ struct IcebergDeleteData {
   /// @ref iceberg_delete_discovery::exact_data_files, for matching the keys above to scanned
   /// files.
   std::unordered_set<std::string> exact_data_files;
+  /// Data files whose positions the load had to sort because they did not already ascend.
+  std::size_t position_sets_sorted = 0;
 
   /// One per GPU the query can be admitted to, none when no group applies to a data file. Each
   /// is released with its device current. Mutable: admission releases the ones it leaves out
@@ -337,6 +339,29 @@ struct equality_build_resources {
   /// entries through it; null stages such a copy on the host, which then needs a space as well.
   cucascade::memory::memory_space const* space = nullptr;
 };
+
+/// Positions decoded for one data file from one row group.
+struct position_delete_run {
+  uint64_t row_group;
+  std::string data_file;
+  std::vector<int64_t> positions;
+};
+
+/// Accumulates one run per (row_group, data_file) on a single worker.
+class position_delete_run_builder {
+ public:
+  std::vector<int64_t>& positions_of(uint64_t row_group, std::string data_file);
+
+  std::vector<position_delete_run> runs;
+
+ private:
+  std::unordered_map<std::string, std::size_t> current_;
+};
+
+/// Appends @p runs into @p positions_by_data_file in row-group order.
+void append_position_delete_runs(
+  std::vector<position_delete_run> runs,
+  std::unordered_map<std::string, std::vector<int64_t>>& positions_by_data_file);
 
 /**
  * @brief Load immutable legacy delete payloads from this scan's supplied discovery.

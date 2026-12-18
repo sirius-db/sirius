@@ -63,6 +63,8 @@
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -123,11 +125,11 @@ static bool returns_raw_parquet_columns(duckdb::LogicalGet const& get)
 
 /// Alternative unique keys of an operator's output: each set of output column indices is a key on
 /// its own, so a join whose equality keys include any one of them has unique keys on that side.
-using unique_keys = std::vector<std::unordered_set<duckdb::idx_t>>;
+using unique_keys = std::vector<std::unordered_set<std::size_t>>;
 
 /// Whether @p columns include every column of at least one of @p keys.
 static bool includes_unique_key(unique_keys const& keys,
-                                std::unordered_set<duckdb::idx_t> const& columns)
+                                std::unordered_set<std::size_t> const& columns)
 {
   return std::any_of(keys.begin(), keys.end(), [&](auto const& key) {
     return !key.empty() &&
@@ -142,7 +144,7 @@ static unique_keys remap_unique_keys(unique_keys const& child_keys, MapColumn&& 
 {
   unique_keys mapped;
   for (auto const& key : child_keys) {
-    std::unordered_set<duckdb::idx_t> mapped_key;
+    std::unordered_set<std::size_t> mapped_key;
     for (auto const col : key) {
       auto const out = map_column(col);
       if (!out) { break; }
@@ -156,10 +158,10 @@ static unique_keys remap_unique_keys(unique_keys const& child_keys, MapColumn&& 
 /// Output position of the first output column produced from child column @p child_col through
 /// @p projection_map (output[i] = child[projection_map[i]]), or nullopt.
 template <typename ProjectionMap>
-static std::optional<duckdb::idx_t> through_projection_map(ProjectionMap const& projection_map,
-                                                           duckdb::idx_t child_col)
+static std::optional<std::size_t> through_projection_map(ProjectionMap const& projection_map,
+                                                         std::size_t child_col)
 {
-  for (duckdb::idx_t i = 0; i < projection_map.size(); i++) {
+  for (std::size_t i = 0; i < projection_map.size(); i++) {
     if (projection_map[i] == child_col) { return i; }
   }
   return std::nullopt;
@@ -200,7 +202,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
 
   // A Hive partition column takes its value from the directory name, even when the files also hold
   // a column of that name, so what the pin proved about the file column says nothing about it.
-  std::unordered_set<duckdb::idx_t> hive_partition_columns;
+  std::unordered_set<std::uint64_t> hive_partition_columns;
   if (auto const* multi_file =
         dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get())) {
     for (auto const& partition : multi_file->reader_bind.hive_partitioning_indexes) {
@@ -212,7 +214,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const& proj_ids    = get.projection_ids;
   auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
   unique_keys keys;
-  for (duckdb::idx_t output_idx = 0; output_idx < output_count; ++output_idx) {
+  for (std::size_t output_idx = 0; output_idx < output_count; ++output_idx) {
     auto const column_idx           = proj_ids.empty() ? output_idx : proj_ids[output_idx];
     auto const primary_column_index = column_ids[column_idx].GetPrimaryIndex();
     // Virtual columns (row ids and the like) have no pinned counterpart.
@@ -243,13 +245,13 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       const auto& proj_ids    = get.projection_ids;
 
       // Build map: table column logical index → LogicalGet output position.
-      std::unordered_map<duckdb::idx_t, duckdb::idx_t> col_to_output;
+      std::unordered_map<std::uint64_t, std::size_t> col_to_output;
       if (proj_ids.empty()) {
-        for (duckdb::idx_t i = 0; i < column_ids.size(); i++) {
+        for (std::size_t i = 0; i < column_ids.size(); i++) {
           col_to_output[column_ids[i].GetPrimaryIndex()] = i;
         }
       } else {
-        for (duckdb::idx_t i = 0; i < proj_ids.size(); i++) {
+        for (std::size_t i = 0; i < proj_ids.size(); i++) {
           col_to_output[column_ids[proj_ids[i]].GetPrimaryIndex()] = i;
         }
       }
@@ -257,14 +259,14 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       // Find the smallest PRIMARY KEY constraint whose columns are all present in the output.
       // Only PK is used (not plain UNIQUE) because PK guarantees NOT NULL — a nullable UNIQUE
       // column can contain duplicate NULLs which would violate distinct_hash_join's contract.
-      std::unordered_set<duckdb::idx_t> best;
+      std::unordered_set<std::size_t> best;
       for (const auto& constraint : constraints) {
         if (constraint->type != duckdb::ConstraintType::UNIQUE) { continue; }
         auto& unique = constraint->Cast<duckdb::UniqueConstraint>();
         if (!unique.IsPrimaryKey()) { continue; }
         auto logical_indexes = unique.GetLogicalIndexes(table->GetColumns());
 
-        std::unordered_set<duckdb::idx_t> candidate;
+        std::unordered_set<std::size_t> candidate;
         bool all_present = true;
         for (const auto& idx : logical_indexes) {
           auto it = col_to_output.find(idx.index);
@@ -286,8 +288,8 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       auto& aggr = op.Cast<duckdb::LogicalAggregate>();
       // Only single grouping set — no CUBE/ROLLUP/GROUPING SETS.
       if (aggr.grouping_sets.size() > 1 || aggr.groups.empty()) { return {}; }
-      std::unordered_set<duckdb::idx_t> unique_set;
-      for (duckdb::idx_t i = 0; i < aggr.groups.size(); i++) {
+      std::unordered_set<std::size_t> unique_set;
+      for (std::size_t i = 0; i < aggr.groups.size(); i++) {
         unique_set.insert(i);
       }
       return {std::move(unique_set)};
@@ -306,7 +308,7 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       if (child_unique.empty()) { return {}; }
       auto& filter = op.Cast<duckdb::LogicalFilter>();
       if (!filter.HasProjectionMap()) { return child_unique; }
-      return remap_unique_keys(child_unique, [&](duckdb::idx_t col) {
+      return remap_unique_keys(child_unique, [&](std::size_t col) {
         return through_projection_map(filter.projection_map, col);
       });
     }
@@ -317,7 +319,7 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       if (child_unique.empty()) { return {}; }
       auto& order = op.Cast<duckdb::LogicalOrder>();
       if (!order.HasProjectionMap()) { return child_unique; }
-      return remap_unique_keys(child_unique, [&](duckdb::idx_t col) {
+      return remap_unique_keys(child_unique, [&](std::size_t col) {
         return through_projection_map(order.projection_map, col);
       });
     }
@@ -329,17 +331,16 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
 
       auto& proj = op.Cast<duckdb::LogicalProjection>();
       // Only direct BoundReferenceExpression pass-throughs are safe.
-      return remap_unique_keys(
-        child_unique, [&](duckdb::idx_t col) -> std::optional<duckdb::idx_t> {
-          for (duckdb::idx_t i = 0; i < proj.expressions.size(); i++) {
-            auto& expr = proj.expressions[i];
-            if (expr->GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF &&
-                expr->Cast<duckdb::BoundReferenceExpression>().Index() == col) {
-              return i;
-            }
+      return remap_unique_keys(child_unique, [&](std::size_t col) -> std::optional<std::size_t> {
+        for (std::size_t i = 0; i < proj.expressions.size(); i++) {
+          auto& expr = proj.expressions[i];
+          if (expr->GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF &&
+              expr->Cast<duckdb::BoundReferenceExpression>().Index() == col) {
+            return i;
           }
-          return std::nullopt;
-        });
+        }
+        return std::nullopt;
+      });
     }
 
     case duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
@@ -351,7 +352,7 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       if (left_unique.empty() && right_unique.empty()) { return {}; }
 
       // Collect equality key columns on each side (only direct column refs).
-      std::unordered_set<duckdb::idx_t> left_eq_keys, right_eq_keys;
+      std::unordered_set<std::size_t> left_eq_keys, right_eq_keys;
       for (const auto& c : join.conditions) {
         if (!c.IsComparison() || c.GetComparisonType() != duckdb::ExpressionType::COMPARE_EQUAL) {
           continue;
@@ -394,14 +395,13 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       // Remap child unique keys through a projection map to output positions.
       auto remap = [](unique_keys const& child_unique,
                       const duckdb::vector<duckdb::ProjectionIndex>& proj_map,
-                      duckdb::idx_t offset) {
-        return remap_unique_keys(child_unique,
-                                 [&](duckdb::idx_t col) -> std::optional<duckdb::idx_t> {
-                                   if (proj_map.empty()) { return offset + col; }
-                                   auto const out = through_projection_map(proj_map, col);
-                                   if (!out) { return std::nullopt; }
-                                   return offset + *out;
-                                 });
+                      std::size_t offset) {
+        return remap_unique_keys(child_unique, [&](std::size_t col) -> std::optional<std::size_t> {
+          if (proj_map.empty()) { return offset + col; }
+          auto const out = through_projection_map(proj_map, col);
+          if (!out) { return std::nullopt; }
+          return offset + *out;
+        });
       };
 
       bool only_left =
@@ -409,15 +409,15 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       bool only_right = join.join_type == duckdb::JoinType::RIGHT_SEMI ||
                         join.join_type == duckdb::JoinType::RIGHT_ANTI;
 
-      duckdb::idx_t left_output_count = join.left_projection_map.empty()
-                                          ? op.children[0]->types.size()
-                                          : join.left_projection_map.size();
+      std::size_t left_output_count = join.left_projection_map.empty()
+                                        ? op.children[0]->types.size()
+                                        : join.left_projection_map.size();
 
       unique_keys keys;
       if (left_preserved && !only_right) { keys = remap(left_unique, join.left_projection_map, 0); }
       if (right_preserved && !only_left) {
-        duckdb::idx_t right_offset = only_right ? 0 : left_output_count;
-        auto mapped                = remap(right_unique, join.right_projection_map, right_offset);
+        std::size_t right_offset = only_right ? 0 : left_output_count;
+        auto mapped              = remap(right_unique, join.right_projection_map, right_offset);
         keys.insert(keys.end(),
                     std::make_move_iterator(mapped.begin()),
                     std::make_move_iterator(mapped.end()));
@@ -441,10 +441,10 @@ static duckdb::shared_ptr<duckdb::SiriusContext> pin_facts_of(duckdb::ClientCont
   return sirius_context;
 }
 
-std::vector<duckdb::idx_t> proven_unique_scan_outputs(duckdb::ClientContext& context,
-                                                      duckdb::LogicalGet& get)
+std::vector<std::size_t> proven_unique_scan_outputs(duckdb::ClientContext& context,
+                                                    duckdb::LogicalGet& get)
 {
-  std::vector<duckdb::idx_t> outputs;
+  std::vector<std::size_t> outputs;
   for (auto const& key : prove_unique_columns(pin_facts_of(context).get(), get)) {
     if (key.size() == 1) { outputs.push_back(*key.begin()); }
   }
@@ -860,9 +860,9 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
     std::optional<std::size_t> build_side_unique_column;
     for (auto const& condition : conditions) {
       if (!condition.right->is_reference()) { continue; }
-      auto const col = static_cast<duckdb::idx_t>(condition.right->as_reference().column_index);
+      auto const col = static_cast<std::size_t>(condition.right->as_reference().column_index);
       if (includes_unique_key(build_side_unique_keys, {col})) {
-        build_side_unique_column = static_cast<std::size_t>(col);
+        build_side_unique_column = col;
         break;
       }
     }
@@ -1142,7 +1142,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
     if (all_compare_equal) {
       // Extract build-side (right) column indices from equality conditions.
       // Only accept direct BoundReferenceExpression (skip if any has a cast).
-      std::unordered_set<duckdb::idx_t> build_key_cols;
+      std::unordered_set<std::size_t> build_key_cols;
       bool keys_extractable = true;
       for (const auto& c : hj.conditions) {
         if (c.comparison != sirius::comparison_type::equal) { continue; }
