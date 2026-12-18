@@ -28,6 +28,10 @@ POLICY_CASES = {
     "A Paimon name can only veto acceleration and cannot override sibling policies",
 }
 
+SESSION_CASE = "Paimon GPU planning is a session request"
+SIGNED_SQL = "[paimon_signed_sql]"
+SIGNED_CASES = {"Bound Paimon joins keep their original rows or fail before execution"}
+
 ORACLE_CASES = {
     "Paimon SDK copies append rows at the bound snapshot before closing the reader",
     "Paimon SDK optimized PK planning omits a live row at the same snapshot",
@@ -66,6 +70,8 @@ def check_structure(root, children):
 
 
 def matches_group(tags, selector):
+    if selector == SIGNED_SQL:
+        return tags == "[.]" + SIGNED_SQL
     tokens = re.findall(r"\[[^\[\]]+\]", tags)
     return (
         "".join(tokens) == tags
@@ -187,12 +193,16 @@ def main():
         action="store_true",
         help="Test only the stock SDK and shared Arrow when native planning is absent",
     )
-    parser.add_argument("--sql-policy", action="store_true")
+    parser.add_argument("--sql-policy", choices=("bound", "session"))
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
     if args.sql_policy:
-        groups["policy"] = ("[paimon_sql_policy]", len(POLICY_CASES), POLICY_CASES)
+        policy = POLICY_CASES.copy()
+        if args.sql_policy == "session":
+            policy.add(SESSION_CASE)
+        groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
+        groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
     for group, (selector, minimum, required) in groups.items():
         if group == "plan" and args.stock_controls:
             print("plan: NOT RUN (stock controls only)", flush=True)

@@ -6,7 +6,28 @@ phase=$1
 bundle="$PAIMON_CI_ROOT/paimon-sdk-runtime.tar"
 : "${REPORT_DIR:?}" "${PAIMON_REVISION:?}"
 
-if [[ "$phase" == build ]]; then
+# Use a fresh Community installation on each runner. A user cache must not
+# satisfy the test or affect which signed extension LOAD resolves.
+provider_sha=79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed
+install_provider() {
+  provider_home=$(mktemp -d "$PAIMON_CI_ROOT/provider.XXXXXXXX")
+  export HOME="$provider_home"
+  trap 'rm -rf -- "$provider_home"' EXIT
+  timeout 180s python -I -c 'import duckdb; duckdb.sql("INSTALL paimon FROM community")'
+  export SIRIUS_PAIMON_TEST_EXTENSION="$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+  echo "$provider_sha  $SIRIUS_PAIMON_TEST_EXTENSION" | sha256sum --check -
+  sha256sum "$SIRIUS_PAIMON_TEST_EXTENSION"{,.info} > "$REPORT_DIR/provider.sha256"
+}
+
+if [[ "$phase" == signed-cpu ]]; then
+  install_provider
+  corpus=test/cpp/integration/data/paimon_conformance
+  host="$PAIMON_CI_ROOT/sirius-build/test/cpp/sirius_extension_host"
+  export SIRIUS_METADATA_TEST_WAREHOUSE="$(realpath "$corpus/warehouse")"
+  SIRIUS_DISABLE=1 python "$corpus/run_e2e.py" --group signed-cpu \
+    --binary "$host" --sha256 "$(sha256sum "$host" | cut -d' ' -f1)" \
+    --provider-sha256 "$provider_sha" --output "$REPORT_DIR/signed-cpu"
+elif [[ "$phase" == build ]]; then
   sdk_source="$PAIMON_CI_ROOT/source"
   sdk_build="$PAIMON_CI_ROOT/sdk-build"
   sdk_prefix="$PAIMON_CI_ROOT/install"
@@ -103,15 +124,22 @@ elif [[ "$phase" == test ]]; then
   if [[ ! -e cmake/sirius-paimon.cmake && ! -e src/op/scan/paimon/paimon_append_plan.cpp && ! -e test/cpp/scan/test_paimon_append_plan.cpp ]]; then
     args+=(--stock-controls)
   fi
-  # Require the policy cases when the bound-scan veto is part of the source.
-  if grep -qF contains_paimon_scan src/transparent/plan_source_policy.hpp; then
-    args+=(--sql-policy)
+  # The session setting adds a fourth required case to the earlier veto.
+  if [[ -e src/planner/paimon_sql.cpp || -e src/planner/paimon_sql.hpp ]]; then
+    args+=(--sql-policy session)
+    install_provider
+  elif grep -F contains_paimon_scan src/transparent/plan_source_policy.hpp >/dev/null; then
+    args+=(--sql-policy bound)
+    install_provider
   else
     test "$?" = 1
-    echo "SQL policy: NOT RUN (no bound-scan veto)"
+    echo "SQL policy and signed joins: NOT RUN (no bound-scan veto)"
   fi
   python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases" "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"
+  if [[ -n ${provider_home:-} ]]; then
+    sha256sum --check "$REPORT_DIR/provider.sha256"
+  fi
   (
     cd "$runtime"
     sha256sum --check runtime.sha256

@@ -160,10 +160,11 @@ uses the repository Pixi lock and runs alongside Test on relevant pull requests,
 weekly and on manual dispatch. The build job compiles the pinned stock SDK and
 `sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`. The GPU job verifies the
 archive, revisions and fixtures, then lists and executes each selected group.
-Changes to the scan source policy and its tests trigger this workflow.
-When the bound Paimon scan veto is present, CI also requires the three
-SQL policy cases. Add `--sql-policy` to run those cases locally. These cases
-check routing decisions and do not establish GPU decode.
+Changes to the Paimon planner, scan source policy or its tests trigger this
+workflow. For the bound-scan veto, the GPU job requires the three policy cases
+and the hidden signed join test. With the session setting, a fourth policy
+case must also run. These tests check routing and delegation. They cannot
+establish direct GPU decode.
 Keep the build and test checkouts at the same commit.
 
 For a local SDK-enabled build in `build/release`, use the CMake options in
@@ -177,7 +178,12 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_t
   build/release/test/cpp/sirius_unittest build/paimon-sdk-reports --stock-controls
 ```
 
-This checks copied append rows and a known PK filtering discrepancy against
+For the routing cases, install the signed provider in a fresh home as above
+and use that same `HOME` when running the command. Add `--sql-policy bound`
+for the original veto or `--sql-policy session` when the session option is
+available. CI chooses from the source tree before inspecting test reports.
+
+The stock command checks copied append rows and a known PK filtering discrepancy against
 the committed answers, plus the shared Arrow driver suite. Neither control
 qualifies a SQL GPU route. Omit `--stock-controls` on a checkout with the
 native planner to require the planning tests as well. The CI script chooses

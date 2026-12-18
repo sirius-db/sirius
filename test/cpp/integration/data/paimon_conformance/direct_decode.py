@@ -179,15 +179,15 @@ def check_work(scans, plans, decoded, inputs, operators, *, window, start_ns, en
         # A matching window and an increased task counter do not tie an
         # independent task to any of the SQL inputs.
         require(op.task in tasks, "unattributed operator task")
+        item = tasks[op.task]
+        require(completions[item.key] <= op.completed_ns, "operator before decode")
         if op.name == "GPU_SCAN":
             require(op.task not in scans_done, "unrelated GPU scan")
-            item = tasks[op.task]
             require(
                 number(item.rows, 1)
                 and item.rows == sum(g.rows for g in expected[item.key][1]),
                 "wrong consumed row count",
             )
-            require(completions[item.key] <= op.completed_ns, "scan before decode")
             scans_done.add(op.task)
     require(scans_done == tasks.keys(), "missing GPU scan")
 

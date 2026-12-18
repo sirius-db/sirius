@@ -11,7 +11,15 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from run_paimon_sdk_tests import GROUPS, POLICY_CASES, read_discovery, verify_execution
+from run_paimon_sdk_tests import (
+    GROUPS,
+    POLICY_CASES,
+    SESSION_CASE,
+    SIGNED_CASES,
+    SIGNED_SQL,
+    read_discovery,
+    verify_execution,
+)
 
 
 DISCOVERY = "<MatchingTests><TestCase><Name>planner</Name><Tags>[planner]</Tags></TestCase></MatchingTests>"
@@ -172,6 +180,10 @@ if tag == "[arrow_driver]" and not mode.startswith(("arrow-", "tag-")):
     mode = "ok"
 if tag == "[paimon_sql_policy]" and mode == "policy-omit":
     names[0] = "unrelated policy"
+if mode == "session-omit" and tag == "[paimon_sql_policy]":
+    names = names[:-1]
+if mode == "signed-empty" and tag == "[paimon_signed_sql]":
+    names = []
 if mode == "empty":
     names = []
 if mode == "omit":
@@ -188,6 +200,8 @@ if not listing:
     doc.set("xml-format-version", "3")
     doc.set("filters", tag if mode != "wrong-filter" else "[other]")
 tags = "[other]" + tag + "[more]"
+if tag == "[paimon_signed_sql]" and mode != "signed-visible":
+    tags = "[.]" + tag
 if mode == "tag-wrong":
     tags = "[unrelated]"
 if mode == "tag-missing":
@@ -225,6 +239,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 for tag, minimum, required in GROUPS.values()
             }
             names["[paimon_sql_policy]"] = sorted(POLICY_CASES)
+            policy = "bound" if mode == "bound" else "session"
+            if policy == "session":
+                names["[paimon_sql_policy]"].append(SESSION_CASE)
+            names[SIGNED_SQL] = sorted(SIGNED_CASES)
             result = subprocess.run(
                 [
                     sys.executable,
@@ -232,6 +250,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     str(binary),
                     str(reports),
                     "--sql-policy",
+                    policy,
                 ],
                 env={
                     **os.environ,
@@ -245,16 +264,22 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             self.assertTrue((reports / "plan/discover.xml").exists(), result.stderr)
             if mode in ("empty", "omit", "discovery-exit"):
                 self.assertFalse((reports / "plan/run.xml").exists())
-            if mode == "policy-omit":
+            if mode in (
+                "policy-omit",
+                "session-omit",
+                "signed-empty",
+                "signed-visible",
+            ):
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(
-                    "required Catch2 cases were not discovered", result.stderr
-                )
-                self.assertFalse((reports / "policy/run.xml").exists())
+                group = "signed-sql" if mode.startswith("signed-") else "policy"
+                self.assertTrue((reports / group / "discover.xml").exists())
+                self.assertFalse((reports / group / "run.xml").exists())
                 self.assertFalse((root / "summary").exists())
-            elif mode == "ok":
+            elif mode in ("ok", "bound"):
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("policy: 3 cases passed", result.stdout)
+                count = 3 if policy == "bound" else 4
+                self.assertIn(f"policy: {count} cases passed", result.stdout)
+                self.assertIn("signed-sql: 1 cases passed", result.stdout)
                 for group, (_, minimum, _) in GROUPS.items():
                     self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
             else:
@@ -280,6 +305,10 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "discovery-exit",
             "arrow-exit",
             "policy-omit",
+            "bound",
+            "session-omit",
+            "signed-empty",
+            "signed-visible",
             "arrow-short",
             "arrow-replace-0",
             "arrow-replace-1",

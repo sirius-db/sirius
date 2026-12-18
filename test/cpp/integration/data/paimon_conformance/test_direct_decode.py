@@ -223,19 +223,20 @@ class DirectDecode(unittest.TestCase):
     def test_additional_tasks_must_identify_the_operator(self):
         args, gpu, cpu = sample(2)
 
-        def with_extra(name):
-            op = Operator((4, 1, 2), name, 26)
-            return replace(gpu, gpu_tasks=2, operators=(*gpu.operators, op))
+        def with_extra(op):
+            return replace(gpu, operators=(*gpu.operators, op))
 
+        task = gpu.inputs[0].task
+        op = Operator(task, "FILTER", 26)
+        check_pair(*args, 20, with_extra(op), 21, cpu)
+        foreign = replace(op, task=(4, 1, 2))
         with self.assertRaisesRegex(AssertionError, "unattributed"):
-            check_pair(*args, 20, with_extra("FILTER"), 21, cpu)
-        # A second operator on the observed consumer task is attributable.
-        op = Operator(gpu.inputs[0].task, "FILTER", 26)
-        observed = replace(gpu, operators=(*gpu.operators, op))
-        check_pair(*args, 20, observed, 21, cpu)
+            check_pair(*args, 20, replace(with_extra(foreign), gpu_tasks=2), 21, cpu)
+        with self.assertRaisesRegex(AssertionError, "before decode"):
+            check_pair(*args, 20, with_extra(replace(op, completed_ns=12)), 21, cpu)
         for name in (None, "", "  ", "GPU_SCAN", " GPU_SCAN ", "gpu_scan", 42):
             with self.subTest(name=name), self.assertRaises(AssertionError):
-                check_pair(*args, 20, with_extra(name), 21, cpu)
+                check_pair(*args, 20, with_extra(replace(op, name=name)), 21, cpu)
 
     def test_two_inputs_cannot_share_evidence(self):
         args, gpu, _ = sample(2)
