@@ -1644,6 +1644,14 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     request.check_optimized(*plan, *con.context, verified.get());
     CHECK(request.inputs.front().field_ids == std::vector<int32_t>{1, 0});
 
+    // A busy loader must not exempt an unpaired copy from the check.
+    CHECK_THROWS_AS(request.check_optimized(*plan, *con.context, nullptr),
+                    duckdb::InvalidInputException);
+    request.inputs.front().binding.reset();
+    request.inputs.front().table_index++;
+    CHECK_THROWS_AS(request.check_optimized(*plan, *con.context, nullptr),
+                    duckdb::InvalidInputException);
+
     // A valid provider and bind cannot authorize a substituted callback.
     get->function.get_bind_info = [](duckdb::TableFunctionGetBindInfoInput&) -> duckdb::BindInfo {
       throw std::logic_error("a substituted callback must never run");

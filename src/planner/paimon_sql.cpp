@@ -134,7 +134,7 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator const& plan,
                                          duckdb::ClientContext& context,
                                          paimon_metadata_provider const* provider)
 {
-  if (inputs.empty() || !provider) return;
+  if (inputs.empty()) return;
   // Table indices belong to this planning attempt. Never pair by path or by traversal order.
   each_scan(plan, [&](duckdb::LogicalGet const& scan) {
     auto found = std::find_if(inputs.begin(), inputs.end(), [&](auto const& in) {
@@ -143,7 +143,10 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator const& plan,
     // DuckDB can inline a CTE by rebinding its table function. The resulting
     // CPU plan may already refer to a newer snapshot. Do not execute it.
     if (found == inputs.end()) mismatch();
+    // A busy loader can make provider checks unavailable on the first bind.
+    // That cannot waive the correspondence check above.
     if (!found->binding) return;
+    if (!provider) mismatch();
     auto current = provider->capture(scan.function, scan.bind_data.get(), context);
     if (!current || current != found->binding || !found->field_ids.empty()) mismatch();
     try {
