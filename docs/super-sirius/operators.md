@@ -1025,9 +1025,11 @@ of one round (`window_config::effective_round_rows()`, see
      the unread tail to the front of the other slot and `refill()` appends rows after it with
      `cucascade::read_rows_into`, under a read lock held only for that refill (see
      [Row-Range Readers](memory-management.md#row-range-readers)). A row is copied at most once.
-     A row that does not fit a STRING slot grows the slots (`window_row_too_large_error` is
-     handled by the merger). The buffer is freed when the run ends or its batch is found on the
-     GPU.
+     A row that does not fit a STRING slot doubles the chars of every slot that can be the short
+     one: up to 2^31 - 1 bytes with 4-byte offsets, and not a slot whose free chars already hold
+     the longest string of one row. The merger grows an empty buffer until the row fits; a row
+     that no slot can take fails the task with `window_row_too_large_error`. The buffer is freed
+     when the run ends or its batch is found on the GPU.
    - A window's `null_count()` is an upper bound (exact only when 0): the kernel reads the masks.
 2. **Merge.** One `bounded_kway_merge()` call (below) merges the windows with `max_rows = r`. A
    window whose run has unread rows beyond it is passed as truncated, so the rows the round emits

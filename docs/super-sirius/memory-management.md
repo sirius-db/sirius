@@ -498,7 +498,10 @@ estimated. The fallback term adds, per run, its largest batch that may be conver
 whose representation has no registered reader, whose compressed header says a fetched column
 cannot be decoded by chunk, or that a tier move holds locked when the task is planned. A batch
 that its reader refuses only at read time (see [Row-Range Readers](#row-range-readers)) is
-converted too, but is not in the estimate.
+converted too, but is not in the estimate. The term counts one batch per run. A converted batch
+stays on the GPU until the task commits, so a task that finishes such a batch and converts the
+next one of the same run holds both, and only one of them is in the estimate. A retry halves the
+windows and the output target, not the size of a conversion.
 
 **Batches on another GPU.** No row-range reader reads across devices: the GPU reader and the
 reader of a compressed device batch both refuse a source on another GPU than the task's stream,
