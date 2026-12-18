@@ -31,7 +31,7 @@ namespace sirius::transparent {
 /// there. The join and the exchange below it then carry the result instead of the inputs (TPC-H
 /// q9's `l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity`: 16 bytes for 32).
 ///
-/// Skip a side when the join is estimated to return less than a fifth of that side's rows.
+/// Skip a side when the join is estimated to return a fifth or less of that side's rows.
 /// With either estimate missing, the width and safety checks still apply.
 ///
 /// DuckDB's PROJECTION_PLACEMENT refuses any expression that can throw, which is every arithmetic

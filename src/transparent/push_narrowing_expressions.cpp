@@ -120,12 +120,14 @@ void count_references(duckdb::Expression const& expr, reference_counts& counts)
 }
 
 // Moving arithmetic below a selective join can multiply the work even when it saves bytes.
-// Limit that increase to five times the estimated evaluations above the join.
+// Limit that increase to under five times the estimated evaluations above the join. A share of
+// exactly 20% is DuckDB's default filter selectivity, an estimate no statistics back, so it is
+// treated as selective.
 bool too_selective(duckdb::LogicalOperator const& join, duckdb::LogicalOperator const& input)
 {
   constexpr double min_kept_share = 0.20;
   return join.has_estimated_cardinality && input.has_estimated_cardinality &&
-         static_cast<double>(join.estimated_cardinality) <
+         static_cast<double>(join.estimated_cardinality) <=
            min_kept_share * static_cast<double>(input.estimated_cardinality);
 }
 

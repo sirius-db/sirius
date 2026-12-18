@@ -188,11 +188,35 @@ TEST_CASE_METHOD(pushdown_fixture,
                  "[planner][push_narrowing_expressions]")
 {
   std::size_t moved = 0;
-  for (auto rows : {0, 40, 799, 800}) {
+  // Each input is estimated at 4000 rows: 800 is the 20% boundary.
+  for (auto rows : {0, 40, 799, 800, 801}) {
     CAPTURE(rows);
     (void)rewritten(yearly_sum(q9_amount), moved, rows);
-    CHECK(moved == (rows >= 800 ? 1 : 0));
+    CHECK(moved == (rows > 800 ? 1 : 0));
   }
+}
+
+TEST_CASE_METHOD(pushdown_fixture,
+                 "a join estimated with DuckDB's default filter selectivity keeps the arithmetic "
+                 "above it",
+                 "[planner][push_narrowing_expressions]")
+{
+  // Without DuckDB's run-time join filters, as Sirius runs the plan.
+  run("SET disabled_optimizers = '" + std::string{disabled_optimizers} + ",join_filter_pushdown'");
+  parquet_table("boundary_facts",
+                "SELECT (i % 100)::BIGINT AS k, (i % 17)::DOUBLE AS a, (i % 13)::DOUBLE AS b "
+                "FROM range(200000) t(i)");
+  parquet_table("boundary_dim",
+                "SELECT i::BIGINT AS id, CASE WHEN i = 42 THEN 'acceptable' ELSE 'reject' END AS "
+                "label FROM range(100) t(i)");
+  // DuckDB estimates the LIKE at its default 20%, so the join at a fifth of the facts; 1% join.
+  std::size_t moved = 0;
+  auto const plan   = rewritten(
+    "SELECT sum(amount), count(*) FROM (SELECT a * b AS amount FROM boundary_facts JOIN "
+      "boundary_dim ON k = id WHERE label LIKE '%accept%') q",
+    moved);
+  INFO(plan->ToString());
+  CHECK(moved == 0);
 }
 
 TEST_CASE_METHOD(pushdown_fixture,
@@ -280,13 +304,17 @@ TEST_CASE_METHOD(pushdown_fixture,
                  "an expression computed below the inner join gives the rows it gave above it",
                  "[planner][push_narrowing_expressions]")
 {
-  // The orders of 1995 only: the join drops the line items of the other orders.
+  // Orders 250 to 1249: the join drops the line items of orders 0 to 249. A scan filter would not
+  // do here, since DuckDB estimates it at 20%, where the rewrite stops.
+  parquet_table("late_orders",
+                "SELECT (i + 250)::BIGINT AS o_orderkey, DATE '1995-01-01' + (i % 300)::INTEGER "
+                "AS o_orderdate FROM range(1000) t(i)");
   auto const yearly = [](std::string const& amount) {
     return "select extract(year from o_orderdate) as o_year, sum(amount), min(amount), count(*) "
            "from (select o_orderdate, " +
            amount +
-           " as amount from lineitem join orders on o_orderkey = l_orderkey where o_orderdate < "
-           "date '1995-07-01') group by o_year order by o_year";
+           " as amount from lineitem join late_orders on o_orderkey = l_orderkey) group by o_year "
+           "order by o_year";
   };
   expect_same_rows(1, yearly(q9_amount));
   expect_same_rows(1, yearly(q9_amount_double));
