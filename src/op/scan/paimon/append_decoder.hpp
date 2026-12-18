@@ -14,6 +14,8 @@
 namespace sirius::op::scan::paimon_parquet {
 // One grant from the execution budget. The caller retains its scan/plan owner
 // in this lease. An empty result signals transient pressure, never EOF.
+// Exceptions propagate unchanged. A budget abort (operation_canceled)
+// alone is not a user interrupt. The query owner signals that separately.
 using reserve_group = std::function<std::shared_ptr<void const>(group_size const&)>;
 
 // Keep the grant until after scan_info releases its datasource references.
@@ -28,8 +30,8 @@ struct prepared_group final : group_owner, scan_info {
   uint64_t generation{}, unit{};
   std::size_t first_file{};
   group_size charge{};
-  // General reads supply the resource for output. Bulk reads also use it
-  // for the compressed chunks. Neither may borrow the workspace allowance.
+  // Read and output allocations share a cap until the synchronous read
+  // retires. Only output can remain charged to this resource afterwards.
   uint64_t buffer_limit{};
   row_lineage positions;
   std::vector<parquet_source> sources;

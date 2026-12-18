@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "io/bulk_read.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_source.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -163,7 +164,22 @@ TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with ex
   REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
   f.split->binding = append_split::mapping::same_schema_names;
   rmm::cuda_stream stream;
-  auto batch = decode(f.open(), stream, cudf::get_current_device_resource_ref(), {});
+  auto ctx = sirius::test::make_test_local_ioctx();
+  sirius::io::bulk_read_registration registration;
+  bool prepare_bulk = false, decode_bulk = false;
+  SECTION("demand read") {}
+  SECTION("bulk read") { prepare_bulk = decode_bulk = true; }
+  SECTION("bulk enabled after preparation") { decode_bulk = true; }
+  SECTION("bulk withdrawn after preparation") { prepare_bulk = true; }
+  if (prepare_bulk) registration = sirius::io::bulk_read_registration(*ctx);
+  auto group = f.open(0, ctx);
+  REQUIRE(prefers_bulk_materialize(group->sources, group->options) == prepare_bulk);
+  if (!decode_bulk)
+    registration.reset();
+  else if (!prepare_bulk)
+    registration = sirius::io::bulk_read_registration(*ctx);
+  REQUIRE(prefers_bulk_materialize(group->sources, group->options) == decode_bulk);
+  auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
   auto view  = batch->view();
   auto ids   = download<int64_t>(view.column(0).head(), 4);
   REQUIRE(ids == std::vector<int64_t>({1, 1, 2, 3}));
@@ -222,8 +238,7 @@ TEST_CASE("Paimon append bounds projected workspace across files and row groups"
   f.limits.workspace_bytes = projected;
   auto exact               = f.open();
   REQUIRE(exact->charge.files == 2);
-  REQUIRE(exact->buffer_limit + projected + exact->charge.compressed_bytes ==
-          exact->charge.device_bytes);
+  REQUIRE(exact->buffer_limit + projected == exact->charge.device_bytes);
 }
 
 TEST_CASE("Paimon append measures decode allocations and enforces the output grant",
@@ -252,6 +267,15 @@ TEST_CASE("Paimon append measures decode allocations and enforces the output gra
   {
     group->buffer_limit = 1;
     REQUIRE_THROWS_AS(decode(std::move(group), stream, mr, {}), rmm::out_of_memory);
+    REQUIRE(f.lease.expired());
+    return;
+  }
+  SECTION("retained output cannot borrow compressed space")
+  {
+    // Leave enough transient room to read but only one byte for the result.
+    group->charge.compressed_bytes = grant - 1;
+    REQUIRE_THROWS_WITH(decode(std::move(group), stream, mr, {}),
+                        Catch::Matchers::ContainsSubstring("Paimon output exceeds group grant"));
     REQUIRE(f.lease.expired());
     return;
   }
@@ -731,9 +755,14 @@ TEST_CASE("Paimon append fails before publication on claim errors",
     run.reserve_error = std::make_exception_ptr(
       std::system_error(std::make_error_code(std::errc::operation_canceled)));
   }
+  int notifications = 0;
+  std::stop_callback observe(run.runner.completion.execution_stop_token(),
+                             [&] { ++notifications; });
   run.start(f.limits, {f.split});
   run.runner.finish();
+  REQUIRE(notifications == 1);
   REQUIRE(run.runner.completion.terminal_error() == run.reserve_error);
+  REQUIRE(run.runner.completion.failure().cause == sirius::transparent::late_failure_cause::other);
   REQUIRE(run.claims.load() == 1);
   REQUIRE(run.opened.load() == 0);
   REQUIRE(run.live.load() == 0);

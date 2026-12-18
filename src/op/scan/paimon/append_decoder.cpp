@@ -195,10 +195,9 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   result->first_file   = first_file;
   result->charge       = charge;
   result->buffer_limit = charge.device_bytes - limits.workspace_bytes;
-  if (!prefers_bulk_materialize(sources, options)) result->buffer_limit -= charge.compressed_bytes;
-  result->sources   = std::move(sources);
-  result->options   = std::move(options);
-  result->positions = row_lineage{row_position_state::identity, std::move(domain)};
+  result->sources      = std::move(sources);
+  result->options      = std::move(options);
+  result->positions    = row_lineage{row_position_state::identity, std::move(domain)};
   result->positions.validate(charge.rows);
   return result;
 }
@@ -391,6 +390,12 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   }
   detail::retire_reads(result, stream, unjoined);
   check_stop(stop);
+  // Bulk registration can change after preparation. Let materialize_parquet
+  // choose the route once. Once all reads are joined, neither route may
+  // retain the space reserved for compressed chunks as part of its output.
+  if (data.buffer_limit < data.charge.compressed_bytes ||
+      result->device.get_allocated_bytes() > data.buffer_limit - data.charge.compressed_bytes)
+    throw rmm::out_of_memory{"Paimon output exceeds group grant"};
   auto const fields = data.split->projection();
   if (!result->columns ||
       result->columns->num_rows() != static_cast<cudf::size_type>(data.charge.rows) ||
