@@ -1682,6 +1682,12 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   {
     sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
     rows(scan(1), {{"1"}, {"1"}});
+    CHECK(fixture.query_error("SELECT amount" + same + " WHERE id = 10").find("column aliases") !=
+          std::string::npos);
+    CHECK(fixture
+            .query_error("SELECT id" + source +
+                         ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)")
+            .find("negated conjunction") != std::string::npos);
     fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
     fixture.run_ok("SET enable_duckdb_fallback=false");
     CHECK(fixture.query_error("EXECUTE removed_scan")
@@ -1876,6 +1882,18 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     read("SELECT count(*) FROM paimon_scan()", 1);
     CHECK(probe->binds == 3);
   }
+  SECTION("Opaque plans reject risky pruning before execution")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    CHECK(fixture.query_error("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10")
+            .find("column aliases") != std::string::npos);
+    CHECK(fixture
+            .query_error(
+              "SELECT id FROM paimon_scan() WHERE NOT ((amount IS NOT NULL AND id % 2=0) OR id=84)")
+            .find("negated conjunction") != std::string::npos);
+    CHECK(probe->binds == 2);
+    read(query, 3);
+  }
   SECTION("The default policy keeps the original DuckDB plan")
   {
     read(query, 1);
@@ -1928,4 +1946,23 @@ TEST_CASE("Paimon authentication reports an unavailable or untrusted provider",
   check(nullptr, "provider not loaded");
   check("allow_unsigned_extensions", "unsigned extensions allowed");
   check("allow_extensions_metadata_mismatch", "metadata mismatch allowed");
+}
+
+TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  auto check = [](std::string const& sql) { require_safe_paimon_predicates(nullptr, sql, 1); };
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount IS NULL"));
+  CHECK_NOTHROW(check("SELECT id AS amount FROM paimon_scan() WHERE NOT (id = 1)"));
+  CHECK_NOTHROW(check("SELECT x FROM paimon_scan() AS t(x,y)"));
+  CHECK_NOTHROW(check("WITH t AS (SELECT * FROM paimon_scan()) SELECT count(*) FROM t"));
+  CHECK_THROWS_WITH(check("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10"),
+                    Catch::Matchers::ContainsSubstring("column aliases"));
+  CHECK_THROWS_WITH(
+    check("SELECT id FROM paimon_scan() WHERE NOT ((amount IS NOT NULL AND id % 2=0) OR id=84)"),
+    Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_THROWS_WITH(check("SELECT * FROM hidden_view"),
+                    Catch::Matchers::ContainsSubstring("opaque scan"));
+  CHECK_THROWS_AS(require_safe_paimon_predicates(nullptr, "SELECT * FROM paimon_scan()", 2),
+                  duckdb::InvalidInputException);
 }

@@ -53,6 +53,7 @@ struct plan_source_policy {
 };
 // A scan name can veto replanning. It never authenticates a provider or permits a native read.
 bool contains_paimon_scan(duckdb::SQLStatement&);
+void require_safe_paimon_predicates(duckdb::SQLStatement*, std::string const& sql, size_t scans);
 bool contains_paimon_scan(duckdb::LogicalOperator const&);
 bool contains_paimon_scan(plan_source_policy const&);
 void require_bound_paimon_fallback(plan_source_policy const&,

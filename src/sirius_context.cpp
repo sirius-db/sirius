@@ -2532,6 +2532,15 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     if (conn_state && conn_state->plan_rewritten()) {
       throw NotImplementedException("Cannot replay a rewritten Paimon plan");
     }
+    if (physical_paimon && (!conn_state || !conn_state->all_paimon_inputs_verified()) &&
+        sirius::planner::paimon_sql_request::enabled(context)) {
+      auto const scans =
+        std::count_if(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
+          return StringUtil::CIEquals(scan.function_name, "paimon_scan");
+        });
+      sirius::transparent::require_safe_paimon_predicates(
+        underlying->unbound_statement.get(), current_query_sql, scans);
+    }
     record_transparent_fallback();
     return RebindQueryInfo::DO_NOT_REBIND;
   }

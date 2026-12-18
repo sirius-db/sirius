@@ -30,7 +30,10 @@
 #include <duckdb/parser/expression/function_expression.hpp>
 #include <duckdb/parser/expression/subquery_expression.hpp>
 #include <duckdb/parser/parsed_expression_iterator.hpp>
+#include <duckdb/parser/parser.hpp>
+#include <duckdb/parser/query_node/select_node.hpp>
 #include <duckdb/parser/statement/copy_statement.hpp>
+#include <duckdb/parser/statement/prepare_statement.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/operator/logical_copy_to_file.hpp>
@@ -41,36 +44,88 @@
 #include <stdexcept>
 
 namespace sirius::transparent {
-// When extension hooks are disabled, an eliminated scan leaves no physical trace.
-// Look only for explicit table functions in the statement we are about to rebind.
+namespace {
+struct paimon_syntax {
+  size_t scans     = 0;
+  bool aliases     = false;
+  bool negated_and = false;
+
+  void inspect(duckdb::SQLStatement& statement)
+  {
+    using namespace duckdb;
+    QueryNode* root = nullptr;
+    if (statement.type == StatementType::SELECT_STATEMENT)
+      root = statement.Cast<SelectStatement>().node.get();
+    else if (statement.type == StatementType::COPY_STATEMENT)
+      root = statement.Cast<CopyStatement>().info->select_statement.get();
+    else if (statement.type == StatementType::PREPARE_STATEMENT)
+      return inspect(*statement.Cast<PrepareStatement>().statement);
+    if (!root) return;
+    bool under_not = false;
+    std::function<void(unique_ptr<ParsedExpression>&)> visit =
+      [&](unique_ptr<ParsedExpression>& expr) {
+        if (!expr) return;
+        if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+          auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
+          if (subquery) inspect(*subquery);
+        }
+        if (under_not && expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND)
+          negated_and = true;
+        auto const previous = under_not;
+        under_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
+        ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+        under_not = previous;
+      };
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
+      if (ref.type != TableReferenceType::TABLE_FUNCTION) return;
+      auto& fn = ref.Cast<TableFunctionRef>().function;
+      if (fn && fn->GetExpressionClass() == ExpressionClass::FUNCTION &&
+          fn->Cast<FunctionExpression>().FunctionName() == "paimon_scan") {
+        ++scans;
+        aliases |= !ref.column_name_alias.empty();
+      }
+    });
+  }
+};
+}  // namespace
+
 bool contains_paimon_scan(duckdb::SQLStatement& statement)
 {
-  duckdb::QueryNode* root = nullptr;
-  if (statement.type == duckdb::StatementType::SELECT_STATEMENT) {
-    root = statement.Cast<duckdb::SelectStatement>().node.get();
-  } else if (statement.type == duckdb::StatementType::COPY_STATEMENT) {
-    root = statement.Cast<duckdb::CopyStatement>().info->select_statement.get();
+  paimon_syntax syntax;
+  syntax.inspect(statement);
+  return syntax.scans != 0;
+}
+
+// DuckDB has already replaced the physical names in LogicalGet by the time
+// we see it. Only inspect syntax for an opaque request, never bind a second time.
+void require_safe_paimon_predicates(duckdb::SQLStatement* statement,
+                                    std::string const& sql,
+                                    size_t scans)
+{
+  auto parser = duckdb::Parser::GetBuiltinParser();
+  if (!statement && !sql.empty()) {
+    parser.ParseQuery(sql);
+    if (parser.statements.size() == 1) statement = parser.statements.front().get();
   }
-  if (!root) return false;
-  bool found = false;
-  std::function<void(duckdb::unique_ptr<duckdb::ParsedExpression>&)> visit =
-    [&](duckdb::unique_ptr<duckdb::ParsedExpression>& expr) {
-      if (!expr || found) return;
-      if (expr->GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
-        auto& subquery = expr->Cast<duckdb::SubqueryExpression>().SubqueryMutable();
-        if (subquery && contains_paimon_scan(*subquery)) found = true;
-      }
-      duckdb::ParsedExpressionIterator::EnumerateChildren(*expr, visit);
-    };
-  duckdb::ParsedExpressionIterator::EnumerateQueryNodeChildren(
-    *root, visit, [&](duckdb::TableRef& ref) {
-      if (ref.type != duckdb::TableReferenceType::TABLE_FUNCTION) return;
-      auto& fn = ref.Cast<duckdb::TableFunctionRef>().function;
-      if (fn && fn->GetExpressionClass() == duckdb::ExpressionClass::FUNCTION &&
-          fn->Cast<duckdb::FunctionExpression>().FunctionName() == "paimon_scan")
-        found = true;
-    });
-  return found;
+  paimon_syntax syntax;
+  if (statement) syntax.inspect(*statement);
+  if (syntax.scans < scans)
+    throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");
+  if (syntax.negated_and)
+    throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");
+  if (!syntax.aliases) return;
+  // A column alias by itself is harmless on a direct unfiltered read.
+  if (statement && statement->type == duckdb::StatementType::SELECT_STATEMENT) {
+    auto& node = *statement->Cast<duckdb::SelectStatement>().node;
+    if (node.type == duckdb::QueryNodeType::SELECT_NODE) {
+      auto& select = node.Cast<duckdb::SelectNode>();
+      if (select.from_table &&
+          select.from_table->type == duckdb::TableReferenceType::TABLE_FUNCTION &&
+          syntax.scans == 1 && !select.where_clause && !select.having && !select.qualify)
+        return;
+    }
+  }
+  throw duckdb::InvalidInputException("Cannot verify Paimon pruning with column aliases");
 }
 
 bool contains_paimon_scan(duckdb::LogicalOperator const& plan)
