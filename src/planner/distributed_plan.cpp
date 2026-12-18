@@ -966,7 +966,10 @@ struct complete_group_pass {
       auto const read = [&] {
         for (auto i = next++; i < files.size(); i = next++) {
           try {
-            if (auto const file = footers(files[i])) {
+            auto const planned = local->scan->s3_configs.find(files[i]);
+            if (auto const file =
+                  footers(files[i],
+                          planned == local->scan->s3_configs.end() ? nullptr : &planned->second)) {
               ranges[i] = row_group_key_ranges(*file, local->column);
             }
           } catch (...) {
