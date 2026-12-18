@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    compute_node_service::SiriusComputeNodeService,
+    compute_node_service::{FragmentBackend, SiriusComputeNodeService},
     fragment_executor::{FragmentExecutor, StubExecutor},
     proto::starrocks::p_internal_service_brpc::PInternalServiceRouter,
     prpc,
@@ -40,8 +40,20 @@ impl BrpcServer {
     /// Builds a BRPC server that dispatches fragments to `executor` (the GPU-backed
     /// `SiriusEngine`, or a stub).
     pub fn with_executor(executor: Arc<dyn FragmentExecutor>) -> Self {
-        let service =
-            PInternalServiceRouter::new(SiriusComputeNodeService::with_executor(executor));
+        Self::with_backend(FragmentBackend::Substrait(executor))
+    }
+
+    /// Create the direct libSirius backend and its process-lifetime engine.
+    #[cfg(feature = "sirius-engine")]
+    pub fn with_native_engine(config: Option<&std::path::Path>) -> Result<Self> {
+        let engine = crate::native_engine::NativeEngine::new(config)?;
+        Ok(Self::with_backend(FragmentBackend::LibSirius(Arc::new(
+            engine,
+        ))))
+    }
+
+    fn with_backend(backend: FragmentBackend) -> Self {
+        let service = PInternalServiceRouter::new(SiriusComputeNodeService::with_backend(backend));
         Self {
             inner: BrpcServiceServer::with_service(service),
         }

@@ -335,6 +335,8 @@ pub enum PlanNodeKind {
     ParquetScan,
     /// A predicate applied to one input node.
     Filter,
+    /// Terminal collector for local Arrow results.
+    ArrowResultCollector,
 }
 
 impl PlanNode {
@@ -456,6 +458,13 @@ impl PlanNode {
             .map(Self)
             .map_err(PlanError::from)
     }
+    /// Attach a terminal collector for local Arrow results. The collector retains its input.
+    pub fn arrow_result_collector(&self) -> Result<Self, PlanError> {
+        self.0
+            .arrow_result_collector()
+            .map(Self)
+            .map_err(PlanError::from)
+    }
     /// Return the physical operator represented by this node.
     ///
     /// # Panics
@@ -478,10 +487,11 @@ impl PlanNode {
         match self.0.kind() {
             ffi::SIRIUS_NODE_PARQUET_SCAN => PlanNodeKind::ParquetScan,
             ffi::SIRIUS_NODE_FILTER => PlanNodeKind::Filter,
+            ffi::SIRIUS_NODE_ARROW_RESULT_COLLECTOR => PlanNodeKind::ArrowResultCollector,
             _ => unreachable!("unexpected node in a plan constructed by these bindings"),
         }
     }
-    /// Return an owning reference to the input of a filter. A scan has no input.
+    /// Return an owning reference to the input of a filter or collector. A scan has no input.
     /// The returned node can outlive this one.
     ///
     /// # Examples
@@ -690,6 +700,12 @@ impl From<native::Plan> for Plan {
 }
 
 impl Plan {
+    /// Borrow the owning handle used by the public execution bindings.
+    #[doc(hidden)]
+    pub fn as_native(&self) -> &native::Plan {
+        &self.0
+    }
+
     /// Transfer this owning native reference to the caller. The caller must release it
     /// with `sirius_plan_release` exactly once.
     #[doc(hidden)]

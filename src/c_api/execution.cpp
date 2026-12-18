@@ -1,83 +1,52 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "c_api/engine_type.hpp"
 #include "c_api/error_internal.hpp"
 #include "c_api/execution_internal.hpp"
 #include "c_api/prepare_internal.hpp"
-#include "data/data_batch_utils.hpp"
-#include "pipeline/sirius_meta_pipeline.hpp"
-#include "pipeline/sirius_pipeline.hpp"
+#include "op/sirius_physical_arrow_result_collector.hpp"
+#include "output/arrow_result_state.hpp"
 #include "planner/prepared_plan_lowering.hpp"
 #include "sirius_engine.hpp"
 
-#include <atomic>
+#include <duckdb/common/exception.hpp>
+
+#include <cerrno>
 #include <exception>
-#include <optional>
+#include <mutex>
 #include <thread>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace sirius::c_api {
 namespace {
 
-struct execution_counts {
-  std::atomic<uint64_t> rows{0};
-  std::atomic<uint64_t> batches{0};
-};
+using output::arrow_execution_outcome;
+using output::arrow_result_state;
 
-// The terminal operator is the seam for installing a result producer when readers are available.
-// Keep counts only, so completed batches do not occupy query memory until the host calls wait.
-class discard_sink final : public op::sirius_physical_operator {
- public:
-  discard_sink(duckdb::unique_ptr<op::sirius_physical_operator> input,
-               std::shared_ptr<execution_counts> counts,
-               batch_observer observe)
-    : sirius_physical_operator(op::SiriusPhysicalOperatorType::C_API_DISCARD_SINK,
-                               input->types,
-                               input->estimated_cardinality),
-      counts_(std::move(counts)),
-      observe_(std::move(observe))
+struct exported_schema {
+  explicit exported_schema(const sirius_schema& schema) : fields(schema.fields.size())
   {
-    children.push_back(std::move(input));
-  }
-
-  void set_stop_token(std::stop_token stop) noexcept { stop_ = std::move(stop); }
-
-  bool is_sink() const override { return true; }
-  OrderPreservationType output_order_preservation() const override
-  {
-    return OrderPreservationType::NO_ORDER;
-  }
-
-  void build_pipelines(pipeline::sirius_pipeline& current,
-                       pipeline::sirius_meta_pipeline& meta_pipeline) override
-  {
-    meta_pipeline.get_state().add_pipeline_operator(current, *this);
-    meta_pipeline.create_child_meta_pipeline(current, *this).build(*children.front());
-  }
-
-  std::unique_ptr<op::operator_data> execute(const op::operator_data& data,
-                                             ::cuda::stream_ref) override
-  {
-    const auto& input = dynamic_cast<const op::pipelineable_operator_data&>(data);
-    return input.forward_with_read_only_locks(input.get_position());
-  }
-
-  void sink(const op::operator_data& data, ::cuda::stream_ref stream) override
-  {
-    const auto& input = dynamic_cast<const op::pipelineable_operator_data&>(data);
-    uint64_t rows     = 0;
-    for (const auto& batch : input.get_read_only_batches()) {
-      rows += get_cudf_table_view(batch).num_rows();
-      if (observe_) observe_(batch, stream, stop_);
+    children.reserve(fields.size());
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+      const auto& field = schema.fields[i];
+      fields[i].format  = arrow_format(field.type);
+      fields[i].name    = field.name.c_str();
+      fields[i].flags   = field.nullable ? ARROW_FLAG_NULLABLE : 0;
     }
-    counts_->rows.fetch_add(rows, std::memory_order_relaxed);
-    counts_->batches.fetch_add(input.get_data_batches().size(), std::memory_order_relaxed);
+    // Moving a child out transfers its schema reference to the consumer.
+    for (auto& field : fields) {
+      field.private_data = plan::acquire(&schema).release();
+      field.release      = [](ArrowSchema* child) {
+        plan::owner<sirius_schema> schema(static_cast<sirius_schema*>(child->private_data));
+        *child = {};
+      };
+      children.push_back(&field);
+    }
   }
 
-  std::size_t no_history_peak_memory_estimate(const op::input_stats&) const override { return 0; }
-
- private:
-  std::shared_ptr<execution_counts> counts_;
-  batch_observer observe_;
-  std::stop_token stop_;
+  std::vector<ArrowSchema> fields;
+  std::vector<ArrowSchema*> children;
 };
 
 sirius_status execution_status(transparent::late_failure_cause cause)
@@ -89,8 +58,107 @@ sirius_status execution_status(transparent::late_failure_cause cause)
     case object_changed: return SIRIUS_SOURCE_MISMATCH;
     case oom_exhausted:
     case allocation_failure: return SIRIUS_ALLOCATION_FAILURE;
+    case cancelled: return SIRIUS_CANCELLED;
     default: return SIRIUS_INTERNAL_ERROR;
   }
+}
+
+sirius_status result_status(const arrow_execution_outcome& outcome, sirius_error** error)
+{
+  if (const auto* exception = std::get_if<std::exception_ptr>(&outcome)) {
+    try {
+      std::rethrow_exception(*exception);
+    } catch (const duckdb::InterruptException& e) {
+      return fail(SIRIUS_CANCELLED, e.what(), error);
+    }
+  }
+  if (const auto* failure = std::get_if<transparent::failure_cause>(&outcome)) {
+    return fail(execution_status(failure->cause), failure->detail, error);
+  }
+  return SIRIUS_SUCCESS;
+}
+
+struct stream_state {
+  std::shared_ptr<duckdb::SiriusContext> runtime;
+  std::shared_ptr<arrow_result_state> result;
+  plan::owner<sirius_schema> schema;
+  sirius_error* error = nullptr;
+
+  ~stream_state()
+  {
+    sirius_error_destroy(error);
+    result->close_reader();
+  }
+};
+
+template <typename T, typename F>
+int read_stream(ArrowArrayStream* stream, T* out, F read) noexcept
+{
+  if (out) *out = {};
+  if (!stream || !stream->release) return EINVAL;
+  auto& state = *static_cast<stream_state*>(stream->private_data);
+  sirius_error_destroy(std::exchange(state.error, nullptr));
+  if (!out) return EINVAL;
+  const auto status = invoke(&state.error, [&] { return read(state); });
+  switch (status) {
+    case SIRIUS_SUCCESS: return 0;
+    case SIRIUS_CANCELLED: return ECANCELED;
+    case SIRIUS_ALLOCATION_FAILURE: return ENOMEM;
+    case SIRIUS_SOURCE_MISMATCH: return EIO;
+    default: return EFAULT;
+  }
+}
+
+int get_schema(ArrowArrayStream* stream, ArrowSchema* out) noexcept
+{
+  return read_stream(stream, out, [&](stream_state& state) {
+    auto schema     = std::make_unique<exported_schema>(*state.schema);
+    out->format     = "+s";
+    out->name       = "result";
+    out->n_children = static_cast<int64_t>(schema->children.size());
+    out->children   = schema->children.data();
+    out->release    = [](ArrowSchema* value) {
+      auto schema =
+        std::unique_ptr<exported_schema>(static_cast<exported_schema*>(value->private_data));
+      for (auto& child : schema->fields) {
+        if (child.release) child.release(&child);
+      }
+      *value = {};
+    };
+    out->private_data = schema.release();
+    return sirius_status{SIRIUS_SUCCESS};
+  });
+}
+
+int get_next(ArrowArrayStream* stream, ArrowArray* out) noexcept
+{
+  return read_stream(stream, out, [&](stream_state& state) {
+    auto& result = *state.result;
+    std::unique_lock lock(result.mutex);
+    result.ready.wait(lock, [&] { return result.outcome.has_value(); });
+    const auto status = result_status(*result.outcome, &state.error);
+    if (status != SIRIUS_SUCCESS || result.batches.empty()) return status;
+    auto& batch    = result.batches.front();
+    *out           = *batch;
+    batch->release = nullptr;
+    result.batches.pop_front();
+    return sirius_status{SIRIUS_SUCCESS};
+  });
+}
+
+const char* get_last_error(ArrowArrayStream* stream) noexcept
+{
+  if (!stream || !stream->release) return nullptr;
+  const auto* error = static_cast<stream_state*>(stream->private_data)->error;
+  return error ? sirius_error_message(error) : nullptr;
+}
+
+void release_stream(ArrowArrayStream* stream) noexcept
+{
+  if (!stream || !stream->release) return;
+  auto* state = static_cast<stream_state*>(stream->private_data);
+  *stream     = {};
+  delete state;
 }
 
 }  // namespace
@@ -98,43 +166,53 @@ sirius_status execution_status(transparent::late_failure_cause cause)
 
 struct sirius_execution {
   std::shared_ptr<duckdb::SiriusContext> runtime;
-  std::shared_ptr<sirius::c_api::execution_counts> counts;
-  std::exception_ptr exception;
-  std::optional<sirius::transparent::failure_cause> failure;
+  std::shared_ptr<sirius::output::arrow_result_state> result;
   // Destroyed first. Its destructor requests stop and joins before the worker's state is freed.
   std::jthread worker;
 };
 
-sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prepared,
-                                                     sirius_execution** out_execution,
-                                                     sirius_batch_reader** out_reader,
-                                                     sirius_error** error,
-                                                     batch_observer observe) noexcept
+sirius_status sirius::c_api::start_observing_batches(
+  sirius_prepared_plan** prepared,
+  sirius_execution** out_execution,
+  ArrowArrayStream* out_stream,
+  sirius_error** error,
+  op::arrow_batch_observer observe,
+  output::host_buffer_allocator allocate) noexcept
 {
   using namespace sirius;
   using namespace sirius::c_api;
   if (out_execution) *out_execution = nullptr;
-  if (out_reader) *out_reader = nullptr;
+  if (out_stream) *out_stream = {};
   return invoke(error, [&] {
-    if (!prepared || !*prepared || !out_execution || !out_reader) {
+    if (!prepared || !*prepared || !out_execution) {
       return fail(
-        SIRIUS_INVALID_ARGUMENT, "A prepared plan and both output slots are required", error);
+        SIRIUS_INVALID_ARGUMENT, "A prepared plan and an execution output are required", error);
     }
     std::unique_ptr<sirius_prepared_plan> plan(std::exchange(*prepared, nullptr));
     auto options =
       std::make_shared<const operator_params>(plan->engine->get_config().get_operator_params());
-    auto lowered = planner::lower_prepared_plan(*plan->root, *options, *plan->engine);
 
-    auto execution     = std::make_unique<sirius_execution>();
-    execution->runtime = plan->engine;
-    execution->counts  = std::make_shared<execution_counts>();
-    auto graph =
-      duckdb::make_uniq<discard_sink>(std::move(lowered), execution->counts, std::move(observe));
+    auto execution               = std::make_unique<sirius_execution>();
+    execution->runtime           = plan->engine;
+    execution->result            = std::make_shared<arrow_result_state>();
+    execution->result->accepting = out_stream != nullptr;
+    auto graph                   = planner::lower_prepared_plan(*plan->root,
+                                              *options,
+                                              *plan->engine,
+                                              execution->result,
+                                              std::move(observe),
+                                              std::move(allocate));
+    std::unique_ptr<stream_state> reader;
+    if (out_stream) {
+      reader = std::make_unique<stream_state>(
+        plan->engine, execution->result, plan::acquire(plan->plan->root->schema.get()));
+    }
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
                                            .fuse_merges      = false};
     execution->worker =
       std::jthread([state = execution.get(), graph = std::move(graph), inputs = std::move(inputs)](
                      std::stop_token stop) mutable {
+        arrow_execution_outcome outcome;
         try {
           auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*state->runtime, [stop] {
                           return stop.stop_requested();
@@ -149,12 +227,19 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
             execution_error = std::current_exception();
             window.report_failure(execution_error);
           }
-          state->failure = std::move(window).finish().failure();
-          if (!state->failure) state->exception = std::move(execution_error);
+          if (auto failure = std::move(window).finish().failure()) {
+            outcome = std::move(*failure);
+          } else if (execution_error) {
+            outcome = std::move(execution_error);
+          }
         } catch (...) {
-          state->exception = std::current_exception();
+          outcome = std::current_exception();
         }
+        state->result->finish(std::move(outcome));
       });
+    if (out_stream) {
+      *out_stream = {get_schema, get_next, get_last_error, release_stream, reader.release()};
+    }
     *out_execution = execution.release();
     return sirius_status{SIRIUS_SUCCESS};
   });
@@ -162,10 +247,10 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
 
 sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
                                          sirius_execution** out_execution,
-                                         sirius_batch_reader** out_reader,
+                                         ArrowArrayStream* out_stream,
                                          sirius_error** error) noexcept
 {
-  return sirius::c_api::start_observing_batches(prepared, out_execution, out_reader, error, {});
+  return sirius::c_api::start_observing_batches(prepared, out_execution, out_stream, error, {});
 }
 
 sirius_status sirius_execution_wait(sirius_execution** execution,
@@ -180,12 +265,10 @@ sirius_status sirius_execution_wait(sirius_execution** execution,
     }
     std::unique_ptr<sirius_execution> state(std::exchange(*execution, nullptr));
     state->worker.join();
-    if (state->exception) std::rethrow_exception(state->exception);
-    if (state->failure) {
-      return fail(execution_status(state->failure->cause), state->failure->detail, error);
-    }
-    *out_report = {state->counts->rows.load(std::memory_order_relaxed),
-                   state->counts->batches.load(std::memory_order_relaxed)};
+    const auto status = result_status(*state->result->outcome, error);
+    if (status != SIRIUS_SUCCESS) return status;
+    *out_report = {state->result->rows.load(std::memory_order_relaxed),
+                   state->result->batch_count.load(std::memory_order_relaxed)};
     return sirius_status{SIRIUS_SUCCESS};
   });
 }

@@ -21,15 +21,15 @@ namespace sirius {
  * @brief Own the resources of an initialized Sirius engine.
  *
  * Construction resolves configuration against available hardware and starts the
- * engine. The engine shuts down when its last owner, this context or a prepared plan,
- * is destroyed. There is no partially initialized
- * public state and no explicit initialization or shutdown operation.
+ * engine. Releasing the last engine owner shuts down the engine on the releasing thread.
  *
  * Only one active Sirius engine is supported per process, including engines
- * managed by other Sirius integrations. This restriction is not enforced: callers
- * must ensure engine lifetimes do not overlap. An engine lives until its Context and
- * every PreparedPlan made from it are destroyed. Constructing another
- * context may succeed, but shared runtime resources can interfere with each other.
+ * managed by other Sirius integrations. Callers must ensure engine lifetimes do not
+ * overlap. Before creating another engine, destroy the Context and all of its
+ * PreparedPlan, Execution, and BatchReader objects that still own their handles,
+ * including readers at end of output. Release any Arrow streams transferred by
+ * BatchReader::release() as well. Exported RecordBatch objects and Arrow arrays
+ * own independent host memory.
  * Multiple configurations may exist independently of the active context.
  * Destruction does not reset all process-wide settings: changing
  * `sirius.executor.downgrade.copy_chunk_bytes` after a successful creation is unsupported.
@@ -91,7 +91,6 @@ class Context {
   }
 
   /// Release this handle's engine reference without throwing.
-  /// Prepared plans retain the engine until the last owner releases it.
   /// An unrecoverable failure to stop workers or destroy resources terminates the process.
   ///
   /// @code{.cpp}
@@ -117,8 +116,8 @@ class Context {
    *         - ErrorCode::internal_error if the engine has failed and can no longer run
    *           plans, or on an unexpected failure.
    *
-   * Preparation currently supports a Parquet scan of a local file with optional filters; S3
-   * sources are unsupported. It resolves relative scan paths against the working directory,
+   * The plan root must be an explicit Arrow result collector over a local Parquet scan
+   * with optional filters. Preparation resolves relative scan paths against the working directory,
    * and never changes the plan, opens files, builds operators or admits a query. The same as
    * prepare_with() with PrepareOptions::defaults().
    *

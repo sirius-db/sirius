@@ -18,9 +18,13 @@ struct prepared_filter {
   std::unique_ptr<const ast::node> predicate;
 };
 
+struct prepared_arrow_result_collector {
+  std::unique_ptr<const prepared_node> input;
+};
+
 struct prepared_node {
   const sirius_plan_node& plan_node;  ///< Original node, retained by the prepared plan.
-  std::variant<bound_parquet_scan, prepared_filter> binding;
+  std::variant<bound_parquet_scan, prepared_filter, prepared_arrow_result_collector> binding;
 };
 
 }  // namespace sirius::planner

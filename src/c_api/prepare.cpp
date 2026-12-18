@@ -21,6 +21,7 @@ struct sirius_prepare_options {
 };
 
 namespace sirius::c_api {
+using planner::prepared_arrow_result_collector;
 using planner::prepared_filter;
 using planner::prepared_node;
 
@@ -72,6 +73,19 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
                                     planner::lower_prepared_expression(*filter->predicate)}});
   }
   throw prepare_failure(SIRIUS_UNSUPPORTED, "Preparation does not support this plan node");
+}
+
+std::unique_ptr<const prepared_node> bind_root(const sirius_plan_node& root)
+{
+  const auto* collector = std::get_if<plan::arrow_result_collector>(&root.value);
+  if (!collector) {
+    throw prepare_failure(SIRIUS_UNSUPPORTED, "Plan root must be an Arrow result collector");
+  }
+  for (const auto& field : root.schema->fields) {
+    arrow_format(field.type);
+  }
+  return std::make_unique<prepared_node>(
+    prepared_node{root, prepared_arrow_result_collector{bind_node(*collector->input)}});
 }
 
 }  // namespace
@@ -133,6 +147,8 @@ void verify_sources(const prepared_node& node,
     verify_parquet_files(*scan, manager, source_check);
   } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
     verify_sources(*filter->input, manager, source_check);
+  } else if (const auto* collector = std::get_if<prepared_arrow_result_collector>(&node.binding)) {
+    verify_sources(*collector->input, manager, source_check);
   } else {
     throw prepare_failure(SIRIUS_UNSUPPORTED,
                           "Source verification does not support this plan node");
@@ -200,7 +216,7 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
       if (engine->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE) {
         engine->throw_runtime_unavailable();
       }
-      auto root = bind_node(*plan->root);
+      auto root = bind_root(*plan->root);
       if (options->source_check != SIRIUS_SOURCE_CHECK_AT_OPEN) {
         verify_sources(*root, engine->get_scan_manager(), options->source_check);
       }

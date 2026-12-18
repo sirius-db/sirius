@@ -100,9 +100,9 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
 
 /** Check that the engine can run a plan and bind its resources.
  *
- * Preparation currently supports a Parquet scan of a local file with optional filters; S3
- * sources are unsupported. It resolves relative scan paths against the working directory
- * and binds filter predicates to engine expressions. A filter predicate that expands to
+ * The plan root must be an explicit Arrow result collector. Its input can be a local
+ * Parquet scan with optional filters. Preparation resolves relative scan paths against the working
+ * directory and binds filter predicates to engine expressions. A filter predicate that expands to
  * more than 100,000 expression nodes after duplicating shared operands is unsupported.
  * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
@@ -117,7 +117,8 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
  * handle. On success, release *out_prepared with sirius_prepared_plan_destroy(). Failures
  * return:
  * - SIRIUS_INVALID_ARGUMENT if a required argument is NULL;
- * - SIRIUS_UNSUPPORTED if the plan has a node, source or expression this engine cannot run;
+ * - SIRIUS_UNSUPPORTED if the plan lacks an Arrow result collector at the root or has a node,
+ *   source or expression this engine cannot run;
  * - SIRIUS_BINDING_MISMATCH if a resource cannot be bound;
  * - SIRIUS_SOURCE_MISMATCH if a checked file cannot be read or does not match the plan;
  * - SIRIUS_ALLOCATION_FAILURE if memory runs out;
@@ -164,15 +165,30 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  * }
  * @endcode
  *
- * prepared, *prepared, out_execution and out_reader are required. After argument validation,
- * *prepared becomes NULL even if lowering or dispatch fails. On success *out_execution
- * owns the execution and *out_reader is NULL. The query runs to completion and discards its
- * batches in this version. Admission, source and query failures are delivered through
- * sirius_execution_wait(). Release without waiting via sirius_execution_destroy().
+ * prepared, *prepared and out_execution are required. Pass NULL for out_stream to run
+ * without materializing host results. After argument validation, *prepared becomes NULL
+ * even if lowering or dispatch fails. On success *out_execution owns the execution.
+ * If requested, *out_stream receives an Arrow C stream combining all admitted GPUs
+ * without guaranteed row order. Use it from one thread at a time, independently of
+ * the execution. The output slot must not contain a live stream. On failure it is cleared.
+ *
+ * get_schema is available immediately. get_next waits for retirement and delivers the
+ * buffered result. A successful read with NULL array release marks end of output,
+ * including on repeated reads. Failed queries yield no batches. Stream callbacks return
+ * errno codes (ECANCELED for cancellation, ENOMEM for allocation failure, EIO for source
+ * mismatch). Use get_last_error for a borrowed diagnostic and sirius_execution_wait()
+ * for the typed execution status.
+ *
+ * Release each exported schema and array separately. Both can outlive the stream and
+ * the engine. The stream retains the engine even at end of output. Call its release
+ * callback to discard unread batches and skip new conversions. A host allocation failure
+ * observed after the stream closes is discarded with the in-flight export. The execution
+ * continues and can still be waited on.
+ * sirius_execution_destroy() requests cancellation and waits for retirement.
  */
 SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
                                                        sirius_execution** out_execution,
-                                                       sirius_batch_reader** out_reader,
+                                                       struct ArrowArrayStream* out_stream,
                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
 /** Release a prepared plan and its references to the engine and plan. A NULL handle is

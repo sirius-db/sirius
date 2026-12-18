@@ -50,6 +50,8 @@ mod compute_node_service;
 mod engine;
 mod file_schema;
 mod fragment_executor;
+#[cfg(feature = "sirius-engine")]
+mod native_engine;
 mod proto;
 mod prpc;
 mod result_encoder;

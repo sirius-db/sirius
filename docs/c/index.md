@@ -131,29 +131,32 @@ consumes a registry yet.
 
 Use sirius_context_create() with a built configuration and release the result
 with sirius_context_destroy(). Hardware discovery and resource allocation happen
-at creation. Only one active engine context per process is supported; callers
-must enforce that restriction. See sirius_context for process-wide settings and
-lifetime constraints.
+at creation. Only one active Sirius engine per process is supported, including
+other Sirius integrations. Before creating another engine, destroy the context and
+all of its prepared plans, executions, and Arrow streams, including streams that
+have reached end of output. The last owner shuts down the engine on the releasing thread.
+Exported Arrow batches own independent host memory. See sirius_context for other
+process-wide settings.
 
 ## Physical plan construction
 
 Construct plans without a context, a GPU, or any file or network access. The initial subset
 supports Boolean and Int64 fields, a Parquet scan of a local file or an S3 object with an
-explicit schema, typed column references and literals, comparisons, and filters. Each factory
-returns a complete immutable object or an error. Schema names and column types are checked
-during construction. Field names are case-sensitive. Preparation checks engine
-support. The scan verifies each file's schema at open. An opt-in mode also
-verifies it during preparation.
+explicit schema, typed column references and literals, comparisons, filters, and an Arrow result
+collector. Each factory returns a complete immutable object or an error. Schema names and column
+types are checked during construction. Field names are case-sensitive. Preparation checks engine
+support. The scan verifies each file's schema at open. An opt-in mode also verifies it during
+preparation.
 
 ```text
-ParquetScan(schema, location) → Filter(predicate) → Plan
+ParquetScan(schema, location) → Filter(predicate) → ArrowResultCollector → Plan
 predicate = comparison(column, literal)
 ```
 
 Use sirius_schema_create(), sirius_plan_scan_parquet(), sirius_expression_column(),
 sirius_expression_literal_int64(), sirius_expression_compare(), sirius_plan_filter(),
-and sirius_plan_from_root() to build a scan with an integer predicate. See the
-[complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
+sirius_plan_arrow_result_collector(), and sirius_plan_from_root() to build an executable plan. See
+the [complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
 for error handling and ownership cleanup.
 
 Use sirius_plan_from_substrait() to construct the same owned plan handle from
@@ -210,6 +213,8 @@ construction operations return SIRIUS_INVALID_ARGUMENT.
 
 sirius_context_prepare() checks that a context can run a plan and binds it, using
 bindings from sirius_bindings_local(). The local runtime selects GPUs when execution starts.
+The plan root must be an explicit Arrow result collector. To prepare an imported Substrait plan,
+pass its root to sirius_plan_arrow_result_collector() and create a new plan from that collector.
 Preparation opens no files unless sirius_context_prepare_with() asks for an early source check.
 `<sirius-c/plan/prepare.h>` documents each function.
 
@@ -221,9 +226,40 @@ query failures are returned by `sirius_execution_wait()`, which consumes the exe
 returns row and batch counts on success. The execution retains the engine after its context
 handle is destroyed.
 
-The reader output is NULL in this version. The query runs and releases each output batch
-after counting it. To abandon an execution, call `sirius_execution_destroy()` to request
-cancellation and wait for retirement.
+Pass a pointer to a caller-owned [ArrowArrayStream](https://arrow.apache.org/docs/format/CStreamInterface.html)
+to receive the host result across the admitted GPUs, or pass NULL to skip materialization.
+The schema is available immediately. Reads wait for execution to finish and return
+buffered batches. A successful read with a NULL array release callback marks end of output.
+
+```c
+struct ArrowArrayStream stream = {0};
+sirius_execution *execution = NULL;
+sirius_status status = sirius_prepared_plan_start(&prepared, &execution, &stream, NULL);
+if (status == SIRIUS_SUCCESS) {
+  struct ArrowArray batch = {0};
+  int rc;
+  while ((rc = stream.get_next(&stream, &batch)) == 0 && batch.release) {
+    /* Consume the batch here. */
+    batch.release(&batch);
+  }
+  if (rc != 0) {
+    const char *message = stream.get_last_error(&stream);
+    if (message) fprintf(stderr, "%s\n", message);
+  }
+  stream.release(&stream);
+  sirius_execution_report report;
+  status = sirius_execution_wait(&execution, &report, NULL);
+}
+```
+
+Stream callbacks return errno codes. For example, cancellation yields `ECANCELED`
+and wait returns `SIRIUS_CANCELLED`. Copy any diagnostic before the next stream operation.
+Release schemas obtained with `stream.get_schema` and batches independently. Both can
+outlive the stream and engine.
+
+Releasing the stream discards unread batches and skips new conversions. When a host allocation
+failure is observed after the stream closes, the in-flight export is discarded and the query
+continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
 
 ## Ownership and errors
 

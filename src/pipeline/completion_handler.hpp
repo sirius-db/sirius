@@ -28,6 +28,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -282,7 +283,11 @@ class completion_handler {
   [[nodiscard]] transparent::failure_cause failure() const
   {
     std::lock_guard lock(failure_mutex_);
-    return failure_;
+    try {
+      return failure_;
+    } catch (std::bad_alloc const&) {
+      return {failure_.cause, {}};
+    }
   }
   [[nodiscard]] std::optional<op::scan::verdict_reason> failure_reason() const
   {

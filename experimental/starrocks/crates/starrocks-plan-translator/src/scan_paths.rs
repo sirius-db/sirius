@@ -62,16 +62,29 @@ impl ScanFilePaths {
     /// Ranges arrive either per node (`per_node_scan_ranges`) or, for pipeline
     /// fragments, per driver sequence (`node_to_per_driver_seq_scan_ranges`);
     /// both are collected.
-    pub(crate) fn from_fragment(
+    pub(crate) fn from_fragment<T>(
         params: &TExecPlanFragmentParams,
-        desc: &DescriptorTable,
+        desc: &DescriptorTable<T>,
+    ) -> Result<Self> {
+        Self::from_fragment_checked(params, desc, |_, _| Ok(()))
+    }
+
+    /// Apply target-specific assignment constraints before normalizing ranges.
+    pub(crate) fn from_fragment_checked<T>(
+        params: &TExecPlanFragmentParams,
+        desc: &DescriptorTable<T>,
+        check: impl Fn(i32, &[TScanRangeParams]) -> Result<()>,
     ) -> Result<Self> {
         let mut paths = Self::default();
+        let mut add = |node_id, ranges: &[TScanRangeParams]| {
+            check(node_id, ranges)?;
+            paths.add_ranges(node_id, ranges, desc)
+        };
         let Some(exec_params) = params.params.as_ref() else {
             return Ok(paths);
         };
         for (node_id, ranges) in &exec_params.per_node_scan_ranges {
-            paths.add_ranges(*node_id, ranges, desc)?;
+            add(*node_id, ranges)?;
         }
         if let Some(per_driver) = exec_params.node_to_per_driver_seq_scan_ranges.as_ref() {
             for (node_id, per_seq) in per_driver {
@@ -87,7 +100,7 @@ impl ScanFilePaths {
                     ));
                 }
                 for ranges in per_seq.values() {
-                    paths.add_ranges(*node_id, ranges, desc)?;
+                    add(*node_id, ranges)?;
                 }
             }
         }
@@ -105,11 +118,11 @@ impl ScanFilePaths {
     }
 
     /// Validates and appends parquet paths and byte ranges in `ranges` to `node_id`.
-    fn add_ranges(
+    fn add_ranges<T>(
         &mut self,
         node_id: i32,
         ranges: &[TScanRangeParams],
-        desc: &DescriptorTable,
+        desc: &DescriptorTable<T>,
     ) -> Result<()> {
         for range in ranges {
             // Incremental delivery: more ranges follow through deliver_scan_ranges, which this
@@ -283,10 +296,10 @@ impl ScanFilePaths {
     }
 
     /// Rejects scan-range params outside the supported `FILES()`-query slice.
-    fn check_params(
+    fn check_params<T>(
         node_id: i32,
         params: &TBrokerScanRangeParams,
-        desc: &DescriptorTable,
+        desc: &DescriptorTable<T>,
     ) -> Result<()> {
         // Only FILES() *query* scans are plain reads; LOAD and FILES_INSERT carry
         // load semantics (strict mode, transforms) this translation does not model.

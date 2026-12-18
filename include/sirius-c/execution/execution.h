@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <sirius-c/arrow.h>
 #include <sirius-c/error.h>
 
 #ifdef __cplusplus
@@ -15,10 +16,9 @@ extern "C" {
  */
 typedef struct sirius_execution sirius_execution;
 
-/** Reserved for the output reader returned by a future version of start. */
-typedef struct sirius_batch_reader sirius_batch_reader;
-
-/** Counts of batches and rows that reached the end of a successful execution. */
+/** Counts of rows and nonempty batches in the single logical result across admitted GPUs.
+ * Counts are available even when the caller skips or drops the host stream.
+ */
 typedef struct sirius_execution_report {
   uint64_t rows;
   uint64_t batches;

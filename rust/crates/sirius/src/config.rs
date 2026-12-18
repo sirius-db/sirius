@@ -98,7 +98,7 @@ fn configuration_error(error: Error) -> ConfigError {
 /// # Ok::<(), ConfigError>(())
 /// ```
 pub struct ContextConfig {
-    inner: ConfigHandle,
+    pub(crate) inner: ConfigHandle,
 }
 
 impl Clone for ContextConfig {
