@@ -24,6 +24,7 @@
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/log_test_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/tpch_queries.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
@@ -788,6 +789,87 @@ TEST_CASE_METHOD(GPUExecutionParquetFixture,
                  "[integration][gpu_execution][parquet][limit]")
 {
   compare_gpu_vs_cpu("select n_nationkey from nation limit 10;");
+}
+
+TEST_CASE_METHOD(GPUExecutionDuckDBFixture,
+                 "gpu_execution - unsupported LIMIT bounds fall back before execution",
+                 "[integration][gpu_execution][limit][fallback]")
+{
+  // Keep the expressions non-foldable while making the expected row count deterministic.
+  auto check_bounds = [&](const char* bounds, const char* diagnostic, std::int64_t first_key) {
+    auto sql = std::string("SELECT n_nationkey FROM nation ORDER BY n_nationkey ") + bounds;
+    INFO(sql);
+    auto before = sirius::test::get_transparent_execution_stats(*con);
+    auto result = con->Query(sql);
+    REQUIRE(result);
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 3);
+    for (std::int64_t row = 0; row < 3; ++row) {
+      CHECK(result->Collection().GetValue(0, row).GetValue<std::int64_t>() == first_key + row);
+    }
+    sirius::test::require_transparent_execution_delta(
+      before,
+      sirius::test::get_transparent_execution_stats(*con),
+      /*expected_rebind_delta=*/0,
+      /*expected_fallback_delta=*/1,
+      /*expected_execution_delta=*/0);
+
+    sirius::test::scoped_sirius_setting no_fallback(*con, "enable_duckdb_fallback", false);
+    auto strict = con->Query(sql);
+    REQUIRE(strict);
+    REQUIRE(strict->HasError());
+    CHECK(strict->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+    CHECK(strict->GetError().find(diagnostic) != std::string::npos);
+  };
+  constexpr auto constant   = "Streaming limit requires constant limit/offset";
+  constexpr auto percentage = "Percentage limit not supported in GPU";
+  check_bounds("LIMIT (3 + 0 * random())", constant, 0);
+  check_bounds("LIMIT 3 OFFSET (1 + 0 * random())", constant, 1);
+  check_bounds("OFFSET 22", constant, 22);
+  check_bounds("LIMIT 12%", percentage, 0);
+  check_bounds("LIMIT (12 + 0 * random())%", percentage, 0);
+}
+
+TEST_CASE_METHOD(GPUExecutionDuckDBFixture,
+                 "gpu_execution - prepared LIMIT and OFFSET bind before GPU planning",
+                 "[integration][gpu_execution][limit]")
+{
+  sirius::test::scoped_sirius_setting no_fallback(*con, "enable_duckdb_fallback", false);
+  REQUIRE_FALSE(con->Query("PREPARE bounded AS SELECT 42 LIMIT $1")->HasError());
+  auto offset = con->Prepare("SELECT 42 LIMIT 1 OFFSET $1");
+  REQUIRE_FALSE(offset->HasError());
+
+  for (std::int64_t bound : {1, 0, 1}) {
+    CAPTURE(bound);
+    auto before  = sirius::test::get_transparent_execution_stats(*con);
+    auto limited = con->Query("EXECUTE bounded(" + std::to_string(bound) + ")");
+    REQUIRE_FALSE(limited->HasError());
+    CHECK(limited->RowCount() == bound);
+    auto skipped = offset->Execute(bound);
+    REQUIRE_FALSE(skipped->HasError());
+    CHECK(skipped->RowCount() == 1 - bound);
+    sirius::test::require_transparent_execution_delta(
+      before, sirius::test::get_transparent_execution_stats(*con), 2, 0, 2);
+  }
+
+  // The optimizer can remove the parameter from the expression during PREPARE.
+  for (auto const* sql :
+       {"SELECT 42 LIMIT (CASE WHEN true THEN 1::BIGINT ELSE $1::BIGINT END)",
+        "SELECT 42 LIMIT 1 OFFSET (CASE WHEN true THEN 0::BIGINT ELSE $1::BIGINT END)"}) {
+    INFO(sql);
+    auto folded = con->Prepare(sql);
+    REQUIRE_FALSE(folded->HasError());
+    auto before = sirius::test::get_transparent_execution_stats(*con);
+    auto result = folded->Execute(std::int64_t{1});
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->RowCount() == 1);
+    sirius::test::require_transparent_execution_delta(
+      before, sirius::test::get_transparent_execution_stats(*con), 1, 0, 1);
+  }
+
+  auto percentage = con->Prepare("SELECT 42 LIMIT 50% OFFSET $1");
+  REQUIRE(percentage->HasError());
+  CHECK(percentage->GetError().find("Percentage limit not supported in GPU") != std::string::npos);
 }
 
 TEST_CASE_METHOD(GPUExecutionDuckDBFixture,
