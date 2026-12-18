@@ -592,7 +592,7 @@ TEST_CASE("A straddling RANGE group routes a same-batch interval and remote keys
   carries.following = {{cudf::data_type{cudf::type_id::INT64}, __int128_t{2}}};
   std::vector<std::unique_ptr<cudf::column>> scan;
   scan.push_back(make_nullable_i32({4, 3, 2, 1}, stream, mr));
-  auto const endpoints = make_nullable_i32({10, 20}, stream, mr);
+  auto const endpoints       = make_nullable_i32({10, 20}, stream, mr);
   cudf::size_type const zero = 0;
   rmm::device_scalar<cudf::size_type> valid_route(zero, stream, mr);
   auto const reply = answer_window_range_fragment(plan,
@@ -702,14 +702,14 @@ TEST_CASE("Benchmark ordered RANGE owner endpoint lookup", "[.][range_endpoint_b
           for (int const ticks : {0, 32768}) {
             CAPTURE(name, n, m, spacing, distribution, ticks);
             endpoint const frame{endpoint::kind::offset, -ticks};
-            auto const original  = make_keys(m, [&](auto row) { return needle(row) - ticks; });
-            auto const raw       = original->view();
-            auto const lookup    = [&] {
+            auto const original = make_keys(m, [&](auto row) { return needle(row) - ticks; });
+            auto const raw      = original->view();
+            auto const lookup   = [&] {
               return resolve_shifted_window_range(keys, raw, {}, 0, order, frame, side, stream, mr);
             };
             {
               auto const result = lookup();
-              auto const rows = sirius::test::operator_utils::copy_column_to_host<size_type>(
+              auto const rows   = sirius::test::operator_utils::copy_column_to_host<size_type>(
                 result->view(), stream);
               REQUIRE(rows.size() == static_cast<std::size_t>(m));
               for (size_type row = 0; row < m; ++row) {
@@ -745,22 +745,19 @@ TEST_CASE("Benchmark ordered RANGE owner endpoint lookup", "[.][range_endpoint_b
   run.operator()<std::int64_t>("timestamp_us", cudf::data_type{type_id::TIMESTAMP_MICROSECONDS});
 }
 
-TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
-          "[.][range_post_sort_bench]")
+enum class bench_key { integer, decimal, timestamp };
+
+void benchmark_post_sort(std::size_t batches, bench_key kind, bool sweep)
 {
   auto manager                   = sirius::test::operator_utils::initialize_memory_manager(1);
   auto& space                    = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
   auto stream                    = space.acquire_stream();
   auto mr                        = space.get_default_allocator();
   constexpr cudf::size_type rows = 1 << 21;
-  constexpr cudf::size_type group_rows = 8191;
-  std::size_t const batches            = GENERATE(4, 16, 32);
-  enum class key_kind { integer, decimal, timestamp };
-  auto const kind     = GENERATE(key_kind::integer, key_kind::decimal, key_kind::timestamp);
-  bool const temporal = kind == key_kind::timestamp;
-  bool const decimal  = kind == key_kind::decimal;
-  auto const batch_rows                = static_cast<cudf::size_type>(rows / batches);
-  using stage                          = sirius_physical_window_endpoint;
+  bool const temporal            = kind == bench_key::timestamp;
+  bool const decimal             = kind == bench_key::decimal;
+  auto const width               = static_cast<cudf::size_type>(rows / batches);
+  using stage                    = sirius_physical_window_endpoint;
   using sirius::test::operator_utils::copy_column_to_host;
   auto const i64    = cudf::data_type{cudf::type_id::INT64};
   auto const bigint = sirius::logical_type::make(sirius::type_id::BIGINT);
@@ -774,27 +771,37 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
                          : decimal ? sirius::logical_type::make_decimal(18, 2)
                                    : bigint;
   auto const key_label = temporal ? "timestamp_us" : decimal ? "decimal64" : "int64";
-  if (batches == 4 && kind == key_kind::integer) {
+  if (sweep || (batches == 4 && kind == bench_key::integer)) {
     std::cout << "variant,key_type,batches,iteration,warmup,route_workspace_bytes,index_ms,route_"
                  "ms,reply_ms,assembly_ms,"
                  "logical_pairs,requests,remote_requests,request_bytes,reply_bytes,"
-                 "owner_bounds_uploaded,host_bound_comparisons,device_bound_searches,lookup\n";
+                 "owner_bounds_uploaded,host_bound_comparisons,device_bound_searches,lookup,shift,"
+                 "group_rows,cut_delta,max_remote_sources\n";
   }
-  for (std::string_view name :
-       {"ungrouped", "integer", "string", "null", "composite", "small_groups"}) {
-    bool const small_groups = name == "small_groups";
-    auto const shift        = small_groups ? 1024 : 32768;
+  auto run = [&](std::string_view name,
+                 std::string_view variant,
+                 cudf::size_type shift,
+                 cudf::size_type group_rows = 0,
+                 int perturb                = 0,
+                 bool hot                   = false) {
+    // Keep the sorted relation identical when moving every interior cut.
+    auto cut = [&](std::size_t b) {
+      return static_cast<cudf::size_type>(b * width) + (b && b < batches ? perturb : 0);
+    };
+    // With displacement N every key before the gap lands on the first key
+    // of the final batch, and every key in the final batch misses.
+    auto key_at = [&](std::int64_t id) { return id + (hot && id >= rows - width ? rows : 0); };
     window_frame const frame{
       frame_unit::range, frame_range_offset{shift, false}, frame_unbounded{}};
     duckdb::vector<sirius::logical_type> types{logical};
     std::vector<cudf::data_type> physical_types{key_type};
     std::vector<cudf::size_type> groups;
-    if (name != "ungrouped") {
+    if (variant != "ungrouped") {
       groups.push_back(1);
-      types.push_back(name == "string" ? string : bigint);
-      physical_types.push_back(name == "string" ? cudf::data_type{cudf::type_id::STRING} : i64);
+      types.push_back(variant == "string" ? string : bigint);
+      physical_types.push_back(variant == "string" ? cudf::data_type{cudf::type_id::STRING} : i64);
     }
-    if (name == "composite") {
+    if (variant == "composite") {
       groups.push_back(2);
       types.push_back(string);
       physical_types.push_back(cudf::data_type{cudf::type_id::STRING});
@@ -810,8 +817,9 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
     result_types.push_back(bigint);
     std::vector<std::shared_ptr<cucascade::data_batch>> input;
     for (std::size_t b = 0; b < batches; ++b) {
-      cudf::numeric_scalar<std::int64_t> const first(b * batch_rows, true, stream, mr);
-      cudf::numeric_scalar<std::int64_t> const key(17, name != "null", stream, mr);
+      auto const batch_rows = cut(b + 1) - cut(b);
+      cudf::numeric_scalar<std::int64_t> const first(key_at(cut(b)), true, stream, mr);
+      cudf::numeric_scalar<std::int64_t> const key(17, variant != "null", stream, mr);
       cudf::string_scalar const label("constant", true, stream, mr);
       std::vector<std::unique_ptr<cudf::column>> columns;
       auto ticks = cudf::sequence(batch_rows, first, stream, mr);
@@ -821,16 +829,16 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
       } else {
         columns.push_back(std::move(ticks));
       }
-      if (small_groups) {
+      if (group_rows != 0) {
         auto const keys = cudf::bit_cast(columns.front()->view(), i64);
         cudf::numeric_scalar<std::int64_t> const size(group_rows, true, stream, mr);
         columns.push_back(
           cudf::binary_operation(keys, size, cudf::binary_operator::DIV, i64, stream, mr));
       } else if (!groups.empty()) {
-        auto const& scalar = name == "string" ? static_cast<cudf::scalar const&>(label) : key;
+        auto const& scalar = variant == "string" ? static_cast<cudf::scalar const&>(label) : key;
         columns.push_back(cudf::make_column_from_scalar(scalar, batch_rows, stream, mr));
       }
-      if (name == "composite") {
+      if (variant == "composite") {
         columns.push_back(cudf::make_column_from_scalar(label, batch_rows, stream, mr));
       }
       input.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
@@ -841,7 +849,7 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
     stream.sync();
     for (int i = 0; i <= 3; ++i) {
       // The constrained run is smaller than a dense remote payload for any batch count.
-      std::size_t const route_budget = i == 3 && !small_groups ? 128 * 1024 : 0;
+      std::size_t const route_budget = !sweep && i == 3 && group_rows == 0 ? 128 * 1024 : 0;
       auto const index               = std::make_shared<window_range_index>();
       sirius_physical_window_index index_op(types, rows, {groups, order}, {}, index, plan);
       stage route(types, rows, plan, index, *displaced, stage::phase::route);
@@ -890,6 +898,12 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
           self_payloads += position.batch == owner;
         }
       }
+      std::vector<std::size_t> fan_in(batches);
+      for (auto const& [source, owner] : logical_pairs) {
+        if (source != owner) { ++fan_in[owner]; }
+      }
+      auto const max_fan_in = *std::max_element(fan_in.begin(), fan_in.end());
+      if (hot) { REQUIRE(fan_in.back() == batches - 1); }
       auto const reply_ms = timed([&] { drain(reply); });
       std::vector<std::unique_ptr<operator_data>> outputs;
       auto const assembly_ms = timed([&] {
@@ -906,18 +920,23 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
         auto const keys =
           copy_column_to_host<std::int64_t>(cudf::bit_cast(table.column(0), i64), stream);
         auto const counts = copy_column_to_host<std::int64_t>(table.column(types.size()), stream);
-        auto correct      = true;
+        auto const batch_rows = cut(b + 1) - cut(b);
+        REQUIRE(table.num_rows() == batch_rows);
+        auto correct = true;
         for (cudf::size_type row = 0; row < batch_rows && correct; ++row) {
-          auto const id = static_cast<std::int64_t>(b * batch_rows + row);
-          auto const end =
-            small_groups ? std::min<std::int64_t>(rows, (id / group_rows + 1) * group_rows) : rows;
-          correct = keys[row] == id && counts[row] == std::max<std::int64_t>(0, end - id - shift);
+          auto const id  = static_cast<std::int64_t>(cut(b) + row);
+          auto const end = group_rows != 0
+                             ? std::min<std::int64_t>(rows, (id / group_rows + 1) * group_rows)
+                             : rows;
+          auto const expected =
+            hot ? (b + 1 == batches ? 0 : width) : std::max<std::int64_t>(0, end - id - shift);
+          correct = keys[row] == key_at(id) && counts[row] == expected;
         }
         REQUIRE(correct);
       }
       auto const rt = route.transfers();
       auto const rp = reply.transfers();
-      if (!small_groups) {
+      if (!sweep && group_rows == 0) {
         CHECK(logical_pairs.size() == 2 * batches - 1);
         CHECK(rt.owner_bounds_uploaded == 2 * batches - 1);
         if (route_budget == 0) {
@@ -932,17 +951,44 @@ TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
         CHECK(rt.routed_bytes == (batches - 1) * shift * sizeof(std::int64_t) +
                                    self_payloads * sizeof(cudf::size_type));
       }
-      auto const lookup = rt.payloads == 0        ? "none"
-                          : (temporal || decimal) ? "typed_cut"
-                                                  : "fused_int64";
+      auto const lookup = rt.payloads == 0 ? "none" : "typed_raw";
       std::cout << name << ',' << key_label << ',' << batches << ',' << i << ',' << (i == 0) << ','
                 << route_budget << ',' << index_ms << ',' << route_ms << ',' << reply_ms << ','
                 << assembly_ms << ',' << logical_pairs.size() << ',' << rt.payloads << ','
                 << rt.remote_payloads << ',' << rt.routed_bytes << ',' << rp.routed_bytes << ','
                 << rt.owner_bounds_uploaded << ',' << rt.owner_bound_comparisons << ','
-                << rt.owner_bound_searches << ',' << lookup << '\n';
+                << rt.owner_bound_searches << ',' << lookup << ',' << shift << ',' << group_rows
+                << ',' << perturb << ',' << max_fan_in << '\n';
     }
+  };
+  if (sweep) {
+    for (auto shift :
+         {1, width / 4, width - 1, width, width + 1, 4 * width, rows - 1, rows, rows + 1}) {
+      run("uniform", "ungrouped", shift);
+    }
+    run("hot", "ungrouped", rows, 0, 0, true);
+    for (int delta : {-1, 0, 1}) {
+      run("cuts", "integer", 1, width, delta);
+    }
+  } else {
+    for (std::string_view name : {"ungrouped", "integer", "string", "null", "composite"}) {
+      run(name, name, 32768);
+    }
+    run("small_groups", "integer", 1024, 8191);
   }
+}
+
+TEST_CASE("Benchmark index through assembly for RANGE on fixed physical cuts",
+          "[.][range_post_sort_bench]")
+{
+  auto const batches = GENERATE(4, 16, 32);
+  auto const kind    = GENERATE(bench_key::integer, bench_key::decimal, bench_key::timestamp);
+  benchmark_post_sort(batches, kind, false);
+}
+
+TEST_CASE("Displaced RANGE boundary and destination sensitivity", "[.][range_skew_bench]")
+{
+  benchmark_post_sort(16, bench_key::integer, true);
 }
 
 TEST_CASE("Ordered RANGE cuts match the predecessor and successor oracle",
@@ -956,13 +1002,13 @@ TEST_CASE("Ordered RANGE cuts match the predecessor and successor oracle",
   auto const side       = GENERATE(window_endpoint_side::prefix, window_endpoint_side::suffix);
   auto const delta      = GENERATE(-40, -5, 5, 40);
   auto const type       = GENERATE(cudf::data_type{cudf::type_id::INT8},
-                                   cudf::data_type{cudf::type_id::INT16},
-                                   cudf::data_type{cudf::type_id::INT32},
-                                   cudf::data_type{cudf::type_id::INT64},
-                                   cudf::data_type{cudf::type_id::DECIMAL32, -2},
-                                   cudf::data_type{cudf::type_id::DECIMAL64, -2},
-                                   cudf::data_type{cudf::type_id::DECIMAL128, -2},
-                                   cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS});
+                             cudf::data_type{cudf::type_id::INT16},
+                             cudf::data_type{cudf::type_id::INT32},
+                             cudf::data_type{cudf::type_id::INT64},
+                             cudf::data_type{cudf::type_id::DECIMAL32, -2},
+                             cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                             cudf::data_type{cudf::type_id::DECIMAL128, -2},
+                             cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS});
   auto const direction  = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
   window_key_spec const spec{{}, {{0}, {direction}, {cudf::null_order::AFTER}}};
   using kind = framed_window_plan::range_endpoint::kind;
@@ -1421,9 +1467,9 @@ TEST_CASE("Constant partition keys preserve cut displaced RANGE results",
       auto const [source, start] = decode_window_endpoint_slot(ranges.size(), slot);
       auto const batch           = requests.get_data_batch_by_position(slot, owner)->to_read_only();
       batch.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
-      auto const payload   = sirius::get_cudf_table_view(batch);
-      auto const domain    = decode_window_range_domain(ranges, fragments, source, owner, start);
-      auto const rows      = dense_window_range_request_rows(domain, start, payload, stream, mr);
+      auto const payload = sirius::get_cudf_table_view(batch);
+      auto const domain  = decode_window_range_domain(ranges, fragments, source, owner, start);
+      auto const rows    = dense_window_range_request_rows(domain, start, payload, stream, mr);
       for (auto i = 0; i < rows; ++i) {
         auto const row = cuts[source] + start + i;
         REQUIRE(actual_owner.at(row) == -1);
@@ -1708,9 +1754,9 @@ TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
     plan_framed_window({i32, i32, i32}, {0}, order, {{aggregate_id::count_star, 0, frame}});
   auto const displaced = select_displaced_window_frame(plan);
   REQUIRE(displaced);
-  auto const index                = std::make_shared<window_range_index>();
-  auto const crossing_start       = 3 + contained_rows;
-  auto const total                = 2 * rows + crossing_start;
+  auto const index          = std::make_shared<window_range_index>();
+  auto const crossing_start = 3 + contained_rows;
+  auto const total          = 2 * rows + crossing_start;
   sirius_physical_window_index index_op(types, total, {{0}, order}, {}, index, plan);
   stage route(types, total, plan, index, *displaced, stage::phase::route);
   stage reply(types, total, plan, index, *displaced, stage::phase::reply);

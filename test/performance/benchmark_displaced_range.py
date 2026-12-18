@@ -26,7 +26,7 @@ PARTITIONS = {
 }
 
 
-def main():
+def main(argv=None, *, shared_input=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--batch-rows", default=2**20, type=int)
@@ -53,7 +53,12 @@ def main():
         type=Path,
         default=BUILD / "extension/sirius/sirius.duckdb_extension",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--hot-rows",
+        type=int,
+        help="isolate this many rows across a gap at the destination end (shift must equal N)",
+    )
+    args = parser.parse_args(argv)
     rows = args.batch_rows * args.batches
     default_group_rows = 32 if args.large_group else rows
     group_rows = default_group_rows if args.group_rows is None else args.group_rows
@@ -66,9 +71,34 @@ def main():
     if not one_group and {"absent", "null"}.intersection(partitions):
         parser.error("absent and null partition controls require one logical group")
 
+    if (
+        min(
+            args.batch_rows,
+            args.batches,
+            group_rows,
+            args.peer_rows,
+            args.key_step,
+            args.iterations,
+        )
+        < 1
+        or args.shift < 0
+    ):
+        parser.error("sizes and iterations must be positive and shift nonnegative")
+    if args.hot_rows is not None and not (
+        one_group
+        and 0 < args.hot_rows < rows
+        and args.shift == rows
+        and args.peer_rows == args.key_step == 1
+    ):
+        parser.error(
+            "--hot-rows requires one group, unit spacing, 0 < hot rows < N and shift N"
+        )
+
     output = args.output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=False)
-    parquet = sql_literal(output / "input.parquet")
+    # The campaign shares a deterministic input across displacements.
+    path = shared_input or output / "input.parquet"
+    parquet = sql_literal(path)
     group = f"id // {group_rows}"
     rank = f"id % {group_rows}"
     if args.large_group:
@@ -84,15 +114,21 @@ def main():
             f"CASE WHEN id < {start} THEN {rank} WHEN id < {end} THEN id - {start} "
             f"ELSE (id - {end}) % {group_rows} END"
         )
+    order_key = f"({rank}) // {args.peer_rows} * {args.key_step}"
+    if args.hot_rows is not None:
+        # Every hit selects the first row after the gap (last before it for prefix).
+        boundary = args.hot_rows if args.prefix else rows - args.hot_rows
+        order_key = f"id + CASE WHEN id >= {boundary} THEN {rows}::BIGINT ELSE 0 END"
     setup = f"""COPY (
         SELECT id, ({group})::INTEGER g,
                lpad(g::VARCHAR, 12, '0') gs, NULL::INTEGER gn,
-               (({rank}) // {args.peer_rows} * {args.key_step})::BIGINT x,
+               ({order_key})::BIGINT x,
                (1 + (17 * id + 3) % 97)::INTEGER v
         FROM range({rows}) r(id) ORDER BY hash(id, {args.seed}), id
     ) TO {parquet} (FORMAT PARQUET);"""
     cli = [str(args.duckdb.resolve()), "-no-init", "-batch", "-bail"]
-    subprocess.run(cli, input=setup, text=True, check=True)
+    if not path.exists():
+        subprocess.run(cli, input=setup, text=True, check=True)
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
     ).strip()
@@ -121,6 +157,7 @@ def main():
         "rows": rows,
         "group_rows": group_rows,
         "queries": queries,
+        "setup": setup,
     }
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2, default=str) + "\n"
