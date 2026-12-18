@@ -370,10 +370,11 @@ std::optional<std::vector<field>> build_fields(cudf::table_view const& keys,
                                                std::vector<cudf::order> const& column_order,
                                                std::vector<cudf::null_order> const& null_precedence,
                                                encoded_sort_options const& options,
-                                               ::cuda::stream_ref stream)
+                                               ::cuda::stream_ref stream,
+                                               rmm::device_async_resource_ref mr)
 {
   const auto rows     = keys.num_rows();
-  const auto policy   = rmm::exec_policy_nosync(stream);
+  const auto policy   = rmm::exec_policy_nosync(stream, mr);
   const auto range_of = [&](field const& f) {
     return thrust::transform_reduce(policy,
                                     thrust::make_counting_iterator<cudf::size_type>(0),
@@ -664,7 +665,7 @@ std::unique_ptr<cudf::column> encoded_sorted_order(
     }
   }
 
-  const auto fields = build_fields(keys, column_order, null_precedence, options, stream);
+  const auto fields = build_fields(keys, column_order, null_precedence, options, stream, mr);
   if (!fields) { return nullptr; }
   auto words = pack_words(*fields);
 
