@@ -80,11 +80,10 @@ class PaimonSdkReportsTest(unittest.TestCase):
     def test_different_or_duplicate_cases(self):
         with self.assertRaises(ValueError):
             self.verify(execution=EXECUTION.replace("planner", "other reader"))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "duplicate Catch2 case names"):
             self.verify(
                 discovery=DISCOVERY.replace(
-                    "</MatchingTests>",
-                    "<TestCase><Name>planner</Name><Tags>[planner]</Tags></TestCase></MatchingTests>",
+                    "</MatchingTests>", DISCOVERY.removeprefix("<MatchingTests>")
                 )
             )
 
@@ -110,11 +109,21 @@ class PaimonSdkReportsTest(unittest.TestCase):
                 self.verify(execution=bad)
         for bad in (
             DISCOVERY.replace("</Name>", "</Name><Name>incorrect</Name>"),
+            DISCOVERY.replace(
+                "</Tags>", "</Tags><ClassName>A</ClassName><ClassName>B</ClassName>"
+            ),
             DISCOVERY.replace("</Tags>", "</Tags><Tags>[other]</Tags>"),
             DISCOVERY.replace("</TestCase>", "<TestCase/></TestCase>"),
         ):
             with self.subTest(xml=bad), self.assertRaises(ValueError):
                 self.verify(discovery=bad)
+
+    def test_summary_text_cannot_hide_failure(self):
+        for tag in ("OverallResults", "OverallResultsCases"):
+            summary = ASSERTIONS.replace("OverallResults", tag)
+            bad = summary[:-2] + f">Fatal Error</{tag}>"
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.verify(execution=EXECUTION.replace(summary, bad))
 
     def test_missing_assertion_evidence(self):
         for invalid in (

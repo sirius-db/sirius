@@ -65,7 +65,7 @@ def unique_names(names):
 def check_structure(root, children):
     for node in root.iter():
         if (node.tail or "").strip() or (
-            children.get(node.tag) and (node.text or "").strip()
+            node.tag in children and (node.text or "").strip()
         ):
             raise ValueError(f"unexpected text in Catch2 {node.tag}")
         allowed = children.get(node.tag, ())
@@ -105,6 +105,7 @@ def read_discovery(discovery_path, selector, minimum, required):
     if any(
         len(case.findall("Name")) != 1
         or len(case.findall("Tags")) != 1
+        or len(case.findall("ClassName")) > 1
         or not matches_group(case.findtext("Tags") or "", selector)
         for case in cases
     ):
@@ -144,6 +145,8 @@ def verify_execution(execution_path, selector, discovered):
             "TestCase": body | {"OverallResult"},
             "Section": body | {"OverallResults"},
             "OverallResult": {"StdOut", "StdErr"},
+            "OverallResults": set(),
+            "OverallResultsCases": set(),
             "Expression": {"Original", "Expanded"},
         },
     )
