@@ -23,6 +23,7 @@
 
 #include <duckdb/function/table_function.hpp>
 
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string>
@@ -156,6 +157,8 @@ class scoped_connector_overrides {
 };
 // A test that calls this probe fails to link if the guarded registry variant is missing.
 bool connector_overrides_linked();
+// Private Parquet queries issued by the planner on this thread.
+inline thread_local std::size_t host_parquet_queries = 0;
 }  // namespace testing
 #endif
 

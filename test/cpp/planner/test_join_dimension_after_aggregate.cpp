@@ -21,6 +21,8 @@
 // Include first to check that the scan proof declarations supply their own DuckDB types.
 #include "planner/proven_unique_scan_columns.hpp"  // IWYU pragma: keep
 
+// Exercise the rewrite and observe its private Parquet queries.
+#include "planner/connector_registry.hpp"
 #include "transparent/join_dimension_after_aggregate.hpp"
 
 #include <catch.hpp>
@@ -402,6 +404,25 @@ TEST_CASE_METHOD(late_join_fixture,
     // Only the floating-point sum needs the read: an integer sum moves.
     expect_moved(1, totals("sum(k)"), 1);
   }
+}
+
+TEST_CASE_METHOD(late_join_fixture,
+                 "a lookup proof reads Parquet only when the aggregate can use it",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  parquet_table("facts", "SELECT (i % 2)::BIGINT AS k, i::DOUBLE AS v FROM range(4) t(i)");
+  parquet_table("labels", "SELECT * FROM (VALUES (0::BIGINT, 'A'), (1, 'B')) t(id, label)");
+  auto const query = [](std::string const& aggregate) {
+    return "SELECT label, " + aggregate +
+           " FROM facts JOIN labels ON k = id GROUP BY label ORDER BY label";
+  };
+  auto const before = sirius::planner::testing::host_parquet_queries;
+  for (auto const* aggregate : {"avg(v)", "count(*)", "sum(DISTINCT v)", "sum(v), avg(v)"}) {
+    expect_moved(0, query(aggregate), 2);
+    CHECK(sirius::planner::testing::host_parquet_queries == before);
+  }
+  expect_moved(1, query("sum(v)"), 2);
+  CHECK(sirius::planner::testing::host_parquet_queries > before);
 }
 
 TEST_CASE_METHOD(late_join_fixture,

@@ -831,6 +831,9 @@ bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::Client
 duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance& db,
                                                            std::string const& sql)
 {
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+  ++testing::host_parquet_queries;
+#endif
   // Built once, from the first host that asks: every host in a process shares one Parquet
   // reader. Never destroyed, so no exit-time destructor order applies to it.
   static duckdb::DuckDB* const reader = [&]() -> duckdb::DuckDB* {

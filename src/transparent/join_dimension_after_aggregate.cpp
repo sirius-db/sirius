@@ -464,10 +464,10 @@ std::optional<late_join> find_late_join(duckdb::ClientContext& context,
   // that needs them: one with a floating-point sum.
   auto merged =
     merging_aggregates(context, aggregate, planner::sum_grouping::MULTIPLE_KEYS_PER_GROUP);
-  if (!merged && one_key_per_group(context, *match)) {
+  if (!merged) {
     merged = merging_aggregates(context, aggregate, planner::sum_grouping::SINGLE_KEY_PER_GROUP);
+    if (!merged || !one_key_per_group(context, *match)) { return std::nullopt; }
   }
-  if (!merged) { return std::nullopt; }
   match->merged = std::move(*merged);
   return match;
 }
