@@ -1912,6 +1912,11 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
     }
   }
   auto const& hash_join = join.Cast<sirius::op::sirius_physical_hash_join>();
+  // A join that preserves a side it can record matches for (LEFT, ANTI, RIGHT, FULL OUTER, and a
+  // RIGHT ANTI that keeps no build) pairs each probe batch with each build batch of its partition
+  // and decides the unmatched rows itself, so both sides may stay in batches. A join that keeps
+  // its hash table asks for the whole build again when it picks that mode.
+  if (hash_join.can_record_matches()) { return false; }
   switch (hash_join.join_type) {
     case duckdb::JoinType::LEFT:
     case duckdb::JoinType::SINGLE:
@@ -2049,11 +2054,12 @@ void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op, bool probe
   auto& build        = build_concat.children[0]->Cast<sirius::op::sirius_physical_partition>();
   auto& probe = join_op.children[0]->children[0]->Cast<sirius::op::sirius_physical_partition>();
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    sirius::op::bind_partition_inputs(join_op.Cast<sirius::op::sirius_physical_hash_join>(),
-                                      build,
-                                      probe,
-                                      &build_concat,
-                                      probe_drives);
+    auto& join         = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    auto* probe_concat = join.kept_build_streaming()
+                           ? &join_op.children[0]->Cast<sirius::op::sirius_physical_concat>()
+                           : nullptr;
+    sirius::op::bind_partition_inputs(
+      join, build, probe, &build_concat, probe_drives, probe_concat);
   } else {
     sirius::op::bind_partition_inputs(
       join_op.Cast<sirius::op::sirius_physical_nested_loop_join>(), build, probe);
@@ -2937,10 +2943,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_discard_copy(
   aggregates.push_back(std::make_unique<sirius::ast::node>(
     sirius::ast::aggregate{sirius::aggregate_id::sum, std::move(count), hugeint, false, {}}));
   auto sum = duckdb::make_uniq<sirius::op::sirius_physical_ungrouped_aggregate>(
-    duckdb::vector<sirius::logical_type>{hugeint},
-    std::move(aggregates),
-    1,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+    duckdb::vector<sirius::logical_type>{hugeint}, std::move(aggregates), 1);
   sum->children.push_back(std::move(sink));
 
   // COPY returns a BIGINT, and 0 for a query without rows, where the SUM is NULL.

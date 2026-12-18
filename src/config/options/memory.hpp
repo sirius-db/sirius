@@ -156,9 +156,9 @@ struct disk_memory_options : block_base<disk_memory_options> {
                                                      .mark_production()
                                                      .describe("directory for disk spill files")
                                                      .build();
-  /// false: the spill files are always read and written through io_uring.
+  /// Spills use io_uring unless GPUDirect Storage is explicitly enabled.
   config_option<bool> allow_gds = option<bool>("allow_gds")
-                                    .fallback(true)
+                                    .fallback(false)
                                     .describe("let spills use GPUDirect Storage where it is served")
                                     .build();
 

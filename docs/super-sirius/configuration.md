@@ -289,23 +289,23 @@ Controls the disk spill tier. Data evicted from host memory is written here. Dis
 | `disk_id` | int | 0 | Identifier for the disk space. |
 | `capacity_bytes` | bytes | 1Ti | Capacity bound for reservations / in-flight conversions, not a quota on stored spill files. The filesystem must have enough free space. |
 | `downgrade_root_dirs` | string | "" | Directory path for spill files. **Must be set** to enable disk spilling. Use a fast local mount (NVMe preferred). |
-| `allow_gds` | bool | true | Whether spills may use GPUDirect Storage. When true, the space uses the shared cuFile context if `downgrade_root_dirs` is on a filesystem the cuFile driver serves through GDS, and the shared io_uring context otherwise. When false, it always uses io_uring and never opens the cuFile driver. |
+| `allow_gds` | bool | false | Allow GPUDirect Storage (GDS) for spills on eligible mounts. By default, spills use io_uring. |
 
-Raw and compressed `.hpln` spills use the DISK space's shared `cucascade::io::ioctx`.
-The default is adopted lazily on first conversion and shared process-wide through a weak
-cache. It is chosen per mount: the shared **cuFile** context when `allow_gds` is true and
-the mount's filesystem is one the cuFile driver serves through GDS (ext4/xfs on NVMe,
-GPFS, Lustre, WekaFS, BeeGFS, NFS), else the shared **io_uring** context. The check is a
-prediction: cuFile can still serve a file on such a mount in compatibility mode, which
-works but is slower than io_uring; set `allow_gds: false` to rule it out. The context
-owns its reactor teardown and its staging; see
-[DISK I/O and ownership](memory-management.md#disk-io-and-ownership).
-On a GDS host it also takes a registered GPU arena per visible GPU when it starts at the
-first spill; Sirius reserves that arena on its GPUs at startup, before the GPU memory pools
-exist, when a space allows GDS on a GDS mount (see
-[arena memory](#scan_managercufile--local-cufile-reads-iocufileconfighpp)). If the cuFile
-context cannot be built then (no room left for an arena, a driver that does not open), a
-warning is logged and the space spills through the shared io_uring context instead.
+By default, raw and compressed `.hpln` spills use the shared **io_uring** context.
+Sirius skips the GDS mount check and cuFile arena reservation for these spills.
+The DISK space adopts its [shared I/O context](memory-management.md#disk-io-and-ownership)
+on first conversion.
+
+Set `allow_gds: true` to restore automatic selection per mount. If the cuFile driver
+serves the filesystem under `downgrade_root_dirs` through GDS (ext4/xfs on NVMe,
+GPFS, Lustre, WekaFS, BeeGFS, NFS), the space selects the shared **cuFile** context.
+Other mounts keep using io_uring. Even on an eligible mount, cuFile can serve
+individual files in compatibility mode.
+
+The cuFile context needs a registered [arena per visible GPU](#scan_managercufile--local-cufile-reads-iocufileconfighpp).
+For eligible spaces with GDS enabled, Sirius tries to reserve that arena on its GPUs
+at startup, before creating the GPU memory pools. If cuFile context creation fails
+at the first spill, cuCascade logs a warning and falls back to io_uring.
 
 The existing `disk_id`, `capacity_bytes`, and `downgrade_root_dirs` keys and spill-file
 layouts are unchanged. Apart from `allow_gds`, there are no DISK-backend or per-mount
@@ -421,7 +421,7 @@ Each tier is a **YAML sequence** of space configs. Byte fields accept suffixes; 
 | `disk_id` | int | -1 | Identifier for the disk space. |
 | `mount_path` | string | "" | Spill directory. |
 | `memory_capacity` | bytes | space default | Reservation / in-flight conversion bound, not a stored-file quota. |
-| `allow_gds` | bool | true | As `sirius.memory.disk.allow_gds`: whether this space's spills may use GPUDirect Storage. |
+| `allow_gds` | bool | false | Set to `true` to allow GPUDirect Storage for spills on this disk, as with `sirius.memory.disk.allow_gds`. |
 
 These spaces use the same [lazy DISK I/O default](#disk-memory-siriusmemorydisk),
 independent of the scan contexts; the low-level YAML surface adds no I/O selection knobs.
@@ -462,7 +462,11 @@ See [Thread Pool Configuration](#thread-pool-configuration) for rounding, limits
 
 Thread pool (fixed default `num_threads: 4`). Task creation
 policy and within-branch priority are internal: Sirius currently creates tasks
-on demand and prioritizes source-side pipelines first. The former
+on demand and prioritizes source-side pipelines first. Setting the environment
+variable `SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1` before Sirius starts reverses that
+ranking, so pipelines closer to the result run first and consume what the scans
+produced before more is read; any other value keeps source-first. The reversal
+also ranks a join's probe-side scan ahead of its build-side scan. The former
 `sirius.executor.task_creator.strategy` and
 `sirius.executor.task_creator.priority_order` keys have been removed;
 configurations that still contain either key must delete it.
@@ -823,9 +827,9 @@ slots and 32 write slots of 8 MiB), `cudaMalloc`ed outside RMM, registered with 
 kept for the life of the process. Lanes take registered slots before any whose
 registration failed. Sirius reserves the arena at startup **before** the GPU memory pools
 are created, so it comes on top of `sirius.memory.gpu.usage_limit_*`; on a small GPU,
-lower the usage limit, `lanes`, `lane_bytes` or `read_slots_per_lane`. The
-[DISK tier's default context](#disk-memory-siriusmemorydisk) on a GDS host is a second
-cuFile context with cuCascade's defaults over every visible GPU. An arena belongs to
+lower the usage limit, `lanes`, `lane_bytes` or `read_slots_per_lane`. With
+[`allow_gds: true`](#disk-memory-siriusmemorydisk) on a GDS mount, the DISK tier uses
+a second cuFile context with cuCascade's defaults over every visible GPU. An arena belongs to
 the GPU, not to a context: it serves every context on the GPU that it covers (at least as
 many lanes, read slots and slot bytes, registered the same way), and their lanes share its
 slots. A context it does not cover gets an arena that covers both (logged as a warning);

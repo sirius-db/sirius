@@ -40,6 +40,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -99,6 +100,23 @@ enum class MemoryBarrierType { PIPELINE, PARTIAL, FULL };
 struct task_creation_hint {
   TaskCreationHint hint{TaskCreationHint::WAITING_FOR_INPUT_DATA};
   sirius_physical_operator* producer{nullptr};
+};
+
+/// How the task machinery treats batches arriving on one input port of an operator.
+/// The default keeps a port's batches materialized on the GPU and its repository at its usual
+/// place in the downgrade sweep.
+struct port_residency_policy {
+  /// false: task inputs built from this port are NOT converted to the GPU by
+  /// pipelineable_operator_data::prepare_for_processing (each batch is read-locked in its current
+  /// tier and memory space) and are NOT counted by
+  /// gpu_pipeline_task::get_estimated_bytes_to_materialize_input. The operator reads them itself.
+  bool materialize_inputs_on_gpu{true};
+  /// Place of the port's repository in the downgrade sweep of its query: a repository with a
+  /// higher value is spilled before every repository with a lower one. 0 = no preference. Read
+  /// by pipeline::make_spill_order, which says how it combines with the sweep's own order.
+  int32_t downgrade_priority{0};
+
+  friend bool operator==(const port_residency_policy&, const port_residency_policy&) = default;
 };
 
 /**
@@ -257,6 +275,16 @@ class operator_data {
    */
   [[nodiscard]] std::optional<int> get_preferred_device_id() const { return _preferred_device_id; }
 
+  /// Lets a task input shrink its own working set before the retry of a task that ran out of GPU
+  /// memory. Called by the GPU pipeline executor's reschedule path on the input object that will
+  /// be retried; not called when the task ran out of pinned HOST staging, which a smaller GPU
+  /// working set does not help. Returns true if it shrank; the retry then keeps the reservation
+  /// floor it had before this OOM instead of raising it. A pipelineable input's read-only locks
+  /// from prepare_for_processing() are released before the call, so an override may lock, spill
+  /// or drop its batches; other holders of a batch may still have it locked. Default: false (the
+  /// input never shrinks).
+  virtual bool shrink_for_retry() { return false; }
+
  private:
   // Optional while constructing an input; overwritten for each task invocation,
   // including after row-preserving materialization or a downstream task boundary.
@@ -268,11 +296,7 @@ class operator_data {
 /**
  * @brief Operator data carrying data batches for pipeline execution.
  *
- * Unifies idle and read-only-locked batch access in a single container. Holds an
- * optional vector of idle data_batch shared_ptrs and/or an optional vector of
- * read_only_data_batch RAII accessors. Lazy conversion is performed on demand:
- *   - get_data_batches() populates _data_batches from _read_only_data_batches if needed
- *   - get_read_only_batches() populates _read_only_data_batches from _data_batches if needed
+ * Holds batch pointers and, once prepared, read-only accessors for the same batches.
  *
  * prepare_for_processing() locks idle batches and stores the result in
  * _read_only_data_batches. remove_read_only_lock() releases all shared locks.
@@ -339,10 +363,24 @@ class pipelineable_operator_data : public operator_data {
     const;
 
   /**
-   * @brief Get read-only accessors for the batches. Returns the pin locks acquired by
-   * prepare_for_processing if present, otherwise transient read locks built from the idle batches.
+   * @brief Get owning read handles. Copying a prepared handle takes another shared lock.
+   * Use read_only_batch_view() to inspect batches already locked by this thread.
    */
   [[nodiscard]] std::vector<::cucascade::read_only_data_batch> get_read_only_batches() const;
+
+  /**
+   * @brief Borrow the prepared handles, or keep temporary locks in @p transient for idle input.
+   *
+   * The view expires when the input releases its locks or the temporary handles are destroyed.
+   * Pass an empty vector and keep it alive for the duration of the read.
+   */
+  [[nodiscard]] std::span<const ::cucascade::read_only_data_batch> read_only_batch_view(
+    std::vector<::cucascade::read_only_data_batch>& transient) const
+  {
+    if (_read_only_data_batches) { return *_read_only_data_batches; }
+    transient = get_read_only_batches();
+    return transient;
+  }
 
   /**
    * @brief Forward the same batches in a plain payload, retaining their read locks.
@@ -388,8 +426,8 @@ class pipelineable_operator_data : public operator_data {
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
   {
     std::size_t total = 0;
-    auto ro_batches   = get_read_only_batches();
-    for (auto const& ro : ro_batches) {
+    std::vector<::cucascade::read_only_data_batch> transient;
+    for (auto const& ro : read_only_batch_view(transient)) {
       if (!ro.get_data()) { continue; }
       total = memory::saturating_add(total, ro.get_data()->get_uncompressed_data_size_in_bytes());
     }
@@ -399,7 +437,8 @@ class pipelineable_operator_data : public operator_data {
   [[nodiscard]] std::string get_origin_tiers() const override
   {
     std::array<bool, static_cast<std::size_t>(::cucascade::memory::Tier::SIZE)> present{};
-    for (auto const& ro : get_read_only_batches()) {
+    std::vector<::cucascade::read_only_data_batch> transient;
+    for (auto const& ro : read_only_batch_view(transient)) {
       if (!ro.get_data()) { continue; }
       auto tier = static_cast<std::size_t>(ro.get_current_tier());
       if (tier < present.size()) { present[tier] = true; }
@@ -413,14 +452,20 @@ class pipelineable_operator_data : public operator_data {
     return result.empty() ? "UNKNOWN" : result;
   }
 
+  /// Default true. When false, prepare_for_processing locks each batch in its current tier
+  /// (no conversion, no cross-GPU clone) and the task's
+  /// get_estimated_bytes_to_materialize_input skips it.
+  void set_materialize_on_gpu(bool v) noexcept { _materialize_on_gpu = v; }
+  [[nodiscard]] bool materializes_on_gpu() const noexcept { return _materialize_on_gpu; }
+
  protected:
   /**
    * @brief Takes the row identity of @p source, whose batches this payload's batches replace
    * position by position.
    *
-   * Copies the preferred device and records, for each position whose batch ID differs, the original
-   * ID @p source reports for that position. Used by every `with_batches_preserving_rows`
-   * implementation.
+   * Copies the preferred device and the materialize flag, and records, for each position whose
+   * batch ID differs, the original ID @p source reports for that position. Used by every
+   * `with_batches_preserving_rows` implementation, which therefore sets neither itself.
    *
    * @throws std::invalid_argument if the two payloads do not hold non-null batches at the same
    * positions
@@ -437,6 +482,8 @@ class pipelineable_operator_data : public operator_data {
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
   std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  /// See set_materialize_on_gpu().
+  bool _materialize_on_gpu{true};
 };
 
 /// Output of a row router. Each batch has its own destination; omitted empty slices retain IDs.
@@ -744,6 +791,14 @@ class sirius_physical_operator {
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
+  /// Override to have an input port's batches left where they lie, or its repository spilled
+  /// earlier or later than the others. Read once per port, at materialize_repository_wiring.
+  /// Default: {} (materialize on the GPU, priority 0).
+  [[nodiscard]] virtual port_residency_policy input_residency_policy(std::string_view port_id) const
+  {
+    return {};
+  }
+
  public:
   // Operator interface
 
@@ -897,6 +952,8 @@ class sirius_physical_operator {
     // pipeline. This port receives data from a prior pipeline,
     // forming an incoming edge from that pipeline.
     quent::Uuid source_port_uuid{quent::now_v7()};
+    /// Copied from input_residency_policy(port_id) at wiring time. Default {}.
+    port_residency_policy residency{};
   };
 
   /// Describes a downstream operator's port to which data is pushed

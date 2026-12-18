@@ -250,10 +250,11 @@ still probes a group whenever any file from that group remains on its list.
 
 The planner reads delete bounds with the delete entries. When a delete has usable bounds, the
 planner reads the data bounds alongside partition metadata or, for unpartitioned deletes, in a
-final manifest query. Bounds are optional. The planner keeps sequence and partition applicability
-when bounds cannot be trusted, for example when a manifest name can expand to multiple paths or
-the bounds query fails or returns entries that disagree with the inventory. Reads that supply
-required delete and partition metadata must still succeed. The
+final manifest query. Bounds are optional. All manifest queries open filenames literally, but
+bounds pruning conservatively requires absolute names without glob characters, a leading `~`
+or backslashes. The planner keeps sequence and partition applicability when names fall outside
+that subset or the bounds query fails or returns entries that disagree with the inventory.
+Reads that supply required delete and partition metadata must still succeed. The
 [operator parameters](configuration.md#operator-parameters) cap retained bytes, comparisons per
 scan, and the length of each bound. Once the comparison budget runs out, remaining pairs stay
 on their lists.
@@ -304,6 +305,11 @@ failures, and typed planning refusals retain their own outcomes.
 **Catalog tables.** A table of an attached Iceberg REST catalog (`SELECT ... FROM catalog.schema.table`) binds to the same `iceberg_scan` without a path argument. Its callbacks are compared with the registered `iceberg_scan` like any other scan's. Sirius then accepts the scan info that scan carries only when it is the extension's scan-info type and the binding is one the extension reports as a catalog table. It does not read the info: the table, the snapshot and the files all come from the binding. Delete discovery then addresses the table by its quoted qualified name, so `iceberg_metadata()` resolves it through the catalog. The catalog client and the `s3` secret type come from DuckDB's httpfs extension, which must be installed and loaded; `s3://` bytes still go through `sirius_httpfs` and stay GPU-only. Credentials the catalog vends are used as described under [Authorization](#s3--object-store-backend).
 
 **Table identity on the delete lookup.** The same path or catalog name can point to another table with the same snapshot ID between binding the scan and looking up deletes. Sirius passes the bound table UUID as `expected_table_uuid` and the selected snapshot ID as `snapshot_from_id` to `iceberg_metadata()`. The Iceberg extension verifies the UUID against the metadata it uses to list the entries. A mismatch, an expired snapshot, or an extension that lacks [UUID verification](https://github.com/duckdb/duckdb-iceberg/pull/1729) causes Sirius to decline the GPU scan. The usual [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) applies.
+
+The internal connection can see database macros. Sirius uses `system.main.` for metadata
+readers, casts and scalar functions, including those that construct manifest file lists and
+extract partition fields. Otherwise a macro could bypass the UUID check or redirect a manifest
+read and change which deletes apply. User SQL follows DuckDB's usual name resolution.
 
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
@@ -816,7 +822,7 @@ of the GPU's NUMA node, that takes one slot of the arena and blocks in one synch
 arena lives
 outside RMM for the life of the process; `SiriusContext::initialize` reserves it
 (`reserve_cufile_arenas`) before the GPU memory pools claim the device, for cuFile scans
-and for spills to a DISK space on a GDS mount.
+and for spills to a DISK space with `allow_gds: true` on a GDS mount.
 
 A device read is cut on the submitting thread into 4 KiB-aligned segments of at most
 `lane_bytes` (8 MiB); the destinations of one request that lie within
