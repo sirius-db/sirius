@@ -30,6 +30,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -38,7 +39,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 
 DEFAULT_OUTPUT_ROOT = os.path.join(SCRIPT_DIR, "output")
-DEFAULT_SPILL_DIR = "/mnt/disk_2/sirius_spill"
+# Under TMPDIR, which every machine has. A benchmark run names the machine's own fast disk.
+DEFAULT_SPILL_DIR = os.path.join(tempfile.gettempdir(), "sirius_spill")
 # Where `pixi run make` puts the extension.
 DEFAULT_EXTENSION = (
     "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
