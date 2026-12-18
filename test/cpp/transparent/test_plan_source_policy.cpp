@@ -1980,6 +1980,8 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
   CHECK_THROWS_AS(
     check("SELECT (SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10) FROM range(1)"),
     duckdb::InvalidInputException);
+  CHECK_THROWS_WITH(check("SELECT (id=1 AND amount%2=0) AS p FROM paimon_scan() WHERE NOT p"),
+                    Catch::Matchers::ContainsSubstring("negated conjunction"));
   CHECK_THROWS_WITH(check("SELECT * FROM hidden_view"),
                     Catch::Matchers::ContainsSubstring("opaque scan"));
   CHECK_THROWS_AS(require_safe_paimon_predicates(nullptr, "SELECT * FROM paimon_scan()", 2),

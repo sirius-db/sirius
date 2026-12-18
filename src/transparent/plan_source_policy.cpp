@@ -47,11 +47,12 @@
 namespace sirius::transparent {
 namespace {
 struct paimon_syntax {
-  size_t scans     = 0;
-  size_t calls     = 0;
-  bool aliases     = false;
-  bool negated_and = false;
-  bool unknown     = false;
+  size_t scans = 0;
+  size_t calls = 0;
+  bool aliases = false;
+  bool has_not = false;
+  bool has_and = false;
+  bool unknown = false;
 
   void inspect(duckdb::SQLStatement& statement)
   {
@@ -64,7 +65,6 @@ struct paimon_syntax {
     else if (statement.type == StatementType::PREPARE_STATEMENT)
       return inspect(*statement.Cast<PrepareStatement>().statement);
     if (!root) return;
-    bool under_not = false;
     std::function<void(unique_ptr<ParsedExpression>&)> visit =
       [&](unique_ptr<ParsedExpression>& expr) {
         if (!expr) return;
@@ -91,12 +91,11 @@ struct paimon_syntax {
               unknown = true;
           }
         }
-        if (under_not && expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND)
-          negated_and = true;
-        auto const previous = under_not;
-        under_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
+        // SELECT aliases can move an AND under a NOT during binding.
+        // Once the scan is opaque their original locations prove nothing.
+        has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
+        has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
         ParsedExpressionIterator::EnumerateChildren(*expr, visit);
-        under_not = previous;
       };
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
@@ -144,7 +143,7 @@ void require_safe_paimon_predicates(duckdb::SQLStatement* statement,
   if (statement) syntax.inspect(*statement);
   if (syntax.unknown || syntax.calls != syntax.scans || syntax.scans != scans)
     throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");
-  if (syntax.negated_and)
+  if (syntax.has_not && syntax.has_and)
     throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");
   if (!syntax.aliases) return;
   // A column alias by itself is harmless on a direct unfiltered read.
