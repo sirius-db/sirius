@@ -77,7 +77,7 @@ struct compression_options : block_base<compression_options> {
   /// 0 skips the headroom check.
   config_option<double> spill_encode_reserve_fraction =
     option<double>("spill_encode_reserve_fraction")
-      .validate(fraction{})
+      .validate(non_negative_finite{})
       .fallback(defaults().spill_encode_reserve_fraction)
       .describe("GPU headroom, as a share of the batch, needed to encode a spill")
       .build();

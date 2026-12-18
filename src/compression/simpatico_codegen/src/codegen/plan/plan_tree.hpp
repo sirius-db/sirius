@@ -127,6 +127,11 @@ struct PlanNode {
   // describe every key; decode does not recheck each offset.
   std::int64_t dictionary_key_width_hint = -1;
 
+  // A `dictionary` node's longest key in bytes and the chars its decode writes, -1 when unknown.
+  // Measured by the encoder and serialized, so the small-dictionary decode reads neither back.
+  std::int32_t dictionary_max_key_bytes = -1;
+  std::int64_t dictionary_decoded_chars = -1;
+
   // Bytes allocated to a `dictionary` node's keys, -1 when unknown. Written by the
   // compress walk (plan/compress.cpp) before the tree is published and never serialized, so a
   // deserialized tree leaves it unknown. Consumed by probe_column.

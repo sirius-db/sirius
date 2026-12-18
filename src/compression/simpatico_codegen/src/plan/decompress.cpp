@@ -887,7 +887,16 @@ void DecodeWalk::materialize(NodeId nid)
       channels.push_back(std::move(terminal_entry(value, *channel->second)));
     }
   }
-  auto rep        = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  auto rep = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  // The stored decoded chars count every encoded row, so they only bound a selection's survivors.
+  if (sel != nullptr) {
+    if (auto* const dictionary = dynamic_cast<dictionary_compressed_representation*>(rep.get()))
+      dictionary->decoded_chars_bound_only = true;
+  }
+  if (auto* const split = dynamic_cast<str_split_compressed_representation*>(rep.get())) {
+    store(key, split->release_strings(frame));
+    return;
+  }
   auto dictionary = dictionary_output_of(*rep, nid, /*owned=*/true);
   store(key, dictionary ? std::move(dictionary) : decode_leaf(*rep, nid));
 }
@@ -1234,6 +1243,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
                               static_cast<std::size_t>(survivors),
                               reinterpret_cast<std::uint8_t*>(destination),
                               frame.stream());
+    onpair_chars->check_decoded_size(frame);
   } else if (survivors > 0 && total_chars > 0) {
     launch_masked_char_copy(chars.head<void>(),
                             static_cast<std::int64_t const*>(source_offsets.data()),

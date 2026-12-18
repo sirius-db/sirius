@@ -19,14 +19,18 @@
 #include "data/spill_io_stats.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/table/table.hpp>
 
 #include <cuda/stream>
 
+#include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/representation_converter.hpp>
 
 #include <cstddef>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 /**
  * Spill compression: a GPU batch the downgrade executor moves to the host or disk
@@ -34,9 +38,13 @@
  * to the GPU.
  *
  * Every column gets a plan chosen from its type and a prefix sample
- * (default_spill_plan). The compressed form is kept only when it saves enough
- * (spill_max_compressed_fraction); otherwise, and on any failure, the batch spills
- * uncompressed exactly as it would with the feature off. See
+ * (default_spill_plan). Under per-thread allocation tracking, a batch that owns its table and
+ * whose spill was granted it (scoped_spill_release) frees each column as soon as it is
+ * encoded, so it stays compressed whatever its ratio, and a column whose encode fails or gets
+ * no GPU headroom is stored as is, in its own buffers. Any other batch keeps the compressed form
+ * only
+ * when it saves enough (spill_max_compressed_fraction); otherwise, and on any failure, it
+ * spills uncompressed exactly as it would with the feature off. See
  * convertible_data_batch::convert for the hook.
  */
 namespace sirius {
@@ -52,12 +60,15 @@ struct spill_compression_settings {
   /// worth paying for them (compression.spill_min_batch_bytes).
   std::size_t min_batch_bytes{64ULL * 1024 * 1024};
   /// Keep the compressed form only when header + payload is at most this fraction of
-  /// the batch's device size (compression.spill_max_compressed_fraction).
+  /// the batch's device size, for a batch whose columns are not released as they encode
+  /// (compression.spill_max_compressed_fraction).
   double max_compressed_fraction{0.75};
-  /// Encode only when this fraction of the batch's size could be reserved in its GPU
-  /// memory space -- the headroom the encoder needs. Not grantable means the batch
-  /// spills uncompressed. 0 skips the check (compression.spill_encode_reserve_fraction).
-  double encode_reserve_fraction{0.5};
+  /// The GPU headroom an encode reserves, as a fraction of the bytes it encodes. A batch whose
+  /// columns are released as they encode reserves it for each column as the column starts,
+  /// and encodes only if its largest column's could be reserved; any other batch reserves it
+  /// for the whole batch. Not grantable means the batch spills uncompressed. 0 skips the check
+  /// (compression.spill_encode_reserve_fraction).
+  double encode_reserve_fraction{1.5};
 };
 
 /// Install the process-wide settings. The converters run on downgrade threads with no
@@ -82,8 +93,9 @@ void apply_spill_compression_config(compression_config const& config);
  * or delta -> rle -> bitpack when a size estimate on a prefix sample says that saves at
  * least 10%. A string
  * column of at least 4096 rows is dictionary-encoded, with bitpacked indices, when a
- * sample of it has few distinct values; otherwise it is split into ans-coded chars and
- * delta-bitpacked offsets. Shorter string columns and every other type are stored as is.
+ * sample of it has few distinct values and its values average more than one byte;
+ * otherwise it is split into ans-coded chars and delta-bitpacked offsets. Shorter string columns
+ * and every other type are stored as is.
  */
 [[nodiscard]] std::string default_spill_plan(cudf::column_view const& column,
                                              ::cuda::stream_ref stream);
@@ -115,6 +127,94 @@ class spill_compression_declined : public std::runtime_error {
 
  private:
   spill::encode_outcome _outcome;
+};
+
+/// Thrown by a spill converter that failed after it took the batch's table to free each
+/// column as soon as it encoded. The table it rebuilt, if it could, is in the
+/// scoped_spill_release's restored(); without one the batch's data is lost.
+class spill_source_released : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+/**
+ * @brief Lets the spill of one GPU representation free its columns as they encode.
+ *
+ * The registered converters leave their source intact, as read-only batches and clone_to rely
+ * on. The holder of a batch's exclusive access grants this for the representation the batch
+ * holds, for the duration of run() on the calling thread, and installs the conversion's
+ * result in the batch itself: convert_to would show its probes the batch emptied by a failed
+ * spill. Under the grant a spill takes the representation's table, after which released() is
+ * true and the representation holds nothing. A failure after that throws, with a table rebuilt
+ * from what it encoded and what it had not yet freed in restored() when it could build one,
+ * which the caller installs in place of the representation.
+ */
+class scoped_spill_release {
+ public:
+  /// Calls @p fn with a grant for the representation @p batch holds, which ends when @p fn
+  /// returns, so it cannot outlive the exclusive access @p batch stands for.
+  template <typename Fn>
+  static decltype(auto) run(cucascade::mutable_data_batch& batch, Fn&& fn)
+  {
+    scoped_spill_release grant(batch);
+    return std::forward<Fn>(fn)(grant);
+  }
+
+  ~scoped_spill_release();
+  scoped_spill_release(scoped_spill_release const&)            = delete;
+  scoped_spill_release& operator=(scoped_spill_release const&) = delete;
+
+  /// The calling thread's grant, or null.
+  [[nodiscard]] static scoped_spill_release* current() noexcept;
+
+  [[nodiscard]] bool grants(cucascade::idata_representation const& source) const noexcept
+  {
+    return &source == _source;
+  }
+
+  /// Whether a spill took the representation's table.
+  [[nodiscard]] bool released() const noexcept { return _released; }
+  void set_released() noexcept { _released = true; }
+
+  /// The table a failed spill rebuilt, or null.
+  [[nodiscard]] std::unique_ptr<cudf::table> restored() noexcept { return std::move(_restored); }
+  void set_restored(std::unique_ptr<cudf::table> table) noexcept { _restored = std::move(table); }
+
+ private:
+  explicit scoped_spill_release(cucascade::mutable_data_batch& batch) noexcept;
+
+  cucascade::idata_representation const* _source;
+  bool _released{false};
+  std::unique_ptr<cudf::table> _restored;
+  scoped_spill_release* _previous;
+};
+
+/**
+ * @brief What a batch holds once a spill freed its columns and could not rebuild them: no
+ *        data, and an error for whatever converts it. A reader expecting a GPU table fails
+ *        its cast, so the batch's query fails instead of reading an empty table.
+ */
+class lost_spill_representation : public cucascade::idata_representation {
+ public:
+  lost_spill_representation(cucascade::memory::memory_space& space,
+                            std::string what = "the spill failed")
+    : cucascade::idata_representation(space), _what(std::move(what))
+  {
+  }
+
+  [[nodiscard]] std::size_t get_size_in_bytes() const override { return 0; }
+  [[nodiscard]] std::size_t get_uncompressed_data_size_in_bytes() const override { return 0; }
+  [[nodiscard]] std::unique_ptr<cucascade::idata_representation> clone(
+    ::cuda::stream_ref) const override
+  {
+    throw std::runtime_error("the batch was lost in a failed spill: " + _what);
+  }
+
+  [[nodiscard]] std::string const& what() const noexcept { return _what; }
+  void set_what(std::string what) noexcept { _what = std::move(what); }
+
+ private:
+  std::string _what;
 };
 
 }  // namespace sirius::compression

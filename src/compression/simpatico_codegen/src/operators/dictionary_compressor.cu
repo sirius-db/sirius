@@ -40,6 +40,7 @@
 #include <thrust/scan.h>
 #include <thrust/tabulate.h>
 #include <thrust/transform.h>
+#include <thrust/transform_reduce.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -403,6 +404,13 @@ __device__ int32_t key_length(int32_t const* koff, int32_t key)
   return key < 0 ? 0 : koff[key + 1] - koff[key];
 }
 
+// A row's bytes, capped at max_len so a stored max_len below the longest key cannot overflow the
+// stage or the word table; small_dict_gather reports the longest key for the decode to check.
+__device__ int32_t row_length(int32_t const* koff, int32_t key, int32_t max_len)
+{
+  return min(key_length(koff, key), max_len);
+}
+
 // tile_bytes has num_tiles + 1 entries; the last is zeroed so its exclusive scan is the total.
 template <bool Vec>
 __global__ void __launch_bounds__(kSmallDictThreads)
@@ -410,6 +418,7 @@ __global__ void __launch_bounds__(kSmallDictThreads)
                         cudf::size_type n,
                         int32_t const* __restrict__ key_offsets,
                         int32_t num_keys,
+                        int32_t max_len,
                         int64_t num_tiles,
                         int32_t* __restrict__ tile_bytes)
 {
@@ -425,14 +434,16 @@ __global__ void __launch_bounds__(kSmallDictThreads)
     int32_t sum = 0;
 #pragma unroll
     for (int j = 0; j < kSmallDictRowsPerThr; ++j)
-      sum += key_length(koff, key[j]);
+      sum += row_length(koff, key[j], max_len);
     sum = block_reduce(reduce_storage).Sum(sum);
     if (threadIdx.x == 0) tile_bytes[tile] = sum;
     __syncthreads();
   }
 }
 
-// Writes the strings offsets and chars of every tile, starting each at its scanned tile base.
+// Writes the strings offsets and chars of every tile, starting each at its scanned tile base, and
+// no chars at or past out_bytes. If observed is set, block 0 writes the scanned total bytes in its
+// low half and the longest key in its high half, for the decode to check the stored sizes against.
 // Dynamic shared memory: the stage (small_dict_stage_bytes) followed by the word table.
 template <bool Vec>
 __global__ void __launch_bounds__(kSmallDictThreads)
@@ -445,10 +456,14 @@ __global__ void __launch_bounds__(kSmallDictThreads)
                     int64_t num_tiles,
                     int32_t const* __restrict__ tile_base,
                     int32_t* __restrict__ out_offsets,
-                    char* __restrict__ out)
+                    char* __restrict__ out,
+                    int64_t out_bytes,
+                    std::uint64_t* observed)
 {
-  using block_scan = cub::BlockScan<int32_t, kSmallDictThreads>;
+  using block_scan   = cub::BlockScan<int32_t, kSmallDictThreads>;
+  using block_reduce = cub::BlockReduce<int32_t, kSmallDictThreads>;
   __shared__ typename block_scan::TempStorage scan_storage;
+  __shared__ typename block_reduce::TempStorage reduce_storage;
   __shared__ int32_t koff[kSmallDictMaxKeys + 1];
   extern __shared__ __align__(16) uint32_t dynamic_smem[];
   int const stage_words   = small_dict_stage_bytes(max_len) / 4;
@@ -462,11 +477,21 @@ __global__ void __launch_bounds__(kSmallDictThreads)
   for (int w = tid; w < stage_words; w += kSmallDictThreads)
     stage32[w] = 0;
   __syncthreads();
+  if (observed != nullptr && blockIdx.x == 0) {
+    int32_t longest = 0;
+    for (int k = tid; k < num_keys; k += kSmallDictThreads)
+      longest = max(longest, key_length(koff, k));
+    longest = block_reduce(reduce_storage).Reduce(longest, cuda::maximum<int32_t>{});
+    if (tid == 0) {
+      *observed = static_cast<std::uint32_t>(tile_base[num_tiles]) |
+                  (static_cast<std::uint64_t>(longest) << 32);
+    }
+  }
   // table[(k * 4 + s) * words_per_key + i]: word i of key k when its first byte lands at byte s.
   int32_t const k0 = key_offsets[0];
   for (int e = tid; e < num_keys * 4 * words_per_key; e += kSmallDictThreads) {
     int const k = e / (4 * words_per_key), s = (e / words_per_key) % 4, i = e % words_per_key;
-    int const len = key_length(koff, k);
+    int const len = row_length(koff, k, max_len);
     uint32_t v    = 0;
     for (int b = 0; b < 4; ++b) {
       int const j = 4 * i + b - s;
@@ -486,7 +511,7 @@ __global__ void __launch_bounds__(kSmallDictThreads)
     int32_t len[kSmallDictRowsPerThr];
 #pragma unroll
     for (int j = 0; j < kSmallDictRowsPerThr; ++j)
-      len[j] = key_length(koff, key[j]);
+      len[j] = row_length(koff, key[j], max_len);
     int32_t pos[kSmallDictRowsPerThr];
     int32_t bytes;
     block_scan(scan_storage).ExclusiveSum(len, pos, bytes);
@@ -518,10 +543,10 @@ __global__ void __launch_bounds__(kSmallDictThreads)
     int const end = shift + bytes;
     for (int lo = tid * 16; lo < end; lo += kSmallDictThreads * 16) {
       int const hi = lo + 16;
-      if (lo >= shift && hi <= end) {
+      if (lo >= shift && hi <= end && abase + hi <= out_bytes) {
         *reinterpret_cast<uint4*>(out + abase + lo) = *reinterpret_cast<uint4 const*>(stage + lo);
       } else {
-        for (int b = max(lo, shift); b < min(hi, end); ++b)
+        for (int b = max(lo, shift); b < min(hi, end) && abase + b < out_bytes; ++b)
           out[abase + b] = stage[b];
       }
       *reinterpret_cast<uint4*>(stage + lo) = make_uint4(0, 0, 0, 0);
@@ -560,6 +585,9 @@ int64_t resident_blocks(Kernel kernel, std::size_t dynamic_smem)
 // ineligible.
 std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_view const& keys,
                                                           cudf::column_view const& indices,
+                                                          std::int32_t known_max_key_bytes,
+                                                          std::int64_t known_decoded_chars,
+                                                          bool decoded_chars_bound_only,
                                                           decode_frame& frame)
 {
   auto const stream = frame.stream();
@@ -572,12 +600,15 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
   if (num_keys <= 0 || num_keys > kSmallDictMaxKeys || n_rows == 0) return nullptr;
 
   auto const* const d_key_offsets = keys.offsets().data<int32_t>() + keys.offset();
-  std::vector<int32_t> key_offsets(static_cast<std::size_t>(num_keys) + 1);
-  read_device_bytes_completed(
-    key_offsets.data(), d_key_offsets, key_offsets.size() * sizeof(int32_t), stream);
-  int32_t max_len = 0;
-  for (cudf::size_type k = 0; k < num_keys; ++k)
-    max_len = std::max(max_len, key_offsets[k + 1] - key_offsets[k]);
+  int32_t max_len                 = known_max_key_bytes;
+  if (max_len < 0) {
+    std::vector<int32_t> key_offsets(static_cast<std::size_t>(num_keys) + 1);
+    read_device_bytes_completed(
+      key_offsets.data(), d_key_offsets, key_offsets.size() * sizeof(int32_t), stream);
+    max_len = 0;
+    for (cudf::size_type k = 0; k < num_keys; ++k)
+      max_len = std::max(max_len, key_offsets[k + 1] - key_offsets[k]);
+  }
   auto const table_bytes =
     static_cast<std::size_t>(num_keys) * 4 * small_dict_words_per_key(max_len) * sizeof(uint32_t);
   if (max_len <= 0 || max_len > kSmallDictMaxLen || table_bytes > kSmallDictMaxTable ||
@@ -592,7 +623,7 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
     auto const kernel = vec ? small_dict_tile_bytes<true> : small_dict_tile_bytes<false>;
     auto const grid   = std::min(num_tiles, resident_blocks(kernel, 0));
     kernel<<<static_cast<unsigned>(grid), kSmallDictThreads, 0, stream.get()>>>(
-      ix, n_rows, d_key_offsets, num_keys, num_tiles, tile_base.data());
+      ix, n_rows, d_key_offsets, num_keys, max_len, num_tiles, tile_base.data());
     throw_if_cuda_error(cudaGetLastError(), "dictionary decode: tile byte counts");
   }
   thrust::exclusive_scan(rmm::exec_policy_nosync(stream, mr),
@@ -601,12 +632,42 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
                          tile_base.begin(),
                          int32_t{0});
   int32_t total_bytes = 0;
-  read_device_bytes_completed(
-    &total_bytes, tile_base.data() + num_tiles, sizeof total_bytes, stream);
+  bool const stored_chars =
+    known_decoded_chars >= 0 && known_decoded_chars <= std::numeric_limits<int32_t>::max();
+  if (stored_chars) {
+    total_bytes = static_cast<int32_t>(known_decoded_chars);
+  } else {
+    read_device_bytes_completed(
+      &total_bytes, tile_base.data() + num_tiles, sizeof total_bytes, stream);
+  }
 
   auto offsets = cudf::make_fixed_width_column(
     cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
   auto chars = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
+  // A stored size below the real one only bounds the kernels; the decode then fails once its
+  // session completes.
+  std::shared_ptr<std::uint64_t> observed;
+  if (known_max_key_bytes >= 0 || stored_chars) {
+    observed = pinned_completion_slot();
+    frame.check_on_completion([observed,
+                               known_max_key_bytes,
+                               stored_chars,
+                               decoded_chars_bound_only,
+                               total_bytes,
+                               max_len] {
+      auto const total   = static_cast<std::int64_t>(*observed & 0xffffffffu);
+      auto const longest = static_cast<std::int32_t>(*observed >> 32);
+      if (known_max_key_bytes >= 0 && longest > max_len) {
+        throw std::runtime_error("dictionary decode: the longest key has " +
+                                 std::to_string(longest) + " bytes, not the stored " +
+                                 std::to_string(max_len));
+      }
+      if (stored_chars && (decoded_chars_bound_only ? total > total_bytes : total != total_bytes)) {
+        throw std::runtime_error("dictionary decode: the rows decode to " + std::to_string(total) +
+                                 " bytes, not the stored " + std::to_string(total_bytes));
+      }
+    });
+  }
   {
     auto const kernel = vec ? small_dict_gather<true> : small_dict_gather<false>;
     auto const smem   = static_cast<std::size_t>(small_dict_stage_bytes(max_len)) + table_bytes;
@@ -621,7 +682,9 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
       num_tiles,
       tile_base.data(),
       offsets->mutable_view().data<int32_t>(),
-      reinterpret_cast<char*>(chars.data()));
+      reinterpret_cast<char*>(chars.data()),
+      static_cast<int64_t>(total_bytes),
+      observed.get());
     throw_if_cuda_error(cudaGetLastError(), "dictionary decode: small-dictionary gather");
   }
   return cudf::make_strings_column(
@@ -704,6 +767,34 @@ dictionary_compressed_representation::from_encoded_column(std::unique_ptr<cudf::
       column.size() > 0
         ? measure_constant_key_width(cudf::dictionary_column_view(column.view()).keys(), stream, mr)
         : 0;
+    if (column.size() > 0 && column.null_count() == 0) {
+      cudf::dictionary_column_view const dv(column.view());
+      auto const keys = cudf::strings_column_view(dv.keys());
+      if (keys.size() > 0 && keys.offsets().type().id() == cudf::type_id::INT32 &&
+          dv.indices().type().id() == cudf::type_id::INT32) {
+        auto const* const offsets = keys.offsets().data<int32_t>() + keys.offset();
+        auto const policy         = rmm::exec_policy(stream, mr);
+        result->max_key_bytes     = thrust::transform_reduce(
+          policy,
+          thrust::counting_iterator<cudf::size_type>(0),
+          thrust::counting_iterator<cudf::size_type>(keys.size()),
+          [offsets] __device__(cudf::size_type k) -> int32_t {
+            return offsets[k + 1] - offsets[k];
+          },
+          int32_t{0},
+          cuda::maximum<int32_t>{});
+        auto const* const ix  = dv.indices().data<int32_t>();
+        result->decoded_chars = thrust::transform_reduce(
+          policy,
+          ix,
+          ix + dv.indices().size(),
+          [offsets] __device__(int32_t k) -> int64_t {
+            return static_cast<int64_t>(offsets[k + 1] - offsets[k]);
+          },
+          int64_t{0},
+          cuda::std::plus<int64_t>{});
+      }
+    }
     stream.sync();
   } catch (...) {
     // Keep the column alive until pending work that reads it drains.
@@ -732,8 +823,12 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress(
   if (auto output = try_decode_constant_width(
         cudf::strings_column_view(dv.keys()), dv.indices(), constant_key_width, frame))
     return output;
-  if (auto output =
-        try_decode_small_dictionary(cudf::strings_column_view(dv.keys()), dv.indices(), frame))
+  if (auto output = try_decode_small_dictionary(cudf::strings_column_view(dv.keys()),
+                                                dv.indices(),
+                                                max_key_bytes,
+                                                decoded_chars,
+                                                decoded_chars_bound_only,
+                                                frame))
     return output;
   return cudf::dictionary::decode(dict_column->view(), stream, mr);
 }
