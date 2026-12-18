@@ -901,6 +901,17 @@ Output (under `test/performance/output/tpch_power_<ts>_sf<SF>_s<N>/`): `metrics.
 metrics), `run_info.txt`, `config.yml`, `power/q<N>/result_{clean,postrf1,postrf2}.txt`, and
 `log_dir/` (Sirius logs).
 
+## Distributed Sirius on one GB200 node
+
+[distributed/](distributed/README.md) runs the 22 TPC-H queries on distributed Sirius: a gateway
+and one rank per GPU on one Slurm node, at SF10000, SF30000 or SF100000. It writes
+`metadata.json` and `csv/runtimes.csv` in the layout of `performance_test.py`, with engine
+`d-sirius`:
+
+```bash
+~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k
+```
+
 ## Profiling with Nsight Systems
 
 A suite of scripts for GPU performance profiling and analysis using NVIDIA Nsight Systems (nsys).

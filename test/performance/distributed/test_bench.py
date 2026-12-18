@@ -1,0 +1,155 @@
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+"""The parts of bench.py that run without Slurm or a GPU: inputs, SQL and the reports."""
+
+import csv
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import bench
+
+HERE = Path(__file__).resolve().parent
+
+
+def make_plan(out, queries=("Q1", "Q11"), runs=2, sf="30000"):
+    return {
+        "checkout": "/checkout",
+        "data": "/data/scale-30000",
+        "sf": sf,
+        "node": "node-1",
+        "config_label": "configs/sf10k-sf30k.yaml",
+        "config_file": str(out / "config.yaml"),
+        "queries_dir": str(HERE / "queries"),
+        "setup_sql": str(HERE / "setup" / "footer_statistics.sql"),
+        "queries": list(queries),
+        "sessions": [list(queries)],
+        "runs": runs,
+        "ranks": 4,
+        "build": {"commit": "abc1234 msg", "head": "abc1234def", "branch": "main"},
+        "out": str(out),
+    }
+
+
+def client_output(times, ready=4):
+    """What the second client prints: a marker, its own time, then the COPY's time."""
+    lines = []
+    for (qid, run), seconds in times.items():
+        lines += [
+            "marker",
+            f"{qid} run {run}",
+            "Run Time (s): real 0.001 user 0.0 sys 0.0",
+            f"Run Time (s): real {seconds:.3f} user 0.0 sys 0.0",
+        ]
+    lines += [f"rank{i},up,ready,1" for i in range(ready)]
+    return "\n".join(lines) + "\n"
+
+
+class InputTest(unittest.TestCase):
+    def test_tpch_ids_take_ranges_and_lists(self):
+        self.assertEqual(bench.tpch_ids("1-3,9"), ["Q1", "Q2", "Q3", "Q9"])
+
+    def test_tpch_ids_refuse_a_query_outside_1_to_22(self):
+        with self.assertRaises(ValueError):
+            bench.tpch_ids("0-2")
+
+    def test_q11_fraction_keeps_four_significant_digits(self):
+        # The expected answers were made with these texts; queries.q11_fraction() gives
+        # 0.0000000033 at SF30000.
+        self.assertEqual(bench.q11_fraction(10000), "0.00000001")
+        self.assertEqual(bench.q11_fraction(30000), "0.000000003333")
+        self.assertEqual(bench.q11_fraction(100000), "0.000000001")
+
+
+class SqlTest(unittest.TestCase):
+    def test_each_run_of_a_query_writes_its_own_parquet_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            plan = make_plan(out)
+            bench.write_sql(plan, out, ["Q1", "Q11"], out / "big" / "answers")
+            body = (out / "run2.sql").read_text()
+            for qid in ("Q1", "Q11"):
+                for run in (1, 2):
+                    self.assertIn(f"SELECT '{qid} run {run}' AS marker;", body)
+                    self.assertIn(f"{out}/big/answers/{qid}-run{run}.parquet", body)
+            self.assertIn("* 0.000000003333", body)
+            self.assertNotIn("* 0.0001 ", body)
+            views = (out / "run.sql").read_text()
+            self.assertIn("SET parquet_footer_statistics = true;", views)
+            self.assertIn("read_parquet('/data/scale-30000/lineitem/*.parquet')", views)
+
+
+class ReportTest(unittest.TestCase):
+    def run_report(self, times, rc="0", ready=4):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        plan = make_plan(out)
+        session = out / "full" / "s1"
+        session.mkdir(parents=True)
+        (out / "full" / "meta.json").write_text(
+            json.dumps(
+                {
+                    "answers": str(out / "full"),
+                    "parts": ["s1"],
+                    "started": "2026-12-19T02:00:00",
+                }
+            )
+        )
+        (session / "client2.txt").write_text(client_output(times, ready))
+        (out / "full" / "rc").write_text(rc + "\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = bench.report(plan)
+        return ok, out
+
+    def test_a_complete_run_passes_and_writes_the_performance_test_layout(self):
+        times = {("Q1", 1): 2.0, ("Q1", 2): 1.5, ("Q11", 1): 3.0, ("Q11", 2): 2.5}
+        ok, out = self.run_report(times)
+        self.assertTrue(ok)
+        with open(out / "csv" / "runtimes.csv", newline="") as file:
+            rows = list(csv.reader(file))
+        self.assertEqual(rows[0], ["engine", "query", "iteration", "runtime_s"])
+        self.assertIn(["d-sirius", "q1", "0", "2.000000"], rows)
+        self.assertIn(["d-sirius", "TOTAL", "0", "5.000000"], rows)
+        self.assertIn(["d-sirius", "TOTAL", "1", "4.000000"], rows)
+        metadata = json.loads((out / "metadata.json").read_text())
+        self.assertEqual(metadata["runtime_file"], "csv/runtimes.csv")
+        self.assertEqual(metadata["scale_factor"], 30000)
+        self.assertEqual(metadata["commit"], "abc1234def")
+        self.assertTrue(
+            (out / "full" / "summary.md").read_text().startswith("# TPC-H full: PASS")
+        )
+
+    def test_a_missing_time_fails_the_run_and_is_nan_in_the_csv(self):
+        ok, out = self.run_report({("Q1", 1): 2.0, ("Q1", 2): 1.5, ("Q11", 1): 3.0})
+        self.assertFalse(ok)
+        self.assertIn("d-sirius,q11,1,nan", (out / "csv" / "runtimes.csv").read_text())
+        self.assertIn(
+            "no time for Q11 run 2", (out / "full" / "summary.md").read_text()
+        )
+
+    def test_ranks_missing_at_the_end_fail_the_run(self):
+        times = {("Q1", 1): 2.0, ("Q1", 2): 1.5, ("Q11", 1): 3.0, ("Q11", 2): 2.5}
+        ok, out = self.run_report(times, ready=3)
+        self.assertFalse(ok)
+        self.assertIn("3 of 4 ranks", (out / "full" / "summary.md").read_text())
+
+
+class WorkerLogTest(unittest.TestCase):
+    def test_exchange_paths_are_counted_from_the_worker_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / "s1" / "worker-logs" / "node-9500"
+            logs.mkdir(parents=True)
+            # The line of src/exchange/nixl_fabric.cpp on main.
+            (logs / "sirius.log").write_text(
+                "[info] exchange: worker 0 (GPU 0) -> worker 1 (GPU 1, NVLink domain 7): "
+                "NIXL over the NVLink fabric\n"
+            )
+            paths = bench.scan_rank_logs(Path(tmp), ["s1"])
+            self.assertEqual(dict(paths), {"NIXL over the NVLink fabric": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()
