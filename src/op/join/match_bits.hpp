@@ -108,4 +108,15 @@ void mark_row_bits(cudf::device_span<match_word> bits,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
+/**
+ * @brief The indices of the rows whose bit in @p bits is set, in ascending order
+ *
+ * The counterpart of unset_row_indices, with the same rule: no task may be setting the bits.
+ */
+[[nodiscard]] rmm::device_uvector<cudf::size_type> set_row_indices(
+  cudf::device_span<match_word const> bits,
+  cudf::size_type rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
+
 }  // namespace sirius::op::join

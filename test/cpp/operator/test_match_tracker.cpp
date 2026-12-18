@@ -273,7 +273,7 @@ TEST_CASE("mark_row_bits sets the bit of every named row, from several streams a
   CHECK(wrong == 0);
 }
 
-TEST_CASE("unset_row_indices lists the rows no bit marks, in ascending order",
+TEST_CASE("set_row_indices and unset_row_indices list the marked and the unmarked rows in order",
           "[match_tracker][match_bits]")
 {
   // Not a multiple of the word size: the unset bits past the last row are not rows.
@@ -283,9 +283,10 @@ TEST_CASE("unset_row_indices lists the rows no bit marks, in ascending order",
   rmm::device_uvector<match_word> bits(match_words(rows), stream);
   REQUIRE(cudaMemsetAsync(bits.data(), 0, bits.size() * sizeof(match_word), stream.get()) ==
           cudaSuccess);
-  auto const unset_rows = [&](std::size_t covered) {
-    auto const indices =
-      sirius::op::join::unset_row_indices(bits, static_cast<cudf::size_type>(covered), stream, mr);
+  auto const rows_where = [&](bool set, std::size_t covered) {
+    auto const count   = static_cast<cudf::size_type>(covered);
+    auto const indices = set ? sirius::op::join::set_row_indices(bits, count, stream, mr)
+                             : sirius::op::join::unset_row_indices(bits, count, stream, mr);
     stream.sync();
     std::vector<cudf::size_type> host(indices.size());
     if (!host.empty()) {
@@ -296,7 +297,9 @@ TEST_CASE("unset_row_indices lists the rows no bit marks, in ascending order",
     }
     return host;
   };
-  auto const mark = [&](std::vector<cudf::size_type> const& marked) {
+  auto const unset_rows = [&](std::size_t covered) { return rows_where(false, covered); };
+  auto const set_rows   = [&](std::size_t covered) { return rows_where(true, covered); };
+  auto const mark       = [&](std::vector<cudf::size_type> const& marked) {
     rmm::device_uvector<cudf::size_type> indices(marked.size(), stream);
     REQUIRE(cudaMemcpyAsync(indices.data(),
                             marked.data(),
@@ -312,6 +315,8 @@ TEST_CASE("unset_row_indices lists the rows no bit marks, in ascending order",
   std::iota(all_rows.begin(), all_rows.end(), 0);
   CHECK(unset_rows(rows) == all_rows);
   CHECK(unset_rows(0).empty());
+  CHECK(set_rows(rows).empty());
+  CHECK(set_rows(0).empty());
 
   // Every third row is marked.
   std::vector<cudf::size_type> marked;
@@ -321,8 +326,10 @@ TEST_CASE("unset_row_indices lists the rows no bit marks, in ascending order",
   }
   mark(marked);
   CHECK(unset_rows(rows) == expected);
+  CHECK(set_rows(rows) == marked);
 
   // Every row is marked: no row is left.
   mark(all_rows);
   CHECK(unset_rows(rows).empty());
+  CHECK(set_rows(rows) == all_rows);
 }

@@ -77,7 +77,7 @@ class sirius_dynamic_filter_set;
 // cudf's mixed_join API for joins with both equality and inequality conditions.
 enum class HASH_JOIN_MODE { STANDARD, BUILD_PROBE, MIXED_JOIN };
 // EMIT_SCHEDULED is used only by kept-build joins: the slot's final task, which emits the kept rows
-// from the accumulated matched flags, has been issued.
+// from the accumulated match bits, has been issued.
 enum class BUILD_HASH_TABLE_STATE {
   NOT_BUILT,
   SCHEDULING,
@@ -733,8 +733,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     // GPU space the slot's kept memory was allocated in. Its tables are leased from it, and its
     // kept memory is freed through it uncharged (see memory/held_gpu_memory.hpp).
     cucascade::memory::memory_space* kept_space = nullptr;
-    // Kept-build joins: one byte per build row, set once any probe row matches it.
-    std::unique_ptr<rmm::device_uvector<std::uint8_t>> kept_matched;
+    // Kept-build joins: one bit per build row, set once any probe row matches it.
+    std::unique_ptr<rmm::device_uvector<join::match_word>> kept_matched;
     // Kept-build joins: the prepared kept keys, over build_table and built_table_cast_columns.
     cudf::table_view kept_keys;
     // Kept-build joins: the folded build batch, handed to the emit task so it carries input.
