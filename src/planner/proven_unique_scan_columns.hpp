@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <duckdb/common/typedefs.hpp>
+
 #include <cstddef>
 #include <vector>
 

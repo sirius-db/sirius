@@ -18,6 +18,9 @@
 // on DuckDB's optimized plans with Sirius's optimizer settings, and that DuckDB's CPU engine
 // returns the original rows from the rewritten plan.
 
+// Include first to check that the scan proof declarations supply their own DuckDB types.
+#include "planner/proven_unique_scan_columns.hpp"  // IWYU pragma: keep
+
 #include "transparent/join_dimension_after_aggregate.hpp"
 
 #include <catch.hpp>
