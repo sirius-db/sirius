@@ -79,8 +79,7 @@ bool matches_scope() noexcept
  * @brief Arms one publisher thread: scope 1 selects filter shells and 2 selects every allocation. A
  * zero ordinal only counts matching allocations.
  *
- * This helper is loaded only for the hidden host-allocation tests. Ordinary test runs do not link
- * or load it.
+ * Only isolated fault tests preload this helper.
  */
 extern "C" void sirius_test_host_fault_arm(int scope, std::size_t ordinal) noexcept
 {

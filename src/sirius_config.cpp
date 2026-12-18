@@ -714,6 +714,7 @@ try {
   ops.iceberg_equality_key_bounds_max_comparisons =
     op.iceberg_equality_key_bounds_max_comparisons.get();
   ops.iceberg_equality_key_bound_max_length = op.iceberg_equality_key_bound_max_length.get();
+  ops.iceberg_position_delete_max_files     = op.iceberg_position_delete_max_files.get();
   ops.enable_exists_minmax_rewrite          = op.enable_exists_minmax_rewrite.get();
   ops.enable_partial_aggregate_below_join   = op.enable_partial_aggregate_below_join.get();
   ops.enable_subquery_key_carry             = op.enable_subquery_key_carry.get();

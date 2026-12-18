@@ -262,8 +262,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_dependencies(sirius_unittest sirius_cuda_fault_test)
 endif()
 
-# Isolated opt-in host allocation fault tests; the runner supplies exact
-# call-site ranges.
+# Isolated host allocation tests preload this helper in a child process.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_library(sirius_host_allocation_fault SHARED EXCLUDE_FROM_ALL
               test/cpp/utils/dynamic_filter_host_allocation_fault.cpp)

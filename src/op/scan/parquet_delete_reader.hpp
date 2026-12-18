@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <duckdb/common/exception.hpp>
+#include <duckdb/common/file_system.hpp>
 #include <duckdb/common/open_file_info.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/parallel/task_executor.hpp>
@@ -36,13 +36,9 @@ class CachingFileHandle;
 
 namespace sirius::op::scan {
 
-/// Cooperative stop sentinel for @p parquet_delete_read_options::check_stop.
-struct parquet_delete_read_stopped : duckdb::Exception {
-  explicit parquet_delete_read_stopped(std::string const& message);
-};
-
-/// True when @p error is an IOException with errno EMFILE or ENFILE.
-[[nodiscard]] bool is_descriptor_exhausted_error(std::exception_ptr const& error) noexcept;
+/// Recognize descriptor exhaustion in native system errors and direct DuckDB I/O errors.
+/// An error parsing the exception metadata propagates and must never trigger a retry.
+[[nodiscard]] bool is_descriptor_exhausted_error(std::exception_ptr const& error);
 
 struct parquet_delete_column {
   std::string name;
@@ -50,6 +46,9 @@ struct parquet_delete_column {
 };
 
 struct parquet_delete_read_options {
+  // One slot per file, shared only by successive attempts. The first successful
+  // Stats() supplies the identity checked on every subsequent open.
+  std::optional<duckdb::FileMetadata>* retry_identity = nullptr;
   std::optional<uint64_t> expected_size;
   // Only a bound footer size triggers an explicit trailer read. The opened handle's
   // identity is always rechecked after ParquetReader construction.

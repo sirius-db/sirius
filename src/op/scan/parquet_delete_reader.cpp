@@ -29,64 +29,55 @@
 #include <cerrno>
 #include <exception>
 #include <mutex>
+#include <system_error>
 #include <unordered_set>
 #include <vector>
 
 namespace sirius::op::scan {
-namespace {
-constexpr char const* kReadAheadStopKey = "sirius_parquet_delete_read_stopped";
-
-enum class delete_read_error { non_retryable, descriptor_exhausted, stopped };
-
-delete_read_error classify_delete_read_error(std::exception_ptr const& error)
+bool is_descriptor_exhausted_error(std::exception_ptr const& error)
 {
   try {
     if (error) std::rethrow_exception(error);
-  } catch (parquet_delete_read_stopped const&) {
-    return delete_read_error::stopped;
-  } catch (duckdb::Exception const& ex) {
-    // ScanReadAhead may rethrow a typed stop as a base Exception with its marker intact.
-    // Let failures parsing the metadata propagate to the caller.
+  } catch (std::system_error const& ex) {
+    return ex.code() == std::errc::too_many_files_open ||
+           ex.code() == std::errc::too_many_files_open_in_system;
+  } catch (duckdb::IOException const& ex) {
+    // DuckDB's task executor rethrows only the first block error as a base Exception.
+    // Its errno alone cannot rule out a concurrent non-retryable failure.
     duckdb::ErrorData data(ex);
-    for (auto const& [key, value] : data.ExtraInfo()) {
-      if (key == kReadAheadStopKey && value == "1") return delete_read_error::stopped;
-      if (data.Type() == duckdb::ExceptionType::IO && key == "errno" &&
-          (value == std::to_string(EMFILE) || value == std::to_string(ENFILE)))
-        return delete_read_error::descriptor_exhausted;
-    }
+    auto const& info = data.ExtraInfo();
+    auto const it    = info.find("errno");
+    return data.Type() == duckdb::ExceptionType::IO && it != info.end() &&
+           (it->second == std::to_string(EMFILE) || it->second == std::to_string(ENFILE));
   } catch (...) {
   }
-  return delete_read_error::non_retryable;
+  return false;
 }
 
-// Keep original exceptions across ErrorData, ordered: non-retryable > EMFILE/ENFILE > stop.
+namespace {
+// Preserve the original exception across DuckDB's ErrorData transport. An in-flight
+// read error takes precedence over descriptor exhaustion on another worker.
 struct delete_read_failure {
   std::atomic<bool> failed{false};
   std::mutex mutex;
   std::exception_ptr error;
   std::exception_ptr descriptor_error;
-  std::exception_ptr stop_error;
 
-  delete_read_error capture()
+  bool capture()
   {
-    auto current = std::current_exception();
-    auto kind    = delete_read_error::non_retryable;
+    auto current   = std::current_exception();
+    bool exhausted = false;
     try {
-      kind = classify_delete_read_error(current);
+      exhausted = is_descriptor_exhausted_error(current);
     } catch (...) {
-      // Keep the classification failure itself so the outer retry loop cannot
-      // reclassify the original exception and reopen this file.
+      // A classification failure must not become retryable when the file error is rethrown.
       current = std::current_exception();
     }
-    {
-      std::lock_guard lock(mutex);
-      auto& slot = kind == delete_read_error::stopped                ? stop_error
-                   : kind == delete_read_error::descriptor_exhausted ? descriptor_error
-                                                                     : error;
-      if (!slot) slot = std::move(current);
-    }
+    std::lock_guard lock(mutex);
+    auto& slot = exhausted ? descriptor_error : error;
+    if (!slot) slot = std::move(current);
     failed.store(true, std::memory_order_release);
-    return kind;
+    return exhausted;
   }
 };
 
@@ -106,8 +97,8 @@ class delete_prefetch_task : public duckdb::AsyncTask {
       check_stop();
       task->Execute();
     } catch (...) {
-      failure.capture();
-      throw;
+      // DuckDB forwards std::system_error as text, losing the errno needed for retry.
+      if (!failure.capture()) throw;
     }
   }
 
@@ -176,7 +167,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
     } catch (...) {
       // A later job may already be waiting for this index. Preserve the slot on
       // recoverable exits so a gap error cannot prevent the outer serial retry.
-      if (failure.capture() == delete_read_error::non_retryable) throw;
+      if (!failure.capture()) throw;
       tasks.clear();
     }
     return std::move(job);
@@ -273,26 +264,11 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
   if (failure.error) std::rethrow_exception(failure.error);
   if (executor_error) std::rethrow_exception(executor_error);
   if (failure.descriptor_error) std::rethrow_exception(failure.descriptor_error);
-  if (failure.stop_error) std::rethrow_exception(failure.stop_error);
   verify(reader.GetHandle());
   if (admitted.load(std::memory_order_relaxed) != expected)
     throw IOException("Incomplete Parquet delete footer coverage");
 }
 }  // namespace
-
-parquet_delete_read_stopped::parquet_delete_read_stopped(std::string const& message)
-  : duckdb::Exception({{kReadAheadStopKey, "1"}}, duckdb::ExceptionType::INTERRUPT, message)
-{
-}
-
-bool is_descriptor_exhausted_error(std::exception_ptr const& error) noexcept
-{
-  try {
-    return classify_delete_read_error(error) == delete_read_error::descriptor_exhausted;
-  } catch (...) {
-    return false;
-  }
-}
 
 void read_parquet_delete_batches(duckdb::ClientContext& context,
                                  duckdb::OpenFileInfo file,
@@ -312,8 +288,11 @@ void read_parquet_delete_batches(duckdb::ClientContext& context,
   info->options["validate_external_file_cache"] = Value::BOOLEAN(true);
   file.extended_info                            = std::move(info);
   ParquetReader reader(context, std::move(file), ParquetOptions(context));
-  auto& opened  = reader.GetHandle();
-  auto identity = opened.GetFileHandle()->Stats();
+  auto& opened = reader.GetHandle();
+  std::optional<FileMetadata> single_attempt;
+  auto& first_open = options.retry_identity ? *options.retry_identity : single_attempt;
+  if (!first_open) first_open.emplace(opened.GetFileHandle()->Stats());
+  auto const& identity = *first_open;
   bool local = identity.file_type == FileType::FILE_TYPE_REGULAR && identity.device_id.IsValid() &&
                identity.file_id.IsValid();
   if (identity.file_size < 0 || opened.GetFileSize() != static_cast<uint64_t>(identity.file_size) ||
