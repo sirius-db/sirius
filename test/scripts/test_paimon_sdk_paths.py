@@ -102,3 +102,132 @@ int main() {
                 path.rename(work / name)
                 probe(None, **{project: relocated, library: relocated})
                 (work / name).rename(path)
+
+
+class FixtureTests(unittest.TestCase):
+    def test_sdk_checkout(self):
+        # Exercise the two-runner boundary without building CUDA or downloading an SDK.
+        script = Path(__file__).resolve().with_name("paimon_sdk.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "checkout"
+            source.mkdir()
+            bundle = root / "paimon-sdk-runtime.tar"
+            package = root / "package"
+            package.mkdir()
+
+            def run(*args):
+                return subprocess.check_output(args, cwd=source)
+
+            def write(path, text="data"):
+                path = source / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+
+            def commit():
+                run("git", "add", ".")
+                run(
+                    "git",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "-qm",
+                    "test checkout",
+                )
+                (package / "sirius-revision.txt").write_bytes(
+                    run("git", "rev-parse", "HEAD")
+                )
+
+            data = "test/cpp/integration/data"
+            fixtures = [f"{data}/paimon_conformance/warehouse/file"]
+            configs = [
+                "test/cpp/scan/memory.yaml",
+                "test/cpp/integration/integration.yaml",
+                "test/cpp/integration/integration-2gpu.yaml",
+            ]
+            run("git", "init", "-q")
+            for path in [*fixtures, *configs, "src/transparent/plan_source_policy.hpp"]:
+                write(path)
+            # Stand in for the loader and record the selected arguments at the CLI boundary.
+            write(
+                "test/scripts/run_paimon_sdk_tests.py",
+                "import sys; print(sys.argv[3:])",
+            )
+            loader = root / "ldd"
+            loader.write_text(
+                '#!/bin/sh\necho "libpaimon.so => $SIRIUS_TEST_PAIMON_SDK_LIB_DIR/libpaimon.so"\n'
+            )
+            loader.chmod(0o700)
+            (package / "paimon-revision.txt").write_text("sdk\n")
+            (package / "runtime.sha256").write_bytes(
+                subprocess.check_output(
+                    ["sha256sum", "paimon-revision.txt"], cwd=package
+                )
+            )
+
+            def manifest():
+                return run("sha256sum", *sorted(fixtures), *configs)
+
+            def check(expected=None):
+                subprocess.run(["tar", "-cf", bundle, "-C", package, "."], check=True)
+                with tempfile.TemporaryDirectory(dir=root) as job:
+                    (Path(job) / bundle.name).hardlink_to(bundle)
+                    result = subprocess.run(
+                        ["bash", script, "test"],
+                        cwd=source,
+                        capture_output=True,
+                        text=True,
+                        env={
+                            **os.environ,
+                            "PATH": f"{root}:{os.environ['PATH']}",
+                            "PAIMON_CI_ROOT": job,
+                            "REPORT_DIR": job,
+                            "CONDA_PREFIX": job,
+                            "PAIMON_REVISION": "sdk",
+                            "RUNTIME_SHA": run("sha256sum", bundle).decode().split()[0],
+                        },
+                    )
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse((Path(job) / "tests.log").exists())
+                    else:
+                        self.assertEqual(
+                            result.returncode, 0, result.stdout + result.stderr
+                        )
+                        self.assertEqual(
+                            (Path(job) / "tests.log").read_text().strip(), str(expected)
+                        )
+
+            commit()
+            inventory = package / "fixtures.sha256"
+            inventory.write_bytes(manifest())
+            check(["--stock-controls"])
+            for marker in (
+                "cmake/sirius-paimon.cmake",
+                "src/op/scan/paimon/paimon_append_plan.cpp",
+                "test/cpp/scan/test_paimon_append_plan.cpp",
+            ):
+                write(marker)
+            commit()
+            check()  # A planner checkout with no planning directory must fail.
+            table = f"{data}/paimon_planning/plain.db/uncompressed"
+            for name in (
+                "schema/schema-0",
+                "snapshot/snapshot-1",
+                "manifest/manifest-a-0",
+                "manifest/manifest-list-a-0",
+                "manifest/manifest-list-a-1",
+                "bucket-0/data-a.parquet",
+            ):
+                fixtures.append(f"{table}/{name}")
+                write(fixtures[-1])
+            commit()
+            check()  # The old inventory omits all planning files.
+            inventory.write_bytes(manifest())
+            check([])
+            write(fixtures[-1], "wrong")
+            check()
+            (source / fixtures[-1]).unlink()
+            check()

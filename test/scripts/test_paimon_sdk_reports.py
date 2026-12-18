@@ -233,6 +233,9 @@ if mode == "signed-empty" and tag == "[paimon_signed_sql]":
     names = []
 if mode == "empty":
     names = []
+if mode == "replace-java" and tag == "[paimon_append_plan]":
+    java = "Paimon plans Java uncompressed Avro manifests and enforces the block limit"
+    names = [name for name in names if name != java] + ["unrelated replacement"]
 if mode == "omit":
     names = names[1:] + ["unrelated replacement"]
 if mode.startswith("arrow-replace-") and tag == "[arrow_driver]":
@@ -318,7 +321,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 text=True,
             )
             self.assertTrue((reports / "plan/discover.xml").exists(), result.stderr)
-            if mode in ("empty", "omit", "discovery-exit"):
+            if mode in ("empty", "omit", "replace-java", "discovery-exit"):
                 self.assertFalse((reports / "plan/run.xml").exists())
             if mode in (
                 "policy-omit",
@@ -359,6 +362,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "wrong-filter",
             "contradiction",
             "omit",
+            "replace-java",
             "missing",
             "skip",
             "exit",

@@ -17,6 +17,7 @@ PLAN_CASES = {
     "Paimon plans bound and historical append snapshots without authorizing direct reads",
     "Paimon preserves an empty binding and never replaces an expired snapshot",
     "Paimon rejects incompatible bindings and field maps before reading data",
+    "Paimon plans Java uncompressed Avro manifests and enforces the block limit",
     "Paimon enforces cumulative manifest limits before decoding admitted bytes",
     "Paimon retains the reservation through the last consumer and releases on stop",
     "Paimon preserves corrupt input failures through later refusals and reopens",

@@ -19,6 +19,27 @@ install_provider() {
   sha256sum "$SIRIUS_PAIMON_TEST_EXTENSION"{,.info} > "$REPORT_DIR/provider.sha256"
 }
 
+# Determine the required groups from the commit, even in an incomplete checkout.
+if [[ "$phase" == build || "$phase" == test ]]; then
+  data=test/cpp/integration/data
+  planning="$data/paimon_planning"
+  planner=(cmake/sirius-paimon.cmake src/op/scan/paimon/paimon_append_plan.cpp test/cpp/scan/test_paimon_append_plan.cpp)
+  native=$(git ls-tree -r --name-only HEAD -- "${planner[@]}" "$planning")
+  inputs=("$data/paimon_conformance/warehouse")
+  if [[ -n "$native" ]]; then
+    # Planning reads metadata, so even a missing Parquet file can go unnoticed.
+    table="$planning/plain.db/uncompressed"
+    git ls-files --error-unmatch -- "${planner[@]}" "$table"/{schema/schema-0,snapshot/snapshot-1} \
+      "$table/bucket-0/data-*.parquet" "$table/manifest/manifest-[0-9a-f]*-0" \
+      "$table/manifest/manifest-list-*-0" "$table/manifest/manifest-list-*-1" >/dev/null
+    inputs+=("$planning")
+  fi
+  configs=(test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml)
+  git diff --exit-code --name-status HEAD -- "${planner[@]}" "${inputs[@]}" "${configs[@]}"
+  git ls-files --error-unmatch -z -- "${inputs[@]}" | xargs -0 sha256sum > "$REPORT_DIR/fixtures.sha256"
+  sha256sum "${configs[@]}" >> "$REPORT_DIR/fixtures.sha256"
+fi
+
 if [[ "$phase" == signed-cpu ]]; then
   install_provider
   corpus=test/cpp/integration/data/paimon_conformance
@@ -76,12 +97,8 @@ elif [[ "$phase" == build ]]; then
     | tee -a "$REPORT_DIR/build-revisions.txt"
   cmake --build "$sirius_build" --target sirius_unittest 2>&1 | tee "$REPORT_DIR/sirius-build.log"
   runtime="$PAIMON_CI_ROOT/runtime"
-  # The second runner gets these inputs from its checkout of the same revision.
-  git ls-files -z test/cpp/integration/data/paimon_conformance/warehouse |
-    xargs -0 sha256sum > "$PAIMON_CI_ROOT/fixtures.sha256"
-  sha256sum test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml >> "$PAIMON_CI_ROOT/fixtures.sha256"
   mkdir -p "$runtime/bin" "$runtime/lib"
-  mv "$PAIMON_CI_ROOT/fixtures.sha256" "$runtime/"
+  cp "$REPORT_DIR/fixtures.sha256" "$runtime/"
   cp "$PAIMON_CI_ROOT/sirius-build/test/cpp/sirius_unittest" "$runtime/bin/"
   cp -L "$PAIMON_CI_ROOT/install/lib/"{libpaimon,libpaimon_local_file_system,libpaimon_avro_file_format,libpaimon_parquet_file_format}.so "$runtime/lib/"
   (
@@ -99,9 +116,10 @@ elif [[ "$phase" == test ]]; then
   [[ "$RUNTIME_SHA" =~ ^[a-f0-9]{64}$ ]]
   printf '%s  %s\n' "$RUNTIME_SHA" "$bundle" | sha256sum --check -
   tar -xf "$bundle" -C "$runtime"
-  sha256sum --check --quiet "$runtime/fixtures.sha256"
+  # Recompute the complete inventory so a truncated manifest cannot pass.
+  cmp "$runtime/fixtures.sha256" "$REPORT_DIR/fixtures.sha256"
   unset SIRIUS_TEST_SHARED_CONFIG_OVERRIDE SIRIUS_TEST_INTEGRATION_CONFIG
-  cp "$runtime/"{fixtures.sha256,runtime.sha256,sirius-revision.txt,paimon-revision.txt} "$REPORT_DIR/"
+  cp "$runtime/"{runtime.sha256,sirius-revision.txt,paimon-revision.txt} "$REPORT_DIR/"
   (
     cd "$runtime"
     sha256sum --check runtime.sha256
@@ -121,7 +139,7 @@ elif [[ "$phase" == test ]]; then
   # The stock controls are independently buildable before the optional
   # planner lands. Never infer the required groups from the binary listing.
   args=()
-  if [[ ! -e cmake/sirius-paimon.cmake && ! -e src/op/scan/paimon/paimon_append_plan.cpp && ! -e test/cpp/scan/test_paimon_append_plan.cpp ]]; then
+  if [[ -z "$native" ]]; then
     args+=(--stock-controls)
   fi
   # The session setting adds a fourth required case to the earlier veto.

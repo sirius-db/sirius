@@ -29,6 +29,7 @@ on:
       - "test/cpp/scan/test_arrow_import_*.cpp"
       - "test/cpp/integration/*paimon*"
       - "test/cpp/integration/data/paimon_conformance/**"
+      - "test/cpp/integration/data/paimon_planning/**"
       - "test/cpp/utils/sirius_test_env.*"
       - "test/cpp/utils/test_paths.hpp"
       - "test/scripts/*paimon_sdk*"
