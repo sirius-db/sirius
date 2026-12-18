@@ -302,6 +302,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_exists_from_aggregate)
       .describe("drop a correlated EXISTS covered by an aggregate subquery")
       .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits in memory")
+      .build();
   config_option<bool> enable_narrowing_expression_pushdown =
     option<bool>("enable_narrowing_expression_pushdown")
       .fallback(defaults().enable_narrowing_expression_pushdown)
@@ -406,6 +411,7 @@ struct operator_options : block_base<operator_options> {
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,
       enable_exists_from_aggregate,
+      stream_right_joins,
       enable_narrowing_expression_pushdown,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,

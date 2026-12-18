@@ -1486,6 +1486,7 @@ plan_lineage collect_semantic_lineage(op::sirius_physical_operator& node,
     if (node.type == type::HASH_JOIN) {
       auto& physical = node.Cast<op::sirius_physical_hash_join>();
       join(physical, physical.lhs_output_columns.col_idxs, physical.rhs_output_columns.col_idxs);
+      if (physical.build_counts()) { result.columns.emplace_back(); }
     } else {
       auto& physical = node.Cast<op::sirius_physical_nested_loop_join>();
       auto left = physical.left_output_col_idxs, right = physical.right_output_col_idxs;
@@ -1915,8 +1916,9 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
   // A join that preserves a side it can record matches for (LEFT, ANTI, RIGHT, FULL OUTER, and a
   // RIGHT ANTI that keeps no build) pairs each probe batch with each build batch of its partition
   // and decides the unmatched rows itself, so both sides may stay in batches. A join that keeps
-  // its hash table asks for the whole build again when it picks that mode.
-  if (hash_join.can_record_matches()) { return false; }
+  // its hash table asks for the whole build again when it picks that mode. A join that counts its
+  // build matches emits one row per build key and batch, so a key's build rows must share a batch.
+  if (hash_join.can_record_matches()) { return is_build && hash_join.build_counts().has_value(); }
   switch (hash_join.join_type) {
     case duckdb::JoinType::LEFT:
     case duckdb::JoinType::SINGLE:
@@ -2052,14 +2054,13 @@ void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op, bool probe
   if (join_op.children.size() != 2) { throw std::logic_error("partitioned join needs two inputs"); }
   auto& build_concat = join_op.children[1]->Cast<sirius::op::sirius_physical_concat>();
   auto& build        = build_concat.children[0]->Cast<sirius::op::sirius_physical_partition>();
-  auto& probe = join_op.children[0]->children[0]->Cast<sirius::op::sirius_physical_partition>();
+  auto& probe_concat = join_op.children[0]->Cast<sirius::op::sirius_physical_concat>();
+  auto& probe        = probe_concat.children[0]->Cast<sirius::op::sirius_physical_partition>();
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    auto& join         = join_op.Cast<sirius::op::sirius_physical_hash_join>();
-    auto* probe_concat = join.kept_build_streaming()
-                           ? &join_op.children[0]->Cast<sirius::op::sirius_physical_concat>()
-                           : nullptr;
+    auto& join              = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    auto* kept_probe_concat = join.kept_build_streaming() ? &probe_concat : nullptr;
     sirius::op::bind_partition_inputs(
-      join, build, probe, &build_concat, probe_drives, probe_concat);
+      join, build, probe, &build_concat, probe_drives, &probe_concat, kept_probe_concat);
   } else {
     sirius::op::bind_partition_inputs(
       join_op.Cast<sirius::op::sirius_physical_nested_loop_join>(), build, probe);
@@ -2081,8 +2082,23 @@ void wrap_join(sirius::op::sirius_physical_operator& join_op,
     join_op, /*child_idx=*/1, /*is_build=*/true, op_params, compressed_materialization_observer);
   bool probe_drives = false;
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    auto const& hash_join = join_op.Cast<sirius::op::sirius_physical_hash_join>();
-    probe_drives          = hash_join.is_right_family() && !hash_join.kept_build_streaming();
+    auto& hash_join = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    // A streamed join that pads unmatched build rows may make its NULL probe columns from the
+    // probe's types, before any probe batch arrives, and those types do not hold a LIST or
+    // STRUCT column's children. A join that counts its build matches makes no probe columns.
+    bool const nested_probe =
+      std::ranges::any_of(hash_join.children[0]->types, [](sirius::logical_type const& type) {
+        return type.id() == sirius::type_id::LIST || type.id() == sirius::type_id::STRUCT;
+      });
+    bool const right_stream =
+      op_params.stream_right_joins && hash_join.join_type == duckdb::JoinType::RIGHT &&
+      !hash_join.is_mixed_join() && (hash_join.build_counts().has_value() || !nested_probe);
+    hash_join.set_right_may_stream(right_stream);
+    if (hash_join.build_counts() && !right_stream) {
+      throw std::logic_error("a hash join counting its build matches must stream its probe");
+    }
+    probe_drives =
+      hash_join.is_right_family() && !hash_join.kept_build_streaming() && !right_stream;
   }
   bind_wrapped_join(join_op, probe_drives);
 }
