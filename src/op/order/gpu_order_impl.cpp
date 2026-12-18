@@ -25,11 +25,6 @@
 namespace sirius {
 namespace op {
 
-namespace {
-/// The encoded sort is used while its working memory is at most 1/N of the memory space.
-constexpr std::size_t kEncodedSortMaxSpaceFraction = 4;
-}  // namespace
-
 std::shared_ptr<cucascade::data_batch> gpu_order_impl::local_order_by(
   const cucascade::read_only_data_batch& input,
   const std::vector<int>& order_key_idx,

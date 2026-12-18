@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -722,6 +723,7 @@ TEST_CASE("sirius_physical_order run limits from the engine sizes", "[physical_o
   CHECK(limits->max_run_bytes == 10 * gib);
   CHECK(limits->max_concurrent_bytes == 20 * gib);
   CHECK(limits->max_backlog_bytes == 40 * gib);
+  CHECK(limits->gpu_bytes == 80 * gib);
   CHECK(sirius::op::make_sort_run_limits(80 * gib, 4, 8, 0.25, 2, true)->max_backlog_bytes ==
         160 * gib);
   // The backlog limit exceeds what the groups still being filled can hold (one per GPU and one
@@ -935,8 +937,16 @@ class producer_pipeline final : public sirius::pipeline::sirius_pipeline {
 /// gives it: the repository that the PASSTHROUGH_SINK ending the producer pipeline fills.
 struct coalescing_sort {
   explicit coalescing_sort(sort_run_limits limits)
-    : producer_sink(bigint_schema(), 0, "default"),
-      op(bigint_schema(), ascending_key(), duckdb::vector<duckdb::idx_t>{0}, 0)
+    : coalescing_sort(limits, bigint_schema(), ascending_key(), duckdb::vector<duckdb::idx_t>{0})
+  {
+  }
+
+  /// The same over the columns @p schema, sorted on @p keys.
+  coalescing_sort(sort_run_limits limits,
+                  duckdb::vector<sirius::logical_type> schema,
+                  duckdb::vector<duckdb::BoundOrderByNode> keys,
+                  duckdb::vector<duckdb::idx_t> projections)
+    : producer_sink(schema, 0, "default"), op(schema, std::move(keys), std::move(projections), 0)
   {
     op.enable_run_coalescing(limits);
     sirius::pipeline::sirius_pipeline_build_state state;
@@ -1157,6 +1167,67 @@ TEST_CASE("sirius_physical_order counts a spilled group against the GPU that sor
   auto second = op.get_next_task_input_data();
   REQUIRE(second);
   CHECK(sort.repo.total_size() == 0);
+}
+
+TEST_CASE("sirius_physical_order sizes a first task for the encoded sort of narrow rows",
+          "[physical_order][coalesce]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space);
+  auto const estimate = [](
+                          sirius_physical_order const& op, std::size_t batches, std::size_t bytes) {
+    return op.no_history_peak_memory_estimate({.num_batches = batches, .bytes = bytes});
+  };
+  constexpr std::size_t rows  = 1000;
+  constexpr std::size_t bytes = 1 << 20;
+  std::vector<int64_t> values(rows);
+  std::iota(values.begin(), values.end(), 0);
+
+  // One 64-bit key, which cuDF radix-sorts itself: the concatenation, the sort's scratch and the
+  // sorted copy, whatever the row width.
+  coalescing_sort one_key(limits_of(std::size_t{1} << 30));
+  one_key.op.push_data_batch("default", make_1col_batch(*space, values));
+  CHECK(estimate(one_key.op, 2, bytes) == 3 * bytes);
+  CHECK(estimate(one_key.op, 1, bytes) == 2 * bytes);
+
+  // Two keys, which the encoded sort takes at 32 bytes a row.
+  duckdb::vector<duckdb::LogicalType> types;
+  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
+  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
+  duckdb::vector<duckdb::BoundOrderByNode> keys;
+  keys.push_back(make_order(0, duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT)));
+  keys.push_back(make_order(1, duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT)));
+  coalescing_sort two_keys(limits_of(std::size_t{1} << 30),
+                           sirius::from_duckdb_vec(types),
+                           std::move(keys),
+                           duckdb::vector<duckdb::idx_t>{0, 1});
+  // No batch measured yet: the row width is not known.
+  CHECK(estimate(two_keys.op, 2, bytes) == 3 * bytes);
+  auto const batch       = make_2col_batch(*space, values, values);
+  auto const batch_bytes = batch->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  two_keys.op.push_data_batch("default", batch);
+  // The task's rows at the width measured, and the encoded sort's memory for them: more than
+  // the input for rows of two BIGINT columns.
+  auto const task_rows = (bytes * rows + batch_bytes - 1) / batch_bytes;
+  auto const encoded   = 32 * task_rows;
+  REQUIRE(encoded > bytes);
+  CHECK(estimate(two_keys.op, 2, bytes) == 2 * bytes + encoded);
+  CHECK(estimate(two_keys.op, 1, bytes) == bytes + encoded);
+
+  // The encoded sort takes at most a quarter of the GPU: past that cuDF sorts, as for one key.
+  auto const sort_under = [&](std::size_t gpu_bytes) {
+    duckdb::vector<duckdb::BoundOrderByNode> both;
+    both.push_back(make_order(0, duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT)));
+    both.push_back(make_order(1, duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT)));
+    auto limits      = limits_of(std::size_t{1} << 30);
+    limits.gpu_bytes = gpu_bytes;
+    auto sort        = std::make_unique<coalescing_sort>(
+      limits, sirius::from_duckdb_vec(types), std::move(both), duckdb::vector<duckdb::idx_t>{0, 1});
+    sort->op.push_data_batch("default", make_2col_batch(*space, values, values));
+    return sort;
+  };
+  CHECK(estimate(sort_under(4 * encoded)->op, 2, bytes) == 2 * bytes + encoded);
+  CHECK(estimate(sort_under(4 * encoded - 1)->op, 2, bytes) == 3 * bytes);
 }
 
 TEST_CASE("sirius_physical_order reports a backlog of unsorted input", "[physical_order][coalesce]")

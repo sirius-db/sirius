@@ -23,6 +23,7 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
+#include "op/order/encoded_sort_order.hpp"
 #include "op/order/gpu_order_impl.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
@@ -35,6 +36,7 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
@@ -96,6 +98,7 @@ std::optional<sort_run_limits> make_sort_run_limits(std::size_t gpu_bytes,
   auto const runs =
     concurrent_runs != 0 ? concurrent_runs : std::max<std::size_t>(1, executor_threads);
   sort_run_limits limits;
+  limits.gpu_bytes     = gpu_bytes;
   limits.max_run_bytes = total / runs;
   if (limits.max_run_bytes == 0) { return std::nullopt; }
   if (concurrent_runs != 0) { limits.max_concurrent_bytes = total; }
@@ -291,6 +294,19 @@ void sirius_physical_order::enable_run_coalescing(
   _has_string_column = std::any_of(
     types.begin(), types.end(), [](sirius::logical_type const& type) { return type.is_varchar(); });
   _non_character_row_bytes = non_character_row_bytes(types, physical_types);
+  // cuDF radix-sorts a single fixed-width key of up to 64 bits itself.
+  _encoded_sort_key = !orders.empty();
+  if (orders.size() == 1 &&
+      orders.front().expression->GetExpressionClass() == duckdb::ExpressionClass::BOUND_REF) {
+    auto const index = orders.front().expression->Cast<duckdb::BoundReferenceExpression>().Index();
+    if (index < types.size() && types[index].is_fixed_width()) {
+      auto width = types[index].fixed_width_byte_size();
+      if (index < physical_types.size() && cudf::is_fixed_width(physical_types[index])) {
+        width = std::min(width, cudf::size_of(physical_types[index]));
+      }
+      _encoded_sort_key = width > sizeof(std::uint64_t);
+    }
+  }
 }
 
 std::size_t sirius_physical_order::non_character_row_bytes(
@@ -471,8 +487,7 @@ std::vector<sirius_physical_order::parked_batch> sirius_physical_order::snapshot
         stats.bytes         = measured.bytes;
       }
       cached = _stats_cache.emplace(id, stats).first;
-      ++_seen_batches;
-      _seen_bytes = memory::saturating_add(_seen_bytes, stats.bytes);
+      count_seen(stats);
     }
     entry.bytes = cached->second.bytes;
     entry.rows  = cached->second.rows;
@@ -496,9 +511,16 @@ void sirius_physical_order::on_input_batch_pushed(std::string_view /*port_id*/,
   cached_stats const stats{.bytes = read_only->get_data()->get_uncompressed_data_size_in_bytes(),
                            .rows  = representation_num_rows(*read_only->get_data())};
   std::lock_guard<std::mutex> lg(lock);
-  if (_stats_cache.emplace(batch.get_batch_id(), stats).second) {
-    ++_seen_batches;
-    _seen_bytes = memory::saturating_add(_seen_bytes, stats.bytes);
+  if (_stats_cache.emplace(batch.get_batch_id(), stats).second) { count_seen(stats); }
+}
+
+void sirius_physical_order::count_seen(cached_stats const& stats)
+{
+  ++_seen_batches;
+  _seen_bytes = memory::saturating_add(_seen_bytes, stats.bytes);
+  if (stats.rows) {
+    _measured_rows.fetch_add(*stats.rows, std::memory_order_relaxed);
+    _measured_bytes.fetch_add(stats.bytes, std::memory_order_relaxed);
   }
 }
 
@@ -669,9 +691,30 @@ void sirius_physical_order::on_finalize_operator()
 
 std::size_t sirius_physical_order::no_history_peak_memory_estimate(const input_stats& stats) const
 {
-  // One batch: the sort's scratch and the sorted copy. Several batches: their concatenation as
-  // well.
-  return memory::saturating_mul(stats.bytes, (_coalesce && stats.num_batches > 1) ? 3 : 2);
+  // The sorted copy and, for several batches, their concatenation.
+  auto const copies =
+    memory::saturating_mul(stats.bytes, (_coalesce && stats.num_batches > 1) ? 2 : 1);
+  // The sort's scratch: as much as the input, or the encoded sort's working memory where rows
+  // are narrower than what it holds per row. The rows of this task are its bytes at the row
+  // width of the batches measured so far. Past its share of the GPU the encoded sort leaves the
+  // keys to cuDF. Only a coalescing sort starts its pipeline, so only there are the task's
+  // bytes this operator's input.
+  auto scratch     = stats.bytes;
+  auto const rows  = _measured_rows.load(std::memory_order_relaxed);
+  auto const bytes = _measured_bytes.load(std::memory_order_relaxed);
+  if (_coalesce && _encoded_sort_key && rows != 0 && bytes != 0 &&
+      operator_options().sort_key_encoding) {
+    auto const product   = static_cast<__uint128_t>(stats.bytes) * rows;
+    auto const scaled    = product / bytes + (product % bytes == 0 ? 0 : 1);
+    constexpr auto most  = std::numeric_limits<std::size_t>::max();
+    auto const task_rows = scaled > most ? most : static_cast<std::size_t>(scaled);
+    auto const encoded   = memory::saturating_mul(task_rows, order::kEncodedSortWorkingBytesPerRow);
+    if (_limits.gpu_bytes == 0 ||
+        encoded <= _limits.gpu_bytes / gpu_order_impl::kEncodedSortMaxSpaceFraction) {
+      scratch = std::max(scratch, encoded);
+    }
+  }
+  return memory::saturating_add(copies, scratch);
 }
 
 }  // namespace op

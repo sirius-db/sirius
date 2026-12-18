@@ -69,6 +69,9 @@ struct sort_run_limits {
   /// batches plus, at the average batch size seen so far, the producer's tasks that have not
   /// finished. 0: the producer is never held back.
   std::size_t max_backlog_bytes = 0;
+  /// Memory limit of the GPU that sorts a run, which bounds what the encoded sort may use
+  /// (`gpu_order_impl::kEncodedSortMaxSpaceFraction`). 0: not known.
+  std::size_t gpu_bytes = 0;
 };
 
 /**
@@ -199,6 +202,9 @@ class sirius_physical_order : public sirius_physical_operator {
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
   //! A coalesced task holds its inputs, their concatenation, the sort's scratch and the output.
+  //! The scratch is taken as the input's size, or, for a key the encoded sort takes
+  //! (`sort_key_encoding`), as that sort's working memory for the task's rows if that is more
+  //! and within the share of the GPU the encoded sort may use.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const input_stats& stats) const override;
 
@@ -313,6 +319,9 @@ class sirius_physical_order : public sirius_physical_operator {
   sort_run_limits _limits{};
   bool _has_string_column              = false;
   std::size_t _non_character_row_bytes = 0;
+  //! Whether the encoded sort takes the sort key: any but a single fixed-width key of up to 64
+  //! bits, which cuDF radix-sorts itself.
+  bool _encoded_sort_key = false;
   //! Input bytes of the claimed groups whose task has not finished, by device, and each claim by
   //! the id its first batch had when it was claimed. Guarded by `lock`.
   sorting_bytes_by_device _sorting_bytes;
@@ -332,6 +341,13 @@ class sirius_physical_order : public sirius_physical_operator {
     std::optional<std::size_t> rows;
   };
   std::unordered_map<uint64_t, cached_stats> _stats_cache;
+  //! Rows, and the decoded bytes holding them, of the batches seen with a row count: the row
+  //! width that no_history_peak_memory_estimate() reads without `lock`.
+  std::atomic<std::size_t> _measured_rows{0};
+  std::atomic<std::size_t> _measured_bytes{0};
+
+  //! Counts a batch seen for the first time. The caller holds `lock`.
+  void count_seen(cached_stats const& stats);
 
   std::atomic<uint64_t> _tasks{0};
   std::atomic<uint64_t> _input_batches{0};
