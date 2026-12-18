@@ -501,13 +501,13 @@ Both feed the same `resolve_mark_join_result()`, which scatters the match indice
 **Motivation:** A hash join collects its build side whole before the probe side starts, and holds it until the probe arrives. DuckDB chooses the build side from estimated sizes, and its estimate for a filter it cannot rate is a fifth of the table. TPC-H Q9 at SF100000 then builds its last join on all of `orders` (1.8 TB, read and partitioned before the `lineitem` side starts) and probes with the 0.9 TB that survive the `part` filter.
 
 **Mechanism:** No estimate of the filtered side is used.
-- At plan time, an INNER equality join whose build side is a scan with no filter and whose probe side has one is built on the probe side instead, when the scan's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A scan that fits in one GPU keeps the side DuckDB chose.
+- At plan time, an INNER equality join whose build side has no filter below it and is not a CTE read, and whose probe side has one, is built on the probe side instead, when the build's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A build that fits in one GPU keeps the side DuckDB chose, and so does a join whose column order a CTE read, a set operation or the query result depends on.
 
 The two sides are not compared while the join runs: when the filter keeps more than the scan holds, the join builds on the larger side.
 
 **Code path:** `src/planner/build_side_choice.cpp` — `swap_unfiltered_builds()`
 
-**Config:** none. It applies to distributed execution with a configured GPU capacity.
+**Config:** none. It applies whenever a GPU capacity is configured, in one process as in distributed execution. With no GPU capacity configured, nothing is swapped.
 
 ### Projection Folding (PR #909)
 
