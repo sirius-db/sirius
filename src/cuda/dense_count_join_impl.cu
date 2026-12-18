@@ -389,12 +389,6 @@ void accumulate_impl(cudf::column_view const& keys,
                      CountT* bins,
                      ::cuda::stream_ref stream)
 {
-  if (count_argument && count_argument->size() != keys.size()) {
-    throw sirius::internal_exception(
-      "dense_count_join: COUNT argument has {} rows but its key column has {}",
-      count_argument->size(),
-      keys.size());
-  }
   auto const n = static_cast<int64_t>(keys.size());
   if (n == 0) { return; }
 
@@ -459,83 +453,111 @@ void accumulate_impl(cudf::column_view const& keys,
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
-/// Where a batch's non-NULL keys lie and how ordered they are; see key_locality_kernel.
+/// Where a batch's contributing rows lie, as histogram slots, and how ordered they are; see
+/// key_locality_kernel.
 struct key_locality {
-  long long min_key;
-  long long max_key;
-  /// Adjacent pairs of non-NULL keys at most k_near_key_distance apart.
+  unsigned long long lo;
+  unsigned long long hi;
+  /// Rows with a non-NULL key and COUNT argument whose key lies in the domain.
+  unsigned long long rows;
+  /// Pairs of consecutive contributing rows the kernel compared.
+  unsigned long long pairs;
+  /// Of those, the pairs at most k_near_key_distance slots apart.
   unsigned long long near_pairs;
 };
 
-/** @brief Fold one batch's non-NULL keys into @p out, which starts at the identity.
+/** @brief Fold one batch's contributing rows into @p out, which starts at the identity.
  *
- * When most adjacent pairs are near, one pass over the whole histogram already hits in L2.
+ * Each thread compares a contributing row with the previous contributing row of its run, so NULLs
+ * and out-of-domain keys between two keys do not hide their order. When most compared pairs are
+ * near, one pass over the whole histogram already hits in L2.
  */
 template <typename KeyT>
 __global__ void key_locality_kernel(KeyT const* __restrict__ keys,
                                     cudf::bitmask_type const* __restrict__ key_mask,
                                     cudf::size_type key_mask_offset,
+                                    cudf::bitmask_type const* __restrict__ value_mask,
+                                    cudf::size_type value_mask_offset,
                                     int64_t n,
+                                    int64_t min_key,
+                                    int64_t slots,
+                                    bool bounds_check,
                                     key_locality* __restrict__ out)
 {
-  auto valid = [&](int64_t i) {
-    return key_mask == nullptr ||
-           cudf::bit_is_set(key_mask, key_mask_offset + static_cast<cudf::size_type>(i));
-  };
-  auto lo       = std::numeric_limits<long long>::max();
-  auto hi       = std::numeric_limits<long long>::min();
-  uint64_t near = 0;
-  // A run of consecutive keys per thread keeps more loads in flight than a single key does.
+  unsigned long long lo    = std::numeric_limits<unsigned long long>::max();
+  unsigned long long hi    = 0;
+  unsigned long long rows  = 0;
+  unsigned long long pairs = 0;
+  unsigned long long near  = 0;
+  // A run of consecutive rows per thread keeps more loads in flight than a single row does.
   constexpr int64_t run = 8;
   auto const stride     = static_cast<int64_t>(gridDim.x) * blockDim.x * run;
   for (int64_t first = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * run;
        first < n;
        first += stride) {
+    bool has_previous = false;
+    uint64_t previous = 0;
 #pragma unroll
     for (int64_t i = first; i < first + run; ++i) {
-      if (i >= n || !valid(i)) { continue; }
-      auto const key = static_cast<long long>(keys[i]);
-      lo             = min(lo, key);
-      hi             = max(hi, key);
-      if (i + 1 < n && valid(i + 1)) {
-        // Unsigned, so the distance between the two extremes of INT64 does not overflow.
-        auto const next     = static_cast<long long>(keys[i + 1]);
-        auto const distance = next >= key
-                                ? static_cast<uint64_t>(next) - static_cast<uint64_t>(key)
-                                : static_cast<uint64_t>(key) - static_cast<uint64_t>(next);
+      uint64_t offset = 0;
+      if (i >= n || !key_bin_offset(keys,
+                                    key_mask,
+                                    key_mask_offset,
+                                    value_mask,
+                                    value_mask_offset,
+                                    i,
+                                    min_key,
+                                    slots,
+                                    bounds_check,
+                                    offset)) {
+        continue;
+      }
+      lo = min(lo, static_cast<unsigned long long>(offset));
+      hi = max(hi, static_cast<unsigned long long>(offset));
+      ++rows;
+      if (has_previous) {
+        ++pairs;
+        auto const distance = offset >= previous ? offset - previous : previous - offset;
         if (distance <= k_near_key_distance) { ++near; }
       }
+      previous     = offset;
+      has_previous = true;
     }
   }
-  using reduce = cub::BlockReduce<long long, k_block_size>;
-  using count  = cub::BlockReduce<unsigned long long, k_block_size>;
-  __shared__ union {
-    typename reduce::TempStorage keys;
-    typename count::TempStorage pairs;
-  } temp;
+  using reduce = cub::BlockReduce<unsigned long long, k_block_size>;
+  __shared__ typename reduce::TempStorage temp;
   auto const block_lo =
-    reduce(temp.keys).Reduce(lo, [](long long a, long long b) { return min(a, b); });
+    reduce(temp).Reduce(lo, [](unsigned long long a, unsigned long long b) { return min(a, b); });
   __syncthreads();
   auto const block_hi =
-    reduce(temp.keys).Reduce(hi, [](long long a, long long b) { return max(a, b); });
+    reduce(temp).Reduce(hi, [](unsigned long long a, unsigned long long b) { return max(a, b); });
   __syncthreads();
-  auto const block_near = count(temp.pairs).Sum(static_cast<unsigned long long>(near));
-  if (threadIdx.x == 0) {
-    atomicMin(&out->min_key, block_lo);
-    atomicMax(&out->max_key, block_hi);
+  auto const block_rows = reduce(temp).Sum(rows);
+  __syncthreads();
+  auto const block_pairs = reduce(temp).Sum(pairs);
+  __syncthreads();
+  auto const block_near = reduce(temp).Sum(near);
+  if (threadIdx.x == 0 && block_rows != 0) {
+    atomicMin(&out->lo, block_lo);
+    atomicMax(&out->hi, block_hi);
+    atomicAdd(&out->rows, block_rows);
+    atomicAdd(&out->pairs, block_pairs);
     atomicAdd(&out->near_pairs, block_near);
   }
 }
 
-/// The key_locality of each of @p batches' keys. Synchronizes @p stream.
+/// The key_locality of each of @p batches, in @p layout's slots. Synchronizes @p stream.
+template <typename ArgumentFn>
 [[nodiscard]] std::vector<key_locality> batch_locality(std::vector<cudf::column_view> const& keys,
+                                                       ArgumentFn const& argument,
                                                        std::vector<std::size_t> const& batches,
+                                                       dense_count_layout const& layout,
+                                                       bool bounds_check,
                                                        ::cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   std::vector<key_locality> host(
-    batches.size(),
-    key_locality{std::numeric_limits<long long>::max(), std::numeric_limits<long long>::min(), 0});
+    batches.size(), key_locality{std::numeric_limits<unsigned long long>::max(), 0, 0, 0, 0});
   rmm::device_uvector<key_locality> device(host.size(), stream, mr);
   CUDF_CUDA_TRY(cudaMemcpyAsync(device.data(),
                                 host.data(),
@@ -543,14 +565,25 @@ __global__ void key_locality_kernel(KeyT const* __restrict__ keys,
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
   for (std::size_t k = 0; k < batches.size(); ++k) {
-    auto const& col = keys[batches[k]];
-    auto launch     = [&](auto key_tag) {
+    auto const& col      = keys[batches[k]];
+    auto const& arg      = argument(batches[k]);
+    auto const* val_mask = arg && arg->null_count() > 0 ? arg->null_mask() : nullptr;
+    auto launch          = [&](auto key_tag) {
       using KeyT       = decltype(key_tag);
       auto const n     = static_cast<int64_t>(col.size());
       auto const grid  = resident_grid_for(n, key_locality_kernel<KeyT>);
       auto const* mask = col.null_count() > 0 ? col.null_mask() : nullptr;
-      key_locality_kernel<KeyT><<<grid, k_block_size, 0, stream.get()>>>(
-        col.template data<KeyT>(), mask, col.offset(), n, device.data() + k);
+      key_locality_kernel<KeyT>
+        <<<grid, k_block_size, 0, stream.get()>>>(col.template data<KeyT>(),
+                                                  mask,
+                                                  col.offset(),
+                                                  val_mask,
+                                                  val_mask != nullptr ? arg->offset() : 0,
+                                                  n,
+                                                  layout.min_key(),
+                                                  static_cast<int64_t>(layout.slots()),
+                                                  bounds_check,
+                                                  device.data() + k);
     };
     dispatch_key_type(col.type().id(), "key column", launch);
     CUDF_CUDA_TRY(cudaGetLastError());
@@ -588,10 +621,12 @@ __global__ void key_locality_kernel(KeyT const* __restrict__ keys,
  * 1.48B rows into 150M uint32 slots: on a GB300 (121 MB L2) its five windowed passes took 36.7 ms
  * against 63.5 ms in one pass.
  *
- * Only rows with a non-NULL key and COUNT argument count towards contention, and a batch with none
- * is skipped. Windows only pay for scattered keys: a batch whose keys already hit in L2 in one
- * pass, because they span no more than a window or mostly sit next to a near key (sorted or
- * clustered input), takes one pass, and any other batch only takes the windows its keys reach.
+ * Only rows with a non-NULL key and COUNT argument whose key lies in the domain count towards
+ * contention, and a batch with none is skipped. The null counts bound those rows; when the bound
+ * admits windows, one scan per batch counts them exactly, and contention is rechecked. Windows
+ * only pay for scattered keys: a batch whose keys already hit in L2 in one pass, because they span
+ * no more than a window or mostly sit next to a near key (sorted or clustered input), takes one
+ * pass, and any other batch only takes the windows its keys reach.
  * On an RTX PRO 6000, windowing every batch made sorted keys 9 -> 47 ms and batches of disjoint
  * key ranges 4.9 -> 43 ms.
  *
@@ -622,7 +657,15 @@ std::vector<dense_count_launch> accumulate_batches(
   int64_t rows = 0;
   for (std::size_t i = 0; i < keys.size(); ++i) {
     auto nulls = keys[i].null_count();
-    if (auto const& arg = argument(i)) { nulls = std::max(nulls, arg->null_count()); }
+    if (auto const& arg = argument(i)) {
+      if (arg->size() != keys[i].size()) {
+        throw sirius::internal_exception(
+          "dense_count_join: COUNT argument has {} rows but its key column has {}",
+          arg->size(),
+          keys[i].size());
+      }
+      nulls = std::max(nulls, arg->null_count());
+    }
     auto const contributing = static_cast<int64_t>(keys[i].size() - nulls);
     if (contributing == 0) { continue; }
     batches.push_back(i);
@@ -630,16 +673,25 @@ std::vector<dense_count_launch> accumulate_batches(
   }
 
   std::vector<dense_count_launch> launches;
-  auto const windows = window_count(layout, window_bytes, rows);
+  auto windows = window_count(layout, window_bytes, rows);
+  std::vector<key_locality> locality;
+  if (windows != 1) {
+    locality = batch_locality(keys, argument, batches, layout, bounds_check, stream, mr);
+    // The null counts only bound the contributing rows: the masks may not overlap, and keys may
+    // lie outside the domain.
+    int64_t contributing = 0;
+    for (auto const& l : locality) {
+      contributing += static_cast<int64_t>(l.rows);
+    }
+    windows = window_count(layout, window_bytes, contributing);
+  }
   if (windows == 1) {
-    for (auto const batch : batches) {
-      launches.push_back({batch});
+    for (std::size_t k = 0; k < batches.size(); ++k) {
+      if (locality.empty() || locality[k].rows != 0) { launches.push_back({batches[k]}); }
     }
   } else {
-    auto const slots = static_cast<int64_t>(layout.slots());
     auto const window_slots =
       static_cast<int64_t>(sirius::utils::ceil_div<std::size_t>(layout.slots(), windows));
-    auto const locality = batch_locality(keys, batches, stream, mr);
     struct reach {
       std::size_t batch;
       int64_t first_window;
@@ -648,23 +700,17 @@ std::vector<dense_count_launch> accumulate_batches(
     std::vector<reach> windowed;
     for (std::size_t k = 0; k < batches.size(); ++k) {
       auto const& l = locality[k];
-      // Saturating, so a far out-of-domain key clamps instead of wrapping.
-      auto const lo =
-        std::clamp<__int128_t>(static_cast<__int128_t>(l.min_key) - layout.min_key(), 0, slots - 1);
-      auto const hi =
-        std::clamp<__int128_t>(static_cast<__int128_t>(l.max_key) - layout.min_key(), 0, slots - 1);
-      auto const out_of_domain = static_cast<__int128_t>(l.max_key) < layout.min_key() ||
-                                 static_cast<__int128_t>(l.min_key) - layout.min_key() >= slots;
-      if (out_of_domain) { continue; }
-      auto const pairs =
-        static_cast<uint64_t>(keys[batches[k]].size() - keys[batches[k]].null_count()) - 1;
-      auto const span = static_cast<int64_t>(hi - lo) + 1;
-      if (span <= window_slots || 2 * l.near_pairs >= pairs) {
+      if (l.rows == 0) { continue; }
+      auto const span = static_cast<int64_t>(l.hi - l.lo) + 1;
+      // Too few compared pairs to judge the order, as when most rows are NULL, is taken as
+      // ordered: an extra pass over such a batch costs more than a scattered pass does.
+      auto const ordered = 4 * l.pairs < l.rows || 2 * l.near_pairs >= l.pairs;
+      if (span <= window_slots || ordered) {
         launches.push_back({batches[k]});
       } else {
         windowed.push_back({batches[k],
-                            static_cast<int64_t>(lo) / window_slots,
-                            static_cast<int64_t>(hi) / window_slots});
+                            static_cast<int64_t>(l.lo) / window_slots,
+                            static_cast<int64_t>(l.hi) / window_slots});
       }
     }
     for (int64_t w = 0; w < static_cast<int64_t>(windows); ++w) {

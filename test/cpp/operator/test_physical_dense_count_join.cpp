@@ -143,6 +143,7 @@ struct dense_count_run {
 // A layout may be wider than the data needs, so an inflated preserved-row bound is how
 // forced_slot_bytes reaches the 64-bit slots without changing the keys under test.
 // argument_valid holds, per counted batch, the validity of a COUNT argument; empty for COUNT(*).
+// key_valid holds, per counted batch, the validity of its keys; empty when none is NULL.
 dense_count_run run_dense_count_batches(cucascade::memory::memory_space& space,
                                         const std::vector<int32_t>& preserved,
                                         const std::vector<std::vector<int32_t>>& counted,
@@ -150,7 +151,8 @@ dense_count_run run_dense_count_batches(cucascade::memory::memory_space& space,
                                         int32_t min_key,
                                         int32_t max_key,
                                         std::size_t forced_slot_bytes           = sizeof(uint32_t),
-                                        std::optional<std::size_t> window_bytes = std::nullopt)
+                                        std::optional<std::size_t> window_bytes = std::nullopt,
+                                        const std::vector<std::vector<bool>>& key_valid = {})
 {
   auto mr     = get_resource_ref(space);
   auto stream = default_stream();
@@ -173,11 +175,16 @@ dense_count_run run_dense_count_batches(cucascade::memory::memory_space& space,
   std::vector<cudf::column_view> keys;
   std::vector<std::optional<cudf::column_view>> arguments;
   for (std::size_t b = 0; b < counted.size(); ++b) {
+    auto key_batch = key_valid.empty()
+                       ? make_numeric_batch<int32_t>(space, counted[b], cudf::type_id::INT32)
+                       : make_numeric_batch_with_nulls<int32_t>(
+                           space, counted[b], key_valid[b], cudf::type_id::INT32);
     if (argument_valid.empty()) {
-      owners.push_back(make_numeric_batch<int32_t>(space, counted[b], cudf::type_id::INT32));
+      owners.push_back(std::move(key_batch));
     } else {
-      owners.push_back(make_counted_batch(
-        space, counted[b], std::vector<int64_t>(counted[b].size(), 1), argument_valid[b]));
+      auto value_batch = make_numeric_batch_with_nulls<int64_t>(
+        space, std::vector<int64_t>(counted[b].size(), 1), argument_valid[b], cudf::type_id::INT64);
+      owners.push_back(concatenate_batches_horizontal({key_batch, value_batch}, space));
       arguments.emplace_back(sirius::get_cudf_table_view(*owners.back()).column(1));
     }
     keys.push_back(sirius::get_cudf_table_view(*owners.back()).column(0));
@@ -771,6 +778,77 @@ TEST_CASE("dense_count_join accumulates a histogram larger than its window in wi
     CHECK(all_null.counted_launches.empty());
     CHECK(all_null.rows == expected_dense_groups(preserved, {}, 0, slots));
   }
+  SECTION("sorted keys between NULL keys take one pass")
+  {
+    auto sorted = flatten(scattered([](std::size_t) { return 0; }, slots));
+    std::ranges::sort(sorted);
+    // Every other row has a NULL key over a scattered value, so adjacent rows are never both
+    // valid.
+    std::vector<std::vector<int32_t>> counted(batches);
+    std::vector<std::vector<bool>> key_valid(batches);
+    for (std::size_t b = 0; b < batches; ++b) {
+      for (int64_t i = 0; i < rows_per_batch; ++i) {
+        counted[b].push_back(sorted[b * rows_per_batch + static_cast<std::size_t>(i)]);
+        key_valid[b].push_back(true);
+        counted[b].push_back(static_cast<int32_t>((i * 7919) % slots));
+        key_valid[b].push_back(false);
+      }
+    }
+    auto const run = run_dense_count_batches(*space,
+                                             preserved,
+                                             counted,
+                                             {},
+                                             0,
+                                             slots - 1,
+                                             sizeof(uint32_t),
+                                             seven_window_slots * sizeof(uint32_t),
+                                             key_valid);
+    CHECK(run.counted_launches == whole(all));
+    CHECK(run.rows == expected_dense_groups(preserved, sorted, 0, slots));
+  }
+  SECTION("rows whose key and COUNT argument are never both valid contribute nothing")
+  {
+    // Each column is half valid, which bounds the side at nine rows per slot, but no row is.
+    auto const scattered_keys = scattered([](std::size_t) { return 0; }, slots);
+    std::vector<std::vector<int32_t>> counted(batches);
+    std::vector<std::vector<bool>> key_valid(batches);
+    std::vector<std::vector<bool>> argument_valid(batches);
+    for (std::size_t b = 0; b < batches; ++b) {
+      for (auto const key : scattered_keys[b]) {
+        for (bool const even : {true, false}) {
+          counted[b].push_back(key);
+          key_valid[b].push_back(even);
+          argument_valid[b].push_back(!even);
+        }
+      }
+    }
+    auto const run = run_dense_count_batches(*space,
+                                             preserved,
+                                             counted,
+                                             argument_valid,
+                                             0,
+                                             slots - 1,
+                                             sizeof(uint32_t),
+                                             seven_window_slots * sizeof(uint32_t),
+                                             key_valid);
+    CHECK(run.counted_launches.empty());
+    CHECK(run.rows == expected_dense_groups(preserved, {}, 0, slots));
+  }
+  SECTION("one in-domain key among keys above the domain takes one pass")
+  {
+    auto counted   = scattered([](std::size_t) { return slots; }, slots);
+    counted[2][0]  = 5;
+    auto const run = run_dense_count_batches(*space,
+                                             preserved,
+                                             counted,
+                                             {},
+                                             0,
+                                             slots - 1,
+                                             sizeof(uint32_t),
+                                             seven_window_slots * sizeof(uint32_t));
+    CHECK(run.counted_launches == whole({2}));
+    CHECK(run.rows == expected_dense_groups(preserved, {5}, 0, slots));
+  }
   SECTION("windows disabled")
   {
     auto const counted = scattered([](std::size_t) { return 0; }, slots);
@@ -779,6 +857,27 @@ TEST_CASE("dense_count_join accumulates a histogram larger than its window in wi
     CHECK(run.counted_launches == whole(all));
     CHECK(run.rows == expected_dense_groups(preserved, flatten(counted), 0, slots));
   }
+}
+
+TEST_CASE("dense_count_join refuses a COUNT argument of another length, even with no valid key",
+          "[dense_count_join]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space);
+  auto mr     = get_resource_ref(*space);
+  auto stream = default_stream();
+
+  auto const layout = dense_count_layout::plan(0, 7, 8, 3);
+  REQUIRE(layout);
+  dense_count_state state(*layout, stream, mr);
+  auto const keys = make_numeric_batch_with_nulls<int32_t>(
+    *space, {1, 2, 3}, {false, false, false}, cudf::type_id::INT32);
+  auto const argument = make_numeric_batch<int64_t>(*space, {1, 1}, cudf::type_id::INT64);
+  CHECK_THROWS_WITH(
+    state.accumulate_counted({sirius::get_cudf_table_view(*keys).column(0)},
+                             {sirius::get_cudf_table_view(*argument).column(0)},
+                             stream),
+    Catch::Matchers::ContainsSubstring("COUNT argument has 2 rows but its key column has 3"));
 }
 
 TEST_CASE("dense_count_join admits a histogram at exactly the configured byte budget",

@@ -159,7 +159,8 @@ class dense_count_state {
 
   /** @brief Accumulate every batch of non-NULL preserved keys, which must lie in the domain.
    *
-   * Synchronizes @p stream when the histogram is accumulated in windows.
+   * Synchronizes @p stream whenever the side's row count admits windows, to read where each
+   * batch's keys lie, even when that check then takes one pass.
    *
    * @return The launches made, in order.
    */
@@ -168,7 +169,8 @@ class dense_count_state {
 
   /** @brief Accumulate every batch of in-domain counted keys.
    *
-   * Synchronizes @p stream when the histogram is accumulated in windows.
+   * Synchronizes @p stream whenever the side's row count admits windows, to read where each
+   * batch's keys lie, even when that check then takes one pass.
    *
    * @param count_arguments COUNT argument column per batch, each absent for COUNT(*), or empty
    *        when none is. Only validity is read, and each must have its key batch's length.
