@@ -16,16 +16,14 @@ They cover SF10000, SF30000 and SF100000 with io_uring scans. They are meant for
 
 ## Datasets
 
-| Scale | Dataset | Expected answers |
-|---|---|---|
-| `sf10k` | `/scratch/prestouser/tpch-rs-float/scale-10000` | `/scratch/prestouser/tpch-rs-no-delta-expected/scale-10000/qNN.parquet` |
-| `sf30k` | `/scratch/prestouser/tpch-rs-float-no-delta/scale-30000` | `/scratch/prestouser/tpch-rs-no-delta-expected/scale-30000/qNN.parquet` |
-| `sf100k` | `/scratch/prestouser/tpch-rs-float-no-delta/scale-100000` | `/scratch/prestouser/tpch-rs-no-delta-expected/scale-100000/qNN.parquet` |
+`DATA` names the dataset of the scale you run: TPC-H in Parquet, one subfolder of files per table
+(`lineitem/`, `orders/`, ...), on a file system the compute nodes mount. `preflight` stops if a table has
+no Parquet files. Our runs used tpchgen-rs data with the money columns as DOUBLE.
 
-The money columns are DOUBLE. The query texts come from DuckDB's `tpch` extension (`tpch_queries()`,
+The query texts come from DuckDB's `tpch` extension (`tpch_queries()`,
 the standard TPC-H parameters): `bench.py preflight` writes them to `<run folder>/queries/` on the
-node, with the checkout's Python, and installs the extension there if it is missing. The expected
-answers match these texts, not those in `../tpch_queries/orig/` and `../queries.py`, whose parameters
+node, with the checkout's Python, and installs the extension there if it is missing. Expected answers made with
+standard parameters match these texts, not those in `../tpch_queries/orig/` and `../queries.py`, whose parameters
 differ. The scripts do not compare the answers yet.
 
 ## Set up, once
@@ -43,10 +41,10 @@ sbatch -p nvidia-part -N1 --exclusive -t 120 -o ~/d-sirius-tpch-runs/build-%j.ou
 ## Run
 
 On the head node:
-`run_tpch.sh <run name> <sf10k | sf30k | sf100k> [queries] [runs per query]`.
+`DATA=<dataset folder> run_tpch.sh <run name> <sf10k | sf30k | sf100k> [queries] [runs per query]`.
 
 ```bash
-setsid nohup ~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k \
+DATA=<SF10000 dataset> setsid nohup ~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k \
   > ~/d-sirius-tpch-runs/nightly-sf10k.out 2>&1 < /dev/null &
 ```
 

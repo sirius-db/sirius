@@ -909,7 +909,7 @@ and one rank per GPU on one Slurm node, at SF10000, SF30000 or SF100000. It writ
 `d-sirius`:
 
 ```bash
-~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k
+DATA=<SF10000 dataset> ~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k
 ```
 
 ## Profiling with Nsight Systems

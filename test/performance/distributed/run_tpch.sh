@@ -6,11 +6,12 @@
 # Run it on the Slurm head node from a copy of test/performance under $HOME: the head node does not mount
 # /scratch (README.md).
 #
-# Usage: run_tpch.sh <run name> <scale: sf10k | sf30k | sf100k> [queries] [runs per query]
+# Usage: DATA=<dataset folder> run_tpch.sh <run name> <scale: sf10k | sf30k | sf100k> [queries] [runs per query]
+#   DATA: the TPC-H Parquet dataset of that scale, one subfolder per table, on a file system the node mounts.
 #   queries: "all" (default: the 22 queries in the sessions below), or sessions of your own separated by
 #            ";", for example "9" (Q9 alone), "1,6,12" or "1-8;9;10-22".
 #   runs per query: default 2 at sf10k and sf30k, 1 at sf100k.
-# Settings: CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME in settings.sh.
+# Settings: DATA, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME in settings.sh.
 # Env: CONFIG (Sirius yaml; default per scale), TIMEOUT (statement timeout in s), TIME_LIMIT (Slurm limit of one
 #   session; default 00:30:00 at sf10k, 01:00:00 above), CAND (candidate nodes, comma separated; default: idle nodes
 #   of nvidia-part), CLEAN=0 to keep the spill files.
@@ -19,19 +20,20 @@ export PATH=/cm/local/apps/slurm/current/bin:$PATH SLURM_CONF=${SLURM_CONF:-/cm/
 KIT=${KIT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$KIT/settings.sh"
 die() { echo "run_tpch: $*" >&2; exit 2; }
-[ $# -ge 2 ] || { sed -n 2,16p "${BASH_SOURCE[0]}"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,17p "${BASH_SOURCE[0]}"; exit 2; }
 N=$1 SCALE=$2 QUERIES=${3:-all}
+[ -n "$DATA" ] || die "set DATA to the dataset folder of the scale (settings.sh)"
 [ -n "$CHECKOUT" ] || die "set CHECKOUT (settings.sh)"
 [ -n "$SPILL_ROOT" ] || die "set SPILL_ROOT (settings.sh)"
 case $SCALE in
   sf10k)
-    DATA=/scratch/prestouser/tpch-rs-float/scale-10000 SF=10000 DEF_TIMEOUT=300 DEF_RUNS=2
+    SF=10000 DEF_TIMEOUT=300 DEF_RUNS=2
     DEF_CONFIG=sf10k-sf30k.yaml ALL="1-8,10-22,9" DEF_LIMIT=00:30:00 ;;
   sf30k)
-    DATA=/scratch/prestouser/tpch-rs-float-no-delta/scale-30000 SF=30000 DEF_TIMEOUT=600 DEF_RUNS=2
+    SF=30000 DEF_TIMEOUT=600 DEF_RUNS=2
     DEF_CONFIG=sf10k-sf30k.yaml ALL="1-8,10-22,9" DEF_LIMIT=01:00:00 ;;
   sf100k)
-    DATA=/scratch/prestouser/tpch-rs-float-no-delta/scale-100000 SF=100000 DEF_TIMEOUT=900 DEF_RUNS=1
+    SF=100000 DEF_TIMEOUT=900 DEF_RUNS=1
     DEF_CONFIG=sf100k.yaml ALL="1,2,3,4,6,7,8,10;11,13,14,15,16,17,19,20,22;5,18,21;12;9" DEF_LIMIT=01:00:00 ;;
   *) die "scale: sf10k, sf30k or sf100k" ;;
 esac

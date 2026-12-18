@@ -1,6 +1,11 @@
 # Settings of the one-node d-Sirius TPC-H run, read by run_tpch.sh and build_min.sh.
 # Export the values marked EDIT before you call the scripts, or edit them in your copy.
 
+# EDIT: the TPC-H Parquet dataset of the scale you run, one subfolder per table, on a file system the
+# compute nodes mount. The scale argument of run_tpch.sh sets the scale factor, timeout and config,
+# so DATA must be the dataset of that scale.
+DATA=${DATA:-}
+
 # EDIT: your Sirius checkout. On /scratch: the compute nodes build it and run it from there.
 CHECKOUT=${CHECKOUT:-}
 
