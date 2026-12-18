@@ -34,6 +34,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -82,7 +83,7 @@ hash_partition_result stable_hash_partition(cudf::table_view const& input,
                                             int num_partitions,
                                             uint32_t seed,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            ::cuda::mr::device_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
   auto const ids     = partition_ids(input, key_indices, num_partitions, seed, stream);
@@ -124,7 +125,7 @@ cudf::table_view decode_carrier_keys(cudf::table_view input,
                                      std::vector<int> const& key_indices,
                                      std::vector<std::unique_ptr<cudf::column>>& owners,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::column_view> columns(input.begin(), input.end());
   bool decoded = false;
@@ -151,7 +152,7 @@ std::unique_ptr<cudf::table> decode_costly_carriers(std::unique_ptr<cudf::table>
                                                     int num_partitions,
                                                     std::size_t batch_bytes,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    ::cuda::mr::device_resource_ref mr)
 {
   auto columns = table->release();
   for (auto& column : columns) {

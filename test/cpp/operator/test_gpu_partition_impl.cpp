@@ -31,6 +31,8 @@
 #include <cudf/partitioning.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/memory/memory_space.hpp>
 
 #include <limits>
@@ -187,12 +189,11 @@ TEST_CASE("Hash partition releases reordered columns while retaining shared inpu
   auto const stream       = cudf::get_default_stream();
   sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
                                               stream};
-  memory_space space{gpu_memory_space_config{
-    .device_id       = 0,
-    .memory_capacity = std::size_t{1} << 30,
-    .mr_factory_fn   = [tracked](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
-    }}};
+  memory_space space{gpu_memory_space_config{.device_id       = 0,
+                                             .memory_capacity = std::size_t{1} << 30,
+                                             .mr_factory_fn   = [tracked](int, std::size_t) {
+                                               return ::cuda::mr::any_device_resource{tracked};
+                                             }}};
   constexpr int rows       = 65536;
   constexpr int partitions = 8;
   std::vector<cudf::data_type> types(column_count, cudf::data_type{cudf::type_id::INT64});
@@ -272,12 +273,11 @@ TEST_CASE("Hash partition allocation failures preserve input for retry",
   auto const stream = cudf::get_default_stream();
   sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
                                               stream};
-  memory_space space{gpu_memory_space_config{
-    .device_id       = 0,
-    .memory_capacity = std::size_t{1} << 30,
-    .mr_factory_fn   = [tracked](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
-    }}};
+  memory_space space{gpu_memory_space_config{.device_id       = 0,
+                                             .memory_capacity = std::size_t{1} << 30,
+                                             .mr_factory_fn   = [tracked](int, std::size_t) {
+                                               return ::cuda::mr::any_device_resource{tracked};
+                                             }}};
   std::vector<cudf::data_type> types(4, cudf::data_type{cudf::type_id::INT64});
   std::vector<std::optional<std::pair<int, int>>> ranges(types.size(), std::nullopt);
   auto batch               = create_batch_with_random_data(128, types, ranges, space);

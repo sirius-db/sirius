@@ -23,6 +23,8 @@
 #include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 
+#include <cuda/memory_resource>
+
 #include <numeric>
 #include <utility>
 
@@ -31,7 +33,7 @@ namespace sirius::op::detail {
 std::unique_ptr<cudf::table> aggregate_carried_columns_only(cudf::table_view input,
                                                             cudf::size_type num_keys,
                                                             ::cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr)
+                                                            ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::size_type> keys(static_cast<std::size_t>(num_keys));
   std::iota(keys.begin(), keys.end(), cudf::size_type{0});
@@ -49,7 +51,7 @@ carried_row_selector append_carried_row_selector(
   cudf::table_view carried,
   carried_row_order const& order,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto row_positions = cudf::sequence(
     carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
@@ -77,7 +79,7 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_columns(
   carried_row_selector const& selector,
   cudf::column_view selected,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   // The selector has no nulls, so every gathered row is in range.
   std::unique_ptr<cudf::column> rows;

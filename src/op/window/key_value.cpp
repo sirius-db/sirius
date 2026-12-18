@@ -27,6 +27,8 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -124,7 +126,7 @@ struct scalar_to_key_value_fn {
 struct make_needle_column_fn {
   window_key_value const& kv;
   ::cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
+  ::cuda::mr::device_resource_ref mr;
 
   template <typename T>
   std::unique_ptr<cudf::column> operator()() const
@@ -162,7 +164,7 @@ struct make_needle_column_fn {
 
 std::unique_ptr<cudf::column> make_key_needle_column(window_key_value const& kv,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   if (kv.is_null()) {
     auto const scalar = cudf::make_default_constructed_scalar(kv.type, stream, mr);
@@ -241,7 +243,7 @@ std::strong_ordering compare_window_keys(window_key_spec const& spec,
 window_key_value extract_key_cell(cudf::column_view col,
                                   cudf::size_type row,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  ::cuda::mr::device_resource_ref mr)
 {
   auto const s = cudf::get_element(col, row, stream, mr);
   if (!s->is_valid(stream)) { return {col.type(), std::monostate{}}; }
@@ -254,7 +256,7 @@ std::pair<window_key_tuple, window_key_tuple> extract_endpoint_keys(
   cudf::size_type begin_row,
   cudf::size_type end_row,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::span<std::optional<cudf::data_type> const> restore_key_types)
 {
   if (begin_row < 0 || end_row <= begin_row || end_row > sorted_table.num_rows()) {
@@ -293,7 +295,7 @@ std::pair<window_key_tuple, window_key_tuple> extract_endpoint_keys(
 
 std::unique_ptr<cudf::table> make_key_needle_table(std::span<window_key_value const> key,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(key.size());

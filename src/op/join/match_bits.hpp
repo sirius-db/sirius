@@ -20,8 +20,8 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cucascade/memory/memory_space.hpp>
@@ -106,6 +106,6 @@ void mark_row_bits(cudf::device_span<match_word> bits,
   cudf::device_span<match_word const> bits,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::join

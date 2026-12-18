@@ -36,7 +36,8 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <cstddef>
@@ -309,9 +310,8 @@ bool key_not_after(const cudf::table_view& a,
 /// Sets the current device resource for a scope.
 class current_resource_guard {
  public:
-  explicit current_resource_guard(rmm::device_async_resource_ref resource)
-    : _previous(cudf::set_current_device_resource(
-        ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource}))
+  explicit current_resource_guard(::cuda::mr::device_resource_ref resource)
+    : _previous(cudf::set_current_device_resource(::cuda::mr::any_device_resource{resource}))
   {
   }
   current_resource_guard(const current_resource_guard&)            = delete;
@@ -319,7 +319,7 @@ class current_resource_guard {
   ~current_resource_guard() { (void)cudf::set_current_device_resource(std::move(_previous)); }
 
  private:
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> _previous;
+  ::cuda::mr::any_device_resource _previous;
 };
 
 /// Windows of one non-nullable INT32 key column each.
@@ -997,17 +997,16 @@ TEST_CASE("bounded_kway_merge allocates in proportion to its output", "[bounded_
   // Everything the call allocates, scratch and output, goes through the adaptor; the windows
   // were allocated before it.
   rmm::mr::statistics_resource_adaptor stats{
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-      cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
   std::unique_ptr<cudf::table> output;
   {
-    const current_resource_guard guard{rmm::device_async_resource_ref{stats}};
+    const current_resource_guard guard{::cuda::mr::device_resource_ref{stats}};
     auto result = bounded_kway_merge(input.windows,
                                      input.keys,
                                      none,
                                      n,
                                      cudf::get_default_stream(),
-                                     rmm::device_async_resource_ref{stats});
+                                     ::cuda::mr::device_resource_ref{stats});
     REQUIRE(result.output->num_rows() == n);
     output = std::move(result.output);
   }

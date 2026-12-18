@@ -63,8 +63,10 @@
 #include "telemetry/nvtx.hpp"
 
 #include <rmm/cuda_device.hpp>
+#include <rmm/detail/error.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/memory/memory_space.hpp>
@@ -239,7 +241,7 @@ static std::unique_ptr<cudf::filtered_join> make_right_filtered_join_ptr(
   cudf::table_view const& right_keys,
   cudf::null_equality compare_nulls,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   return std::make_unique<cudf::filtered_join>(right_keys, compare_nulls, stream, mr);
 }
@@ -284,7 +286,7 @@ static bool holds_kept_memory_apart(cucascade::memory::memory_space const* space
 // The resource that allocates what a slot keeps: the allocator of @p space, which is the one a
 // lease charges (see charge_kept_memory), whatever device resource is current. cuDF's current
 // resource without a GPU space, as for a task's other allocations.
-static rmm::device_async_resource_ref kept_memory_resource(
+static ::cuda::mr::device_resource_ref kept_memory_resource(
   cucascade::memory::memory_space const* space)
 {
   if (space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU) {
@@ -1856,7 +1858,7 @@ static join_side_keys_result prepare_join_keys(
   const std::vector<cudf::size_type>& key_col_indices,
   const std::vector<cudf::data_type>& key_types,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   join_side_keys_result result;
   auto const table = get_cudf_table_view(input_batch);

@@ -9,6 +9,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
+#include <cuda/memory_resource>
+
 #include <duckdb/common/types/date.hpp>
 #include <duckdb/common/types/timestamp.hpp>
 
@@ -98,7 +100,7 @@ bool same_default(duckdb::Value const& a, duckdb::Value const& b)
 std::unique_ptr<cudf::scalar> default_scalar(duckdb::Value const& value,
                                              cudf::data_type type,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   if (value.IsNull()) {
     auto result = cudf::make_default_constructed_scalar(type, stream, mr);
@@ -349,7 +351,7 @@ std::size_t field_id_mapping::additional_bytes(std::size_t rows) const
 materialized_batch field_id_mapping::apply(owning_table_view decoded,
                                            int64_t rows,
                                            ::cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr) const
+                                           ::cuda::mr::device_resource_ref mr) const
 {
   if (rows < 0 || rows > std::numeric_limits<cudf::size_type>::max() || decoded.num_rows() != rows)
     throw std::invalid_argument("mapped decode cardinality mismatch");
@@ -464,7 +466,7 @@ materialized_batch materialize_mapped_parquet(parquet_source const& source,
                                               bound_table_scan const& contract,
                                               std::span<std::size_t const> groups,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   auto options   = validate_mapped_source(source, mapping, contract, groups);
   auto decoded   = materialize_parquet(std::span(&source, 1), options, {}, stream, mr);
@@ -480,7 +482,7 @@ std::vector<materialized_batch> materialize_mapped_parquet_runs(
   std::span<mapped_parquet_unit const> units,
   bound_table_scan const& contract,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<materialized_batch> batches;
   std::size_t begin = 0;

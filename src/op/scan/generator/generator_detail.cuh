@@ -29,8 +29,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -130,7 +129,7 @@ drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr);
+                         ::cuda::mr::device_resource_ref mr);
 
 /// Formats `keys` into a STRING column of `keys.size()` rows (see "VARCHAR" in
 /// generator_spec.hpp), taking ownership of the null mask. Negative keys are clamped to 0 here,
@@ -143,6 +142,6 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr);
+                                             ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::scan::generator::detail

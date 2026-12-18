@@ -33,6 +33,8 @@
 #include <rmm/aligned.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
+
 #include <absl/cleanup/cleanup.h>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
@@ -139,7 +141,7 @@ class observed_resource {
   }
 
  private:
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> upstream_;
+  ::cuda::mr::any_device_resource upstream_;
   std::shared_ptr<allocation_observer> observer_;
   int device_;
 };
@@ -238,7 +240,7 @@ struct harness {
                   if (devices > 1) {
                     return cucascade::memory::make_default_gpu_memory_resource(device, capacity);
                   }
-                  return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+                  return ::cuda::mr::any_device_resource{
                     observed_resource{device, capacity, observer}};
                 }}},
       tree{op_utils::make_partitioned_join(

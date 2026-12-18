@@ -49,7 +49,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
@@ -350,7 +350,7 @@ std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
                                               const cudf::column_view& count_view,
                                               const duckdb::LogicalType& return_type,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref memory_resource)
+                                              ::cuda::mr::device_resource_ref memory_resource)
 {
   // The merged sum/count columns are already single-row, so divide them on-device
   // rather than copying scalars to the host and converting through long double.
@@ -374,7 +374,7 @@ std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
 std::unique_ptr<cudf::column> make_count_distinct_column(
   const cudf::column_view& set_view,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref memory_resource)
+  ::cuda::mr::device_resource_ref memory_resource)
 {
   auto count = cudf::cast(
     cudf::lists::count_elements(cudf::lists_column_view{set_view}, stream, memory_resource)->view(),

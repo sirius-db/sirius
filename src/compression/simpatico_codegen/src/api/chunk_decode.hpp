@@ -19,8 +19,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -159,7 +158,7 @@ class compressed_column_cursor {
                            std::size_t column,
                            std::shared_ptr<payload_source> payload,
                            ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr);
+                           ::cuda::mr::device_resource_ref mr);
   ~compressed_column_cursor();
   compressed_column_cursor(compressed_column_cursor&&) noexcept;
   compressed_column_cursor& operator=(compressed_column_cursor&&) noexcept;

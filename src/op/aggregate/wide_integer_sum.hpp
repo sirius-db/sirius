@@ -22,8 +22,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <memory>
@@ -47,7 +46,7 @@ inline cudf::data_type wide_integer_sum_type() { return hugeint_carrier_type(); 
  */
 std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr);
+                                               ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief The halves of each value of the INT64 column @p input: its high 32 bits, signed, and its
@@ -60,7 +59,7 @@ std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
  * share many rows. Throws sirius::internal_exception for any other type.
  */
 std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> split_int64_halves(
-  cudf::column_view const& input, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+  cudf::column_view const& input, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief The exact sums high * 2^32 + low, as a DECIMAL128 column with scale 0
@@ -71,7 +70,7 @@ std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> split_in
 std::unique_ptr<cudf::column> combine_int64_halves(cudf::column_view const& high,
                                                    cudf::column_view const& low,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr);
+                                                   ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief sum(|value|) over the valid values of the INT64 column @p input, accumulated in double in
@@ -82,6 +81,6 @@ std::unique_ptr<cudf::column> combine_int64_halves(cudf::column_view const& high
  */
 double sum_of_magnitudes(cudf::column_view const& input,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr);
+                         ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

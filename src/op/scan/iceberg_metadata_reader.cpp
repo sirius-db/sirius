@@ -28,6 +28,8 @@
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <duckdb/common/file_system.hpp>
@@ -2040,7 +2042,7 @@ std::unique_ptr<cudf::table> read_equality_delete_file(
   std::vector<int32_t> const& key_field_ids,
   iceberg_equality_plan const& plan,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const& delete_file_path = file.file_path;
   // Check the file against the manifest values charged during planning before decoding keys.
@@ -2268,7 +2270,7 @@ EqualityDeleteGroup index_equality_group(std::vector<int32_t> key_field_ids,
                                          std::vector<std::size_t> key_primary_indices,
                                          std::unique_ptr<cudf::table> keys,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   // A NULL delete key matches a NULL data value -- `col IS NULL`, the opposite of a SQL join.
   auto hash_join = std::make_unique<cudf::distinct_hash_join>(
@@ -2469,7 +2471,7 @@ EqualityDeleteGroup build_equality_group(std::vector<int32_t> key_field_ids,
                                          std::vector<std::size_t> key_primary_indices,
                                          std::vector<cudf::table_view> const& views,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   if (views.empty() || key_field_ids.empty() || key_field_ids.size() != key_primary_indices.size())
     throw std::invalid_argument("[iceberg] an equality-delete group needs files and keys");
