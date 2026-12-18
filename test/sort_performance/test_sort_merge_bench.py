@@ -447,6 +447,12 @@ class DryRunCliTest(Scratch):
         self.assertFalse(out_dir.exists())
         self.assertFalse(spill.exists())
 
+    def test_spill_dir_defaults_to_the_temporary_directory(self):
+        args = smb.parse_args(["--gpu-limit-bytes", "4294967296"])
+        self.assertEqual(
+            args.spill_dir, os.path.join(tempfile.gettempdir(), "sirius_spill")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
