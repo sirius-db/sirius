@@ -1,7 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "io/bulk_read.hpp"
 #include "op/scan/detail/read_retirement.hpp"
-#include "op/scan/paimon/append_source.hpp"
+#include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "scan_manager/preparation_fixture.hpp"
 
@@ -723,32 +723,31 @@ struct scheduled_scan {
              std::vector<std::shared_ptr<append_split const>> splits,
              std::function<void(int)> on_open = {},
              bool observe_stop                = false,
-             keyed_read keyed                 = {})
+             keyed_read keyed                 = {},
+             bool packed                      = false)
   {
-    auto source = make_append_source(
-      std::move(splits),
-      42,
-      17,
-      limits,
-      [this](group_size const& g) -> std::shared_ptr<void const> {
-        ++claims;
-        requested_device = g.device_bytes;
-        requested_files  = g.files;
-        if (reserve_error) std::rethrow_exception(reserve_error);
-        if (!g.host_bytes || !g.device_bytes) throw std::logic_error("Missing charge");
-        if (live >= capacity) {
-          if (++denied == 1) pressure.release();
-          return {};
-        }
-        return std::make_shared<grant>(*this);
-      },
-      [this](auto w) { wake = std::move(w); },
-      [this, ctx = sirius::test::make_test_local_ioctx(), on_open](std::string_view) {
-        auto i = ++opened;
-        if (on_open) on_open(i);
-        return ctx;
-      },
-      std::move(keyed));
+    auto reserve = [this](group_size const& g) -> std::shared_ptr<void const> {
+      ++claims;
+      requested_device = g.device_bytes;
+      requested_files  = g.files;
+      if (reserve_error) std::rethrow_exception(reserve_error);
+      if (!g.host_bytes || !g.device_bytes) throw std::logic_error("Missing charge");
+      if (live >= capacity) {
+        if (++denied == 1) pressure.release();
+        return {};
+      }
+      return std::make_shared<grant>(*this);
+    };
+    auto bind    = [this](auto w) { wake = std::move(w); };
+    auto resolve = [this, ctx = sirius::test::make_test_local_ioctx(), on_open](std::string_view) {
+      auto i = ++opened;
+      if (on_open) on_open(i);
+      return ctx;
+    };
+    auto source =
+      packed ? make_packed_append_source(std::move(splits), 42, 17, limits, reserve, bind, resolve)
+             : make_append_source(
+                 std::move(splits), 42, 17, limits, reserve, bind, resolve, std::move(keyed));
     if (observe_stop) {
       // Observe the first notification before cleanup can upgrade the reason.
       // Frontends may translate cancellation to different exception types.
@@ -897,6 +896,43 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   run.runner.finish();
   REQUIRE_FALSE(run.runner.completion.has_error());
   REQUIRE(run.out->connector->is_closed());
+  REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon append retries the unconsumed packed file after a workspace split",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(5000);
+  f.write(5017);
+  uint64_t workspace = 0;
+  {
+    auto group = f.open();
+    for (auto const& src : group->sources) {
+      REQUIRE(src.row_group_indices.size() > 1);
+      for (auto const& rg : src.metadata->row_groups)
+        for (auto const& c : rg.columns)
+          if (c.meta_data.path_in_schema.front() != "unused")
+            workspace += c.meta_data.total_uncompressed_size;
+    }
+  }
+  f.limits.workspace_bytes = workspace - 1;
+  scheduled_scan run;
+  run.start(f.limits, {f.split}, {}, false, {}, true);
+  rmm::cuda_stream stream;
+  for (size_t first = 0; first < 2; ++first) {
+    auto input = run.next();
+    auto batch = decode_scheduled(
+      metadata(*input), 42, 17, stream, cudf::get_current_device_resource_ref(), {}, f.split.get());
+    REQUIRE(batch->source().charge.files == 1);
+    REQUIRE(batch->source().first_file == first);
+    REQUIRE(batch->source().unit == first);
+    check_output(*batch, *f.split, first);
+    if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
+  }
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE(run.opened.load() == 3);
   REQUIRE(run.live.load() == 0);
 }
 
