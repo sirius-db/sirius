@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "op/scan/owning_table_view.hpp"
 #include "op/scan/paimon/merge_group.hpp"
 #include "scan_manager/preparation_stop_token.hpp"
 
@@ -33,6 +34,18 @@ std::vector<decoded_merge_file> split_merge_input(merge_layout const& layout,
 struct merge_stats {
   uint64_t runs{}, groups{}, input_rows{}, output_rows{};
 };
+
+// Keep the decoder's grant, result and capped resource alive together.
+// A failed stream join must retain them all. Publish stats only after joining.
+owning_table_view merge_owned(merge_layout const& layout,
+                              lineage_domain const& domain,
+                              owning_table_view decoded,
+                              std::size_t max_runs,
+                              uint64_t workspace_bytes,
+                              ::cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr,
+                              scan_manager::preparation_stop_token stop,
+                              merge_stats& stats);
 
 // Only for the default full-row deduplicate rule, in descriptor file order.
 // Input is BIGINT key, signed BIGINT sequence, INT8 kind, then all projected

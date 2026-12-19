@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
+#include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/deduplicate.hpp"
 #include "op/scan/row_lineage.hpp"
 
@@ -646,6 +647,72 @@ TEST_CASE("Paimon slices complete physical files before following merge runs",
     REQUIRE_THROWS_WITH(split(), "Incomplete Paimon MERGE file");
   }
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+}
+
+TEST_CASE("Paimon retires a complete merge before publishing stats and releasing its grant",
+          "[paimon_deduplicate]")
+{
+  namespace scan = sirius::op::scan;
+  using scan::detail::read_checkpoint;
+  using scan::detail::read_retirement_test_hooks;
+  auto stream = cudf::get_default_stream();
+  merge_layout layout{{{"a", 2, 1, 2}, {"b", 1, 2, 2}}, {{{{0}, {1}}}}};
+  scan::lineage_domain domain{{{"a", 2}, {"b", 1}}, {{0, 0, 2}, {1, 0, 1}}};
+  merge_stats stats{99};
+  std::weak_ptr<int> grant;
+  struct owner {
+    std::shared_ptr<int> lease;
+    std::unique_ptr<cudf::table> table;
+  };
+  auto run = [&](uint64_t budget) {
+    owner input{std::make_shared<int>(0), upload({{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}})};
+    grant     = input.lease;
+    auto view = input.table->view();
+    return merge_owned(layout,
+                       domain,
+                       scan::owning_table_view{std::move(input), view},
+                       2,
+                       budget,
+                       stream,
+                       cudf::get_current_device_resource_ref(),
+                       {},
+                       stats);
+  };
+  constexpr uint64_t available = 1ULL << 20;
+  SECTION("workspace refusal returns the grant")
+  {
+    REQUIRE_THROWS_AS(run(deduplicate_workspace(layout, 2) - 1), std::length_error);
+    REQUIRE(grant.expired());
+  }
+  SECTION("late failure drains and returns the grant")
+  {
+    read_retirement_test_hooks fault{read_checkpoint::PAYLOAD};
+    REQUIRE_THROWS_AS(run(available), rmm::out_of_memory);
+    REQUIRE(fault.checkpoint_reached);
+    REQUIRE(grant.expired());
+  }
+  SECTION("unconfirmed completion retains the grant")
+  {
+    read_retirement_test_hooks fault{read_checkpoint::PAYLOAD, true};
+    REQUIRE_THROWS_AS(run(available), sirius::unjoined_gpu_work);
+    REQUIRE(fault.checkpoint_reached);
+    REQUIRE(fault.retained.has_value());
+    REQUIRE_FALSE(grant.expired());
+  }
+  REQUIRE(grant.expired());
+  REQUIRE(stats.runs == 99);
+  REQUIRE(stats.output_rows == 0);
+  {
+    auto result = run(available);
+    REQUIRE_FALSE(grant.expired());
+    REQUIRE(stats.runs == 2);
+    REQUIRE(stats.groups == 1);
+    REQUIRE(stats.input_rows == 3);
+    REQUIRE(stats.output_rows == 1);
+    rows expected{{1, 10}};
+    REQUIRE(download(result.view()) == expected);
+  }
+  REQUIRE(grant.expired());
 }
 
 TEST_CASE("Paimon single-row merge keeps an insert in its own group", "[paimon_deduplicate]")

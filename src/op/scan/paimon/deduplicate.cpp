@@ -14,6 +14,9 @@
 #include <cudf/utilities/error.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+
+#include <cuda/memory_resource>
 
 #include <stdexcept>
 #include <system_error>
@@ -112,6 +115,61 @@ std::vector<decoded_merge_file> split_merge_input(merge_layout const& layout,
   for (std::size_t i = 0; i < layout.files.size(); ++i)
     files.push_back({domain.files[i].identity, {parts.at(i)}});
   return files;
+}
+
+owning_table_view merge_owned(merge_layout const& layout,
+                              lineage_domain const& domain,
+                              owning_table_view decoded,
+                              std::size_t max_runs,
+                              uint64_t workspace_bytes,
+                              ::cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr,
+                              scan_manager::preparation_stop_token stop,
+                              merge_stats& stats)
+{
+  if (stop.stop_requested())
+    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  auto const rows = decoded.view().num_rows();
+  struct pending {
+    owning_table_view input;
+    rmm::mr::limiting_resource_adaptor device;
+    std::unique_ptr<cudf::table> output;
+    pending(owning_table_view owner, rmm::device_async_resource_ref upstream, uint64_t bytes)
+      : input(std::move(owner)),
+        device(::cuda::mr::any_resource<::cuda::mr::device_accessible>{upstream}, bytes)
+    {
+    }
+  };
+  auto work     = std::make_unique<pending>(std::move(decoded), mr, workspace_bytes);
+  auto unjoined = detail::prepare_unjoined_failure();
+  merge_stats completed{};
+  try {
+    auto files   = split_merge_input(layout, domain, work->input.view(), stream);
+    work->output = deduplicate(layout,
+                               files,
+                               max_runs,
+                               workspace_bytes,
+                               stream,
+                               rmm::device_async_resource_ref{work->device},
+                               stop,
+                               &completed);
+    detail::check_read_checkpoint(detail::read_checkpoint::PAYLOAD);
+  } catch (...) {
+    detail::retire_reads(work, stream, unjoined);
+    throw;
+  }
+  detail::retire_reads(work, stream, unjoined);
+  if (stop.stop_requested())
+    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  auto view = work->output->view();
+  if (completed.groups != 1 || completed.runs != layout.groups.front().runs.size() ||
+      completed.input_rows != static_cast<uint64_t>(rows) ||
+      completed.output_rows != static_cast<uint64_t>(view.num_rows()) ||
+      static_cast<std::size_t>(view.num_columns()) != layout.payload.size() + 1)
+    throw std::logic_error("Paimon MERGE output does not match the reserved group");
+  owning_table_view result{std::move(work), view};
+  stats = completed;
+  return result;
 }
 
 std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
