@@ -24,6 +24,9 @@
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/size_arithmetic.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/append_source.hpp"
+#endif
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -591,6 +594,9 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
     } catch (const rmm::out_of_memory& oom) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+      if (op::scan::paimon_parquet::append_input_consumed(operator_input_output_data.get())) throw;
+#endif
       auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the
       // operators, clamping to zero to avoid unsigned underflow.
@@ -653,6 +659,9 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
     } catch (const thrust::system_error& cuda_err) {
       auto err = static_cast<cudaError_t>(cuda_err.code().value());
       if (is_retryable_launch_error(err)) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+        if (op::scan::paimon_parquet::append_input_consumed(operator_input_output_data.get())) throw;
+#endif
         SIRIUS_LOG_WARN(
           "Pipeline {}: CUDA launch error [{}] {} at operator {} (id={}, index {}/{}), "
           "rescheduling task {}",

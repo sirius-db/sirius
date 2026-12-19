@@ -127,3 +127,18 @@ target_sources(
           scan/equality_delete_mask.cu)
 
 add_subdirectory(scan/arrow)
+
+# The SDK-independent decoder remains available to standalone builds. The
+# descriptor-backed scan needs all three production adapters.
+if(SIRIUS_ENABLE_PAIMON_SDK AND SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/paimon_append_plan.hpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/sdk_deletion_vectors.hpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/sdk_merge_decode.hpp")
+  target_sources(sirius_objects PRIVATE scan/paimon/append_scan.cpp)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/append_scan.cpp"
+               TARGET_DIRECTORY sirius_objects APPEND PROPERTY
+               INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
+  set(SIRIUS_PAIMON_NATIVE_SCAN ON PARENT_SCOPE)
+  set_property(GLOBAL PROPERTY SIRIUS_PAIMON_NATIVE_SCAN ON)
+  target_compile_definitions(sirius_objects PRIVATE SIRIUS_PAIMON_NATIVE_SCAN=1)
+endif()

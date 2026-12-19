@@ -3,8 +3,16 @@
 
 #include "io/path_utils.hpp"
 #include "op/scan/detail/read_retirement.hpp"
-#include "op/scan/paimon/append_source.hpp"
+#include "op/scan/paimon/append_packed_source.hpp"
+#include "op/scan/paimon/append_packing.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/merge_admission.hpp"
+#endif
 #include "op/scan/parquet_metadata.hpp"
+#include "sirius/exception.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +32,14 @@ void check_field(pq::SchemaElement const& column, field const& f)
 {
   auto const& logical = column.logical_type;
   auto const& legacy  = column.converted_type;
+  if (f.signed_byte) {
+    if (column.type != pq::Type::INT32 || column.field_id != f.id ||
+        legacy != pq::ConvertedType::INT_8 || !logical ||
+        logical->type != pq::LogicalType::INTEGER || !logical->int_type ||
+        logical->int_type->bitWidth != 8 || !logical->int_type->isSigned)
+      throw std::invalid_argument("Expected signed Paimon row kind");
+    return;
+  }
   // Maximum decimal precision of a signed 5, 6, 7 or 8 byte Parquet value.
   bool const fixed = f.precision && column.type == pq::Type::FIXED_LEN_BYTE_ARRAY &&
                      column.type_length >= 5 && column.type_length <= 8 &&
@@ -52,14 +68,19 @@ void check_schema(parquet_metadata const& proof, append_split const& split)
   if (!crypto.complete || crypto.footer_encrypted || crypto.columns_encrypted ||
       schema.size() < 2 || schema[0].num_children != static_cast<int>(schema.size() - 1))
     throw std::invalid_argument("Expected flat plaintext Paimon Parquet");
-  if (split.binding == append_split::mapping::same_schema_names &&
+  if ((split.binding == append_split::mapping::same_schema_names ||
+       split.admission != append_split::eligibility::independent_append) &&
       split.fields.size() != schema.size() - 1)
-    throw std::invalid_argument("Name binding requires the complete Paimon schema");
+    throw std::invalid_argument("Expected the complete Paimon schema");
+  // A complete same-schema match can be unnumbered. If IDs are present,
+  // require them on every column and check each against its name in check_field.
+  bool const require_ids =
+    split.binding == append_split::mapping::field_ids || schema[1].field_id.has_value();
   std::unordered_set<int32_t> ids;
   std::unordered_set<std::string_view> names;
   for (std::size_t i = 1; i < schema.size(); ++i) {
     auto const& column = schema[i];
-    if (column.field_id.has_value() != (split.binding == append_split::mapping::field_ids) ||
+    if (column.field_id.has_value() != require_ids ||
         (column.field_id && !ids.insert(*column.field_id).second) ||
         !names.insert(column.name).second || column.num_children != 0 ||
         column.repetition_type == pq::FieldRepetitionType::REPEATED)
@@ -96,7 +117,9 @@ prepared_group::prepared_group(group_owner owner, std::vector<fadvise_entry> hin
 }
 std::size_t prepared_group::estimated_bytes() const noexcept
 {
-  return charge.rows * 8 * split->projection_count.value_or(split->fields.size());
+  auto const columns = split->projection_count.value_or(split->fields.size());
+  return charge.rows *
+         (8 * columns - (split->admission == append_split::eligibility::merge ? 7 : 0));
 }
 
 namespace {
@@ -106,7 +129,8 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                                                  group_limits limits,
                                                  group_size charge,
                                                  io::ioctx_resolver const& resolve,
-                                                 scan_manager::preparation_stop_token stop)
+                                                 scan_manager::preparation_stop_token stop,
+                                                 bool packed = false)
 {
   check_stop(stop);
   auto const& split = owner.split;
@@ -140,8 +164,11 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
         proof.artifact->footer_byte_len() > limits.footer_bytes_per_file)
       throw std::runtime_error("Paimon footer identity or extent changed");
     check_schema(*proof.artifact, *split);
-    src.metadata   = proof.artifact->file_metadata();
-    int64_t offset = 0;
+    src.metadata           = proof.artifact->file_metadata();
+    auto const runs_before = domain->file_runs.size();
+    bool const can_split   = packed && sources.size() > 1;
+    bool fits              = !can_split || src.metadata->schema == sources.front().metadata->schema;
+    int64_t offset         = 0;
     for (auto const& rg : src.metadata->row_groups) {
       check_stop(stop);
       // This decoder requires a nonempty lineage run for each row group.
@@ -161,17 +188,28 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
           if (col.total_uncompressed_size <= 0)
             throw std::invalid_argument("Invalid Paimon uncompressed chunk size");
           auto const bytes = static_cast<uint64_t>(col.total_uncompressed_size);
-          if (bytes > workspace_left)
-            throw std::length_error("Paimon projected chunks exceed decode workspace");
-          workspace_left -= bytes;
+          if (fits) fits = admit_chunk(bytes, workspace_left, can_split);
         }
       }
       src.row_group_indices.push_back(static_cast<cudf::size_type>(src.row_group_indices.size()));
-      domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
+      if (split->admission != append_split::eligibility::raw_dv)
+        domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
       offset += rg.num_rows;
     }
     if (offset != f.row_count || src.metadata->num_rows != offset)
       throw std::runtime_error("Paimon row count mismatch");
+    if (!fits) {
+      // Roll back only the tentative row runs. No hint for this file was emitted.
+      // Keep the larger grant until retirement, but expose only the prefix.
+      sources.pop_back();
+      domain->file_runs.resize(runs_before);
+      charge = next_group(files.first(sources.size()), names.size(), limits);
+      break;
+    }
+    // DV reads every row group in physical order. Only that complete,
+    // gap-free selection can share a single mask run per file.
+    if (split->admission == append_split::eligibility::raw_dv)
+      domain->file_runs.push_back({domain->files.size(), 0, offset});
     domain->files.push_back({f.path, offset});
     auto ranges   = column_chunk_ranges(*src.metadata, options, src.row_group_indices);
     uint64_t left = f.file_size;
@@ -212,16 +250,24 @@ class scheduled_group final : public scan_info {
   explicit scheduled_group(std::unique_ptr<prepared_group> value)
     : host_(value->preparation_bytes()),
       decoded_(value->estimated_bytes()),
-      issued_contract_(value->contract_id()),
-      generation_(value->generation),
+      identity_{value->generation,
+                value->contract_id(),
+                value->split->split_index,
+                value->first_file,
+                value->charge.files,
+                value->unit,
+                value->charge.rows,
+                value->split->snapshot_id,
+                value->split->admission == append_split::eligibility::raw_dv,
+                value->split->admission == append_split::eligibility::merge},
       value_(std::move(value))
   {
-    set_contract_payload(issued_contract_, {}, {});
+    set_contract_payload(identity_.contract, {}, {});
   }
   bool matches(scan_contract_id contract, uint64_t generation) const
   {
-    return generation == generation_ && contract == issued_contract_ && contract_id() == contract &&
-           certificates().empty() && dependencies().empty();
+    return generation == identity_.scan_id && contract == identity_.contract &&
+           contract_id() == contract && certificates().empty() && dependencies().empty();
   }
   size_t preparation_bytes() const noexcept override { return host_; }
   size_t estimated_bytes() const noexcept override { return decoded_; }
@@ -230,19 +276,20 @@ class scheduled_group final : public scan_info {
     if (taken_.test_and_set()) throw std::logic_error("Paimon group already consumed");
     return std::move(value_);
   }
+  bool consumed() const noexcept { return taken_.test(); }
+  append_group_identity identity() const noexcept { return identity_; }
 
  private:
   size_t host_, decoded_;
-  const scan_contract_id issued_contract_;
-  const uint64_t generation_;
+  const append_group_identity identity_;
   mutable std::atomic_flag taken_{};
   mutable std::unique_ptr<prepared_group> value_;
 };
 
 class append_coalescer final : public batch_coalescer {
  public:
-  append_coalescer(size_t bytes, std::shared_ptr<std::atomic_bool> busy)
-    : bytes_(bytes), busy_(std::move(busy))
+  append_coalescer(size_t bytes, std::shared_ptr<append_progress> progress)
+    : bytes_(bytes), progress_(std::move(progress))
   {
   }
   bool asynchronous_preparation() const noexcept override { return true; }
@@ -252,7 +299,7 @@ class append_coalescer final : public batch_coalescer {
     auto batch = std::make_unique<scheduled_group>(dynamic_cast<scheduled_group&>(input).take());
     // One metadata job at a time preserves plan order. Publication can now
     // overlap the next job, subject to the coordinator window and query budget.
-    *busy_ = false;
+    progress_->publish(batch->identity().files);
     return {std::move(batch), true};
   }
   std::vector<std::unique_ptr<scan_info>> push(std::unique_ptr<scan_info>) override
@@ -263,9 +310,30 @@ class append_coalescer final : public batch_coalescer {
 
  private:
   size_t bytes_;
-  std::shared_ptr<std::atomic_bool> busy_;
+  std::shared_ptr<append_progress> progress_;
 };
 }  // namespace
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+bool append_input_consumed(operator_data const* input) noexcept
+{
+  auto scan = dynamic_cast<scan_operator_input const*>(input);
+  if (!scan || !scan->has_scan_metadata()) return false;
+  auto group = dynamic_cast<scheduled_group const*>(&scan->get_scan_info());
+  return group && group->consumed();
+}
+#endif
+
+std::optional<append_group_identity> append_identity(scan_info const& input) noexcept
+{
+  if (auto batch = dynamic_cast<scheduled_group const*>(&input)) return batch->identity();
+  return std::nullopt;
+}
+
+std::unique_ptr<batch_coalescer> make_append_coalescer(size_t bytes)
+{
+  return std::make_unique<append_coalescer>(bytes, std::make_shared<append_progress>());
+}
 
 std::unique_ptr<prepared_group> testing::prepare(std::shared_ptr<append_split const> split,
                                                  std::size_t first_file,
@@ -276,7 +344,8 @@ std::unique_ptr<prepared_group> testing::prepare(std::shared_ptr<append_split co
                                                  scan_manager::preparation_stop_token stop)
 {
   check_stop(stop);
-  if (!split || !contract || first_file >= split->files.size())
+  if (!split || split->admission != append_split::eligibility::independent_append || !contract ||
+      first_file >= split->files.size())
     throw std::invalid_argument("Invalid Paimon split");
   validate(*split);
   auto const files  = std::span<file const>{split->files}.subspan(first_file);
@@ -288,38 +357,75 @@ std::unique_ptr<prepared_group> testing::prepare(std::shared_ptr<append_split co
     {std::move(lease), std::move(split)}, first_file, contract, limits, charge, resolve, stop);
 }
 
-gpu_ingestible::preparation_source make_append_source(
+static gpu_ingestible::preparation_source make_source(
   std::vector<std::shared_ptr<append_split const>> splits,
   scan_contract_id contract,
   uint64_t generation,
   group_limits limits,
   reserve_group reserve,
   std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
-  io::ioctx_resolver resolve)
+  io::ioctx_resolver resolve,
+  keyed_read keyed,
+  bool packed)
 {
   if (!contract || !generation || !reserve || !bind_wakeup || !resolve)
     throw std::invalid_argument("Invalid Paimon append source");
+  // Bind each complete MERGE charge once, before scheduling any file.
+  // A denied grant must retry the same group without advancing the cursor.
+  std::vector<group_size> whole;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  auto& [merge, read] = keyed;
+  if (merge) {
+    validate_input(splits);
+  } else {
+    validate_input(splits, limits);
+  }
+  if ((splits.front()->admission == append_split::eligibility::raw_dv) != bool(read))
+    throw std::invalid_argument("Mismatched Paimon DV reader");
+  if ((splits.front()->admission == append_split::eligibility::merge) != bool(merge))
+    throw std::invalid_argument("Mismatched Paimon MERGE descriptor source");
+  if (merge) {
+    whole.reserve(splits.size());
+    for (size_t i = 0; i < splits.size(); ++i)
+      whole.push_back(whole_merge_group(splits[i]->files, merge(i), limits));
+  }
+#else
+
   validate_input(splits, limits);
-  auto busy = std::make_shared<std::atomic_bool>(false);
+  if (splits.front()->admission != append_split::eligibility::independent_append)
+    throw std::invalid_argument("Keyed Paimon scan requires native support");
+#endif
+  auto progress = std::make_shared<append_progress>();
   gpu_ingestible::preparation_source source;
   source.bind_wakeup = std::move(bind_wakeup);
-  source.coalescer   = std::make_unique<append_coalescer>(limits.host_bytes, busy);
+  source.coalescer   = std::make_unique<append_coalescer>(limits.host_bytes, progress);
   source.try_claim   = [splits = std::move(splits),
                       contract,
                       generation,
                       limits,
-                      busy,
+                      progress,
+                      packed,
                       reserve = std::move(reserve),
                       resolve = std::move(resolve),
+                      keyed   = std::move(keyed),
+                      whole   = std::move(whole),
                       index   = size_t{},
                       first   = size_t{},
                       unit    = uint64_t{}]() mutable -> gpu_ingestible::metadata_claim {
     if (index == splits.size()) return {};
-    if (*busy) return scan_manager::preparation_pending{};
+    if (progress->busy.load()) return scan_manager::preparation_pending{};
+    if (packed) {
+      progress->advance(splits, index, first);
+      if (index == splits.size()) return {};
+    }
     auto const& split = splits[index];
     auto files        = std::span<file const>{split->files}.subspan(first);
-    auto charge       = next_group(files, split->projection().size(), limits);
-    auto lease        = reserve(charge);
+    auto dv           = split->admission == append_split::eligibility::raw_dv;
+    auto charge =
+      !whole.empty() ? whole[index] : next_group(files, split->projection().size(), limits, dv);
+    auto requested = charge;
+    if (dv || !whole.empty()) requested.device_bytes = limits.device_bytes;
+    auto lease = reserve(requested);
     if (!lease) return scan_manager::preparation_pending{};
     auto job =
       scan_manager::preparation_job{[owner = group_owner{std::move(lease), split},
@@ -329,15 +435,35 @@ gpu_ingestible::preparation_source make_append_source(
                                      charge,
                                      resolve,
                                      generation,
+                                     keyed,
+                                     packed,
                                      unit](scan_manager::preparation_stop_token stop) mutable {
-        auto group =
-          prepare_reserved(std::move(owner), first, contract, limits, charge, resolve, stop);
+        auto group = prepare_reserved(
+          std::move(owner), first, contract, limits, charge, resolve, stop, packed);
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+        if (keyed.read) {
+          try {
+            group->deletions = keyed.read(*group, stop);
+          } catch (query_interrupted const&) {
+            // The DV reader sees only a stop_token. Restore normal early
+            // completion for the coordinator without hiding real read errors.
+            if (stop.reason() == scan_manager::stop_reason::normal_eos) check_stop(stop);
+            throw;
+          }
+          check_stop(stop);
+          if (group->deletions.size() != group->charge.files)
+            throw std::invalid_argument("Missing Paimon DV decision");
+        }
+#else
+        (void)keyed;
+#endif
         group->generation = generation;
         group->unit       = unit;
         return std::make_unique<scheduled_group>(std::move(group));
       }};
-    *busy = true;
+    progress->busy.store(true);
     ++unit;
+    if (packed) return job;
     first += charge.files;
     if (first == split->files.size()) {
       ++index;
@@ -348,17 +474,63 @@ gpu_ingestible::preparation_source make_append_source(
   return source;
 }
 
+gpu_ingestible::preparation_source make_append_source(
+  std::vector<std::shared_ptr<append_split const>> splits,
+  scan_contract_id contract,
+  uint64_t generation,
+  group_limits limits,
+  reserve_group reserve,
+  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+  io::ioctx_resolver resolve,
+  keyed_read keyed)
+{
+  return make_source(std::move(splits),
+                     contract,
+                     generation,
+                     limits,
+                     std::move(reserve),
+                     std::move(bind_wakeup),
+                     std::move(resolve),
+                     std::move(keyed),
+                     false);
+}
+
+gpu_ingestible::preparation_source make_packed_append_source(
+  std::vector<std::shared_ptr<append_split const>> splits,
+  scan_contract_id contract,
+  uint64_t generation,
+  group_limits limits,
+  reserve_group reserve,
+  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+  io::ioctx_resolver resolve)
+{
+  return make_source(std::move(splits),
+                     contract,
+                     generation,
+                     limits,
+                     std::move(reserve),
+                     std::move(bind_wakeup),
+                     std::move(resolve),
+                     {},
+                     true);
+}
+
 std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
                                                 scan_contract_id contract,
                                                 uint64_t generation,
                                                 ::cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr,
-                                                scan_manager::preparation_stop_token stop)
+                                                scan_manager::preparation_stop_token stop,
+                                                append_split const* expected)
 {
   auto const* batch = dynamic_cast<scheduled_group const*>(&input);
   if (!batch || !batch->matches(contract, generation))
     throw std::invalid_argument("Wrong Paimon append binding");
-  return decode(batch->take(), stream, mr, stop);
+  auto group = batch->take();
+  if ((expected || group->split->admission != append_split::eligibility::independent_append) &&
+      group->split.get() != expected)
+    throw std::invalid_argument("Paimon group not from bound plan");
+  return decode(std::move(group), stream, mr, stop);
 }
 
 decoded_group::decoded_group(std::unique_ptr<prepared_group> group,
@@ -373,7 +545,12 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
                                       scan_manager::preparation_stop_token stop)
 {
   check_stop(stop);
-  if (!group || !group->lease || group->sources.empty())
+  if (!group || !group->lease || !group->split || group->sources.empty()
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+      || (group->split->admission == append_split::eligibility::raw_dv &&
+          group->deletions.size() != group->sources.size())
+#endif
+  )
     throw std::invalid_argument("Missing Paimon group");
   auto result      = std::unique_ptr<decoded_group>(new decoded_group(std::move(group), mr));
   auto const& data = *result->input;
@@ -406,8 +583,9 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   auto view = result->columns->view();
   for (std::size_t i = 0; i < fields.size(); ++i) {
     auto const& f = fields[i];
-    auto type     = f.precision ? cudf::data_type{cudf::type_id::DECIMAL64, -f.scale}
-                                : cudf::data_type{cudf::type_id::INT64};
+    auto type     = f.precision
+                      ? cudf::data_type{cudf::type_id::DECIMAL64, -f.scale}
+                      : cudf::data_type{f.signed_byte ? cudf::type_id::INT8 : cudf::type_id::INT64};
     if (view.column(i).type() != type || (!f.nullable && view.column(i).has_nulls()))
       throw std::runtime_error("Paimon decoded type or nullability mismatch");
   }

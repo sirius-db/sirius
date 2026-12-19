@@ -3,6 +3,9 @@
 #include "io/ioctx_resolver.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
 #include "op/scan/paimon/append_group.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/deletion_visibility.hpp"
+#endif
 #include "op/scan/parquet_materialize.hpp"
 #include "op/scan/row_lineage.hpp"
 #include "scan_manager/preparation_stop_token.hpp"
@@ -34,6 +37,9 @@ struct prepared_group final : group_owner, scan_info {
   // retires. Only output can remain charged to this resource afterwards.
   uint64_t buffer_limit{};
   row_lineage positions;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  std::vector<file_deletions> deletions;
+#endif
   std::vector<parquet_source> sources;
   cudf::io::parquet_reader_options options =
     cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
@@ -62,6 +68,9 @@ class decoded_group {
   decoded_group(decoded_group const&)            = delete;
   decoded_group& operator=(decoded_group const&) = delete;
   prepared_group const& source() const { return *input; }
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  std::vector<file_deletions> take_deletions() { return std::move(input->deletions); }
+#endif
   cudf::table_view view() const { return columns->view(); }
 
  private:
