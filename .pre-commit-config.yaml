@@ -43,6 +43,7 @@ repos:
           (?x)^(
             ^python/cudf/cudf/tests/data/vocab.txt|
             .*version-hint\.text$|
+            ^test/cpp/integration/data/paimon_planning/plain\.db/uncompressed/(schema/schema-0|snapshot/snapshot-1)$|
             ^test/cpp/integration/data/iceberg_conformance/.*\.json$
           )
       - id: mixed-line-ending

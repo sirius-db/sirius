@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <mutex>
 #include <optional>
-#include <system_error>
 #include <utility>
 
 namespace sirius::op::scan {
@@ -71,9 +70,11 @@ class paimon_query_budget {
       throw paimon_planning_error(paimon_refusal::limit, "Paimon planning pool exceeds scan limit");
     if (state_->backing) backing = state_->backing->lock();
     if (!backing) throw std::logic_error("Inactive Paimon reservation");
-    if (!scan.pool.expired()) return {};
-    auto claim = std::make_shared<pool_claim>(std::move(backing));
-    scan.pool  = claim;
+    // A pool is never retried on a group wakeup, even after the plan retires.
+    if (scan.planned) throw std::logic_error("Paimon scan slot planned twice");
+    auto claim   = std::make_shared<pool_claim>(std::move(backing));
+    scan.pool    = claim;
+    scan.planned = true;
     return claim;
   }
 
@@ -93,8 +94,7 @@ class paimon_query_budget {
   {
     std::shared_ptr<pool_claim> pool;
     std::lock_guard lock(state_->mutex);
-    if (stop.stop_requested())
-      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    check_paimon_stop(stop);
     auto& scan = state_->slots.at(index);
     if (!host || !device || host > scan.limit.host_bytes || device > scan.limit.device_bytes)
       throw paimon_planning_error(paimon_refusal::limit, "Paimon group exceeds scan limit");
@@ -121,6 +121,7 @@ class paimon_query_budget {
   struct slot {
     scan_limit limit;
     std::weak_ptr<pool_claim> pool{};
+    bool planned = false;
     uint64_t host{}, device{};
   };
   struct state {

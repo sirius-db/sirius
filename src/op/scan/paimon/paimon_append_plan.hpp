@@ -13,6 +13,8 @@ namespace paimon {
 class FileSystem;
 }
 namespace sirius::op::scan {
+void check_paimon_stop(scan_manager::preparation_stop_token const&);
+
 enum class paimon_refusal { unsupported, limit, pressure };
 class paimon_planning_error : public std::runtime_error {
  public:
@@ -63,9 +65,12 @@ struct paimon_plan_file {
   std::string path;
   int64_t file_size, row_count, schema_id;
 };
+// A stock SDK file listing cannot establish independent-read eligibility.
+enum class paimon_split_decision { empty, missing_split_eligibility };
 struct paimon_plan_split {
   int32_t bucket;
   std::vector<paimon_plan_file> files;
+  paimon_split_decision admission;
 };
 struct paimon_plan_owner;
 struct paimon_append_plan {
@@ -74,14 +79,13 @@ struct paimon_append_plan {
   int64_t schema_id;
   std::vector<paimon_plan_field> fields;
   std::vector<paimon_plan_split> splits;
-  // File metadata alone cannot certify independent Parquet reads on the stock SDK.
-  enum class decision { empty, missing_split_eligibility };
+  using decision = paimon_split_decision;
   decision admission;
 };
 
 // CPU preparation lane only. The caller authenticates an unevolved schema-0 binding, retains local
 // storage and keeps this result through the last consumer. I/O errors (including
-// expiration) are hard failures. Cancellation throws operation_canceled.
+// expiration) are hard failures. User cancellation throws sirius::query_interrupted.
 std::shared_ptr<paimon_append_plan const> plan_paimon_append(
   paimon_read_metadata const&,
   std::vector<int32_t> const& required_ids,

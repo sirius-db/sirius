@@ -2,6 +2,7 @@
 #include "op/scan/paimon/paimon_append_plan.hpp"
 
 #include "op/scan/paimon/paimon_manifest_admission.hpp"
+#include "sirius/exception.hpp"
 #include "yyjson.hpp"
 
 #include <paimon/catalog/identifier.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -26,17 +28,24 @@
 #include <system_error>
 
 namespace sirius::op::scan {
+void check_paimon_stop(scan_manager::preparation_stop_token const& stop)
+{
+  if (!stop.stop_requested()) return;
+  // A standalone token has no coordinator reason. Explicit user cancellation
+  // and standalone interruption must reach the frontend as query_interrupted.
+  using scan_manager::stop_reason;
+  if (stop.reason().value_or(stop_reason::user_cancel) == stop_reason::user_cancel)
+    throw query_interrupted();
+  // Worker shutdown must neither turn normal EOS into an interrupt nor
+  // replace a peer's original failure with a new user cancellation.
+  throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+}
+
 namespace {
 using namespace duckdb_yyjson;
 using paimon::Status;
 using path  = std::filesystem::path;
 using token = scan_manager::preparation_stop_token;
-
-void check_stop(token const& stop)
-{
-  if (stop.stop_requested())
-    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-}
 
 void require(bool ok, char const* message)
 {
@@ -86,6 +95,7 @@ void table_option(std::string const& key, std::string const& value)
   require((key == "file.format" && value == "parquet") ||
             (key == "manifest.format" && value == "avro") || (key == "bucket" && value == "-1") ||
             (key == "write-only" && value == "true") ||
+            (key == "manifest.compression" && (value == "zstd" || value == "null")) ||
             ((key == "snapshot.num-retained.min" || key == "snapshot.num-retained.max") &&
              !value.empty() && value.find_first_not_of("0123456789") == value.npos),
           "Unsupported Paimon table option");
@@ -121,6 +131,15 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
         (k == "scan.snapshot-id" && m.snapshot_id && v == std::to_string(*m.snapshot_id)) ||
         (k == "read.batch-size" && v == "2048"))
       continue;
+    // These read options change packing only. Do not admit arbitrary SDK size expressions.
+    if (k == "source.split.target-size" || k == "source.split.open-file-cost") {
+      int64_t bytes{};
+      auto end       = v.data() + v.size();
+      auto [ptr, ec] = std::from_chars(v.data(), end, bytes);
+      require(ec == std::errc{} && ptr == end && bytes > 0 && bytes <= INT32_MAX,
+              "Unsupported Paimon split size");
+      continue;
+    }
     table_option(k, v);
   }
   auto fields = yyjson_obj_get(root, "fields");
@@ -318,8 +337,9 @@ class planning_filesystem final : public paimon::FileSystem {
   // can precede a later filesystem refusal, even on an inline executor.
   void check(Status const& status) const
   {
-    if (!status.ok() && status.IsCancelled())
-      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    if (status.IsCancelled()) check_paimon_stop(stop_);
+    // The pinned SDK preserves the exact status of the failing operation.
+    // Never attribute an earlier SDK failure to a later refusal by matching text.
     if (!status.ok() && !(error_ && status.Equals(*error_))) {
       if (pool_->refused && (status.IsOutOfMemory() ||
                              (status.IsInvalid() &&
@@ -328,8 +348,7 @@ class planning_filesystem final : public paimon::FileSystem {
       throw std::runtime_error(status.ToString());
     }
     if (error_) {
-      if (error_->IsCancelled())
-        throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+      if (error_->IsCancelled()) check_paimon_stop(stop_);
       if (error_->IsCapacityError())
         throw paimon_planning_error(paimon_refusal::limit, error_->ToString());
       require(!error_->IsNotImplemented(), error_->ToString().c_str());
@@ -364,7 +383,9 @@ class planning_filesystem final : public paimon::FileSystem {
     if (!number(root, "id", snapshot_) || !number(root, "schemaId", schema_) ||
         !number(root, "version", 3))
       return Status::IOError("Bound Paimon snapshot identity changed");
-    if (yyjson_obj_get(root, "indexManifest") || yyjson_obj_get(root, "changelogManifestList"))
+    // Java writers can serialize the absent changelog as JSON null.
+    auto changes = yyjson_obj_get(root, "changelogManifestList");
+    if (yyjson_obj_get(root, "indexManifest") || (changes && !yyjson_is_null(changes)))
       return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
     std::array names{text(yyjson_obj_get(root, "baseManifestList")),
                      text(yyjson_obj_get(root, "deltaManifestList"))};
@@ -508,20 +529,20 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                                                              paimon_planning_environment env,
                                                              token stop)
 {
-  check_stop(stop);
+  check_paimon_stop(stop);
   auto out         = std::make_shared<paimon_append_plan>();
   out->fields      = bind_fields(m, ids);
   out->snapshot_id = m.snapshot_id;
   out->schema_id   = m.schema_id;
   out->admission   = paimon_append_plan::decision::empty;
-  check_stop(stop);
+  check_paimon_stop(stop);
   if (!m.snapshot_id) return out;
   if (!env.modules || !env.filesystem || !env.reserve_pool)
     throw std::invalid_argument("Missing Paimon planning environment");
   if (!env.limits.max_pool_bytes)
     throw paimon_planning_error(paimon_refusal::limit, "Zero Paimon planning pool");
   auto claim = env.reserve_pool(env.limits.max_pool_bytes);
-  check_stop(stop);
+  check_paimon_stop(stop);
   if (!claim)
     throw paimon_planning_error(paimon_refusal::pressure, "Paimon planning pool unavailable");
   auto owner        = std::make_shared<paimon_plan_owner>();
@@ -534,7 +555,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   options["scan.mode"]        = "from-snapshot-full";
   options["scan.snapshot-id"] = std::to_string(*m.snapshot_id);
   options[paimon::Options::SCAN_MANIFEST_ENTRY_CACHE_MAX_SNAPSHOTS] = "0";
-  check_stop(stop);
+  check_paimon_stop(stop);
   try {
     paimon::ScanContextBuilder builder(m.path);
     auto context = checked(builder.SetOptions(options)
@@ -545,23 +566,24 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                              .Finish(),
                            *fs);
     owner->scan  = checked(paimon::TableScan::Create(std::move(context)), *fs);
-    check_stop(stop);
+    check_paimon_stop(stop);
     owner->plan = checked(owner->scan->CreatePlan(), *fs);
   } catch (pool_exhausted const&) {
     throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
   }
-  check_stop(stop);
+  check_paimon_stop(stop);
   if (!owner->plan || owner->plan->SnapshotId() != m.snapshot_id)
     throw std::runtime_error("SDK did not retain bound Paimon snapshot");
   fs->verify();
   std::set<std::string> seen;
   for (auto const& split : owner->plan->Splits()) {
-    check_stop(stop);
+    check_paimon_stop(stop);
+    // Defend the bound profile even if a future SDK returns a different split shape.
     auto data = dynamic_cast<paimon::DataSplit const*>(split.get());
     require(data && data->Bucket() == 0, "Unsupported Paimon split");
-    paimon_plan_split group{data->Bucket(), {}};
+    paimon_plan_split group{data->Bucket(), {}, paimon_split_decision::missing_split_eligibility};
     for (auto const& f : data->GetFileList()) {
-      check_stop(stop);
+      check_paimon_stop(stop);
       path file(f.file_path);
       require(file.parent_path() == path(m.path) / "bucket-0" && file.extension() == ".parquet" &&
                 f.file_path.find('\0') == f.file_path.npos &&
@@ -574,10 +596,9 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     require(!group.files.empty(), "Empty Paimon data split");
     out->splits.push_back(std::move(group));
   }
-  if (!out->splits.empty())
-    out->admission = paimon_append_plan::decision::missing_split_eligibility;
+  if (!out->splits.empty()) out->admission = out->splits.front().admission;
   out->owner = std::move(owner);
-  check_stop(stop);
+  check_paimon_stop(stop);
   return out;
 }
 }  // namespace sirius::op::scan
