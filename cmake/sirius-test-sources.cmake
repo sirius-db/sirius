@@ -493,6 +493,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_scan_materialization.cpp
     test/cpp/scan/test_row_lineage.cpp
     test/cpp/scan/test_shared_materializer.cpp
+    test/cpp/scan/test_paimon_deletion_visibility.cpp
     test/cpp/scan/test_field_mapper.cpp
     test/cpp/scan/test_arrow_import_resources.cpp
     test/cpp/scan/test_arrow_input_profile.cpp
@@ -536,6 +537,16 @@ set(TEST_SOURCES
     test/cpp/integration/test_s3_sql_surface.cpp
     test/cpp/integration/test_s3_tpch.cpp)
 # cmake-format: on
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND SIRIUS_ENABLE_PAIMON_SDK
+   AND SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+  list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_sdk_deletions.cpp)
+  set_property(
+    SOURCE test/cpp/scan/test_paimon_sdk_deletions.cpp
+    APPEND
+    PROPERTY INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
+endif()
 
 # Orphaned test files (present in the tree but missing from TEST_SOURCES) are
 # caught by the check-orphan-tests pre-commit hook
