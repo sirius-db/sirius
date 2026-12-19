@@ -6,6 +6,7 @@
 #include "decode/decode_session.hpp"
 #include "nvcomp_batched_codec.hpp"
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -58,7 +59,7 @@ std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_byt
   void const* src,
   std::size_t n_bytes,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   cudaStream_t const s = stream.get();
   if (n_bytes == 0) {

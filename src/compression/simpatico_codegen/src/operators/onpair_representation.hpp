@@ -28,6 +28,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
@@ -157,7 +158,7 @@ struct onpair_compressed_representation : standalone_compressed_representation {
     cudf::size_type n_rows,
     onpair_encoder_config const& cfg,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr,
+    ::cuda::mr::device_resource_ref mr,
     cudf::column_view string_offsets = {});
 
  private:
@@ -175,7 +176,7 @@ struct onpair_compressor : compressor {
 
   std::unique_ptr<compressed_representation> compress(cudf::column_view col,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override
+                                                      ::cuda::mr::device_resource_ref mr) override
   {
     if (!cudf::is_fixed_width(col.type())) {
       throw std::invalid_argument("onpair: compress expects a fixed-width column");

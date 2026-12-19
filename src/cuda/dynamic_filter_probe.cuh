@@ -51,9 +51,8 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // cccl
@@ -327,7 +326,7 @@ template <class KeyT, class Lookup>
   cudf::column_view const& probe,
   std::uint32_t const* prior_mask_words,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   Lookup lookup,
   bool const* prior_keep = nullptr,
   bool preserve_nulls    = false)
@@ -371,7 +370,7 @@ struct convert_to_rep {
 /// is what the filter exists to summarize), so one hashed copy of it is the intended cost. The
 /// column frees stream-ordered on @p stream once it goes out of scope.
 [[nodiscard]] inline std::unique_ptr<cudf::column> materialize_string_fingerprints(
-  cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view const& keys, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   return cudf::hashing::xxhash_64(cudf::table_view{{keys}}, string_fingerprint_seed, stream, mr);
 }
@@ -389,7 +388,7 @@ template <class KeyT, class Fn>
 bool with_build_key_iterator(membership_key_domain const& domain,
                              cudf::column_view const& keys,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr,
+                             ::cuda::mr::device_resource_ref mr,
                              Fn&& fn)
 {
   if (domain.family == membership_key_family::string_hash) {

@@ -46,7 +46,8 @@ class scoped_host_allocation_fault {
    */
   [[nodiscard]] static bool available() noexcept
   {
-    return api().arm != nullptr && api().disarm != nullptr && api().fired != nullptr;
+    return api().arm != nullptr && api().disarm != nullptr && api().fired != nullptr &&
+           api().largest != nullptr;
   }
 
   /**
@@ -59,11 +60,17 @@ class scoped_host_allocation_fault {
    */
   [[nodiscard]] bool fired() const noexcept { return api().fired(); }
 
+  /**
+   * @brief Largest matching allocation in bytes observed since arming.
+   */
+  [[nodiscard]] std::size_t largest() const noexcept { return api().largest(); }
+
  private:
   struct entry_points {
     void (*arm)(int, std::size_t) noexcept;
     std::size_t (*disarm)() noexcept;
     bool (*fired)() noexcept;
+    std::size_t (*largest)() noexcept;
   };
 
   static entry_points const& api() noexcept
@@ -73,7 +80,9 @@ class scoped_host_allocation_fault {
                                      reinterpret_cast<decltype(entry_points::disarm)>(
                                        dlsym(RTLD_DEFAULT, "sirius_test_host_fault_disarm")),
                                      reinterpret_cast<decltype(entry_points::fired)>(
-                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_fired"))};
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_fired")),
+                                     reinterpret_cast<decltype(entry_points::largest)>(
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_largest"))};
     return loaded;
   }
 };

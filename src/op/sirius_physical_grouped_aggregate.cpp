@@ -34,14 +34,8 @@ sirius_physical_grouped_aggregate::sirius_physical_grouped_aggregate(
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> groups_p,
   std::size_t estimated_cardinality)
-  : sirius_physical_grouped_aggregate(std::move(types),
-                                      std::move(expressions),
-                                      std::move(groups_p),
-                                      {},
-                                      {},
-                                      estimated_cardinality,
-                                      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-                                      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES)
+  : sirius_physical_grouped_aggregate(
+      std::move(types), std::move(expressions), std::move(groups_p), {}, {}, estimated_cardinality)
 {
 }
 
@@ -60,8 +54,6 @@ sirius_physical_grouped_aggregate::sirius_physical_grouped_aggregate(
   duckdb::vector<duckdb::GroupingSet> grouping_sets_p,
   duckdb::vector<duckdb::unsafe_vector<duckdb::ProjectionIndex>> grouping_functions_p,
   std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*group_validity*/,
-  duckdb::TupleDataValidityType /*distinct_validity*/,
   std::vector<std::optional<std::uint64_t>> aggregate_input_max_abs)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::HASH_GROUP_BY, std::move(types), estimated_cardinality),

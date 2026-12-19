@@ -25,8 +25,7 @@
 
 #include <cudf/column/column.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <duckdb/common/enums/compression_type.hpp>
@@ -71,7 +70,7 @@ struct gpu_string_column_decode_input {
 /// bound is unknown or pathological; null-count read-back when a mask is present.
 std::unique_ptr<cudf::column> gpu_decode_strings_column(gpu_string_column_decode_input const& col,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr);
+                                                        ::cuda::mr::device_resource_ref mr);
 
 /// Decode a varchar column to a DICTIONARY32 column (INT32 codes over distinct, sorted keys)
 /// without gathering strings: every segment's dictionary entries are stacked and deduplicated once,
@@ -83,6 +82,6 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
   gpu_string_column_decode_input const& col,
   std::size_t max_keys_bytes,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::cuda::scan

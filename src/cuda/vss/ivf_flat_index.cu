@@ -46,13 +46,13 @@ namespace {
 
 /// RAII: route allocations on the current device through @p mr for the guard's
 /// lifetime, restoring the previous resource on exit. The evicted resource is
-/// captured by value (an owning any_resource) per the rmm 26.06 behavior
+/// captured by value (an owning cuda::mr::any_device_resource) per the rmm 26.06 behavior
 /// documented in sirius_memory_reservation_manager, capturing a non-owning ref
 /// would dangle once the per-device map entry is moved out.
 struct scoped_current_device_resource {
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> prev;
+  ::cuda::mr::any_device_resource prev;
 
-  explicit scoped_current_device_resource(rmm::device_async_resource_ref mr)
+  explicit scoped_current_device_resource(::cuda::mr::device_resource_ref mr)
     : prev(cudf::set_current_device_resource(mr))
   {
   }
@@ -70,7 +70,7 @@ std::unique_ptr<any_cuvs_index> build_ivf_flat_index_from_batches(
   std::int64_t dim,
   std::uint32_t n_lists,
   cuvs::distance::DistanceType metric,
-  rmm::device_async_resource_ref index_mr,
+  ::cuda::mr::device_resource_ref index_mr,
   ::cuda::stream_ref stream)
 {
   if (batches.empty()) {
@@ -163,7 +163,7 @@ ann_result search_ivf_flat_index(any_cuvs_index const& index,
                                  std::int64_t k,
                                  std::uint32_t n_probes,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   auto const* holder = dynamic_cast<cuvs_index_holder<ivf_flat_index_t> const*>(&index);
   if (holder == nullptr) {

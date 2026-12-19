@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -102,7 +103,7 @@ struct index_keys {
  *
  * All pops are O(log P) in the number of active priority levels (P, roughly the
  * number of in-flight pipelines) plus O(1) list work — never O(log N) in the task
- * count.
+ * count. Matching an unbound task can additionally inspect each ready device once.
  *
  * The queue is thread-safe: every operation takes an internal mutex, so any mix of
  * producers and consumers may call it concurrently. pop() / pop_back() block until
@@ -303,6 +304,51 @@ class multi_index_priority_queue {
   {
     std::lock_guard<std::mutex> lock(_mutex);
     return pop_from_device(idx.id, /*front=*/true);
+  }
+
+  /// Removes and returns the first task preferring `dev` or no device at all, ordered by
+  /// priority across both buckets (the preferred one wins ties), or nullopt. Non-blocking.
+  [[nodiscard]] std::optional<task_ptr> try_pop_for_device(device_key dev)
+  {
+    auto match = try_pop_for_ready_devices({&dev, 1});
+    if (!match.task) { return std::nullopt; }
+    return std::move(match.task);
+  }
+
+  struct device_match {
+    std::size_t ready_index;
+    task_ptr task;
+  };
+
+  /// Match ready[current]. If unbound work outranks a pinned task, send it to a ready
+  /// GPU with no pinned work when possible. Consider even GPUs skipped earlier in the
+  /// pass since tasks can arrive between matches. Decide and pop under the same lock.
+  [[nodiscard]] device_match try_pop_for_ready_devices(std::span<const device_key> ready,
+                                                       std::size_t current = 0)
+  {
+    if (current >= ready.size()) { return {current, nullptr}; }
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto const front = [this](device_key key) -> node* {
+      auto const it = _by_device.find(key);
+      if (it == _by_device.end() || it->second.empty()) { return nullptr; }
+      return it->second.begin()->second.front();
+    };
+    auto const preferred = front(ready[current]);
+    auto const any       = front(no_preferred_device);
+    if (preferred && (!any || preferred->keys.priority <= any->keys.priority)) {
+      return {current, extract_node(preferred)};
+    }
+    if (!any) { return {current, nullptr}; }
+    auto target = current;
+    if (preferred) {
+      for (std::size_t i = 0; i < ready.size(); ++i) {
+        if (i != current && !front(ready[i])) {
+          target = i;
+          break;
+        }
+      }
+    }
+    return {target, extract_node(any)};
   }
 
   /// Removes and returns the last (highest-priority, then most-recent) task with

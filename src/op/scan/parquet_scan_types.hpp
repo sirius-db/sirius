@@ -168,6 +168,19 @@ class parquet_ingestible_table_info : public ingestible_table_info {
            });
   }
 
+  /// True when the scan reads every row group of file @p index: the file is read whole, or one
+  /// of its ranges starts at 0 and spans the size the split was cut from.
+  [[nodiscard]] bool covers_whole_file(std::size_t index) const
+  {
+    if (reads_whole_file(index)) { return true; }
+    if (index >= resolved_file_bytes.size()) { return false; }
+    return std::any_of(resolved_file_ranges[index].begin(),
+                       resolved_file_ranges[index].end(),
+                       [&](auto const& range) {
+                         return range.first == 0 && range.second >= resolved_file_bytes[index];
+                       });
+  }
+
   /// True when any file is read through byte ranges rather than whole.
   [[nodiscard]] bool has_byte_ranges() const
   {

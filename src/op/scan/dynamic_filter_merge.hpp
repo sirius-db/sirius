@@ -20,6 +20,7 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
@@ -371,7 +372,7 @@ class dynamic_filter_consumer {
   [[nodiscard]] application_result apply(application_program&& program,
                                          cucascade::read_only_data_batch source,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr) const;
+                                         ::cuda::mr::device_resource_ref mr) const;
 
   /**
    * @brief Applies a cached program while retaining its source lease through submitted reads.
@@ -383,7 +384,7 @@ class dynamic_filter_consumer {
     application_program&& program,
     owning_table_view source,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr,
+    ::cuda::mr::device_resource_ref mr,
     bool like_swar_fastpath                                                  = false,
     std::shared_ptr<const sirius::expression_query_caches> expression_caches = nullptr,
     expression_query_policy policy                                           = {}) const;
@@ -424,7 +425,7 @@ class dynamic_filter_consumer {
                                        std::unique_ptr<detail::application_result_state> state,
                                        std::optional<cudf::table_view> input_view,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr,
+                                       ::cuda::mr::device_resource_ref mr,
                                        Faults& faults) const;
 
   std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _channel;
@@ -507,14 +508,14 @@ struct consumer_test_access {
                                   application_program&& program,
                                   cucascade::read_only_data_batch source,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr,
+                                  ::cuda::mr::device_resource_ref mr,
                                   execution_fault fault = execution_fault::NONE,
                                   std::optional<application_result>* retained = nullptr);
   static application_result apply(dynamic_filter_consumer const& consumer,
                                   application_program&& program,
                                   std::shared_ptr<cudf::table const> source,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr,
+                                  ::cuda::mr::device_resource_ref mr,
                                   execution_fault fault = execution_fault::NONE,
                                   std::optional<application_result>* retained = nullptr,
                                   std::optional<cudf::table_view> input_view  = std::nullopt);
@@ -525,7 +526,7 @@ struct consumer_test_access {
                                 std::unique_ptr<application_result_state> state,
                                 std::optional<cudf::table_view> input_view,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr,
+                                ::cuda::mr::device_resource_ref mr,
                                 execution_fault fault,
                                 std::optional<application_result>* retained);
 };

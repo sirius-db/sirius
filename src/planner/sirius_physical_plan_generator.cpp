@@ -93,6 +93,7 @@
 #include "op/sirius_physical_union.hpp"
 #include "op/sirius_physical_window.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
+#include "planner/build_side_choice.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
@@ -1486,6 +1487,7 @@ plan_lineage collect_semantic_lineage(op::sirius_physical_operator& node,
     if (node.type == type::HASH_JOIN) {
       auto& physical = node.Cast<op::sirius_physical_hash_join>();
       join(physical, physical.lhs_output_columns.col_idxs, physical.rhs_output_columns.col_idxs);
+      if (physical.build_counts()) { result.columns.emplace_back(); }
     } else {
       auto& physical = node.Cast<op::sirius_physical_nested_loop_join>();
       auto left = physical.left_output_col_idxs, right = physical.right_output_col_idxs;
@@ -1912,6 +1914,12 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
     }
   }
   auto const& hash_join = join.Cast<sirius::op::sirius_physical_hash_join>();
+  // A join that preserves a side it can record matches for (LEFT, ANTI, RIGHT, FULL OUTER, and a
+  // RIGHT ANTI that keeps no build) pairs each probe batch with each build batch of its partition
+  // and decides the unmatched rows itself, so both sides may stay in batches. A join that keeps
+  // its hash table asks for the whole build again when it picks that mode. A join that counts its
+  // build matches emits one row per build key and batch, so a key's build rows must share a batch.
+  if (hash_join.can_record_matches()) { return is_build && hash_join.build_counts().has_value(); }
   switch (hash_join.join_type) {
     case duckdb::JoinType::LEFT:
     case duckdb::JoinType::SINGLE:
@@ -2047,13 +2055,13 @@ void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op, bool probe
   if (join_op.children.size() != 2) { throw std::logic_error("partitioned join needs two inputs"); }
   auto& build_concat = join_op.children[1]->Cast<sirius::op::sirius_physical_concat>();
   auto& build        = build_concat.children[0]->Cast<sirius::op::sirius_physical_partition>();
-  auto& probe = join_op.children[0]->children[0]->Cast<sirius::op::sirius_physical_partition>();
+  auto& probe_concat = join_op.children[0]->Cast<sirius::op::sirius_physical_concat>();
+  auto& probe        = probe_concat.children[0]->Cast<sirius::op::sirius_physical_partition>();
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    sirius::op::bind_partition_inputs(join_op.Cast<sirius::op::sirius_physical_hash_join>(),
-                                      build,
-                                      probe,
-                                      &build_concat,
-                                      probe_drives);
+    auto& join              = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    auto* kept_probe_concat = join.kept_build_streaming() ? &probe_concat : nullptr;
+    sirius::op::bind_partition_inputs(
+      join, build, probe, &build_concat, probe_drives, &probe_concat, kept_probe_concat);
   } else {
     sirius::op::bind_partition_inputs(
       join_op.Cast<sirius::op::sirius_physical_nested_loop_join>(), build, probe);
@@ -2075,8 +2083,23 @@ void wrap_join(sirius::op::sirius_physical_operator& join_op,
     join_op, /*child_idx=*/1, /*is_build=*/true, op_params, compressed_materialization_observer);
   bool probe_drives = false;
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    auto const& hash_join = join_op.Cast<sirius::op::sirius_physical_hash_join>();
-    probe_drives          = hash_join.is_right_family() && !hash_join.kept_build_streaming();
+    auto& hash_join = join_op.Cast<sirius::op::sirius_physical_hash_join>();
+    // A streamed join that pads unmatched build rows may make its NULL probe columns from the
+    // probe's types, before any probe batch arrives, and those types do not hold a LIST or
+    // STRUCT column's children. A join that counts its build matches makes no probe columns.
+    bool const nested_probe =
+      std::ranges::any_of(hash_join.children[0]->types, [](sirius::logical_type const& type) {
+        return type.id() == sirius::type_id::LIST || type.id() == sirius::type_id::STRUCT;
+      });
+    bool const right_stream =
+      op_params.stream_right_joins && hash_join.join_type == duckdb::JoinType::RIGHT &&
+      !hash_join.is_mixed_join() && (hash_join.build_counts().has_value() || !nested_probe);
+    hash_join.set_right_may_stream(right_stream);
+    if (hash_join.build_counts() && !right_stream) {
+      throw std::logic_error("a hash join counting its build matches must stream its probe");
+    }
+    probe_drives =
+      hash_join.is_right_family() && !hash_join.kept_build_streaming() && !right_stream;
   }
   bind_wrapped_join(join_op, probe_drives);
 }
@@ -2600,7 +2623,8 @@ void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
 }
 
 void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan)
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan,
+  std::span<std::uint64_t const> swapped_joins)
 {
   // Sink wraps use resolved sizing params, or hardware defaults without a context.
   // The context also observes compressed-materialization counters for PARTITION wraps.
@@ -2694,8 +2718,10 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
     if (describe_into) {
       // sirius_worker_describe: the decisions only. No query is numbered, and the plan is left
       // without its exchanges, for the caller to drop.
-      *describe_into = describe_plan(
-        plan, op_params.exchange_peers.size(), op_params.distributed_sort_sample_bytes());
+      *describe_into       = describe_plan(plan,
+                                     op_params.exchange_peers.size(),
+                                     op_params.distributed_sort_sample_bytes(),
+                                     swapped_joins);
       describe_into->scans = std::move(lists.state->made);
       return;
     }
@@ -2708,7 +2734,12 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->get_query_lifecycle_registry(),
       op_params.distributed_sort_sample_bytes(),
       lists.state.get(),
-      given ? &*given : nullptr);
+      given ? &*given : nullptr,
+      [&scans = sirius_ctx->get_scan_manager()](
+        std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned) {
+        return scans.parquet_footer(path, planned);
+      },
+      swapped_joins);
   }
 }
 
@@ -2750,6 +2781,19 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // keys are published into the subquery.
   sirius::planner::convert_mark_joins(context, op);
 
+  std::vector<std::uint64_t> swapped_joins;
+  {
+    auto const sirius_ctx = context.registered_state
+                              ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                              : nullptr;
+    if (sirius_ctx) {
+      // With the GPU memory unknown, nothing is swapped.
+      if (auto const budget = sirius_ctx->get_config().smallest_gpu_downgrade_threshold();
+          budget > 0) {
+        swapped_joins = sirius::planner::swap_unfiltered_builds(context, *op, budget);
+      }
+    }
+  }
   {
     auto timer = profiler.StartTimer<duckdb::MetricPhysicalPlannerResolveTypes>();
     op->ResolveOperatorTypes();
@@ -2841,7 +2885,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // pure topology pass over `build_pipelines` virtuals; `set_parent_ops` then derives every
   // `_parent_op` from the final tree for the tree-parent-lookup wiring.
   try {
-    insert_gpu_pipeline_operators(plan);
+    insert_gpu_pipeline_operators(plan, swapped_joins);
   } catch (duckdb::NotImplementedException const&) {
     preserve_first_pre_decline();
     throw;
@@ -2937,10 +2981,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_discard_copy(
   aggregates.push_back(std::make_unique<sirius::ast::node>(
     sirius::ast::aggregate{sirius::aggregate_id::sum, std::move(count), hugeint, false, {}}));
   auto sum = duckdb::make_uniq<sirius::op::sirius_physical_ungrouped_aggregate>(
-    duckdb::vector<sirius::logical_type>{hugeint},
-    std::move(aggregates),
-    1,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+    duckdb::vector<sirius::logical_type>{hugeint}, std::move(aggregates), 1);
   sum->children.push_back(std::move(sink));
 
   // COPY returns a BIGINT, and 0 for a query without rows, where the SUM is NULL.

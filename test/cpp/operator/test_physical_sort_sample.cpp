@@ -26,6 +26,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 #include <thrust/system/cuda/error.h>
 #include <thrust/system_error.h>
@@ -1207,10 +1208,9 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
 
   // Restore the process-wide resource even if a REQUIRE fails.
   struct resource_guard {
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous;
+    ::cuda::mr::any_device_resource previous;
     ~resource_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
-  } guard{cudf::set_current_device_resource(
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource})};
+  } guard{cudf::set_current_device_resource(::cuda::mr::any_device_resource{resource})};
 
   if (!task_would_retry) {
     // Any other error still propagates.

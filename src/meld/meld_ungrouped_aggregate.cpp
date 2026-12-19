@@ -34,7 +34,6 @@ meld_ungrouped_aggregate::meld_ungrouped_aggregate(
   : op::sirius_physical_ungrouped_aggregate(std::move(aggregate.types),
                                             std::move(aggregate.aggregates),
                                             aggregate.estimated_cardinality,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
                                             std::move(aggregate.aggregate_input_max_abs)),
     _unit(std::move(unit))
 {

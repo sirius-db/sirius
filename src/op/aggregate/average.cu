@@ -27,6 +27,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
@@ -196,7 +197,7 @@ struct list_average {
 std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
                                                 cudf::column_view const& count,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                ::cuda::mr::device_resource_ref mr)
 {
   auto const f64 = cudf::data_type{cudf::type_id::FLOAT64};
   if (!cudf::is_fixed_point(sum.type())) {
@@ -243,7 +244,7 @@ std::unique_ptr<cudf::column> list_average_as_double(cudf::column_view const& su
                                                      cudf::column_view const& count,
                                                      bool use_double,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   auto [mask, null_count] = cudf::bitmask_and(cudf::table_view{{sum, count}}, stream, mr);
   auto result             = cudf::make_numeric_column(

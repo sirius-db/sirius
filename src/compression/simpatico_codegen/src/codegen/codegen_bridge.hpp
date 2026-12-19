@@ -10,6 +10,7 @@
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -46,7 +47,7 @@ bool encode_fused_subtree(PlanTree const& tree,
                           NodeId start_node,
                           cudf::column_view input_col,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr,
+                          ::cuda::mr::device_resource_ref mr,
                           fused_leaf_builder& builder,
                           std::string* error_out,
                           CodegenHead* head_out = nullptr);
@@ -56,7 +57,7 @@ bool encode_fused_subtree(PlanTree const& tree,
 bool launch_encode_fused_tree(CodegenHead const& head,
                               cudf::column_view const& input_col,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref const& mr,
+                              ::cuda::mr::device_resource_ref const& mr,
                               fused_leaf_builder& builder,
                               std::string* error_out);
 

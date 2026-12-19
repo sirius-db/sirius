@@ -3,7 +3,7 @@
 
 #include "utils/tracking_local_ioctx.hpp"
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <cucascade/exec/semi_future.hpp>
 
@@ -193,7 +193,7 @@ class held_bulk_io : public tracking_local_ioctx {
 
 class bulk_target_resource {
  public:
-  bulk_target_resource(rmm::device_async_resource_ref upstream, held_bulk_io& io)
+  bulk_target_resource(::cuda::mr::device_resource_ref upstream, held_bulk_io& io)
     : upstream_(upstream), io_(&io)
   {
   }
@@ -224,7 +224,7 @@ class bulk_target_resource {
   friend void get_property(bulk_target_resource const&, ::cuda::mr::device_accessible) noexcept {}
 
  private:
-  rmm::device_async_resource_ref upstream_;
+  ::cuda::mr::device_resource_ref upstream_;
   held_bulk_io* io_;
 };
 

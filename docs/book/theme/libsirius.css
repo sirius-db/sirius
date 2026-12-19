@@ -1,0 +1,81 @@
+/* Tabs for paired C++/Rust examples (see lang-tabs.js). */
+.lang-tabs {
+  margin: 1em 0;
+}
+
+.lang-tabs pre {
+  margin-top: 0;
+}
+
+.lang-tabs-bar {
+  display: flex;
+  gap: 0.25em;
+}
+
+.lang-tabs-button {
+  border: 1px solid var(--quote-border);
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.85em;
+  padding: 0.2em 0.9em;
+}
+
+.lang-tabs-button[aria-selected="true"] {
+  background: var(--quote-bg);
+  font-weight: 600;
+}
+
+/* Mermaid diagrams; centered, with source shown as preformatted text if loading fails. */
+.mermaid {
+  margin: 1em 0;
+  text-align: center;
+}
+
+.mermaid.mermaid-source {
+  font-family: var(--mono-font);
+  text-align: left;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+/* Plan trees are wide; avoid wrapping them. */
+code.language-text {
+  white-space: pre;
+}
+
+/* Select the artwork; masks preserve its details in the theme's text colour. */
+:root {
+  --sirius-icon: url("../images/sirius-icon.svg");
+  --sirius-wordmark: url("../images/sirius-wordmark.svg");
+}
+
+:root:is(.light, .rust) {
+  --sirius-icon: url("../images/sirius-icon-light.svg");
+  --sirius-wordmark: url("../images/sirius-wordmark-light.svg");
+}
+
+.menu-title::before {
+  content: "";
+  display: inline-block;
+  width: 1.3em;
+  height: 1.1em;
+  margin-right: 0.4em;
+  vertical-align: -0.15em;
+  background-color: currentColor;
+  -webkit-mask: var(--sirius-icon) center / contain no-repeat;
+  mask: var(--sirius-icon) center / contain no-repeat;
+}
+
+.sirius-logo {
+  width: 240px;
+  max-width: 100%;
+  aspect-ratio: 615 / 206;
+  margin: 0 0 1.5em;
+  background-color: currentColor;
+  -webkit-mask: var(--sirius-wordmark) left center / contain no-repeat;
+  mask: var(--sirius-wordmark) left center / contain no-repeat;
+}

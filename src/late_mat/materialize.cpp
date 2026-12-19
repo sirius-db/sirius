@@ -36,6 +36,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <api/simpatico_codegen.hpp>
@@ -66,7 +67,7 @@ std::atomic<std::uint64_t> g_remote_batches_materialized{0};
 std::unique_ptr<cudf::column> gather_one(cudf::column_view const& source,
                                          cudf::column_view const& map,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   // DONT_CHECK: ids are pin-order positions the caller is responsible for, the
   // same contract cudf::gather itself takes. Checking would cost a pass to
@@ -123,7 +124,7 @@ bool can_gather_raw(pinned_column_view const& column, int consumer_device)
 std::unique_ptr<cudf::column> materialize_raw(pinned_column_view const& column,
                                               prepared_selection const& selection,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   auto const& ids = selection.ids();
 
@@ -225,7 +226,7 @@ void attach_selected_validity(cudf::column& col,
                               batch_selection const& selection,
                               std::int64_t source_rows,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              ::cuda::mr::device_resource_ref mr)
 {
   if (validity.kind == simpatico::validity_kind::all_valid) { return; }
 
@@ -271,7 +272,7 @@ void attach_selected_validity(cudf::column& col,
 std::unique_ptr<cudf::column> materialize_compressed(batch_source const& source,
                                                      batch_selection const& selection,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   auto const& table = source.compressed->table();
   auto const idx    = source.column_index;
@@ -448,7 +449,7 @@ std::unique_ptr<Buffer> peer_copy(std::unique_ptr<Buffer> source,
                                   int source_device,
                                   int destination_device,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr,
+                                  ::cuda::mr::device_resource_ref mr,
                                   retired_buffers& retire,
                                   cucascade::memory::memory_space const& source_space,
                                   cucascade::cuda::cuda_event_view ready,
@@ -509,7 +510,7 @@ std::unique_ptr<cudf::column> transfer_column(std::unique_ptr<cudf::column> colu
                                               int source_device,
                                               int destination_device,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr,
+                                              ::cuda::mr::device_resource_ref mr,
                                               retired_buffers& retire,
                                               cucascade::memory::memory_space const& source_space,
                                               cucascade::cuda::cuda_event_view ready,
@@ -588,7 +589,7 @@ std::unique_ptr<cudf::column> materialize_remote_batch(batch_source const& sourc
                                                        batch_selection const& selection,
                                                        int consumer_device,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr,
+                                                       ::cuda::mr::device_resource_ref mr,
                                                        transfer_context transfers)
 {
   if (source.is_compressed()) {
@@ -672,7 +673,7 @@ std::unique_ptr<cudf::column> materialize_batch(batch_source const& source,
                                                 batch_selection const& selection,
                                                 int consumer_device,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 transfer_context transfers)
 {
   if (is_remote(source, consumer_device)) {
@@ -693,7 +694,7 @@ std::unique_ptr<cudf::column> materialize_batch(batch_source const& source,
 std::unique_ptr<cudf::column> materialize(pinned_column_view const& column,
                                           prepared_selection const& selection,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
+                                          ::cuda::mr::device_resource_ref mr,
                                           transfer_context transfers)
 {
   nvtx_scoped_range nvtx_range{"sirius::late_mat::materialize"};

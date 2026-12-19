@@ -43,3 +43,10 @@ TEMPLATE_TEST_CASE("Sirius message-bearing exceptions share a catchable base",
     throw TestType("error {}", 42), sirius::exception, Catch::Matchers::Message("error 42"));
   CHECK_THROWS_AS(throw TestType("error"), std::runtime_error);
 }
+
+TEST_CASE("Query interruption has a Sirius exception type", "[exception][interrupt]")
+{
+  CHECK_THROWS_MATCHES(throw sirius::query_interrupted{},
+                       sirius::exception,
+                       Catch::Matchers::Message("Query interrupted"));
+}
