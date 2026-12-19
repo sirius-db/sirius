@@ -286,7 +286,11 @@ struct scan_manager_config {
   bool reserve_rest_reactor_cpus{true};
 
   /// Allow DuckDB byte caching through sirius_httpfs; a startup policy captured per handle.
-  bool httpfs_external_file_cache{false};
+  /// On by default, so a query that runs again in the same process reuses the Parquet footer
+  /// bytes it read instead of fetching them from S3 again. Set it to false for many small
+  /// objects: with caching, DuckDB fetches each object of up to its 2 MiB remote cache block
+  /// whole after the footer probe.
+  bool httpfs_external_file_cache{true};
 
   /// Engine-owned process CPU boundary, sampled from the main-thread affinity and cgroup
   /// allowance at configuration resolution. Used by metadata and lazy I/O/control startup.
