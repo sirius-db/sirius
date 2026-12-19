@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import sqltypes as st
-from .sqlast import Alias, Query, Select, SetOp
+from .sqlast import Alias, Query, has_computed_float_output
 
 
 @dataclass
@@ -243,18 +243,10 @@ def compare_results(
 def is_total_order(query: Query) -> bool:
     """True when ORDER BY names every output column, so row order is deterministic
     up to duplicate rows (which are indistinguishable)."""
-    if isinstance(query, Select):
-        order = query.order_by
-        names = set(query.output_names())
-    elif isinstance(query, SetOp):
-        order = query.order_by
-        names = set(query.output_names())
-    else:
+    if not query.order_by:
         return False
-    if not order:
-        return False
-    ordered = {o.expr.name for o in order if isinstance(o.expr, Alias)}
-    return ordered >= names
+    ordered = {o.expr.name for o in query.order_by if isinstance(o.expr, Alias)}
+    return ordered >= set(query.output_names()) and not has_computed_float_output(query)
 
 
 def compare_mode(query: Query | None) -> str:

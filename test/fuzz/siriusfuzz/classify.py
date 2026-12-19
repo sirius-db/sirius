@@ -22,6 +22,7 @@ class Verdict(str, Enum):
     OK = "ok"  # GPU ran, results match CPU (and every variant matched)
     CPU_ERROR = "cpu_error"  # reference run failed: query skipped
     CPU_TIMEOUT = "cpu_timeout"
+    HARNESS_ERROR = "harness_error"
     AMBIGUOUS = "ambiguous"  # mismatch that flips under permuted row order
     MISMATCH = "mismatch"  # logic bug: GPU rows differ from CPU rows
     VARIANT_MISMATCH = (
@@ -98,9 +99,11 @@ _OOM_MARKERS = (
 )
 # Sirius operators raise plain runtime errors for operations they do not
 # implement ("Unsupported join type", "... not supported in GPU path yet"), and
-# DuckDB's own NotImplementedException prints as "Not implemented Error".
+# DuckDB's own NotImplementedException prints as "Not implemented Error". An evaluator that
+# defers an error case to the CPU says "falling back to DuckDB".
 _UNSUPPORTED_RE = re.compile(
-    r"\b(?:not (?:yet )?(?:supported|implemented)|unsupported|unimplemented)\b"
+    r"\b(?:not (?:yet )?(?:supported|implemented)|unsupported|unimplemented"
+    r"|falling back to duckdb)\b"
 )
 
 
