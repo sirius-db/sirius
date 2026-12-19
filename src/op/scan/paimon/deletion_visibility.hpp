@@ -22,8 +22,8 @@ struct file_deletions {
 };
 
 struct deletion_mask_bytes {
-  std::size_t host;
-  std::size_t device;
+  std::size_t host{};
+  std::size_t device{};
 };
 
 // One entry per file in lineage order. Host counts the full packed payload.
@@ -40,6 +40,8 @@ struct deletion_mask_bytes {
 // Pruning may leave gaps. Output carries no positions and must not be used for
 // further positional operations. An insufficient budget throws length_error
 // during execution and must not trigger fallback or replay.
+// Call directly when the scheduler already reserved an upper bound. Measurement
+// is optional. A plan borrows the current bitmap storage and cannot be reused.
 // Keep the stream and memory resource alive through the last use of the result.
 [[nodiscard]] owning_table_view apply_deletion_vectors(owning_table_view input,
                                                        row_lineage const& positions,

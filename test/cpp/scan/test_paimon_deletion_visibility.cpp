@@ -86,6 +86,12 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     positions = row_lineage{row_position_state::runs, positions.domain(), {{0, 2}}};
     CHECK_THROWS_AS(measure_deletion_masks(positions, 2, files), std::invalid_argument);
   }
+  SECTION("an empty batch still needs a nonempty file domain")
+  {
+    CHECK_THROWS_AS(measure_deletion_masks(original({}, {}), 0, {}), std::invalid_argument);
+    files = {{{"empty", 0}, no_deletions{}}};
+    CHECK_THROWS_AS(measure_deletion_masks(original(files, {}), 0, files), std::invalid_argument);
+  }
   SECTION("all row groups pruned")
   {
     positions  = original(files, {});
@@ -129,6 +135,14 @@ TEST_CASE("Paimon charges only selected deletion bytes across disjoint batches",
   auto charge    = measure_deletion_masks(positions, 17, files);
   CHECK(charge.host == 4);
   CHECK(charge.device == 0);
+  // Both boundary bytes have bits outside [3, 21). Only row 10 is deleted.
+  files     = {{{"a", 24}, bitmap{0x07, 0x04, 0xe0}}};
+  positions = original(files, {{0, 3, 18}});
+  charge    = measure_deletion_masks(positions, 18, files);
+  CHECK(charge.host == 3);
+  CHECK(charge.device == 3 + 16 + 18);
+  std::get<bitmap>(files[0].mask)[1] = 0;
+  CHECK(measure_deletion_masks(positions, 18, files).device == 0);
   // Overlap is invalid even if the decoder presents a later range first.
   positions = original(files, {{0, 13, 3}, {0, 16, 0}, {0, 3, 11}});
   CHECK_THROWS_AS(measure_deletion_masks(positions, 14, files), std::invalid_argument);
@@ -192,6 +206,11 @@ TEST_CASE("Paimon keeps decoder order across batches and shared deletion bytes",
         values{19, 20, 22, 23, 25, 26});
   auto split = original(files, {{0, 5, 3}, {0, 9, 0}, {0, 24, 2}, {0, 0, 3}});
   CHECK(run(split, {5, 6, 7, 24, 25, 0, 1, 2}, 8 + 2 + 3 * 16) == values{5, 7, 25, 0, 2});
+  // Clear row 24 so that only the interior byte hits in [15, 25).
+  std::get<bitmap>(files[0].mask)[3] = 0;
+  auto middle                        = original(files, {{0, 15, 10}});
+  CHECK(run(middle, {15, 16, 17, 18, 19, 20, 21, 22, 23, 24}, 10 + 3 + 16) ==
+        values{15, 16, 17, 18, 19, 20, 22, 23, 24});
   auto gap = original(files, {{0, 2, 4}});
   CHECK(run(gap, {2, 3, 4, 5}, 0) == values{2, 3, 4, 5});
 }
