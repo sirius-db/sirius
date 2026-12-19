@@ -13,7 +13,13 @@ import tempfile
 import time
 import unittest
 
-from run_e2e import runtime_expectations, verify_build_revisions
+from run_e2e import (
+    SHARED_NATIVE_MODULES,
+    runtime_expectations,
+    shared_native_modules,
+    verify_runtime_identity,
+    verify_build_revisions,
+)
 
 
 RUNNER = Path(__file__).with_name("run_e2e.py")
@@ -491,6 +497,103 @@ class E2ERunnerTests(unittest.TestCase):
         ):
             runtime_expectations(pins, self.binary)
 
+    def test_shared_native_modules_are_pinned_mappings(self):
+        def pin(name):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            status = path.stat()
+            return {
+                "path": str(path),
+                "sha256": hashlib.sha256(b"").hexdigest(),
+                "device": status.st_dev,
+                "inode": status.st_ino,
+            }
+
+        def mapping(i, image):
+            device = image["device"]
+            return (
+                f"{i+1:x}000-{i+2:x}000 r-xp 00000000 {os.major(device):x}:{os.minor(device):x}"
+                f' {image["inode"]} {image["path"]}\n'
+            )
+
+        anchors = {"sdk": pin("libpaimon.so")}
+        pins = {
+            "sdk_local": pin("libpaimon_local_file_system.so"),
+            "sdk_avro": pin("libpaimon_avro_file_format.so"),
+            "sdk_parquet": pin("libpaimon_parquet_file_format.so"),
+        }
+        with self.assertRaisesRegex(ValueError, "Expected pinned SDK sibling module"):
+            shared_native_modules(anchors, {"sdk": "paimon_sdk"})
+        modules = shared_native_modules(anchors | pins, {"sdk": "paimon_sdk"})
+        rogue = pin("other/libpaimon_avro_file_format.so")
+
+        def verify(observed, required, **extra):
+            maps = "".join(
+                (
+                    mapping(i, image)
+                    for i, image in enumerate([*anchors.values(), *observed])
+                )
+            ).encode()
+            identity = {
+                "pid": 123,
+                "binary_sha256": "test-binary",
+                "maps_sha256": hashlib.sha256(maps).hexdigest(),
+                "images": anchors,
+                **extra,
+            }
+            return verify_runtime_identity(
+                json.dumps(identity),
+                maps,
+                "process_id=123\n",
+                anchors,
+                "test-binary",
+                123,
+                required,
+            )
+
+        self.assertEqual(verify(pins.values(), modules)["native_sdk_modules"], modules)
+        self.assertNotIn("native_sdk_modules", verify([], None))
+        for role, module in pins.items():
+            with self.subTest(role=role):
+                with self.assertRaisesRegex(ValueError, "Unexpected runtime mapping"):
+                    verify([module], None)
+                with self.assertRaisesRegex(ValueError, "Missing SDK module"):
+                    verify([v for k, v in pins.items() if k != role], modules)
+                with self.assertRaisesRegex(ValueError, "Unexpected runtime mapping"):
+                    verify(
+                        [
+                            {**v, "inode": v["inode"] + 1} if k == role else v
+                            for k, v in pins.items()
+                        ],
+                        modules,
+                    )
+        with self.assertRaisesRegex(ValueError, "Unexpected runtime mapping"):
+            verify(
+                [*pins.values(), {**rogue, "path": rogue["path"] + " (deleted)"}],
+                modules,
+            )
+        with self.assertRaisesRegex(ValueError, "Unexpected runtime mapping"):
+            verify(
+                [
+                    *pins.values(),
+                    {**rogue, "path": str(self.root / "libpaimon_unknown.so")},
+                ],
+                modules,
+            )
+        with self.assertRaisesRegex(ValueError, "launcher-owned native_sdk_modules"):
+            verify(pins.values(), None, native_sdk_modules=pins)
+        with self.assertRaisesRegex(ValueError, "Unexpected runtime mapping"):
+            verify([*pins.values(), rogue], modules)
+        replacement = pin("other/replacement.so")
+        path = Path(pins["sdk_avro"]["path"])
+        Path(replacement["path"]).replace(path)
+        pins["sdk_avro"] = {**replacement, "path": str(path)}
+        with self.assertRaisesRegex(
+            ValueError, "Native SDK module changed since preflight for sdk_avro"
+        ):
+            verify(pins.values(), modules)
+
     def test_qualification_records_frozen_inputs_and_case_logs(self):
         warehouse = RUNNER.parent / "warehouse"
         fixture_manifest = RUNNER.parent / "manifest.json"
@@ -603,16 +706,22 @@ class E2ERunnerTests(unittest.TestCase):
                 device=path.stat().st_dev,
                 inode=path.stat().st_ino,
             )
-        witness = (
-            "import hashlib, json\n"
-            f"images = {images!r}\n"
-            "for role in ('gpu', 'forced-cpu'):\n"
-            "    (root / role / 'result.txt').write_text(f'process_id={os.getpid()}\\n')\n"
-            '    maps = \'\'.join(f\'1000-2000 r-xp 00000000 {os.major(image["device"]):x}:{os.minor(image["device"]):x} {image["inode"]} {image["path"]}\\n\' for image in images.values()).encode()\n'
-            "    (root / role / 'runtime-maps.txt').write_bytes(maps)\n"
-            "    receipt = {'pid': os.getpid(), 'images': images, 'binary_sha256': hashlib.sha256(pathlib.Path(sys.argv[0]).read_bytes()).hexdigest(), 'maps_sha256': hashlib.sha256(maps).hexdigest()}\n"
-            "    (root / role / 'runtime-identity.json').write_text(json.dumps(receipt))\n"
-        )
+
+        def runtime_witness(plugins=(), arms=()):
+            return (
+                "import hashlib, json\n"
+                "assert os.environ['SIRIUS_PAIMON_RUNTIME_IDENTITY']=='1'\n"
+                f"images = {images!r}\n"
+                "for role in ('gpu', 'forced-cpu'):\n"
+                "    (root / role / 'result.txt').write_text(f'process_id={os.getpid()}\\n')\n"
+                f"    mapped = list(images.values()) + (list({plugins!r}) if role in {arms!r} else [])\n"
+                '    maps = \'\'.join(f\'{i+1:x}000-{i+2:x}000 r-xp 00000000 {os.major(image["device"]):x}:{os.minor(image["device"]):x} {image["inode"]} {image["path"]}\\n\' for i,image in enumerate(mapped)).encode()\n'
+                "    (root / role / 'runtime-maps.txt').write_bytes(maps)\n"
+                "    receipt = {'pid': os.getpid(), 'images': images, 'binary_sha256': hashlib.sha256(pathlib.Path(sys.argv[0]).read_bytes()).hexdigest(), 'maps_sha256': hashlib.sha256(maps).hexdigest()}\n"
+                "    (root / role / 'runtime-identity.json').write_text(json.dumps(receipt))\n"
+            )
+
+        witness = runtime_witness()
         for receipt, diagnostic in (
             ("", "runtime-identity.json"),
             (
@@ -628,11 +737,14 @@ class E2ERunnerTests(unittest.TestCase):
             ),
             (
                 witness.replace(
-                    "for image in images.values()",
-                    "for image in images.values() if image != images['provider']",
+                    "for i,image in enumerate(mapped)",
+                    "for i,image in enumerate(mapped) if image != images['provider']",
                 ),
                 "absent from measured mappings for provider",
             ),
+            (witness.replace("r-xp", "r-qp"), "Malformed mapping"),
+            (witness.replace("r-xp", "r--p"), "absent from measured mappings"),
+            (witness.replace("{i+1:x}000-", "1000-"), "Overlapping"),
             (witness, None),
         ):
             with self.subTest(runtime=diagnostic):
@@ -705,6 +817,48 @@ class E2ERunnerTests(unittest.TestCase):
         )
         self.assertEqual(report["ci_build"]["revisions"], revisions)
         self.assertEqual(report["loaded_module_identity"]["state"], "PASS")
+        # Keep the anchors fixed across both statements. Only the GPU loads plug-ins.
+        plugins = []
+        pins["runtime_images"]["sdk"] = "paimon_sdk"
+        core = paths["paimon_sdk"]
+        images["sdk"] = dict(
+            pins["artifacts"]["paimon_sdk"],
+            device=core.stat().st_dev,
+            inode=core.stat().st_ino,
+        )
+        for key, filename in SHARED_NATIVE_MODULES.items():
+            p = self.root / filename
+            p.write_text(key)
+            pins["runtime_images"][key] = key
+            pin = pins["artifacts"][key] = dict(
+                path=str(p), sha256=hashlib.sha256(p.read_bytes()).hexdigest()
+            )
+            plugins.append(dict(pin, device=p.stat().st_dev, inode=p.stat().st_ino))
+        pin_file.write_text(json.dumps(pins))
+        for arms, diagnostic in [
+            (("gpu",), None),
+            ((), "Missing SDK module"),
+            (("gpu", "forced-cpu"), "Unexpected runtime mapping"),
+        ]:
+            shutil.rmtree(artifacts)
+            artifacts.mkdir()
+            (self.attempt / "report.json").unlink()
+            script = runtime_witness(plugins, arms)
+            report = self.invoke(
+                ending=ending + script,
+                extra=(*extra, "--require-runtime-identity"),
+                env=env,
+                expected=int(bool(diagnostic)),
+            )
+            if diagnostic:
+                self.assertIn(diagnostic, report["error"])
+            else:
+                results = report["loaded_module_identity"]["statements"]
+                self.assertEqual(
+                    set(results["gpu"]["native_sdk_modules"]),
+                    set(SHARED_NATIVE_MODULES),
+                )
+                self.assertNotIn("native_sdk_modules", results["forced-cpu"])
         paths["paimon_provider"].write_text("wrong provider")
         (self.attempt / "report.json").unlink()
         report = self.invoke(extra=extra, env=env, expected=1, route=False)

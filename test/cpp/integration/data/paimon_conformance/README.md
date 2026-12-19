@@ -243,7 +243,7 @@ following variables to absolute, canonical paths before launching the pair:
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
   test/cpp/integration/data/paimon_conformance/run_e2e.py \
   --binary "$SIRIUS_UNITTEST" --sha256 "$SIRIUS_UNITTEST_SHA256" \
-  --discover \
+  --discover --require-runtime-identity \
   --input-receipt "$SIRIUS_PAIMON_INPUT_RECEIPT" \
   --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
 ```
@@ -285,19 +285,29 @@ uses `duckdb_host` and must reside in the launched test ELF. Use `paimon_sdk`
 for a shared SDK and use its backend's artifact key for an embedded SDK. A
 separate SDK module such as `sdk_avro` uses its own artifact key. Modules
 embedded with the SDK use its containing backend's key.
-The runtime observer is an additional prerequisite for module checks.
-The C++ cases record raw Linux `runtime-maps.txt` after reading each result.
-The observer must provide `runtime-identity.json` beside each `result.txt`. The JSON
-contains the measured `pid`, the `binary_sha256` from `/proc/self/exe`,
-`maps_sha256` and `images`
-with the same roles and actual mapped `path`, `sha256`, `device` and `inode`.
+
+For a shared SDK, pin `sdk_local`, `sdk_avro` and `sdk_parquet` in both
+`artifacts` and `runtime_images`. They refer to `libpaimon_local_file_system.so`,
+`libpaimon_avro_file_format.so` and `libpaimon_parquet_file_format.so`
+beside the SDK core. The launcher checks these files against executable
+mappings for the GPU and both history statements. The forced CPU statement
+requires the core without these plug-ins. Standalone signed CPU remains
+a separate control.
+
+With `--require-runtime-identity`, the C++ observer writes Linux
+`runtime-maps.txt` and `runtime-identity.json` beside each `result.txt`.
+It records the PID, the digest of `/proc/self/exe`, the maps digest and the
+path, digest, device and inode of the images containing the DuckDB, Sirius,
+provider initializer and SDK entry points. The launcher checks plug-in
+mappings separately and records them under `native_sdk_modules`.
 The launcher independently records the direct child PID from its private
 launch channel and requires both statement and observer to match it. For a local run use
 `--require-runtime-identity`. Preserve the actual install and signature
 receipts separately, and join the observed images to those approved inputs.
 
-Run the launcher again with `--group history --discover` on the same frozen
-test binary. This selects `[paimon_e2e_history]` and retains its own discovery
+Repeat the command with `--group history` on the same frozen test binary.
+Use a fresh evidence directory and a matching config and input receipt.
+This selects `[paimon_e2e_history]` and retains its own discovery
 XML, execution XML, exit status and both statement receipts. The case runs ordinary SQL with fallback off
 and compares explicit snapshot 1 with the default latest snapshot, using the
 independent three-row and four-row expectations. The successful latest query

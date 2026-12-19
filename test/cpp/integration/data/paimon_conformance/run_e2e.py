@@ -23,7 +23,7 @@ import time
 from io import BytesIO
 
 from catch_reports import read_discovery, verify_execution
-from direct_decode import check_run
+from direct_decode import check_run, unique_object
 
 from process_anchor import CHILD_STATUS, LAUNCH_FAILED
 from corpus_checks import validate_inventory
@@ -36,6 +36,13 @@ CASES = {
 SIGNED_CPU_SELECTOR = "[paimon_signed_cpu]"
 SIGNED_CPU_CASES = {"Signed Paimon CPU scan delegates the bound snapshot"}
 HISTORY_CASES = {"Paimon E2E binds a retained historical snapshot"}
+
+
+SHARED_NATIVE_MODULES = {
+    "sdk_local": "libpaimon_local_file_system.so",
+    "sdk_avro": "libpaimon_avro_file_format.so",
+    "sdk_parquet": "libpaimon_parquet_file_format.so",
+}
 
 
 class TerminationRequested(BaseException):
@@ -116,7 +123,7 @@ def signed_inputs(expected_sha):
 def verify_inputs(path):
     with regular_reader(path) as stream:
         raw = stream.read()
-    receipt = json.loads(raw)
+    receipt = json.loads(raw, object_pairs_hook=unique_object)
     if not isinstance(receipt, dict) or set(receipt) not in (
         {"revisions", "artifacts"},
         {"revisions", "artifacts", "runtime_images"},
@@ -244,8 +251,57 @@ def runtime_expectations(inputs, binary):
     return expected
 
 
-def verify_runtime_identity(raw, maps, result, expected, binary_sha, child_pid):
-    identity = json.loads(raw)
+def shared_native_modules(images, roles):
+    if roles["sdk"] != "paimon_sdk":
+        return {}
+    core_directory = Path(images["sdk"]["path"]).parent
+    modules = {}
+    for role, filename in SHARED_NATIVE_MODULES.items():
+        pin = images.get(role)
+        if pin is None or Path(pin["path"]) != core_directory / filename:
+            raise ValueError(f"Expected pinned SDK sibling module {role}: {filename}")
+        modules[role] = {**pin, **module_file_identity(Path(pin["path"]))}
+    return modules
+
+
+def module_file_identity(path):
+    info = path.stat()
+    return {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "mtime_ns": info.st_mtime_ns,
+        "ctime_ns": info.st_ctime_ns,
+    }
+
+
+def file_mappings(raw):
+    """Validate the Linux procfs frame before using either module witness."""
+    if not raw.endswith(b"\n") or b"\r" in raw or b"\0" in raw:
+        raise ValueError("Incomplete module maps")
+    previous = 0
+    for row in os.fsdecode(raw[:-1]).split("\n"):
+        match = re.fullmatch(
+            r"([0-9a-f]{1,16})-([0-9a-f]{1,16}) +([r-][w-][x-][ps]) +"
+            r"[0-9a-f]{1,16} +([0-9a-f]+):([0-9a-f]+) +([0-9]+)(?: +(.*))?",
+            row,
+        )
+        if not match:
+            raise ValueError("Malformed mapping")
+        lo, hi, perms, major, minor, inode, path = match.groups()
+        if not previous <= int(lo, 16) < int(hi, 16):
+            raise ValueError("Overlapping or invalid mapping")
+        previous = int(hi, 16)
+        # Linux also reports kernel labels such as anon_inode:[io_uring].
+        if path:
+            yield path, int(major, 16), int(minor, 16), int(inode), "x" in perms
+
+
+def verify_runtime_identity(
+    raw, maps, result, expected, binary_sha, child_pid, native_modules=None
+):
+    identity = json.loads(raw, object_pairs_hook=unique_object)
+    if "native_sdk_modules" in identity:
+        raise ValueError("Runtime observer supplied launcher-owned native_sdk_modules")
     pid = identity["pid"]
     measured = re.findall(r"^process_id=([1-9][0-9]*)$", result, re.MULTILINE)
     if type(pid) is not int or pid != child_pid or measured != [str(child_pid)]:
@@ -257,13 +313,12 @@ def verify_runtime_identity(raw, maps, result, expected, binary_sha, child_pid):
     images = identity["images"]
     if not isinstance(images, dict) or images.keys() != expected.keys():
         raise ValueError("Missing or unexpected runtime image roles")
-    mapped = set()
-    for line in os.fsdecode(maps).splitlines():
-        fields = line.split(maxsplit=5)
-        if len(fields) == 6 and "x" in fields[1] and fields[5].startswith("/"):
-            _, _, _, device, inode, path = fields
-            major, minor = (int(part, 16) for part in device.split(":"))
-            mapped.add((path, major, minor, int(inode)))
+    mapped = {
+        (path, major, minor, inode)
+        for path, major, minor, inode, x in file_mappings(maps)
+        if x
+    }
+    allowed = set()
     for role, pin in expected.items():
         image = images[role]
         path = Path(pin["path"])
@@ -276,13 +331,36 @@ def verify_runtime_identity(raw, maps, result, expected, binary_sha, child_pid):
             or (image["device"], image["inode"]) != (current.st_dev, current.st_ino)
         ):
             raise ValueError(f"Runtime image identity mismatch for {role}")
-        if (
+        entry = (
             str(path),
             os.major(current.st_dev),
             os.minor(current.st_dev),
             current.st_ino,
-        ) not in mapped:
+        )
+        allowed.add(entry)
+        if entry not in mapped:
             raise ValueError(f"Runtime image absent from measured mappings for {role}")
+    # The SDK loads plug-ins lazily. The forced CPU control must not map them.
+    for role, pin in (native_modules or {}).items():
+        path = Path(pin["path"])
+        metadata = module_file_identity(path)
+        if any(pin[key] != value for key, value in metadata.items()):
+            raise ValueError(f"Native SDK module changed since preflight for {role}")
+        allowed.add(
+            (str(path), os.major(pin["device"]), os.minor(pin["device"]), pin["inode"])
+        )
+    # Reject duplicate, stale, and unrequested provider, backend and SDK images.
+    for entry in mapped:
+        name = Path(entry[0].removesuffix(" (deleted)")).name
+        if entry not in allowed and (
+            name.startswith(("libpaimon", "libsirius.so"))
+            or name in {"paimon.duckdb_extension", "sirius.duckdb_extension"}
+        ):
+            raise ValueError(f"Unexpected runtime mapping: {entry[0]}")
+    if allowed - mapped:
+        raise ValueError(f"Missing SDK module mapping: {sorted(allowed-mapped)}")
+    if native_modules:
+        identity["native_sdk_modules"] = native_modules
     return identity
 
 
@@ -599,6 +677,7 @@ def main(argv=None):
                 )
         env = os.environ.copy()
         env.pop("SIRIUS_PAIMON_TRACE", None)
+        env.pop("SIRIUS_PAIMON_RUNTIME_IDENTITY", None)
         if not signed_cpu:
             if "SIRIUS_PAIMON_E2E_ARTIFACTS" not in os.environ:
                 evidence = directory / "cases"
@@ -621,6 +700,11 @@ def main(argv=None):
             raise ValueError("Test binary SHA256 mismatch")
         if require_identity:
             expected_images = runtime_expectations(report["inputs"], binary)
+            native_modules = shared_native_modules(
+                expected_images, report["inputs"]["runtime_images"]
+            )
+            for role in native_modules:
+                del expected_images[role]
         discovery = directory / "discovery"
         discovery.mkdir()
         xml = discovery / "tests.xml"
@@ -686,6 +770,8 @@ def main(argv=None):
             env["SIRIUS_PAIMON_TRACE"] = str(trace)
             report["direct_decode"] = "FAIL"
         report["argv"] = command
+        if require_identity:
+            env["SIRIUS_PAIMON_RUNTIME_IDENTITY"] = "1"
         interrupts.check()
         run_child(command, directory, args.timeout, report["process"], interrupts, env)
         interrupts.check()
@@ -726,6 +812,7 @@ def main(argv=None):
                         expected_images,
                         observed,
                         report["process"]["child_pid"],
+                        native_modules if name != "forced-cpu" else None,
                     )
                 )
             report["loaded_module_identity"]["state"] = "PASS"

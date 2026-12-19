@@ -1,10 +1,13 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
 #include "paimon_e2e_route.hpp"
+#include "paimon_runtime_observer.hpp"
 #include "paimon_signed_binding.hpp"
 
 #include <catch.hpp>
 #include <config_loading.hpp>
+#include <paimon/memory/memory_pool.h>
+#include <sirius/duckdb.hpp>
 #include <unistd.h>
 #include <utils/log_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
@@ -213,10 +216,20 @@ void qualify_append_snapshot(bool gpu,
             << result->ToString() << '\n';
     receipt.flush();
     auto const actual = read_append_rows(*result);
-    std::ofstream maps(directory / "runtime-maps.txt", std::ios::binary);
-    maps.exceptions(std::ios::failbit | std::ios::badbit);
-    maps << paimon_q::read_file("/proc/self/maps");
-    maps.close();
+    if (std::getenv("SIRIUS_PAIMON_RUNTIME_IDENTITY")) {
+      sirius::test::paimon_runtime::observe(
+        directory,
+        {{"host", reinterpret_cast<void const*>(&duckdb::DuckDB::SourceID)},
+         {"backend", reinterpret_cast<void const*>(&sirius::register_duckdb_extension)},
+         {"provider",
+          sirius::test::paimon_runtime::loaded_entry(extension, "paimon_duckdb_cpp_init")},
+         {"sdk", reinterpret_cast<void const*>(&::paimon::GetMemoryPool)}});
+    } else {
+      std::ofstream maps(directory / "runtime-maps.txt", std::ios::binary);
+      maps.exceptions(std::ios::failbit | std::ios::badbit);
+      maps << paimon_q::read_file("/proc/self/maps");
+      maps.close();
+    }
     for (auto const& [id, amount] : actual)
       receipt << "observed_row=" << id << "," << amount.value_or("NULL") << '\n';
     REQUIRE(actual == expected);
