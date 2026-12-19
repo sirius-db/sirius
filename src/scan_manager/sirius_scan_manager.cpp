@@ -4171,6 +4171,27 @@ sirius_scan_manager::find_pinned_entries_for_parquet_files(
   return matches;
 }
 
+std::vector<std::shared_ptr<const pinned_entry>>
+sirius_scan_manager::find_pinned_entries_within_parquet_files(
+  std::span<std::string const> resolved_file_paths) const
+{
+  // Stored entries hold canonical paths (cache_entry_info::from).
+  std::vector<std::string> files{resolved_file_paths.begin(), resolved_file_paths.end()};
+  op::scan::canonicalize_scan_file_paths(files);
+  std::ranges::sort(files);
+  std::vector<std::shared_ptr<const pinned_entry>> matches;
+  std::lock_guard pin_lk{_pinned_entries_mutex};
+  for (auto const& [name, entry] : _pinned_entries) {
+    auto const& pinned = entry->cache_info.resolved_file_paths;
+    if (!pinned.empty() && std::ranges::all_of(pinned, [&](auto const& file) {
+          return std::ranges::binary_search(files, file);
+        })) {
+      matches.push_back(entry);
+    }
+  }
+  return matches;
+}
+
 void validate_column_storage_shape(pinned_column_storage_matrix const& matrix,
                                    std::size_t expected_chunks,
                                    std::size_t expected_columns,

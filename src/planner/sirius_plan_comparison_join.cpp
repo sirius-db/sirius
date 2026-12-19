@@ -524,10 +524,8 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
                                                     duckdb::idx_t max_rows)
 {
   if (outputs.empty() || !returns_raw_parquet_columns(get)) { return {}; }
-  // A worker can serve its shard from a pin that does not match the full file list.
-  // Even distinct labels within each shard can repeat across workers.
-  auto const options = duckdb::query_operator_options(context);
-  if (options->distributed()) { return {}; }
+  auto const options     = duckdb::query_operator_options(context);
+  auto const distributed = options->distributed();
   // A copied scan can lose its initial reader, but keeps the bind data that set its schema.
   // The private reader uses defaults. Lossy UTF-8 handling and INT96 precision changes
   // can collapse values it sees as distinct.
@@ -551,9 +549,15 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
   // old labels. Check every pin of these files for the candidate column, even partial pins.
   // A pin missing the column can only add it from the files we check below.
   auto const sirius_context = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  auto entries              = sirius_context
-                                ? sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files)
-                                : parquet_pins{};
+  // A worker serves its shard from a pin of exactly the shard's files, any subset of these.
+  // Such a pin proved its column distinct only within that shard, and a stale one can repeat
+  // another shard's labels. So on a worker no pin proves anything, and one that holds the
+  // column declines it; without such pins, the files the workers read are the ones read below.
+  auto entries =
+    !sirius_context ? parquet_pins{}
+    : distributed
+      ? sirius_context->get_scan_manager().find_pinned_entries_within_parquet_files(files)
+      : sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files);
 
   auto const& column_ids = get.GetColumnIds();
   auto const& proj_ids   = get.projection_ids;
@@ -568,8 +572,10 @@ std::vector<duckdb::idx_t> read_unique_scan_outputs(duckdb::ClientContext& conte
     // A generated filename can shadow a virtual column such as file_row_number on the reread.
     if (primary >= source_names.size() || primary >= get.returned_types.size() ||
         bind.IsGeneratedColumn(primary) ||
-        !pins_allow_unique_column(
-          entries, column_ids[column_idx], source_names, options->prove_unique_keys) ||
+        !pins_allow_unique_column(entries,
+                                  column_ids[column_idx],
+                                  source_names,
+                                  options->prove_unique_keys && !distributed) ||
         !duckdb::StringType::GetCollation(get.returned_types[primary]).empty()) {
       continue;
     }

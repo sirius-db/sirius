@@ -1212,6 +1212,19 @@ TEST_CASE("a worker's pin can repeat a lookup label from another shard",
     set_option(con, "SET sirius_exchange_peers = ''");
   }
   set_option(con, "CALL unpin_table('pin_unique_join_shard')");
+
+  // Without a pin of these files, every worker reads what the proof read (TPC-H q9's nation).
+  for (auto const worker : {0, 1}) {
+    CAPTURE(worker);
+    set_option(con, "SET sirius_exchange_worker = " + std::to_string(worker));
+    set_option(con, "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'");
+    sirius::planner::plan_description description;
+    auto const queries = sirius::planner::testing::host_parquet_queries;
+    REQUIRE(sirius_plan(con, query("d.payload"), &moved, &description));
+    CHECK(moved == 1);
+    CHECK(sirius::planner::testing::host_parquet_queries > queries);
+    set_option(con, "SET sirius_exchange_peers = ''");
+  }
 }
 
 TEST_CASE("a scan one pin cannot serve is served from another pin of the same file",
