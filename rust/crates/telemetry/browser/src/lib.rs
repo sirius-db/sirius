@@ -9,7 +9,7 @@ pub mod generate;
 use quent_events::Event;
 use quent_query_engine_browser::{BrowserError, BrowserService, BundleIdentity};
 use sirius_telemetry_analyzer::SiriusUiAnalyzer;
-use sirius_telemetry_store::{EngineEvent, SCHEMA_DIGEST, SiriusEvent, WorkerEvent};
+use sirius_telemetry_analyzer::schema::{EngineEvent, SCHEMA_DIGEST, SiriusEvent, WorkerEvent};
 use uuid::Uuid;
 
 /// Browser-bundle model name shared by the producer and this analyzer.
@@ -20,7 +20,7 @@ const IDENTITY: BundleIdentity<'static> = BundleIdentity::new(MODEL_NAME, SCHEMA
 
 /// Quent build identifier recorded in bundles and required by this analyzer.
 pub fn quent_revision() -> String {
-    let build = quent_events::build_info::quent();
+    let build = quent_build_info::quent();
     build.commit.unwrap_or(build.version)
 }
 

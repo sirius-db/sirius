@@ -15,7 +15,7 @@ bundle unless:
 - `format_version` is supported and `model_name` is `sirius`;
 - `schema_digest` equals the SHA-256 digest of this build's parsed schema
   (from [`model.yaml`](../model.yaml), serialized as JSON and exported by
-  `sirius-telemetry-store` as `SCHEMA_DIGEST` in `sha256:<hex>` form);
+  `sirius-telemetry-analyzer::schema` as `SCHEMA_DIGEST` in `sha256:<hex>` form);
 - `quent_revision` exactly matches this analyzer's Quent revision;
 - `codec` is `postcard`;
 - the events contain an engine initialization whose ID equals the metadata's
@@ -57,9 +57,10 @@ pixi run -e browser build-quent-browser build/quent-browser
 The task builds the crate for `wasm32-unknown-unknown` and runs `wasm-bindgen`
 ([`scripts/build_quent_browser.sh`](../../../../scripts/build_quent_browser.sh)).
 The `wasm-bindgen` CLI must match the `wasm-bindgen` crate version in
-[`Cargo.lock`](../../../Cargo.lock); the script fails if the `wasm-bindgen-cli`
-pinned in the `browser` feature of `pixi.toml` drifts from it. Update both
-together.
+[`Cargo.lock`](../../../Cargo.lock). The script checks the active CLI version.
+When the crate version changes, update the `wasm-bindgen-cli` pins in both the
+`browser` and `dev-libs` features of [`pixi.toml`](../../../../pixi.toml).
+The native server uses `dev-libs` to build the embedded UI's WASM schema inspector.
 
 ## Hosting Guidance
 
@@ -83,6 +84,6 @@ the `model.qmi` like git remote URL and branch.
 |---------|--------|
 | `generate` | Native bundle generation and the CLI. Off for the WASM build. |
 
-`sirius-telemetry-store` and `sirius-telemetry-analyzer` have a default-on
+`sirius-telemetry-analyzer` has a default-on
 `filesystem` feature for loading collector output; this crate disables it so
-both compile for `wasm32-unknown-unknown`.
+it compiles for `wasm32-unknown-unknown`.

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use quent_store_build::{Options, generate};
+use quent_analyzer_build::{EventOptions, Options, generate};
 use sha2::{Digest, Sha256};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,14 +27,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:warning={warning}");
     }
 
-    // YAML validation already checks metadata that code generation does not validate.
-    generate(
+    let generated = generate(
         &parsed.schema,
         &Options {
+            events: EventOptions {
+                combined_event: true,
+                serde: true,
+                ..Options::default().events
+            },
             filesystem: std::env::var_os("CARGO_FEATURE_FILESYSTEM").is_some(),
             ..Default::default()
         },
     )?;
 
+    for warning in generated.warnings {
+        println!("cargo:warning={warning}");
+    }
     Ok(())
 }

@@ -7,7 +7,7 @@ use std::{cell::Cell, fs, io, path::Path};
 
 use quent_browser_bundle::Capabilities;
 use quent_browser_bundle_build::{BuildOptions, Error, GenerationSummary};
-use sirius_telemetry_store::{EngineEvent, SCHEMA_DIGEST, Sirius, SiriusEvent};
+use sirius_telemetry_analyzer::schema::{EngineEvent, SCHEMA_DIGEST, Sirius, SiriusEvent};
 
 use crate::{MODEL_NAME, engine_id};
 
@@ -93,24 +93,20 @@ mod tests {
         let mut engine = context.observer::<instrumentation::Engine>().handle();
         engine.init(Some("Sirius".into())).unwrap();
         let mut group = context.observer::<instrumentation::QueryGroup>().handle();
-        group
-            .declaration("group".into(), engine.as_entity_ref())
-            .unwrap();
+        group.declaration("group", engine.as_entity_ref()).unwrap();
         let query = context
             .observer::<instrumentation::Query>()
             .handle()
-            .init("select".into(), group.as_entity_ref())
+            .init("select", group.as_entity_ref())
             .planning()
             .executing()
             .finished();
         let mut worker = context.observer::<instrumentation::Worker>().handle();
-        worker
-            .init(engine.as_entity_ref(), "42".into(), "worker".into())
-            .unwrap();
+        worker.init(engine.as_entity_ref(), "42", "worker").unwrap();
         let mut plan = context.observer::<instrumentation::Plan>().handle();
         plan.declaration(
             query.as_entity_ref(),
-            "plan".into(),
+            "plan",
             vec![],
             Some(worker.as_entity_ref()),
         )
@@ -125,8 +121,8 @@ mod tests {
             .handle()
             .init(
                 instrumentation::EntityRef::new(engine_id, ()),
-                "43".into(),
-                "remote".into(),
+                "43",
+                "remote",
             )
             .unwrap();
     }
