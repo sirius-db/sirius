@@ -19,8 +19,10 @@
 // on, what it refuses, and a description mismatch between workers.
 
 #include "data/data_batch_utils.hpp"
+#include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
+#include "exchange/transport.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -38,10 +40,13 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
+#include "transparent/parquet_footer_statistics.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/table/table.hpp>
+
+#include <rmm/cuda_stream.hpp>
 
 #include <cuda_runtime.h>
 
@@ -325,7 +330,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                     std::vector<sirius::planner::plan_scans>* scans       = nullptr,
                                     sirius::planner::plan_description const* given        = nullptr,
                                     sirius::planner::parquet_footer_reader const& footers = {},
-                                    sirius::planner::parquet_footer_reader const& prefetch = {})
+                                    sirius::planner::parquet_footer_reader const& prefetch = {},
+                                    sirius::transparent::footer_read_limits limits         = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -342,7 +348,9 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          scans ? &scans->at(r) : nullptr,
                                          given,
                                          footers,
-                                         prefetch);
+                                         prefetch,
+                                         {},
+                                         limits);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -1282,6 +1290,65 @@ TEST_CASE("the workers build one worker's description, and compare it before any
   }
 }
 
+TEST_CASE("the description check rejects incompatible worker payloads", "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto p                 = f.lowered("SELECT count(*) FROM big");
+  auto const description = sirius::planner::describe_plan(p, 2);
+  // Match the description hash: the overlong payload must be rejected despite a valid prefix.
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char byte : sirius::planner::encode(description)) {
+    hash = (hash ^ byte) * 1099511628211ULL;
+  }
+  std::int64_t const values[]{static_cast<std::int64_t>(hash), 0, 0};
+  using K   = cudf::type_id;
+  using M   = cudf::mask_state;
+  auto rows = 2;
+  auto cols = 1;
+  auto type = K::INT64;
+  auto mask = M::UNALLOCATED;
+  SECTION("overlong payload with the correct hash") { rows = 3; }
+  SECTION("older worker with one INT64") { rows = 1; }
+  SECTION("wrong number of columns") { cols = 2; }
+  SECTION("wrong column type") { type = K::FLOAT64; }
+  SECTION("null values") { mask = M::ALL_NULL; }
+  SECTION("missing contribution") { rows = 0; }
+
+  auto& gpu         = f.gpu();
+  auto const stream = gpu.acquire_stream();
+  std::shared_ptr<cucascade::data_batch> mine;
+  if (rows != 0) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    for (int i = 0; i < cols; ++i) {
+      auto col = cudf::make_numeric_column(
+        cudf::data_type{type}, rows, mask, stream, gpu.get_default_allocator());
+      REQUIRE(cudaMemcpyAsync(col->mutable_view().head(),
+                              values,
+                              rows * sizeof(values[0]),
+                              cudaMemcpyHostToDevice,
+                              stream.get()) == cudaSuccess);
+      columns.push_back(std::move(col));
+    }
+    stream.sync();
+    mine = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                   gpu,
+                                   stream,
+                                   sirius::telemetry::batch_telemetry_info{});
+  }
+  constexpr std::uint64_t query = 7;
+  auto const id                 = sirius::exchange::make_stream_id(
+    query, (std::uint64_t{1} << sirius::exchange::query_stream_bits) - 1);
+  auto peer = std::async(std::launch::async, [&] {
+    return sirius::exchange::all_gather(*c.all[1].service, id, mine, gpu, stream.get());
+  });
+  // The description protocol still has to match with the optimization off.
+  CHECK_THROWS_WITH(
+    sirius::planner::require_same_description(description, *c.all[0].service, gpu, query, false),
+    Catch::Matchers::ContainsSubstring("incompatible plan description payload from worker 1"));
+  CHECK(peer.get().at(0));
+}
+
 TEST_CASE("no worker has built a given description until every worker has", "[exchange][planner]")
 {
   fixture f;
@@ -1395,9 +1462,9 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
           "[exchange][planner]")
 {
   fixture f;
-  // 4 row groups of 10,000 rows. In `sorted` each holds its own key range; in `shuffled` every
-  // row group spans almost all keys.
-  f.add_table("sorted", "SELECT range AS k, range % 7 AS v FROM range(40000)", 10'000);
+  // Four row groups. In `sorted` each holds its own key range; in `shuffled` every row group
+  // spans almost all keys.
+  f.add_table("sorted", "SELECT range AS k, range % 7 AS v FROM range(40000)", 10'240);
   f.add_table(
     "shuffled", "SELECT (range * 7919) % 40000 AS k, range % 7 AS v FROM range(40000)", 10'000);
   auto const having = [](std::string const& table) {
@@ -1416,12 +1483,23 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     auto plans = plan_on_every_worker(f, having("sorted"), 2);
     REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
             std::vector<std::string>(2));
+    rmm::cuda_stream const consumer{rmm::cuda_stream::flags::non_blocking};
+    std::vector<std::int64_t> const want{0, 10239, 10240, 20479, 20480, 30719, 30720, 39999};
     for (auto& p : plans) {
       auto const& groups = partial(*p).complete_groups;
       REQUIRE(groups);
       CHECK(groups->key == 0);
-      // Each row group's min and max: 0, 9999, 10000, ..., 39999.
-      CHECK(groups->row_group_bounds->size() == 8);
+      auto const bounds = groups->row_group_bounds->view();
+      REQUIRE(bounds.type().id() == cudf::type_id::INT64);
+      REQUIRE(bounds.size() == static_cast<cudf::size_type>(want.size()));
+      std::vector<std::int64_t> got(want.size());
+      REQUIRE(cudaMemcpyAsync(got.data(),
+                              bounds.data<std::int64_t>(),
+                              got.size() * sizeof(got[0]),
+                              cudaMemcpyDeviceToHost,
+                              consumer.value()) == cudaSuccess);
+      consumer.synchronize();
+      CHECK(got == want);
     }
   }
 
@@ -1490,6 +1568,54 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     auto plans = plan_on_every_worker(f, having("shuffled"), 2);
     REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
             std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("the local footer limit applies separately on each worker")
+  {
+    auto const limit = GENERATE(0, 1, -1);
+    CAPTURE(limit);
+    auto const limits = sirius::transparent::footer_read_limits{.remote = 0, .local = limit};
+    auto const real   = f.footers();
+    std::atomic<int> opened{0};
+    auto const read = [&](auto const& file, auto const* planned) {
+      ++opened;
+      return real(file, planned);
+    };
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, read, {}, limits) ==
+            std::vector<std::string>(2));
+    CHECK(opened.load() == (limit == 0 ? 0 : 2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == (limit != 0));
+    }
+  }
+
+  SECTION("a failed proof stops scheduling footers on both workers")
+  {
+    std::string const reason = GENERATE("missing", "row groups overlap", "files overlap");
+    CAPTURE(reason);
+    auto const path   = f.shared.path(reason == "row groups overlap" ? "shuffled" : "sorted");
+    std::string paths = "[" + path;
+    for (int i = 1; i < 24; ++i) {
+      paths += ", " + path;
+    }
+    paths += "]";
+    auto const real = f.footers();
+    std::atomic<int> opened{0};
+    auto const read = [&](auto const& file, auto const* planned) {
+      ++opened;
+      return reason == "missing" ? nullptr : real(file, planned);
+    };
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("read_parquet(" + paths + ")"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, read) == std::vector<std::string>(2));
+    CHECK(opened.load() > 0);
+    // At most 16 issued reads per worker, plus one successful footer before a file overlap.
+    CHECK(opened.load() <= 2 * (reason == "files overlap" ? 17 : 16));
     for (auto& p : plans) {
       CHECK_FALSE(partial(*p).complete_groups);
     }

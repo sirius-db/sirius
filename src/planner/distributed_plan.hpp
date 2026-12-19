@@ -21,6 +21,7 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "transparent/parquet_footer_statistics.hpp"
 
 #include <cudf/io/parquet_schema.hpp>
 
@@ -210,14 +211,20 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *        complete-group HAVINGs (operator_params.enable_complete_group_having).
  * @return Whether every worker can. The proofs gather from every worker, so every worker takes
  *         part or none does.
- * @throws sirius::invalid_input_exception when another worker's description differs, on every
- *         worker; the exchange's error if the query was aborted meanwhile.
+ * @throws sirius::invalid_input_exception when another worker's payload is incompatible or its
+ *         description differs; the exchange's error if the query was aborted meanwhile.
  */
 bool require_same_description(plan_description const& description,
                               exchange::exchange_service& service,
                               cucascade::memory::memory_space& gpu,
                               std::uint64_t query,
                               bool complete_groups = false);
+
+/// The most footers the complete-group HAVING proof opens on one worker for one scan, of remote
+/// and of local files; past either the worker opens none and the proof fails on every worker.
+/// Engine-owned: every planned open counts, since a cached footer is not known to be current.
+inline constexpr transparent::footer_read_limits complete_group_footer_limits{.remote = 1024,
+                                                                              .local  = 16384};
 
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
@@ -258,10 +265,12 @@ bool require_same_description(plan_description const& description,
  * @param footers Reads a Parquet file's footer for the complete-group HAVING proof; may be empty.
  * @param prefetch As instantiate_plan's.
  * @param swapped_joins As plan_fingerprint's, from this worker's own plan.
+ * @param limits Caps attempted remote and local footer opens separately for each worker's scan;
+ *        tests lower it.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
- * @throws sirius::invalid_input_exception when another worker's description differs, on every
- *         worker.
+ * @throws sirius::invalid_input_exception when another worker's description differs or its
+ *         payload is incompatible.
  */
 void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
@@ -273,7 +282,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      plan_description const* given                = nullptr,
                      parquet_footer_reader footers                = {},
                      parquet_footer_reader prefetch               = {},
-                     std::span<std::uint64_t const> swapped_joins = {});
+                     std::span<std::uint64_t const> swapped_joins = {},
+                     transparent::footer_read_limits limits       = complete_group_footer_limits);
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before

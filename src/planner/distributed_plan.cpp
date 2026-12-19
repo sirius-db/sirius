@@ -66,8 +66,10 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -786,18 +788,36 @@ bool require_same_description(plan_description const& description,
     mine,
     gpu,
     stream.get());
-  std::vector<std::array<std::int64_t, 2>> theirs(all.size());
-  // Held until the copies finish, so nothing spills the hashes meanwhile.
-  std::vector<decltype(all.front()->to_read_only())> held;
+  // Validate every payload before queuing copies. Keep the read locks until the copies finish.
+  std::vector<cucascade::read_only_data_batch> held;
+  std::vector<std::int64_t const*> payloads;
+  held.reserve(all.size());
+  payloads.reserve(all.size());
   for (exchange::worker_t worker = 0; worker < all.size(); ++worker) {
-    auto const& ro = held.emplace_back(all[worker]->to_read_only());
-    RMM_CUDA_TRY(cudaMemcpyAsync(theirs[worker].data(),
-                                 get_cudf_table_view(ro).column(0).data<std::int64_t>(),
-                                 sizeof(mine_values),
-                                 cudaMemcpyDeviceToHost,
-                                 stream.get()));
+    auto const view = all[worker]
+                        ? get_cudf_table_view(held.emplace_back(all[worker]->to_read_only()))
+                        : cudf::table_view{};
+    if (view.num_columns() != 1 || view.num_rows() != 2 ||
+        view.column(0).type().id() != cudf::type_id::INT64 || view.column(0).has_nulls() ||
+        !view.column(0).head()) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: incompatible plan description payload from worker {}: "
+        "expected one INT64 column with two non-null rows (description hash and HAVING flag)",
+        worker);
+    }
+    payloads.push_back(view.column(0).data<std::int64_t>());
+  }
+  std::vector<std::array<std::int64_t, 2>> theirs(all.size());
+  auto copy_status = cudaSuccess;
+  for (std::size_t worker = 0; worker < all.size() && copy_status == cudaSuccess; ++worker) {
+    copy_status = cudaMemcpyAsync(theirs[worker].data(),
+                                  payloads[worker],
+                                  sizeof(mine_values),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get());
   }
   stream.sync();
+  RMM_CUDA_TRY(copy_status);
   bool every = true;
   for (exchange::worker_t worker = 0; worker < all.size(); ++worker) {
     if (theirs[worker][0] != mine_values[0]) {
@@ -822,6 +842,7 @@ namespace {
 /// key ranges of its files, so every worker runs it, once the plan is built.
 struct complete_group_pass {
   parquet_footer_reader footers;
+  transparent::footer_read_limits limits;
   exchange::exchange_service* service  = nullptr;
   cucascade::memory::memory_space* gpu = nullptr;
   std::uint64_t query                  = 0;
@@ -959,6 +980,79 @@ struct complete_group_pass {
     return skip("no integer group key");
   }
 
+  // Preflight each worker's scan. An open can probe even when metadata_store::has_path is true:
+  // the entry is not a validated cache hit. Charge every attempted open against its own cap.
+  bool within_footer_budget(std::vector<std::string> const& files) const
+  {
+    auto remaining = limits;
+    for (auto const& path : files) {
+      auto& cap = transparent::is_remote_file(path) ? remaining.remote : remaining.local;
+      if (cap == 0) { return false; }
+      if (cap > 0) { --cap; }
+    }
+    return true;
+  }
+
+  std::optional<std::vector<std::vector<key_range>>> read_local_ranges(candidate const& local)
+  {
+    auto const& files = local.scan->resolved_file_paths;
+    if (!within_footer_budget(files)) { return std::nullopt; }
+    auto const type =
+      local.type == sirius::type_id::BIGINT ? cudf::type_id::INT64 : cudf::type_id::INT32;
+    std::vector<std::vector<key_range>> ranges(files.size());
+    std::set<key_range> hulls;
+    std::mutex work;
+    std::size_t next = 0;
+    bool failed      = false;
+    auto const read  = [&] {
+      try {
+        for (;;) {
+          std::size_t i;
+          {
+            std::lock_guard lock{work};
+            if (failed || next == files.size()) { return; }
+            i = next++;
+          }
+          auto const planned = local.scan->s3_configs.find(files[i]);
+          auto const file =
+            footers(files[i], planned == local.scan->s3_configs.end() ? nullptr : &planned->second);
+          auto keys = file ? row_group_key_ranges(
+                               *file, local.column, local.position, local.column_count, type)
+                            : std::nullopt;
+          if (!keys || !meet_at_most_at_ends(*keys)) {
+            std::lock_guard lock{work};
+            failed = true;
+            return;
+          }
+          if (keys->empty()) { continue; }
+          auto const hull = key_range{keys->front().first, keys->back().second};
+          std::lock_guard lock{work};
+          if (failed) { return; }
+          // The sorted hulls already meet only at their ends, so only the two neighbors matter.
+          auto const after = hulls.lower_bound(hull);
+          if ((after != hulls.end() && hull.second > after->first) ||
+              (after != hulls.begin() && std::prev(after)->second > hull.first)) {
+            failed = true;
+            return;
+          }
+          hulls.insert(after, hull);
+          ranges[i] = std::move(*keys);
+        }
+      } catch (...) {
+        std::lock_guard lock{work};
+        failed = true;
+      }
+    };
+    {
+      std::vector<std::jthread> readers(std::min<std::size_t>(16, files.size()));
+      for (auto& reader : readers) {
+        reader = std::jthread(read);
+      }
+    }
+    if (failed) { return std::nullopt; }
+    return ranges;
+  }
+
   /// The sorted mins and maxes of the key of @p local over the row groups of its scan, when every
   /// worker chose the same key and on every worker the row groups of every file of the scan meet
   /// at most at the ends of their key ranges. Every worker calls it once per HAVING, @p local null
@@ -972,57 +1066,25 @@ struct complete_group_pass {
     std::vector<std::int64_t> bounds;
     if (local == nullptr) {
       mine = {{-1, 0, 1, 0}};
-    } else {
-      auto const& files   = local->scan->resolved_file_paths;
-      auto const& indices = local->scan->distributed_file_indices;
-      std::vector<std::optional<std::vector<key_range>>> ranges(files.size());
-      std::atomic<std::size_t> next{0};
-      auto const read = [&] {
-        for (auto i = next++; i < files.size(); i = next++) {
-          try {
-            auto const planned = local->scan->s3_configs.find(files[i]);
-            if (auto const file =
-                  footers(files[i],
-                          planned == local->scan->s3_configs.end() ? nullptr : &planned->second)) {
-              ranges[i] =
-                row_group_key_ranges(*file,
-                                     local->column,
-                                     local->position,
-                                     local->column_count,
-                                     local->type == sirius::type_id::BIGINT ? cudf::type_id::INT64
-                                                                            : cudf::type_id::INT32);
-            }
-          } catch (...) {
-            ranges[i].reset();
-          }
-        }
-      };
-      {
-        std::vector<std::jthread> readers(std::min<std::size_t>(16, files.size()));
-        for (auto& reader : readers) {
-          reader = std::jthread(read);
-        }
-      }
+    } else if (auto const ranges = read_local_ranges(*local)) {
       // Every worker agreed on the file list before this pass. Deduplicate the footer of a
       // split file by its position in that list. A repeated path is another input whose range
       // must still participate in the overlap check. An unsharded scan has the full list.
-      std::int64_t const key = local->key;
-      for (std::size_t i = 0; i < files.size(); ++i) {
-        if (!ranges[i] || !meet_at_most_at_ends(*ranges[i])) {
-          mine   = {{key, 0, 1, 0}};
-          bounds = {};
-          break;
-        }
-        if (ranges[i]->empty()) { continue; }
-        mine.push_back({key,
+      auto const& indices = local->scan->distributed_file_indices;
+      for (std::size_t i = 0; i < ranges->size(); ++i) {
+        auto const& keys = (*ranges)[i];
+        if (keys.empty()) { continue; }
+        mine.push_back({local->key,
                         static_cast<std::int64_t>(indices.empty() ? i : indices[i]),
-                        ranges[i]->front().first,
-                        ranges[i]->back().second});
-        for (auto const& [lo, hi] : *ranges[i]) {
+                        keys.front().first,
+                        keys.back().second});
+        for (auto const& [lo, hi] : keys) {
           bounds.push_back(lo);
           bounds.push_back(hi);
         }
       }
+    } else {
+      mine = {{local->key, 0, 1, 0}};
     }
     auto files_ranges = gather_rows(mine);
     bool proven       = std::ranges::none_of(files_ranges, [&](auto const& row) {
@@ -1091,23 +1153,32 @@ struct complete_group_pass {
     return out;
   }
 
-  static std::unique_ptr<cudf::column> device_column(std::vector<std::int64_t> const& values,
-                                                     cudf::type_id type)
+  std::unique_ptr<cudf::column> device_column(std::vector<std::int64_t> const& values,
+                                              cudf::type_id type) const
   {
-    auto const n = static_cast<cudf::size_type>(values.size());
-    auto column  = cudf::make_numeric_column(cudf::data_type{type}, n);
-    if (n == 0) { return column; }
+    auto const stream = gpu->acquire_stream();
+    auto const n      = static_cast<cudf::size_type>(values.size());
+    auto column       = cudf::make_numeric_column(cudf::data_type{type},
+                                            n,
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            gpu->get_default_allocator());
+    // The bounds are published as a bare column with no event for nonblocking consumers to wait
+    // on. Finish the upload here, while the host buffer is also still alive.
+    auto const upload = [&](auto const& buffer) {
+      if (!buffer.empty()) {
+        RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().head(),
+                                     buffer.data(),
+                                     buffer.size() * sizeof(buffer[0]),
+                                     cudaMemcpyHostToDevice,
+                                     stream.get()));
+      }
+      stream.sync();
+    };
     if (type == cudf::type_id::INT64) {
-      RMM_CUDA_TRY(cudaMemcpy(column->mutable_view().data<std::int64_t>(),
-                              values.data(),
-                              values.size() * sizeof(std::int64_t),
-                              cudaMemcpyHostToDevice));
+      upload(values);
     } else {
-      std::vector<std::int32_t> narrow(values.begin(), values.end());
-      RMM_CUDA_TRY(cudaMemcpy(column->mutable_view().data<std::int32_t>(),
-                              narrow.data(),
-                              narrow.size() * sizeof(std::int32_t),
-                              cudaMemcpyHostToDevice));
+      upload(std::vector<std::int32_t>(values.begin(), values.end()));
     }
     return column;
   }
@@ -1443,7 +1514,8 @@ void start(plan_description const& built,
            exchange::exchange_service& service,
            cucascade::memory::memory_space& gpu,
            std::uint64_t query,
-           parquet_footer_reader footers)
+           parquet_footer_reader footers,
+           transparent::footer_read_limits limits)
 {
   auto const started = std::chrono::steady_clock::now();
   bool const complete_groups =
@@ -1455,7 +1527,7 @@ void start(plan_description const& built,
                     std::chrono::steady_clock::now() - started)
                     .count());
   if (complete_groups) {
-    complete_group_pass{std::move(footers), &service, &gpu, query}.visit(plan);
+    complete_group_pass{std::move(footers), limits, &service, &gpu, query}.visit(plan);
   }
 }
 
@@ -1471,7 +1543,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      plan_description const* given,
                      parquet_footer_reader footers,
                      parquet_footer_reader prefetch,
-                     std::span<std::uint64_t const> swapped_joins)
+                     std::span<std::uint64_t const> swapped_joins,
+                     transparent::footer_read_limits limits)
 {
   try {
     auto const own = prepare(plan,
@@ -1484,7 +1557,7 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                              given,
                              std::move(prefetch),
                              swapped_joins);
-    start(own ? *own : *given, *plan, *service, gpu, query, std::move(footers));
+    start(own ? *own : *given, *plan, *service, gpu, query, std::move(footers), limits);
   } catch (...) {
     // The query is numbered, so a peer that planned it may already wait for this worker in the
     // all-gather of descriptions, and nothing else tells it: no window runs a plan that failed

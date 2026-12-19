@@ -72,6 +72,10 @@ std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
                                           duckdb::LogicalOperator& plan,
                                           bool gpu_candidate = true);
 
+/// Whether \p path names a remote file (`s3://` and the other remote schemes), which the footer
+/// read limits count apart from local files.
+[[nodiscard]] bool is_remote_file(std::string const& path);
+
 /// The most footers add_parquet_footer_statistics may read for one scan; a negative limit is none.
 struct footer_read_limits {
   std::int64_t remote = -1;
