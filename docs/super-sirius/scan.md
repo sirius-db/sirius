@@ -15,6 +15,10 @@ The physical plan generator rewrites a supported `TABLE_SCAN` into a `GPU_SCAN` 
 
 A caller without a DuckDB binding builds the same Parquet source from an owned description: `planner::make_bound_parquet_scan` takes the files, their byte ranges, the declared columns and the output order, and returns the `GPU_SCAN` leaf. See [Bound Parquet scan](#bound-parquet-scan).
 
+A [Lake Scan Request](lake-scan.md) records the files, byte ranges and deletes a host has
+selected for a snapshot. Unlike `planner::make_bound_parquet_scan`, its builder returns an
+internal declaration, not a `GPU_SCAN` operator. No host API accepts the request.
+
 Before a query runs, `sirius_scan_manager::prepare_for_query` walks the plan's `GPU_SCAN` operators. For each it either (a) matches a pinned-table cache entry and serves the scan from cached batches, or (b) builds a `split_provider` over the operator's ingestible. Scan workers prepare metadata while `preparation_coordinator` coalesces ready inputs, balances each batch onto a GPU, and publishes splits to each operator's `split_connector`.
 
 Data reaches the GPU through cuCascade's IO layer (`cucascade::io::ioctx` / `cucascade::io::datasource`, with the pinned-memory `fs_cache` under `cache.mode: cucs`) — see [IO Layer (cuCascade io)](#io-layer-cucascade-io). The scan path consumes that layer: each split carries prefetch hints, and the read for a split goes through the `ioctx` its backend resolves to. The target device travels with the request.
