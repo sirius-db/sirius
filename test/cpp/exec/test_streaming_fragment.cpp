@@ -15,11 +15,13 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
+#include "exec/cancel_token.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "helper/logical_type.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_operator_type.hpp"
+#include "op/sirius_physical_streaming_sink.hpp"
 #include "op/sirius_physical_streaming_source.hpp"
 #include "pipeline/gpu_pipeline_executor.hpp"
 #include "pipeline/task_scheduler.hpp"
@@ -49,9 +51,12 @@
 #include <utils/sirius_test_env.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -417,6 +422,413 @@ TEST_CASE_METHOD(fragment_fixture,
     },
     window.query_id());
   std::move(window).finish();
+}
+
+// ============================================================================
+// FRAG-CONTROL: a cancel token stops a query that has no ClientContext
+// ============================================================================
+
+namespace {
+
+using admission    = duckdb::SiriusContext::AdmittedQuery;
+using active_query = duckdb::SiriusContext::ActiveQuery;
+using query_access = sirius::exec::query_admission::access;
+using steady_clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+//! A plan whose input stream is never closed, so it runs until something stops it.
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> open_stream_plan()
+{
+  duckdb::vector<sirius::logical_type> schema{sirius::logical_type::make(sirius::type_id::INTEGER)};
+  auto source = duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(
+    schema, 0, std::make_shared<cucascade::shared_data_repository>(), std::set<sender_id_t>{0});
+  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+    schema, 0, std::make_shared<cucascade::shared_data_repository>());
+  sink->children.push_back(std::move(source));
+  return sink;
+}
+
+//! A plan whose input stream is already closed, so it finishes immediately if admitted.
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> closed_stream_plan()
+{
+  duckdb::vector<sirius::logical_type> schema{sirius::logical_type::make(sirius::type_id::INTEGER)};
+  auto source = duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(
+    schema, 0, std::make_shared<cucascade::shared_data_repository>(), std::set<sender_id_t>{0});
+  source->close_input(0);
+  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+    schema, 0, std::make_shared<cucascade::shared_data_repository>());
+  sink->children.push_back(std::move(source));
+  return sink;
+}
+
+struct connectionless_outcome {
+  std::exception_ptr error;  //!< What execute() threw.
+  bool failed = false;       //!< Whether retirement recorded a failure.
+  std::string failure_detail;
+};
+
+//! The test adapter: runs @p plan through the window and engine entry points that take no
+//! ClientContext, so @p token is the only thing that can interrupt it. @p on_open sees the
+//! query id once the window is open. Admission errors propagate.
+connectionless_outcome run_without_connection(
+  duckdb::SiriusContext& runtime,
+  sirius::exec::cancel_token const& token,
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan,
+  std::function<void(sirius::query_id_t)> const& on_open = {})
+{
+  auto active = admission::acquire(runtime, token.interrupt_predicate()).open("frag_token");
+  if (on_open) { on_open(active.query_id()); }
+  connectionless_outcome outcome;
+  {
+    auto options =
+      std::make_shared<const sirius::operator_params>(runtime.get_config().get_operator_params());
+    sirius::sirius_engine engine(active, {options});
+    engine.initialize(std::move(plan));
+    try {
+      engine.execute();
+    } catch (...) {
+      outcome.error = std::current_exception();
+    }
+  }
+  auto retired   = std::move(active).finish();
+  outcome.failed = retired.failure().has_value();
+  if (retired.failure()) { outcome.failure_detail = retired.failure()->detail; }
+  return outcome;
+}
+
+//! Waits until the query's spill order is installed (after the startup interrupt check), so a
+//! subsequent cancellation can only be observed by the owner loop.
+bool wait_until_owner_loop(duckdb::SiriusContext& runtime,
+                           std::future<sirius::query_id_t>& opened_id,
+                           std::optional<sirius::query_id_t>& query_id)
+{
+  if (opened_id.wait_for(30s) == std::future_status::ready) {
+    try {
+      query_id = opened_id.get();
+    } catch (std::future_error const&) {
+      // Early failure before on_open is surfaced by the worker future.
+    }
+  }
+  if (!query_id.has_value()) { return false; }
+  auto& repositories  = runtime.get_data_repository_registry();
+  auto const deadline = steady_clock::now() + 30s;
+  bool running        = false;
+  while (!(running = repositories.get_spill_order(*query_id) != nullptr) &&
+         steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  // The query has nothing to do but wait for input; give the owner loop a few polls.
+  std::this_thread::sleep_for(100ms);
+  return running;
+}
+
+//! Independent cleanup backstop if cancellation stalls: inject an error into the window's
+//! completion handler so the async worker exits before ~future() joins it.
+void abort_if_timed_out(duckdb::SiriusContext& runtime,
+                        std::optional<sirius::query_id_t> query_id,
+                        std::future_status status)
+{
+  if (status != std::future_status::ready && query_id.has_value()) {
+    if (auto completion = runtime.window_completion(*query_id)) {
+      completion->report_error(
+        std::make_exception_ptr(std::runtime_error("cancellation did not stop query in time")));
+    }
+  }
+}
+
+//! Opens windows until the admission limit is reached, so the next acquire queues.
+std::vector<active_query> hold_every_permit(duckdb::SiriusContext& runtime)
+{
+  std::vector<active_query> holders;
+  auto const limit = runtime.get_config().max_concurrent_queries();
+  for (int i = 0; i < limit; ++i) {
+    holders.push_back(admission::acquire(runtime).open("frag_token_holder"));
+  }
+  return holders;
+}
+
+void wait_until_queued(duckdb::SiriusContext& runtime)
+{
+  auto const deadline = steady_clock::now() + 30s;
+  while (runtime.admission_counts().queued_queries == 0 && steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+}
+
+void finish_all(std::vector<active_query>& holders)
+{
+  for (auto& holder : holders) {
+    std::move(holder).finish();
+  }
+  holders.clear();
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-CONTROL: a cancel token stops a query without a connection in admission",
+                 "[integration][streaming_fragment_control]")
+{
+  auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime != nullptr);
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+  auto holders     = hold_every_permit(*runtime);
+  auto const limit = holders.size();
+
+  sirius::exec::cancel_token token;
+  std::atomic<bool> opened{false};
+  auto waiter = std::async(std::launch::async, [&] {
+    return run_without_connection(
+      *runtime, token, closed_stream_plan(), [&](sirius::query_id_t) { opened = true; });
+  });
+  wait_until_queued(*runtime);
+  CHECK(runtime->admission_counts().queued_queries == 1);
+  token.cancel();
+  // The waiter ends while every permit is still held: it never takes one.
+  CHECK(waiter.wait_for(5s) == std::future_status::ready);
+  CHECK(runtime->admission_counts().active_queries == limit);
+  finish_all(holders);
+  CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
+  CHECK_FALSE(opened);
+  CHECK(runtime->admission_counts().queued_queries == 0);
+  CHECK(runtime->admission_counts().active_queries == 0);
+
+  // A token that is never raised changes nothing: the next query is admitted and opens.
+  sirius::exec::cancel_token unused;
+  auto next = admission::acquire(*runtime, unused.interrupt_predicate()).open("frag_token_next");
+  std::move(next).finish();
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-CONTROL: a cancel token stops a query without a connection while it runs",
+                 "[integration][streaming_fragment_control]")
+{
+  auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime != nullptr);
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+
+  sirius::exec::cancel_token token;
+  std::promise<sirius::query_id_t> opened;
+  auto opened_id = opened.get_future();
+  auto run =
+    std::async(std::launch::async, [runtime, &token, captured = std::move(opened)]() mutable {
+      // Move into a local so an early throw breaks the promise on stack unwind rather than
+      // waiting for the async shared state to be destroyed.
+      auto local_opened = std::move(captured);
+      return run_without_connection(
+        *runtime, token, open_stream_plan(), [&](sirius::query_id_t id) {
+          local_opened.set_value(id);
+        });
+    });
+  std::optional<sirius::query_id_t> query_id;
+  bool const running = wait_until_owner_loop(*runtime, opened_id, query_id);
+  CHECK(run.wait_for(0s) == std::future_status::timeout);
+  token.cancel();
+  CHECK(running);
+  auto const status = run.wait_for(5s);
+  abort_if_timed_out(*runtime, query_id, status);
+  REQUIRE(status == std::future_status::ready);
+  auto outcome = run.get();
+  REQUIRE(outcome.error);
+  CHECK_THROWS_AS(std::rethrow_exception(outcome.error), duckdb::InterruptException);
+  CHECK(outcome.failed);
+  REQUIRE(query_id.has_value());
+  CHECK_FALSE(runtime->window_completion(*query_id));
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-CONTROL: a DuckDB window also sees its cancel token",
+                 "[integration][streaming_fragment_control]")
+{
+  auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime != nullptr);
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+
+  SECTION("while it waits for admission")
+  {
+    auto holders = hold_every_permit(*runtime);
+    sirius::exec::cancel_token token;
+    auto waiter = std::async(std::launch::async, [&] {
+      query_window window(*runtime, *con->context, "frag_token_queued", query_access::query, token);
+    });
+    wait_until_queued(*runtime);
+    CHECK(runtime->admission_counts().queued_queries == 1);
+    token.cancel();
+    CHECK(waiter.wait_for(5s) == std::future_status::ready);
+    finish_all(holders);
+    CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
+    CHECK_FALSE(con->context->IsInterrupted());
+  }
+
+  SECTION("after it opens")
+  {
+    sirius::exec::cancel_token token;
+    query_window window(*runtime, *con->context, "frag_token_open", query_access::query, token);
+    auto completion = runtime->window_completion(window.query_id());
+    REQUIRE(completion);
+    REQUIRE(completion->interrupted);
+    CHECK_FALSE(completion->interrupted());
+    con->context->Interrupt();
+    CHECK(completion->interrupted());
+    con->context->ClearInterrupt();
+    CHECK_FALSE(completion->interrupted());
+    token.cancel();
+    CHECK(completion->interrupted());
+    std::move(window).finish();
+  }
+  CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE("FRAG-CONTROL: cancel_token copies share state and predicates outlive tokens",
+          "[streaming_fragment_control]")
+{
+  std::function<bool()> raised_after_drop;
+  {
+    sirius::exec::cancel_token first;
+    auto second       = first;
+    raised_after_drop = first.interrupt_predicate();
+    CHECK_FALSE(first.cancelled());
+    CHECK_FALSE(second.cancelled());
+    CHECK_FALSE(raised_after_drop());
+    second.cancel();
+    second.cancel();
+    CHECK(first.cancelled());
+    CHECK(second.cancelled());
+    CHECK(raised_after_drop());
+  }
+  CHECK(raised_after_drop());
+
+  std::function<bool()> unraised_after_drop;
+  {
+    sirius::exec::cancel_token token;
+    unraised_after_drop = token.interrupt_predicate();
+    CHECK_FALSE(unraised_after_drop());
+  }
+  CHECK_FALSE(unraised_after_drop());
+}
+
+TEST_CASE_METHOD(
+  fragment_fixture,
+  "FRAG-CONTROL: a scan-less query without a token observes connection interrupt and first "
+  "terminal outcome",
+  "[integration][streaming_fragment_control]")
+{
+  auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime != nullptr);
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+
+  SECTION("connection interrupt while running")
+  {
+    struct interrupt_guard {
+      duckdb::ClientContext& ctx;
+      ~interrupt_guard() { ctx.ClearInterrupt(); }
+    } clear_on_exit{*con->context};
+
+    std::promise<sirius::query_id_t> opened;
+    auto opened_id = opened.get_future();
+    auto run       = std::async(
+      std::launch::async, [runtime, &ctx = *con->context, p = std::move(opened)]() mutable {
+        auto local_opened = std::move(p);
+        query_window window(*runtime, ctx, "frag_no_token_interrupt");
+        local_opened.set_value(window.query_id());
+        connectionless_outcome outcome;
+        {
+          sirius::sirius_engine engine(ctx, window.query_id(), "frag_no_token_interrupt");
+          engine.initialize(open_stream_plan());
+          try {
+            engine.execute();
+          } catch (...) {
+            outcome.error = std::current_exception();
+          }
+        }
+        auto retired   = std::move(window).finish();
+        outcome.failed = retired.failure().has_value();
+        return outcome;
+      });
+    std::optional<sirius::query_id_t> query_id;
+    bool const running = wait_until_owner_loop(*runtime, opened_id, query_id);
+    CHECK(run.wait_for(0s) == std::future_status::timeout);
+    con->context->Interrupt();
+    CHECK(running);
+    auto const status = run.wait_for(5s);
+    abort_if_timed_out(*runtime, query_id, status);
+    REQUIRE(status == std::future_status::ready);
+    auto outcome = run.get();
+    REQUIRE(outcome.error);
+    CHECK_THROWS_AS(std::rethrow_exception(outcome.error), duckdb::InterruptException);
+    CHECK(outcome.failed);
+    REQUIRE(query_id.has_value());
+    CHECK_FALSE(runtime->window_completion(*query_id));
+  }
+
+  SECTION("first terminal outcome wins over a concurrent interrupt in the owner loop")
+  {
+    bool const win_with_error = GENERATE(false, true);
+    std::atomic<bool> trigger{false};
+    std::atomic<sirius::pipeline::completion_handler*> handler{nullptr};
+    std::promise<sirius::query_id_t> opened;
+    auto opened_id = opened.get_future();
+    auto run       = std::async(
+      std::launch::async,
+      [runtime, &trigger, &handler, win_with_error, p = std::move(opened)]() mutable {
+        auto local_opened = std::move(p);
+        auto active       = admission::acquire(*runtime, [&trigger, &handler, win_with_error] {
+                        if (!trigger.load(std::memory_order_acquire)) { return false; }
+                        if (auto* completion = handler.load(std::memory_order_acquire)) {
+                          if (win_with_error) {
+                            completion->report_error(
+                              std::make_exception_ptr(std::runtime_error("first scanless error")));
+                          } else {
+                            completion->mark_completed();
+                          }
+                        }
+                        return true;
+                      }).open("frag_no_token_race");
+        handler.store(runtime->window_completion(active.query_id()).get(),
+                      std::memory_order_release);
+        local_opened.set_value(active.query_id());
+        connectionless_outcome outcome;
+        {
+          auto options = std::make_shared<const sirius::operator_params>(
+            runtime->get_config().get_operator_params());
+          sirius::sirius_engine engine(active, {options});
+          engine.initialize(open_stream_plan());
+          try {
+            engine.execute();
+          } catch (...) {
+            outcome.error = std::current_exception();
+          }
+        }
+        auto retired   = std::move(active).finish();
+        outcome.failed = retired.failure().has_value();
+        if (retired.failure()) { outcome.failure_detail = retired.failure()->detail; }
+        return outcome;
+      });
+    std::optional<sirius::query_id_t> query_id;
+    bool const running = wait_until_owner_loop(*runtime, opened_id, query_id);
+    CHECK(run.wait_for(0s) == std::future_status::timeout);
+    trigger.store(true, std::memory_order_release);
+    CHECK(running);
+    auto const status = run.wait_for(5s);
+    abort_if_timed_out(*runtime, query_id, status);
+    REQUIRE(status == std::future_status::ready);
+    auto outcome = run.get();
+    if (win_with_error) {
+      REQUIRE(outcome.error);
+      CHECK_THROWS_WITH(std::rethrow_exception(outcome.error),
+                        ContainsSubstring("first scanless error"));
+      CHECK(outcome.failed);
+      CHECK(outcome.failure_detail == "first scanless error");
+    } else {
+      CHECK_FALSE(outcome.error);
+      CHECK_FALSE(outcome.failed);
+    }
+    REQUIRE(query_id.has_value());
+    CHECK_FALSE(runtime->window_completion(*query_id));
+  }
+  CHECK(runtime->admission_counts().active_queries == 0);
 }
 
 // ============================================================================

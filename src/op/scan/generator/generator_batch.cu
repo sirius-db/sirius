@@ -39,6 +39,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/tabulate.h>
 #include <thrust/transform.h>
@@ -364,7 +365,7 @@ drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   if (column_index >= spec.columns.size()) {
     throw std::out_of_range("sirius_generate: column " + std::to_string(column_index) +
@@ -378,25 +379,25 @@ drawn_column draw_column(const generator_spec& spec,
   const auto size_if         = [&](bool used) { return used ? static_cast<std::size_t>(rows) : 0; };
 
   drawn_column out{
-    rmm::device_uvector<std::int64_t>(
+    make_typed_column_buffer<std::int64_t>(
       size_if(column.type == value_type::int64 || column.type == value_type::varchar), stream, mr),
-    rmm::device_uvector<std::int32_t>(size_if(column.type == value_type::int32), stream, mr),
-    rmm::device_uvector<double>(size_if(column.type == value_type::float64), stream, mr),
+    make_typed_column_buffer<std::int32_t>(size_if(column.type == value_type::int32), stream, mr),
+    make_typed_column_buffer<double>(size_if(column.type == value_type::float64), stream, mr),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
     0};
   const thrust::counting_iterator<std::int64_t> first_row{0};
   switch (column.type) {
     case value_type::int32:
       thrust::transform(
-        policy, first_row, first_row + rows, out.ints32.begin(), int32_draw_fn{{params}});
+        policy, first_row, first_row + rows, out.ints32.data(), int32_draw_fn{{params}});
       break;
     case value_type::int64:
     case value_type::varchar:
-      thrust::transform(policy, first_row, first_row + rows, out.ints.begin(), int_draw_fn{params});
+      thrust::transform(policy, first_row, first_row + rows, out.ints.data(), int_draw_fn{params});
       break;
     case value_type::float64:
       thrust::transform(
-        policy, first_row, first_row + rows, out.doubles.begin(), double_draw_fn{params});
+        policy, first_row, first_row + rows, out.doubles.data(), double_draw_fn{params});
       break;
   }
 
@@ -421,7 +422,7 @@ drawn_column draw_column(const generator_spec& spec,
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             std::uint64_t batch_index,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            ::cuda::mr::device_resource_ref mr)
 {
   return generate_batch(spec, all_columns(spec), batch_index, stream, mr);
 }
@@ -430,7 +431,7 @@ std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             const std::vector<std::size_t>& output_columns,
                                             std::uint64_t batch_index,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            ::cuda::mr::device_resource_ref mr)
 {
   if (batch_index >= spec.num_batches) {
     throw std::out_of_range("sirius_generate: batch " + std::to_string(batch_index) +
@@ -464,7 +465,7 @@ std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
         break;
       case value_type::varchar:
         // format_varchar clamps negative keys to 0 itself.
-        columns.push_back(detail::format_varchar(drawn.ints,
+        columns.push_back(detail::format_varchar({drawn.ints.data(), drawn.ints.size()},
                                                  std::move(drawn.null_mask),
                                                  drawn.null_count,
                                                  column,

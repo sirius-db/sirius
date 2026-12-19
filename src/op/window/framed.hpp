@@ -25,8 +25,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cstdint>
@@ -212,7 +211,7 @@ framed_window_plan plan_framed_window(std::vector<cudf::data_type> const& input_
 std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
                                                     cudf::table_view sorted_input,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Evaluate @p plan over @p active_sorted_input (already projected to `plan.input_columns`)
@@ -224,7 +223,7 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
                                                            cudf::size_type cursor_offset,
                                                            cudf::size_type cursor_rows,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr);
+                                                           ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Plan and evaluate framed window aggregates over @p sorted_input in one call.
@@ -238,6 +237,6 @@ std::unique_ptr<cudf::table> evaluate_framed_window(
   window_order const& order,
   std::vector<framed_aggregate> const& aggregates,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

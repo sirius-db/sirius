@@ -51,6 +51,7 @@
 #include <cub/util_ptx.cuh>
 #include <cuda/cmath>
 #include <cuda/functional>
+#include <cuda/memory_resource>
 #include <cuda/std/algorithm>
 #include <cuda/std/functional>
 #include <cuda/std/limits>
@@ -497,7 +498,7 @@ void decode_rle_data(gpu_codec_run const& run,
                      cudf::data_type /*type*/,
                      uint32_t type_size,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   if (type_size != 1 && type_size != 2 && type_size != 4 && type_size != 8) {
     throw std::runtime_error("[gpu_decode_table]: viability invariant violated — RLE type_size " +

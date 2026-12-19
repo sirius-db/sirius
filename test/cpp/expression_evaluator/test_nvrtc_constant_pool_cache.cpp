@@ -127,7 +127,8 @@ class allocation_hook {
   /** What @p before_allocate throws fails the allocation that called it. */
   explicit allocation_hook(std::function<void()> before_allocate)
     : _before_allocate(std::move(before_allocate)),
-      _upstream(rmm::mr::set_current_device_resource(device_resource{hooked_resource{this}}))
+      _upstream(rmm::mr::set_current_device_resource(
+        ::cuda::mr::any_device_resource{hooked_resource{this}}))
   {
   }
   ~allocation_hook() { (void)rmm::mr::set_current_device_resource(std::move(_upstream)); }
@@ -135,8 +136,6 @@ class allocation_hook {
   allocation_hook& operator=(allocation_hook const&) = delete;
 
  private:
-  using device_resource = ::cuda::mr::any_resource<::cuda::mr::device_accessible>;
-
   /** The resource that was current before, behind the hook. */
   struct hooked_resource {
     void* allocate(::cuda::stream_ref stream,
@@ -171,7 +170,7 @@ class allocation_hook {
   };
 
   std::function<void()> _before_allocate;
-  device_resource _upstream;
+  ::cuda::mr::any_device_resource _upstream;
 };
 
 /**

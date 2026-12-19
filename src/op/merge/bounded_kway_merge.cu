@@ -27,6 +27,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/tabulate.h>
 
 #include <algorithm>
@@ -110,7 +111,7 @@ bounded_merge_result bounded_kway_merge(std::span<const cudf::table_view> window
                                         std::span<const std::uint8_t> truncated,
                                         cudf::size_type max_rows,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   validate(windows, keys, truncated, max_rows);
   const auto k       = windows.size();

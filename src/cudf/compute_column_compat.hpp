@@ -22,6 +22,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/transform.hpp>
 
+#include <cuda/memory_resource>
+
 #include <future>
 #include <memory>
 #include <utility>
@@ -54,7 +56,7 @@ template <typename Expression>
 std::unique_ptr<cudf::column> compute_column_jit(cudf::table_view const& input,
                                                  Expression const& expression,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   return name_cached_jit_failure(
     [&] { return cudf::compute_column_jit(input, expression, {}, stream, mr); });

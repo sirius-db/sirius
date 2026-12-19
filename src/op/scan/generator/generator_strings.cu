@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "cudf/column_data_buffer.hpp"
 #include "op/scan/generator/generator_detail.cuh"
 
 #include <cudf/column/column_factories.hpp>
@@ -21,6 +22,8 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/utilities/bit.hpp>
+
+#include <cuda/memory_resource>
 
 #include <limits>
 #include <stdexcept>
@@ -93,7 +96,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   // generate_batch has validated the column already; this guards direct callers.
   check_column(column);
@@ -130,7 +133,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
   return cudf::make_strings_column(
     rows,
     std::move(offsets),
-    chars.release(),
+    strings_data_buffer(std::move(chars)),
     null_count,
     null_count > 0 ? std::move(null_mask)
                    : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));

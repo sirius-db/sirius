@@ -42,6 +42,7 @@
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
@@ -65,7 +66,7 @@ namespace {
 
 ::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
 
-rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
+::cuda::mr::device_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 
 /// An INT32 column from host values; `nulls` marks which entries are null.
 std::unique_ptr<cudf::column> int32_column(std::vector<int32_t> const& values,
@@ -162,11 +163,11 @@ void add_group(IcebergDeleteData& data, EqualityDeleteGroup group)
 /// Routes cuDF's default device allocations through @p stats for a scope.
 struct scoped_device_resource {
   explicit scoped_device_resource(rmm::mr::statistics_resource_adaptor& stats)
-    : previous(cudf::set_current_device_resource(rmm::device_async_resource_ref{stats}))
+    : previous(cudf::set_current_device_resource(stats))
   {
   }
   ~scoped_device_resource() { cudf::set_current_device_resource(std::move(previous)); }
-  cuda::mr::any_resource<cuda::mr::device_accessible> previous;
+  ::cuda::mr::any_device_resource previous;
 };
 
 }  // namespace
@@ -453,8 +454,7 @@ TEST_CASE("iceberg equality delete - a group retains a bounded number of bytes p
 
   // The group is charged to the allocator it is handed. The ambient one belongs to whichever
   // device the calling thread has current, which on a planning thread need not be the scan's.
-  cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{
-    cudf::get_current_device_resource_ref()};
+  ::cuda::mr::any_device_resource const upstream{cudf::get_current_device_resource_ref()};
   rmm::mr::statistics_resource_adaptor handed{upstream};
   rmm::mr::statistics_resource_adaptor ambient{upstream};
   scoped_device_resource restore{ambient};
@@ -462,7 +462,7 @@ TEST_CASE("iceberg equality delete - a group retains a bounded number of bytes p
                                              {0},
                                              {cudf::table_view{{keys->view()}}},
                                     test_stream(),
-                                    rmm::device_async_resource_ref{handed});
+                                    ::cuda::mr::device_resource_ref{handed});
   auto const retained = handed.get_bytes_counter().value;
   REQUIRE(group.delete_table->num_rows() == rows);
   CHECK(retained >= int64_t{8} * rows);
@@ -494,11 +494,11 @@ TEST_CASE("iceberg equality delete - probing a batch stays within the row-group 
   add_group(*data, build_group({1}, {0}, {cudf::table_view{{second->view()}}}));
 
   rmm::mr::statistics_resource_adaptor stats{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
   scoped_device_resource restore{stats};
   equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0}}, {1, {0}}}};
   auto out =
-    filter.apply(std::move(batch), {}, test_stream(), rmm::device_async_resource_ref{stats});
+    filter.apply(std::move(batch), {}, test_stream(), ::cuda::mr::device_resource_ref{stats});
   REQUIRE(out->num_rows() == rows - 2);
   auto const peak = static_cast<std::size_t>(stats.get_bytes_counter().peak);
   CAPTURE(peak, batch_bytes);
@@ -593,8 +593,7 @@ TEST_CASE("iceberg equality delete - a delete file must match its manifest and k
   REQUIRE(written);
   REQUIRE_FALSE(written->HasError());
 
-  cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{
-    cudf::get_current_device_resource_ref()};
+  ::cuda::mr::any_device_resource const upstream{cudf::get_current_device_resource_ref()};
   rmm::mr::statistics_resource_adaptor handed{upstream};
   auto const path  = directory.file("delete.parquet");
   auto const bytes = static_cast<int64_t>(std::filesystem::file_size(path));
@@ -617,7 +616,7 @@ TEST_CASE("iceberg equality delete - a delete file must match its manifest and k
       discovery,
       std::vector<equality_build_resources>(
         devices,
-        {rmm::get_current_cuda_device(), test_stream(), rmm::device_async_resource_ref{handed}}));
+        {rmm::get_current_cuda_device(), test_stream(), ::cuda::mr::device_resource_ref{handed}}));
   };
   auto load = [&](int32_t field_id, duckdb::LogicalTypeId bound, int64_t rows, int64_t size) {
     return load_from(path, field_id, bound, rows, size);
@@ -651,13 +650,13 @@ TEST_CASE("iceberg equality delete - a delete file must match its manifest and k
     Catch::Matchers::ContainsSubstring("no S3 backend is available to read equality-delete file"));
   // Deletes that apply to no data file build nothing on any device: the payload is empty, and a
   // scan is not refused for groups that no data file maps to.
-  CHECK(load_delete_payload(
-          *con.context,
-          "table",
-          sirius::test::make_test_local_ioctx(),
-          unbuilt,
-          {equality_build_resources{
-            rmm::get_current_cuda_device(), test_stream(), rmm::device_async_resource_ref{handed}}})
+  CHECK(load_delete_payload(*con.context,
+                            "table",
+                            sirius::test::make_test_local_ioctx(),
+                            unbuilt,
+                            {equality_build_resources{rmm::get_current_cuda_device(),
+                                                      test_stream(),
+                                                      ::cuda::mr::device_resource_ref{handed}}})
           ->empty());
   // INT32 stored for a BIGINT key is the one accepted difference.
   auto const data    = load(1, duckdb::LogicalTypeId::BIGINT, 1, bytes);
@@ -703,8 +702,7 @@ TEST_CASE("iceberg equality delete - a second device probes keys held in its own
   if (!pooled) {
     options.gpu_resource_factory = [](int device, std::size_t) {
       rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-        rmm::mr::cuda_memory_resource{}};
+      return ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}};
     };
   }
   auto manager = sirius::test::operator_utils::initialize_memory_manager(2, std::move(options));

@@ -80,6 +80,7 @@ TEST_CASE("absent operator options take operator_params' defaults", "[config][co
   REQUIRE(op.max_broadcast_join_size.get() == 256_MiB);
   REQUIRE(op.mark_join_build_switch_ratio.get() == 8.0);
   REQUIRE(op.dynamic_filter_domain_coverage_threshold.get() == 0.9);
+  REQUIRE(op.iceberg_position_delete_max_files.get() == 16);
   REQUIRE(op.avg_variable_column_bytes.get() == 32_B);
   REQUIRE_FALSE(op.use_hw_decompression.get());
 
@@ -253,10 +254,13 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.enable_subquery_aggregate_reuse, true);
   check(op.pin_table_prove_unique_keys, true);
   check(op.pin_table_unique_exact_max_bytes, true);
+  check(op.iceberg_position_delete_max_files, true);
   check(op.enable_exists_minmax_rewrite, true);
   check(op.enable_partial_aggregate_below_join, true);
   check(op.enable_subquery_key_carry, true);
   check(op.enable_exists_from_aggregate, true);
+  check(op.stream_right_joins, true);
+  check(op.enable_narrowing_expression_pushdown, true);
   check(op.parquet_footer_statistics_max_remote_reads, true);
   check(op.parquet_footer_statistics_max_local_reads, true);
   check(op.admission_bytes_per_gpu, true);
@@ -274,6 +278,7 @@ TEST_CASE("operator validator boundaries", "[config][config_operator]")
                             "avg_variable_column_bytes: 0",
                             "max_sort_partition_memory_fraction: 1.5",
                             "mark_join_build_switch_ratio: -.inf",
+                            "iceberg_position_delete_max_files: 0",
                             "parquet_footer_statistics_max_remote_reads: -2",
                             "parquet_footer_statistics_max_local_reads: -2"}) {
     std::string_view const text = entry;

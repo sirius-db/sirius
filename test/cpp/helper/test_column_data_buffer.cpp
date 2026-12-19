@@ -27,6 +27,7 @@
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -88,7 +89,7 @@ TEST_CASE("Column character buffers retain byte ownership and allocator alignmen
   resource_state resource;
   counting_resource allocator{&resource};
   auto const stream = ::cuda::stream_ref{cudaStreamPerThread};
-  auto const mr     = rmm::device_async_resource_ref{allocator};
+  auto const mr     = ::cuda::mr::device_resource_ref{allocator};
   {
     auto data = sirius::make_column_data_buffer(17, stream, mr);
     REQUIRE(data.size() == 17);
@@ -115,7 +116,7 @@ TEST_CASE("Empty column character buffers need neither allocation nor copy", "[c
   auto const stream = ::cuda::stream_ref{cudaStreamPerThread};
   {
     auto data = sirius::copy_column_data_buffer(
-      nullptr, 0, stream, rmm::device_async_resource_ref{allocator});
+      nullptr, 0, stream, ::cuda::mr::device_resource_ref{allocator});
     auto chars = sirius::strings_data_buffer(std::move(data));
     REQUIRE(chars.size() == 0);
     REQUIRE(chars.data() == nullptr);
@@ -131,7 +132,7 @@ TEST_CASE("Columns adopt and release character storage without reallocating",
   resource_state resource;
   counting_resource allocator{&resource};
   auto const stream = ::cuda::stream_ref{cudaStreamPerThread};
-  auto const mr     = rmm::device_async_resource_ref{allocator};
+  auto const mr     = ::cuda::mr::device_resource_ref{allocator};
   {
     auto data = sirius::make_column_data_buffer(17, stream, mr);
     cudf::column column{cudf::data_type{cudf::type_id::UINT8},
@@ -144,6 +145,31 @@ TEST_CASE("Columns adopt and release character storage without reallocating",
     REQUIRE(contents.data->size() == 17);
     REQUIRE(static_cast<void*>(contents.data->data()) == resource.storage.data());
     REQUIRE(contents.data->stream() == stream);
+    REQUIRE(resource.allocations == 1);
+    REQUIRE(resource.deallocations == 0);
+  }
+  REQUIRE(resource.deallocations == 1);
+  REQUIRE(resource.matching_free);
+  REQUIRE(resource.deallocation_stream == stream.get());
+}
+
+TEST_CASE("Typed string buffers transfer their allocation to column storage",
+          "[column_data_buffer]")
+{
+  resource_state resource;
+  counting_resource allocator{&resource};
+  auto const stream = ::cuda::stream_ref{cudaStreamPerThread};
+  auto const mr     = ::cuda::mr::device_resource_ref{allocator};
+  {
+    auto input = sirius::make_typed_column_buffer<char>(17, stream, mr);
+    REQUIRE(resource.allocated_alignment == alignof(char));
+    auto chars = sirius::strings_data_buffer(std::move(input));
+    using expected_buffer =
+      decltype(sirius::strings_data_buffer(std::declval<sirius::column_data_buffer>()));
+    static_assert(std::is_same_v<decltype(chars), expected_buffer>);
+    REQUIRE(chars.size() == 17);
+    REQUIRE(static_cast<void*>(chars.data()) == resource.storage.data());
+    REQUIRE(chars.stream() == stream);
     REQUIRE(resource.allocations == 1);
     REQUIRE(resource.deallocations == 0);
   }

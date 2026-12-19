@@ -74,11 +74,11 @@ mod generated {
 }
 pub use generated::SIRIUS_BINDGEN_ABI_VERSION as SIRIUS_ABI_VERSION;
 pub use generated::{
-    SIRIUS_ALLOCATION_FAILURE, SIRIUS_BINDING_MISMATCH, SIRIUS_COMPARISON_EQUAL,
+    SIRIUS_ALLOCATION_FAILURE, SIRIUS_BINDING_MISMATCH, SIRIUS_CANCELLED, SIRIUS_COMPARISON_EQUAL,
     SIRIUS_COMPARISON_GREATER, SIRIUS_COMPARISON_GREATER_EQUAL, SIRIUS_COMPARISON_LESS,
     SIRIUS_COMPARISON_LESS_EQUAL, SIRIUS_COMPARISON_NOT_EQUAL, SIRIUS_CONFIGURATION_IO,
     SIRIUS_CONTEXT_INITIALIZATION, SIRIUS_INTERNAL_ERROR, SIRIUS_INVALID_ARGUMENT,
-    SIRIUS_INVALID_CONFIGURATION, SIRIUS_MALFORMED_YAML, SIRIUS_NODE_FILTER,
+    SIRIUS_INVALID_CONFIGURATION, SIRIUS_MALFORMED_YAML, SIRIUS_NODE_FILTER, SIRIUS_NODE_OUTPUT,
     SIRIUS_NODE_PARQUET_SCAN, SIRIUS_SOURCE_MISMATCH, SIRIUS_SUCCESS, SIRIUS_TYPE_BOOLEAN,
     SIRIUS_TYPE_INT64, SIRIUS_UNSUPPORTED, sirius_comparison, sirius_context_config_builder_build,
     sirius_context_config_builder_create, sirius_context_config_builder_from_yaml,
@@ -90,7 +90,7 @@ pub use generated::{
     sirius_expression_retain, sirius_expression_type, sirius_field, sirius_plan_describe,
     sirius_plan_filter, sirius_plan_from_root, sirius_plan_from_substrait,
     sirius_plan_node_get_kind, sirius_plan_node_input, sirius_plan_node_kind,
-    sirius_plan_node_release, sirius_plan_node_retain, sirius_plan_node_schema,
+    sirius_plan_node_release, sirius_plan_node_retain, sirius_plan_node_schema, sirius_plan_output,
     sirius_plan_release, sirius_plan_retain, sirius_plan_root, sirius_plan_scan_parquet,
     sirius_schema_create, sirius_schema_field, sirius_schema_field_count, sirius_schema_release,
     sirius_schema_retain, sirius_status,

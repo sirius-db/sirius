@@ -16,6 +16,7 @@
 
 #include "catch.hpp"
 #include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 #include "operator/merge/merge_test_utils.hpp"
 
@@ -37,6 +38,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -58,12 +60,13 @@ using sirius::op::merge::detail::gather_kway;
 
 ::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
 
-rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
+::cuda::mr::device_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 
 template <typename T>
-rmm::device_buffer to_device_buffer(std::vector<T> const& host)
+sirius::column_data_buffer to_device_buffer(std::vector<T> const& host)
 {
-  return rmm::device_buffer{host.data(), host.size() * sizeof(T), test_stream(), test_mr()};
+  return sirius::copy_column_data_buffer(
+    host.data(), host.size() * sizeof(T), test_stream(), test_mr());
 }
 
 template <typename T>
@@ -128,12 +131,12 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& value
                                                        sirius::test::merge_utils::no_null_mask(),
                                                        0);
   auto [mask, null_count] = make_mask(validity);
-  return cudf::make_strings_column(
-    static_cast<cudf::size_type>(values.size()),
-    std::move(offsets_column),
-    rmm::device_buffer{chars.data(), chars.size(), test_stream(), test_mr()},
-    null_count,
-    std::move(mask));
+  return cudf::make_strings_column(static_cast<cudf::size_type>(values.size()),
+                                   std::move(offsets_column),
+                                   sirius::strings_data_buffer(sirius::copy_column_data_buffer(
+                                     chars.data(), chars.size(), test_stream(), test_mr())),
+                                   null_count,
+                                   std::move(mask));
 }
 
 /// A STRING column whose offsets child is INT64 (the large-strings layout), whatever its size.
@@ -153,12 +156,12 @@ std::unique_ptr<cudf::column> make_large_strings(std::vector<std::string> const&
                                                        sirius::test::merge_utils::no_null_mask(),
                                                        0);
   auto [mask, null_count] = make_mask(validity);
-  return cudf::make_strings_column(
-    static_cast<cudf::size_type>(values.size()),
-    std::move(offsets_column),
-    rmm::device_buffer{chars.data(), chars.size(), test_stream(), test_mr()},
-    null_count,
-    std::move(mask));
+  return cudf::make_strings_column(static_cast<cudf::size_type>(values.size()),
+                                   std::move(offsets_column),
+                                   sirius::strings_data_buffer(sirius::copy_column_data_buffer(
+                                     chars.data(), chars.size(), test_stream(), test_mr())),
+                                   null_count,
+                                   std::move(mask));
 }
 
 /// Sets an environment variable for the scope, restoring its previous value (or absence) after.

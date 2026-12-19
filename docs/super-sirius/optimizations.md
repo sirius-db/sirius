@@ -97,7 +97,7 @@ look-ahead is not a user-selectable YAML setting.
 **Mechanism:** `compute_hash_join_partition_strategy()` selects BUILD_PROBE mode when:
 - `num_partitions <= num_gpus` (one hash table per partition, at most one partition per GPU; reduces to a single partition when `num_gpus == 1`)
 - two independent per-GPU bounds hold: the estimated cuco hash-table bytes (measured build rows x 16 B; unavailable row counts decline admission including MARK) stay under `max_build_hash_table_bytes`, and the folded build payload that stays GPU-resident for the whole probe stream stays under `max_build_probe_resident_bytes`; the build must fold to a single batch per partition
-- the join is neither RIGHT-family, `MIXED_JOIN`, nor full `OUTER`
+- the join is not `RIGHT_SEMI`, `RIGHT_ANTI` (kept-build joins aside), `MIXED_JOIN` or full `OUTER`, nor a `RIGHT` join while `stream_right_joins` is off; a streamed RIGHT join is never broadcast (see [Operators](operators.md))
 
 In BUILD_PROBE mode, each partition's first task builds a `cudf::hash_join` hash table and caches it; subsequent tasks for that partition only probe.
 
@@ -136,6 +136,16 @@ Two fast paths live inside the dense path. When every slot in the domain is occu
 - `src/op/aggregate/dense_count_join_impl.hpp` — `dense_count_layout`, `dense_count_semantics`, `dense_count_bounds`, `dense_count_state`
 
 **Config:** `enable_dense_count_join` (default: `true`, see [Configuration](configuration.md)); the histogram byte budget is engine-internal and not user-tunable. Operator entry: [Operators](operators.md).
+
+### Counted Outer-Join Column as a Flag
+
+**Motivation:** A column that a query only counts across an outer join (TPC-H Q13's `count(o_orderkey)`) crosses the exchange and the join at full width, although only whether it is NULL is read.
+
+**Mechanism:** `narrow_outer_join_counts` runs on Sirius's copy of the optimized plan. Under an aggregate directly over a LEFT or RIGHT comparison join, it rewrites a plain `COUNT(col)` (no DISTINCT, FILTER or ORDER BY) whose column comes from the NULL-extended side, is wider than one byte, and is read nowhere else in the join or the aggregate. A projection below the join replaces `col` with the BOOLEAN `CASE WHEN col IS NOT NULL THEN TRUE END`, which is NULL exactly where `col` is, and the aggregate counts that flag. The plan a CPU fallback runs is not touched.
+
+**Code path:** `src/transparent/narrow_outer_join_counts.cpp`, called from `sirius_optimizer_hook`
+
+**Config:** none; the pass always runs.
 
 ### Subquery Aggregates from the Delim CTE's Rows
 
