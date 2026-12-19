@@ -319,7 +319,7 @@ All commands run from the **project root** directory.
 
 ### TPC-H benchmark with performance_test.py (primary runner)
 
-`performance_test.py` is the canonical TPC-H runner shared by the `benchmark` and `profile-analyzer` skills. Pass `--scale-factor` explicitly so Q11's `FRACTION` parameter is rendered as `0.0001 / SF`; omitting it temporarily defaults to SF1 with a warning for compatibility. With `--data-source parquet` (default) it registers TPC-H tables as parquet views over a single in-memory DuckDB connection per engine; with `--data-source duckdb` it opens a `.duckdb` file directly (read-only) and queries its native tables (GPU-native `seq_scan`). Either way it runs each query for N iterations and produces a structured per-query benchmark directory, and pinning works for both sources.
+`performance_test.py` is the canonical TPC-H runner shared by the `benchmark` and `profile-analyzer` skills. Pass `--scale-factor` explicitly so Q11's `FRACTION` parameter is rendered as `0.0001 / SF` to 4 significant digits; omitting it temporarily defaults to SF1 with a warning for compatibility. With `--data-source parquet` (default) it registers TPC-H tables as parquet views over a single in-memory DuckDB connection per engine; with `--data-source duckdb` it opens a `.duckdb` file directly (read-only) and queries its native tables (GPU-native `seq_scan`). Either way it runs each query for N iterations and produces a structured per-query benchmark directory, and pinning works for both sources.
 
 ```bash
 export SIRIUS_CONFIG_FILE=$(pwd)/test/cpp/integration/integration.yaml
@@ -628,7 +628,7 @@ rows the power run left behind. This matches the spec's continuous sequence and 
 copy and pin. The single modes each pin a fresh copy of the input.
 
 Substitution parameters are fixed by default: every stream runs the same literals from
-`queries.py`, so passes stay comparable and validation can diff GPU vs CPU. `--vary-predicates`
+`queries.py` (the TPC-H validation parameters), so passes stay comparable and validation can diff GPU vs CPU. `--vary-predicates`
 instead runs the per-stream query sets that `generate_tpch_queries.sh` builds with `qgen`, the
 reference parameter generator, which is what an official run requires. Stream seeding follows
 spec clause 2.1.3.3: stream n is generated with `qgen -r <seed0 + n>` (the power stream 0 runs on
@@ -976,7 +976,9 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 
 ## Query Files
 
-- `tpch_queries/orig/q*.sql` — Plain SQL queries used by both Sirius and DuckDB runners
+- `tpch_queries/orig/q*.sql` — the 22 TPC-H queries with the validation parameters, as DuckDB's
+  `tpch_queries()` gives them. `queries.py` reads them, and `queries.py render <SF>` writes a copy
+  with Q11's fraction set to `0.0001 / SF` (4 significant digits) for the shell runners.
 
 ## Key Files
 

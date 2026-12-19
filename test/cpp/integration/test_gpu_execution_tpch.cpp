@@ -197,7 +197,7 @@ class GPUExecutionFixtureBase {
     auto const run = [&] {
       if (!bind_env(1)) { return; }
       sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
-      compare_gpu_vs_cpu(std::string{spec.sql}, spec.float_tolerance);
+      compare_gpu_vs_cpu(spec.sql(), spec.float_tolerance);
     };
     if (!spec.retry_once) {
       run();
@@ -4196,268 +4196,268 @@ TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 1",
                 "[integration][gpu_execution][TPC-H][Q1]",
-                sirius::test::kTpchQ1,
+                sirius::test::read_tpch_query_file(1),
                 sirius::test::kTpchQueries[0].float_tolerance)
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 1 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q1]",
-                sirius::test::kTpchQ1,
+                sirius::test::read_tpch_query_file(1),
                 sirius::test::kTpchQueries[0].float_tolerance)
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 2",
                 "[integration][gpu_execution][TPC-H][Q2]",
-                sirius::test::kTpchQ2)
+                sirius::test::read_tpch_query_file(2))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 2 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q2]",
-                sirius::test::kTpchQ2)
+                sirius::test::read_tpch_query_file(2))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 3",
                 "[integration][gpu_execution][TPC-H][Q3]",
-                sirius::test::kTpchQ3)
+                sirius::test::read_tpch_query_file(3))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 3 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q3]",
-                sirius::test::kTpchQ3)
+                sirius::test::read_tpch_query_file(3))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for_retrying_once,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 4",
                 "[integration][gpu_execution][TPC-H][Q4]",
-                sirius::test::kTpchQ4)
+                sirius::test::read_tpch_query_file(4))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for_retrying_once,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 4 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q4]",
-                sirius::test::kTpchQ4)
+                sirius::test::read_tpch_query_file(4))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 5",
                 "[integration][gpu_execution][TPC-H][Q5]",
-                sirius::test::kTpchQ5)
+                sirius::test::read_tpch_query_file(5))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 5 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q5]",
-                sirius::test::kTpchQ5)
+                sirius::test::read_tpch_query_file(5))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 6",
                 "[integration][gpu_execution][TPC-H][Q6]",
-                sirius::test::kTpchQ6)
+                sirius::test::read_tpch_query_file(6))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 6 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q6]",
-                sirius::test::kTpchQ6)
+                sirius::test::read_tpch_query_file(6))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 7",
                 "[integration][gpu_execution][TPC-H][Q7]",
-                sirius::test::kTpchQ7)
+                sirius::test::read_tpch_query_file(7))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 7 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q7]",
-                sirius::test::kTpchQ7)
+                sirius::test::read_tpch_query_file(7))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 8",
                 "[integration][gpu_execution][TPC-H][Q8]",
-                sirius::test::kTpchQ8)
+                sirius::test::read_tpch_query_file(8))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 8 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q8]",
-                sirius::test::kTpchQ8)
+                sirius::test::read_tpch_query_file(8))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 9",
                 "[integration][gpu_execution][TPC-H][Q9]",
-                sirius::test::kTpchQ9)
+                sirius::test::read_tpch_query_file(9))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 9 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q9]",
-                sirius::test::kTpchQ9)
+                sirius::test::read_tpch_query_file(9))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 10",
                 "[integration][gpu_execution][TPC-H][Q10]",
-                sirius::test::kTpchQ10)
+                sirius::test::read_tpch_query_file(10))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 10 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q10]",
-                sirius::test::kTpchQ10)
+                sirius::test::read_tpch_query_file(10))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 11",
                 "[integration][gpu_execution][TPC-H][Q11]",
-                sirius::test::kTpchQ11)
+                sirius::test::read_tpch_query_file(11))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 11 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q11]",
-                sirius::test::kTpchQ11)
+                sirius::test::read_tpch_query_file(11))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 12",
                 "[integration][gpu_execution][TPC-H][Q12]",
-                sirius::test::kTpchQ12)
+                sirius::test::read_tpch_query_file(12))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 12 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q12]",
-                sirius::test::kTpchQ12)
+                sirius::test::read_tpch_query_file(12))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 13",
                 "[integration][gpu_execution][TPC-H][Q13]",
-                sirius::test::kTpchQ13)
+                sirius::test::read_tpch_query_file(13))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 13 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q13]",
-                sirius::test::kTpchQ13)
+                sirius::test::read_tpch_query_file(13))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 14",
                 "[integration][gpu_execution][TPC-H][Q14]",
-                sirius::test::kTpchQ14)
+                sirius::test::read_tpch_query_file(14))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 14 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q14]",
-                sirius::test::kTpchQ14)
+                sirius::test::read_tpch_query_file(14))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 15",
                 "[integration][gpu_execution][TPC-H][Q15]",
-                sirius::test::kTpchQ15)
+                sirius::test::read_tpch_query_file(15))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 15 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q15]",
-                sirius::test::kTpchQ15)
+                sirius::test::read_tpch_query_file(15))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 16",
                 "[integration][gpu_execution][TPC-H][Q16]",
-                sirius::test::kTpchQ16)
+                sirius::test::read_tpch_query_file(16))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 16 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q16]",
-                sirius::test::kTpchQ16)
+                sirius::test::read_tpch_query_file(16))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 17",
                 "[integration][gpu_execution][TPC-H][Q17]",
-                sirius::test::kTpchQ17)
+                sirius::test::read_tpch_query_file(17))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 17 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q17]",
-                sirius::test::kTpchQ17)
+                sirius::test::read_tpch_query_file(17))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 18",
                 "[integration][gpu_execution][TPC-H][Q18]",
-                sirius::test::kTpchQ18)
+                sirius::test::read_tpch_query_file(18))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 18 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q18]",
-                sirius::test::kTpchQ18)
+                sirius::test::read_tpch_query_file(18))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 19",
                 "[integration][gpu_execution][TPC-H][Q19]",
-                sirius::test::kTpchQ19)
+                sirius::test::read_tpch_query_file(19))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 19 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q19]",
-                sirius::test::kTpchQ19)
+                sirius::test::read_tpch_query_file(19))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 20",
                 "[integration][gpu_execution][TPC-H][Q20]",
-                sirius::test::kTpchQ20)
+                sirius::test::read_tpch_query_file(20))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for_without_warnings,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 20 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q20]",
-                sirius::test::kTpchQ20,
+                sirius::test::read_tpch_query_file(20),
                 {"output batch"})
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 21",
                 "[integration][gpu_execution][TPC-H][Q21]",
-                sirius::test::kTpchQ21)
+                sirius::test::read_tpch_query_file(21))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 21 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q21]",
-                sirius::test::kTpchQ21)
+                sirius::test::read_tpch_query_file(21))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 22",
                 "[integration][gpu_execution][TPC-H][Q22]",
-                sirius::test::kTpchQ22)
+                sirius::test::read_tpch_query_file(22))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 22 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q22]",
-                sirius::test::kTpchQ22)
+                sirius::test::read_tpch_query_file(22))
 
 // The 22 queries again under nvrtc_jit, on one GPU over the native scan. Each process compiles a
 // kernel once per expression shape; CI keeps the on-disk kernel cache (SIMPATICO_JIT_CACHE_DIR)

@@ -20,8 +20,11 @@ class RunnerLogChecks:
         queries.mkdir(parents=True)
         self.runner = scripts / self.runner_name
         shutil.copyfile(Path(__file__).with_name(self.runner_name), self.runner)
-        for query in (1, 2):
+        shutil.copyfile(Path(__file__).with_name("queries.py"), scripts / "queries.py")
+        # queries.py loads all 22 files and renders Q11's SF1 fraction.
+        for query in range(1, 23):
             (queries / f"q{query}.sql").write_text(f"SELECT {query};\n")
+        (queries / "q11.sql").write_text("SELECT 11 * 0.0001000000;\n")
         self.setup_sql = self.root / "setup.sql"
         self.setup_sql.write_text("-- Test views are supplied by the fake shell.\n")
         self.database = self.root / "tpch.duckdb"
@@ -79,6 +82,7 @@ class RunnerLogChecks:
             os.environ,
             OUTPUT_DIR=str(self.output),
             TMPDIR=str(self.temp),
+            XDG_CACHE_HOME=str(self.root / "cache"),
             TPCH_TEST_LOG_DIR=str(self.logs),
             TPCH_TEST_EXIT=str(exit_code),
         )

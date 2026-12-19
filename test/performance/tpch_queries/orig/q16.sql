@@ -1,30 +1,29 @@
-select
-  p.p_brand,
-  p.p_type,
-  p.p_size,
-  count(distinct ps.ps_suppkey) as supplier_cnt
-from
-  partsupp ps,
-  part p
-where
-  p.p_partkey = ps.ps_partkey
-  and p.p_brand <> 'Brand#21'
-  and p.p_type not like 'MEDIUM PLATED%'
-  and p.p_size in (38, 2, 8, 31, 44, 5, 14, 24)
-  and ps.ps_suppkey not in (
-    select
-      s.s_suppkey
-    from
-      supplier s
-    where
-      s.s_comment like '%Customer%Complaints%'
-  )
-group by
-  p.p_brand,
-  p.p_type,
-  p.p_size
-order by
-  supplier_cnt desc,
-  p.p_brand,
-  p.p_type,
-  p.p_size;
+SELECT
+    p_brand,
+    p_type,
+    p_size,
+    count(DISTINCT ps_suppkey) AS supplier_cnt
+FROM
+    partsupp,
+    part
+WHERE
+    p_partkey = ps_partkey
+    AND p_brand <> 'Brand#45'
+    AND p_type NOT LIKE 'MEDIUM POLISHED%'
+    AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)
+    AND ps_suppkey NOT IN (
+        SELECT
+            s_suppkey
+        FROM
+            supplier
+        WHERE
+            s_comment LIKE '%Customer%Complaints%')
+GROUP BY
+    p_brand,
+    p_type,
+    p_size
+ORDER BY
+    supplier_cnt DESC,
+    p_brand,
+    p_type,
+    p_size;
