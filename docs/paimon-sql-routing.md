@@ -6,19 +6,28 @@ plan for the entire statement. A scan name can block acceleration. It
 does not establish the identity of the provider or grant permission to
 read files directly.
 
-| Session settings | Behavior for a bound Paimon scan |
+| Session settings | When the scan cannot be accelerated |
 | --- | --- |
 | `gpu_execution=false` | DuckDB runs the query without Sirius interception. |
 | `gpu_execution=true`, `enable_duckdb_fallback=true` | Keep the original plan only if all sources allow CPU execution. |
 | `gpu_execution=true`, `enable_duckdb_fallback=false` | Refuse the query before execution. |
 
-These rules apply with or without the Paimon planning SDK.
-The session boolean `enable_paimon_gpu` defaults to false. Setting it to
-true requests a check of the original and optimized bindings. Even a
-verified provider cannot authorize independent reads of the splits.
-Sirius keeps the original binding and never opens an SDK reader.
-With fallback disabled the error includes the reason for each captured
-input. A changed binding fails the check even when fallback is enabled.
+The session boolean `enable_paimon_gpu` defaults to false. When enabled,
+Sirius compares the original binding, optimized scan and physical plan.
+A changed identity fails even with fallback enabled. A provider alone
+cannot authorize independent reads. A build without the SDK split
+descriptor or the native scan uses the table above.
+
+With both components, a local, directly executed SELECT can use the
+native reader. Each occurrence must retain its bound snapshot and schema,
+pass resource admission and receive eligible SDK splits. The reader
+supports BIGINT and DECIMAL(12,2) or DECIMAL(15,2) on eligible append
+files and the supported two-field keyed layouts with deletion vectors
+or merge-on-read. A keyed reader reads both fields and restores the
+requested projection before applying residual filters. Partitioned
+tables, mixed sources and prepared execution stay outside this path.
+A missing snapshot, stale validated plan or late native failure cannot
+trigger a second bind or whole-query replay.
 
 The supported provider is the signed Linux amd64 Community build for
 DuckDB 8d78114e90, paimon v0.1.4-cyanoptera (587ede24). On first request
@@ -95,7 +104,7 @@ pixi run "$build/test/cpp/sirius_unittest" '[paimon_sql_policy]'
 pixi run "$build/test/cpp/sirius_unittest" '[paimon_signed_sql]'
 ```
 
-The first filter selects four cases, including session setting validation,
+The first filter selects policy cases, including session setting validation,
 an eliminated scan, COPY and a COPY inside a CTE. The second selects one
 signed SQL case. It publishes snapshot 2 after binding snapshot 1, checks
 a prepared request after snapshot 1 expires, refuses an unpaired inlined
@@ -103,4 +112,9 @@ CTE, and runs a join in both snapshot orders. The predicate reads `amount`
 while only `id` is projected. A temporary Paimon table checks swapped
 BIGINT aliases in both predicate directions and the output column names.
 It also checks refusal with fallback disabled and a forced CPU control.
-These tests check planning refusal and CPU results.
+In a native build the signed test requires GPU execution of the single
+scan and two-snapshot join with fallback disabled. In a policy-only build
+it requires refusal with fallback disabled and checks CPU results.
+The provider accepts at most 64 options and the schema check permits at
+most 64 columns. The first successful check hashes the loaded file once
+per connection. Unsuccessful checks may be retried.

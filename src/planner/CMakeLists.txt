@@ -55,3 +55,8 @@ target_sources(
           sirius_plan_sort_exchange.cpp
           sirius_plan_top_n.cpp
           sirius_plan_window.cpp)
+
+if(SIRIUS_PAIMON_NATIVE_SCAN)
+  target_compile_definitions(sirius_objects PRIVATE SIRIUS_PAIMON_NATIVE_SCAN=1)
+  target_sources(sirius_objects PRIVATE paimon_connector.cpp)
+endif()

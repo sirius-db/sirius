@@ -1710,7 +1710,11 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     REQUIRE(con.ExtractPlan("SELECT 43"));
     auto plan = con.ExtractPlan(scan(1));
     CHECK(state->has_bound_paimon());
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    CHECK(state->take_captured_plan_if_current() != nullptr);
+#else
     CHECK(state->take_captured_plan_if_current() == nullptr);
+#endif
     auto* get = find_policy_get(*plan);
     REQUIRE(get);
     std::unique_ptr<sirius::planner::paimon_metadata_provider const> verified;
@@ -1751,6 +1755,16 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     CHECK(unverified.inputs.front().field_ids.empty());
   }
   auto const prior = context->get_transparent_execution_stats();
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  rows(join, expected);
+  auto after = context->get_transparent_execution_stats();
+  CHECK(after.executions == prior.executions + 2);
+  CHECK(after.fallbacks == prior.fallbacks);
+  CHECK(after.fallback_replans == prior.fallback_replans);
+  CHECK(after.runtime_fallbacks == prior.runtime_fallbacks);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+#else
   auto denied      = con.Query(join);
   REQUIRE(denied->HasError());
   CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
@@ -1770,6 +1784,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(after.fallbacks == before.fallbacks + 1);
   CHECK(after.fallback_replans == before.fallback_replans);
   CHECK(after.executions == before.executions);
+#endif
   auto const swapped =
     "SELECT x.id*10+y.id AS id FROM (" + scan(2) + ") x CROSS JOIN (" + scan(1) + ") y";
   rows(swapped, {{"11"}, {"11"}, {"11"}, {"11"}, {"31"}, {"31"}});
@@ -1874,6 +1889,17 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     CHECK(after.executions == before.executions);
   };
   std::string const query = "SELECT id FROM paimon_scan() WHERE amount IS NULL";
+  SECTION("QueryBegin clears an abandoned Paimon extraction without QueryEnd")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    REQUIRE(con.ExtractPlan(query));
+    auto state = duckdb::get_sirius_connection_state(*con.context);
+    REQUIRE(state);
+    REQUIRE(state->has_bound_paimon());
+    state->QueryBegin(*con.context);
+    CHECK_FALSE(state->has_bound_paimon());
+    CHECK_FALSE(state->take_captured_plan_if_current());
+  }
   SECTION("An unverified provider cannot authorize GPU execution")
   {
     fixture.run_ok("SET enable_paimon_gpu=true");

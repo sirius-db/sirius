@@ -123,6 +123,7 @@ class SiriusConnectionState : public ClientContextState {
   void QueryBegin(ClientContext& context) final
   {
     if (is_internal_query_active()) return;
+    bound_paimon_.reset();
     captured_plan_.reset();
     captured_original_views_.reset();
     staged_cte_reader_proofs_.reset();
@@ -214,6 +215,12 @@ class SiriusConnectionState : public ClientContextState {
     bound_paimon_->check_optimized(plan, context, paimon_provider_.get());
   }
   [[nodiscard]] bool has_bound_paimon() const noexcept { return bound_paimon_.has_value(); }
+  [[nodiscard]] bool has_paimon_inputs() const noexcept
+  {
+    return bound_paimon_ && !bound_paimon_->inputs.empty();
+  }
+  auto* paimon_request() noexcept { return bound_paimon_ ? &*bound_paimon_ : nullptr; }
+  auto const* paimon_provider() const noexcept { return paimon_provider_.get(); }
   [[nodiscard]] size_t paimon_input_count() const noexcept
   {
     return bound_paimon_ ? bound_paimon_->inputs.size() : 0;

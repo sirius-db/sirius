@@ -27,6 +27,9 @@
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/subquery_aggregate_reuse.hpp"
 #include "sirius_context.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "planner/paimon_connector.hpp"
+#endif
 #include "transparent/connection_provenance.hpp"
 #include "transparent/join_dimension_after_aggregate.hpp"
 #include "transparent/narrow_outer_join_counts.hpp"
@@ -302,6 +305,7 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
     // QueryEnd. Only this pre-hook's scans can veto this optimizer run.
     if (contains_paimon_scan(plan)) {
       conn_state->capture_bound_paimon(plan, context);
+      conn_state->stage_cte_reader_proofs(nullptr);
       return;
     }
     conn_state->clear_bound_paimon();
@@ -511,7 +515,21 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
 
   // A table-function copy can rebind the latest snapshot. Keep this exact CPU plan.
   if (conn_state->has_bound_paimon() || contains_paimon_scan(*plan)) {
+    // Identity drift invalidates even CPU execution. Only an unsupported GPU copy may decline.
     conn_state->check_bound_paimon(*plan, context);
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    if (conn_state->has_paimon_inputs() && conn_state->paimon_provider()) {
+      try {
+        auto copy = sirius::planner::copy_paimon_query(
+          plan, *conn_state->paimon_request(), context, input.optimizer.binder);
+        conn_state->set_captured_original_views(
+          sirius::op::scan::capture_bound_read_views(*plan, context));
+        conn_state->set_captured_plan(std::move(copy));
+      } catch (duckdb::NotImplementedException const&) {
+        // Finalization still enforces the original statement's fallback policy.
+      }
+    }
+#endif
     return;
   }
 

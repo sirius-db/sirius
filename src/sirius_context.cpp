@@ -16,6 +16,8 @@
 
 #include "sirius_context.hpp"
 
+#include <duckdb/common/enums/prepared_statement_mode.hpp>
+
 #include "compression/spill_compression.hpp"
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
@@ -1635,6 +1637,11 @@ std::string SiriusContext::describe_distributed_plan(ClientContext& context, std
   std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
   if (conn_state) {
     plan_statement();
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    // Do not copy or replan a local binding for a distributed description.
+    if (conn_state->has_bound_paimon())
+      throw NotImplementedException("Paimon native scans require local execution");
+#endif
     // No distributed plan to describe: the statement stays with DuckDB when it runs, too
     // (should_use_duckdb decides both). The empty description says so: encode() never returns
     // one.
@@ -2536,9 +2543,34 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   // EXECUTE only names the statement. Before a SQL replan, check the saved syntax
   // too, in case DuckDB eliminated the scan with extension hooks disabled.
   auto const physical_paimon = sirius::transparent::contains_paimon_scan(source_policy);
-  if ((conn_state && conn_state->has_bound_paimon()) || physical_paimon ||
+  bool retained_paimon = false;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  retained_paimon = physical_paimon && conn_state && conn_state->all_paimon_inputs_verified() &&
+                    !query_operator_options(context)->distributed() &&
+                    logical_plan && logical_original_views && !conn_state->plan_rewritten() &&
+                    mode == PreparedStatementMode::PREPARE_AND_EXECUTE &&
+                    statement.statement_type == StatementType::SELECT_STATEMENT &&
+                    source_policy.discovery_complete &&
+                    source_policy.scans.size() == conn_state->paimon_request()->inputs.size() &&
+                    std::all_of(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
+                      return scan.source == sirius::transparent::byte_source_class::native_reader;
+                    });
+#endif
+  if (!retained_paimon && ((conn_state && conn_state->has_bound_paimon()) || physical_paimon ||
       (!logical_plan && underlying->unbound_statement &&
-       sirius::transparent::contains_paimon_scan(*underlying->unbound_statement))) {
+       sirius::transparent::contains_paimon_scan(*underlying->unbound_statement)))) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    // No takeover or SDK preparation occurred. Running the original bound
+    // DuckDB plan here cannot replay a native scan or rebind its snapshot.
+    // Preserve every other source veto, including mixed-plan restrictions.
+    for (auto& scan : source_policy.scans) {
+      if (scan.source == sirius::transparent::byte_source_class::native_reader &&
+          scan.function_name == "paimon_scan") {
+        scan.permits_cpu_replay = true;
+        scan.reason.clear();
+      }
+    }
+#endif
     auto const allow_fallback = duckdb_fallback_enabled(context);
     sirius::transparent::require_bound_paimon_fallback(
       source_policy,
@@ -2620,9 +2652,9 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // Copy can rebind table functions, whose bind callbacks may acquire maintenance access.
     // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
     duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
-    bool plan_is_copyable = true;
+    bool plan_is_copyable = !retained_paimon;
     try {
-      validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
+      if (plan_is_copyable) validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
     } catch (NotImplementedException&) {
       plan_is_copyable = false;
     }

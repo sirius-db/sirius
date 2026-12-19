@@ -30,6 +30,15 @@ std::string_view text(duckdb_yyjson::yyjson_val* value)
   return {yyjson_get_str(value), yyjson_get_len(value)};
 }
 
+void check_type(field::kind kind, duckdb::LogicalType const& type)
+{
+  using duckdb::LogicalType;
+  if ((kind == field::kind::bigint && type != LogicalType::BIGINT) ||
+      (kind == field::kind::decimal12 && type != LogicalType::DECIMAL(12, 2)) ||
+      (kind == field::kind::decimal15 && type != LogicalType::DECIMAL(15, 2)))
+    mismatch();
+}
+
 std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char const*& refusal)
 {
   using namespace duckdb_yyjson;
@@ -60,8 +69,17 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
   if (yyjson_arr_size(fields) != scan.names.size()) mismatch();
   std::vector<field> all;
   for (size_t i = 0; i < scan.names.size(); ++i) {
-    auto column = yyjson_arr_get(fields, i);
-    auto id     = yyjson_obj_get(column, "id");
+    auto column   = yyjson_arr_get(fields, i);
+    auto value    = yyjson_obj_get(column, "type");
+    auto type     = yyjson_is_str(value) ? text(value) : std::string_view{};
+    bool nullable = !type.ends_with(" NOT NULL");
+    if (!nullable) type.remove_suffix(9);
+    auto kind = field::kind::unsupported;
+    if (type == "BIGINT") kind = field::kind::bigint;
+    if (type == "DECIMAL(12, 2)") kind = field::kind::decimal12;
+    if (type == "DECIMAL(15, 2)") kind = field::kind::decimal15;
+    check_type(kind, scan.returned_types[i]);
+    auto id = yyjson_obj_get(column, "id");
     if (!yyjson_is_int(id) || yyjson_get_uint(id) > INT32_MAX) mismatch();
     auto number = static_cast<int32_t>(yyjson_get_uint(id));
     auto name   = text(yyjson_obj_get(column, "name"));
@@ -69,17 +87,7 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
     if (std::any_of(
           all.begin(), all.end(), [&](auto const& f) { return f.id == number || f.name == name; }))
       mismatch();
-    auto value = yyjson_obj_get(column, "type");
-    auto type  = yyjson_is_str(value) ? text(value) : std::string_view{};
-    if (type.ends_with(" NOT NULL")) type.remove_suffix(9);
-    auto kind = field::kind::unsupported;
-    if (type == "BIGINT") kind = field::kind::bigint;
-    if (type == "DECIMAL(12, 2)") kind = field::kind::decimal;
-    if ((kind == field::kind::bigint && scan.returned_types[i] != duckdb::LogicalType::BIGINT) ||
-        (kind == field::kind::decimal &&
-         scan.returned_types[i] != duckdb::LogicalType::DECIMAL(12, 2)))
-      mismatch();
-    all.push_back({number, std::string(name), kind});
+    all.push_back({number, std::string(name), nullable, kind});
   }
   // Binding has already resolved SQL aliases to ordinals. The signed provider
   // builds its pruning predicates from LogicalGet::GetColumnName, including
@@ -100,9 +108,7 @@ std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> 
     auto const& f = all[i];
     if (scan.names[i].GetIdentifierName() != f.name) mismatch();
     if (f.type == field::kind::unsupported) unsupported();
-    auto expected = f.type == field::kind::bigint ? duckdb::LogicalType(duckdb::LogicalType::BIGINT)
-                                                  : duckdb::LogicalType::DECIMAL(12, 2);
-    if (scan.returned_types[i] != expected) mismatch();
+    check_type(f.type, scan.returned_types[i]);
   }
   std::vector<int32_t> result;
   for (auto const& column : scan.GetColumnIds()) {
@@ -241,8 +247,7 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator& plan,
     if (!current || current != found->binding || !found->field_ids.empty()) mismatch();
     try {
       found->field_ids = project(scan, found->schema);
-      // There is no authoritative independent-append verdict yet. Do not open a
-      // filesystem, plan a split, call the decoder or copy the original get.
+      // No SDK calls until physical correspondence and statement admission.
       if (!found->refusal)
         found->refusal = current->snapshot_id ? "missing split eligibility" : "empty at bind";
     } catch (unsupported_field const&) {

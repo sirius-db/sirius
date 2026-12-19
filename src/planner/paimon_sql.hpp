@@ -18,7 +18,8 @@ struct paimon_sql_request {
   struct field {
     int32_t id;
     std::string name;
-    enum class kind { bigint, decimal, unsupported } type;
+    bool nullable;
+    enum class kind { bigint, decimal12, decimal15, unsupported } type;
   };
   struct input {
     uint64_t table_index;
