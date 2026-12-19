@@ -230,7 +230,8 @@ std::shared_ptr<claimed_unit> claim_unit(plain_info const& info,
     owned->permit = owned->slot->try_acquire();
   } else {
     owned->permit = ledger->try_acquire_unit(
-      owned->key, parquet_unit_envelope(unit, dependency_scope::s3_deletes).retained_charge(granularity));
+      owned->key,
+      parquet_unit_envelope(unit, dependency_scope::s3_deletes).retained_charge(granularity));
   }
   return owned->permit ? std::move(owned) : nullptr;
 }
@@ -487,8 +488,11 @@ parquet_unit_ingestible::make_preparation_sources(io::ioctx_resolver resolve)
         }
         if (unit_.deletes == delete_format::parquet) {
           try {
-            result->ordinary = binding_->read_parquet_deletes(
-              unit_.original_file_index, allocator, stop, table_info().profiles->counters.get(), delete_context_);
+            result->ordinary = binding_->read_parquet_deletes(unit_.original_file_index,
+                                                              allocator,
+                                                              stop,
+                                                              table_info().profiles->counters.get(),
+                                                              delete_context_);
           } catch (duckdb::InterruptException const&) {
             throw;
           } catch (transparent::classified_execution_error const&) {

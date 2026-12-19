@@ -37,8 +37,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <barrier>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>

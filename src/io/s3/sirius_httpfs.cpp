@@ -112,10 +112,11 @@ std::shared_ptr<cucascade::io::ioctx> read_access_context(duckdb::ClientContext&
       throw std::invalid_argument("Native S3 read differs from its captured input");
     return pinned->context;
   }
-  auto captured = capture_duckdb_s3_context(client,
-                                   runtime.get_scan_manager(),
-                                   path,
-                                   runtime.get_config().get_scan_manager_config().object_store);
+  auto captured =
+    capture_duckdb_s3_context(client,
+                              runtime.get_scan_manager(),
+                              path,
+                              runtime.get_config().get_scan_manager_config().object_store);
   if (auto counters = runtime.physical_counters();
       counters->track_units && counters->s3_config_installed_for_testing) {
     counters->s3_config_installed_for_testing(path);
@@ -460,7 +461,10 @@ std::string sirius_httpfs::GetVersionTag(duckdb::FileHandle& handle)
 
 duckdb::optional<duckdb::timestamp_t> sirius_httpfs::GetCacheValidUntil(duckdb::FileHandle& handle)
 {
-  if (as_httpfs_handle(handle).external_file_cache_ && !as_httpfs_handle(handle).native_cache_bypass_) { return duckdb::nullopt; }
+  if (as_httpfs_handle(handle).external_file_cache_ &&
+      !as_httpfs_handle(handle).native_cache_bypass_) {
+    return duckdb::nullopt;
+  }
   return duckdb::timestamp_t::ninfinity();
 }
 
