@@ -21,6 +21,7 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace duckdb {
@@ -66,6 +67,23 @@ namespace sirius::planner {
   duckdb::ClientContext& context,
   char const* name,
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> arguments);
+
+/**
+ * @brief Whether @p function is DuckDB's built-in COUNT overload of @p arity arguments.
+ *
+ * Compares the bound callbacks against the host system catalog's overload. The loadable extension
+ * carries its own hidden DuckDB copy, so callbacks obtained from this DSO (e.g.
+ * CountStarFun::GetFunction()) have different addresses from the host-bound ones; only two
+ * host-owned function objects compare equal. This also rejects user aggregates that reuse COUNT's
+ * name.
+ *
+ * @param context The client context whose system catalog holds COUNT
+ * @param function The bound aggregate to check
+ * @param arity 1 for COUNT(col), 0 for COUNT(*)
+ */
+[[nodiscard]] bool is_host_builtin_count(duckdb::ClientContext& context,
+                                         duckdb::BoundAggregateFunction const& function,
+                                         std::size_t arity);
 
 /**
  * @brief Whether a final group can combine subtotals from different partial-aggregation keys.

@@ -20,6 +20,7 @@
 
 #include <rmm/mr/cuda_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/memory/config.hpp>
@@ -150,7 +151,7 @@ TEST_CASE("peer_islands agrees with the pool grants of the visible GPUs",
   unpooled_config.device_id       = 0;
   unpooled_config.memory_capacity = 16ULL << 20;
   unpooled_config.mr_factory_fn   = [](int, std::size_t) {
-    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{rmm::mr::cuda_memory_resource{}};
+    return ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}};
   };
   cucascade::memory::memory_space const unpooled{unpooled_config};
   CHECK(sirius::memory::peer_islands(std::array<cucascade::memory::memory_space const*, 2>{

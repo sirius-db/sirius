@@ -42,6 +42,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
@@ -125,7 +126,7 @@ sirius::codegen::membership_filter_directive make_declining_directive(std::size_
           [](cudf::column_view,
              std::uint32_t const*,
              ::cuda::stream_ref,
-             rmm::device_async_resource_ref) { return std::unique_ptr<cudf::column>{}; }};
+             ::cuda::mr::device_resource_ref) { return std::unique_ptr<cudf::column>{}; }};
 }
 
 }  // namespace
@@ -481,7 +482,7 @@ TEST_CASE("filtered-decode membership probe consumes a nullable probe column",
        cudf::column_view keys,
        std::uint32_t const* prior_mask_words,
        ::cuda::stream_ref s,
-       rmm::device_async_resource_ref probe_mr) {
+       ::cuda::mr::device_resource_ref probe_mr) {
        // The validity words were laid out for an unsliced kRows-row decode; anything else is a
        // test-shape surprise, reported after the decode rather than thrown through the codegen.
        if (keys.offset() != 0 || keys.size() != kRows) {
@@ -688,7 +689,7 @@ TEST_CASE("filtered-decode membership probe fingerprints a dictionary-encoded ST
      [filter, &saw_prior, &probe_type_seen](cudf::column_view keys,
                                             std::uint32_t const* prior_mask_words,
                                             ::cuda::stream_ref s,
-                                            rmm::device_async_resource_ref mr_) {
+                                            ::cuda::mr::device_resource_ref mr_) {
        saw_prior       = prior_mask_words != nullptr;
        probe_type_seen = keys.type().id();
        return filter->compute_mask(keys, prior_mask_words, /*device_id=*/0, s, mr_);

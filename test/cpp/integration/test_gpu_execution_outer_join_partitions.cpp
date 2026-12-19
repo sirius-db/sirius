@@ -68,9 +68,11 @@ constexpr std::size_t kMinPartitions = 3;
 constexpr std::uint64_t kHashPartitionBytes = 256 * 1024;
 // Keeps a scan from merging the row groups of a table into one batch.
 constexpr std::uint64_t kScanBatchBytes = 64 * 1024;
-// Below what one scan batch contributes to a partition, so CONCAT leaves each side of a
-// partition in several batches.
-constexpr std::uint64_t kSmallBatchBytes = 1024;
+// 0: CONCAT passes each batch on and a hash PARTITION hashes one input batch per task, so each
+// side of a partition stays in several batches. A small nonzero value would not: a PARTITION then
+// takes a group of input batches per task, sized for its outputs, and leaves one batch per
+// partition of each group.
+constexpr std::uint64_t kSmallBatchBytes = 0;
 // Above either side of any partition, so CONCAT merges each into one batch.
 constexpr std::uint64_t kLargeBatchBytes = 64 * 1024 * 1024;
 
@@ -218,8 +220,6 @@ void require_ran_over_partitions(sirius::test::task_counts const& tasks,
           tasks.most(SiriusPhysicalOperatorType::CONCAT),
           join_tasks);
   REQUIRE(partitions >= kMinPartitions);
-  // A PARTITION runs one task per batch of its input.
-  REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::PARTITION) >= 2);
   // A CONCAT runs one task per batch it emits. With one batch per side of a partition, each
   // CONCAT emits one batch per partition and the join runs one task per partition. With several,
   // each CONCAT emits more batches than there are partitions; the join pairs each probe batch with
@@ -243,11 +243,9 @@ void require_ran_over_partitions(sirius::test::task_counts const& tasks,
 // the small side of these cases, so it has fewer partitions than kMinPartitions.
 void require_recorded_build(sirius::test::task_counts const& tasks, std::size_t min_partitions)
 {
-  CAPTURE(tasks.fewest(SiriusPhysicalOperatorType::PARTITION),
-          tasks.fewest(SiriusPhysicalOperatorType::CONCAT),
+  CAPTURE(tasks.fewest(SiriusPhysicalOperatorType::CONCAT),
           tasks.most(SiriusPhysicalOperatorType::CONCAT),
           tasks.total(SiriusPhysicalOperatorType::HASH_JOIN));
-  REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::PARTITION) >= 2);
   REQUIRE(tasks.fewest(SiriusPhysicalOperatorType::CONCAT) >= min_partitions);
   REQUIRE(tasks.total(SiriusPhysicalOperatorType::HASH_JOIN) >
           tasks.most(SiriusPhysicalOperatorType::CONCAT));

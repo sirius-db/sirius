@@ -110,6 +110,12 @@ failure_cause classify_failure(std::exception_ptr error, late_failure_cause fall
     return {late_failure_cause::certificate, e.what()};
   } catch (cucascade::io::descriptor_mismatch_error const& e) {
     return {late_failure_cause::reader_io, e.what()};
+  } catch (duckdb::InterruptException const& e) {
+    try {
+      return {late_failure_cause::cancelled, e.what()};
+    } catch (std::bad_alloc const&) {
+      return {late_failure_cause::cancelled, {}};
+    }
   } catch (duckdb::IOException const& e) {
     return {late_failure_cause::reader_io, e.what()};
   } catch (cucascade::io::credential_error const& e) {

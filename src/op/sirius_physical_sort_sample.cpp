@@ -38,6 +38,7 @@
 
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/system/system_error.h>
 
 #include <algorithm>
@@ -70,7 +71,7 @@ std::unique_ptr<cudf::table> merged_key_rows(std::vector<cudf::table_view> const
                                              std::vector<cudf::order> const& column_order,
                                              std::vector<cudf::null_order> const& null_precedence,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   if (key_tables.size() < 2) { return nullptr; }
   std::vector<cudf::size_type> key_indices(column_order.size());
@@ -130,7 +131,7 @@ void keep_boundary_keys(sort_boundaries& made, std::size_t key_count)
 //! with the boundary rows.
 void drop_repeated_boundaries(sort_boundaries& made,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              ::cuda::mr::device_resource_ref mr)
 {
   if (!made.table || made.table->num_rows() == 0) { return; }
   if (!made.equal_key_fractions.empty() || !made.rows.empty()) { return; }
@@ -178,7 +179,9 @@ class boundary_task_input final : public pipelineable_operator_data {
 }  // namespace
 
 std::unique_ptr<cudf::column> sirius_physical_sort_sample::index_column(
-  std::vector<int32_t> const& indices, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  std::vector<int32_t> const& indices,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr)
 {
   auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                           static_cast<cudf::size_type>(indices.size()),
@@ -199,7 +202,7 @@ std::unique_ptr<cudf::table> sirius_physical_sort_sample::evenly_spaced(
   cudf::size_type rows,
   std::size_t parts,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<int32_t> indices;
   for (std::size_t i = 1; i < parts; ++i) {
@@ -251,7 +254,7 @@ std::vector<sirius_physical_sort_sample::equal_key_run> sirius_physical_sort_sam
   std::vector<cudf::order> const& column_order,
   std::vector<cudf::null_order> const& null_precedence,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const count = static_cast<std::size_t>(keys.num_rows());
   if (count == 0) { return {}; }
@@ -285,7 +288,7 @@ std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
   std::vector<cudf::order> const& column_order,
   std::vector<cudf::null_order> const& null_precedence,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (parts <= 1) { return {}; }
   if (static_cast<std::size_t>(boundaries.num_rows()) != parts - 1) {

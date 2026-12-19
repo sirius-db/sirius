@@ -106,6 +106,11 @@ class sirius_physical_partition : public sirius_physical_operator {
 
  private:
   partition_input_stats compute_input_totals();
+  /// The next task's input when it may hold several batches: the waiting batches, in arrival
+  /// order, up to operator_params::concat_batch_bytes. nullptr when the port is empty or this
+  /// partition takes one batch per task: it does not hash or the input order matters. The batches
+  /// of a group are in one memory space; an input observer is told of each of them.
+  std::unique_ptr<operator_data> claim_input_group();
   uint64_t compute_total_bytes() { return compute_input_totals().bytes; }
   std::optional<uint64_t> estimated_total_input_bytes();
 
@@ -122,6 +127,14 @@ class sirius_physical_partition : public sirius_physical_operator {
   sizing_basis _sizing_basis{sizing_basis::measured};
   uint64_t _sizing_bytes{0};
   std::atomic<uint64_t> _actual_bytes{0};
+  /// Hash tasks that succeeded, and the batches they took and left; logged when the operator ends.
+  std::atomic<uint64_t> _hash_tasks{0};
+  std::atomic<uint64_t> _hash_input_batches{0};
+  std::atomic<uint64_t> _hash_output_batches{0};
+  /// claim_input_group()'s copy of the input queue's batch IDs and where its next walk starts:
+  /// every batch before that one is claimed. Under `lock`.
+  std::vector<uint64_t> _claim_ids;
+  std::size_t _claim_next{0};
   std::atomic<std::size_t> _max_input_batches{0};
 };
 

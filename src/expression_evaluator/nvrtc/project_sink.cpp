@@ -22,6 +22,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
@@ -186,7 +187,7 @@ std::optional<project_sink_result> evaluate_project_sink(
   std::span<sirius::ast::node const* const> expressions,
   cudf::table_view const& input,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   sink_options const& options,
   project_sink_mode mode)
 {

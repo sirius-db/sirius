@@ -58,6 +58,7 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                            sirius_physical_partition& probe,
                            sirius_physical_concat* build_concat,
                            bool probe_drives,
+                           sirius_physical_concat* probe_concat,
                            sirius_physical_concat* kept_probe_concat)
 {
   if (join.kept_build_streaming() != (kept_probe_concat != nullptr) ||
@@ -72,7 +73,7 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
     {&build, &probe},
     probe_drives ? 1 : 0,
     false,
-    [&join, build_concat, probe_drives, kept_probe_concat](
+    [&join, build_concat, probe_drives, probe_concat, kept_probe_concat](
       auto const& stats, bool empty) -> std::optional<std::vector<partition_layout>> {
       // Range selectivity and worker shares both assume uniformity. Recheck the complete
       // local input before routing it. One partition may hold every kept row.
@@ -109,6 +110,14 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
         if (!build_concat) { throw std::logic_error("BUILD_PROBE requires a bound build CONCAT"); }
         build_concat->set_concat_all(true);
         build_arrives_whole = strategy.num_partitions == 1 || strategy.broadcast;
+        // A streamed RIGHT join probes each batch as it arrives instead of a folded partition.
+        if (probe_concat && join.join_type == duckdb::JoinType::RIGHT) {
+          probe_concat->set_concat_all(false);
+        }
+      } else if (empty && !probe_drives && probe_concat &&
+                 join.join_type == duckdb::JoinType::RIGHT) {
+        // The build finished empty, so the join emits nothing: its probe drains without a fold.
+        probe_concat->set_concat_all(false);
       } else if (!empty && in.is_build_side && strategy.num_partitions == 1 &&
                  join.publishes_dynamic_filters() &&
                  in.resident_bytes.value_or(in.total_bytes) < join.max_build_probe_resident_bytes &&

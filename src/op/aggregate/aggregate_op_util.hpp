@@ -29,8 +29,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -99,7 +98,7 @@ std::optional<cudf::data_type> widened_sum_type(cudf::data_type type);
 std::unordered_set<int> sums_needing_widening(cudf::table_view const& table,
                                               std::vector<int> const& candidates,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr);
 
 /// |v| as an unsigned 64-bit magnitude; the most negative value's 2^63 fits.
 constexpr std::uint64_t decimal_magnitude(std::int64_t v)
@@ -128,17 +127,16 @@ struct sum_candidate {
 std::unordered_set<int> sums_to_widen(cudf::table_view const& table,
                                       std::vector<sum_candidate> const& candidates,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr);
+                                      ::cuda::mr::device_resource_ref mr);
 
 /// Throws not_implemented_exception, falling back to DuckDB, unless every group's sum stays
 /// below 2^127 in magnitude. At most @p max_rows_per_key rows per batch can contribute to one
 /// group. Zero means the producer gives no guarantee, so every row counts.
-/// The bound includes only DECIMAL128 columns from @p partials
-/// (others are skipped). cuDF's SUM wraps where DuckDB raises an overflow error. Synchronizes
-/// @p stream once across all batches of the same SUM.
+/// The fast bound uses one synchronization for the maxima of all DECIMAL128 partials.
+/// If inconclusive, check the exact sum of their magnitudes before falling back.
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr,
+                                              ::cuda::mr::device_resource_ref mr,
                                               std::size_t max_rows_per_key = 0);
 
 /// Whether summing @p column (INT64 partial sums of a wide integer SUM, nulls skipped) can
@@ -148,7 +146,7 @@ void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> con
 /// double, whose relative error is far inside the factor-two margin. Synchronizes @p stream.
 bool partial_sums_may_overflow(cudf::column_view const& column,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr);
+                               ::cuda::mr::device_resource_ref mr);
 
 /// The final value of an aggregate whose result is HUGEINT: @p column in HUGEINT's carrier,
 /// DECIMAL128 with scale 0. An INT64 column (a SUM that was accumulated in 64 bits) is widened; a
@@ -156,7 +154,7 @@ bool partial_sums_may_overflow(cudf::column_view const& column,
 /// other type.
 std::unique_ptr<cudf::column> to_hugeint_carrier(std::unique_ptr<cudf::column> column,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr);
+                                                 ::cuda::mr::device_resource_ref mr);
 
 /// The narrower type a SUM over a column of type @p type can be computed in when the batch's values
 /// are small enough: DECIMAL64 at the same scale for DECIMAL128, nullopt otherwise.
@@ -178,7 +176,7 @@ std::optional<cudf::data_type> narrowed_decimal_sum_type(cudf::data_type type);
 std::unordered_set<int> decimal_sums_to_narrow(cudf::table_view const& table,
                                                std::vector<sum_candidate> const& candidates,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr);
+                                               ::cuda::mr::device_resource_ref mr);
 
 /** @brief An aggregate answered by one cuDF request whose partial is also its output. */
 struct plain_slot {

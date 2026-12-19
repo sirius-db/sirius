@@ -124,6 +124,11 @@ class sirius_meta_pipeline : public std::enable_shared_from_this<sirius_meta_pip
   void create_child_pipeline(sirius_pipeline& current,
                              op::sirius_physical_operator& op,
                              sirius_pipeline& last_pipeline);
+  // Append the terminal to the current pipeline and build its input in a child pipeline.
+  void build_terminal(sirius_pipeline& current,
+                      op::sirius_physical_operator& terminal,
+                      op::sirius_physical_operator& input);
+
   //! Create a sirius_meta_pipeline child that 'current' depends on
   sirius_meta_pipeline& create_child_meta_pipeline(sirius_pipeline& current,
                                                    op::sirius_physical_operator& op);

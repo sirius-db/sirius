@@ -8,6 +8,8 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -39,7 +41,7 @@ std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
 //===----------------------------------------------------------------------===//
 // decode_frame
 //===----------------------------------------------------------------------===//
-decode_frame::decode_frame(::cuda::stream_ref stream, rmm::device_async_resource_ref mr) noexcept
+decode_frame::decode_frame(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr) noexcept
   : stream_(stream), mr_(mr)
 {
 }
@@ -79,7 +81,7 @@ struct decode_session::impl {
     std::variant<std::monostate, column_decode_request, mask_decode_request> request;
     template <typename Request>
     submitted_request(::cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr,
+                      ::cuda::mr::device_resource_ref mr,
                       Request const& value)
       : frame(stream, mr), request(std::in_place_type<Request>, value)
     {
@@ -91,7 +93,7 @@ struct decode_session::impl {
   std::vector<::cuda::stream_ref> streams;
   // The distinct supplied streams that received a request, the only ones completion waits for.
   std::vector<::cuda::stream_ref> used;
-  rmm::device_async_resource_ref mr;
+  ::cuda::mr::device_resource_ref mr;
   std::thread::id thread = std::this_thread::get_id();
   // List nodes keep each frame at a stable address while its decoder or a test refers to it.
   std::list<submitted_request> requests;
@@ -100,7 +102,7 @@ struct decode_session::impl {
   bool open             = true;   ///< false once finish() succeeded or any call failed
   bool pending          = false;  ///< work was submitted since the last successful drain
 
-  impl(std::span<const ::cuda::stream_ref> supplied, rmm::device_async_resource_ref resource)
+  impl(std::span<const ::cuda::stream_ref> supplied, ::cuda::mr::device_resource_ref resource)
     : streams(supplied.begin(), supplied.end()), mr(resource)
   {
     if (streams.empty()) throw std::invalid_argument("decode_session requires a stream");
@@ -162,7 +164,7 @@ struct decode_session::impl {
 // decode_session
 //===----------------------------------------------------------------------===//
 decode_session::decode_session(std::span<const ::cuda::stream_ref> streams,
-                               rmm::device_async_resource_ref mr)
+                               ::cuda::mr::device_resource_ref mr)
   : state_(std::make_unique<impl>(streams, mr))
 {
 }
@@ -224,7 +226,7 @@ std::vector<std::unique_ptr<cudf::column>> decode_session::finish()
 
 std::unique_ptr<cudf::column> decode_one(column_decode_request const& request,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   decode_session session{{&stream, 1}, mr};
   session.append(request);
@@ -233,7 +235,7 @@ std::unique_ptr<cudf::column> decode_one(column_decode_request const& request,
 
 mask_source_status decode_one(mask_decode_request const& request,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              ::cuda::mr::device_resource_ref mr)
 {
   decode_session session{{&stream, 1}, mr};
   auto const status = session.append(request);

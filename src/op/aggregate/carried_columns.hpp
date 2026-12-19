@@ -33,8 +33,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cstddef>
@@ -81,7 +80,7 @@ namespace sirius::op::detail {
   cudf::table_view input,
   cudf::size_type num_keys,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief The values of the request that picks each group's carried row, and its identity
@@ -116,7 +115,7 @@ struct carried_row_selector {
   cudf::table_view carried,
   carried_row_order const& order,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Gathers the carried columns of each group's row
@@ -133,6 +132,6 @@ struct carried_row_selector {
   carried_row_selector const& selector,
   cudf::column_view selected,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::detail

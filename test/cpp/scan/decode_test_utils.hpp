@@ -27,6 +27,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/scan/gpu_native_decode.cuh>
 #include <cuda/stream>
 #include <cuda_runtime.h>
@@ -196,7 +197,7 @@ inline void require_constant_broadcast(decode_env& env,
 /// `expected_row` may be any callable taking `uint32_t row -> T`.
 template <typename T, typename ExpectedRow>
 inline void verify_decoded_column(::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr,
+                                  ::cuda::mr::device_resource_ref mr,
                                   ::sirius::cuda::scan::gpu_column_decode_input const& col,
                                   ExpectedRow expected_row)
 {

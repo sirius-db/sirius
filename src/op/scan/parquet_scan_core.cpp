@@ -70,6 +70,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/utility>
 
 // rmm
@@ -2348,7 +2349,7 @@ namespace {
 column_data_buffer upload_metadata(void const* data,
                                    std::size_t bytes,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   ::cuda::mr::device_resource_ref mr)
 {
   auto buffer = copy_column_data_buffer(data, bytes, stream, mr);
   stream.sync();
@@ -2359,7 +2360,7 @@ template <typename T>
 std::unique_ptr<cudf::column> metadata_column(std::vector<T> const& values,
                                               cudf::type_id type,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   return std::make_unique<cudf::column>(
     cudf::data_type{type},
@@ -2372,7 +2373,7 @@ std::unique_ptr<cudf::column> metadata_column(std::vector<T> const& values,
 std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice const*> const& sources,
                                                 scan_plan::parquet_virtual_column_kind kind,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                ::cuda::mr::device_resource_ref mr)
 {
   if (kind == scan_plan::parquet_virtual_column_kind::FILE_INDEX) {
     std::vector<uint64_t> values;
@@ -2409,7 +2410,7 @@ std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice cons
 std::unique_ptr<cudf::table> synthesize_metadata_rows(scan_plan const& plan,
                                                       parquet_split_info const& split,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      ::cuda::mr::device_resource_ref mr)
 {
   bool const needs_rows =
     std::any_of(plan.virtual_columns.begin(), plan.virtual_columns.end(), [](auto const& column) {
@@ -2531,7 +2532,7 @@ std::unique_ptr<cudf::column> row_lineage_column(
   std::unique_ptr<cudf::column> stored,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   bool const row_id = kind == scan_plan::parquet_virtual_column_kind::ROW_ID;
   std::vector<int64_t> values;
@@ -2590,7 +2591,7 @@ std::unique_ptr<cudf::table> normalize_provenance(
   std::vector<row_group_slice const*> const& sources,
   provenance_columns flags,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   gpu_row_positions* positions                             = nullptr,
   field_id_mapping const* mapping                          = nullptr,
   std::span<std::optional<file_row_lineage> const> lineage = {},
@@ -2872,7 +2873,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   inputs.validation          = (_decode_override || physical.requires_row_positions)
                                  ? validation_policy::qualified_lineage
                                  : validation_policy::legacy_iceberg;
-  auto mr                    = rmm::device_async_resource_ref(space.get_default_allocator());
+  auto mr                    = ::cuda::mr::device_resource_ref(space.get_default_allocator());
   auto result                = _decode_override
                                  ? materialize_shared(prepared, inputs, _decode_override, space, stream, mr)
                                  : _default_reader->materialize(prepared, inputs, space, stream, mr);
@@ -2994,7 +2995,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
 
   if (reader_filter_root) { opts.set_filter(*reader_filter_root); }
 
-  rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+  ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
   std::unique_ptr<cudf::table> table;
   std::unique_ptr<gpu_row_positions> positions;
   if (split.read_mode == parquet_read_mode::METADATA_ONLY) {
@@ -3387,7 +3388,7 @@ std::unique_ptr<cudf::table> parquet_scan_core::post_filter_and_project(
 {
   // Consume every owner, including delete-set bindings, at the rvalue boundary.
   auto input = std::move(source);
-  rmm::device_async_resource_ref mr(mem_space.get_default_allocator());
+  ::cuda::mr::device_resource_ref mr(mem_space.get_default_allocator());
   auto const progress = execution_progress(input);
   materialization_program program;
   program.contract               = execution_contract();

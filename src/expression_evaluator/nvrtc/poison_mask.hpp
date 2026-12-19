@@ -22,8 +22,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
@@ -113,7 +112,7 @@ class poison_mask {
    * @param mr The device memory resource of the united bitmask.
    * @throws internal_exception if both masks are non-empty and cover different numbers of rows.
    */
-  void merge(poison_mask other, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+  void merge(poison_mask other, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr);
 
   /**
    * @brief Returns the mask that takes each row from @p passing where @p test holds for the row of
@@ -137,7 +136,7 @@ class poison_mask {
                                           poison_mask passing,
                                           poison_mask failing,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr);
+                                          ::cuda::mr::device_resource_ref mr);
 
   /**
    * @brief Returns @p condition with TRUE in place of its value on the poisoned rows.
@@ -155,7 +154,7 @@ class poison_mask {
   [[nodiscard]] std::unique_ptr<cudf::column> true_where_poisoned(
     cudf::column_view const& condition,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    ::cuda::mr::device_resource_ref mr) const;
 
  private:
   std::unique_ptr<bitmask_buffer> _bits;  ///< Null exactly when no row is poisoned.

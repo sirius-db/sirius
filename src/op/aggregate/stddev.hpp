@@ -18,8 +18,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 namespace sirius::op {
@@ -29,14 +28,14 @@ std::unique_ptr<cudf::column> make_stddev_state(std::unique_ptr<cudf::column> co
                                                 std::unique_ptr<cudf::column> mean,
                                                 std::unique_ptr<cudf::column> m2,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr);
+                                                ::cuda::mr::device_resource_ref mr);
 std::unique_ptr<cudf::column> local_stddev_state(cudf::column_view input,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr);
+                                                 ::cuda::mr::device_resource_ref mr);
 std::unique_ptr<cudf::column> merge_stddev_states(cudf::column_view states,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr);
+                                                  ::cuda::mr::device_resource_ref mr);
 std::unique_ptr<cudf::column> finalize_stddev(cudf::column_view states,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr);
 }  // namespace sirius::op

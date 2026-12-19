@@ -26,7 +26,8 @@ extern "C" {
  */
 typedef struct sirius_bindings sirius_bindings;
 /** Immutable options for one preparation. They change how a plan is checked, never what it
- * computes. Ownership and thread safety are those of sirius_bindings.
+ * computes. They also select how output batches are delivered. Ownership and thread safety are
+ * those of sirius_bindings.
  */
 typedef struct sirius_prepare_options sirius_prepare_options;
 /** A plan bound to an engine. Retains the engine and the plan, so it stays valid after the
@@ -44,6 +45,10 @@ enum {
   SIRIUS_SOURCE_CHECK_AT_OPEN    = 0, /**< Check each file only when execution opens it. */
   SIRIUS_SOURCE_CHECK_AT_PREPARE = 1  /**< Also check every bound file during preparation. */
 };
+
+/** Delivery policy for the plan's local output. */
+typedef uint32_t sirius_output_delivery;
+enum { SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW = 0, SIRIUS_OUTPUT_DISCARD = 1 };
 
 /** Use the context's local runtime to select GPUs when execution starts.
  * out_bindings must not be NULL. On success, release *out_bindings with
@@ -76,6 +81,15 @@ SIRIUS_EXPORT sirius_status sirius_prepare_options_create(sirius_source_check so
                                                           sirius_prepare_options** out_options,
                                                           sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** Create options with the given source check and output delivery policy.
+ * Unknown values return SIRIUS_INVALID_ARGUMENT.
+ */
+SIRIUS_EXPORT sirius_status
+sirius_prepare_options_create_with_output_delivery(sirius_source_check source_check,
+                                                   sirius_output_delivery delivery,
+                                                   sirius_prepare_options** out_options,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+
 /** Release options. A NULL handle is allowed. A released handle must not be reused.
  * @code{.c}
  * sirius_prepare_options_destroy(options);
@@ -100,9 +114,9 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
 
 /** Check that the engine can run a plan and bind its resources.
  *
- * Preparation currently supports a Parquet scan of a local file with optional filters; S3
- * sources are unsupported. It resolves relative scan paths against the working directory
- * and binds filter predicates to engine expressions. A filter predicate that expands to
+ * The plan root must be an explicit output terminal. Its input can be a local
+ * Parquet scan with optional filters. Preparation resolves relative scan paths against the working
+ * directory and binds filter predicates to engine expressions. A filter predicate that expands to
  * more than 100,000 expression nodes after duplicating shared operands is unsupported.
  * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
@@ -117,7 +131,8 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
  * handle. On success, release *out_prepared with sirius_prepared_plan_destroy(). Failures
  * return:
  * - SIRIUS_INVALID_ARGUMENT if a required argument is NULL;
- * - SIRIUS_UNSUPPORTED if the plan has a node, source or expression this engine cannot run;
+ * - SIRIUS_UNSUPPORTED if the plan lacks an output terminal at the root or has a node,
+ *   source or expression this engine cannot run;
  * - SIRIUS_BINDING_MISMATCH if a resource cannot be bound;
  * - SIRIUS_SOURCE_MISMATCH if a checked file cannot be read or does not match the plan;
  * - SIRIUS_ALLOCATION_FAILURE if memory runs out;
@@ -157,18 +172,26 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  *
  * @code{.c}
  * sirius_execution *execution = NULL;
- * sirius_status status = sirius_prepared_plan_start(&prepared, &execution, out_reader, NULL);
+ * sirius_batch_reader *reader = NULL;
+ * sirius_status status = sirius_prepared_plan_start(&prepared, &execution, &reader, NULL);
  * if (status == SIRIUS_SUCCESS) {
- *   sirius_execution_report report;
+ *   sirius_execution_report *report = NULL;
  *   status = sirius_execution_wait(&execution, &report, NULL);
+ *   sirius_execution_report_destroy(report);
+ *   sirius_batch_reader_destroy(reader);
  * }
  * @endcode
  *
- * prepared, *prepared, out_execution and out_reader are required. After argument validation,
- * *prepared becomes NULL even if lowering or dispatch fails. On success *out_execution
- * owns the execution and *out_reader is NULL. The query runs to completion and discards its
- * batches in this version. Admission, source and query failures are delivered through
- * sirius_execution_wait(). Release without waiting via sirius_execution_destroy().
+ * prepared, *prepared and out_execution are required. Materialized host delivery also
+ * requires out_reader. Discard delivery clears out_reader if supplied.
+ * After argument validation, *prepared becomes NULL even if lowering or dispatch fails.
+ * On success *out_execution owns the execution. With materialized delivery,
+ * *out_reader owns a batch reader combining the host result across all admitted GPUs
+ * without guaranteed row order. Use it from one thread at a time, independently of
+ * the execution. The output slot must not contain a live reader. On failure it is cleared.
+ *
+ * See the batch reader functions for reading, discarding, or transferring the result.
+ * sirius_execution_destroy() requests cancellation and waits for retirement.
  */
 SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
                                                        sirius_execution** out_execution,

@@ -11,8 +11,7 @@
 
 #include <cudf/column/column_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <memory>
@@ -117,7 +116,7 @@ struct exploration_result {
 exploration_result explore_column_compression(cudf::column_view input,
                                               exploration_config const& config,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr);
 
 /// Byte size of a column (for compression ratio computation).
 size_t column_size_bytes_ex(cudf::column_view const& col, ::cuda::stream_ref stream);
@@ -141,7 +140,7 @@ struct operator_trial {
 operator_trial try_operator(std::string const& name,
                             cudf::column_view col,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr);
+                            ::cuda::mr::device_resource_ref mr);
 
 /// Format the `a, b, c` channel-name list for a DSL step.
 std::string format_output_names(std::vector<compressible_output> const& outs);

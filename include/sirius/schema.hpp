@@ -131,5 +131,6 @@ class Schema {
   explicit Schema(sirius_schema* owned) noexcept : handle_(owned) {}
   sirius_schema* handle_;
   friend class PlanNode;
+  friend class Relation;
 };
 }  // namespace sirius

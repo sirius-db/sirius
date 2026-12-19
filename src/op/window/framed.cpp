@@ -31,6 +31,8 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/wrappers/durations.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -229,7 +231,7 @@ std::unique_ptr<cudf::rolling_aggregation> make_rolling_aggregation(plan_type::a
 std::unique_ptr<cudf::scalar> range_delta_scalar(__int128_t delta,
                                                  cudf::data_type key,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   auto const integer = [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
     return std::make_unique<cudf::numeric_scalar<T>>(static_cast<T>(delta), true, stream, mr);
@@ -277,7 +279,7 @@ cudf::range_window_type cudf_endpoint(plan_type::range_endpoint const& endpoint,
 std::unique_ptr<cudf::column> all_null(cudf::data_type type,
                                        cudf::size_type size,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       ::cuda::mr::device_resource_ref mr)
 {
   auto const scalar = cudf::make_default_constructed_scalar(type, stream, mr);
   return cudf::make_column_from_scalar(*scalar, size, stream, mr);
@@ -291,7 +293,7 @@ class frame_runner {
                detail::prepared_window_values const& values,
                std::vector<std::unique_ptr<cudf::column>>& results,
                ::cuda::stream_ref stream,
-               rmm::device_async_resource_ref mr)
+               ::cuda::mr::device_resource_ref mr)
     : _plan(plan),
       _input(input),
       _group_keys(input.select(plan.group_columns)),
@@ -455,7 +457,7 @@ class frame_runner {
   detail::prepared_window_values const& _values;
   std::vector<std::unique_ptr<cudf::column>>& _results;
   ::cuda::stream_ref _stream;
-  rmm::device_async_resource_ref _mr;
+  ::cuda::mr::device_resource_ref _mr;
   std::vector<std::size_t> _running;
   std::vector<std::size_t> const* _members = nullptr;
   bool _finite_order_checked               = false;
@@ -602,7 +604,7 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
                                                            cudf::size_type cursor_offset,
                                                            cudf::size_type cursor_rows,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   check_input(plan, active_sorted_input);
   auto const num_rows = active_sorted_input.num_rows();
@@ -646,7 +648,7 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
 std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
                                                     cudf::table_view sorted_input,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    ::cuda::mr::device_resource_ref mr)
 {
   for (auto const col : plan.input_columns) {
     if (col < 0 || col >= sorted_input.num_columns()) {
@@ -663,7 +665,7 @@ std::unique_ptr<cudf::table> evaluate_framed_window(
   window_order const& order,
   std::vector<framed_aggregate> const& aggregates,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::data_type> types;
   for (auto const& column : sorted_input) {
