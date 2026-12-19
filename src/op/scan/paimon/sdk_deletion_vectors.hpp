@@ -2,6 +2,7 @@
 #pragma once
 
 #include "op/scan/paimon/deletion_visibility.hpp"
+#include "op/scan/paimon/paimon_pool_exhausted.hpp"
 #include "sirius/exception.hpp"
 
 #include <paimon/table/source/split_read_descriptor.h>
@@ -63,7 +64,15 @@ namespace sirius::op::scan::paimon_parquet {
     }
     // Read even a declared zero cardinality. The SDK checks the index range,
     // version, CRC, cardinality and every original file position.
-    auto mask = descriptor->ReadDeletionVector(first_file + i);
+    // The descriptor still uses the bounded planning pool during execution.
+    // Report that limit without treating an unrelated allocation failure as one.
+    auto mask = [&] {
+      try {
+        return descriptor->ReadDeletionVector(first_file + i);
+      } catch (paimon_pool_exhausted const&) {
+        throw std::length_error("Paimon DV read exceeded the planning pool budget");
+      }
+    }();
     if (!mask.ok()) {
       if (mask.status().IsCancelled()) check_stop();
       throw std::runtime_error("Paimon DV read failed: " + mask.status().CodeAsString());

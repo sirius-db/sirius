@@ -12,6 +12,7 @@
 
 #include <catch.hpp>
 #include <paimon/defs.h>
+#include <paimon/memory/memory_pool.h>
 #include <paimon/scan_context.h>
 #include <paimon/table/source/split_read_descriptor.h>
 #include <paimon/table/source/table_read.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -46,7 +48,9 @@ std::filesystem::path fixture(char const* table)
   return std::filesystem::canonical(std::filesystem::path(env) / table);
 }
 
-std::unique_ptr<descriptor> describe(std::string const& root, int64_t snapshot)
+std::unique_ptr<descriptor> describe(std::string const& root,
+                                     int64_t snapshot,
+                                     std::shared_ptr<paimon::MemoryPool> pool = {})
 {
   sirius::test::load_paimon_modules();
   using namespace paimon;
@@ -66,6 +70,7 @@ std::unique_ptr<descriptor> describe(std::string const& root, int64_t snapshot)
   if (plan->SnapshotId() != snapshot || plan->Splits().size() != 1)
     throw std::runtime_error("unexpected plan");
   ReadContextBuilder read(root);
+  if (pool) read.WithMemoryPool(pool);
   read.SetTableSchema(schema).SetOptions(opts).EnablePrefetch(false).SetReadFieldIds({0, 1});
   return take(descriptor::Describe(*plan, 0, *take(read.Finish())));
 }
@@ -120,6 +125,44 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   CHECK(std::holds_alternative<no_deletions>(masks[1].mask));
   CHECK(std::holds_alternative<no_deletions>(masks[2].mask));
   CHECK(measure_deletion_masks(positions, 8, masks).device == 1 + 16 * 3 + 8);
+}
+
+TEST_CASE("Paimon DV distinguishes the planning pool limit from allocator failure",
+          "[.][dv3073sdk][dv3073sdk_host]")
+{
+  struct test_pool final : paimon::MemoryPool {
+    std::unique_ptr<paimon::MemoryPool> inner = paimon::GetMemoryPool();
+    std::exception_ptr failure;
+    void* Malloc(uint64_t n, uint64_t alignment) override
+    {
+      if (failure) std::rethrow_exception(failure);
+      return inner->Malloc(n, alignment);
+    }
+    void* Realloc(void* ptr, size_t old, size_t n, uint64_t alignment) override
+    {
+      return inner->Realloc(ptr, old, n, alignment);
+    }
+    void Free(void* ptr, uint64_t n) override { inner->Free(ptr, n); }
+    uint64_t CurrentUsage() const override { return inner->CurrentUsage(); }
+    uint64_t MaxMemoryUsage() const override { return inner->MaxMemoryUsage(); }
+  };
+  auto pool = std::make_shared<test_pool>();
+  auto plan = describe(fixture("history"), 4, pool);
+  REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
+  REQUIRE_FALSE(plan->Files().empty());
+  auto positions = original({{plan->Files().front().path, 4}}, {{0, 0, 4}});
+  auto load      = [&] { return read_sdk_deletions(plan.get(), 0, positions, 1); };
+  auto baseline  = pool->CurrentUsage();
+  pool->failure  = std::make_exception_ptr(paimon_pool_exhausted{});
+  CHECK_THROWS_AS(load(), std::length_error);
+  CHECK(pool->CurrentUsage() == baseline);
+  pool->failure = std::make_exception_ptr(std::bad_alloc{});
+  CHECK_THROWS_AS(load(), std::bad_alloc);
+  CHECK(pool->CurrentUsage() == baseline);
+  pool->failure = nullptr;
+  auto masks    = load();
+  REQUIRE(masks.size() == 1);
+  CHECK(std::get<std::vector<uint8_t>>(masks.front().mask) == std::vector<uint8_t>{15});
 }
 
 TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing its path",
