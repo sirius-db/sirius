@@ -28,13 +28,16 @@ class partition_input_observer {
   virtual ~partition_input_observer()                                             = default;
   virtual void on_arrival(std::string_view port_id, cucascade::data_batch& batch) = 0;
   virtual bool before_claim()                                                     = 0;
-  virtual std::optional<uint64_t> before_transform(pipelineable_operator_data const& input,
+  /// Called once for each batch of a task input. @p original_id is the batch's original ID, which
+  /// the caller resolves once for the task input, or std::nullopt when the input's IDs do not name
+  /// its batches one for one.
+  virtual std::optional<uint64_t> before_transform(std::optional<uint64_t> original_id,
                                                    cucascade::read_only_data_batch const& batch,
-                                                   ::cuda::stream_ref stream)     = 0;
+                                                   ::cuda::stream_ref stream) = 0;
   virtual void after_transform(uint64_t id,
                                cucascade::memory::memory_space& space,
-                               ::cuda::stream_ref stream)                         = 0;
-  virtual void finalize_input()                                                   = 0;
+                               ::cuda::stream_ref stream)                     = 0;
+  virtual void finalize_input()                                               = 0;
 };
 
 }  // namespace sirius::op

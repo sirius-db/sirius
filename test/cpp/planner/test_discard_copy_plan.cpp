@@ -231,6 +231,8 @@ TEST_CASE("sirius_discard COPY of an ORDER BY plans MERGE_SORT into a streaming 
     CHECK(sink.children.front()->types.size() == 2);
     CHECK(sink.input_types().size() == 2);
     CHECK(sink.get_types() == physical->types);
+    // Without the order check, batches that spilled while they waited are counted where they are.
+    CHECK_FALSE(sink.input_residency_policy("default").materialize_inputs_on_gpu);
     CHECK_FALSE(sink.is_sink());
     CHECK_FALSE(sink.is_source());
   }
@@ -280,6 +282,8 @@ TEST_CASE("sirius_discard check_order carries the ORDER BY keys into the sink",
     CHECK(sink.options().key_columns == std::vector<cudf::size_type>{1, 0});
     CHECK(sink.options().column_order ==
           std::vector<cudf::order>{cudf::order::DESCENDING, cudf::order::ASCENDING});
+    // The order check reads the keys on the GPU.
+    CHECK(sink.input_residency_policy("default").materialize_inputs_on_gpu);
     CHECK(violations_in(sink, fixture.batch({1, 2, 0}, {9, 9, 5}), 0) == 0);
     // k1 ascending: the first key's direction.
     CHECK(violations_in(sink, fixture.batch({0, 1, 2}, {5, 9, 9}), 1) == 1);

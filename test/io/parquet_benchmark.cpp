@@ -152,12 +152,8 @@ int main(int argc, char** argv)
 
   cudaFree(nullptr);
 
-  rmm::mr::cuda_async_memory_resource async_mr;
-  // set_current_device_resource now takes an owning any_resource by value; wrap
-  // a non-owning ref to our stack resource (kept alive for the run) so we don't
-  // hand over ownership.
-  rmm::mr::set_current_device_resource(
-    cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::device_async_resource_ref{async_mr}});
+  // RMM keeps the pool alive for the rest of the run.
+  rmm::mr::set_current_device_resource(rmm::mr::cuda_async_memory_resource{});
 
   auto time_ms = [](auto fn) -> double {
     auto t0 = std::chrono::high_resolution_clock::now();

@@ -22,6 +22,8 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/error.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <log/logging.hpp>
@@ -67,7 +69,7 @@ std::unique_ptr<cudf::scalar> clone_scalar_to_device(cudf::scalar const& source,
                                                      int source_device,
                                                      ::cuda::stream_ref source_stream,
                                                      ::cuda::stream_ref target_stream,
-                                                     rmm::device_async_resource_ref target_mr)
+                                                     ::cuda::mr::device_resource_ref target_mr)
 {
   switch (source.type().id()) {
     case cudf::type_id::INT8: {

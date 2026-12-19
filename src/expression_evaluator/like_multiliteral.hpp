@@ -20,9 +20,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -107,7 +106,7 @@ class like_multiliteral_pattern {
                                                          like_multiliteral_pattern const&,
                                                          bool,
                                                          ::cuda::stream_ref,
-                                                         rmm::device_async_resource_ref);
+                                                         ::cuda::mr::device_resource_ref);
 };
 
 /**
@@ -191,6 +190,6 @@ std::unique_ptr<cudf::column> like_multiliteral(cudf::strings_column_view const&
                                                 like_multiliteral_pattern const& pattern,
                                                 bool invert,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr);
+                                                ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius

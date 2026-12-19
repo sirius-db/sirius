@@ -18,10 +18,14 @@
 #include "../scan/key_range_footer_fixtures.hpp"
 #include "c_api/prepare_internal.hpp"
 #include "data/data_batch_utils.hpp"
+#include "exec/cancel_token.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
+#include "pipeline/repository_wiring.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "planner/bound_parquet_scan.hpp"
+#include "planner/query.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/exception.hpp"
@@ -33,6 +37,7 @@
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/telemetry_utils.hpp"
 #include "utils/transparent_execution_test_utils.hpp"
 
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -42,21 +47,29 @@
 #include <duckdb.hpp>
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/common/types/blob.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <typeinfo>
 #include <utility>
 #include <variant>
@@ -167,11 +180,11 @@ struct bound_scan_fixture {
   duckdb::shared_ptr<duckdb::SiriusContext> runtime;
   planner::bound_scan_planning planning;
 
-  bound_scan_fixture()
+  explicit bound_scan_fixture(sirius::test::shared_test_env* env = sirius::test::g_integration_env)
   {
-    REQUIRE(sirius::test::g_integration_env != nullptr);
-    REQUIRE(sirius::test::g_integration_env->is_active());
-    con = std::make_unique<duckdb::Connection>(sirius::test::g_integration_env->make_connection());
+    REQUIRE(env != nullptr);
+    REQUIRE(env->is_active());
+    con     = std::make_unique<duckdb::Connection>(env->make_connection());
     runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     REQUIRE(runtime);
     ok("SET gpu_execution = false");
@@ -676,6 +689,492 @@ TEST_CASE("bound scan: scalar declarations require matching Parquet storage", "[
     check_storage(P::DOUBLE, D::DOUBLE, false, null);
     check_storage(P::BYTE_ARRAY, D::VARCHAR, false, null);
     check_storage(P::FIXED_LEN_BYTE_ARRAY, D::VARCHAR, false, null);
+  }
+}
+
+namespace {
+
+struct single_slot_bound_scan_fixture {
+  sirius::test::scratch_dir config_dir{"single_slot_scan"};
+  sirius::test::shared_test_env env{single_slot_config()};
+  bound_scan_fixture fixture{&env};
+
+  std::string single_slot_config() const
+  {
+    // Keep the integration shard's resource limits, but make a leaked slot block reuse.
+    auto config = YAML::LoadFile(sirius::test::integration_config_path().string());
+    config["sirius"]["max_concurrent_queries"] = 1;
+    auto path                                  = config_dir.file("single_slot.yaml");
+    std::ofstream out(path);
+    out << config;
+    out.close();
+    REQUIRE(out.good());
+    return path;
+  }
+};
+
+struct connectionless_prep_sync {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool hold_on_footer = false;
+  bool release_hold   = false;
+  bool worker_exited  = false;
+  std::optional<sirius::query_id_t> opened_query_id;
+  std::atomic<std::size_t> footer_entries{0};
+  std::atomic<std::size_t> metadata_resolved{0};
+  std::atomic<std::size_t> decoded{0};
+
+  void set_opened(sirius::query_id_t id)
+  {
+    {
+      std::lock_guard lock(mutex);
+      opened_query_id = id;
+    }
+    cv.notify_all();
+  }
+
+  std::optional<sirius::query_id_t> query_id()
+  {
+    std::lock_guard lock(mutex);
+    return opened_query_id;
+  }
+
+  void release()
+  {
+    {
+      std::lock_guard lock(mutex);
+      release_hold = true;
+    }
+    cv.notify_all();
+  }
+
+  void mark_worker_exited()
+  {
+    {
+      std::lock_guard lock(mutex);
+      worker_exited = true;
+    }
+    cv.notify_all();
+  }
+};
+
+std::shared_ptr<scan::physical_check_counters> make_prep_counters(
+  std::shared_ptr<connectionless_prep_sync> sync)
+{
+  auto counters = std::make_shared<scan::physical_check_counters>();
+  counters->track_units.store(true);
+  counters->parquet_phase_for_testing = [sync](std::string const&, bool footer) {
+    if (!footer) {
+      ++sync->decoded;
+      return;
+    }
+    ++sync->footer_entries;
+    std::unique_lock lock(sync->mutex);
+    sync->cv.notify_all();
+    if (sync->hold_on_footer) {
+      if (!sync->cv.wait_for(lock, std::chrono::seconds(10), [&] { return sync->release_hold; })) {
+        throw std::runtime_error("connectionless preparation hold timed out");
+      }
+    }
+  };
+  counters->parquet_metadata_for_testing = [sync](std::string const&, bool) {
+    ++sync->metadata_resolved;
+  };
+  return counters;
+}
+
+planner::bound_scan_planning make_bound_planning(
+  std::shared_ptr<scan::physical_check_counters> counters)
+{
+  planner::bound_scan_planning planning;
+  planning.read_views = std::make_shared<sirius::transparent::read_view_registry>();
+  planning.read_views->profiles->counters = std::move(counters);
+  planning.scan_node_id                   = 1;
+  planning.provenance                     = planner::standalone_scan_contract_provenance();
+  return planning;
+}
+
+struct connectionless_run_outcome {
+  rows values;
+  std::exception_ptr error;
+  bool quiescent    = false;
+  bool sink_drained = false;
+  std::optional<sirius::transparent::failure_cause> retired_failure;
+};
+
+connectionless_run_outcome run_connectionless_bound_scan(
+  duckdb::SiriusContext& runtime,
+  planner::bound_parquet_scan const& desc,
+  sirius::exec::cancel_token const& token,
+  std::shared_ptr<scan::physical_check_counters> counters,
+  std::string_view label,
+  std::function<void(sirius::query_id_t)> on_open = {})
+{
+  connectionless_run_outcome out;
+  auto planning = make_bound_planning(std::move(counters));
+  auto leaf     = planner::make_bound_parquet_scan(
+    desc, planning, runtime.get_config().get_operator_params(), &runtime);
+  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+    leaf->types,
+    leaf->estimated_cardinality,
+    std::make_shared<cucascade::shared_data_repository>());
+  sink->children.push_back(std::move(leaf));
+
+  auto window =
+    duckdb::SiriusContext::AdmittedQuery::acquire(runtime, token.interrupt_predicate()).open(label);
+  if (on_open) { on_open(window.query_id()); }
+  {
+    auto options =
+      std::make_shared<const sirius::operator_params>(runtime.get_config().get_operator_params());
+    sirius::sirius_engine engine(window, {std::move(options)});
+    try {
+      engine.initialize_internal(*sink);
+      engine.execute();
+    } catch (...) {
+      out.error = std::current_exception();
+    }
+    out.quiescent = engine.plan_users_quiescent();
+    while (true) {
+      std::optional<std::shared_ptr<cucascade::data_batch>> batch;
+      try {
+        batch = sink->pull();
+      } catch (...) {
+        if (!out.error) { out.error = std::current_exception(); }
+        break;
+      }
+      if (!batch) { break; }
+      auto locked = (*batch)->to_read_only();
+      auto stream = utils::default_stream();
+      locked.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+      stream.sync();
+      auto table = sirius::get_cudf_table_view(locked);
+      if (table.num_columns() != 1 || table.column(0).type().id() != cudf::type_id::INT64) {
+        if (!out.error) {
+          out.error =
+            std::make_exception_ptr(std::runtime_error("unexpected connectionless scan output"));
+        }
+        break;
+      }
+      for (auto const& value : host_column(table.column(0), type_id::BIGINT)) {
+        out.values.push_back({value});
+      }
+    }
+    out.sink_drained = sink->drained();
+  }
+  out.retired_failure = std::move(window).finish().failure();
+  std::sort(out.values.begin(), out.values.end());
+  return out;
+}
+
+void require_interrupt_failure(std::exception_ptr error,
+                               std::optional<sirius::transparent::failure_cause> const& failure,
+                               bool owner_polling)
+{
+  REQUIRE(error != nullptr);
+  REQUIRE(failure.has_value());
+  CHECK(failure->cause == sirius::transparent::late_failure_cause::other);
+  try {
+    std::rethrow_exception(error);
+  } catch (sirius::query_interrupted const& e) {
+    CHECK(failure->detail == e.what());
+  } catch (duckdb::InterruptException const& e) {
+    // Only the execution owner can win the race against the native preparation gate.
+    CHECK(owner_polling);
+    CHECK(failure->detail == e.what());
+  }
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(
+  single_slot_bound_scan_fixture,
+  "bound scan: a cancel token stops a connectionless Parquet scan during preparation",
+  "[bound_scan][isolated_context][streaming_fragment_control]")
+{
+  using namespace std::chrono_literals;
+
+  auto const& runtime = fixture.runtime;
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+  REQUIRE(runtime->get_scan_manager().num_active_queries() == 0);
+
+  auto part0 = fixture.write("prep_cancel_0", "SELECT unnest([31, NULL, 17])::BIGINT AS id");
+  auto part1 = fixture.write("prep_cancel_1", "SELECT unnest([42, 31, 9])::BIGINT AS id");
+  planner::bound_parquet_scan desc{
+    {{part0, {}}, {part1, {}}}, {{"id", logical_type::make(type_id::BIGINT)}}, {0}};
+  fixture.con.reset();
+
+  rows const expected{{std::nullopt}, {"17"}, {"31"}, {"31"}, {"42"}, {"9"}};
+
+  // Normal connectionless control with an uncancelled token.
+  {
+    auto sync     = std::make_shared<connectionless_prep_sync>();
+    auto counters = make_prep_counters(sync);
+    sirius::exec::cancel_token token;
+    auto out =
+      run_connectionless_bound_scan(*runtime, desc, token, counters, "bound_scan_prep_control");
+    counters->parquet_phase_for_testing    = {};
+    counters->parquet_metadata_for_testing = {};
+    REQUIRE_FALSE(out.error);
+    CHECK(out.quiescent);
+    CHECK(out.sink_drained);
+    CHECK_FALSE(out.retired_failure.has_value());
+    CHECK(sync->footer_entries.load() == 2);
+    CHECK(sync->metadata_resolved.load() == 2);
+    CHECK(sync->decoded.load() >= 1);
+    CHECK(out.values == expected);
+    CHECK(runtime->get_scan_manager().num_active_queries() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+  }
+
+  // Cancelled from another thread while paused inside Parquet scan preparation.
+  {
+    auto sync            = std::make_shared<connectionless_prep_sync>();
+    sync->hold_on_footer = true;
+    auto counters        = make_prep_counters(sync);
+    sirius::exec::cancel_token token;
+    std::promise<sirius::query_id_t> opened;
+    auto opened_id = opened.get_future();
+    std::optional<sirius::query_id_t> query_id;
+
+    auto worker = std::async(
+      std::launch::async,
+      [runtime, &desc, &token, counters, sync, captured = std::move(opened)]() mutable {
+        auto local_opened = std::move(captured);
+        struct exit_signal {
+          std::shared_ptr<connectionless_prep_sync> s;
+          ~exit_signal() { s->mark_worker_exited(); }
+        } signal{sync};
+        return run_connectionless_bound_scan(
+          *runtime, desc, token, counters, "bound_scan_prep_cancel", [&](sirius::query_id_t id) {
+            sync->set_opened(id);
+            local_opened.set_value(id);
+          });
+      });
+
+    struct worker_cleanup {
+      duckdb::SiriusContext* runtime;
+      sirius::exec::cancel_token* token;
+      std::shared_ptr<connectionless_prep_sync> sync;
+      std::shared_ptr<scan::physical_check_counters> counters;
+      std::future<connectionless_run_outcome>* worker;
+      ~worker_cleanup()
+      {
+        if (worker->valid() && worker->wait_for(0s) != std::future_status::ready) {
+          token->cancel();
+          sync->release();
+          if (worker->wait_for(5s) != std::future_status::ready) {
+            if (auto id = sync->query_id()) {
+              if (auto completion = runtime->window_completion(*id)) {
+                completion->report_error(std::make_exception_ptr(
+                  std::runtime_error("preparation cancel cleanup backstop")));
+              }
+            }
+          }
+          worker->wait();
+        } else {
+          sync->release();
+        }
+        counters->parquet_phase_for_testing    = {};
+        counters->parquet_metadata_for_testing = {};
+      }
+    } cleanup{runtime.get(), &token, sync, counters, &worker};
+
+    REQUIRE(opened_id.wait_for(10s) == std::future_status::ready);
+    try {
+      query_id = opened_id.get();
+    } catch (std::future_error const&) {
+      auto early = worker.get();
+      if (early.error) { std::rethrow_exception(early.error); }
+      throw;
+    }
+    {
+      std::unique_lock lock(sync->mutex);
+      REQUIRE(sync->cv.wait_for(
+        lock, 10s, [&] { return sync->footer_entries.load() >= 1 || sync->worker_exited; }));
+      REQUIRE_FALSE(sync->worker_exited);
+    }
+    REQUIRE(sync->footer_entries.load() >= 1);
+    CHECK(runtime->get_scan_manager().num_active_queries() == 1);
+    CHECK(runtime->admission_counts().active_queries == 1);
+    CHECK(sync->metadata_resolved.load() == 0);
+    CHECK(sync->decoded.load() == 0);
+
+    auto completion = runtime->window_completion(*query_id);
+    REQUIRE(completion != nullptr);
+    REQUIRE_FALSE(completion->wait_for_error_for_testing(0ms));
+    token.cancel();
+    REQUIRE(completion->wait_for_error_for_testing(5s));
+    CHECK(worker.wait_for(20ms) == std::future_status::timeout);
+
+    sync->release();
+    auto const status = worker.wait_for(10s);
+    if (status != std::future_status::ready) {
+      completion->report_error(
+        std::make_exception_ptr(std::runtime_error("preparation cancel timed out")));
+    }
+    REQUIRE(status == std::future_status::ready);
+    auto out = worker.get();
+    require_interrupt_failure(out.error, out.retired_failure, /*owner_polling=*/true);
+    CHECK(out.quiescent);
+    CHECK(out.values.empty());
+    CHECK(sync->decoded.load() == 0);
+    CHECK_FALSE(runtime->window_completion(*query_id));
+    CHECK(runtime->get_scan_manager().num_active_queries() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+    CHECK(runtime->admission_counts().queued_queries == 0);
+  }
+
+  // Same runtime with limit=1 accepts and completes another connectionless query.
+  {
+    auto sync     = std::make_shared<connectionless_prep_sync>();
+    auto counters = make_prep_counters(sync);
+    sirius::exec::cancel_token token;
+    auto out =
+      run_connectionless_bound_scan(*runtime, desc, token, counters, "bound_scan_prep_reuse");
+    counters->parquet_phase_for_testing    = {};
+    counters->parquet_metadata_for_testing = {};
+    REQUIRE_FALSE(out.error);
+    CHECK(out.quiescent);
+    CHECK(out.sink_drained);
+    CHECK_FALSE(out.retired_failure.has_value());
+    CHECK(out.values == expected);
+    CHECK(runtime->get_scan_manager().num_active_queries() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+  }
+
+  auto control = bound_scan_fixture{&env}.execute(desc);
+  if (control.error) { std::rethrow_exception(control.error); }
+  REQUIRE(control.values == expected);
+}
+
+TEST_CASE_METHOD(single_slot_bound_scan_fixture,
+                 "bound scan: cancel_token cancels scan preparation without owner-loop polling",
+                 "[bound_scan][isolated_context][streaming_fragment_control]")
+{
+  using namespace std::chrono_literals;
+
+  auto const& runtime = fixture.runtime;
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+  REQUIRE(runtime->admission_counts().active_queries == 0);
+  REQUIRE(runtime->get_scan_manager().num_active_queries() == 0);
+
+  auto part0 = fixture.write("prep_gate_0", "SELECT unnest([5, NULL, 11])::BIGINT AS id");
+  auto part1 = fixture.write("prep_gate_1", "SELECT unnest([23, 5])::BIGINT AS id");
+  planner::bound_parquet_scan desc{
+    {{part0, {}}, {part1, {}}}, {{"id", logical_type::make(type_id::BIGINT)}}, {0}};
+  fixture.con.reset();
+
+  rows const expected{{std::nullopt}, {"11"}, {"23"}, {"5"}, {"5"}};
+
+  {
+    auto sync            = std::make_shared<connectionless_prep_sync>();
+    sync->hold_on_footer = true;
+    auto counters        = make_prep_counters(sync);
+    sirius::exec::cancel_token token;
+    auto window =
+      duckdb::SiriusContext::AdmittedQuery::acquire(*runtime, token.interrupt_predicate())
+        .open("bound_scan_prep_gate_cancel");
+    auto const qid  = window.query_id();
+    auto completion = runtime->window_completion(qid);
+    REQUIRE(completion != nullptr);
+    auto future = completion->get_awaitable();
+
+    std::exception_ptr prep_error;
+    {
+      auto planning = make_bound_planning(counters);
+      auto leaf     = planner::make_bound_parquet_scan(
+        desc, planning, runtime->get_config().get_operator_params(), runtime.get());
+      auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+        sirius::pipeline::pipeline_build_context{nullptr});
+      pipeline->set_pipeline_id(1);
+      pipeline->set_query_id(qid);
+      sirius::pipeline::sirius_pipeline_build_state build_state;
+      build_state.set_pipeline_source(*pipeline, *leaf);
+      build_state.add_pipeline_operator(*pipeline, *leaf);
+      std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>> pipelines{pipeline};
+      sirius::pipeline::assign_operator_ids(pipelines);
+      auto tctx = sirius::test::make_test_telemetry_context();
+      sirius::telemetry::query_telemetry_info tinfo{quent::now_v7(), tctx->worker_id().raw(), qid};
+      auto query = std::make_unique<sirius::planner::query>(pipelines, tctx->context(), qid, tinfo);
+
+      struct scan_cleanup {
+        duckdb::SiriusContext* runtime;
+        sirius::query_id_t qid;
+        sirius::exec::cancel_token* token;
+        std::shared_ptr<connectionless_prep_sync> sync;
+        std::shared_ptr<scan::physical_check_counters> counters;
+        bool active = true;
+        void run()
+        {
+          if (!active) { return; }
+          active = false;
+          token->cancel();
+          sync->release();
+          runtime->get_scan_manager().quiesce(qid);
+          runtime->get_scan_manager().reset(qid);
+          counters->parquet_phase_for_testing    = {};
+          counters->parquet_metadata_for_testing = {};
+        }
+        ~scan_cleanup() { run(); }
+      } cleanup{runtime.get(), qid, &token, sync, counters};
+
+      runtime->get_scan_manager().prepare_for_query(
+        *query, /*enable_pinned_zone_map_pruning=*/true, {}, completion, completion->interrupted);
+      runtime->get_scan_manager().start_preparation(qid);
+
+      {
+        std::unique_lock lock(sync->mutex);
+        REQUIRE(sync->cv.wait_for(lock, 10s, [&] { return sync->footer_entries.load() >= 1; }));
+      }
+      CHECK(runtime->get_scan_manager().num_active_queries() == 1);
+      CHECK(sync->metadata_resolved.load() == 0);
+      CHECK(sync->decoded.load() == 0);
+
+      // Cancel from another thread with no owner loop polling interrupted(): only
+      // preparation_coordinator's gate->check_interrupted() can observe token.cancel().
+      REQUIRE_FALSE(completion->wait_for_error_for_testing(0ms));
+      std::thread canceller([&] { token.cancel(); });
+      canceller.join();
+      REQUIRE(completion->wait_for_error_for_testing(5s));
+
+      sync->release();
+      REQUIRE(future.wait_for(10s) == std::future_status::ready);
+      try {
+        future.get();
+      } catch (...) {
+        prep_error = std::current_exception();
+      }
+      cleanup.run();
+      CHECK(leaf->all_ports_empty());
+      CHECK(leaf->total_source_input_bytes() == std::optional<std::size_t>{0});
+    }
+
+    auto retired = std::move(window).finish();
+    require_interrupt_failure(prep_error, retired.failure(), /*owner_polling=*/false);
+    CHECK(sync->decoded.load() == 0);
+    CHECK_FALSE(runtime->window_completion(qid));
+    CHECK(runtime->get_scan_manager().num_active_queries() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+    CHECK(runtime->admission_counts().queued_queries == 0);
+  }
+
+  // Same runtime with limit=1 remains reusable for a full connectionless bound scan.
+  {
+    auto sync     = std::make_shared<connectionless_prep_sync>();
+    auto counters = make_prep_counters(sync);
+    sirius::exec::cancel_token token;
+    auto out =
+      run_connectionless_bound_scan(*runtime, desc, token, counters, "bound_scan_prep_gate_reuse");
+    counters->parquet_phase_for_testing    = {};
+    counters->parquet_metadata_for_testing = {};
+    REQUIRE_FALSE(out.error);
+    CHECK(out.quiescent);
+    CHECK(out.sink_drained);
+    CHECK_FALSE(out.retired_failure.has_value());
+    CHECK(out.values == expected);
+    CHECK(runtime->get_scan_manager().num_active_queries() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
   }
 }
 

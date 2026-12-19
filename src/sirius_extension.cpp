@@ -3205,6 +3205,18 @@ static void SetIcebergEqualityKeyBoundMaxLength(ClientContext& context,
     iceberg_key_bound_limit(parameter, "iceberg_equality_key_bound_max_length");
 }
 
+static void SetIcebergPositionDeleteMaxFiles(ClientContext& context,
+                                             SetScope scope,
+                                             Value& parameter)
+{
+  refuse_null("iceberg_position_delete_max_files", parameter);
+  auto const limit = UBigIntValue::Get(parameter);
+  if (limit == 0) {
+    throw InvalidInputException("iceberg_position_delete_max_files must be greater than zero");
+  }
+  get_operator_params(context, scope)->iceberg_position_delete_max_files = limit;
+}
+
 static void SetEnableRuntimeDistinctBuildProbe(ClientContext& context,
                                                SetScope scope,
                                                Value& parameter)
@@ -3304,6 +3316,23 @@ static void SetEnableExistsFromAggregate(ClientContext& context, SetScope scope,
   params->enable_exists_from_aggregate = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated config ENABLE_EXISTS_FROM_AGGREGATE to {}",
                    params->enable_exists_from_aggregate);
+}
+
+static void SetStreamRightJoins(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params               = get_operator_params(context, scope);
+  params->stream_right_joins = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config STREAM_RIGHT_JOINS to {}", params->stream_right_joins);
+}
+
+static void SetEnableNarrowingExpressionPushdown(ClientContext& context,
+                                                 SetScope scope,
+                                                 Value& parameter)
+{
+  auto* params                                 = get_operator_params(context, scope);
+  params->enable_narrowing_expression_pushdown = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_NARROWING_EXPRESSION_PUSHDOWN to {}",
+                   params->enable_narrowing_expression_pushdown);
 }
 
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
@@ -4009,6 +4038,20 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     SetEnableExistsFromAggregate);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "stream_right_joins",
+                    "runtime override for streaming the probe of RIGHT hash joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.stream_right_joins),
+                    SetStreamRightJoins);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_narrowing_expression_pushdown",
+                    "runtime override for computing narrowing expressions below inner joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_narrowing_expression_pushdown),
+                    SetEnableNarrowingExpressionPushdown);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "dense_count_join_max_bytes",
                     "internal test hook for the dense count-join histogram budget",
                     LogicalType::UBIGINT,
@@ -4024,7 +4067,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::internal,
                     "concat_batch_bytes",
-                    "override the internally derived CONCAT batch target",
+                    "override the derived CONCAT batch target and hash PARTITION input group",
                     LogicalType::UBIGINT,
                     Value::UBIGINT(operator_defaults.concat_batch_bytes),
                     SetConcatBatchBytes);
@@ -4352,6 +4395,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.iceberg_equality_key_bound_max_length),
     SetIcebergEqualityKeyBoundMaxLength);
+
+  config.AddExtensionOption(
+    "iceberg_position_delete_max_files",
+    "Maximum Iceberg position-delete files per batch, subject to DuckDB's thread and file limits",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_position_delete_max_files),
+    SetIcebergPositionDeleteMaxFiles);
 
   add_sirius_option(
     config,

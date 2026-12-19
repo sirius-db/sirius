@@ -26,8 +26,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <atomic>
@@ -243,7 +242,7 @@ class sirius_mask_applicable {
     std::uint32_t const* prior_mask_words,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const = 0;
+    ::cuda::mr::device_resource_ref mr) const = 0;
 
   /**
    * @brief Probes with a BOOL8 hint using the same key and result semantics as compute_mask
@@ -268,7 +267,7 @@ class sirius_mask_applicable {
     cudf::column_view const& prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const
+    ::cuda::mr::device_resource_ref mr) const
   {
     return compute_mask(probe, nullptr, device_id, stream, mr);
   }
@@ -278,7 +277,7 @@ class sirius_mask_applicable {
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask(cudf::column_view const& probe,
                                                            int device_id,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr) const
+                                                           ::cuda::mr::device_resource_ref mr) const
   {
     return compute_mask(probe, /*prior_mask_words=*/nullptr, device_id, stream, mr);
   }
@@ -316,7 +315,7 @@ class sirius_dynamic_in_list_filter final : public sirius_dynamic_filter,
    */
   sirius_dynamic_in_list_filter(cudf::column_view const& keys,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr);
+                                ::cuda::mr::device_resource_ref mr);
 
   ~sirius_dynamic_in_list_filter() override;
 
@@ -331,14 +330,14 @@ class sirius_dynamic_in_list_filter final : public sirius_dynamic_filter,
     std::uint32_t const* prior_mask_words,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    ::cuda::mr::device_resource_ref mr) const override;
 
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask_if(
     cudf::column_view const& probe,
     cudf::column_view const& prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    ::cuda::mr::device_resource_ref mr) const override;
 
   [[nodiscard]] bool prepare_fused_probe(cudf::column_view const& probe,
                                          int device_id,
@@ -363,7 +362,7 @@ class sirius_dynamic_in_list_filter final : public sirius_dynamic_filter,
     bool const* prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    ::cuda::mr::device_resource_ref mr) const;
 
   membership_key_domain _domain{};
   std::size_t _num_keys = 0;
@@ -395,7 +394,7 @@ class sirius_dynamic_small_in_list_filter final : public sirius_dynamic_filter,
    */
   sirius_dynamic_small_in_list_filter(cudf::column_view const& keys,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr);
+                                      ::cuda::mr::device_resource_ref mr);
 
   ~sirius_dynamic_small_in_list_filter() override;
 
@@ -416,14 +415,14 @@ class sirius_dynamic_small_in_list_filter final : public sirius_dynamic_filter,
     std::uint32_t const* prior_mask_words,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    ::cuda::mr::device_resource_ref mr) const override;
 
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask_if(
     cudf::column_view const& probe,
     cudf::column_view const& prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    ::cuda::mr::device_resource_ref mr) const override;
 
   [[nodiscard]] bool prepare_fused_probe(cudf::column_view const& probe,
                                          int device_id,
@@ -444,7 +443,7 @@ class sirius_dynamic_small_in_list_filter final : public sirius_dynamic_filter,
     bool const* prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    ::cuda::mr::device_resource_ref mr) const;
 
   membership_key_domain _domain{};
 
@@ -472,7 +471,7 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
    */
   sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr);
+                              ::cuda::mr::device_resource_ref mr);
 
   /**
    * @brief Builds a Bloom filter sized for @p capacity_keys keys (0: for the non-null rows of
@@ -482,7 +481,7 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
   sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                               std::size_t capacity_keys,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr);
+                              ::cuda::mr::device_resource_ref mr);
   ~sirius_dynamic_bloom_filter() override;
 
   sirius_dynamic_bloom_filter(sirius_dynamic_bloom_filter const&)            = delete;
@@ -499,14 +498,14 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
     std::uint32_t const* prior_mask_words,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    ::cuda::mr::device_resource_ref mr) const override;
 
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask_if(
     cudf::column_view const& probe,
     cudf::column_view const& prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    ::cuda::mr::device_resource_ref mr) const override;
 
   [[nodiscard]] bool prepare_fused_probe(cudf::column_view const& probe,
                                          int device_id,
@@ -544,7 +543,7 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
     bool const* prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    ::cuda::mr::device_resource_ref mr) const;
 
   friend class detail::accumulated_bloom_builder;
   membership_key_domain _domain{};

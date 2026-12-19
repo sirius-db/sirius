@@ -68,7 +68,7 @@ inline transport::callbacks recording(received& got)
             g->batches[{from, stream}].push_back(std::move(d));
             g->changed.notify_all();
           },
-          [g](stream_id stream, worker_t from) {
+          [g](stream_id stream, worker_t from, sirius::exchange::input_estimate) {
             std::lock_guard lock{g->mutex};
             REQUIRE(g->ended.insert({from, stream}).second);
             g->changed.notify_all();

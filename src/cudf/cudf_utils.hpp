@@ -35,8 +35,7 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <duckdb/common/exception.hpp>
@@ -60,7 +59,7 @@ namespace sirius {
 inline std::unique_ptr<cudf::table> apply_retention_mask(cudf::table_view const& input,
                                                          cudf::column_view const& retention_mask,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   return cudf::apply_retention_mask(input, retention_mask, stream, mr);
 }
@@ -79,7 +78,7 @@ inline std::unique_ptr<cudf::table> apply_retention_mask(cudf::table_view const&
 inline std::unique_ptr<cudf::column> cast_if_needed(std::unique_ptr<cudf::column> col,
                                                     cudf::data_type type,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    ::cuda::mr::device_resource_ref mr)
 {
   if (col->type() == type) { return col; }
   return cudf::cast(col->view(), type, stream, mr);
@@ -101,7 +100,7 @@ inline std::unique_ptr<cudf::column> cast_if_needed(std::unique_ptr<cudf::column
 inline std::unique_ptr<cudf::column> make_null_column(cudf::column_view const& like,
                                                       cudf::size_type num_rows,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      ::cuda::mr::device_resource_ref mr)
 {
   if (cudf::is_fixed_width(like.type())) {
     return cudf::make_fixed_width_column(
@@ -130,7 +129,7 @@ template <typename T>
 std::unique_ptr<cudf::column> make_constant_column(T value,
                                                    cudf::size_type num_rows,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   auto const scalar = cudf::numeric_scalar<T>(value, true, stream, mr);
   return cudf::make_column_from_scalar(scalar, num_rows, stream, mr);

@@ -130,7 +130,9 @@ struct operator_options : block_base<operator_options> {
   config_option<ubytes> concat_batch_bytes =
     option<ubytes>("concat_batch_bytes")
       .mark_production()
-      .describe("target output batch size for CONCAT and REPLICATE")
+      .describe(
+        "target output batch size for CONCAT and REPLICATE, and the input a hash PARTITION "
+        "takes per task")
       .build();
   config_option<ubytes> cross_join_task_bytes =
     option<ubytes>("cross_join_task_bytes")
@@ -276,6 +278,12 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().iceberg_equality_key_bound_max_length)
       .describe("maximum Iceberg equality-delete key bound length in bytes; 0 disables pruning")
       .build();
+  config_option<std::uint64_t> iceberg_position_delete_max_files =
+    option<std::uint64_t>("iceberg_position_delete_max_files")
+      .validate(positive<std::uint64_t>{})
+      .fallback(defaults().iceberg_position_delete_max_files)
+      .describe("maximum Iceberg position-delete files per batch")
+      .build();
   config_option<bool> enable_exists_minmax_rewrite =
     option<bool>("enable_exists_minmax_rewrite")
       .fallback(defaults().enable_exists_minmax_rewrite)
@@ -295,6 +303,16 @@ struct operator_options : block_base<operator_options> {
     option<bool>("enable_exists_from_aggregate")
       .fallback(defaults().enable_exists_from_aggregate)
       .describe("drop a correlated EXISTS covered by an aggregate subquery")
+      .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits in memory")
+      .build();
+  config_option<bool> enable_narrowing_expression_pushdown =
+    option<bool>("enable_narrowing_expression_pushdown")
+      .fallback(defaults().enable_narrowing_expression_pushdown)
+      .describe("compute a narrowing expression below the inner join")
       .build();
   /// Uncached footers the footer-statistics pass reads for one scan: -1 no limit, 0 cached only.
   config_option<std::int64_t> parquet_footer_statistics_max_remote_reads =
@@ -390,10 +408,13 @@ struct operator_options : block_base<operator_options> {
       iceberg_equality_key_bounds_max_bytes,
       iceberg_equality_key_bounds_max_comparisons,
       iceberg_equality_key_bound_max_length,
+      iceberg_position_delete_max_files,
       enable_exists_minmax_rewrite,
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,
       enable_exists_from_aggregate,
+      stream_right_joins,
+      enable_narrowing_expression_pushdown,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,

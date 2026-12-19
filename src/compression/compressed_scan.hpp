@@ -20,8 +20,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
@@ -93,7 +92,7 @@ using membership_probe_fn =
   std::function<std::unique_ptr<cudf::column>(cudf::column_view const&,
                                               std::uint32_t const*,
                                               ::cuda::stream_ref,
-                                              rmm::device_async_resource_ref)>;
+                                              ::cuda::mr::device_resource_ref)>;
 
 /// One membership test plus the signal used to order it.
 ///
@@ -440,6 +439,6 @@ decompress_result decompress_chunk(
   cucascade::memory::memory_space const& space,
   cucascade::memory::reservation_aware_resource_adaptor::AllocationTrackingScope tracking_scope,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius

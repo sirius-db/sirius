@@ -83,6 +83,8 @@ constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES       = 256ULL 
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_COMPARISONS = 4ULL * 1024 * 1024;
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH       = 64;
 
+constexpr uint64_t DEFAULT_ICEBERG_POSITION_DELETE_MAX_FILES = 16;
+
 /// Approximate cuco hash-table bytes per build row: 8-byte hash/index slots at 0.5 occupancy.
 /// Capacity rounding and auxiliary allocations are excluded; this is an admission estimate.
 constexpr uint64_t BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW = 16;
@@ -416,6 +418,9 @@ struct operator_params {
   uint64_t iceberg_equality_key_bound_max_length{
     config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH};
 
+  /// Maximum position-delete files per batch, subject to DuckDB's thread and file limits.
+  uint64_t iceberg_position_delete_max_files{config::DEFAULT_ICEBERG_POSITION_DELETE_MAX_FILES};
+
   /// Enable DENSE_COUNT_JOIN planning for eligible aggregates.
   bool enable_dense_count_join = config::DEFAULT_ENABLE_DENSE_COUNT_JOIN;
 
@@ -423,6 +428,10 @@ struct operator_params {
   /// materializes rather than by rescanning the subquery's tables, when those rows are provably the
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
   bool enable_delim_aggregate_reuse = config::DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE;
+
+  /// Size RIGHT hash joins from their build side so a build that fits runs BUILD_PROBE, streaming
+  /// the probe instead of folding each probe partition whole.
+  bool stream_right_joins = true;
 
   /// Compute two inner-join regions that hold the same rows under one operator once, as a
   /// materialized CTE read in both places. See `share_equal_joins`.
@@ -452,6 +461,10 @@ struct operator_params {
   /// Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also
   /// reads, and keep the outer rows that have a group. See `answer_exists_from_aggregate`.
   bool enable_exists_from_aggregate = config::DEFAULT_ENABLE_EXISTS_FROM_AGGREGATE;
+
+  /// Compute a projection's expression below the inner join under it when that narrows the rows.
+  /// See `push_narrowing_expressions`.
+  bool enable_narrowing_expression_pushdown = true;
 
   /// Engine-owned histogram budget; 0 = derive from GPU tier capacity. A key range that
   /// does not fit declines the fusion, leaving the ordinary join + aggregate.

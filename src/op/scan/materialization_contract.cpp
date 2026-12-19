@@ -4,6 +4,8 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -252,7 +254,7 @@ materialized_batch finish_materialization(materialized_batch batch,
 
 void ensure_row_count_carrier(materialized_batch& batch,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              ::cuda::mr::device_resource_ref mr)
 {
   if (batch.rows < 0 || batch.rows > std::numeric_limits<cudf::size_type>::max())
     throw std::invalid_argument("materialized row count exceeds batch limit");

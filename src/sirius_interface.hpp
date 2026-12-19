@@ -16,11 +16,21 @@
 
 #pragma once
 
-#include "data/data_repository_manager_registry.hpp"
-#include "duckdb/main/client_context.hpp"
+#include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "query_id.hpp"
 #include "sirius_engine.hpp"
 
+#include <memory>
 #include <optional>
+#include <string>
+
+namespace duckdb {
+class ClientContext;
+class ErrorData;
+class PreparedStatementData;
+class QueryResult;
+}  // namespace duckdb
 
 namespace sirius {
 namespace transparent {
@@ -43,7 +53,7 @@ class sirius_prepared_statement_data {
 struct sirius_active_query_context {
  public:
   //! The query that is currently being executed
-  duckdb::string query;
+  std::string query;
   //! Prepared statement data
   duckdb::shared_ptr<sirius_prepared_statement_data> sirius_prepared;
   //! The query executor
@@ -66,13 +76,13 @@ class sirius_interface {
   //! Execute the query
   duckdb::unique_ptr<duckdb::QueryResult> sirius_execute_query(
     duckdb::ClientContext& context,
-    const duckdb::string& query,
+    const std::string& query,
     duckdb::shared_ptr<sirius_prepared_statement_data> statement,
     sirius::query_id_t query_id);
 
  private:
   void cleanup_internal();
-  void sirius_process_error(duckdb::ErrorData& error, const duckdb::string& query) const;
+  void sirius_process_error(duckdb::ErrorData& error, const std::string& query) const;
 };
 
 }  // namespace sirius

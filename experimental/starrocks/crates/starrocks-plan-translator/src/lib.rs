@@ -101,6 +101,10 @@ pub(crate) mod agg_phase;
 pub(crate) mod descriptor_table;
 pub mod error;
 mod expr_translator;
+#[cfg(feature = "native-plan")]
+mod native_plan;
+#[cfg(feature = "native-plan")]
+pub use native_plan::{NativePlanError, build_sirius_plan};
 mod node_translator;
 mod row_layout;
 mod scan_paths;

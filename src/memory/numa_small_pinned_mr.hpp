@@ -34,7 +34,7 @@ namespace sirius::memory {
 /// @brief NUMA-aware front-end for cucascade's small_pinned_host_memory_resource.
 ///
 /// cuDF's @c set_pinned_memory_resource is a process-global setter — it
-/// records a single @c rmm::host_device_async_resource_ref and routes every
+/// records a single @c ::cuda::mr::host_device_resource_ref and routes every
 /// metadata-sized cuDF allocation through it. Before this dispatcher every
 /// such allocation funneled through the NUMA-0 host space even on hosts
 /// where Sirius opted into per-NUMA host spaces, defeating cucascade's

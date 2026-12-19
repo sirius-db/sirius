@@ -30,6 +30,7 @@ struct fault_state {
   int scope            = 0;
   std::size_t fail_at  = 0;
   std::size_t observed = 0;
+  std::size_t largest  = 0;
   std::size_t bytes    = 0;
   bool inspecting      = false;
   bool fired           = false;
@@ -80,8 +81,7 @@ bool matches_scope() noexcept
  * @brief Arms one publisher thread: scope 1 selects filter shells and 2 selects every allocation. A
  * zero ordinal only counts matching allocations.
  *
- * This helper is loaded only for the hidden host-allocation tests. Ordinary test runs do not link
- * or load it.
+ * Only isolated fault tests preload this helper.
  */
 extern "C" void sirius_test_host_fault_arm(int scope, std::size_t ordinal) noexcept
 {
@@ -96,6 +96,8 @@ extern "C" std::size_t sirius_test_host_fault_disarm() noexcept
 
 extern "C" bool sirius_test_host_fault_fired() noexcept { return fault.fired; }
 
+extern "C" std::size_t sirius_test_host_fault_largest() noexcept { return fault.largest; }
+
 extern "C" std::size_t sirius_test_host_fault_bytes() noexcept { return fault.bytes; }
 
 void* operator new(std::size_t bytes)
@@ -103,19 +105,22 @@ void* operator new(std::size_t bytes)
   using allocator            = void* (*)(std::size_t);
   static auto const upstream = reinterpret_cast<allocator>(dlsym(RTLD_NEXT, "_Znwm"));
   if (upstream == nullptr) { std::abort(); }
-  bool count_bytes = false;
+  bool matches = false;
   if (fault.scope != 0 && !fault.inspecting) {
     fault.inspecting = true;
-    count_bytes      = matches_scope();
+    matches          = matches_scope();
     fault.inspecting = false;
-    if (count_bytes && ++fault.observed == fault.fail_at) {
-      fault.scope = 0;
-      fault.fired = true;
-      throw std::bad_alloc{};
+    if (matches) {
+      if (bytes > fault.largest) { fault.largest = bytes; }
+      if (++fault.observed == fault.fail_at) {
+        fault.scope = 0;
+        fault.fired = true;
+        throw std::bad_alloc{};
+      }
     }
   }
   auto* pointer = upstream(bytes);
-  if (count_bytes) {
+  if (matches) {
     auto const max = std::numeric_limits<std::size_t>::max();
     fault.bytes    = bytes > max - fault.bytes ? max : fault.bytes + bytes;
   }
