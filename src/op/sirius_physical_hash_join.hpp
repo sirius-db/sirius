@@ -35,6 +35,7 @@
 #include "op/join_cross_schedule.hpp"
 #include "op/partition/partition_sizing.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
+#include "pin_snapshot_identity.hpp"
 #include "sirius_config.hpp"
 
 #include <cudf/join/hash_join.hpp>
@@ -347,7 +348,19 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! DuckDB's `mark_types` of a MARK join; empty for other join types
   duckdb::vector<sirius::logical_type> delim_types;
 
-  mutable bool unique_build_keys = false;
+  //! A pin proves uniqueness only for its own snapshot. A proof through a join may rely on
+  //! more than one scan, and several snapshots may qualify for each scan.
+  struct build_key_pin {
+    duckdb::idx_t table_index;
+    std::vector<std::weak_ptr<pin_snapshot_identity const>> snapshots;
+  };
+  std::vector<build_key_pin> unique_build_pins;
+
+  //! Unconditional proofs are active at plan time. Pin proofs start inactive and are checked
+  //! at every query preparation, before any join task can use the distinct hash table.
+  using scan_pins = std::unordered_map<duckdb::idx_t, std::shared_ptr<pin_snapshot_identity const>>;
+  void confirm_unique_build_keys(scan_pins const& serving);
+  bool unique_build_keys = false;
 
   mutable bool unique_probe_keys = false;
 

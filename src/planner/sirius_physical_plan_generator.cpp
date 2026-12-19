@@ -93,6 +93,7 @@
 #include "op/sirius_physical_union.hpp"
 #include "op/sirius_physical_window.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
+#include "planner/build_side_choice.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
@@ -2622,7 +2623,8 @@ void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
 }
 
 void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan)
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator>& plan,
+  std::span<std::uint64_t const> swapped_joins)
 {
   // Sink wraps use resolved sizing params, or hardware defaults without a context.
   // The context also observes compressed-materialization counters for PARTITION wraps.
@@ -2716,8 +2718,10 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
     if (describe_into) {
       // sirius_worker_describe: the decisions only. No query is numbered, and the plan is left
       // without its exchanges, for the caller to drop.
-      *describe_into = describe_plan(
-        plan, op_params.exchange_peers.size(), op_params.distributed_sort_sample_bytes());
+      *describe_into       = describe_plan(plan,
+                                     op_params.exchange_peers.size(),
+                                     op_params.distributed_sort_sample_bytes(),
+                                     swapped_joins);
       describe_into->scans = std::move(lists.state->made);
       return;
     }
@@ -2730,7 +2734,12 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->get_query_lifecycle_registry(),
       op_params.distributed_sort_sample_bytes(),
       lists.state.get(),
-      given ? &*given : nullptr);
+      given ? &*given : nullptr,
+      [&scans = sirius_ctx->get_scan_manager()](
+        std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned) {
+        return scans.parquet_footer(path, planned);
+      },
+      swapped_joins);
   }
 }
 
@@ -2772,6 +2781,19 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // keys are published into the subquery.
   sirius::planner::convert_mark_joins(context, op);
 
+  std::vector<std::uint64_t> swapped_joins;
+  {
+    auto const sirius_ctx = context.registered_state
+                              ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                              : nullptr;
+    if (sirius_ctx) {
+      // With the GPU memory unknown, nothing is swapped.
+      if (auto const budget = sirius_ctx->get_config().smallest_gpu_downgrade_threshold();
+          budget > 0) {
+        swapped_joins = sirius::planner::swap_unfiltered_builds(context, *op, budget);
+      }
+    }
+  }
   {
     auto timer = profiler.StartTimer<duckdb::MetricPhysicalPlannerResolveTypes>();
     op->ResolveOperatorTypes();
@@ -2863,7 +2885,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // pure topology pass over `build_pipelines` virtuals; `set_parent_ops` then derives every
   // `_parent_op` from the final tree for the tree-parent-lookup wiring.
   try {
-    insert_gpu_pipeline_operators(plan);
+    insert_gpu_pipeline_operators(plan, swapped_joins);
   } catch (duckdb::NotImplementedException const&) {
     preserve_first_pre_decline();
     throw;

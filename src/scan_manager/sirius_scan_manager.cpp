@@ -37,7 +37,9 @@
 #include "op/scan/scan_filter_analysis.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator_type.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "planner/late_mat_plan_pass.hpp"
 #include "planner/query.hpp"
 #include "scan_manager/late_mat_resolver.hpp"
@@ -1635,6 +1637,27 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
   return result;
 }
 
+std::shared_ptr<cudf::io::parquet::FileMetaData const> sirius_scan_manager::parquet_footer(
+  std::string const& uri, s3_config_snapshot const* planned)
+{
+  auto const cache_key = normalize_path(uri);
+  auto const io_ctx    = ioctx_for_path(uri, planned);
+  if (!io_ctx) { return nullptr; }
+  // Opened on the context resolved above, as describe_parquet does, so the footer is read from
+  // the object the scan reads and a planned configuration builds at most one context.
+  auto datasource = sirius::io::open_datasource(io_ctx,
+                                                cache_key,
+                                                io_ctx->metadata_store().has_path(cache_key)
+                                                  ? cucascade::io::open_hint::generic
+                                                  : cucascade::io::open_hint::parquet_footer_probe);
+  if (!datasource) { return nullptr; }
+  auto const reader_options = cudf::io::parquet_reader_options::builder().build();
+  auto const resolution =
+    op::scan::resolve_parquet_metadata_with_identity(*datasource, 0, uri, reader_options);
+  if (resolution.identity != datasource->get_io_object().identity_cache_key()) { return nullptr; }
+  return resolution.artifact->file_metadata();
+}
+
 void sirius_scan_manager::prepare_for_query(
   const sirius::planner::query& query,
   bool enable_pinned_zone_map_pruning,
@@ -1797,6 +1820,16 @@ void sirius_scan_manager::prepare_for_query(
     }
   }
 
+  // Hash joins are pipeline sources. Only a join with a conditional proof needs to know
+  // which pin snapshots serve this execution.
+  std::vector<op::sirius_physical_hash_join*> pin_joins;
+  for (auto const& pipeline : query.get_pipelines()) {
+    auto source = pipeline->get_source();
+    if (!source || source->type != op::SiriusPhysicalOperatorType::HASH_JOIN) { continue; }
+    auto& join = source->Cast<op::sirius_physical_hash_join>();
+    if (!join.unique_build_pins.empty()) { pin_joins.push_back(&join); }
+  }
+  op::sirius_physical_hash_join::scan_pins serving_pins;
   std::vector<cached_assignment> cached_assignments;
   for (auto const& scan_op : query.get_scan_operators()) {
     if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
@@ -1822,7 +1855,17 @@ void sirius_scan_manager::prepare_for_query(
     // split_provider entirely so no read is issued for the cached scan. The
     // provider itself is built after the mask jobs run (below), so it can
     // take a copy of the entry's finished mask set.
-    if (auto assignment = try_match_cached_entry(op, *state)) {
+    auto assignment = try_match_cached_entry(op, *state);
+    // Record the actual provider decision, including misses. Repeated table indices cannot
+    // identify one scan unambiguously, so they cannot confirm a plan-time pin proof.
+    if (!pin_joins.empty() && !op->operator_options().distributed()) {
+      auto const* parquet = dynamic_cast<op::scan::parquet_ingestible_table_info const*>(info);
+      if (parquet && parquet->physical_contract.table_index != duckdb::DConstants::INVALID_INDEX) {
+        auto [it, inserted] = serving_pins.try_emplace(parquet->physical_contract.table_index);
+        it->second = inserted && assignment ? assignment->entry->snapshot_identity : nullptr;
+      }
+    }
+    if (assignment) {
       cached_assignments.push_back(std::move(*assignment));
       state->scans.push_back({op, query_scan_manager_state::cached_scan{}});
       continue;
@@ -1876,6 +1919,11 @@ void sirius_scan_manager::prepare_for_query(
         return io_ctx;
       }});
     state->scans.push_back({op, query_scan_manager_state::disk_scan{std::move(provider)}});
+  }
+
+  // Recheck even when no scan matched, so a reused join cannot retain an earlier proof.
+  for (auto* join : pin_joins) {
+    join->confirm_unique_build_keys(serving_pins);
   }
 
   if (state->scans.empty()) {
@@ -3215,6 +3263,11 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
     if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
+    // A pin holds every row group of its files. A distributed worker's byte range of a file owns
+    // only some of them, and the other workers read the rest.
+    for (std::size_t i = 0; i < p->resolved_file_paths.size(); ++i) {
+      if (!p->covers_whole_file(i)) { return {}; }
+    }
     return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
@@ -4118,6 +4171,27 @@ sirius_scan_manager::find_pinned_entries_for_parquet_files(
   return matches;
 }
 
+std::vector<std::shared_ptr<const pinned_entry>>
+sirius_scan_manager::find_pinned_entries_within_parquet_files(
+  std::span<std::string const> resolved_file_paths) const
+{
+  // Stored entries hold canonical paths (cache_entry_info::from).
+  std::vector<std::string> files{resolved_file_paths.begin(), resolved_file_paths.end()};
+  op::scan::canonicalize_scan_file_paths(files);
+  std::ranges::sort(files);
+  std::vector<std::shared_ptr<const pinned_entry>> matches;
+  std::lock_guard pin_lk{_pinned_entries_mutex};
+  for (auto const& [name, entry] : _pinned_entries) {
+    auto const& pinned = entry->cache_info.resolved_file_paths;
+    if (!pinned.empty() && std::ranges::all_of(pinned, [&](auto const& file) {
+          return std::ranges::binary_search(files, file);
+        })) {
+      matches.push_back(entry);
+    }
+  }
+  return matches;
+}
+
 void validate_column_storage_shape(pinned_column_storage_matrix const& matrix,
                                    std::size_t expected_chunks,
                                    std::size_t expected_columns,
@@ -4614,8 +4688,8 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
                                    "' matched operator '" + std::to_string(op->get_operator_id()) +
                                    "' but cannot serve from the cache: ");
       }
-      // Another pinned entry may still serve the scan. The planner counted on one doing so when
-      // it used a fact proven at pin time, so the scan reads disk only when none can.
+      // Try another covering pin before falling back to disk. The final assignment determines
+      // which pin proofs the hash joins can use.
       SIRIUS_LOG_ERROR(
         "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next: {}",
         pinned_name,

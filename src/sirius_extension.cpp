@@ -459,10 +459,10 @@ struct SiriusTableFunctionData : public TableFunctionData {
       // to ensure types are consistent (some optimizers may have set stale types)
       plan->ResolveOperatorTypes();
 
-      ColumnBindingResolver resolver;
+      // Verify the bindings here. The physical planner resolves them to positions after it
+      // chooses join sides, which can change the order of a join's output columns.
       ColumnBindingResolver verifier(true);
       verifier.VisitOperator(*plan);
-      resolver.VisitOperator(*plan);
     } catch (...) {
       CleanupConnection(context);
       throw;
@@ -3335,6 +3335,14 @@ static void SetEnableNarrowingExpressionPushdown(ClientContext& context,
                    params->enable_narrowing_expression_pushdown);
 }
 
+static void SetEnableLateDimensionJoin(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                       = get_operator_params(context, scope);
+  params->enable_late_dimension_join = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_LATE_DIMENSION_JOIN to {}",
+                   params->enable_late_dimension_join);
+}
+
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   // 0 is meaningful: it restores the derived budget (a share of GPU tier capacity).
@@ -4050,6 +4058,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_narrowing_expression_pushdown),
                     SetEnableNarrowingExpressionPushdown);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_late_dimension_join",
+                    "runtime override for joining lookup tables after the aggregation",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_late_dimension_join),
+                    SetEnableLateDimensionJoin);
   add_sirius_option(config,
                     option_visibility::internal,
                     "dense_count_join_max_bytes",

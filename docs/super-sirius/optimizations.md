@@ -448,14 +448,17 @@ Parquet scans declare no PRIMARY KEY; for them, [Pin-Proven Unique Join Keys](#p
 
 **Motivation:** The distinct hash join needs a proof that the build keys are unique, and for a base table the only proof was a declared PRIMARY KEY. Parquet tables declare none, so every join over pinned parquet took the two-pass `cudf::hash_join` (a count pass, then a retrieve pass), even for keys such as `o_orderkey` or `s_suppkey`. The runtime distinctness check is off by default (issue #1600).
 
-**Mechanism:** Two parts:
-1. **Planner:** for a `LogicalGet` without a catalog table, `prove_unique_from_pin()` resolves the scan's parquet files, finds the pinned entries for exactly those files that hold every column the scan reads, and reports every output column whose pinned column was proven distinct at pin time, each as a key on its own. A pinned entry that lacks one of the scan's columns cannot serve the scan, which then reads the files as they are now, so that entry's proof does not count; where several entries could serve, a column counts only if each of them proved it (`prove_unique_columns()` tracks alternative keys, so a join on any one of them is proven). Filters and projections above the scan keep the proof valid, because a subset of distinct values is distinct. The join then takes `cudf::distinct_hash_join` as for a PRIMARY KEY.
-2. **Pin time:** the proof is the uniqueness probe that late materialization also uses (`late_mat::unique_probe`: no nulls, every chunk distinct, and chunk ranges disjoint or an exact sort over the whole column). The pin observes every column of a parquet pin (and of a native table's pin when late materialization is on). A column must be an integer or a string (or any column of a table under one million rows, such as `nation.n_name`, which a late-materialization ride can use), and an unsorted integer chunk is sorted on the spot to count its distinct values, so a value repeated within a chunk refuses the column at once and nothing is retained for the exact stage. A string column gets that per-chunk sort only once the table has passed one million rows; until then its chunks are retained and a repeat, within a chunk or across chunks, is found by the exact stage. A chunk of two million rows or more has its first million judged first, so a column of few values costs a sort of those rows and not of the chunk; a repeat across chunks is caught only by the exact stage's final check. The exact stage is bounded, across all the columns it retains together, by `pin_table_unique_exact_max_bytes`; when it, the free GPU memory or a reservation is short, integer columns keep their check ahead of the others.
+**How it works**
+
+1. **Pin time.** The same `late_mat::unique_probe` that late materialization uses checks for nulls and repeats in each chunk and checks disjoint ranges or sorts the whole column. The pin observes every column of a parquet pin (and of a native table's pin when late materialization is on). A column must be an integer or a string (or any column of a table under one million rows, such as `nation.n_name`, which a late-materialization ride can use), and an unsorted integer chunk is sorted on the spot to count its distinct values, so a value repeated within a chunk refuses the column at once and nothing is retained for the exact stage. A string column gets that per-chunk sort only once the table has passed one million rows; until then its chunks are retained and a repeat, within a chunk or across chunks, is found by the exact stage. A chunk of two million rows or more has its first million judged first, so a column of few values costs a sort of those rows and not of the chunk; a repeat across chunks is caught only by the exact stage's final check. The exact stage is bounded, across all the columns it retains together, by `pin_table_unique_exact_max_bytes`; when it, the free GPU memory or a reservation is short, integer columns keep their check ahead of the others.
+2. **Planning.** For a local Parquet scan, `prove_unique_from_pin()` considers the pins covering exactly the scan's files and all its requested columns. A column qualifies as a key if every covering pin proved it distinct. Filters and direct projections preserve this property. The planner records the qualifying snapshots for each scan the proof depends on. A key propagated through an inner join also depends on the opposite side having at most one match. Distributed workers may read different shards or pins, so distributed plans skip pin proofs.
+3. **Scan preparation.** Before scheduling, the scan manager checks that every required scan will actually use one of its recorded snapshots. A disk read, a replacement pin or a missing scan leaves the pin proof inactive. All hash join modes use this decision. A primary key or grouping that proves uniqueness independently of the pins still qualifies.
 
 Composite keys are not covered, because the proof is per column.
 
 **Code path:**
 - `src/planner/sirius_plan_comparison_join.cpp` — `prove_unique_from_pin()`, `prove_unique_columns()`
+- `src/scan_manager/sirius_scan_manager.cpp` and `src/op/sirius_physical_hash_join.cpp` — `prepare_for_query()` and `confirm_unique_build_keys()`
 - `src/late_mat/pin_uniqueness.cpp` — `unique_probe`, `exact_uniqueness_byte_cap()`
 - `src/pin_table.cpp` — probe and exact-stage retention during pinning; `src/sirius_extension.cpp` — which pins are observed, and attaching the facts
 
@@ -495,6 +498,21 @@ Both feed the same `resolve_mark_join_result()`, which scatters the match indice
 **Code path:** `src/op/sirius_physical_hash_join.cpp` — `make_left_mark_join()`, `make_right_filtered_join_ptr()`, `resolve_mark_join_result()`, and the ratio gate in the MARK branch
 
 **Config:** `mark_join_build_switch_ratio` (default: 8.0; `0` disables), settable via YAML and the `mark_join_build_switch_ratio` SET option
+
+### Join Side for a Large Unfiltered Scan
+
+**Motivation:** A hash join collects its build side whole before the probe side starts, and holds it until the probe arrives. DuckDB chooses the build side from estimated sizes, and its estimate for a filter it cannot rate is a fifth of the table. TPC-H Q9 at SF100000 then builds its last join on all of `orders` (1.8 TB, read and partitioned before the `lineitem` side starts) and probes with the 0.9 TB that survive the `part` filter.
+
+**Mechanism:** No estimate of the filtered side is used.
+- At plan time, an INNER equality join whose build side has no filter below it and is not a CTE read, and whose probe side has one, is built on the probe side instead, when the build's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A build that fits in one GPU keeps the side DuckDB chose, and so does a join whose column order a CTE read, a set operation or the query result depends on.
+- The physical planner chooses sides before resolving column bindings to positions. If a fragment already reads columns by position, the planner preserves their order.
+- Distributed workers include the positions of swapped joins in the plan fingerprint. If their GPU thresholds lead to different choices, they reject the query before exchanging rows. This also covers self-joins whose scans read the same files with different filters.
+
+The two sides are not compared while the join runs: when the filter keeps more than the scan holds, the join builds on the larger side.
+
+**Code path:** `src/planner/build_side_choice.cpp` — `swap_unfiltered_builds()`
+
+**Config:** none. It applies whenever a GPU capacity is configured, in one process as in distributed execution. With no GPU capacity configured, nothing is swapped.
 
 ### Projection Folding (PR #909)
 
