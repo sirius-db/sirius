@@ -18,8 +18,7 @@
 
 #include "vss/vector_search.hpp"
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -55,7 +54,7 @@ struct vector_search_context {
   cucascade::memory::memory_space& space;
   const cucascade::memory::memory_space& host_space;
   const scan_manager::pinned_entry& pin;
-  rmm::device_async_resource_ref mr;
+  ::cuda::mr::device_resource_ref mr;
   ::cuda::stream_ref stream{cudaStream_t{}};
   const float* query_device;  ///< [dim] FLOAT32 query already uploaded to the device.
   int target_gpu;
@@ -70,7 +69,7 @@ std::unique_ptr<cudf::table> make_empty_vss_output(
 void restore_native_carriers(std::vector<std::unique_ptr<cudf::column>>& cols,
                              const std::vector<sirius::logical_type>& native_types,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr);
+                             ::cuda::mr::device_resource_ref mr);
 
 /// Move a GPU result table to a host_data_representation the table function can
 /// stream out. Synchronizes @c c.stream before returning.

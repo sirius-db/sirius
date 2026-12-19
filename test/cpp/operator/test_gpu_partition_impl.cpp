@@ -29,12 +29,22 @@
 
 #include <cudf/copying.hpp>
 #include <cudf/partitioning.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/strings/utilities.hpp>
 #include <cudf/unary.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <vector>
 
 using namespace sirius;
 using namespace cucascade;
@@ -187,12 +197,11 @@ TEST_CASE("Hash partition releases reordered columns while retaining shared inpu
   auto const stream       = cudf::get_default_stream();
   sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
                                               stream};
-  memory_space space{gpu_memory_space_config{
-    .device_id       = 0,
-    .memory_capacity = std::size_t{1} << 30,
-    .mr_factory_fn   = [tracked](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
-    }}};
+  memory_space space{gpu_memory_space_config{.device_id       = 0,
+                                             .memory_capacity = std::size_t{1} << 30,
+                                             .mr_factory_fn   = [tracked](int, std::size_t) {
+                                               return ::cuda::mr::any_device_resource{tracked};
+                                             }}};
   constexpr int rows       = 65536;
   constexpr int partitions = 8;
   std::vector<cudf::data_type> types(column_count, cudf::data_type{cudf::type_id::INT64});
@@ -272,12 +281,11 @@ TEST_CASE("Hash partition allocation failures preserve input for retry",
   auto const stream = cudf::get_default_stream();
   sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
                                               stream};
-  memory_space space{gpu_memory_space_config{
-    .device_id       = 0,
-    .memory_capacity = std::size_t{1} << 30,
-    .mr_factory_fn   = [tracked](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
-    }}};
+  memory_space space{gpu_memory_space_config{.device_id       = 0,
+                                             .memory_capacity = std::size_t{1} << 30,
+                                             .mr_factory_fn   = [tracked](int, std::size_t) {
+                                               return ::cuda::mr::any_device_resource{tracked};
+                                             }}};
   std::vector<cudf::data_type> types(4, cudf::data_type{cudf::type_id::INT64});
   std::vector<std::optional<std::pair<int, int>>> ranges(types.size(), std::nullopt);
   auto batch               = create_batch_with_random_data(128, types, ranges, space);
@@ -494,6 +502,317 @@ TEMPLATE_TEST_CASE("Hash partition keeps the order of a sorted key and places ke
       REQUIRE(partition_of_key.at(row[0]) == partition_idx);
     }
   }
+}
+
+TEST_CASE("Hash partition of several batches leaves one batch per partition with every row",
+          "[operator][hash_partition]")
+{
+  auto* mem_space              = get_shared_mem_space();
+  constexpr int num_partitions = 5;
+  // Different sizes and orders, and one batch with no rows.
+  std::vector<std::shared_ptr<data_batch>> inputs{make_key_row_batch(60, false, *mem_space),
+                                                  make_key_row_batch(0, false, *mem_space),
+                                                  make_key_row_batch(25, true, *mem_space),
+                                                  make_key_row_batch(140, false, *mem_space)};
+
+  // What partitioning each batch alone puts in every partition.
+  std::vector<std::vector<std::vector<int64_t>>> expected(num_partitions);
+  for (auto const& input : inputs) {
+    if (sirius::get_cudf_table_view(*input).num_rows() == 0) { continue; }
+    auto const alone = partition_by_key(*input, num_partitions, *mem_space);
+    for (int p = 0; p < num_partitions; ++p) {
+      expected[p].insert(expected[p].end(), alone[p].begin(), alone[p].end());
+    }
+  }
+
+  std::vector<partitioned_batch> outputs;
+  {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, num_partitions, cudf::get_default_stream(), *mem_space);
+  }
+  REQUIRE(outputs.size() == num_partitions);
+  for (int p = 0; p < num_partitions; ++p) {
+    CAPTURE(p);
+    REQUIRE(outputs[p].partition == static_cast<std::size_t>(p));
+    std::vector<std::vector<int64_t>> rows;
+    copy_data_to_host_by_rows(sirius::get_cudf_table_view(*outputs[p].batch), rows);
+    // The scatter does not fix the order of a batch's rows within a partition.
+    std::sort(rows.begin(), rows.end());
+    std::sort(expected[p].begin(), expected[p].end());
+    CHECK(rows == expected[p]);
+  }
+}
+
+TEST_CASE("Hash partition of several batches keeps batches of different column types apart",
+          "[operator][hash_partition]")
+{
+  auto* mem_space              = get_shared_mem_space();
+  constexpr int num_partitions = 3;
+  // The key column is INT64 in two batches and INT32 in one, as the partials of a wide integer
+  // SUM differ batch by batch: such tables cannot be concatenated.
+  std::vector<std::shared_ptr<data_batch>> inputs{
+    make_key_row_batch<int64_t>(50, false, *mem_space),
+    make_key_row_batch<int32_t>(30, false, *mem_space),
+    make_key_row_batch<int64_t>(40, true, *mem_space)};
+  std::vector<partitioned_batch> outputs;
+  {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, num_partitions, cudf::get_default_stream(), *mem_space);
+  }
+  std::size_t wide_rows   = 0;
+  std::size_t narrow_rows = 0;
+  std::size_t last        = 0;
+  for (auto const& output : outputs) {
+    // In partition order, and no partition is left out.
+    CHECK(output.partition >= last);
+    CHECK(output.partition <= last + 1);
+    last            = output.partition;
+    auto const view = sirius::get_cudf_table_view(*output.batch);
+    auto const rows = static_cast<std::size_t>(view.num_rows());
+    if (view.column(0).type().id() == cudf::type_id::INT64) {
+      wide_rows += rows;
+    } else {
+      REQUIRE(view.column(0).type().id() == cudf::type_id::INT32);
+      narrow_rows += rows;
+    }
+  }
+  CHECK(last == num_partitions - 1);
+  CHECK(wide_rows == 90);
+  CHECK(narrow_rows == 30);
+  // At most one batch per column type and partition.
+  CHECK(outputs.size() <= 2 * num_partitions);
+}
+
+TEST_CASE("Hash partition of several batches gives a partition without rows an empty batch",
+          "[operator][hash_partition]")
+{
+  auto* mem_space = get_shared_mem_space();
+  // Two keys cannot fill sixteen partitions.
+  std::vector<std::shared_ptr<data_batch>> inputs{make_key_row_batch(8, false, *mem_space),
+                                                  make_key_row_batch(6, true, *mem_space)};
+  std::vector<partitioned_batch> outputs;
+  {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, 16, cudf::get_default_stream(), *mem_space);
+  }
+  REQUIRE(outputs.size() == 16);
+  std::size_t rows  = 0;
+  std::size_t empty = 0;
+  for (auto const& output : outputs) {
+    auto const view = sirius::get_cudf_table_view(*output.batch);
+    CHECK(view.num_columns() == 2);
+    rows += static_cast<std::size_t>(view.num_rows());
+    empty += view.num_rows() == 0 ? 1 : 0;
+  }
+  CHECK(rows == 14);
+  CHECK(empty >= 14);
+}
+
+TEST_CASE("Hash partition of several batches starts another batch at the strings limit",
+          "[operator][hash_partition]")
+{
+  auto* mem_space                     = get_shared_mem_space();
+  auto const stream                   = cudf::get_default_stream();
+  constexpr int rows_per_batch        = 40;
+  constexpr std::size_t string_length = 100;
+  constexpr std::size_t batch_chars   = rows_per_batch * string_length;
+  // Three batches of [key = 0, text]: every row belongs to one partition.
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (char const letter : {'a', 'b', 'c'}) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<int64_t>>(std::vector<int64_t>(rows_per_batch, 0)));
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<sirius::test::operator_utils::string_tag>>(
+        std::vector<std::string>(rows_per_batch, std::string(string_length, letter))));
+    inputs.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                             *mem_space,
+                                             stream,
+                                             sirius::telemetry::batch_telemetry_info{}));
+  }
+  // The characters of each output that has rows, in output order.
+  auto const output_chars = [&](std::size_t max_string_chars) {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    auto const outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, 2, stream, *mem_space, {}, cudf::DEFAULT_HASH_SEED, max_string_chars);
+    std::vector<std::size_t> chars;
+    std::size_t rows = 0;
+    std::map<char, std::size_t> letters;
+    std::size_t rows_partition = outputs.size();
+    for (auto const& output : outputs) {
+      auto const view = sirius::get_cudf_table_view(*output.batch);
+      if (view.num_rows() == 0) { continue; }
+      // All rows are in one partition.
+      if (rows_partition == outputs.size()) { rows_partition = output.partition; }
+      CHECK(output.partition == rows_partition);
+      rows += static_cast<std::size_t>(view.num_rows());
+      auto const text = cudf::strings_column_view(view.column(1));
+      std::vector<char> host(static_cast<std::size_t>(text.chars_size(stream)));
+      REQUIRE(
+        cudaMemcpy(host.data(), text.chars_begin(stream), host.size(), cudaMemcpyDeviceToHost) ==
+        cudaSuccess);
+      chars.push_back(host.size());
+      for (char const letter : host) {
+        ++letters[letter];
+      }
+    }
+    // Every row leaves once, whatever the batches.
+    CHECK(rows == 3 * rows_per_batch);
+    CHECK(letters ==
+          std::map<char, std::size_t>{{'a', batch_chars}, {'b', batch_chars}, {'c', batch_chars}});
+    // The other partition still gets its empty batch.
+    CHECK(outputs.size() == chars.size() + 1);
+    return chars;
+  };
+
+  using chars = std::vector<std::size_t>;
+  // Far from the default limit: the three batches' rows leave as one batch.
+  CHECK(output_chars(std::numeric_limits<cudf::size_type>::max()) == chars{3 * batch_chars});
+  // Room for two batches' characters: the third starts another batch.
+  CHECK(output_chars(2 * batch_chars) == chars{2 * batch_chars, batch_chars});
+  CHECK(output_chars(3 * batch_chars - 1) == chars{2 * batch_chars, batch_chars});
+  CHECK(output_chars(batch_chars) == chars{batch_chars, batch_chars, batch_chars});
+  // One input's rows are never cut: a batch over the limit alone leaves whole, as with one input.
+  CHECK(output_chars(batch_chars - 1) == chars{batch_chars, batch_chars, batch_chars});
+}
+
+TEST_CASE("Hash partition of several batches counts the characters of each destination's rows",
+          "[operator][hash_partition]")
+{
+  auto* mem_space              = get_shared_mem_space();
+  auto const stream            = cudf::get_default_stream();
+  constexpr int rows_per_batch = 64;
+  // Two batches of [key = 0..63, text]: each has rows for both partitions. A text's length depends
+  // on its key, so the characters of a run of rows depend on where the run starts.
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (char const letter : {'a', 'b'}) {
+    std::vector<int64_t> keys(rows_per_batch);
+    std::iota(keys.begin(), keys.end(), int64_t{0});
+    std::vector<std::string> texts;
+    for (auto const key : keys) {
+      texts.emplace_back(static_cast<std::size_t>(20 + 3 * key), letter);
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(vector_to_cudf_column<gpu_type_traits<int64_t>>(keys));
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<sirius::test::operator_utils::string_tag>>(texts));
+    inputs.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                             *mem_space,
+                                             stream,
+                                             sirius::telemetry::batch_telemetry_info{}));
+  }
+  // The characters of each partition's outputs, in output order.
+  auto const output_chars = [&](std::size_t max_string_chars) {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    auto const outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, 2, stream, *mem_space, {}, cudf::DEFAULT_HASH_SEED, max_string_chars);
+    std::vector<std::vector<std::size_t>> chars(2);
+    for (auto const& output : outputs) {
+      auto const text =
+        cudf::strings_column_view(sirius::get_cudf_table_view(*output.batch).column(1));
+      chars.at(output.partition).push_back(static_cast<std::size_t>(text.chars_size(stream)));
+    }
+    return chars;
+  };
+
+  // Far from the limit, one batch per partition: how the characters divide.
+  auto const whole = output_chars(std::numeric_limits<cudf::size_type>::max());
+  REQUIRE(whole[0].size() == 1);
+  REQUIRE(whole[1].size() == 1);
+  REQUIRE(whole[0][0] > 0);
+  REQUIRE(whole[1][0] > 0);
+  auto const larger = std::max(whole[0][0], whole[1][0]);
+  // Room for the larger partition's rows of both batches. Each batch as a whole holds more than
+  // half of that, and its characters are not what one partition takes from it.
+  CHECK(output_chars(larger) == whole);
+  // One character less: a partition that large leaves one batch per input, the other does not.
+  auto const cut = output_chars(larger - 1);
+  for (std::size_t partition = 0; partition < 2; ++partition) {
+    auto const chars = whole[partition][0];
+    CHECK(cut[partition] ==
+          (chars == larger ? std::vector<std::size_t>{chars / 2, chars / 2} : whole[partition]));
+  }
+}
+
+TEST_CASE("Hash partition of several batches keeps an output under cuDF's 64-bit offsets threshold",
+          "[operator][hash_partition]")
+{
+  // cuDF reads the threshold from the environment at every call.
+  struct threshold_guard {
+    char const* const name = "LIBCUDF_LARGE_STRINGS_THRESHOLD";
+    std::optional<std::string> before;
+    threshold_guard()
+    {
+      if (auto const* value = std::getenv(name)) { before = value; }
+      setenv(name, "1024", 1);
+    }
+    ~threshold_guard()
+    {
+      if (before) {
+        setenv(name, before->c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  } const guard;
+  REQUIRE(cudf::strings::get_offset64_threshold() == 1024);
+
+  auto* mem_space   = get_shared_mem_space();
+  auto const stream = cudf::get_default_stream();
+  // A batch of [key = 0, text]: every row belongs to one partition.
+  auto const batch_of = [&](std::vector<std::string> texts) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<int64_t>>(std::vector<int64_t>(texts.size(), 0)));
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<sirius::test::operator_utils::string_tag>>(texts));
+    return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                   *mem_space,
+                                   stream,
+                                   sirius::telemetry::batch_telemetry_info{});
+  };
+  // The characters of each output that has rows, with the default limit.
+  auto const output_chars = [&](std::size_t second_batch_chars) {
+    auto const first  = batch_of(std::vector<std::string>(6, std::string(100, 'a')));
+    auto const second = batch_of({std::string(second_batch_chars, 'b')});
+    std::vector<cucascade::read_only_data_batch> locked;
+    locked.push_back(first->to_read_only());
+    locked.push_back(second->to_read_only());
+    std::vector<std::size_t> chars;
+    for (auto const& output :
+         gpu_partition_impl::hash_partition(locked, {0}, {}, 2, stream, *mem_space)) {
+      auto const view = sirius::get_cudf_table_view(*output.batch);
+      if (view.num_rows() == 0) { continue; }
+      auto const text = cudf::strings_column_view(view.column(1));
+      // No output passed to 64-bit offsets.
+      CHECK(text.offsets().type().id() == cudf::type_id::INT32);
+      chars.push_back(static_cast<std::size_t>(text.chars_size(stream)));
+    }
+    return chars;
+  };
+  using chars = std::vector<std::size_t>;
+  // One character under the threshold: one batch.
+  CHECK(output_chars(423) == chars{1023});
+  // At the threshold cuDF already gives 64-bit offsets: the second input starts another batch.
+  CHECK(output_chars(424) == chars{600, 424});
 }
 
 TEST_CASE("Hash partition of a batch with no rows", "[operator][hash_partition]")

@@ -57,6 +57,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <typeinfo>
@@ -825,6 +826,46 @@ bool verified_parquet_interface(duckdb::FunctionData const* data, duckdb::Client
     if (verified_callbacks(reference).matches_info(&candidate, 0)) return true;
   }
   return false;
+}
+
+bool has_default_parquet_reader_options(duckdb::FunctionData const& bind_data)
+{
+  auto const& options = duckdb::ParquetScanFunction::GetFileOptions(bind_data);
+  duckdb::ParquetOptions const defaults;
+  return options.binary_as_string == defaults.binary_as_string &&
+         options.variant_legacy_encoding == defaults.variant_legacy_encoding &&
+         !options.encryption_config &&
+         options.explicit_cardinality == defaults.explicit_cardinality &&
+         options.can_have_nan == defaults.can_have_nan &&
+         options.prefetch_strategy == defaults.prefetch_strategy &&
+         options.utf8_validation_option == defaults.utf8_validation_option &&
+         options.int96_as == defaults.int96_as;
+}
+
+duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance& db,
+                                                           std::string const& sql,
+                                                           duckdb::Value const& files)
+{
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+  ++testing::host_parquet_queries;
+#endif
+  // Built once, from the first host that asks: every host in a process shares one Parquet
+  // reader. Never destroyed, so no exit-time destructor order applies to it.
+  static duckdb::DuckDB* const reader = [&]() -> duckdb::DuckDB* {
+    auto init = host_parquet_descriptor(db);
+    if (!init) return nullptr;
+    duckdb::DBConfig config;
+    config.options.load_extensions = false;
+    config.options.maximum_threads = 1;
+    auto* instance                 = new duckdb::DuckDB(nullptr, &config);
+    instance->LoadStaticExtension(init);
+    return instance;
+  }();
+  if (reader == nullptr) return nullptr;
+  duckdb::Connection connection(*reader);
+  auto result = connection.Query(sql, files);
+  if (result->HasError()) return nullptr;
+  return result;
 }
 
 template <class Function>

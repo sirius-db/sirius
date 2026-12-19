@@ -21,8 +21,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <vector>
@@ -112,6 +111,6 @@ aggregate_id normalize_window_aggregate(aggregate_id function);
  */
 void check_decimal_sum_fits(cudf::column_view sums,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr);
+                            ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

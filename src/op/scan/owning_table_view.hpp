@@ -24,8 +24,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -323,14 +322,14 @@ class owning_table_view {
   /// preserves the source for retry; if completion cannot be established, source and output are
   /// retained, the handle becomes empty, and sirius::unjoined_gpu_work replaces the
   /// original error.
-  void materialize(::cuda::stream_ref stream         = cudf::get_default_stream(),
-                   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  void materialize(::cuda::stream_ref stream          = cudf::get_default_stream(),
+                   ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
   /// Materialize if needed and surrender the owned table, leaving the handle
   /// empty. Returns nullptr if the handle had no valid state.
   [[nodiscard]] std::unique_ptr<cudf::table> release(
-    ::cuda::stream_ref stream         = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+    ::cuda::stream_ref stream          = cudf::get_default_stream(),
+    ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
   /// Release all held data, leaving the handle empty.
   void drop();

@@ -26,6 +26,8 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/io/types.hpp>
 
 #include <algorithm>
@@ -159,7 +161,7 @@ pending_fetch begin_fetch(parquet_source const& src,
                           cudf::io::parquet_reader_options const& options,
                           std::span<cudf::io::text::byte_range_info const> ranges,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   // Derive the ranges when the caller did not already have them.  A caller that
   // fadvised this split does, and passing them avoids re-walking the footer.
@@ -272,7 +274,7 @@ std::unique_ptr<cudf::table> materialize_bulk(
   cudf::io::parquet_reader_options const& options,
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   drain_stream_for_cufile(sources, stream);
 
@@ -359,7 +361,7 @@ std::unique_ptr<cudf::table> materialize_bulk(
 std::unique_ptr<cudf::table> materialize_general(std::span<parquet_source const> sources,
                                                  cudf::io::parquet_reader_options const& options,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::io::datasource>> cudf_sources;
   std::vector<cudf::io::parquet::FileMetaData> metadatas;
@@ -418,7 +420,7 @@ std::unique_ptr<cudf::table> materialize_parquet(
   cudf::io::parquet_reader_options const& options,
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (sources.empty()) { return nullptr; }
   if (prefers_bulk_materialize(sources, options)) {

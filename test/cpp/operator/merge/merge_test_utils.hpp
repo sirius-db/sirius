@@ -36,8 +36,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -98,7 +98,7 @@ inline op::merge::bounded_merge_result reference_bounded_merge(
   std::span<const std::uint8_t> truncated,
   cudf::size_type max_rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   const auto k = windows.size();
   if (truncated.size() != k) {

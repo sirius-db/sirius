@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -59,6 +60,12 @@ struct gating_producer {
 struct spill_consumer {
   std::weak_ptr<sirius_pipeline> pipeline;
   std::vector<gating_producer> gates;
+};
+
+//! What the spill order knows about a repository created from a wiring.
+struct spill_repository {
+  std::size_t consumer;   //!< Index of its consumer pipeline
+  std::int32_t priority;  //!< `port_residency_policy::downgrade_priority` of its port
 };
 
 //! -1 when @p consumer has created a task or all its gating producers have finished, else the
@@ -108,9 +115,10 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 
     auto* repo = data_repo_manager.get_repository(op_id, wiring.port_id).get();
 
-    next_op->add_port(wiring.port_id,
-                      std::make_unique<op::sirius_physical_operator::port>(
-                        wiring.barrier_type, repo, wiring.source_pipeline, wiring.dest_pipeline));
+    auto p = std::make_unique<op::sirius_physical_operator::port>(
+      wiring.barrier_type, repo, wiring.source_pipeline, wiring.dest_pipeline);
+    p->residency = next_op->input_residency_policy(wiring.port_id);
+    next_op->add_port(wiring.port_id, std::move(p));
     wiring.source_op->add_next_port_after_sink({next_op, wiring.port_id});
   }
 }
@@ -123,7 +131,7 @@ std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill
 
   std::vector<spill_consumer> consumers;
   std::unordered_map<const sirius_pipeline*, std::size_t> consumer_index;
-  std::unordered_map<const repository*, std::size_t> repository_consumer;
+  std::unordered_map<const repository*, spill_repository> known_repositories;
   for (const auto& wiring : wirings) {
     auto [it, inserted] = consumer_index.try_emplace(wiring.dest_pipeline.get(), consumers.size());
     if (inserted) { consumers.push_back({wiring.dest_pipeline, {}}); }
@@ -139,28 +147,34 @@ std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill
          static_cast<std::int64_t>(wiring.source_pipeline->get_priority())});
     }
     auto const op_id = dest_op.get_operator_id();
-    repository_consumer.emplace(data_repo_manager.get_repository(op_id, wiring.port_id).get(),
-                                it->second);
+    // The policy as materialize_repository_wiring stored it, so the operator is asked only once.
+    auto const* port = dest_op.try_get_port(wiring.port_id);
+    known_repositories.emplace(
+      data_repo_manager.get_repository(op_id, wiring.port_id).get(),
+      spill_repository{it->second, port ? port->residency.downgrade_priority : 0});
   }
 
-  return [consumers           = std::move(consumers),
-          repository_consumer = std::move(repository_consumer)](std::vector<repository*>& repos) {
+  return [consumers          = std::move(consumers),
+          known_repositories = std::move(known_repositories)](std::vector<repository*>& repos) {
     std::vector<std::optional<std::int64_t>> ranks(consumers.size());
-    std::vector<std::pair<std::int64_t, std::size_t>> keyed;
+    // Priority, then rank, then position: with every priority at 0 this is the rank order alone.
+    std::vector<std::tuple<std::int32_t, std::int64_t, std::size_t>> keyed;
     keyed.reserve(repos.size());
     for (std::size_t i = 0; i < repos.size(); ++i) {
-      std::int64_t rank = -1;
-      if (auto it = repository_consumer.find(repos[i]); it != repository_consumer.end()) {
-        auto& cached = ranks[it->second];
-        if (!cached) { cached = consumer_rank(consumers[it->second]); }
-        rank = *cached;
+      std::int32_t priority = 0;
+      std::int64_t rank     = -1;
+      if (auto it = known_repositories.find(repos[i]); it != known_repositories.end()) {
+        auto& cached = ranks[it->second.consumer];
+        if (!cached) { cached = consumer_rank(consumers[it->second.consumer]); }
+        priority = it->second.priority;
+        rank     = *cached;
       }
-      keyed.emplace_back(rank, i);
+      keyed.emplace_back(priority, rank, i);
     }
     std::sort(keyed.begin(), keyed.end(), std::greater<>{});
     std::vector<repository*> ordered;
     ordered.reserve(repos.size());
-    for (auto const& [rank, i] : keyed) {
+    for (auto const& [priority, rank, i] : keyed) {
       ordered.push_back(repos[i]);
     }
     repos = std::move(ordered);

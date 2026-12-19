@@ -26,6 +26,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/limits>
 #include <cuda_runtime_api.h>
 
@@ -308,7 +309,7 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
   std::vector<cudf::aggregation::Kind> const& aggregates,
   std::vector<int> const& aggregate_idx,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   int64_t const num_rows = input.num_rows();
   if (num_rows == 0 || num_rows >= std::numeric_limits<int32_t>::max() || group_idx.empty() ||

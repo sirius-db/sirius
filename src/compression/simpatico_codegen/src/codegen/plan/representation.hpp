@@ -16,8 +16,8 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -79,7 +79,7 @@ class decode_frame;
 // Copy the validity sidecar into byte-addressed RMM storage.
 inline rmm::device_buffer copy_bitmask_as_data(cudf::column_view const& source,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   auto mask = cudf::copy_bitmask(source, stream, mr);
   // CUDA mask buffers count elements, while the sidecar and column data count bytes.
@@ -216,7 +216,7 @@ struct compressor {
   virtual std::unique_ptr<compressed_representation> compress(
     cudf::column_view column_to_compress,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) = 0;
+    ::cuda::mr::device_resource_ref mr) = 0;
 };
 
 /// Identity compressor: no-op passthrough, used for leaf nodes that are stored as-is.
@@ -225,7 +225,7 @@ struct compressor {
 struct identity_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 /// Dictionary format: stores the encoded dictionary column and a copy of keys chars.
@@ -254,7 +254,7 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   static std::unique_ptr<dictionary_compressed_representation> from_encoded_column(
     std::unique_ptr<cudf::column> dict_col,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    ::cuda::mr::device_resource_ref mr);
 
   explicit dictionary_compressed_representation(std::unique_ptr<cudf::column> dict_col)
     : dict_column(std::move(dict_col)), keys_chars_copy(nullptr)
@@ -361,7 +361,7 @@ struct dictionary_compressed_representation : standalone_compressed_representati
 struct dictionary_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // -----------------------------------------------------------------------------
@@ -392,7 +392,7 @@ struct str_split_compressed_representation : standalone_compressed_representatio
 struct str_split_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // A STRING column has no single contiguous payload, so it decomposes via
@@ -400,7 +400,7 @@ struct str_split_compressor : compressor {
 inline std::unique_ptr<compressed_representation> identity_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (column_to_compress.type().id() == cudf::type_id::STRING) {
     return str_split_compressor{}.compress(column_to_compress, stream, mr);
@@ -487,7 +487,7 @@ struct ans_compressed_representation : nvcomp_simple_rep_base<OpId::Ans, leaf_me
 struct ans_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // Parses a bitcomp suffix into the algorithm knob. `suffix` is the
@@ -531,7 +531,7 @@ struct bitcomp_compressor : compressor {
 
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 
  private:
   int algorithm_;
@@ -601,7 +601,7 @@ struct cascaded_compressor : compressor {
 
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 
  private:
   int num_deltas_;
@@ -633,19 +633,19 @@ struct deflate_compressed_representation
 struct snappy_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 struct lz4_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 struct deflate_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // -----------------------------------------------------------------------------
@@ -690,7 +690,7 @@ struct alp_compressed_representation : standalone_compressed_representation {
 struct alp_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // ALP-RD (Right-Dictionary), FLOAT32, multi-output. Column-wide K=8 dict +
@@ -744,7 +744,7 @@ struct alp_rd_compressed_representation : standalone_compressed_representation {
 struct alp_rd_compressor : compressor {
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // ── bitextract / bitjoin ──────────────────────────────────────────────────────
@@ -809,7 +809,7 @@ struct bitextract_compressor : compressor {
   // Implemented in bitjoin_bitextract.cu
   std::unique_ptr<compressed_representation> compress(cudf::column_view column,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr) override;
+                                                      ::cuda::mr::device_resource_ref mr) override;
 };
 
 // -----------------------------------------------------------------------------
@@ -860,7 +860,7 @@ struct codegen_fused_representation : compressed_representation {
 std::unique_ptr<cudf::column> decompress_standalone_representation(
   compressed_representation const* rep,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out);
 
 }  // namespace simpatico

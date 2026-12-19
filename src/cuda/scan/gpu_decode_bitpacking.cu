@@ -52,6 +52,7 @@
 #include <rmm/device_uvector.hpp>
 
 #include <cub/warp/warp_scan.cuh>
+#include <cuda/memory_resource>
 #include <cuda/std/numeric>
 #include <cuda_runtime.h>
 
@@ -357,7 +358,7 @@ void launch_typed(detail::cta_block_desc const* h_descs,
                   size_t num_groups,
                   T* d_output,
                   ::cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr)
+                  ::cuda::mr::device_resource_ref mr)
 {
   // The +1 guard word satisfies `unpack_value`'s 3-word read contract for
   // 64-bit types when a value spans words [w, w+1, w+2].
@@ -396,7 +397,7 @@ void decode_bitpacking_data(gpu_codec_run const& run,
                             cudf::data_type /*type*/,
                             uint32_t type_size,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   auto descs = detail::build_block_descs<BP_META_GROUP_SIZE>(run);
   if (descs.empty()) return;
