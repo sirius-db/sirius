@@ -17,12 +17,15 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -34,6 +37,8 @@
 #include "sirius/exception.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <concepts>
 #include <exception>
 #include <optional>
 #include <span>
@@ -93,7 +98,6 @@ unique_ptr<Expression> resolve(Expression const& expression, flat_tree const& tr
   return resolved ? std::move(copy) : nullptr;
 }
 
-/// The plain base-table column behind slot @p slot of the column ids of @p get.
 std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot)
 {
   auto const& ids = get.GetColumnIds();
@@ -383,66 +387,114 @@ std::vector<ColumnBinding> columns_read(Expression const& expression)
 
 namespace {
 
-/// Whether @p constant is a value `Expression::Equals` holds equal to a different one: a
-/// floating-point zero, equal as a value to its negation although `atan2` and division tell them
-/// apart, or a nested value that may hold one.
-bool may_be_signed_zero(duckdb::BoundConstantExpression const& constant)
+/// Visit every expression attached to a lambda node that `ExpressionIterator::EnumerateChildren`
+/// skips: a `BoundLambdaExpression`'s body and captures, or a lambda function's bind-data body.
+/// Stops early and returns false as soon as @p visit returns false.
+template <std::predicate<Expression const&> Visit>
+[[nodiscard]] bool visit_lambda_children(Expression const& expression, Visit const& visit)
 {
-  auto const& value = constant.GetValue();
-  auto const& type  = value.type();
-  if (type.id() == duckdb::LogicalTypeId::FLOAT || type.id() == duckdb::LogicalTypeId::DOUBLE) {
-    return !value.IsNull() && value.GetValue<double>() == 0.0;
+  switch (expression.GetExpressionClass()) {
+    case ExpressionClass::BOUND_LAMBDA: {
+      // DuckDB's expression iterator does not enter a lambda, though equality and copy traverse
+      // both its body and its captures.
+      auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
+      return visit(*lambda.LambdaExpr()) &&
+             std::ranges::all_of(lambda.Captures(),
+                                 [&](auto const& capture) { return visit(*capture); });
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+      // A lambda function also keeps its body in its bind data. In this DuckDB the function's
+      // `BoundLambdaExpression` child holds the same body, so this is a defensive fallback for a
+      // plan whose lambda lives only in bind data.
+      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
+      auto const* lambda =
+        dynamic_cast<duckdb::LambdaFunctionData const*>(function.BindInfo().get());
+      if (lambda != nullptr) {
+        auto const body = lambda->GetLambdaExpression();
+        if (body && !visit(*body)) { return false; }
+      }
+      return true;
+    }
+    default: return true;
   }
-  return type.IsNested() && (duckdb::TypeVisitor::Contains(type, duckdb::LogicalTypeId::FLOAT) ||
-                             duckdb::TypeVisitor::Contains(type, duckdb::LogicalTypeId::DOUBLE));
 }
 
-/// Whether @p expression reads a constant `may_be_signed_zero` where its sign can show. A
-/// comparison holds `-0.0` equal to `0.0`, so a constant compared directly is no such read.
-bool has_signed_zero(Expression const& expression)
+/// Whether flat-tree equality declines @p value: either DuckDB's expression equality treats it as
+/// equal to a constant that behaves differently, or it is a positive floating-point zero outside a
+/// direct comparison (@p directly_compared is false).
+[[nodiscard]] bool is_declined_constant(duckdb::Value const& value, bool directly_compared)
+{
+  using duckdb::LogicalTypeId;
+  // Only floats and intervals can be declined, and a VARIANT may hold either.
+  auto const may_be_declined = [](LogicalType const& type) {
+    auto const id = type.id();
+    return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE ||
+           id == LogicalTypeId::INTERVAL || id == LogicalTypeId::VARIANT;
+  };
+  auto const& type = value.type();
+  if (value.IsNull() || !duckdb::TypeVisitor::Contains(type, may_be_declined)) { return false; }
+  auto const declined_float = [directly_compared](auto const x) {
+    return std::isnan(x) || (x == 0 && (!directly_compared || std::signbit(x)));
+  };
+  switch (type.id()) {
+    case LogicalTypeId::FLOAT: return declined_float(value.GetValue<float>());
+    case LogicalTypeId::DOUBLE: return declined_float(value.GetValue<double>());
+    // A top-level interval compares exactly.
+    case LogicalTypeId::INTERVAL: return false;
+    // A nested value compares its floats and intervals by value, so `-0.0` equals `0.0` there and
+    // an interval of 1 month equals one of 30 days. A VARIANT is declined whatever it holds.
+    default: return true;
+  }
+}
+
+/// Whether @p expression holds a declined constant anywhere, lambda bodies included.
+[[nodiscard]] bool holds_declined_constant(Expression const& expression,
+                                           bool directly_compared = false)
 {
   if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-    return may_be_signed_zero(expression.Cast<duckdb::BoundConstantExpression>());
+    return is_declined_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue(),
+                                directly_compared);
   }
+  if (!visit_lambda_children(
+        expression, [](Expression const& child) { return !holds_declined_constant(child); })) {
+    return true;
+  }
+  // An optional filter keeps its condition in bind data, which DuckDB's equality compares.
   if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
-      optional_child && has_signed_zero(*optional_child)) {
+      optional_child && holds_declined_constant(*optional_child)) {
     return true;
   }
   bool const compared = duckdb::BoundComparisonExpression::IsComparison(expression);
   bool found          = false;
   duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
-    if (found || (compared && child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT)) {
-      return;
-    }
-    found = has_signed_zero(child);
+    found = found || holds_declined_constant(child, compared);
   });
   return found;
 }
 
 }  // namespace
 
-/// `Expression::Equals` compares constants as values, which holds `-0.0` equal to `0.0`. When it
-/// finds @p a and @p b equal, a zero constant in @p a has its counterpart in @p b, whose sign may
-/// differ, so such expressions are not proven the same unless the zero is only compared.
+/// Equal and holding no declined constant (see the header).
 bool same_expression(Expression const& a, Expression const& b)
 {
-  return a.Equals(b) && !has_signed_zero(a);
+  return a.Equals(b) && !holds_declined_constant(a) && !holds_declined_constant(b);
 }
 
-/// Equal, or the same comparison with its operands swapped.
+/// Equal, or the same comparison with its operands swapped, and holding no declined constant.
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
-  if (same_expression(a, b)) { return true; }
-  if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
-      b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType())) {
-    return false;
+  bool structurally_same = a.Equals(b);
+  if (!structurally_same && BoundComparisonExpression::IsComparison(a) &&
+      BoundComparisonExpression::IsComparison(b) &&
+      b.GetExpressionType() == duckdb::FlipComparisonExpression(a.GetExpressionType())) {
+    auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
+    auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
+    structurally_same =
+      BoundComparisonExpression::Left(fa).Equals(BoundComparisonExpression::Right(fb)) &&
+      BoundComparisonExpression::Right(fa).Equals(BoundComparisonExpression::Left(fb));
   }
-  auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
-  auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
-  return same_expression(BoundComparisonExpression::Left(fa),
-                         BoundComparisonExpression::Right(fb)) &&
-         same_expression(BoundComparisonExpression::Right(fa), BoundComparisonExpression::Left(fb));
+  return structurally_same && !holds_declined_constant(a) && !holds_declined_constant(b);
 }
 
 /// `x = y` between two plain columns.
