@@ -1,0 +1,47 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "planner/paimon_metadata_provider.hpp"
+
+#include <vector>
+
+namespace duckdb {
+struct DBConfig;
+class LogicalOperator;
+}  // namespace duckdb
+
+namespace sirius::planner {
+void register_paimon_option(duckdb::DBConfig&);
+
+// A request only. No source can be authorized by a setting or table function name.
+struct paimon_sql_request {
+  struct field {
+    int32_t id;
+    std::string name;
+    bool nullable;
+    enum class kind { bigint, decimal12, decimal15, unsupported } type;
+  };
+  struct input {
+    uint64_t table_index;
+    std::optional<paimon_binding> binding;
+    std::vector<field> schema;
+    std::vector<int32_t> field_ids;
+    char const* refusal;
+    // Opaque inputs cannot be re-authenticated. Compare the original handle
+    // within this planning attempt, without retaining or dereferencing it.
+    uintptr_t opaque_bind = 0;
+  };
+  std::vector<input> inputs;
+  // Set on the planner thread before the first native preparation request.
+  bool preparation_started = false;
+
+  static bool enabled(duckdb::ClientContext&);
+  void capture(duckdb::LogicalOperator&,
+               duckdb::ClientContext&,
+               std::unique_ptr<paimon_metadata_provider const>&);
+  void check_optimized(duckdb::LogicalOperator&,
+                       duckdb::ClientContext&,
+                       paimon_metadata_provider const*);
+  [[nodiscard]] std::string diagnostic() const;
+};
+}  // namespace sirius::planner

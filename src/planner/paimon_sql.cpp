@@ -1,0 +1,267 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "planner/paimon_sql.hpp"
+
+#include "yyjson.hpp"
+
+#include <duckdb/main/client_context.hpp>
+#include <duckdb/main/config.hpp>
+#include <duckdb/main/database.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
+
+#include <algorithm>
+#include <string_view>
+
+namespace sirius::planner {
+namespace {
+struct unsupported_field {};
+using field = paimon_sql_request::field;
+[[noreturn]] void mismatch()
+{
+  throw duckdb::InvalidInputException("Paimon read does not match the bound scan");
+}
+
+[[noreturn]] void unsupported() { throw unsupported_field{}; }
+
+std::string_view text(duckdb_yyjson::yyjson_val* value)
+{
+  using namespace duckdb_yyjson;
+  if (!yyjson_is_str(value)) mismatch();
+  return {yyjson_get_str(value), yyjson_get_len(value)};
+}
+
+void check_type(field::kind kind, duckdb::LogicalType const& type)
+{
+  using duckdb::LogicalType;
+  if ((kind == field::kind::bigint && type != LogicalType::BIGINT) ||
+      (kind == field::kind::decimal12 && type != LogicalType::DECIMAL(12, 2)) ||
+      (kind == field::kind::decimal15 && type != LogicalType::DECIMAL(15, 2)))
+    mismatch();
+}
+
+std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char const*& refusal)
+{
+  using namespace duckdb_yyjson;
+  // The provider bounded the combined metadata before copying. Bound the parser too.
+  if (scan.names.empty() || scan.names.size() != scan.returned_types.size()) mismatch();
+  // Bound the quadratic duplicate-name and field-ID checks independently of JSON bytes.
+  if (scan.names.size() > 64)
+    throw duckdb::InvalidInputException("Paimon field verification supports at most 64 columns");
+  auto bytes = yyjson_read_max_memory_usage(json.size(), 0);
+  if (!bytes) mismatch();
+  auto storage = std::make_unique<char[]>(bytes);
+  yyjson_alc pool{};
+  if (!yyjson_alc_pool_init(&pool, storage.get(), bytes)) mismatch();
+  std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+    yyjson_read_opts(json.data(), json.size(), 0, &pool, nullptr), yyjson_doc_free);
+  if (!doc) mismatch();
+  auto root = yyjson_doc_get_root(doc.get());
+  // These are early refusals only. Split planning owns the full option and file checks.
+  if (yyjson_arr_size(yyjson_obj_get(root, "primaryKeys")))
+    refusal = "primary-key table";
+  else if (yyjson_arr_size(yyjson_obj_get(root, "partitionKeys")))
+    refusal = "partitioned table";
+  else {
+    auto dv = yyjson_obj_get(yyjson_obj_get(root, "options"), "deletion-vectors.enabled");
+    if (yyjson_is_str(dv) && text(dv) == "true") refusal = "deletion vectors";
+  }
+  auto fields = yyjson_obj_get(root, "fields");
+  if (yyjson_arr_size(fields) != scan.names.size()) mismatch();
+  std::vector<field> all;
+  for (size_t i = 0; i < scan.names.size(); ++i) {
+    auto column   = yyjson_arr_get(fields, i);
+    auto value    = yyjson_obj_get(column, "type");
+    auto type     = yyjson_is_str(value) ? text(value) : std::string_view{};
+    bool nullable = !type.ends_with(" NOT NULL");
+    if (!nullable) type.remove_suffix(9);
+    auto kind = field::kind::unsupported;
+    if (type == "BIGINT") kind = field::kind::bigint;
+    if (type == "DECIMAL(12, 2)") kind = field::kind::decimal12;
+    if (type == "DECIMAL(15, 2)") kind = field::kind::decimal15;
+    check_type(kind, scan.returned_types[i]);
+    auto id = yyjson_obj_get(column, "id");
+    if (!yyjson_is_int(id) || yyjson_get_uint(id) > INT32_MAX) mismatch();
+    auto number = static_cast<int32_t>(yyjson_get_uint(id));
+    auto name   = text(yyjson_obj_get(column, "name"));
+    if (name.empty() || name.find('\0') != std::string_view::npos) mismatch();
+    if (std::any_of(
+          all.begin(), all.end(), [&](auto const& f) { return f.id == number || f.name == name; }))
+      mismatch();
+    all.push_back({number, std::string(name), nullable, kind});
+  }
+  // Binding has already resolved SQL aliases to ordinals. The signed provider
+  // builds its pruning predicates from LogicalGet::GetColumnName, including
+  // when aliases exchange two same-typed fields. Keep the SQL result names
+  // on the bound statement and give this scan its physical names for pushdown.
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (scan.names[i].GetIdentifierName() != all[i].name)
+      scan.names[i] = duckdb::Identifier(all[i].name);
+  }
+  return all;
+}
+
+std::vector<int32_t> project(duckdb::LogicalGet const& scan, std::vector<field> const& all)
+{
+  if (scan.names.size() != all.size() || scan.returned_types.size() != all.size()) mismatch();
+  if (scan.GetColumnIds().empty() || scan.GetColumnIds().size() > all.size()) unsupported();
+  for (size_t i = 0; i < all.size(); ++i) {
+    auto const& f = all[i];
+    if (scan.names[i].GetIdentifierName() != f.name) mismatch();
+    if (f.type == field::kind::unsupported) unsupported();
+    check_type(f.type, scan.returned_types[i]);
+  }
+  std::vector<int32_t> result;
+  for (auto const& column : scan.GetColumnIds()) {
+    if (!column.HasPrimaryIndex() || column.HasChildren() || column.GetPrimaryIndex() >= all.size())
+      unsupported();
+    auto& field = all[column.GetPrimaryIndex()];
+    if (std::any_of(
+          result.begin(), result.end(), [&](auto const& item) { return item == field.id; }))
+      unsupported();
+    result.push_back(field.id);
+  }
+  for (auto index : scan.projection_ids)
+    if (index.GetIndex() >= result.size()) mismatch();
+  return result;
+}
+// duckdb-paimon#158: negating a partially converted AND can prune
+// matching rows even when DuckDB evaluates the complete residual.
+bool negated_and(duckdb::Expression const& expr, bool under_not = false)
+{
+  if (under_not && expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) return true;
+  under_not |= expr.GetExpressionType() == duckdb::ExpressionType::OPERATOR_NOT;
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(expr, [&](duckdb::Expression const& child) {
+    if (!found) found = negated_and(child, under_not);
+  });
+  return found;
+}
+
+void push_safe_filters(duckdb::ClientContext& context,
+                       duckdb::LogicalGet& scan,
+                       duckdb::FunctionData* bind,
+                       duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>& filters)
+{
+  // The pinned callback keeps every original filter and replaces its pruning
+  // state on each call. Only copy safe siblings when a root must be withheld.
+  auto push   = scan.function.GetDefinition()->pushdown_complex_filter;
+  auto unsafe = [](auto const& filter) { return negated_and(*filter); };
+  if (std::none_of(filters.begin(), filters.end(), unsafe))
+    return push(context, scan, bind, filters);
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> safe;
+  for (auto const& filter : filters)
+    if (!unsafe(filter)) safe.push_back(filter->Copy());
+  push(context, scan, bind, safe);
+}
+
+template <class F>
+void each_scan(duckdb::LogicalOperator& op, F const& visit)
+{
+  if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+    auto& scan = op.Cast<duckdb::LogicalGet>();
+    if (scan.function.GetName() == "paimon_scan") visit(scan);
+  }
+  for (auto const& child : op.children)
+    each_scan(*child, visit);
+}
+}  // namespace
+
+void register_paimon_option(duckdb::DBConfig& config)
+{
+  config.AddExtensionOption(
+    "enable_paimon_gpu",
+    "Request Paimon GPU planning. Every input must qualify independently.",
+    duckdb::LogicalType::BOOLEAN,
+    duckdb::Value::BOOLEAN(false),
+    [](duckdb::ClientContext&, duckdb::SetScope scope, duckdb::Value& value) {
+      if (scope == duckdb::SetScope::GLOBAL || value.IsNull())
+        throw duckdb::InvalidInputException("enable_paimon_gpu requires a session boolean");
+    });
+}
+
+bool paimon_sql_request::enabled(duckdb::ClientContext& context)
+{
+  duckdb::Value setting;
+  return context.TryGetCurrentSetting("enable_paimon_gpu", setting) && !setting.IsNull() &&
+         duckdb::BooleanValue::Get(setting);
+}
+
+void paimon_sql_request::capture(duckdb::LogicalOperator& plan,
+                                 duckdb::ClientContext& context,
+                                 std::unique_ptr<paimon_metadata_provider const>& provider)
+{
+  if (!enabled(context)) return;
+  char const* unavailable = nullptr;
+  if (!provider)
+    provider = paimon_metadata_provider::from_loaded(duckdb::DatabaseInstance::GetDatabase(context),
+                                                     unavailable);
+  each_scan(plan, [&](duckdb::LogicalGet& scan) {
+    auto read =
+      provider ? provider->capture(scan.function, scan.bind_data.get(), context) : std::nullopt;
+    // An unverified scan remains opaque. Do not edit its names or callbacks.
+    char const* reason =
+      read ? nullptr : (provider ? "unverified callback or binding" : unavailable);
+    auto schema = read ? bind_schema(scan, read->schema_json, reason) : std::vector<field>{};
+    if (read) {
+      // Change only this plan's callback. The immutable definition must hold
+      // the same authenticated entry point, including on an empty filter list.
+      if (scan.function.GetDefinition()->pushdown_complex_filter !=
+          scan.function.pushdown_complex_filter)
+        mismatch();
+      scan.function.pushdown_complex_filter = push_safe_filters;
+    }
+    auto const opaque_bind = read ? 0 : reinterpret_cast<uintptr_t>(scan.bind_data.get());
+    inputs.push_back(
+      {scan.table_index.index, std::move(read), std::move(schema), {}, reason, opaque_bind});
+  });
+}
+
+void paimon_sql_request::check_optimized(duckdb::LogicalOperator& plan,
+                                         duckdb::ClientContext& context,
+                                         paimon_metadata_provider const* provider)
+{
+  if (inputs.empty()) return;
+  // Table indices belong to this planning attempt. Never pair by path or by traversal order.
+  each_scan(plan, [&](duckdb::LogicalGet& scan) {
+    auto found = std::find_if(inputs.begin(), inputs.end(), [&](auto const& in) {
+      return in.table_index == scan.table_index.index;
+    });
+    // DuckDB can inline a CTE by rebinding its table function. The resulting
+    // CPU plan may already refer to a newer snapshot. Do not execute it.
+    if (found == inputs.end()) mismatch();
+    // A busy loader can make provider checks unavailable on the first bind.
+    // That cannot waive the correspondence check above.
+    if (!found->binding) {
+      auto const& definition = scan.function.GetDefinition();
+      if (found->opaque_bind != reinterpret_cast<uintptr_t>(scan.bind_data.get()) || !definition ||
+          definition->get_bind_info != scan.function.get_bind_info ||
+          definition->pushdown_complex_filter != scan.function.pushdown_complex_filter)
+        mismatch();
+      return;
+    }
+    if (!provider || scan.function.pushdown_complex_filter != push_safe_filters ||
+        !scan.function.GetDefinition())
+      mismatch();
+    scan.function.pushdown_complex_filter = scan.function.GetDefinition()->pushdown_complex_filter;
+    auto current = provider->capture(scan.function, scan.bind_data.get(), context);
+    if (!current || current != found->binding || !found->field_ids.empty()) mismatch();
+    try {
+      found->field_ids = project(scan, found->schema);
+      // No SDK calls until physical correspondence and statement admission.
+      if (!found->refusal)
+        found->refusal = current->snapshot_id ? "missing split eligibility" : "empty at bind";
+    } catch (unsupported_field const&) {
+      if (!found->refusal) found->refusal = "unsupported projection or field type";
+    }
+  });
+}
+
+std::string paimon_sql_request::diagnostic() const
+{
+  std::string result;
+  for (size_t i = 0; i < inputs.size(); ++i)
+    result += " [input " + std::to_string(i) + ": " +
+              (inputs[i].refusal ? inputs[i].refusal : "no optimized binding") + "]";
+  return result;
+}
+}  // namespace sirius::planner

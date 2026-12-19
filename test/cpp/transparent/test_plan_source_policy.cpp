@@ -26,9 +26,12 @@
 #include "transparent/physical_sirius_execution.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "util/env_guard.hpp"
+#include "utils/dynamic_filter_test_utils.hpp"
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/scoped_temp_directory.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
@@ -43,13 +46,17 @@
 #include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/main/settings.hpp>
+#include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parallel/thread_context.hpp>
+#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <parquet_extension.hpp>
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 
@@ -371,6 +378,8 @@ TEST_CASE("Source policy treats failed node extraction as incomplete",
   REQUIRE_FALSE(policy.discovery_complete);
   REQUIRE_FALSE(policy.cpu_replay_permitted());
   REQUIRE(policy.reason().find("incomplete") != std::string::npos);
+  REQUIRE(policy.scans.size() == 1);
+  CHECK(policy.scans.front().function_name == "broken");
   REQUIRE(policy.discovery_error);
   std::string discovery_message = !bind.file_list ? "Missing bound file list"
                                   : non_standard  ? "non-standard exception"
@@ -1361,3 +1370,696 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
   check_runtime_failure_fallback("QueryBegin: transparent_execution");
 }
 #endif
+
+TEST_CASE("A Paimon name can only veto acceleration and cannot override sibling policies",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  plan_source_policy policy;
+  policy.scans.push_back({"paimon_scan_backup", byte_source_class::unclassified, true, ""});
+  CHECK_FALSE(contains_paimon_scan(policy));
+  policy.scans.push_back({"PaImOn_ScAn", byte_source_class::unclassified, true, ""});
+  REQUIRE(contains_paimon_scan(policy));
+  CHECK_NOTHROW(require_bound_paimon_fallback(policy, "", true));
+  CHECK_THROWS_AS(require_bound_paimon_fallback(policy, "", false),
+                  duckdb::NotImplementedException);
+
+  // A discard statement may stay on its original plan only before a GPU attempt.
+  policy.discards_rows = true;
+  CHECK_NOTHROW(require_bound_paimon_fallback(policy, "", true));
+  CHECK_THROWS_AS(require_non_discard_cpu_replay(policy, "failed"), duckdb::ExecutorException);
+
+  policy.scans.push_back({"stream", byte_source_class::stream, false, "no CPU body"});
+  CHECK_THROWS_WITH(require_bound_paimon_fallback(policy, "", true),
+                    Catch::Matchers::ContainsSubstring("stream: no CPU body"));
+  policy.scans.push_back({"remote", byte_source_class::sirius_owned_s3, false, "S3"});
+  CHECK_THROWS_WITH(require_bound_paimon_fallback(policy, "", false),
+                    Catch::Matchers::ContainsSubstring("S3 CPU fallback is not supported"));
+}
+
+TEST_CASE("The replan veto only matches explicit Paimon table functions",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  auto contains = [](std::string const& sql) {
+    auto parser = duckdb::Parser::GetBuiltinParser();
+    parser.ParseQuery(sql);
+    REQUIRE(parser.statements.size() == 1);
+    return contains_paimon_scan(*parser.statements.front());
+  };
+  CHECK(contains("SELECT * FROM main.\"PaImOn_ScAn\"() WHERE FALSE"));
+  CHECK(contains("SELECT 1 WHERE EXISTS (SELECT * FROM paimon_scan())"));
+  CHECK(contains("WITH x AS (SELECT * FROM paimon_scan()) SELECT * FROM x"));
+  CHECK(contains("COPY (SELECT * FROM paimon_scan()) TO '/dev/null' (FORMAT sirius_discard)"));
+  CHECK_FALSE(contains("SELECT 'paimon_scan()', paimon_scan(1) FROM paimon_scan_backup()"));
+  CHECK_FALSE(contains("SELECT * FROM paimon_scan /* paimon_scan() */"));
+}
+
+TEST_CASE("Paimon GPU planning is a session request", "[integration][paimon_sql_policy]")
+{
+  sirius::test::GpuExecutionFixture fixture;
+  auto& con      = *fixture.con;
+  auto requested = [](duckdb::Connection& connection) {
+    duckdb::Value value;
+    auto const present = bool(connection.context->TryGetCurrentSetting("enable_paimon_gpu", value));
+    REQUIRE(present);
+    REQUIRE(value.type() == duckdb::LogicalType::BOOLEAN);
+    REQUIRE_FALSE(value.IsNull());
+    return duckdb::BooleanValue::Get(value);
+  };
+  CHECK_FALSE(requested(con));
+  for (auto sql : {"SET enable_paimon_gpu='invalid'",
+                   "SET enable_paimon_gpu=NULL",
+                   "SET GLOBAL enable_paimon_gpu=true"}) {
+    CAPTURE(sql);
+    CHECK_FALSE(fixture.query_error(sql).empty());
+    CHECK_FALSE(requested(con));
+  }
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  CHECK(requested(con));
+  duckdb::Connection other(*con.context->db);
+  CHECK_FALSE(requested(other));
+  fixture.run_ok("RESET enable_paimon_gpu");
+  CHECK_FALSE(requested(con));
+}
+
+TEST_CASE("A failed physical inventory cannot erase a bound Paimon veto",
+          "[integration][paimon_sql_policy]")
+{
+  // This name-only stand-in may veto acceleration, but must never be trusted as a provider.
+  sirius::test::GpuExecutionFixture fixture;
+  duckdb::ExtensionLoader loader(*fixture.con->context->db, "incomplete_paimon");
+  loader.RegisterFunction(duckdb::TableFunction(
+    "paimon_scan",
+    {},
+    [](duckdb::ClientContext&, duckdb::TableFunctionInput&, duckdb::DataChunk&) {
+      FAIL("incomplete discovery must refuse execution");
+    },
+    bind_precedence_source));
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  for (bool optimize : {true, false}) {
+    CAPTURE(optimize);
+    fixture.run_ok(optimize ? "PRAGMA enable_optimizer" : "PRAGMA disable_optimizer");
+    precedence_non_standard = false;
+    precedence_bind_count   = 0;
+    precedence_replan_error = "generic";
+    CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("inventory extraction failed") !=
+          std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  }
+  fixture.run_ok("PRAGMA enable_optimizer");
+
+  // DuckDB removes this scan. Only the pre-optimization marker can prevent
+  // a second bind after the physical inventory becomes empty.
+  auto const eliminated = "SELECT * FROM paimon_scan() WHERE FALSE";
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto const copy = std::string{"COPY ("} + eliminated + ") TO '/dev/null' (FORMAT sirius_discard)";
+  auto const check_once = [&](std::string const& sql) {
+    CAPTURE(sql);
+    precedence_bind_count = 0;
+    CHECK(fixture.query_error(sql).find(
+            "Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+    CHECK(precedence_bind_count == 1);
+  };
+  check_once(eliminated);
+  check_once(copy);
+  check_once("WITH copied AS (" + copy + ") SELECT * FROM copied");
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{*fixture.con, "extension"};
+    check_once(eliminated);
+    check_once(copy);
+  }
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  fixture.run_ok("SELECT 42");
+}
+
+namespace {
+// Publish a new latest snapshot after the table function has bound the first one.
+// The hook lives only in this test's private DuckDB instance.
+struct publish_after_bind : duckdb::OptimizerExtensionInfo {
+  std::filesystem::path snapshot;
+  bool published = false;
+};
+
+void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& table)
+{
+  namespace fs = std::filesystem;
+  sirius::test::scoped_temp_directory temp;
+  auto copy = fs::path(temp.directory) / "reference.db" / "append_basic";
+  fs::create_directories(copy.parent_path());
+  fs::copy(table, copy, fs::copy_options::recursive);
+  auto state      = duckdb::make_shared_ptr<publish_after_bind>();
+  state->snapshot = copy / "snapshot";
+  fs::rename(state->snapshot / "snapshot-2", copy / "held");
+  REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
+
+  duckdb::OptimizerExtension hook;
+  hook.optimizer_info        = state;
+  hook.pre_optimize_function = [](duckdb::OptimizerExtensionInput& input,
+                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan) {
+    auto& update = static_cast<publish_after_bind&>(*input.info);
+    if (update.published || !contains_paimon_scan(*plan)) return;
+    fs::rename(update.snapshot.parent_path() / "held", update.snapshot / "snapshot-2");
+    if (!(std::ofstream(update.snapshot / "LATEST") << "2"))
+      throw std::runtime_error("Could not publish snapshot 2");
+    update.published = true;
+  };
+  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context), std::move(hook));
+
+  auto const source = "SELECT id FROM paimon_scan(" + duckdb::Value(copy.string()).ToSQLString();
+  auto const filter = ") WHERE amount >= 5.00 ORDER BY id";
+  auto check        = [&](std::string const& sql, std::vector<int64_t> const& ids) {
+    CAPTURE(sql);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == ids.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      CHECK(result->Collection().GetValue(0, i).GetValue<int64_t>() == ids[i]);
+  };
+  check(source + filter, {1, 1});
+  REQUIRE(state->published);
+  check(source + filter, {1, 1, 3});
+  // Inlining may assign fresh table indices and rebind both copies to the
+  // newly published snapshot. An unpaired read must not reach CPU fallback.
+  fs::rename(state->snapshot / "snapshot-2", copy / "held");
+  REQUIRE((std::ofstream(state->snapshot / "LATEST") << "1").good());
+  state->published = false;
+  auto copied =
+    con.Query("WITH x AS NOT MATERIALIZED (" + source + ")) SELECT * FROM x a CROSS JOIN x b");
+  REQUIRE(state->published);
+  REQUIRE(copied->HasError());
+  CHECK(copied->GetError().find("does not match the bound scan") != std::string::npos);
+  CHECK(copied->RowCount() == 0);
+
+  // DuckDB can rebind a prepared statement. An explicit snapshot must never
+  // become an unqualified read during that rebind.
+  auto prepare = con.Query("PREPARE pinned AS " + source + ", snapshot_from_id=1" + filter);
+  REQUIRE_FALSE(prepare->HasError());
+  check("EXECUTE pinned", {1, 1});
+  REQUIRE(fs::remove(state->snapshot / "snapshot-1"));
+  auto expired = con.Query("EXECUTE pinned");
+  REQUIRE(expired->HasError());
+  CHECK(expired->GetError().find("snapshot does not exist: 1") != std::string::npos);
+  CHECK(expired->RowCount() == 0);
+  check(source + filter, {1, 1, 3});
+}
+}  // namespace
+
+// The integration tag borrows a DB that permits unsigned extensions. Keep this
+// signed-provider test isolated so it cannot change another test's trust settings.
+TEST_CASE("Bound Paimon joins keep their original rows or fail before execution",
+          "[.][paimon_signed_sql]")
+{
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::scoped_temp_directory temp;
+  sirius::test::GpuExecutionFixture fixture;
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
+  REQUIRE_FALSE(
+    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
+  fixture.run_ok("SET autoinstall_known_extensions=false");
+  fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("SET gpu_execution=false");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  char const* reason = nullptr;
+  REQUIRE_FALSE(sirius::planner::paimon_metadata_provider::from_loaded(*con.context->db, reason));
+  REQUIRE(reason);
+  CHECK(std::string(reason) == "provider not loaded");
+  fixture.run_ok("LOAD paimon");
+  auto provider = con.Query(
+    "SELECT installed_from FROM duckdb_extensions() "
+    "WHERE extension_name='paimon' AND loaded AND installed");
+  REQUIRE_FALSE(provider->HasError());
+  REQUIRE(provider->RowCount() == 1);
+  REQUIRE(provider->Collection().GetValue(0, 0).ToString() == "community");
+  // Equal physical types make a predicate on the wrong field silently discard real rows.
+  auto warehouse = std::filesystem::path(temp.directory) / "warehouse";
+  fixture.run_ok("ATTACH " + duckdb::Value(warehouse.string()).ToSQLString() +
+                 " AS pm (TYPE paimon)");
+  fixture.run_ok("CREATE SCHEMA pm.d");
+  fixture.run_ok("CREATE TABLE pm.d.same_types (id BIGINT, amount BIGINT)");
+  fixture.run_ok("INSERT INTO pm.d.same_types VALUES (1,10),(2,20),(8,2)");
+  fixture.run_ok("DETACH pm");
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  auto table = sirius::test::integration_config_path().parent_path() /
+               "data/paimon_conformance/warehouse/reference.db/append_basic";
+  check_bound_snapshot(con, table);
+  auto scan = [&](int snapshot) {
+    return "SELECT id FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+           ", snapshot_from_id=" + std::to_string(snapshot) + ") WHERE amount >= 5.00";
+  };
+  // Reusing either snapshot or swapping the scans changes this result.
+  auto join = "SELECT x.id*10+y.id AS id FROM (" + scan(1) + ") x CROSS JOIN (" + scan(2) + ") y";
+  auto rows = [&](std::string const& sql,
+                  std::vector<std::vector<std::string>> const& expected,
+                  std::string const& name = "id") {
+    CAPTURE(sql);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 1);
+    CHECK(result->GetNames().at(0).GetIdentifierName() == name);
+    REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result) == expected);
+  };
+  auto const from =
+    " FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() + ", snapshot_from_id=2)";
+  rows("SELECT id" + from + " WHERE amount IS NULL", {{"2"}});
+  rows("SELECT count(*) AS id" + from, {{"4"}});
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  // With this DuckDB and provider, count(*) is folded away before the post-hook.
+  CHECK(fixture.query_error("SELECT count(*)" + from).find("no optimized binding") !=
+        std::string::npos);
+  for (auto const& [name, reason] : {std::pair{"orders_pk", "primary-key table"},
+                                     std::pair{"partitioned_files", "partitioned table"}}) {
+    auto path  = duckdb::Value((table.parent_path() / name).string()).ToSQLString();
+    auto query = "SELECT * FROM paimon_scan(" + path + ", snapshot_from_id=1)";
+    CHECK(fixture.query_error(query).find(reason) != std::string::npos);
+  }
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+         ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
+       {{"1"}, {"1"}},
+       "x");
+  auto source = " FROM paimon_scan(" +
+                duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
+                ", snapshot_from_id=1";
+  auto same = source + ") AS t(amount,id)";
+  rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
+  rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
+  rows("SELECT amount" + same + " WHERE id >= 10 AND id % 20 = 0", {{"2"}}, "amount");
+  rows("SELECT amount" + same + " WHERE NOT (id > 0 AND amount % 2 = 0)", {{"1"}}, "amount");
+  rows("SELECT id" + source + ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)",
+       {{"1"}});
+  // A safe sibling must still prune the file even when the negation cannot.
+  rows("SELECT amount" + source +
+         ", debug_expected_splits=0) AS t(amount,id)"
+         " WHERE id = 99 AND NOT (id > 0 AND amount % 2 = 0)",
+       {},
+       "amount");
+  {
+    auto sql = "SELECT *" + same + " ORDER BY amount";
+    CAPTURE(sql);
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 2);
+    CHECK(result->GetNames().at(0).GetIdentifierName() == "amount");
+    CHECK(result->GetNames().at(1).GetIdentifierName() == "id");
+    CHECK(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
+    CHECK(result->GetTypes().at(1) == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result, false) ==
+          std::vector<std::vector<std::string>>{{"1", "10"}, {"2", "20"}, {"8", "2"}});
+  }
+  rows(scan(1), {{"1"}, {"1"}});
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  std::vector<std::vector<std::string>> const expected{
+    {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
+  {
+    sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+    rows(scan(1), {{"1"}, {"1"}});
+    CHECK(fixture.query_error("SELECT amount" + same + " WHERE id = 10").find("column aliases") !=
+          std::string::npos);
+    CHECK(fixture
+            .query_error("SELECT id" + source +
+                         ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)")
+            .find("negated conjunction") != std::string::npos);
+    fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error("EXECUTE removed_scan")
+            .find("Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    rows("EXECUTE removed_scan", {});
+  }
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  {
+    REQUIRE(con.ExtractPlan(scan(1)));
+    REQUIRE(con.ExtractPlan(scan(2)));
+    // ExtractPlan has no query boundary. Neither kind of plan can inherit
+    // the previous extraction's marker or GPU candidate.
+    auto state = duckdb::get_sirius_connection_state(*con.context);
+    REQUIRE(state);
+    CHECK(state->has_bound_paimon());
+    REQUIRE(con.ExtractPlan("SELECT 42"));
+    CHECK_FALSE(state->has_bound_paimon());
+    CHECK(state->take_captured_plan_if_current() != nullptr);
+    REQUIRE(con.ExtractPlan("SELECT 43"));
+    auto plan = con.ExtractPlan(scan(1));
+    CHECK(state->has_bound_paimon());
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    CHECK(state->take_captured_plan_if_current() != nullptr);
+#else
+    CHECK(state->take_captured_plan_if_current() == nullptr);
+#endif
+    auto* get = find_policy_get(*plan);
+    REQUIRE(get);
+    std::unique_ptr<sirius::planner::paimon_metadata_provider const> verified;
+    sirius::planner::paimon_sql_request request;
+    request.capture(*plan, *con.context, verified);
+    REQUIRE(verified);
+    REQUIRE(request.inputs.size() == 1);
+    REQUIRE(request.inputs.front().binding);
+    CHECK(request.inputs.front().binding->snapshot_id == 1);
+    CHECK(request.inputs.front().binding->schema_id == 0);
+    request.check_optimized(*plan, *con.context, verified.get());
+    CHECK(request.inputs.front().field_ids == std::vector<int32_t>{1, 0});
+
+    // A busy loader must not exempt an unpaired copy from the check.
+    CHECK_THROWS_AS(request.check_optimized(*plan, *con.context, nullptr),
+                    duckdb::InvalidInputException);
+    request.inputs.front().binding.reset();
+    request.inputs.front().table_index++;
+    CHECK_THROWS_AS(request.check_optimized(*plan, *con.context, nullptr),
+                    duckdb::InvalidInputException);
+
+    // A valid provider and bind cannot authorize a substituted callback.
+    get->function.get_bind_info = [](duckdb::TableFunctionGetBindInfoInput&) -> duckdb::BindInfo {
+      throw std::logic_error("a substituted callback must never run");
+    };
+    CHECK_FALSE(verified->capture(get->function, get->bind_data.get(), *con.context));
+    sirius::planner::paimon_sql_request unverified;
+    unverified.capture(*plan, *con.context, verified);
+    REQUIRE(unverified.inputs.size() == 1);
+    CHECK_FALSE(unverified.inputs.front().binding);
+    CHECK(unverified.inputs.front().schema.empty());
+    CHECK_THROWS_AS(unverified.check_optimized(*plan, *con.context, verified.get()),
+                    duckdb::InvalidInputException);
+    get->function.get_bind_info = get->function.GetDefinition()->get_bind_info;
+    unverified.inputs.front().opaque_bind++;
+    CHECK_THROWS_AS(unverified.check_optimized(*plan, *con.context, verified.get()),
+                    duckdb::InvalidInputException);
+    CHECK(unverified.inputs.front().field_ids.empty());
+  }
+  auto const prior = context->get_transparent_execution_stats();
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  rows(join, expected);
+  auto after = context->get_transparent_execution_stats();
+  CHECK(after.executions == prior.executions + 2);
+  CHECK(after.fallbacks == prior.fallbacks);
+  CHECK(after.fallback_replans == prior.fallback_replans);
+  CHECK(after.runtime_fallbacks == prior.runtime_fallbacks);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+#else
+  auto denied      = con.Query(join);
+  REQUIRE(denied->HasError());
+  CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+  CHECK(denied->GetError().find("Paimon scan declined before execution") != std::string::npos);
+  CHECK(denied->GetError().find("[input 0: missing split eligibility] "
+                                "[input 1: missing split eligibility]") != std::string::npos);
+  CHECK(denied->RowCount() == 0);
+  CHECK_THROWS(denied->Fetch());
+  auto const refused = context->get_transparent_execution_stats();
+  CHECK(refused.executions == prior.executions);
+  CHECK(refused.runtime_fallbacks == prior.runtime_fallbacks);
+  CHECK(refused.fallback_replans == prior.fallback_replans);
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  auto before = context->get_transparent_execution_stats();
+  rows(join, expected);
+  auto after = context->get_transparent_execution_stats();
+  CHECK(after.fallbacks == before.fallbacks + 1);
+  CHECK(after.fallback_replans == before.fallback_replans);
+  CHECK(after.executions == before.executions);
+#endif
+  // An unsupported parent fails planning before any native scan is prepared.
+  auto const early = context->get_transparent_execution_stats();
+  rows("SELECT unnest([id]) AS id" + from + " WHERE amount >= 5.00", {{"1"}, {"1"}, {"3"}});
+  auto const declined = context->get_transparent_execution_stats();
+  CHECK(declined.fallbacks == early.fallbacks + 1);
+  CHECK(declined.fallback_replans == early.fallback_replans);
+  CHECK(declined.executions == early.executions);
+  auto const swapped =
+    "SELECT x.id*10+y.id AS id FROM (" + scan(2) + ") x CROSS JOIN (" + scan(1) + ") y";
+  rows(swapped, {{"11"}, {"11"}, {"11"}, {"11"}, {"31"}, {"31"}});
+  auto missing = con.Query(scan(999));
+  REQUIRE(missing->HasError());
+  CHECK(missing->GetError().find("snapshot does not exist: 999") != std::string::npos);
+  CHECK(missing->RowCount() == 0);
+  rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+         ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
+       {{"1"}, {"1"}},
+       "x");
+  rows(scan(1), {{"1"}, {"1"}});
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  fixture.run_ok("SET gpu_execution=false");
+  auto const forced = context->get_transparent_execution_stats();
+  rows(join, expected);
+  CHECK(context->get_transparent_execution_stats().executions == forced.executions);
+}
+
+namespace {
+struct snapshot_probe : duckdb::TableFunctionInfo, duckdb::OptimizerExtensionInfo {
+  int64_t latest = 1;
+  unsigned binds = 0;
+};
+struct snapshot_binding : duckdb::TableFunctionData {
+  int64_t snapshot;
+  explicit snapshot_binding(int64_t value) : snapshot(value) {}
+};
+
+void register_snapshot_probe(duckdb::Connection& con, duckdb::shared_ptr<snapshot_probe> probe)
+{
+  duckdb::TableFunction function(
+    "paimon_scan",
+    {},
+    [](duckdb::ClientContext&, duckdb::TableFunctionInput& input, duckdb::DataChunk& output) {
+      auto& state = input.global_state->Cast<replay_source_state>();
+      if (state.emitted) return;
+      state.emitted = true;
+      auto id       = input.bind_data->Cast<snapshot_binding>().snapshot;
+      output.SetCardinality(1);
+      output.SetValue(0, 0, duckdb::Value::BIGINT(id));
+      output.SetValue(1, 0, duckdb::Value(duckdb::LogicalType::BIGINT));
+    },
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionBindInput& input,
+       duckdb::vector<duckdb::LogicalType>& types,
+       duckdb::vector<duckdb::Identifier>& names) -> duckdb::unique_ptr<duckdb::FunctionData> {
+      auto& state = input.info->Cast<snapshot_probe>();
+      ++state.binds;
+      types = {duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT};
+      names = {"id", "amount"};
+      return duckdb::make_uniq<snapshot_binding>(state.latest);
+    },
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionInitInput&) -> duckdb::unique_ptr<duckdb::GlobalTableFunctionState> {
+      return duckdb::make_uniq<replay_source_state>();
+    });
+  function.pushdown_complex_filter = [](duckdb::ClientContext&,
+                                        duckdb::LogicalGet&,
+                                        duckdb::FunctionData*,
+                                        duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>&) {};
+  function.function_info           = probe;
+  duckdb::ExtensionLoader loader(*con.context->db, "snapshot_probe");
+  loader.RegisterFunction(std::move(function));
+  duckdb::OptimizerExtension hook;
+  hook.optimizer_info        = probe;
+  hook.pre_optimize_function = [](duckdb::OptimizerExtensionInput& input,
+                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan) {
+    if (contains_paimon_scan(*plan)) ++static_cast<snapshot_probe&>(*input.info).latest;
+  };
+  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con.context), std::move(hook));
+}
+}  // namespace
+
+// Keep the probe and optimizer extension local to this database. The regular
+// shard runs this case without installing a signed Community extension.
+TEST_CASE("A Paimon planning decline returns the snapshot bound before publication",
+          "[isolated_context][paimon_sql_policy]")
+{
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::GpuExecutionFixture fixture;
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  auto ctx  = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto probe = duckdb::make_shared_ptr<snapshot_probe>();
+  register_snapshot_probe(con, probe);
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+
+  auto const read = [&](std::string const& sql, int64_t expected) {
+    CAPTURE(sql);
+    auto before = ctx->get_transparent_execution_stats();
+    auto result = con.Query(sql);
+    INFO((result->HasError() ? result->GetError() : ""));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).GetValue<int64_t>() == expected);
+    auto after = ctx->get_transparent_execution_stats();
+    CHECK(after.fallbacks == before.fallbacks + 1);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.executions == before.executions);
+  };
+  std::string const query = "SELECT id FROM paimon_scan() WHERE amount IS NULL";
+  SECTION("QueryBegin clears an abandoned Paimon extraction without QueryEnd")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    REQUIRE(con.ExtractPlan(query));
+    auto state = duckdb::get_sirius_connection_state(*con.context);
+    REQUIRE(state);
+    REQUIRE(state->has_bound_paimon());
+    state->QueryBegin(*con.context);
+    CHECK_FALSE(state->has_bound_paimon());
+    CHECK_FALSE(state->take_captured_plan_if_current());
+  }
+  SECTION("An unverified provider cannot authorize GPU execution")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    read(query, 1);
+    CHECK(probe->binds == 1);
+    CHECK(probe->latest == 2);
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error(query).find("Paimon scan declined before execution [input 0:") !=
+          std::string::npos);
+    CHECK(probe->binds == 2);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    read("SELECT count(*) FROM paimon_scan()", 1);
+    CHECK(probe->binds == 3);
+  }
+  SECTION("Classification failure cannot bypass opaque predicate checks")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    fixture.run_ok("SET SESSION sirius_test_inject_provenance_failure=true");
+    auto const before = ctx->get_transparent_execution_stats();
+    CHECK(fixture.query_error("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10")
+            .find("column aliases") != std::string::npos);
+    auto const failed = ctx->get_transparent_execution_stats();
+    CHECK(failed.classification_failures == before.classification_failures + 1);
+    read(query, 2);
+    auto const safe = ctx->get_transparent_execution_stats();
+    CHECK(safe.classification_failures == failed.classification_failures + 1);
+    fixture.run_ok("RESET SESSION sirius_test_inject_provenance_failure");
+  }
+  SECTION("Opaque plans reject risky pruning before execution")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    CHECK(fixture.query_error("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10")
+            .find("column aliases") != std::string::npos);
+    CHECK(fixture
+            .query_error(
+              "SELECT id FROM paimon_scan() WHERE NOT ((amount IS NOT NULL AND id % 2=0) OR id=84)")
+            .find("negated conjunction") != std::string::npos);
+    CHECK(probe->binds == 2);
+    read(query, 3);
+  }
+  SECTION("A search path macro cannot hide risky Paimon pruning")
+  {
+    fixture.run_ok("SET gpu_execution=false");
+    fixture.run_ok("CREATE SCHEMA h");
+    fixture.run_ok("CREATE MACRO h.count(a,b) AS NOT ((a IS NOT NULL AND b%2=0) OR b=84)");
+    fixture.run_ok(R"(CREATE MACRO h."+"(a,b) AS NOT ((a IS NOT NULL AND b%2=0) OR b=84))");
+    fixture.run_ok("SET search_path='h,main'");
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    fixture.run_ok("SET gpu_execution=true");
+    CHECK(
+      fixture.query_error("SELECT id FROM paimon_scan() WHERE amount + id").find("opaque scan") !=
+      std::string::npos);
+    CHECK(fixture.query_error("SELECT count(amount,id) AS p FROM paimon_scan() WHERE p")
+            .find("opaque scan") != std::string::npos);
+    fixture.run_ok("SET gpu_execution=false");
+    fixture.run_ok(
+      "CREATE MACRO h.paimon_scan() AS TABLE SELECT amount FROM main.paimon_scan() AS t(amount,id) "
+      "WHERE id=10");
+    fixture.run_ok("SET gpu_execution=true");
+    CHECK(fixture.query_error("SELECT * FROM paimon_scan()").find("table macro") !=
+          std::string::npos);
+  }
+  SECTION("The default policy keeps the original DuckDB plan")
+  {
+    read(query, 1);
+    CHECK(probe->binds == 1);
+    CHECK(probe->latest == 2);
+    read("WITH x AS (" + query + ") SELECT * FROM x", 2);
+    CHECK(probe->binds == 2);
+    CHECK(probe->latest == 3);
+    fixture.run_ok("PREPARE held AS " + query);
+    read("EXECUTE held", 3);
+    read("EXECUTE held", 3);
+    CHECK(probe->binds == 3);
+    CHECK(probe->latest == 4);
+    // COPY returns the number of rows written. Only the bound version passes.
+    read("COPY (" + query + " AND id=4) TO '/dev/null' (FORMAT sirius_discard)", 1);
+    CHECK(probe->binds == 4);
+    CHECK(probe->latest == 5);
+    {
+      sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
+      read(query, 5);
+      CHECK(probe->binds == 5);
+      CHECK(probe->latest == 5);
+    }
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    CHECK(fixture.query_error(query).find("paimon_scan") != std::string::npos);
+    CHECK(probe->binds == 6);
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+    read(query, 6);  // The disabled optimizer skipped one publication.
+    CHECK(probe->binds == 7);
+  }
+}
+
+TEST_CASE("Paimon authentication reports an unavailable or untrusted provider",
+          "[isolated_context][paimon_sql_policy]")
+{
+  auto check = [](char const* option, char const* expected) {
+    duckdb::DBConfig config;
+    if (option) config.SetOptionByName(option, duckdb::Value::BOOLEAN(true));
+    duckdb::DuckDB db(nullptr, &config);
+    char const* reason = nullptr;
+    REQUIRE_FALSE(sirius::planner::paimon_metadata_provider::from_loaded(*db.instance, reason));
+    REQUIRE(reason);
+#if defined(__linux__) && defined(__x86_64__) && defined(__GLIBC__)
+    CHECK(std::string(reason) == expected);
+#else
+    (void)expected;
+    CHECK(std::string(reason) == "unsupported platform");
+#endif
+  };
+  check(nullptr, "provider not loaded");
+  check("allow_unsigned_extensions", "unsigned extensions allowed");
+  check("allow_extensions_metadata_mismatch", "metadata mismatch allowed");
+}
+
+TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.BeginTransaction();
+  auto check = [&](std::string const& sql) {
+    require_safe_paimon_predicates(*con.context, nullptr, sql, 1);
+  };
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount + id > 0"));
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount IS NULL"));
+  CHECK_NOTHROW(check("SELECT id AS amount FROM paimon_scan() WHERE NOT (id = 1)"));
+  CHECK_NOTHROW(check("SELECT x FROM paimon_scan() AS t(x,y)"));
+  CHECK_NOTHROW(check("WITH t AS (SELECT * FROM paimon_scan()) SELECT count(*) FROM t"));
+  CHECK_THROWS_WITH(check("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10"),
+                    Catch::Matchers::ContainsSubstring("column aliases"));
+  CHECK_THROWS_WITH(
+    check("SELECT id FROM paimon_scan() WHERE NOT ((amount IS NOT NULL AND id % 2=0) OR id=84)"),
+    Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_NOTHROW(check("PREPARE held AS SELECT x FROM paimon_scan() AS t(x,y)"));
+  CHECK_THROWS_AS(check("SELECT id FROM paimon_scan() WHERE risk(amount,id)"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("WITH unused AS (SELECT * FROM paimon_scan()) SELECT * FROM hidden_view"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("SELECT id FROM paimon_scan() WHERE h.count(amount,id)"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("SELECT id FROM h.paimon_scan()"), duckdb::InvalidInputException);
+  CHECK_THROWS_AS(check("SELECT id FROM paimon_scan() WHERE paimon_scan(id)"),
+                  duckdb::InvalidInputException);
+  CHECK_THROWS_AS(
+    check("SELECT (SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10) FROM range(1)"),
+    duckdb::InvalidInputException);
+  CHECK_THROWS_WITH(check("SELECT (id=1 AND amount%2=0) AS p FROM paimon_scan() WHERE NOT p"),
+                    Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_THROWS_WITH(check("SELECT * FROM hidden_view"),
+                    Catch::Matchers::ContainsSubstring("opaque scan"));
+  CHECK_THROWS_AS(
+    require_safe_paimon_predicates(*con.context, nullptr, "SELECT * FROM paimon_scan()", 2),
+    duckdb::InvalidInputException);
+}

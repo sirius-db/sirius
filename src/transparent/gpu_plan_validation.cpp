@@ -46,6 +46,37 @@ validated_gpu_plan validate_gpu_plan(
   auto physical_original_views = prepared.physical_plan ? op::scan::capture_bound_read_views(
                                                             prepared.physical_plan->Root(), context)
                                                         : std::vector<op::scan::bound_read_view>{};
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  // create_plan prepares the SDK scans. Check each original occurrence before
+  // it can open a file, then check the lowered contracts again below.
+  if (conn_state && conn_state->has_paimon_inputs()) {
+    auto const count = conn_state->paimon_request()->inputs.size();
+    auto copies      = op::scan::capture_bound_read_views(*validation_plan, context);
+    if (origin != candidate_origin::copy || !logical_original_views ||
+        logical_original_views->views.size() != count || physical_original_views.size() != count ||
+        copies.size() != count)
+      throw duckdb::InvalidInputException("Incomplete Paimon binding correspondence");
+    std::vector<original_binding> originals;
+    std::vector<candidate_binding> candidates;
+    std::vector<op::scan::read_view_fingerprint> fingerprints;
+    for (auto const& binding : logical_original_views->views)
+      originals.push_back(
+        {binding.table_index, std::make_shared<op::scan::bound_read_view const>(binding.view)});
+    for (auto& binding : copies)
+      candidates.push_back({binding.table_index,
+                            std::make_shared<op::scan::bound_read_view const>(
+                              std::move(binding.view))});
+    for (auto const& view : physical_original_views) {
+      if (!view.identity) throw duckdb::InvalidInputException("Missing original Paimon identity");
+      fingerprints.push_back(view.identity->fingerprint);
+    }
+    auto check = compare_read_views(origin, originals, fingerprints, candidates);
+    if (!check.equal) {
+      sirius_context.record_transparent_read_view_mismatch();
+      throw duckdb::InvalidInputException(describe_read_view_mismatch(check));
+    }
+  }
+#endif
   auto planner =
     conn_state
       ? std::make_unique<planner::sirius_physical_plan_generator>(

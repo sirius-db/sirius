@@ -20,19 +20,182 @@
 #include "planner/connector_registry.hpp"
 #include "sirius_sql_rewrite.hpp"
 
+#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/catalog/catalog_entry.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 #include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/multi_file_list.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
+#include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
+#include <duckdb/parser/expression/function_expression.hpp>
+#include <duckdb/parser/expression/subquery_expression.hpp>
+#include <duckdb/parser/parsed_expression_iterator.hpp>
+#include <duckdb/parser/parser.hpp>
+#include <duckdb/parser/query_node/select_node.hpp>
+#include <duckdb/parser/statement/copy_statement.hpp>
+#include <duckdb/parser/statement/prepare_statement.hpp>
+#include <duckdb/parser/statement/select_statement.hpp>
+#include <duckdb/parser/tableref/basetableref.hpp>
+#include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/operator/logical_copy_to_file.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <stdexcept>
 
 namespace sirius::transparent {
+namespace {
+struct paimon_syntax {
+  duckdb::ClientContext* context = nullptr;
+  size_t scans                   = 0;
+  size_t calls                   = 0;
+  bool aliases                   = false;
+  bool has_not                   = false;
+  bool has_and                   = false;
+  bool unknown                   = false;
+
+  void inspect(duckdb::SQLStatement& statement)
+  {
+    using namespace duckdb;
+    QueryNode* root = nullptr;
+    if (statement.type == StatementType::SELECT_STATEMENT)
+      root = statement.Cast<SelectStatement>().node.get();
+    else if (statement.type == StatementType::COPY_STATEMENT)
+      root = statement.Cast<CopyStatement>().info->select_statement.get();
+    else if (statement.type == StatementType::PREPARE_STATEMENT)
+      return inspect(*statement.Cast<PrepareStatement>().statement);
+    if (!root) return;
+    std::function<void(unique_ptr<ParsedExpression>&)> visit =
+      [&](unique_ptr<ParsedExpression>& expr) {
+        if (!expr) return;
+        if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+          auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
+          if (subquery) inspect(*subquery);
+        }
+        // Operators and ordinary functions can both resolve to macros.
+        // Resolve catalog kinds, without invoking the binder or the scan.
+        if (context && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+          auto& fn         = expr->Cast<FunctionExpression>();
+          auto const& name = fn.GetQualifiedName();
+          if (!name.Schema().empty() || !name.Catalog().empty()) {
+            unknown = true;
+          } else if (fn.FunctionName() == "paimon_scan") {
+            ++calls;
+          } else {
+            auto entry =
+              Catalog::GetEntry(*context,
+                                EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+                                OnEntryNotFound::RETURN_NULL);
+            if (!entry || (entry->type != CatalogType::SCALAR_FUNCTION_ENTRY &&
+                           entry->type != CatalogType::AGGREGATE_FUNCTION_ENTRY))
+              unknown = true;
+          }
+        }
+        // SELECT aliases can move an AND under a NOT during binding.
+        // Once the scan is opaque their original locations prove nothing.
+        has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
+        has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+        ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+      };
+    ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
+      if (ref.type == TableReferenceType::BASE_TABLE) {
+        auto& table = ref.Cast<BaseTableRef>();
+        if (!table.GetQualifiedName().Schema().empty() ||
+            !table.GetQualifiedName().Catalog().empty() ||
+            !root->cte_map.map.contains(table.Table()))
+          unknown = true;
+      }
+      if (ref.type != TableReferenceType::TABLE_FUNCTION) return;
+      auto& fn = ref.Cast<TableFunctionRef>().function;
+      if (fn && fn->GetExpressionClass() == ExpressionClass::FUNCTION &&
+          fn->Cast<FunctionExpression>().FunctionName() == "paimon_scan") {
+        ++scans;
+        aliases |= !ref.column_name_alias.empty();
+      } else {
+        unknown = true;
+      }
+    });
+  }
+};
+}  // namespace
+
+bool contains_paimon_scan(duckdb::SQLStatement& statement)
+{
+  paimon_syntax syntax;
+  syntax.inspect(statement);
+  return syntax.scans != 0;
+}
+
+// DuckDB has already replaced the physical names in LogicalGet by the time
+// we see it. Only inspect syntax for an opaque request, never bind a second time.
+void require_safe_paimon_predicates(duckdb::ClientContext& context,
+                                    duckdb::SQLStatement* statement,
+                                    std::string const& sql,
+                                    size_t scans)
+{
+  auto parser = duckdb::Parser::GetBuiltinParser();
+  if (!statement && !sql.empty()) {
+    parser.ParseQuery(sql);
+    if (parser.statements.size() == 1) statement = parser.statements.front().get();
+  }
+  if (statement && statement->type == duckdb::StatementType::PREPARE_STATEMENT)
+    statement = statement->Cast<duckdb::PrepareStatement>().statement.get();
+  paimon_syntax syntax{&context};
+  if (statement) syntax.inspect(*statement);
+  if (syntax.unknown || syntax.calls != syntax.scans || syntax.scans != scans)
+    throw duckdb::InvalidInputException("Cannot verify Paimon predicates for an opaque scan");
+  if (syntax.has_not && syntax.has_and)
+    throw duckdb::InvalidInputException("Cannot verify Paimon pruning for a negated conjunction");
+  if (!syntax.aliases) return;
+  // A column alias by itself is harmless on a direct unfiltered read.
+  if (statement && statement->type == duckdb::StatementType::SELECT_STATEMENT) {
+    auto& node = *statement->Cast<duckdb::SelectStatement>().node;
+    if (node.type == duckdb::QueryNodeType::SELECT_NODE) {
+      auto& select = node.Cast<duckdb::SelectNode>();
+      if (select.from_table &&
+          select.from_table->type == duckdb::TableReferenceType::TABLE_FUNCTION &&
+          syntax.scans == 1 && !select.where_clause && !select.having && !select.qualify)
+        return;
+    }
+  }
+  throw duckdb::InvalidInputException("Cannot verify Paimon pruning with column aliases");
+}
+
+bool contains_paimon_scan(duckdb::LogicalOperator const& plan)
+{
+  if (plan.type == duckdb::LogicalOperatorType::LOGICAL_GET &&
+      plan.Cast<duckdb::LogicalGet>().function.GetName() == "paimon_scan")
+    return true;
+  return std::any_of(plan.children.begin(), plan.children.end(), [](auto const& child) {
+    return contains_paimon_scan(*child);
+  });
+}
+
+bool contains_paimon_scan(plan_source_policy const& policy)
+{
+  return std::any_of(policy.scans.begin(), policy.scans.end(), [](auto const& scan) {
+    return duckdb::StringUtil::CIEquals(scan.function_name, "paimon_scan");
+  });
+}
+
+void require_bound_paimon_fallback(plan_source_policy const& policy,
+                                   std::string const& sql,
+                                   bool fallback_enabled,
+                                   std::string const& diagnostic)
+{
+  std::string const reason =
+    diagnostic.empty()
+      ? "GPU plan generation failed: Table function 'paimon_scan' is not supported in Sirius"
+      : "Paimon scan declined before execution" + diagnostic;
+  require_s3_cpu_replay(policy, sql, reason);
+  if (!fallback_enabled) throw duckdb::NotImplementedException(reason);
+  require_non_s3_cpu_replay(policy, reason);
+}
+
 bool plan_source_policy::cpu_replay_permitted() const noexcept
 {
   return discovery_complete && std::all_of(scans.begin(), scans.end(), [](auto const& scan) {
@@ -54,13 +217,18 @@ std::string plan_source_policy::reason() const
 }
 
 namespace {
-scan_source_policy classify(duckdb::BoundTableFunction const& function,
-                            duckdb::FunctionData const* bind,
-                            duckdb::ClientContext& context)
+void classify(plan_source_policy& policy,
+              duckdb::BoundTableFunction const& function,
+              duckdb::FunctionData const* bind,
+              duckdb::ClientContext& context)
 {
-  scan_source_policy result{
-    function.GetName().GetIdentifierName(), byte_source_class::unclassified, true, ""};
-  auto const* entry = planner::lookup_connector(function, bind, context);
+  // A failed inventory must not hide the scan name. With the optimizer off, this
+  // may be the only evidence that a query has a binding we cannot reconstruct.
+  // If lookup throws, discovery_complete stays false and vetoes replay regardless
+  // of the partial entry's default permits_cpu_replay value.
+  auto& result         = policy.scans.emplace_back();
+  result.function_name = function.GetName().GetIdentifierName();
+  auto const* entry    = planner::lookup_connector(function, bind, context);
   if (entry) {
     result.source             = entry->byte_source;
     result.permits_cpu_replay = entry->permits_cpu_replay;
@@ -92,7 +260,6 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
       }
     }
   }
-  return result;
 }
 // Keep discovering siblings so an incomplete node cannot hide another source's S3 veto.
 template <class F>
@@ -115,7 +282,7 @@ void walk(duckdb::LogicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
       auto const& get = node.Cast<duckdb::LogicalGet>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      classify(policy, get.function, get.bind_data.get(), context);
     } else if (node.type == duckdb::LogicalOperatorType::LOGICAL_COPY_TO_FILE &&
                node.Cast<duckdb::LogicalCopyToFile>().function.name == op::kDiscardCopyFormat) {
       policy.discards_rows = true;
@@ -133,7 +300,7 @@ void walk(duckdb::PhysicalOperator const& node,
   discover(policy, [&] {
     if (node.type == duckdb::PhysicalOperatorType::TABLE_SCAN) {
       auto const& get = node.Cast<duckdb::PhysicalTableScan>();
-      policy.scans.push_back(classify(get.function, get.bind_data.get(), context));
+      classify(policy, get.function, get.bind_data.get(), context);
     } else if (node.type == duckdb::PhysicalOperatorType::COPY_TO_FILE &&
                node.Cast<duckdb::PhysicalCopyToFile>().function.name == op::kDiscardCopyFormat) {
       policy.discards_rows = true;

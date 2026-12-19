@@ -1,0 +1,488 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "planner/paimon_connector.hpp"
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/paimon_append_plan.hpp"
+
+#include <variant>
+
+// cuDF 26.10 AST headers require std::variant above.
+#include "op/scan/dynamic_filter_merge.hpp"
+#include "op/scan/paimon/append_scan.hpp"
+#include "op/scan/paimon/paimon_query_budget.hpp"
+#include "op/sirius_physical_table_scan.hpp"
+#include "planner/connector_registry.hpp"
+#include "planner/paimon_sql.hpp"
+#include "sirius_config.hpp"
+#include "sirius_context.hpp"
+#include "transparent/paimon_trace.hpp"
+#include "transparent/read_view_registry.hpp"
+#include "yyjson.hpp"
+
+#include <duckdb/main/client_context.hpp>
+#include <duckdb/optimizer/column_binding_replacer.hpp>
+#include <duckdb/planner/binder.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/operator/logical_dummy_scan.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/planner/operator/logical_projection.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
+#include <paimon/fs/file_system_factory.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <future>
+#include <thread>
+
+namespace sirius::planner {
+namespace {
+using namespace op::scan;
+constexpr char profile[]      = "paimon.get_bind_info.v1";
+namespace sm                  = scan_manager;
+namespace pq                  = op::scan::paimon_parquet;
+constexpr uint64_t mib        = 1ULL << 20;
+constexpr uint64_t pool_bytes = 16 * mib;
+constexpr pq::group_limits default_limits{8, 32 * mib, 64 * mib, 256 * mib, 2 * mib, 64 * mib};
+using plan_ptr = duckdb::unique_ptr<duckdb::LogicalOperator>;
+struct retained_scan final : duckdb::FunctionData {
+  paimon_sql_request::input request;
+  paimon_split_decision route;
+  std::vector<int32_t> optimized_ids;
+  size_t slot;
+  pq::group_limits group_limits = default_limits;
+  std::optional<paimon_query_budget> budget;
+  uintptr_t identity;
+  uint64_t scan_id;
+  std::shared_ptr<gpu_ingestible> prepared;
+  duckdb::unique_ptr<duckdb::FunctionData> Copy() const override
+  {
+    throw duckdb::NotImplementedException("Paimon requires a new statement binding");
+  }
+  bool Equals(duckdb::FunctionData const& other) const override { return this == &other; }
+  bool SupportStatementCache() const override { return false; }
+};
+paimon_metadata_provider const* provider_for(duckdb::ClientContext& context)
+{
+  auto state = duckdb::get_sirius_connection_state(context);
+  return state && state->has_paimon_inputs() ? state->paimon_provider() : nullptr;
+}
+std::string paimon_read_identity_key(paimon_binding const& metadata)
+{
+  duckdb::vector<duckdb::Value> options;
+  for (auto const& [key, value] : metadata.options)
+    options.push_back(
+      duckdb::Value::STRUCT({{"key", duckdb::Value(key)}, {"value", duckdb::Value(value)}}));
+  auto option_type = duckdb::LogicalType::STRUCT(
+    {{"key", duckdb::LogicalType::VARCHAR}, {"value", duckdb::LogicalType::VARCHAR}});
+  return op::scan::canonical_value_text(
+    duckdb::Value::STRUCT({{"path", duckdb::Value(metadata.path)},
+                           {"branch", duckdb::Value(metadata.branch)},
+                           {"schema", duckdb::Value(metadata.schema_json)},
+                           {"schema_id", duckdb::Value::BIGINT(metadata.schema_id)},
+                           {"snapshot",
+                            metadata.snapshot_id ? duckdb::Value::BIGINT(*metadata.snapshot_id)
+                                                 : duckdb::Value(duckdb::LogicalType::BIGINT)},
+                           {"options", duckdb::Value::LIST(option_type, std::move(options))}}));
+}
+bound_read_view capture(duckdb::BoundTableFunction const& function,
+                        duckdb::FunctionData const* bind,
+                        duckdb::ClientContext& context)
+{
+  auto* retained = dynamic_cast<retained_scan const*>(bind);
+  auto key       = reinterpret_cast<uintptr_t>(bind);
+  std::optional<paimon_binding> original;
+  if (retained) {
+    key = retained->identity;
+  } else {
+    auto provider = provider_for(context);
+    if (provider) original = provider->capture(function, bind, context);
+    if (!original) throw duckdb::InvalidInputException("Paimon bound identity unavailable");
+  }
+  // Include occurrence identity so self-joins cannot exchange bindings, even at
+  // the same snapshot. The original CPU plan owns the binding throughout.
+  auto const& metadata = retained ? *retained->request.binding : *original;
+  bound_read_identity identity;
+  identity.source = {"paimon_scan", source_kind::native_reader, profile};
+  identity.data_view =
+    provider_read_identity{std::to_string(key) + "/" + paimon_read_identity_key(metadata)};
+  bound_read_view view;
+  view.identity       = make_bound_read_identity(std::move(identity), {});
+  view.transaction_id = context.ActiveTransaction().global_transaction_id;
+  view.replay_policy  = {"paimon_scan",
+                         transparent::byte_source_class::native_reader,
+                         false,
+                         "Paimon snapshot cannot be rebound"};
+  return view;
+}
+
+// DuckDB's generic GET deserializer can call the table function's binder.
+// Substitute only leaves during serialization, restoring every slot on unwind.
+// The candidate carries owned metadata and no provider callbacks.
+struct scan_slot {
+  plan_ptr* position;
+  plan_ptr original;
+  plan_ptr candidate;
+};
+struct leaf_guard {
+  std::vector<scan_slot> scans;
+  ~leaf_guard()
+  {
+    for (auto& scan : scans)
+      if (scan.original) *scan.position = std::move(scan.original);
+  }
+  void mask(plan_ptr& node, paimon_sql_request const& request)
+  {
+    using namespace duckdb;
+    if (node->type == LogicalOperatorType::LOGICAL_EXECUTE ||
+        node->type == LogicalOperatorType::LOGICAL_PREPARE)
+      throw NotImplementedException("Paimon prepared execution requires the original binding");
+    if (node->type != LogicalOperatorType::LOGICAL_GET) {
+      if (node->children.empty()) throw NotImplementedException("Paimon requires a scan leaf");
+      for (auto& child : node->children)
+        mask(child, request);
+      return;
+    }
+    auto& get = node->Cast<LogicalGet>();
+    if (get.function.GetName() != "paimon_scan" || !get.children.empty() ||
+        get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters() ||
+        !get.projection_ids.empty())
+      throw NotImplementedException("Paimon requires complete residuals above the scan");
+    auto input = std::find_if(request.inputs.begin(), request.inputs.end(), [&](auto const& in) {
+      return in.table_index == get.table_index.index;
+    });
+    if (input == request.inputs.end() || !input->binding || input->field_ids.empty())
+      throw NotImplementedException("Paimon requires a verified ordered projection");
+    // Keep an authenticated, unnumbered empty binding on the original plan.
+    // No RAW input exists. Finalization applies the whole-plan fallback policy.
+    if (!input->binding->snapshot_id) throw NotImplementedException("Paimon empty at bind");
+    static std::atomic<uint64_t> next{1};
+    auto data     = make_uniq<retained_scan>();
+    auto const& m = *input->binding;
+    try {
+      data->route = classify_paimon_read(
+        {m.path, m.branch, m.schema_json, m.schema_id, m.snapshot_id, m.options}, input->field_ids);
+    } catch (paimon_planning_error const& error) {
+      if (error.reason == paimon_refusal::unsupported)
+        throw NotImplementedException("%s", error.what());
+      throw;
+    }
+    using decision = paimon_split_decision;
+    if (data->route != decision::raw && data->route != decision::raw_dv &&
+        data->route != decision::merge)
+      throw NotImplementedException("Paimon missing split eligibility");
+    data->request  = *input;
+    data->slot     = static_cast<size_t>(input - request.inputs.begin());
+    data->identity = reinterpret_cast<uintptr_t>(get.bind_data.get());
+    data->scan_id  = next.fetch_add(1);
+    TableFunction fn(Identifier("paimon_scan"), {}, nullptr);
+    fn.projection_pushdown = true;
+    auto copy              = make_uniq<LogicalGet>(
+      get.table_index, BoundTableFunction(fn), std::move(data), get.returned_types, get.names);
+    copy->SetColumnIds(vector<ColumnIndex>(get.GetColumnIds()));
+    copy->types                 = get.types;
+    copy->estimated_cardinality = get.estimated_cardinality;
+    auto placeholder            = make_uniq<LogicalDummyScan>(get.table_index);
+    scans.push_back({&node, nullptr, std::move(copy)});
+    scans.back().original = std::move(node);
+    node                  = std::move(placeholder);
+  }
+  void fill(plan_ptr& root, plan_ptr& node, duckdb::Binder& binder)
+  {
+    using namespace duckdb;
+    if (node->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN) {
+      auto id = node->Cast<LogicalDummyScan>().table_index;
+      for (auto& scan : scans) {
+        if (scan.candidate && scan.candidate->Cast<LogicalGet>().table_index == id) {
+          node       = std::move(scan.candidate);
+          auto& get  = node->Cast<LogicalGet>();
+          auto& data = dynamic_cast<retained_scan&>(*get.bind_data);
+          auto& ids  = data.request.field_ids;
+          // Keyed readers need both fields even for a value-only projection.
+          // Restore the optimizer's bindings below every residual.
+          if (data.route != paimon_split_decision::raw && ids != std::vector<int32_t>{0, 1}) {
+            if (get.returned_types.size() != 2 || get.types.size() != ids.size() ||
+                get.GetColumnIds().size() != ids.size() ||
+                std::any_of(ids.begin(), ids.end(), [](auto id) { return id != 0 && id != 1; }))
+              throw InvalidInputException("Paimon keyed projection changed");
+            auto bindings      = get.GetColumnBindings();
+            auto const outer   = binder.GenerateTableIndex();
+            data.optimized_ids = std::move(ids);
+            ids                = {0, 1};
+            get.SetColumnIds(vector<ColumnIndex>{ColumnIndex(0), ColumnIndex(1)});
+            get.types = get.returned_types;
+            vector<unique_ptr<Expression>> expressions;
+            for (auto i : data.optimized_ids)
+              expressions.push_back(make_uniq<BoundColumnRefExpression>(
+                get.types[i], ColumnBinding(get.table_index, ProjectionIndex(i))));
+            auto projection = make_uniq<LogicalProjection>(outer, std::move(expressions));
+            projection->AddChild(std::move(node));
+            node = std::move(projection);
+            ColumnBindingReplacer replace;
+            replace.AddReplacements(bindings, node->GetColumnBindings());
+            replace.stop_operator = node.get();
+            replace.VisitOperator(*root);
+          }
+          return;
+        }
+      }
+      throw InvalidInputException("Unexpected Paimon scan occurrence");
+    }
+    for (auto& child : node->children)
+      fill(root, child, binder);
+  }
+};
+void trace_binding(retained_scan const& scan, uint64_t query)
+{
+  using namespace duckdb_yyjson;
+  auto path        = std::getenv("SIRIUS_PAIMON_TRACE");
+  auto const& meta = *scan.request.binding;
+  if (!path || !*path || !meta.snapshot_id) return;
+  std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(yyjson_mut_doc_new(nullptr),
+                                                                      yyjson_mut_doc_free);
+  auto* d   = doc.get();
+  auto root = yyjson_mut_obj(d);
+  yyjson_mut_doc_set_root(d, root);
+  if (!yyjson_mut_obj_add_str(d, root, "event", "bind") ||
+      !yyjson_mut_obj_add_uint(d, root, "pid", static_cast<uint64_t>(::getpid())) ||
+      !yyjson_mut_obj_add_uint(d, root, "query_id", query) ||
+      !yyjson_mut_obj_add_uint(d, root, "scan_id", scan.scan_id) ||
+      !yyjson_mut_obj_add_str(d, root, "table", meta.path.c_str()) ||
+      !yyjson_mut_obj_add_str(d, root, "branch", meta.branch.c_str()) ||
+      !yyjson_mut_obj_add_sint(d, root, "schema_id", meta.schema_id) ||
+      !yyjson_mut_obj_add_sint(d, root, "snapshot_id", *meta.snapshot_id))
+    throw std::bad_alloc();
+  auto ids = yyjson_mut_obj_add_arr(d, root, "field_ids");
+  for (auto field : scan.request.field_ids)
+    if (!yyjson_mut_arr_add_sint(d, ids, field)) throw std::bad_alloc();
+  if (!scan.optimized_ids.empty()) {
+    auto original = yyjson_mut_obj_add_arr(d, root, "optimized_field_ids");
+    for (auto id : scan.optimized_ids)
+      if (!yyjson_mut_arr_add_sint(d, original, id)) throw std::bad_alloc();
+  }
+  std::unique_ptr<char, decltype(&std::free)> line(yyjson_mut_write(d, 0, nullptr), std::free);
+  std::ofstream output(path, std::ios::app);
+  if (!line || !(output << line.get() << '\n').flush())
+    throw std::runtime_error("Cannot write Paimon binding event");
+}
+
+certification_result certify(bound_table_scan const&,
+                             op::sirius_physical_table_scan const& scan,
+                             duckdb::ClientContext&,
+                             scan_contract_provenance&)
+{
+  auto data = dynamic_cast<retained_scan const*>(scan.bind_data.get());
+  if (!data || scan.table_filters || !scan.projection_ids.empty() ||
+      data->request.field_ids.size() != scan.column_ids.size())
+    throw duckdb::NotImplementedException("Paimon requires an authenticated direct projection");
+  for (size_t i = 0; i < scan.column_ids.size(); ++i) {
+    auto const& id = scan.column_ids[i];
+    if (!id.HasPrimaryIndex() || id.HasChildren() ||
+        id.GetPrimaryIndex() >= data->request.schema.size() ||
+        data->request.schema[id.GetPrimaryIndex()].id != data->request.field_ids[i])
+      throw duckdb::InvalidInputException("Paimon physical column order changed");
+  }
+  scan.read_views->bind_split_validator(scan.contract_id, pq::append_split_validator());
+  certification_result result;
+  result.verdict      = eligibility_verdict::supported;
+  result.later_checks = {};
+  return result;
+}
+std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
+                                                     sm::preparation_stop_token stop)
+{
+  auto const& input = scan.request;
+  auto const& m     = *input.binding;
+  paimon_read_metadata metadata{
+    m.path, m.branch, m.schema_json, m.schema_id, m.snapshot_id, m.options};
+  using decision            = paimon_append_plan::decision;
+  auto const expected_route = scan.route;
+  paimon_planning_environment env{
+    {}, {}, {4096, 65536, 32 * mib, 8 * mib, 8 * mib, mib, pool_bytes}, {}};
+  if (m.snapshot_id) {
+    env.modules = load_paimon_append_modules();
+    auto local  = ::paimon::FileSystemFactory::Get("local", m.path, {});
+    if (!local.ok()) throw std::runtime_error("Paimon local filesystem unavailable");
+    env.filesystem   = std::move(local).value();
+    env.reserve_pool = [budget = *scan.budget, slot = scan.slot](uint64_t bytes) {
+      return budget.reserve_pool(slot, bytes);
+    };
+  }
+  auto result = plan_paimon_append(metadata, input.field_ids, std::move(env), stop);
+  if (!result || result->snapshot_id != m.snapshot_id || result->schema_id != m.schema_id ||
+      result->fields.size() != input.field_ids.size())
+    throw duckdb::InvalidInputException("Paimon planned identity changed");
+  using kind = paimon_sql_request::field::kind;
+  for (size_t i = 0; i < result->fields.size(); ++i) {
+    auto const& actual = result->fields[i];
+    auto id            = input.field_ids[i];
+    auto expected      = std::find_if(
+      input.schema.begin(), input.schema.end(), [&](auto const& f) { return f.id == id; });
+    if (expected == input.schema.end() || actual.id != id || actual.name != expected->name ||
+        actual.nullable != expected->nullable ||
+        !((expected->type == kind::bigint && actual.type == "BIGINT") ||
+          (expected->type == kind::decimal12 && actual.type == "DECIMAL(12, 2)") ||
+          (expected->type == kind::decimal15 && actual.type == "DECIMAL(15, 2)")))
+      throw duckdb::InvalidInputException("Paimon planned field changed");
+  }
+  if (result->admission == decision::empty)
+    throw duckdb::NotImplementedException("Paimon empty plan has no RAW scan");
+  if (result->admission != expected_route || result->raw_splits.empty())
+    throw duckdb::NotImplementedException("Paimon missing_split_eligibility");
+  return result;
+}
+
+// DuckDB exposes an interrupt flag, not a stop_token. Join the single planning
+// worker before a failed bind can roll back any of the statement's grants.
+auto plan_bound(retained_scan const& data, duckdb::ClientContext& context)
+{
+  if (context.IsInterrupted()) throw duckdb::InterruptException();
+  std::packaged_task<std::shared_ptr<paimon_append_plan const>(std::stop_token)> task(
+    [&data](std::stop_token token) { return plan_input(data, sm::preparation_stop_token(token)); });
+  auto result = task.get_future();
+  std::jthread worker(std::move(task));
+  while (result.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+    if (context.IsInterrupted()) {
+      worker.request_stop();
+      throw duckdb::InterruptException();
+    }
+  }
+  if (context.IsInterrupted()) throw duckdb::InterruptException();
+  return result.get();
+}
+std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& scan,
+                                               operator_params const& params,
+                                               duckdb::ClientContext& context)
+{
+  if (params.distributed())
+    throw duckdb::NotImplementedException("Paimon native scans require local execution");
+  auto state = duckdb::get_sirius_connection_state(context);
+  if (!state || !state->paimon_request())
+    throw duckdb::InvalidInputException("Paimon request expired before preparation");
+  state->paimon_request()->preparation_started = true;
+  auto& data                                   = dynamic_cast<retained_scan&>(*scan.bind_data);
+  auto contract                                = scan.contract_id;
+  auto& budget                                 = data.budget.value();
+  return sm::preparation_request{
+    {{}, {budget.host_request(data.slot)}, true},
+    [&data](sm::preparation_ledger& ledger) { data.budget->prepare(ledger); },
+    [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
+      std::shared_ptr<sm::preparation_admission>) {
+      if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
+        if (!views->paimon_events) {
+          static std::atomic<uint64_t> sequence{1};
+          views->paimon_events        = std::make_shared<transparent::paimon_trace>();
+          views->paimon_events->query = sequence.fetch_add(1);
+        }
+        trace_binding(data, views->paimon_events->query);
+      }
+      auto plan = plan_bound(data, context);
+      // Exact DuckDB output types are in physical projection order, including filter-only fields.
+      if (types.size() != plan->fields.size())
+        throw duckdb::InvalidInputException("Paimon physical projection changed");
+      for (size_t i = 0; i < types.size(); ++i) {
+        auto const& type = plan->fields[i].type;
+        if (!((type == "BIGINT" && types[i] == duckdb::LogicalType::BIGINT) ||
+              (type == "DECIMAL(12, 2)" && types[i] == duckdb::LogicalType::DECIMAL(12, 2)) ||
+              (type == "DECIMAL(15, 2)" && types[i] == duckdb::LogicalType::DECIMAL(15, 2))))
+          throw duckdb::InvalidInputException("Paimon physical type changed");
+      }
+      data.prepared = pq::make_append_scan(
+        std::move(plan),
+        contract,
+        data.group_limits,
+        [budget = *data.budget, slot = data.slot](pq::group_size const& group) {
+          return budget.reserve_group(slot, group.host_bytes, group.device_bytes);
+        },
+        data.scan_id,
+        [budget = *data.budget](sm::preparation_wakeup wake) {
+          budget.bind_wakeup(std::move(wake));
+        });
+      if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
+    },
+    [&data]() noexcept { data.prepared.reset(); }};
+}
+duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table_scan& scan,
+                                                       operator_params const& params,
+                                                       duckdb::ClientContext& context,
+                                                       dynamic_filter_apply_mode mode)
+{
+  auto& data = dynamic_cast<retained_scan&>(*scan.bind_data);
+  return lower_prepared_scan(std::move(data.prepared), scan, params, context, mode);
+}
+}  // namespace
+
+connector const* lookup_paimon(duckdb::BoundTableFunction const& function,
+                               duckdb::FunctionData const* data,
+                               duckdb::ClientContext& context)
+{
+  if (!paimon_sql_request::enabled(context)) return nullptr;
+  if (!dynamic_cast<retained_scan const*>(data)) {
+    auto provider = provider_for(context);
+    if (!provider || !provider->capture(function, data, context)) return nullptr;
+  }
+  static connector const entry{
+    .function_name              = "paimon_scan",
+    .kind                       = source_kind::native_reader,
+    .registry_profile           = profile,
+    .bind_data_matches          = [](duckdb::FunctionData const* d) { return d != nullptr; },
+    .lower                      = lower,
+    .filter_mode                = dynamic_filter_apply_mode::MEMBERSHIP_MASKS_ONLY,
+    .byte_source                = transparent::byte_source_class::native_reader,
+    .permits_cpu_replay         = false,
+    .selector_outside_bind_data = false,
+    .decline_reason             = nullptr,
+    .provider                   = std::nullopt,
+    .certify                    = certify,
+    .capture                    = capture,
+    .prepare                    = prepare};
+  return &entry;
+}
+plan_ptr copy_paimon_query(plan_ptr& root,
+                           paimon_sql_request const& request,
+                           duckdb::ClientContext& context,
+                           duckdb::Binder& binder)
+{
+  leaf_guard guard;
+  guard.mask(root, request);
+  auto n = guard.scans.size();
+  if (!n || n != request.inputs.size() || n > UINT64_MAX / (2048 * mib))
+    throw duckdb::NotImplementedException("Paimon requires all original scans");
+  std::vector<paimon_query_budget::scan_limit> slots(n);
+  std::vector<retained_scan*> scans(n);
+  uint64_t host = 0, device = 0;
+  for (auto& item : guard.scans) {
+    auto& get  = item.candidate->Cast<duckdb::LogicalGet>();
+    auto& scan = dynamic_cast<retained_scan&>(*get.bind_data);
+    if (scans.at(scan.slot)) throw duckdb::InvalidInputException("Repeated Paimon binding");
+    scans[scan.slot] = &scan;
+    auto& limits     = scan.group_limits;
+    if (scan.route != paimon_split_decision::raw) {
+      bool merge              = scan.route == paimon_split_decision::merge;
+      limits.compressed_bytes = 64 * mib;
+      limits.host_bytes       = 80 * mib;
+      limits.workspace_bytes  = (merge ? 224 : 160) * mib;
+      limits.device_bytes =
+        (merge ? 1280 : 640) * mib + (limits.workspace_bytes - default_limits.workspace_bytes);
+    }
+    // Only a sole append scan may retain two concurrent groups.
+    bool concurrent = n == 1 && scan.route == paimon_split_decision::raw;
+    host += pool_bytes + limits.host_bytes * (concurrent ? 2 : 1);
+    device += limits.device_bytes * (concurrent ? 2 : 1);
+    slots[scan.slot] = {pool_bytes, limits.host_bytes, limits.device_bytes};
+  }
+  paimon_query_budget budget(host, device, slots);
+  for (auto* scan : scans)
+    scan->budget = budget;
+  auto copy = root->Copy(context);
+  guard.fill(copy, copy, binder);
+  for (auto& scan : guard.scans)
+    if (scan.candidate) throw duckdb::InvalidInputException("Lost Paimon scan during plan copy");
+  return copy;
+}
+}  // namespace sirius::planner
+
+#endif
