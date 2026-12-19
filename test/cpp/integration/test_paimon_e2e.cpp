@@ -277,6 +277,8 @@ void qualify_append_snapshot(bool gpu,
   };
   if (gpu) {
     auto const window = paimon_q::require_gpu(messages, sql, read_stream, observation);
+    for (auto batch : window.batches)
+      receipt << "collector_input=" << batch << '\n';
     receipt << "gpu_device=" << window.device << " execution_id=" << window.execution << '\n';
   } else {
     REQUIRE_THROWS_AS(paimon_q::require_gpu(messages, sql, read_stream, observation),

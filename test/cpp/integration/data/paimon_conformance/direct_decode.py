@@ -44,7 +44,9 @@ def check(record, **expected):
         require(json.dumps(record[key]) == json.dumps(value), f"unexpected {key}")
 
 
-def check_execution(events, table, snapshot, latest, pid, device, execution, count):
+def check_execution(
+    events, table, snapshot, latest, pid, device, execution, count, collected
+):
     """One raw scan. Match each scheduled file group exactly once, before consumption."""
     require(len(events) >= 4, "incomplete execution")
     bind, *work, end = events
@@ -60,11 +62,11 @@ def check_execution(events, table, snapshot, latest, pid, device, execution, cou
         snapshot_id=snapshot,
         field_ids=[0, 1],
     )
-    if "optimized_field_ids" in bind:
-        check(bind, optimized_field_ids=[1, 0])
+    require("optimized_field_ids" not in bind, "keyed projection on append scan")
     inventory = {
         str(table / "bucket-0" / name): rows for name, rows in FILES[:snapshot]
     }
+    packed = None
     pending = {}
     batches = set()
     seen = set()
@@ -85,6 +87,17 @@ def check_execution(events, table, snapshot, latest, pid, device, execution, cou
                 "missing or duplicate file index",
             )
             seen.add((split, index))
+            require(
+                not {"has_dv", "deleted_positions"}.intersection(event),
+                "keyed decode on append scan",
+            )
+            source = {"source_split_index", "source_file_index"}.intersection(event)
+            if packed is None:
+                packed = bool(source)
+            require(bool(source) == packed, "inconsistent packed input")
+            if packed:
+                require(snapshot == 2 and split == 0, "unexpected packed split")
+                check(event, source_split_index=split + index, source_file_index=0)
             path = event["path"]
             require(path in inventory, "unexpected or replayed file")
             check(
@@ -113,17 +126,17 @@ def check_execution(events, table, snapshot, latest, pid, device, execution, cou
             require(batch not in batches, "duplicate GPU batch")
             batches.add(batch)
             used.add(unit)
-    require(
-        {s for s, _ in seen} == set(range(len({s for s, _ in seen}))),
-        "unexpected split",
-    )
-    for split in {s for s, _ in seen}:
+    require(used == set(range(len(used))), "missing decode unit")
+    splits = {s for s, _ in seen}
+    require(splits == set(range(len(splits))), "unexpected split")
+    for split in splits:
         indices = {i for s, i in seen if s == split}
         require(indices == set(range(len(indices))), "missing file index")
     require(
         not inventory and not pending and batches,
         "incomplete snapshot or unconsumed decode",
     )
+    require(sorted(batches) == collected, "GPU scan and collector batch IDs differ")
     selector = "" if latest else f", snapshot_from_id={snapshot}"
     quoted = str(table).replace("'", "''")
     sql = f"SELECT id, amount FROM paimon_scan('{quoted}'{selector})"
@@ -145,6 +158,10 @@ def check_execution(events, table, snapshot, latest, pid, device, execution, cou
 
 
 def check_run(trace, sdk, receipts, warehouse, pid):
+    require(
+        set(receipts) in ({"gpu", "forced-cpu"}, {"history", "history-latest-control"}),
+        "missing or unexpected statement receipt",
+    )
     ready, end = records(sdk)
     check(ready, event="ready", pid=pid)
     check(end, event="end", pid=pid, attempts=0, batches=0, rows=0)
@@ -183,7 +200,14 @@ def check_run(trace, sdk, receipts, warehouse, pid):
             int(gpu) == (not cpu) and (int(tasks) > 0) == (not cpu),
             "wrong GPU activity",
         )
+        collected = [
+            int(x) for x in re.findall(r"^collector_input=(.*)$", receipt, re.M)
+        ]
         if cpu:
+            require(
+                not collected and "gpu_device=" not in receipt,
+                "CPU received GPU batches",
+            )
             require(
                 start == stop
                 and "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection"
@@ -207,6 +231,7 @@ def check_run(trace, sdk, receipts, warehouse, pid):
                 int(device),
                 int(execution),
                 len(expected),
+                collected,
             )
     cursor = 0
     for start, stop in sorted(windows):

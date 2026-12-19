@@ -101,7 +101,7 @@ def fixture(root, pid, history=False, mutate=lambda events: None):
             + ("observed_row=3,5.00\n" if name != "history" else "")
             + f"recovery=42 type=BIGINT\nprocess_id={pid}\n"
             + (
-                "gpu_device=0 execution_id=2\n"
+                "collector_input=0\ngpu_device=0 execution_id=2\n"
                 if gpu
                 else "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection\n"
             )
@@ -130,6 +130,8 @@ class DecodeTests(unittest.TestCase):
             (0, "snapshot_id", 1),
             (0, "table", "elsewhere"),
             (0, "field_ids", [1]),
+            (0, "optimized_field_ids", [1, 0]),
+            (1, "has_dv", True),
             (1, "backend", "arrow"),
             (1, "row_groups", []),
             (1, "file_index", 1),
@@ -143,6 +145,7 @@ class DecodeTests(unittest.TestCase):
             (2, "rows", 0),
             (2, "scan_id", 2),
             (3, "query_id", 9),
+            (3, "batch_id", 2**64 - 1),
             (3, "rows", 3),
             (3, "operator", "CPU_SCAN"),
             (3, "unit", 1),
@@ -158,7 +161,11 @@ class DecodeTests(unittest.TestCase):
         ]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 check_run(
-                    *fixture(root, 1, mutate=lambda es: es[index].update({key: value})),
+                    *fixture(
+                        root,
+                        1,
+                        mutate=lambda es, i=index, k=key, v=value: es[i].update({k: v}),
+                    ),
                     root,
                     1,
                 )
@@ -170,9 +177,49 @@ class DecodeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_run(*fixture(root, 1, mutate=mutate), root, 1)
 
+    def test_source_identity_and_unit_continuity(self):
+        root = Path("/warehouse")
+
+        def pack(events):
+            for index, event in enumerate(events[1:3]):
+                event.update(source_split_index=index, source_file_index=0)
+
+        def cross(events):
+            pack(events)
+            events[1].update(source_split_index=42, source_file_index=19)
+
+        def skip(events):
+            for event in events[1:4]:
+                event["unit"] = 1
+
+        check_run(*fixture(root, 1, mutate=pack), root, 1)
+        for mutate in (cross, skip):
+            with self.assertRaises(ValueError):
+                check_run(*fixture(root, 1, mutate=mutate), root, 1)
+
     def test_process_and_receipt_integrity(self):
         root = Path("/warehouse")
         trace, sdk, receipts = fixture(root, 1)
+        for replacement in (
+            "",
+            "collector_input=1",
+            "collector_input=0\ncollector_input=0",
+        ):
+            with self.assertRaises(ValueError):
+                check_run(
+                    trace,
+                    sdk,
+                    {
+                        **receipts,
+                        "gpu": receipts["gpu"].replace(
+                            "collector_input=0", replacement
+                        ),
+                    },
+                    root,
+                    1,
+                )
+        with self.assertRaises(ValueError):
+            check_run(trace, sdk, {"gpu": receipts["gpu"]}, root, 1)
         for bad in [
             sdk[:-1],
             sdk + sdk,

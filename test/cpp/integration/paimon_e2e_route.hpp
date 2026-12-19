@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace paimon_q {
@@ -75,16 +76,16 @@ std::vector<quent_event> parse_quent(std::map<std::string, std::string> const& s
   return events;
 }
 
-void require_successful_gpu_work(std::vector<quent_event> const& events,
-                                 std::string const& query,
-                                 std::string const& pipeline,
-                                 std::uint64_t scan_operator,
-                                 std::uint64_t result_collector,
-                                 std::uint64_t executing,
-                                 std::uint64_t finished,
-                                 std::set<std::uint64_t> const& pool_devices,
-                                 std::uint64_t expected_task_starts,
-                                 std::uint64_t process_id)
+std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> const& events,
+                                                    std::string const& query,
+                                                    std::string const& pipeline,
+                                                    std::uint64_t scan_operator,
+                                                    std::uint64_t result_collector,
+                                                    std::uint64_t executing,
+                                                    std::uint64_t finished,
+                                                    std::set<std::uint64_t> const& pool_devices,
+                                                    std::uint64_t expected_task_starts,
+                                                    std::uint64_t process_id)
 {
   uuid_text(query);
   uuid_text(pipeline);
@@ -236,6 +237,7 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
     throw std::runtime_error("Quent Task count does not match independent executor starts");
   if (collected_batches.empty()) throw std::runtime_error("Result-collector inputs missing");
   if (scan_devices != pool_devices) throw std::runtime_error("GPU pool and scan devices differ");
+  return collected_batches;
 }
 
 struct isolated_query_observation {
@@ -260,6 +262,7 @@ class cpu_route_rejection final : public std::runtime_error {
 struct gpu_window {
   std::uint64_t device;
   std::uint64_t execution;
+  std::set<std::uint64_t> batches;
 };
 
 gpu_window require_gpu(std::string const& log,
@@ -424,17 +427,17 @@ gpu_window require_gpu(std::string const& log,
   }
   if (pipeline.empty() || scan_index == collector_index)
     throw std::runtime_error("Measured Query GPU scan pipeline missing");
-  require_successful_gpu_work(events,
-                              query,
-                              pipeline,
-                              scan_index,
-                              collector_index,
-                              lifecycle[2]->timestamp,
-                              lifecycle[3]->timestamp,
-                              {*pool_device},
-                              observation.task_starts,
-                              observation.process_id);
-  return {*pool_device, std::stoull(window)};
+  auto batches = require_successful_gpu_work(events,
+                                             query,
+                                             pipeline,
+                                             scan_index,
+                                             collector_index,
+                                             lifecycle[2]->timestamp,
+                                             lifecycle[3]->timestamp,
+                                             {*pool_device},
+                                             observation.task_starts,
+                                             observation.process_id);
+  return {*pool_device, std::stoull(window), std::move(batches)};
 }
 
 }  // namespace
