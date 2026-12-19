@@ -123,6 +123,18 @@ struct counting_sink {
   }
 };
 
+struct saturating_sink {
+  std::uint64_t total = 0;
+  void add(std::uint64_t n) noexcept
+  {
+    if (n > std::numeric_limits<std::uint64_t>::max() - total) {
+      total = std::numeric_limits<std::uint64_t>::max();
+    } else {
+      total += n;
+    }
+  }
+};
+
 struct byte_sink {
   std::vector<std::byte> out;
   void raw(void const* data, std::size_t n)
@@ -181,6 +193,39 @@ std::uint64_t child_bytes(sirius::logical_type const& type) noexcept
 /// A string's buffer with its terminator. A short string keeps it inside its own object and is
 /// charged for it twice.
 std::uint64_t text_bytes(std::string const& text) noexcept { return text.capacity() + 1; }
+
+/// What a request keeps is charged by capacity, the vectors' unused elements included.
+template <typename Sink>
+void add_retained_bytes(Sink& retained,
+                        header const& head,
+                        std::vector<column> const& columns,
+                        std::vector<delete_file> const& deletes,
+                        std::vector<data_file> const& files,
+                        std::uint64_t identity_bytes)
+{
+  retained.add(sizeof(request));
+  retained.add(text_bytes(head.selector));
+  retained.add(text_bytes(head.label));
+  retained.add(columns.capacity() * sizeof(lake::column));
+  for (auto const& column : columns) {
+    retained.add(text_bytes(column.name));
+    retained.add(child_bytes(column.type));
+  }
+  retained.add(deletes.capacity() * sizeof(delete_file));
+  for (auto const& file : deletes) {
+    retained.add(text_bytes(file.location));
+    if (file.version) retained.add(text_bytes(file.version->value));
+  }
+  retained.add(files.capacity() * sizeof(data_file));
+  for (auto const& file : files) {
+    retained.add(text_bytes(file.location));
+    retained.add(text_bytes(file.delete_key));
+    if (file.version) retained.add(text_bytes(file.version->value));
+    if (file.ranges) retained.add(file.ranges->capacity() * sizeof(byte_range));
+    retained.add(file.deletes.capacity() * sizeof(std::uint32_t));
+  }
+  retained.add(identity_bytes);
+}
 
 template <typename Sink>
 void put_version(Sink& sink, std::optional<object_version> const& version)
@@ -288,6 +333,22 @@ std::vector<std::byte> canonical_identity(request const& request)
     put_file(sink, file, references);
   }
   return std::move(sink.out);
+}
+
+std::shared_ptr<request const> copy_request(request const& source)
+{
+  auto head    = source._header;
+  auto columns = source._columns;
+  auto files   = source._files;
+  auto deletes = source._deletes;
+  saturating_sink retained;
+  add_retained_bytes(retained, head, columns, deletes, files, source._identity_bytes);
+  return std::make_shared<request const>(request(std::move(head),
+                                                 std::move(columns),
+                                                 std::move(files),
+                                                 std::move(deletes),
+                                                 source._identity_bytes,
+                                                 retained.total));
 }
 
 void request_builder::set_header(lake::header&& header)
@@ -413,44 +474,23 @@ request request_builder::build() &&
 
   // The identity's size does not depend on its order, so it is summed without sorting.
   counting_sink identity;
-  counting_sink retained;
   put_prefix(identity, _header, _columns);
-  // What the request keeps is charged by capacity, the vectors' unused elements included.
-  retained.add(sizeof(request));
-  retained.add(text_bytes(_header.selector));
-  retained.add(text_bytes(_header.label));
-  retained.add(_columns.capacity() * sizeof(lake::column));
-  for (auto const& column : _columns) {
-    retained.add(text_bytes(column.name));
-    retained.add(child_bytes(column.type));
-  }
   identity.u32(0);
-  retained.add(_deletes.capacity() * sizeof(delete_file));
-  for (auto const& file : _deletes) {
+  for (auto const& file : _deletes)
     put_delete(identity, file);
-    retained.add(text_bytes(file.location));
-    if (file.version) retained.add(text_bytes(file.version->value));
-  }
   identity.u32(0);
-  retained.add(_files.capacity() * sizeof(data_file));
-  for (auto const& file : _files) {
+  for (auto const& file : _files)
     put_file(identity, file, file.deletes);
-    retained.add(text_bytes(file.location));
-    retained.add(text_bytes(file.delete_key));
-    if (file.version) retained.add(text_bytes(file.version->value));
-    if (file.ranges) retained.add(file.ranges->capacity() * sizeof(byte_range));
-    retained.add(file.deletes.capacity() * sizeof(std::uint32_t));
-  }
-  retained.add(identity.total);
 
-  request result;
-  result._header         = std::move(_header);
-  result._columns        = std::move(_columns);
-  result._files          = std::move(_files);
-  result._deletes        = std::move(_deletes);
-  result._identity_bytes = identity.total;
-  result._charged_bytes  = retained.total;
-  return result;
+  counting_sink retained;
+  add_retained_bytes(retained, _header, _columns, _deletes, _files, identity.total);
+
+  return request(std::move(_header),
+                 std::move(_columns),
+                 std::move(_files),
+                 std::move(_deletes),
+                 identity.total,
+                 retained.total);
 }
 
 }  // namespace sirius::op::scan::lake

@@ -70,6 +70,12 @@ class scoped_host_allocation_fault {
   /** @brief Bytes obtained by matching scalar operator new calls since arm(), even after stop(). */
   [[nodiscard]] std::size_t bytes() const noexcept { return api().bytes(); }
 
+  void at_least(std::size_t bytes) const noexcept
+  {
+    if (api().min_bytes != nullptr) { api().min_bytes(bytes); }
+  }
+  [[nodiscard]] static bool supports_minimum() noexcept { return api().min_bytes != nullptr; }
+
  private:
   struct entry_points {
     void (*arm)(int, std::size_t) noexcept;
@@ -77,6 +83,7 @@ class scoped_host_allocation_fault {
     bool (*fired)() noexcept;
     std::size_t (*largest)() noexcept;
     std::size_t (*bytes)() noexcept;
+    void (*min_bytes)(std::size_t) noexcept;
   };
 
   static entry_points const& api() noexcept
@@ -90,7 +97,9 @@ class scoped_host_allocation_fault {
                                      reinterpret_cast<decltype(entry_points::largest)>(
                                        dlsym(RTLD_DEFAULT, "sirius_test_host_fault_largest")),
                                      reinterpret_cast<decltype(entry_points::bytes)>(
-                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_bytes"))};
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_bytes")),
+                                     reinterpret_cast<decltype(entry_points::min_bytes)>(
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_min_bytes"))};
     return loaded;
   }
 };
