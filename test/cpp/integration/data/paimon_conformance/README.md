@@ -1,10 +1,11 @@
-# Paimon CPU conformance corpus
+# Paimon conformance corpus
 
 These six small tables are real Paimon writer output. Hand-authored SQL answers
 cover append duplicates, primary-key update/delete/reinsert histories, historical
 reads, NULL/decimal/string/date values, empty tables, and multiple partitions/files.
-The suite compares values and SQL types, then checks connection liveness. It does
-not implement or demonstrate a GPU Paimon scan.
+The CPU conformance suite compares values and SQL types, then checks connection
+liveness. [Sirius #2213](https://github.com/sirius-db/sirius/issues/2213) tracks
+acceptance of the native GPU path.
 
 ## Pinned source build
 
@@ -13,9 +14,10 @@ reading the corpus. It needs no hosted Paimon binary or community installation.
 `source-build.json` pins the extension, native reader and DuckDB source archives
 by commit, size and SHA256, together with the build options. Native dependencies
 use the upstream bundled versions and checksums. The recipe pins DuckDB
-v2.0.0 commit `d54cbbe3df17e8e5ce68312f483b4155836112aa`
-on Linux x86_64; other revisions/platforms require a reviewed
-recipe update. The extension source is maintainer mrdrivingduck's v2 adaptation,
+v2.0.1 commit `8d78114e90a53823803660bf821f6073ac87da8c`
+on Linux x86_64. Other revisions and platforms require a reviewed recipe update.
+Install GNU `patch` on the build host so paimon-cpp can apply its Arrow and ORC
+patches. The extension source is maintainer mrdrivingduck's v2 adaptation,
 pinned at `307fc34c04623fe18f0ac39125b6319ea0013c0f`; it is not a floating branch.
 See [dependency download evidence](DEPENDENCIES.md) for the enabled direct and
 nested downloads, exact checksum-enforcement rules, and Python download policy.
@@ -50,23 +52,284 @@ other merge engines, remote storage, and statement-bound snapshot guarantees.
 
 ## Manual checks and reading
 
-Paimon tests are manual-only. This corpus is not registered in the default test
-runner, and this PR adds no Paimon GitHub Actions jobs or dispatch workflow.
-CI integration is deferred until GPU Paimon support is introduced.
+Native CPU conformance requires a manual build and run. The Check workflow selects
+the standard-library harness tests in its lint job and the C++ replay in
+the stable x64 GCC release build. Neither selection runs the installed pair.
 
 The standard-library harness tests require Git and Python 3.11 or later; Python 3.12
 is recommended. They need no native build, extension, GPU, external network, or corpus
 regeneration. Download tests use a temporary loopback HTTP server:
 
 ```bash
-pixi run python3 -m unittest discover \
+pixi run --locked python3 -m unittest discover \
   -s test/cpp/integration/data/paimon_conformance -p 'test_*.py' -v
 ```
 
 Run repository commands from its root using its Pixi environment. On a Mac without
 the Linux CUDA environment, the same unittest command can run through an isolated
-CPU-only Pixi environment containing Python 3.12. The fake CLI tests check harness
-decisions; they do not qualify native Paimon behavior.
+CPU-only Pixi environment containing Python 3.12. The subprocess fixtures check
+harness behavior, including rejection of failed, incomplete or undiscovered tests.
+
+### Direct Parquet decode
+
+[Q01 and Q02](https://github.com/sirius-db/sirius/issues/2213) require direct
+cuDF reads and an authenticated CPU counterexample. The C++ cases check
+typed rows, session settings, executor starts and the measured Quent pipeline.
+They record the byte range emitted by each SQL statement. After process exit,
+`run_e2e.py` checks the matching bind, file and row-group decodes, GPU scan
+consumption and completion against the committed append writes. Every trace
+byte must belong to a measured window. The SDK must emit a separate ready/end
+pair for the child PID with zero reader attempts, batches and rows. The
+signed CPU control uses its own extension. A passing Catch2 report alone
+cannot qualify a route.
+
+The CPU replay compiles the same C++ window checker against DuckDB's yyjson.
+It uses normalized telemetry and rejects legacy reader and import records.
+The Python tests exercise the launcher and mutate trace fields. Both are
+checker tests. Use the installed build below for execution evidence.
+
+```bash
+git submodule update --init --depth=1 duckdb
+pixi run --locked python3 -m unittest discover \
+  -s test/cpp/integration/data/paimon_conformance -p route_replay_test.py -v
+```
+
+### Signed DuckDB CPU control on Linux
+
+Use the repository's `sirius_extension_host` target. This hidden case needs a
+matching signed Community Paimon installation, including the adjacent `.info`
+file. With a DuckDB CLI matching the host, run `INSTALL paimon FROM community;`
+once and take the extension path from `duckdb_extensions()`. Freeze the files
+before the run. The Linux amd64 DuckDB v2.0.1 control used extension SHA256
+`79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed`.
+For another release use its independently verified digest.
+
+Start at the repository root and follow the [source setup](../../../../../docs/README.md#quick-start),
+including submodule initialization. Root configuration requires the CUDA build
+toolchain and cuDF 26.12 or newer. On a Linux builder without a driver, set
+`CONDA_OVERRIDE_CUDA=13` as in the Check workflow. The test itself needs no GPU.
+
+```bash
+pixi run --locked cmake --preset release
+pixi run --locked cmake --build build/release --target sirius_extension_host
+host=build/release/test/cpp/sirius_extension_host
+corpus=test/cpp/integration/data/paimon_conformance
+export SIRIUS_PAIMON_TEST_EXTENSION="$(realpath "$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension")"
+export SIRIUS_METADATA_TEST_WAREHOUSE="$(realpath "$corpus/warehouse")"
+SIRIUS_DISABLE=1 pixi run --locked python3 "$corpus/run_e2e.py" \
+  --group signed-cpu --binary "$host" --sha256 "$(sha256sum "$host" | cut -d' ' -f1)" \
+  --provider-sha256 79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed \
+  --output build/paimon-signed-cpu
+```
+
+The existing Test workflow checks the reader recipe against the built DuckDB CLI
+and verifies this hidden case in the host's Catch2 XML on the default Linux x64
+builder. The Integration build also installs the signed provider in a fresh
+home and runs the CPU control on Linux x64 with the digest above. Its build
+artifact retains the discovery and execution XML and the launcher report.
+A missing or changed provider fails the job.
+
+Discovery is mandatory for every group. The fixed cases must carry exactly the selected group, hidden and
+isolation tags. The launcher checks case names and the execution filter.
+The signed control pins the writer manifest independently of the selected
+warehouse. Update that digest only after reviewing a regenerated corpus.
+The test loads by name with signature verification on,
+checks the physical scan and callback module, and verifies that the result
+collector uses the original plan. Swapping the observed read columns must fail
+even with unchanged names and rows. Snapshot 1 must yield three typed rows, including a duplicate and a NULL.
+After the binder rejects missing snapshot 999, the same connection must resolve
+the latest snapshot to 2 and return all four expected rows. This CPU
+control runs without the native SDK or a GPU. The launcher leaves the Sirius
+forced-CPU rejection, GPU pair, historical GPU case and direct decode
+`NOT RUN`. Requesting either GPU group against this host fails.
+
+### Stock SDK controls on Linux
+
+The [Integration workflow](../../../../../.github/workflows/integration.yml)
+uses the repository Pixi lock and runs alongside Test on relevant pull requests,
+weekly and on manual dispatch. The build job compiles the pinned stock SDK and
+`sirius_unittest` with `SIRIUS_ENABLE_PAIMON_SDK=ON`. The GPU job verifies the
+archive, revisions and fixtures, then lists and executes each selected group.
+Changes to the Paimon planner, scan source policy or its tests trigger this
+workflow. For the bound-scan veto, the GPU job requires the three policy cases
+and the hidden signed join test. With the session setting, seven policy
+cases must run. These tests check routing and delegation. They cannot
+establish direct GPU decode.
+Keep the build and test checkouts at the same commit.
+
+For a local SDK-enabled build in `build/release`, use the CMake options in
+[the build script](../../../../../test/scripts/paimon_sdk.sh). The CI build
+directory is `$PAIMON_CI_ROOT/sirius-build`. From the local build checkout,
+put the SDK libraries on the loader path, reserve one GPU and use a fresh
+report directory.
+
+```bash
+SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
+  build/release/test/cpp/sirius_unittest build/paimon-sdk-reports --stock-controls
+```
+
+For the routing cases, install the signed provider in a fresh home as above
+and use that same `HOME` when running the command. Add `--sql-policy bound`
+for the original veto or `--sql-policy session` when the session option is
+available. CI chooses from the source tree before inspecting test reports.
+
+The stock command checks copied append rows and a known PK filtering discrepancy against
+the committed answers, plus the shared Arrow driver suite. Neither control
+qualifies a SQL GPU route. Omit `--stock-controls` on a checkout with the
+native planner to require the planning tests as well. The CI script chooses
+this mode from the source tree, independently of binary discovery. For a
+relocated build, set `SIRIUS_TEST_PROJECT_ROOT` and
+`SIRIUS_TEST_PAIMON_SDK_LIB_DIR` to the absolute checkout and SDK library
+directories on the test machine.
+
+### Generate deletion-vector tables
+
+Use a JDK supporting Java source-file launch and a directory containing
+`paimon-bundle-1.3.1.jar`, Hadoop client API and runtime 3.3.6, commons-logging
+1.2 and SLF4J API and simple 1.7.36. With `JARS` pointing to that directory,
+create a fresh local warehouse outside the checkout.
+
+```bash
+corpus=test/cpp/integration/data/paimon_conformance
+out="$(mktemp -d)/tables"
+java -Xmx512m -XX:ActiveProcessorCount=2 -cp "$JARS/*" "$corpus/GenerateDeletionVectors.java" "$out"
+mkdir "$out/links"
+for name in history groups; do ln -s "../$name/tpch.db/dv" "$out/links/$name"; done
+export SIRIUS_TEST_DV_ROOT="$out/links"
+```
+
+The history table has 16 buckets. All four keys land in bucket zero. Snapshot
+4 masks all four original rows, updates three keys and deletes key 2. Snapshot
+6 reinserts key 2. The single-bucket groups table updates six of 12,000 rows
+at snapshot 4. The 16 KiB block setting gives 27 row groups in the first file,
+with groups 4, 9 and 26 starting at rows 1816, 4086 and 11804. Check these
+offsets and the 28-byte history index before using positional assertions.
+Keep one frozen copy for both readers. File UUIDs and timestamps change on
+regeneration. These fixtures cover deletion vectors only. Merge-on-read
+requires separate inputs and an independent primary-key oracle.
+
+### Direct SQL and forced-CPU pair
+
+The stock SDK job discovers both hidden groups and reports their execution
+as `NOT RUN`. Direct execution additionally requires the split descriptor API,
+the native scan and SQL connector, and an SDK build that observes row reads
+through `SIRIUS_PAIMON_TRACE` and writes the adjacent `.sdk` counters.
+Use the same SDK runner with the installed library directory on the loader
+path and a signed provider installed in the current home.
+
+```bash
+SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
+  build/release/test/cpp/sirius_unittest build/paimon-direct --descriptor --sql-policy session
+```
+
+This selects eleven descriptor planning tests in place of the ten stock
+planning tests and runs both hidden groups. The command fails on missing
+trace data. For a separate run with pinned installation receipts, follow
+the steps below.
+
+Use an SDK-enabled Linux `sirius_unittest` with the ordinary Paimon GPU path available,
+a matching Paimon extension and SDK modules, and one reserved GPU. Set the
+following variables to absolute, canonical paths before launching the pair:
+
+- `SIRIUS_PAIMON_TEST_EXTENSION`: the signed Community installation path above.
+- `SIRIUS_METADATA_TEST_WAREHOUSE`: the committed `warehouse` directory.
+- `SIRIUS_PAIMON_E2E_ARTIFACTS`: a fresh, writable evidence directory.
+- `SIRIUS_TEST_INTEGRATION_CONFIG`: the one-GPU integration YAML file. Set
+  `sirius.telemetry.enable_quent` to true and `enable_nvtx` to false. Set
+  `output_directory` to an existing canonical subdirectory of the evidence
+  directory.
+
+```bash
+SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
+  test/cpp/integration/data/paimon_conformance/run_e2e.py \
+  --binary "$SIRIUS_UNITTEST" --sha256 "$SIRIUS_UNITTEST_SHA256" \
+  --discover --require-runtime-identity \
+  --input-receipt "$SIRIUS_PAIMON_INPUT_RECEIPT" \
+  --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
+```
+
+The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
+and compare its typed rows to the independent append oracle. The same checker
+requires matched GPU execution for the positive and rejects an authenticated
+CPU delegation with no GPU work for the forced-CPU case. The CPU witness checks the signed
+callbacks, bound metadata and original DuckDB result collector. Both cases
+probe the same connection after the measured query.
+
+The launcher writes Catch2 XML, process status and child logs in a new attempt
+directory. For qualification, supply a JSON receipt from the frozen build and
+installation. Its `revisions` object contains the full `base`, `head`, `duckdb`,
+`sirius`, `paimon_provider` and `paimon_sdk` Git SHAs. Its `artifacts` object
+maps `duckdb_host`, `sirius`, `paimon_provider`, `paimon_sdk`, `config` and
+`fixture_manifest` to objects with an absolute canonical `path` and `sha256`.
+List other loaded SDK and format modules the same way. The runner rechecks the
+pinned bytes and corpus inventory. It records the receipt and hashes of the
+case logs and matches the retained telemetry to the exact bytes read by the
+checker. Retain the as-loaded module records and same-binary discovery XML
+alongside the attempt. Record the combined verdicts using
+[#2213](https://github.com/sirius-db/sirius/issues/2213).
+
+For a build with a recorded SDK revision, pass its `build-revisions.txt` with
+`--ci-build-revisions`. Include `revisions.checkout` in the receipt. On
+`pull_request`, `base` and `head` are the event's base and PR head, while
+`checkout` and the test build's `sirius` identify the tested merge checkout.
+For a push, `base` is the prior revision and `head` is the tested checkout.
+Manual dispatch uses the tested checkout for all three. The launcher checks
+the actual checkout and DuckDB gitlink, plus the job's built Sirius and SDK
+revisions before starting the tests.
+
+Runtime qualification also requires a `runtime_images` object in the input
+receipt with `host`, `backend`, `provider` and `sdk` roles referring to hashed
+artifacts. Use `duckdb_host` for the host, `paimon_provider` for the provider,
+and `sirius` or `sirius_backend` for a separate backend. A host-embedded backend
+uses `duckdb_host` and must reside in the launched test ELF. Use `paimon_sdk`
+for a shared SDK and use its backend's artifact key for an embedded SDK. A
+separate SDK module such as `sdk_avro` uses its own artifact key. Modules
+embedded with the SDK use its containing backend's key.
+
+For a shared SDK, pin `sdk_local`, `sdk_avro` and `sdk_parquet` in both
+`artifacts` and `runtime_images`. They refer to `libpaimon_local_file_system.so`,
+`libpaimon_avro_file_format.so` and `libpaimon_parquet_file_format.so`
+beside the SDK core. The launcher checks these files against executable
+mappings for the GPU and both history statements. The forced CPU statement
+requires the core without these plug-ins. The launcher runs this control first
+because a GPU scan can leave plug-ins loaded for the rest of the process.
+Standalone signed CPU remains a separate control.
+
+With `--require-runtime-identity`, the C++ observer writes Linux
+`runtime-maps.txt` and `runtime-identity.json` beside each `result.txt`.
+It records the PID, the digest of `/proc/self/exe`, the maps digest and the
+path, digest, device and inode of the images containing the DuckDB, Sirius,
+provider initializer and SDK entry points. The launcher checks plug-in
+mappings separately and records them under `native_sdk_modules`.
+The launcher independently records the direct child PID from its private
+launch channel and requires both statement and observer to match it. For a local run use
+`--require-runtime-identity`. Preserve the actual install and signature
+receipts separately, and join the observed images to those approved inputs.
+
+Repeat the command with `--group history` on the same frozen test binary.
+Use a fresh evidence directory and a matching config and input receipt.
+This selects `[paimon_e2e_history]` and retains its own discovery
+XML, execution XML, exit status and both statement receipts. The case runs ordinary SQL with fallback off
+and compares explicit snapshot 1 with the default latest snapshot, using the
+independent three-row and four-row expectations. The successful latest query
+must fail comparison against the historical expectation. Track this result
+separately from the two route cases. Empty and unknown snapshot checks are
+outside this historical test.
+
+### Memory accounting
+
+The admitted Paimon SDK pool caps requests that use the supplied allocator.
+The cap covers the SDK pool's charged backing. Track allocations outside that
+allocator separately, including planning objects and metadata, snapshot and
+manifest decoding, allocator-independent Avro and Parquet work buffers, and
+Arrow export objects or buffers whose allocator differs from the supplied pool.
+Track Sirius's copied Arrow batches and GPU allocations in their owning engine
+budgets. The exact outside-pool coverage, limits and maximum qualified input
+sizes depend on the SDK, enabled formats and build. Record them with the
+qualified versions and resource evidence. For cancellation and errors, check
+that the measured work retires and resources return to the initialized baseline.
+
+### CPU reader
 
 Build Sirius and its wrapper first with `pixi run make`. From a Git checkout,
 check that both committed Sirius DuckDB pins and the actual CLI match the recipe:

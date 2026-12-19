@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+"""Run the SDK-on Catch2 groups and require discovery and execution evidence."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+CORPUS = Path(__file__).resolve().parents[1] / "cpp/integration/data/paimon_conformance"
+sys.path.insert(0, str(CORPUS))
+from catch_reports import read_discovery, verify_execution  # noqa: E402
+from run_e2e import CASES, HISTORY_CASES  # noqa: E402
+
+
+PLAN_CASES = {
+    "Paimon checks empty bindings and rejects unsupported inputs before admission",
+    "Paimon protects progress and shares spare capacity across two scans",
+    "Paimon retires the filesystem before modules on every planning exit",
+    "Paimon plans bound and historical append snapshots without authorizing direct reads",
+    "Paimon preserves an empty binding and never replaces an expired snapshot",
+    "Paimon rejects incompatible bindings and field maps before reading data",
+    "Paimon plans Java uncompressed Avro manifests and enforces the block limit",
+    "Paimon enforces cumulative manifest limits before decoding admitted bytes",
+    "Paimon retains the reservation through the last consumer and releases on stop",
+    "Paimon preserves corrupt input failures through later refusals and reopens",
+}
+
+POLICY_CASES = {
+    "A failed physical inventory cannot erase a bound Paimon veto",
+    "The replan veto only matches explicit Paimon table functions",
+    "A Paimon name can only veto acceleration and cannot override sibling policies",
+}
+
+SESSION_CASE = "Paimon GPU planning is a session request"
+SESSION_REQUIRED = {
+    SESSION_CASE,
+    "A Paimon planning decline returns the snapshot bound before publication",
+    "Paimon authentication reports an unavailable or untrusted provider",
+    "Only safe opaque Paimon predicates can use the original CPU plan",
+}
+SIGNED_SQL = "[paimon_signed_sql]"
+SIGNED_CASES = {"Bound Paimon joins keep their original rows or fail before execution"}
+
+ORACLE_CASES = {
+    "Paimon SDK copies append rows at the bound snapshot before closing the reader",
+    "Paimon SDK optimized PK planning omits a live row at the same snapshot",
+}
+
+
+ARROW_STOP_CASES = {
+    "Qualified Arrow preserves independent cancellation before and during next",
+    "Arrow in-flight reads preserve coordinator stop intent",
+}
+
+# Extra tests with these tags must also execute. The common Arrow suite is
+# independent of the optional SDK and guards its effect on the linked binary.
+GROUPS = {
+    "plan": ("[paimon_append_plan]", len(PLAN_CASES), PLAN_CASES),
+    "oracle": ("[paimon_sdk_oracle]", len(ORACLE_CASES), ORACLE_CASES),
+    "arrow": ("[arrow_driver]", 44, ARROW_STOP_CASES),
+}
+
+
+def run_direct(binary, reports):
+    """Use the same installed binary and provider as the signed SQL controls."""
+    with binary.open("rb") as stream:
+        sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    for group in ("pair", "history"):
+        root = reports.resolve() / group
+        telemetry = root / "telemetry"
+        telemetry.mkdir(parents=True)
+        config = root / "integration.yaml"
+        config.write_text(
+            (CORPUS.parents[1] / "integration.yaml").read_text()
+            + "\n  telemetry:\n    enable_quent: true\n    enable_nvtx: false\n"
+            + f"    output_directory: {json.dumps(str(telemetry))}\n"
+        )
+        env = dict(
+            os.environ,
+            SIRIUS_PAIMON_E2E_ARTIFACTS=str(root),
+            SIRIUS_METADATA_TEST_WAREHOUSE=str(CORPUS / "warehouse"),
+            SIRIUS_TEST_INTEGRATION_CONFIG=str(config),
+            SIRIUS_TEST_LOG_DIR=str(root),
+            SIRIUS_TEST_SINGLE_GPU="1",
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(CORPUS / "run_e2e.py"),
+                "--group",
+                group,
+                "--binary",
+                str(binary),
+                "--sha256",
+                sha,
+                "--output",
+                str(root),
+            ],
+            env=env,
+            check=True,
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("reports", type=Path)
+    parser.add_argument(
+        "--stock-controls",
+        action="store_true",
+        help="Test only the stock SDK and shared Arrow when native planning is absent",
+    )
+    parser.add_argument(
+        "--descriptor", action="store_true", help="Require the split descriptor build"
+    )
+    parser.add_argument("--sql-policy", choices=("bound", "session"))
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    groups = GROUPS.copy()
+    if args.descriptor:
+        if args.stock_controls:
+            parser.error("descriptor support requires native planning")
+        plan = PLAN_CASES - {
+            "Paimon plans bound and historical append snapshots without authorizing direct reads"
+        }
+        plan.update(
+            {
+                "Paimon authorizes only descriptor-backed bound and historical append snapshots",
+                "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
+            }
+        )
+        groups["plan"] = ("[paimon_append_plan]", len(plan), plan)
+    if args.sql_policy:
+        policy = POLICY_CASES.copy()
+        if args.sql_policy == "session":
+            policy.update(SESSION_REQUIRED)
+        groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
+        groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
+    for group, (selector, minimum, required) in groups.items():
+        if group == "plan" and args.stock_controls:
+            print("plan: NOT RUN (stock controls only)", flush=True)
+            continue
+        output = args.reports.resolve() / group
+        output.mkdir(parents=True)
+        env = {**os.environ, "SIRIUS_TEST_LOG_DIR": str(output)}
+        command = [
+            str(binary),
+            selector,
+            "--reporter",
+            "xml",
+            "--rng-seed",
+            "3621848082",
+        ]
+        discovery = output / "discover.xml"
+        execution = output / "run.xml"
+        subprocess.run(
+            [*command, "--list-tests", "--out", str(discovery)], env=env, check=True
+        )
+        locations = read_discovery(discovery, selector, minimum, required)
+        subprocess.run(
+            [*command, "--success", "--out", str(execution)], env=env, check=True
+        )
+        count = verify_execution(execution, selector, locations)
+        print(f"{group}: {count} cases passed", flush=True)
+    if args.descriptor and args.sql_policy == "session":
+        run_direct(binary, args.reports)
+        direct = "Direct pair and history passed"
+    else:
+        for key, selector, required in (
+            ("pair", "[paimon_e2e]", CASES),
+            ("history", "[paimon_e2e_history]", HISTORY_CASES),
+        ):
+            output = args.reports.resolve() / key
+            output.mkdir()
+            listing = output / "discover.xml"
+            subprocess.run(
+                [
+                    str(binary),
+                    selector,
+                    "--list-tests",
+                    "--reporter",
+                    "xml",
+                    "--out",
+                    str(listing),
+                ],
+                env={**os.environ, "SIRIUS_TEST_LOG_DIR": str(output)},
+                check=True,
+            )
+            if (
+                read_discovery(listing, selector, len(required), required).keys()
+                != required
+            ):
+                raise ValueError(f"Unexpected hidden cases for {selector}")
+        direct = (
+            "Direct pair and history NOT RUN (requires descriptors and SQL routing)"
+        )
+    print(direct, flush=True)
+    message = (
+        "Stock SDK and Arrow passed. Native planning NOT RUN."
+        if args.stock_controls
+        else "Selected SDK groups passed"
+    )
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write(f"- {message}\n- {direct}\n")
+
+
+if __name__ == "__main__":
+    main()

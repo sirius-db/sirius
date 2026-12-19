@@ -1,0 +1,274 @@
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+"""Protocol fixtures only. The CLI tests also exercise the post-exit SDK gate."""
+
+import json
+import os
+from pathlib import Path
+import unittest
+
+from direct_decode import FILES, check_run
+
+
+def encode(events):
+    return b"".join(json.dumps(e).encode() + b"\n" for e in events)
+
+
+def sample(table, pid, snapshot=2, latest=False):
+    scan = dict(pid=pid, scan_id=1, snapshot_id=snapshot)
+    group = dict(
+        **scan, split_index=0, first_file=0, files=snapshot, contract=1, unit=0
+    )
+    selector = "" if latest else f", snapshot_from_id={snapshot}"
+    return [
+        dict(
+            **scan,
+            event="bind",
+            query_id=1,
+            table=str(table),
+            branch="main",
+            schema_id=0,
+            field_ids=[0, 1],
+        ),
+        *(
+            dict(
+                **group,
+                event="decode",
+                file_index=i,
+                rows=rows,
+                path=str(table / "bucket-0" / file),
+                field_ids=[0, 1],
+                row_groups=[0],
+                device=0,
+                stream_joined=True,
+                backend="cudf",
+            )
+            for i, (file, rows) in enumerate(FILES[:snapshot])
+        ),
+        dict(
+            **group,
+            event="consume",
+            query_id=1,
+            operator="GPU_SCAN",
+            input="scheduled_group",
+            rows=2 + snapshot,
+            batch_id=0,
+        ),
+        dict(
+            pid=pid,
+            event="complete",
+            query_id=1,
+            execution_id=2,
+            gpu=True,
+            rows=2 + snapshot,
+            sql=f"SELECT id, amount FROM paimon_scan('{table}'{selector})",
+            raw_batches=1,
+            fallbacks=0,
+            cpu_scans=0,
+            arrow_imports=0,
+            non_raw_batches=0,
+        ),
+    ]
+
+
+def fixture(root, pid, history=False, mutate=lambda events: None):
+    trace = b""
+    sdk = [
+        dict(event="ready", pid=pid),
+        dict(event="end", pid=pid, attempts=0, batches=0, rows=0),
+    ]
+    receipts = {}
+    names = ("history", "history-latest-control") if history else ("gpu", "forced-cpu")
+    for name in names:
+        gpu = name != "forced-cpu"
+        start = len(trace)
+        if gpu:
+            events = sample(
+                root / "reference.db/append_basic",
+                pid,
+                1 if name == "history" else 2,
+                name == "history-latest-control",
+            )
+            if name == "history-latest-control":
+                for record in events:
+                    if "query_id" in record:
+                        record["query_id"] = 2
+            mutate(events)
+            trace += encode(events)
+        receipts[name] = (
+            f"trace_range={start},{len(trace)}\n"
+            f"query_ordinal=6 gpu_execution={int(gpu)} fallback=false window_tasks_started_before=0 gpu_task_starts={int(gpu)}\n"
+            "observed_row=1,10.00\nobserved_row=1,10.00\nobserved_row=2,NULL\n"
+            + ("observed_row=3,5.00\n" if name != "history" else "")
+            + f"recovery=42 type=BIGINT\nprocess_id={pid}\n"
+            + (
+                "collector_input=0\ngpu_device=0 execution_id=2\n"
+                if gpu
+                else "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection\n"
+            )
+        )
+    return trace, encode(sdk), receipts
+
+
+def write_fixture(history):
+    trace, sdk, receipts = fixture(
+        Path(os.environ["SIRIUS_METADATA_TEST_WAREHOUSE"]), os.getpid(), history
+    )
+    path = Path(os.environ["SIRIUS_PAIMON_TRACE"])
+    path.write_bytes(trace)
+    path.with_suffix(".sdk").write_bytes(sdk)
+    for name, receipt in receipts.items():
+        directory = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"]) / name
+        directory.mkdir(exist_ok=True)
+        (directory / "result.txt").write_text(receipt)
+
+
+class DecodeTests(unittest.TestCase):
+    def test_wrong_or_incomplete_route(self):
+        root = Path("/warehouse")
+        for index, key, value in [
+            (0, "schema_id", False),
+            (0, "snapshot_id", 1),
+            (0, "table", "elsewhere"),
+            (0, "field_ids", [1]),
+            (0, "optimized_field_ids", [1, 0]),
+            (1, "has_dv", True),
+            (1, "deleted_rows", 3),
+            (1, "backend", "arrow"),
+            (1, "row_groups", []),
+            (1, "file_index", 1),
+            (1, "stream_joined", 1),
+            (1, "device", 3),
+            (1, "rows", 3.0),
+            (1, "path", "other"),
+            (1, "pid", 2),
+            (2, "contract", 9),
+            (2, "field_ids", [False, 1]),
+            (2, "rows", 0),
+            (2, "scan_id", 2),
+            (3, "query_id", 9),
+            (3, "batch_id", 2**64 - 1),
+            (3, "rows", 3),
+            (3, "operator", "CPU_SCAN"),
+            (3, "unit", 1),
+            (4, "execution_id", 3),
+            (4, "gpu", False),
+            (4, "sql", "SELECT 1"),
+            (4, "rows", 3),
+            (4, "raw_batches", 0),
+            (4, "cpu_scans", 1),
+            (4, "fallbacks", 1),
+            (4, "arrow_imports", 1),
+            (4, "non_raw_batches", 1),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_run(
+                    *fixture(
+                        root,
+                        1,
+                        mutate=lambda es, i=index, k=key, v=value: es[i].update({k: v}),
+                    ),
+                    root,
+                    1,
+                )
+        for mutate in (
+            lambda es: es.pop(1),
+            lambda es: es.insert(2, es[1]),
+            lambda es: es.clear(),
+        ):
+            with self.assertRaises(ValueError):
+                check_run(*fixture(root, 1, mutate=mutate), root, 1)
+
+    def test_source_identity_and_unit_continuity(self):
+        root = Path("/warehouse")
+
+        def pack(events):
+            for index, event in enumerate(events[1:3]):
+                event.update(source_split_index=index, source_file_index=0)
+
+        def cross(events):
+            pack(events)
+            events[1].update(source_split_index=42, source_file_index=19)
+
+        def skip(events):
+            for event in events[1:4]:
+                event["unit"] = 1
+
+        check_run(*fixture(root, 1, mutate=pack), root, 1)
+        for mutate in (cross, skip):
+            with self.assertRaises(ValueError):
+                check_run(*fixture(root, 1, mutate=mutate), root, 1)
+
+    def test_one_output_per_scan_task(self):
+        root = Path("/warehouse")
+
+        def two_groups(events):
+            bind, first, second, consume, end = events
+            first.update(files=1)
+            second.update(files=1, first_file=1, unit=1)
+            consume.update(files=1, rows=3)
+            events.insert(
+                3, {**consume, "unit": 1, "first_file": 1, "rows": 1, "batch_id": 1}
+            )
+            end["raw_batches"] = 2
+
+        trace, sdk, receipts = fixture(root, 1, mutate=two_groups)
+        receipts["gpu"] += "collector_input=1\n"
+        with self.assertRaisesRegex(ValueError, "one collected batch"):
+            check_run(trace, sdk, receipts, root, 1)
+        receipts["gpu"] = receipts["gpu"].replace(
+            "gpu_task_starts=1", "gpu_task_starts=2"
+        )
+        check_run(trace, sdk, receipts, root, 1)
+
+    def test_process_and_receipt_integrity(self):
+        root = Path("/warehouse")
+        trace, sdk, receipts = fixture(root, 1)
+        for replacement in (
+            "",
+            "collector_input=1",
+            "collector_input=0\ncollector_input=0",
+        ):
+            with self.assertRaises(ValueError):
+                check_run(
+                    trace,
+                    sdk,
+                    {
+                        **receipts,
+                        "gpu": receipts["gpu"].replace(
+                            "collector_input=0", replacement
+                        ),
+                    },
+                    root,
+                    1,
+                )
+        with self.assertRaises(ValueError):
+            check_run(trace, sdk, {"gpu": receipts["gpu"]}, root, 1)
+        for bad in [
+            sdk[:-1],
+            sdk + sdk,
+            sdk.replace(b'"pid": 1', b'"pid": true'),
+            sdk.replace(b'"rows": 0', b'"rows": 1, "rows": 0'),
+            *(
+                sdk.replace(key + b'": 0', key + b'": 1')
+                for key in (b"rows", b"attempts", b"batches")
+            ),
+        ]:
+            with self.assertRaises(ValueError):
+                check_run(trace, bad, receipts, root, 1)
+        for before, after in [
+            ("10.00", "10.0"),
+            ("recovery=42", "recovery=0"),
+            ("cpu_route_rejection", "error"),
+            ("starts=0", "starts=1"),
+        ]:
+            with self.assertRaises(ValueError):
+                check_run(
+                    trace,
+                    sdk,
+                    {
+                        **receipts,
+                        "forced-cpu": receipts["forced-cpu"].replace(before, after),
+                    },
+                    root,
+                    1,
+                )

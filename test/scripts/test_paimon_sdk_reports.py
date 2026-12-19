@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from run_paimon_sdk_tests import (
+    GROUPS,
+    CASES,
+    HISTORY_CASES,
+    POLICY_CASES,
+    SESSION_REQUIRED,
+    SIGNED_CASES,
+    SIGNED_SQL,
+    read_discovery,
+    verify_execution,
+)
+
+
+SOURCE = "<SourceInfo><File>plan.cpp</File><Line>10</Line></SourceInfo>"
+EXPRESSION = (
+    '<Expression success="true" filename="plan.cpp" line="12" type="REQUIRE">'
+    "<Original>rows == 3</Original><Expanded>3 == 3</Expanded></Expression>"
+)
+DISCOVERY = f"<MatchingTests><TestCase><Name>planner</Name><ClassName/><Tags>[planner]</Tags>{SOURCE}</TestCase></MatchingTests>"
+ASSERTIONS = (
+    '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
+)
+EXECUTION = f"""<Catch2TestRun filters="[planner]" xml-format-version="3">
+<TestCase name="planner" tags="[planner]" filename="plan.cpp" line="10">{EXPRESSION}<OverallResult success="true" skips="0"/></TestCase>
+{ASSERTIONS}
+<OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
+</Catch2TestRun>"""
+
+
+class PaimonSdkReportsTest(unittest.TestCase):
+    def verify(
+        self, discovery=DISCOVERY, execution=EXECUTION, minimum=1, required=frozenset()
+    ):
+        return verify_execution(
+            StringIO(execution),
+            "[planner]",
+            read_discovery(StringIO(discovery), "[planner]", minimum, required),
+        )
+
+    def test_matching_pass(self):
+        self.assertEqual(1, self.verify(required={"planner"}))
+
+    def test_bad_group_tokens(self):
+        for tags in (
+            "[planner]junk",
+            "[planner][planner]",
+            "[.][planner]",
+            "[planner][PLANNER]",
+            "[planner][ ]",
+            "[planner][!benchmark]",
+        ):
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                self.verify(discovery=DISCOVERY.replace("[planner]", tags))
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                self.verify(
+                    execution=EXECUTION.replace('tags="[planner]"', f'tags="{tags}"')
+                )
+
+    def test_required_case_cannot_be_replaced(self):
+        with self.assertRaisesRegex(ValueError, "required Catch2 cases"):
+            self.verify(required={"other reader"})
+
+    def test_empty_or_short_discovery(self):
+        with self.assertRaises(ValueError):
+            self.verify(discovery="<MatchingTests/>")
+        with self.assertRaises(ValueError):
+            self.verify(minimum=2)
+
+    def test_different_or_duplicate_cases(self):
+        with self.assertRaises(ValueError):
+            self.verify(execution=EXECUTION.replace("planner", "other reader"))
+        with self.assertRaisesRegex(ValueError, "duplicate Catch2 case names"):
+            self.verify(
+                discovery=DISCOVERY.replace(
+                    "</MatchingTests>", DISCOVERY.removeprefix("<MatchingTests>")
+                )
+            )
+
+    def test_case_location_must_match_discovery(self):
+        for bad in (
+            EXECUTION.replace('filename="plan.cpp"', "", 1),
+            EXECUTION.replace('filename="plan.cpp"', 'filename="other.cpp"', 1),
+            EXECUTION.replace('line="10"', ""),
+            EXECUTION.replace('line="10"', 'line="12"'),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(execution=bad)
+        with self.assertRaises(ValueError):
+            self.verify(discovery=DISCOVERY.replace("<ClassName/>", ""))
+
+    def test_failure_or_skip_with_successful_totals(self):
+        for bad_outcome in ('success="false" skips="0"', 'success="true" skips="1"'):
+            with self.subTest(bad_outcome=bad_outcome):
+                with self.assertRaises(ValueError):
+                    self.verify(
+                        execution=EXECUTION.replace(
+                            'success="true" skips="0"', bad_outcome
+                        )
+                    )
+
+    def test_conflicting_xml(self):
+        for bad in (
+            EXECUTION.replace('success="true"', 'success="false"', 1),
+            EXECUTION.replace("</TestCase>", '<TestCase name="foreign"/></TestCase>'),
+            EXECUTION.replace("</TestCase>", "<Section/></TestCase>"),
+            EXECUTION.replace('filters="[planner]"', 'filters="[other]"'),
+            EXECUTION.replace('successes="1"', 'successes="2"', 1),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(execution=bad)
+        for bad in (
+            DISCOVERY.replace("</Name>", "</Name><Name>incorrect</Name>"),
+            DISCOVERY.replace(
+                "</Tags>", "</Tags><ClassName>A</ClassName><ClassName>B</ClassName>"
+            ),
+            DISCOVERY.replace("</Tags>", "</Tags><Tags>[other]</Tags>"),
+            DISCOVERY.replace("</TestCase>", "<TestCase/></TestCase>"),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(discovery=bad)
+
+    def test_summary_text_cannot_hide_failure(self):
+        for tag in ("OverallResults", "OverallResultsCases"):
+            summary = ASSERTIONS.replace("OverallResults", tag)
+            bad = summary[:-2] + f">Fatal Error</{tag}>"
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.verify(execution=EXECUTION.replace(summary, bad))
+
+    def test_missing_assertion_evidence(self):
+        for invalid in (
+            '<Expression success="true"/>',
+            EXPRESSION.replace('filename="plan.cpp"', ""),
+            EXPRESSION.replace('line="12"', 'line="0"'),
+            EXPRESSION.replace('type="REQUIRE"', ""),
+            EXPRESSION.replace("<Original>rows == 3</Original>", ""),
+            EXPRESSION.replace("3 == 3", "  "),
+            EXPRESSION.replace("</Expanded>", "</Expanded><Expanded>3</Expanded>"),
+            EXPRESSION + "Fatal Error",
+        ):
+            with self.subTest(xml=invalid), self.assertRaises(ValueError):
+                self.verify(execution=EXECUTION.replace(EXPRESSION, invalid))
+        for invalid in (
+            "",
+            SOURCE * 2,
+            SOURCE.replace("</Line>", "</Line><Line>20</Line>"),
+        ):
+            with self.subTest(xml=invalid), self.assertRaises(ValueError):
+                self.verify(discovery=DISCOVERY.replace(SOURCE, invalid))
+
+    def test_nested_evidence(self):
+        section = '<Section name="input"><OverallResults successes="0" failures="0" expectedFailures="0" skipped="false"/></Section>'
+        valid = EXECUTION.replace("<Expression", section + "<Expression")
+        self.assertEqual(1, self.verify(execution=valid))
+        for bad in (
+            valid.replace('successes="0"', 'successes="77"'),
+            valid.replace(
+                "</Section>", '<OverallResult success="false" skips="4"/></Section>'
+            ),
+            valid.replace(
+                ASSERTIONS, ASSERTIONS[:-2] + "><TestCase/></OverallResults>"
+            ),
+            valid.replace("<Expression", "<StdErr><Expression").replace(
+                "<OverallResult success=", "</StdErr><OverallResult success="
+            ),
+        ):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(execution=bad)
+        for bad in ("<SourceInfo><TestCase/></SourceInfo>", "<Tags><TestCase/></Tags>"):
+            with self.subTest(xml=bad), self.assertRaises(ValueError):
+                self.verify(
+                    discovery=DISCOVERY.replace("</TestCase>", bad + "</TestCase>")
+                )
+
+    def test_missing_totals_and_truncated_output(self):
+        with self.assertRaises(ValueError):
+            self.verify(
+                execution=EXECUTION.replace("OverallResultsCases", "OverallResults")
+            )
+        with self.assertRaises(ET.ParseError):
+            self.verify(execution=EXECUTION.removesuffix("</Catch2TestRun>"))
+
+    def test_incomplete_or_failed_assertion_summary(self):
+        for bad_summary in (
+            "",
+            ASSERTIONS + ASSERTIONS,
+            ASSERTIONS.replace('successes="1"', 'successes="0"'),
+            ASSERTIONS.replace('successes="1"', 'successes="missing"'),
+            ASSERTIONS.replace('failures="0"', 'failures="1"'),
+            ASSERTIONS.replace('expectedFailures="0"', 'expectedFailures="1"'),
+            ASSERTIONS.replace('skips="0"', 'skips="1"'),
+        ):
+            with self.subTest(summary=bad_summary):
+                with self.assertRaises(ValueError):
+                    self.verify(execution=EXECUTION.replace(ASSERTIONS, bad_summary))
+
+
+class DriverTests(unittest.TestCase):
+    def run_driver(self, mode):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "catch"
+            binary.write_text(
+                f"#!{sys.executable}\n"
+                + r"""
+import json, os, sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+tag = sys.argv[1]
+names = json.loads(os.environ["CASE_NAMES"])[tag]
+mode = os.environ["MODE"]
+listing = "--list-tests" in sys.argv
+if mode.startswith("tag-") and tag != "[arrow_driver]":
+    mode = "ok"
+if tag == "[arrow_driver]" and not mode.startswith(("arrow-", "tag-")):
+    mode = "ok"
+if tag == "[paimon_sql_policy]" and mode == "policy-omit":
+    names[0] = "unrelated policy"
+if mode == "session-omit" and tag == "[paimon_sql_policy]":
+    names = names[:-1]
+if mode == "signed-empty" and tag == "[paimon_signed_sql]":
+    names = []
+if mode == "empty":
+    names = []
+if mode == "replace-java" and tag == "[paimon_append_plan]":
+    java = "Paimon plans Java uncompressed Avro manifests and enforces the block limit"
+    names = [name for name in names if name != java] + ["unrelated replacement"]
+if mode == "omit":
+    names = names[1:] + ["unrelated replacement"]
+if mode.startswith("arrow-replace-") and tag == "[arrow_driver]":
+    names[int(mode[-1])] = "unrelated replacement"
+if mode == "arrow-short" and tag == "[arrow_driver]":
+    names = names[:-1]
+if mode == "missing" and not listing:
+    names = names[1:]
+doc = ET.Element("MatchingTests" if listing else "Catch2TestRun")
+if not listing:
+    assert "--success" in sys.argv
+    doc.set("xml-format-version", "3")
+    doc.set("filters", tag if mode != "wrong-filter" else "[other]")
+tags = "[other]" + tag + "[more]"
+if tag == "[paimon_signed_sql]" and mode != "signed-visible":
+    tags = "[.]" + tag
+if tag in ("[paimon_e2e]", "[paimon_e2e_history]"):
+    assert listing
+    tags = "[.][isolated_context]" + tag
+    if mode == "hidden-empty":
+        names = []
+if mode == "tag-wrong":
+    tags = "[unrelated]"
+if mode == "tag-missing":
+    tags = ""
+if mode == "tag-run" and not listing:
+    tags = "[unrelated]"
+if mode == "tag-list" and listing:
+    tags = "[unrelated]"
+if mode == "arrow-swapped" and tag == "[arrow_driver]" and not listing:
+    names[0], names[1] = names[1], names[0]
+for line, name in enumerate(names, start=10):
+    if listing:
+        node = ET.SubElement(doc, "TestCase")
+        ET.SubElement(node, "Name").text = name
+        ET.SubElement(node, "ClassName")
+        ET.SubElement(node, "Tags").text = tags
+        source = ET.SubElement(node, "SourceInfo")
+        ET.SubElement(source, "File").text = "plan.cpp"
+        ET.SubElement(source, "Line").text = str(line)
+    else:
+        node = ET.SubElement(doc, "TestCase", name=name, tags=tags, filename="plan.cpp", line=str(line))
+        if mode != "vacant" or name != names[0]:
+            expr = ET.SubElement(node, "Expression", success="true", filename="plan.cpp", line="12", type="REQUIRE")
+            if mode != "hollow":
+                ET.SubElement(expr, "Original").text = "rows == 3"
+                ET.SubElement(expr, "Expanded").text = "3 == 3"
+        if mode == "contradiction":
+            ET.SubElement(node, "Failure")
+        ET.SubElement(node, "OverallResult", success="true", skips=str(int(mode=="skip")))
+if not listing:
+    totals = dict(successes=str(len(names)), failures="0", expectedFailures="0", skips="0")
+    ET.SubElement(doc, "OverallResults", totals)
+    ET.SubElement(doc, "OverallResultsCases", totals)
+ET.ElementTree(doc).write(sys.argv[sys.argv.index("--out")+1])
+if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (mode=="arrow-exit" and tag=="[arrow_driver]" and not listing):
+    sys.exit(42)
+"""
+            )
+            binary.chmod(0o700)
+            reports = root / "reports"
+            names = {
+                tag: sorted(required)
+                + [f"extra {i}" for i in range(minimum - len(required))]
+                for tag, minimum, required in GROUPS.values()
+            }
+            names["[paimon_sql_policy]"] = sorted(POLICY_CASES)
+            policy = "bound" if mode == "bound" else "session"
+            if policy == "session":
+                names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
+            names["[paimon_e2e]"] = sorted(CASES)
+            names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
+            names[SIGNED_SQL] = sorted(SIGNED_CASES)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("run_paimon_sdk_tests.py")),
+                    str(binary),
+                    str(reports),
+                    "--sql-policy",
+                    policy,
+                ],
+                env={
+                    **os.environ,
+                    "MODE": mode,
+                    "CASE_NAMES": json.dumps(names),
+                    "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertTrue((reports / "plan/discover.xml").exists(), result.stderr)
+            if mode in ("empty", "omit", "replace-java", "discovery-exit"):
+                self.assertFalse((reports / "plan/run.xml").exists())
+            if mode in (
+                "policy-omit",
+                "session-omit",
+                "signed-empty",
+                "signed-visible",
+            ):
+                self.assertNotEqual(result.returncode, 0)
+                group = "signed-sql" if mode.startswith("signed-") else "policy"
+                self.assertTrue((reports / group / "discover.xml").exists())
+                self.assertFalse((reports / group / "run.xml").exists())
+                self.assertFalse((root / "summary").exists())
+            elif mode == "hidden-empty":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((reports / "pair/discover.xml").exists())
+                self.assertFalse((root / "summary").exists())
+            elif mode in ("ok", "bound"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                count = 3 if policy == "bound" else 7
+                self.assertIn(f"policy: {count} cases passed", result.stdout)
+                self.assertIn("signed-sql: 1 cases passed", result.stdout)
+                for group, (_, minimum, _) in GROUPS.items():
+                    self.assertIn(f"{group}: {minimum} cases passed", result.stdout)
+            else:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                if mode == "arrow-swapped":
+                    self.assertIn("case location differs from discovery", result.stderr)
+                if mode.startswith("arrow-replace-"):
+                    self.assertIn(
+                        "required Catch2 cases were not discovered", result.stderr
+                    )
+                self.assertFalse((root / "summary").exists())
+                self.assertNotIn("arrow: 44 cases passed", result.stdout)
+
+    def test_entry(self):
+        for mode in (
+            "ok",
+            "hidden-empty",
+            "empty",
+            "vacant",
+            "hollow",
+            "arrow-swapped",
+            "wrong-filter",
+            "contradiction",
+            "omit",
+            "replace-java",
+            "missing",
+            "skip",
+            "exit",
+            "discovery-exit",
+            "arrow-exit",
+            "policy-omit",
+            "bound",
+            "session-omit",
+            "signed-empty",
+            "signed-visible",
+            "arrow-short",
+            "arrow-replace-0",
+            "arrow-replace-1",
+            "tag-wrong",
+            "tag-missing",
+            "tag-run",
+            "tag-list",
+        ):
+            with self.subTest(mode=mode):
+                self.run_driver(mode)
