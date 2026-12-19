@@ -46,6 +46,8 @@ using sirius::planner::column_bytes_per_row;
 using sirius::planner::estimate_bytes_per_row;
 using sirius::planner::footer_string_width;
 using sirius::planner::gpu_count_for_bytes;
+using sirius::planner::kept_side_fits;
+using sirius::planner::rows_in_value_range;
 using sirius::planner::scan_bytes_per_row;
 using sirius::planner::scan_estimate;
 using sirius::planner::stream_admission_row_count;
@@ -860,4 +862,46 @@ TEST_CASE("Parquet admission sums a string column's size over every file of a sc
   constexpr auto k_max = std::numeric_limits<std::uint64_t>::max();
   CHECK(combined_string_size({string_size{k_max, 1}, string_size{1, 1}}) == string_size{});
   CHECK(combined_string_size({string_size{1, k_max}, string_size{1, 1}}) == string_size{});
+}
+
+TEST_CASE("kept_side_fits compares one process's share of the kept side with its budget",
+          "[admission_estimator]")
+{
+  constexpr uint64_t gib = uint64_t{1} << 30;
+  // One process keeps the whole kept side.
+  CHECK(kept_side_fits(63 * gib, 1, 64 * gib));
+  CHECK_FALSE(kept_side_fits(64 * gib, 1, 64 * gib));
+  CHECK(kept_side_fits(63 * gib, 0, 64 * gib));
+  // Four workers each keep a quarter of a hash-exchanged kept side.
+  CHECK_FALSE(kept_side_fits(120 * gib, 1, 64 * gib));
+  CHECK(kept_side_fits(120 * gib, 4, 64 * gib));
+  CHECK_FALSE(kept_side_fits(256 * gib, 4, 64 * gib));
+  // A budget of 0 turns the kept-side build off.
+  CHECK_FALSE(kept_side_fits(0, 4, 0));
+}
+
+TEST_CASE("rows_in_value_range keeps the range's share of an evenly spread column",
+          "[admission_estimator]")
+{
+  // 92 days of a column that holds 2406: TPC-H Q4's quarter of o_orderdate.
+  CHECK(rows_in_value_range(150'000'000'000, 8035, 10440, 8582, 8673) == 5'735'660'848);
+  // The whole column, and a range wider than it.
+  CHECK(rows_in_value_range(1000, 1, 100, 1, 100) == 1000);
+  CHECK(rows_in_value_range(1000, 1, 100, -50, 500) == 1000);
+  // One bound: the column's other end closes the range.
+  CHECK(rows_in_value_range(1000, 1, 100, 91, 100) == 100);
+  // One value, and a share that is not whole rounds up.
+  CHECK(rows_in_value_range(1000, 1, 100, 7, 7) == 10);
+  CHECK(rows_in_value_range(10, 1, 3, 2, 2) == 4);
+  // A range outside the column, or an empty one, keeps nothing.
+  CHECK(rows_in_value_range(1000, 1, 100, 101, 200) == 0);
+  CHECK(rows_in_value_range(1000, 1, 100, 60, 40) == 0);
+  // Bounds past 2^53 stay exact: one of eight values keeps an eighth of the rows.
+  constexpr int64_t base = int64_t{1} << 53;
+  CHECK(rows_in_value_range(8000, base, base + 7, base, base) == 1000);
+  // A count near 2^64 stays exact and within uint64_t, where a double rounds it up to 2^64.
+  constexpr uint64_t all = std::numeric_limits<uint64_t>::max();
+  constexpr __int128 top = __int128{1} << 63;
+  CHECK(rows_in_value_range(all, 0, top, 1, top) == all - 1);
+  CHECK(rows_in_value_range(all, 0, all, 0, all) == all);
 }

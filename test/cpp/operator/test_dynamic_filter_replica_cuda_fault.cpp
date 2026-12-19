@@ -112,13 +112,13 @@ class observed_replica_resource {
   }
 
  private:
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> upstream_;
+  ::cuda::mr::any_device_resource upstream_;
   std::shared_ptr<replica_allocation_observer> fault_;
 };
 
 class observed_pinned_resource {
  public:
-  explicit observed_pinned_resource(rmm::host_device_async_resource_ref upstream)
+  explicit observed_pinned_resource(::cuda::mr::host_device_resource_ref upstream)
     : upstream_{upstream}
   {
   }
@@ -157,7 +157,7 @@ class observed_pinned_resource {
   bool operator==(observed_pinned_resource const& other) const noexcept { return this == &other; }
 
  private:
-  rmm::host_device_async_resource_ref upstream_;
+  ::cuda::mr::host_device_resource_ref upstream_;
 };
 
 }  // namespace
@@ -179,8 +179,7 @@ TEMPLATE_TEST_CASE("ordinary replica CUDA failures propagate after pending copie
       if (device == 0) {
         return cucascade::memory::make_default_gpu_memory_resource(device, capacity);
       }
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-        observed_replica_resource{device, capacity, fault}};
+      return ::cuda::mr::any_device_resource{observed_replica_resource{device, capacity, fault}};
     }});
   auto spaces  = get_replica_spaces(*manager);
   auto& source = spaces.front().get_gpu_space();
@@ -287,7 +286,7 @@ TEMPLATE_TEST_CASE("replica completion errors drain every pending copy before pr
       if (device == 0) {
         return cucascade::memory::make_default_gpu_memory_resource(device, capacity);
       }
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+      return ::cuda::mr::any_device_resource{
         observed_replica_resource{device, capacity, allocations}};
     }});
   auto spaces  = get_replica_spaces(*manager);
@@ -364,7 +363,7 @@ TEST_CASE("zone-map replication skips allocation refusal but propagates CUDA fai
       if (device == 0) {
         return cucascade::memory::make_default_gpu_memory_resource(device, capacity);
       }
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+      return ::cuda::mr::any_device_resource{
         observed_replica_resource{device, capacity, allocations}};
     }});
   auto spaces        = get_replica_spaces(*manager);

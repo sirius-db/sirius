@@ -22,7 +22,10 @@
 #include <cudf/filling.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <rmm/error.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
+
+#include <cuda/memory_resource>
 
 #include <catch.hpp>
 #include <compression/compressed_representation.hpp>
@@ -95,7 +98,7 @@ class counting_filter final : public sirius::op::sirius_dynamic_filter,
                                              std::uint32_t const* prior,
                                              int device,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr) const override
+                                             ::cuda::mr::device_resource_ref mr) const override
   {
     ++calls;
     if (calls == fail_on_call) { throw std::bad_alloc{}; }
@@ -1166,12 +1169,12 @@ TEST_CASE("a deferring scan decodes whole compressed chunks and its endpoint fil
     auto const compacting = GENERATE(false, true);
     CAPTURE(compacting);
     rmm::mr::statistics_resource_adaptor allocations{
-      cuda::mr::any_resource<cuda::mr::device_accessible>{space->get_default_allocator()}};
+      ::cuda::mr::any_device_resource{space->get_default_allocator()}};
     cucascade::memory::memory_space counted_space(cucascade::memory::gpu_memory_space_config{
       .device_id       = space->get_device_id(),
       .memory_capacity = space->get_max_memory(),
       .mr_factory_fn   = [&](int, std::size_t) {
-        return cuda::mr::any_resource<cuda::mr::device_accessible>{allocations};
+        return ::cuda::mr::any_device_resource{allocations};
       }});
     serve(compacting ? scan.consumer() : scan.decode_consumer());
     auto input  = scan.get_next_task_input_data();

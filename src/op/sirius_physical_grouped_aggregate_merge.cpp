@@ -135,14 +135,8 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> groups_p,
   std::size_t estimated_cardinality)
-  : sirius_physical_grouped_aggregate_merge(std::move(types),
-                                            std::move(expressions),
-                                            std::move(groups_p),
-                                            {},
-                                            {},
-                                            estimated_cardinality,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-                                            duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES)
+  : sirius_physical_grouped_aggregate_merge(
+      std::move(types), std::move(expressions), std::move(groups_p), {}, {}, estimated_cardinality)
 {
 }
 
@@ -159,9 +153,7 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
   duckdb::vector<std::unique_ptr<sirius::ast::node>> groups_p,
   duckdb::vector<duckdb::GroupingSet> grouping_sets_p,
   duckdb::vector<duckdb::unsafe_vector<std::size_t>> /*grouping_functions_p*/,
-  std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*group_validity*/,
-  duckdb::TupleDataValidityType /*distinct_validity*/)
+  std::size_t estimated_cardinality)
   : sirius_physical_partition_consumer_operator(
       SiriusPhysicalOperatorType::MERGE_GROUP_BY, std::move(types), estimated_cardinality),
     grouping_sets(std::move(grouping_sets_p))
@@ -280,8 +272,8 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     partition && partition->children.size() == 1 &&
     partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
 
-  // A single combined batch still needs a merge.
-  bool const skip_merge = input_batches.size() == 1 && max_inputs <= 1;
+  // A grouped PARTITION or an exchange can put repeated keys in a single batch.
+  bool const skip_merge = input_batches.size() == 1 && max_inputs == 1;
   if (skip_merge && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
     return std::make_unique<pipelineable_operator_data>(input.get_data_batches());

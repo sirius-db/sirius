@@ -42,6 +42,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 #include <thrust/for_each.h>
 #include <thrust/scan.h>
@@ -205,7 +206,7 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
                                   cudf::size_type* valid_count,
                                   column_staging& staging,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  ::cuda::mr::device_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
   auto& masks        = staging.masks;
@@ -247,7 +248,7 @@ column_data_buffer gather_fixed_values(std::span<const cudf::table_view> windows
                                        cudf::size_type rows,
                                        column_staging& staging,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       ::cuda::mr::device_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
   auto& sources      = staging.fixed_sources;
@@ -275,7 +276,7 @@ column_data_buffer gather_fixed_width(std::span<const cudf::table_view> windows,
                                       cudf::size_type rows,
                                       column_staging& staging,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   switch (cudf::size_of(windows.front().column(column).type())) {
     case 1:
@@ -323,7 +324,7 @@ pending_column start_strings(std::span<const cudf::table_view> windows,
                              std::int64_t* chars_bytes,
                              column_staging& staging,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             ::cuda::mr::device_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
   auto& sources      = staging.string_sources;
@@ -373,7 +374,7 @@ auto gather_chars_batched(cudf::column_view const& offsets,
                           PairIterator pairs,
                           cudf::size_type rows,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   return strings_data_buffer(
     cudf::strings::detail::make_chars_buffer(offsets, chars_bytes, pairs, rows, stream, mr));
@@ -390,7 +391,7 @@ std::pair<std::unique_ptr<cudf::column>, bool> finish_strings(pending_column&& p
                                                               std::int64_t chars_bytes,
                                                               std::int32_t* too_long,
                                                               ::cuda::stream_ref stream,
-                                                              rmm::device_async_resource_ref mr)
+                                                              ::cuda::mr::device_resource_ref mr)
 {
   auto const pairs     = string_pairs(pending, map);
   auto const threshold = cudf::strings::get_offset64_threshold();
@@ -436,7 +437,7 @@ std::unique_ptr<cudf::column> regather_strings(std::unique_ptr<cudf::column> col
                                                pending_column const& pending,
                                                gather_map map,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   auto const rows       = column->size();
   auto const null_count = column->null_count();
@@ -506,7 +507,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
                                          cudf::device_span<const std::int32_t> src_input,
                                          cudf::device_span<const cudf::size_type> src_row,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr,
+                                         ::cuda::mr::device_resource_ref mr,
                                          gather_read_back read_back)
 {
   validate_schema(windows);

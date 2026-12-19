@@ -26,8 +26,9 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <cucascade/memory/memory_space.hpp>
@@ -90,7 +91,7 @@ std::unique_ptr<cudf::column> row_indices(std::size_t first,
                                           std::size_t step,
                                           std::size_t end,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          ::cuda::mr::device_resource_ref mr)
 {
   auto const count = end > first ? 1 + (end - first - 1) / step : std::size_t{0};
   cudf::numeric_scalar<cudf::size_type> const init(
@@ -132,7 +133,7 @@ thinned_rows rows_to_keep(std::size_t rows, std::size_t from, std::size_t to)
 std::unique_ptr<cudf::table> thin(cudf::table_view keys,
                                   thinned_rows keep,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  ::cuda::mr::device_resource_ref mr)
 {
   auto index =
     row_indices(keep.first, keep.step, static_cast<std::size_t>(keys.num_rows()), stream, mr);
@@ -342,7 +343,7 @@ std::unique_ptr<std::vector<std::uint8_t>> to_host(cudf::packed_columns packed,
 std::unique_ptr<std::vector<std::uint8_t>> pack_to_host(cudf::table_view keys,
                                                         host_bytes& data,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   return to_host(cudf::pack(keys, stream, mr), data, stream);
 }
@@ -350,7 +351,7 @@ std::unique_ptr<std::vector<std::uint8_t>> pack_to_host(cudf::table_view keys,
 //! @p data copied to the GPU. The caller keeps @p data alive until the stream is synchronized.
 std::unique_ptr<rmm::device_buffer> to_device(host_bytes const& data,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   auto copied = std::make_unique<rmm::device_buffer>(data.size(), stream, mr);
   CUDF_CUDA_TRY(cudaMemcpyAsync(

@@ -34,8 +34,8 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -67,7 +67,7 @@ inline void upload_column_buffer(void* device,
 inline auto make_mask_from_valids(std::vector<bool> const& valids,
                                   cudf::size_type& null_count,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  ::cuda::mr::device_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
   // cuDF reads masks in 64-byte padded units, so the buffer must have the padded allocation size.
@@ -91,7 +91,7 @@ std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
                                                std::vector<T> const& vals,
                                                std::vector<bool> const& valids,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   auto const n               = static_cast<cudf::size_type>(vals.size());
   cudf::size_type null_count = 0;
@@ -120,7 +120,7 @@ std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
 inline std::unique_ptr<cudf::column> make_bulk_strings(std::vector<std::string> const& strs,
                                                        std::vector<bool> const& valids,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+                                                       ::cuda::mr::device_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(strs.size());
   std::vector<std::int32_t> offsets(static_cast<std::size_t>(n) + 1, 0);

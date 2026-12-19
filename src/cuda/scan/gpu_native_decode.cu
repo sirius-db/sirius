@@ -60,6 +60,7 @@
 
 #include <cub/device/device_memcpy.cuh>
 #include <cuda/cmath>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -226,7 +227,7 @@ void decode_uncompressed_data(gpu_codec_run const& run,
                               uint8_t* d_output,
                               uint32_t type_size,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              ::cuda::mr::device_resource_ref mr)
 {
   // Each live segment must own at least row_count * type_size bytes — the
   // memcpy below would otherwise read past the end of the source buffer.
@@ -294,7 +295,7 @@ void decode_uncompressed_data(gpu_codec_run const& run,
                                                    uint8_t* d_output,
                                                    uint32_t type_size,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   std::vector<void const*> h_src;
   std::vector<void*> h_dst;
@@ -362,7 +363,7 @@ void dispatch_data_run(gpu_codec_run const& run,
                        cudf::data_type type,
                        uint32_t type_size,
                        ::cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr)
+                       ::cuda::mr::device_resource_ref mr)
 {
   switch (run.codec) {
     case duckdb::CompressionType::COMPRESSION_UNCOMPRESSED:
@@ -397,7 +398,7 @@ void dispatch_data_run(gpu_codec_run const& run,
 /// every codec_run in `col.data` into the buffer.
 column_data_buffer decode_column_data(gpu_column_decode_input const& col,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   // Refuse non-fixed-width types up front — `cudf::size_of` itself throws on
   // strings/lists/structs, so the diagnostic must fire before we call it.
@@ -429,7 +430,7 @@ column_data_buffer decode_column_data(gpu_column_decode_input const& col,
 /// and avoids an unnecessary mask allocation + popcount).
 auto decode_column_validity(gpu_column_decode_input const& col,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   if (!col.has_nulls || col.total_rows == 0 || col.validity.empty()) {
     return cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
@@ -461,7 +462,7 @@ auto decode_column_validity(gpu_column_decode_input const& col,
 
 std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_input> const& cols,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   size_t num_cols = cols.size();
   if (num_cols == 0) {

@@ -23,6 +23,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 #include <helper/timestamp_semantics.hpp>
 #include <sirius/exception.hpp>
 
@@ -60,7 +62,7 @@ constexpr std::optional<timestamp_precision> sub_day_precision(cudf::type_id id)
 
 std::unique_ptr<cudf::column> finite_mask(cudf::column_view const& input,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          ::cuda::mr::device_resource_ref mr)
 {
   if (!cudf::is_timestamp(input.type())) {
     throw invalid_input_exception("Temporal finite mask requires a date or timestamp column");
@@ -98,7 +100,7 @@ bool has_checked_timestamp_cast(cudf::data_type source, cudf::data_type target)
 std::unique_ptr<cudf::column> cast_timestamp_checked(cudf::column_view const& input,
                                                      cudf::data_type target,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   if (!has_checked_timestamp_cast(input.type(), target)) {
     throw invalid_input_exception(
@@ -174,7 +176,7 @@ std::unique_ptr<cudf::column> date_arithmetic_checked(cudf::transform_input cons
                                                       date_arithmetic_operation operation,
                                                       cudf::size_type row_count,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      ::cuda::mr::device_resource_ref mr)
 {
   using recipe          = date_arithmetic_operation;
   auto const date_type  = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};

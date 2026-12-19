@@ -11,7 +11,6 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -296,9 +295,8 @@ bool throws(Action&& action)
 // Installs `resource` as the current device resource for the guard's lifetime.
 class current_resource_guard {
  public:
-  explicit current_resource_guard(rmm::device_async_resource_ref resource)
-    : previous_(rmm::mr::set_current_device_resource(
-        cuda::mr::any_resource<cuda::mr::device_accessible>{resource}))
+  explicit current_resource_guard(::cuda::mr::device_resource_ref resource)
+    : previous_(rmm::mr::set_current_device_resource(::cuda::mr::any_device_resource{resource}))
   {
   }
   ~current_resource_guard() { rmm::mr::set_current_device_resource(std::move(previous_)); }
@@ -306,7 +304,7 @@ class current_resource_guard {
   current_resource_guard& operator=(current_resource_guard const&) = delete;
 
  private:
-  cuda::mr::any_resource<cuda::mr::device_accessible> previous_;
+  ::cuda::mr::any_device_resource previous_;
 };
 
 // ---------------------------------------------------------------------------

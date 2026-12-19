@@ -28,6 +28,8 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
@@ -774,7 +776,7 @@ struct bulk_run {
                                          f.options,
                                          supplied ? ranges_view{f.ranges} : ranges_view{},
                                          f.stream,
-                                         rmm::device_async_resource_ref{f.resource});
+                                         ::cuda::mr::device_resource_ref{f.resource});
       }))
   {
   }

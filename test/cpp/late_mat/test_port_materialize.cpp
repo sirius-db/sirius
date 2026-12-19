@@ -484,6 +484,21 @@ TEST_CASE("a row-preserving replacement keeps the payload's identity", "[late_ma
     REQUIRE_THROWS_AS(with_null.with_batches_preserving_rows({batch(), nullptr}),
                       std::invalid_argument);
   }
+  SECTION("a group whose batches were all replaced")
+  {
+    // As a group of batches that preparation cloned to another GPU: every position is replaced.
+    auto const second = batch();
+    auto const third  = batch();
+    auto const ids =
+      std::vector<std::uint64_t>{original_id, second->get_batch_id(), third->get_batch_id()};
+    pipelineable_operator_data payload({original, nullptr, second, third});
+    auto const cloned = payload.with_batches_preserving_rows({batch(), nullptr, batch(), batch()});
+    REQUIRE(cloned->original_batch_ids() == ids);
+    // A later replacement of one position keeps every original ID at its place.
+    auto kept = cloned->get_data_batches();
+    kept[2]   = batch();
+    REQUIRE(cloned->with_batches_preserving_rows(kept)->original_batch_ids() == ids);
+  }
   SECTION("partitioned")
   {
     partitioned_operator_data payload(

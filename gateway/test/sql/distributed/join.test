@@ -171,6 +171,40 @@ the plan's description was made for another plan than this worker's
 statement ok
 SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
 
+# Both workers pin the whole table while its keys are unique. Replace it with two
+# equally sized files, each with two matches per key. Each worker reads one file,
+# so neither can serve its shard from the full pin.
+statement ok
+COPY (SELECT i AS k, i AS payload FROM range(0, 10000) t(i)) TO '{TEST_DIR}/pinned_join_0.parquet' (COMPRESSION UNCOMPRESSED);
+
+statement ok
+COPY (SELECT i AS k, i AS payload FROM range(10000, 20000) t(i)) TO '{TEST_DIR}/pinned_join_1.parquet' (COMPRESSION UNCOMPRESSED);
+
+statement ok
+FROM sirius_gateway_run('CALL pin_table(''{TEST_DIR}/pinned_join_*.parquet'', tier=''gpu'', name=''full_join_pin'')');
+
+statement ok
+COPY (SELECT i // 2 AS k, i AS payload FROM range(0, 10000) t(i)) TO '{TEST_DIR}/pinned_join_0.parquet' (COMPRESSION UNCOMPRESSED);
+
+statement ok
+COPY (SELECT i // 2 AS k, i AS payload FROM range(10000, 20000) t(i)) TO '{TEST_DIR}/pinned_join_1.parquet' (COMPRESSION UNCOMPRESSED);
+
+# Leave the filtered input on the left until Sirius swaps it onto the build side.
+# Trusting the pin here loses one match per key and returns just 9000 rows.
+statement ok
+FROM sirius_gateway_run('SET disabled_optimizers = ''statistics_propagation,join_order,build_side_probe_side''');
+
+query II
+FROM sirius_gateway_run('SELECT count(*), sum(d.payload + f.v)
+    FROM read_parquet(''{TEST_DIR}/pinned_join_*.parquet'') d
+    JOIN read_parquet(''{TEST_DIR}/distributed_join_fact_*.parquet'', explicit_cardinality=100000000000) f ON d.k = f.k
+    WHERE d.payload < 18000');
+----
+18000	404964000
+
+statement ok
+FROM sirius_gateway_run('CALL unpin_table(''full_join_pin'')');
+
 # The queries ran as distributed plans: worker 0 joined the exchange.
 query I
 FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');

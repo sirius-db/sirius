@@ -23,13 +23,16 @@
 
 #include <duckdb/function/table_function.hpp>
 
+#include <cstddef>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace duckdb {
 class DatabaseInstance;
 class LogicalGet;
+class QueryResult;
 class PhysicalTableScan;
 }  // namespace duckdb
 namespace sirius {
@@ -154,6 +157,8 @@ class scoped_connector_overrides {
 };
 // A test that calls this probe fails to link if the guarded registry variant is missing.
 bool connector_overrides_linked();
+// Private Parquet queries issued by the planner on this thread.
+inline thread_local std::size_t host_parquet_queries = 0;
 }  // namespace testing
 #endif
 
@@ -193,5 +198,16 @@ void widen_scan_for_equality_keys(op::scan::parquet_ingestible_table_info& info,
 /// Verify the nested multi-file wrapper against this host's Parquet implementation.
 /// Does not verify the outer provider's function_info or binding identity.
 bool verified_parquet_interface(duckdb::FunctionData const*, duckdb::ClientContext&);
+
+/// Whether a verified Parquet reader uses the default options of the private reader and pins.
+/// Pass the single-file bind data that set the schema or belong to the initial reader.
+bool has_default_parquet_reader_options(duckdb::FunctionData const& bind_data);
+
+/// Runs @p sql with @p files bound as a VARCHAR[] parameter in a private DuckDB that holds only
+/// the host's Parquet reader: no Sirius, no user catalog, one thread. It is created on first use
+/// and shared by the process. Nullptr when the host has no Parquet reader or the query fails.
+duckdb::unique_ptr<duckdb::QueryResult> query_host_parquet(duckdb::DatabaseInstance&,
+                                                           std::string const& sql,
+                                                           duckdb::Value const& files);
 
 }  // namespace sirius::planner

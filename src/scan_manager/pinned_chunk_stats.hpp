@@ -18,8 +18,7 @@
 
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <duckdb/common/types.hpp>
@@ -45,7 +44,7 @@ namespace sirius::scan_manager {
   cudf::table_view const& chunk,
   duckdb::vector<duckdb::LogicalType> const& column_types,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Zone-map sidecar of a pinned entry: pin-time DuckDB types plus per-chunk BaseStatistics

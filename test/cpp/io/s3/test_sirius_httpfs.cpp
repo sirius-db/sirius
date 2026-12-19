@@ -653,7 +653,7 @@ void check_footer_cache_consumers(bool bypass,
         return std::vector<uint64_t>{1};
       },
       [&] {
-        return [&](duckdb::DataChunk& chunk) {
+        return [&](duckdb::DataChunk& chunk, uint64_t) {
           for (duckdb::idx_t row = 0; row < chunk.size(); ++row) {
             positions.push_back(chunk.GetValue(0, row).GetValue<int64_t>());
           }
@@ -1077,6 +1077,20 @@ TEST_CASE("Sirius S3 Parquet position delete reader preserves results and admiss
   REQUIRE(positions.back() == 9999);
   fixture.con.Commit();
 
+  // Two objects of one scan are opened and read through the adapter from scheduler tasks.
+  require_query_ok(fixture.con, "SET threads=4");
+  auto const second_key = "parquet-delete-reader/sirius-positions-2.parquet";
+  REQUIRE(sirius::test::put_s3_test_object(second_key, bytes));
+  discovery.positional_delete_files.push_back(s3_uri(env->bucket, second_key));
+  fixture.con.BeginTransaction();
+  auto both                 = read();
+  auto const& both_position = both->positional_deletes.at("data.parquet");
+  REQUIRE(both_position.size() == 20000);
+  for (int64_t i = 0; i < 20000; ++i)
+    REQUIRE(both_position[i] == i / 2);
+  fixture.con.Commit();
+  discovery.positional_delete_files.pop_back();
+
   set_gpu_execution(fixture.con, false);
   fixture.con.BeginTransaction();
   REQUIRE_THROWS_WITH(read(), Catch::Matchers::ContainsSubstring("requires GPU execution"));
@@ -1123,7 +1137,7 @@ TEST_CASE("Sirius S3 Parquet position delete reader preserves results and admiss
         return std::vector<uint64_t>{1};
       },
       [&] {
-        return [&](duckdb::DataChunk& chunk) {
+        return [&](duckdb::DataChunk& chunk, uint64_t) {
           std::lock_guard lock(consume_mutex);
           for (duckdb::idx_t i = 0; i < chunk.size(); ++i)
             pending.push_back(chunk.GetValue(0, i).GetValue<int64_t>());

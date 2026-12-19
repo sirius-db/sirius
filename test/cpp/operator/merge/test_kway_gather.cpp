@@ -38,6 +38,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -59,7 +60,7 @@ using sirius::op::merge::detail::gather_kway;
 
 ::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
 
-rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
+::cuda::mr::device_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 
 template <typename T>
 sirius::column_data_buffer to_device_buffer(std::vector<T> const& host)

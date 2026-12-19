@@ -168,3 +168,35 @@ TEST_CASE_METHOD(HugeintFixture,
   compare_gpu_vs_cpu("SELECT k, SUM(u) s FROM h GROUP BY k;");
   compare_gpu_vs_cpu("SELECT SUM(u) s FROM h;");
 }
+
+TEST_CASE_METHOD(HugeintFixture,
+                 "hugeint - SUM over HUGEINT partials that one PARTITION task hashed together",
+                 "[integration][gpu_execution][hugeint][partition_input_group]")
+{
+  // One row per table, so the aggregate leaves two batches of partials for the one group:
+  // 32767 * L, just over 2^126, and L = 2^111 + 2^100. With two keys and two or more partitions
+  // the PARTITION under the merge hashes both in one task and they meet in one batch. Their sum
+  // fits HUGEINT; twice the larger one does not.
+  run_ok("CREATE TABLE big AS SELECT 1::INTEGER a, 2::INTEGER b, 32767::SMALLINT x;");
+  run_ok("CREATE TABLE little AS SELECT 1::INTEGER a, 2::INTEGER b, 1::SMALLINT x;");
+  run_ok("CHECKPOINT;");
+  run_ok("SET hash_partition_bytes = 1;");
+  compare_gpu_vs_cpu(
+    "SELECT a, b, SUM(x::HUGEINT * 2597416079867642043666744867815424) s "
+    "FROM (SELECT * FROM big UNION ALL SELECT * FROM little) GROUP BY a, b;");
+}
+
+TEST_CASE_METHOD(HugeintFixture,
+                 "hugeint - SUM over HUGEINT partials that add up to exactly the largest HUGEINT",
+                 "[integration][gpu_execution][hugeint][partition_input_group]")
+{
+  // As above, with partials of 2^126 and 2^126 - 1: their sum is 2^127 - 1.
+  run_ok("CREATE TABLE half AS SELECT 1::INTEGER a, 2::INTEGER b, 1::SMALLINT x;");
+  run_ok("CREATE TABLE rest AS SELECT 1::INTEGER a, 2::INTEGER b, 0::SMALLINT x;");
+  run_ok("CHECKPOINT;");
+  run_ok("SET hash_partition_bytes = 1;");
+  compare_gpu_vs_cpu(
+    "SELECT a, b, SUM(CASE WHEN x = 1 THEN 85070591730234615865843651857942052864::HUGEINT "
+    "ELSE 85070591730234615865843651857942052863::HUGEINT END) s "
+    "FROM (SELECT * FROM half UNION ALL SELECT * FROM rest) GROUP BY a, b;");
+}

@@ -302,12 +302,23 @@ void sirius_engine::execute()
     completion_handler_->report_error(std::current_exception());
   }
   try {
-    runtime_.get_scan_manager().await_query_completion(query_id_, future, [this] {
-      if (completion_handler_->interrupted && completion_handler_->interrupted()) return true;
-      if (runtime_.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
-        runtime_.throw_runtime_unavailable();
-      return false;
-    });
+    try {
+      runtime_.get_scan_manager().await_query_completion(query_id_, future, [this] {
+        if (completion_handler_->interrupted && completion_handler_->interrupted()) return true;
+        if (runtime_.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
+          runtime_.throw_runtime_unavailable();
+        return false;
+      });
+    } catch (...) {
+      // Scan-less queries have no scan-manager state, so await_query_completion rethrows
+      // cancellation and health errors before recording them on the completion handler.
+      completion_handler_->report_error(std::current_exception());
+      if (future.valid()) {
+        future.get();
+      } else {
+        throw;
+      }
+    }
     if (runtime_.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
       runtime_.throw_runtime_unavailable();
     runtime_.retire_query_work(query_id_, duckdb::SiriusContext::query_retirement_mode::completed);

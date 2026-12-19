@@ -20,8 +20,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <expression/ast/node.hpp>
@@ -124,7 +123,7 @@ struct filter_sink_result {
   std::span<sirius::ast::node const* const> expressions,
   cudf::table_view const& input,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   sink_options const& options = {},
   project_sink_mode mode      = {});
 
@@ -151,7 +150,7 @@ struct filter_sink_result {
   cudf::table_view const& projected_input,
   bool want_survivors,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   sink_options const& options         = {},
   operand_position predicate_position = operand_position::condition);
 

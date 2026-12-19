@@ -27,8 +27,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <duckdb/common/enums/compression_type.hpp>
@@ -84,6 +83,6 @@ struct gpu_column_decode_input {
 /// backstop, not the primary gate.
 std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_input> const& cols,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr);
+                                              ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::cuda::scan

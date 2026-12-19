@@ -40,6 +40,8 @@
 
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
@@ -80,7 +82,7 @@ std::unique_ptr<cudf::table> make_count_distinct_input(
   const std::vector<int32_t>& keys,
   const std::vector<typename ValTraits::type>& values,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(vector_to_cudf_column<gpu_type_traits<int32_t>>(keys, stream, mr));
@@ -94,7 +96,7 @@ std::unique_ptr<cudf::table> make_count_distinct_input(
 std::unique_ptr<cudf::table> make_count_distinct_expected(const std::vector<int32_t>& exp_keys,
                                                           const std::vector<int64_t>& exp_counts,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(vector_to_cudf_column<gpu_type_traits<int32_t>>(exp_keys, stream, mr));

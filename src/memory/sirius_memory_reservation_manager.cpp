@@ -24,7 +24,9 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_device.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/memory/memory_reservation_manager.hpp>
@@ -97,8 +99,7 @@ sirius_memory_reservation_manager::sirius_memory_reservation_manager(
     for (const auto* space : gpu_spaces) {
       runtime_stream_pools_.push_back(runtime_stream_pool::install(*space));
       auto const device_id = space->get_device_id();
-      auto replacement =
-        ::cuda::mr::any_resource<::cuda::mr::device_accessible>{space->get_default_allocator()};
+      auto replacement     = ::cuda::mr::any_device_resource{space->get_default_allocator()};
       auto previous =
         rmm::mr::set_per_device_resource(rmm::cuda_device_id{device_id}, std::move(replacement));
       prev_device_mrs_.push_back({device_id, std::move(previous)});

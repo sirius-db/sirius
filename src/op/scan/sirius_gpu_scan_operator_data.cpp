@@ -21,6 +21,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
+
 #include <compression/decompression_pushdown_policy.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <data/sirius_converter_registry.hpp>
@@ -93,7 +95,7 @@ membership_snapshot snapshot_membership_probes(decode_selection const& selection
       {[f = filter, applicable](cudf::column_view const& keys,
                                 std::uint32_t const* prior_mask_words,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr) {
+                                ::cuda::mr::device_resource_ref mr) {
          return applicable->compute_mask(keys, prior_mask_words, use_current_device, stream, mr);
        },
        0,

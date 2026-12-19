@@ -66,6 +66,19 @@ class oom_reschedule_exception : public task_reschedule_exception {
   using task_reschedule_exception::task_reschedule_exception;
 };
 
+/**
+ * @brief Reschedule request from a task in which a copy from another GPU ran out of pinned HOST
+ * staging: while it prepared its input, in an operator, or in a restore of deferred columns.
+ *
+ * The task's GPU memory was not short: the retry keeps its reservation floor, and the executor does
+ * not ask the input to shrink (operator_data::shrink_for_retry()). The retry limit and its failure
+ * cause treat it as any other out-of-memory failure.
+ */
+class host_staging_reschedule_exception : public oom_reschedule_exception {
+ public:
+  using oom_reschedule_exception::oom_reschedule_exception;
+};
+
 /** @brief Reschedule request from a transient CUDA kernel-launch failure. */
 class cuda_launch_reschedule_exception : public task_reschedule_exception {
  public:

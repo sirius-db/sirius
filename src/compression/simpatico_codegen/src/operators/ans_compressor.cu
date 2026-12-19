@@ -18,6 +18,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -96,7 +97,7 @@ std::unique_ptr<cudf::column> ans_compressed_representation::decompress(decode_f
 std::unique_ptr<compressed_representation> ans_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const dt = column_to_compress.type();
   auto const n  = column_to_compress.size();

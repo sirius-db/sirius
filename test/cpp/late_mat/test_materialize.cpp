@@ -42,7 +42,6 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -311,7 +310,7 @@ struct spread_pin {
 /// resource, so counting in a member would count in the copy.
 class failing_resource {
  public:
-  explicit failing_resource(rmm::device_async_resource_ref upstream, long fail_at = -1)
+  explicit failing_resource(::cuda::mr::device_resource_ref upstream, long fail_at = -1)
     : _upstream{upstream}, _state{std::make_shared<state>(fail_at)}
   {
   }
@@ -358,7 +357,7 @@ class failing_resource {
     }
   }
 
-  rmm::device_async_resource_ref _upstream;
+  ::cuda::mr::device_resource_ref _upstream;
   std::shared_ptr<state> _state;
 };
 
@@ -664,7 +663,7 @@ TEST_CASE("a remote gather that fails mid-transfer frees nothing a queued copy s
   failing_resource counting{space0->get_default_allocator()};
   {
     auto strings = materialize(
-      pin.strings, prepared, stream, rmm::device_async_resource_ref{counting}, transfers);
+      pin.strings, prepared, stream, ::cuda::mr::device_resource_ref{counting}, transfers);
     cudaStreamSynchronize(stream.get());
     REQUIRE(read_back_strings(strings->view()) == expected);
   }
@@ -686,7 +685,7 @@ TEST_CASE("a remote gather that fails mid-transfer frees nothing a queued copy s
     bool threw = false;
     try {
       auto strings = materialize(
-        pin.strings, attempt, stream, rmm::device_async_resource_ref{failing}, transfers);
+        pin.strings, attempt, stream, ::cuda::mr::device_resource_ref{failing}, transfers);
       cudaStreamSynchronize(stream.get());
       REQUIRE(read_back_strings(strings->view()) == expected);
     } catch (rmm::out_of_memory const&) {

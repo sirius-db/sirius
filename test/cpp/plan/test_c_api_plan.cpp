@@ -340,6 +340,38 @@ TEST_CASE("C plan construction owns schemas and paths without opening sources", 
   CHECK(std::string(observed.name, observed.name_size) == "id");
 }
 
+TEST_CASE("C output terminals retain their input and must be terminal", "[public_plan]")
+{
+  auto fields           = schema();
+  auto input            = scan(fields.get());
+  const auto* input_ref = input.get();
+  sirius_plan_node* raw = nullptr;
+  std::string name      = "result";
+  REQUIRE(sirius_plan_output(input.get(), name.data(), name.size(), &raw, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle collector(raw, sirius_plan_node_release);
+  name.assign("changed");
+  input.reset();
+
+  CHECK(sirius_plan_node_get_kind(collector.get()) == SIRIUS_NODE_OUTPUT);
+  CHECK(sirius_plan_node_schema(collector.get()) == fields.get());
+  CHECK(sirius_plan_node_input(collector.get()) == input_ref);
+  auto query = plan(collector.get());
+  CHECK(
+    std::string_view(sirius_plan_describe(query.get())).starts_with("Output(name=\"result\")\n"));
+
+  sirius_plan_node* invalid = nullptr;
+  CHECK(sirius_plan_output(input_ref, "", 0, &invalid, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(invalid == nullptr);
+  CHECK(sirius_plan_output(collector.get(), "result", 6, &invalid, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(invalid == nullptr);
+  auto predicate = truth();
+  CHECK(sirius_plan_filter(collector.get(), predicate.get(), &invalid, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(invalid == nullptr);
+}
+
 TEST_CASE("Plan descriptions escape literal path bytes", "[public_plan]")
 {
   auto fields            = schema();
