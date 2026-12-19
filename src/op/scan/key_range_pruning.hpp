@@ -31,6 +31,7 @@
 #include <cudf/types.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -73,6 +74,46 @@ struct key_range_selection {
   /// without a test: the footer has no usable statistic for them.
   std::size_t compared = 0;
 };
+
+/// The smallest and largest value a footer records for a chunk.
+struct footer_bounds {
+  std::int64_t low  = 0;
+  std::int64_t high = 0;
+};
+
+/**
+ * @brief The bounds the footer gives chunk @p chunk of @p row_group, an INT32 or INT64 chunk
+ *
+ * `min_value`/`max_value` count only when the footer's `column_orders` gives the leaf TYPE_ORDER:
+ * the format leaves them undefined otherwise. The deprecated `min`/`max`, which writers compared
+ * as signed values, serve then. nullopt when neither pair is usable. The bounds are those of a
+ * signed column: take @p chunk from @ref key_column_chunk.
+ */
+[[nodiscard]] std::optional<footer_bounds> chunk_bounds(
+  cudf::io::parquet::FileMetaData const& metadata,
+  cudf::io::parquet::RowGroup const& row_group,
+  std::size_t chunk);
+
+/**
+ * @brief The chunk of the column a scan reads as its column @p position, named @p name, when that
+ * is one signed INT32 or INT64 leaf of cuDF type @p type whichever way a read binds it
+ *
+ * A read takes a scan's columns by name or, without names, by position in file order (see
+ * `row_groups_within_key_ranges`). The two can bind different fields of a file, as when DuckDB's
+ * `schema` option renames its columns by field id, and the statistics of one say nothing about the
+ * rows of the other. nullopt unless both bind the same top-level field, a signed INT32 or INT64
+ * leaf that decodes to @p type: a bound of another width (an INT64 column the scan reads as
+ * INTEGER) does not describe the values the scan produces.
+ *
+ * @param column_count How many columns the scan has
+ * @param type The cuDF type the scan reads the column as
+ */
+[[nodiscard]] std::optional<std::size_t> key_column_chunk(
+  cudf::io::parquet::FileMetaData const& metadata,
+  std::string const& name,
+  std::size_t position,
+  std::size_t column_count,
+  cudf::type_id type);
 
 /**
  * @brief The row groups of @p row_groups that may hold a value inside every range of @p columns

@@ -2735,6 +2735,14 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       op_params.distributed_sort_sample_bytes(),
       lists.state.get(),
       given ? &*given : nullptr,
+      op_params.enable_complete_group_having
+        ? planner::parquet_footer_reader{[&scans = sirius_ctx->get_scan_manager()](
+                                           std::string const& path,
+                                           sirius::io::scoped_object_store_configs::snapshot const*
+                                             planned) {
+            return scans.parquet_footer(path, planned);
+          }}
+        : planner::parquet_footer_reader{},
       [&scans = sirius_ctx->get_scan_manager()](
         std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned) {
         return scans.parquet_footer(path, planned);

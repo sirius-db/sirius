@@ -202,6 +202,7 @@ sirius:
     stream_right_joins: false
     enable_narrowing_expression_pushdown: false
     enable_late_dimension_join: true
+    enable_complete_group_having: false
     parquet_footer_statistics_max_remote_reads: 64
     parquet_footer_statistics_max_local_reads: -1
     admission_bytes_per_gpu: 4GiB
