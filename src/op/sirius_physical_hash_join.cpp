@@ -3708,6 +3708,11 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         slot.built_table_cast_columns = std::move(build_keys_result.prepared.owned_cast_columns);
         slot.build_state.store(BUILD_HASH_TABLE_STATE::BUILT, std::memory_order_release);
       }
+      // A probe's scheduling request can be consumed while this slot is SCHEDULED.
+      // Check the queue after publishing BUILT so later arrivals can use their own requests.
+      auto const pipeline = get_pipeline();
+      auto* const creator = pipeline ? pipeline->get_task_creator() : nullptr;
+      if (creator && !get_port("default")->repo->empty(partition)) { creator->schedule(this); }
     }
     if (slot.build_state.load(std::memory_order_acquire) == BUILD_HASH_TABLE_STATE::BUILT) {
       // Hash table is built, we can process probe batches. The probe-side keys will be processed in
