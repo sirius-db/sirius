@@ -570,6 +570,17 @@ void reorder_join_conditions(duckdb::vector<sirius::join_condition>& conditions,
 
 }  // namespace
 
+void sirius_physical_hash_join::confirm_unique_build_keys(scan_pins const& serving)
+{
+  if (unique_build_pins.empty()) { return; }
+  unique_build_keys = std::ranges::all_of(unique_build_pins, [&](auto const& pin) {
+    auto const found = serving.find(pin.table_index);
+    if (found == serving.end() || !found->second) { return false; }
+    return std::ranges::any_of(
+      pin.snapshots, [&](auto const& snapshot) { return snapshot.lock() == found->second; });
+  });
+}
+
 sirius_physical_hash_join::sirius_physical_hash_join(
   duckdb::LogicalOperator& op,
   duckdb::unique_ptr<sirius_physical_operator> left,

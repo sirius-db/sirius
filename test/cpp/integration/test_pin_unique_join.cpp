@@ -32,11 +32,12 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
+#include "sirius_interface.hpp"
 #include "transparent/join_dimension_after_aggregate.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
-#include <duckdb/execution/column_binding_resolver.hpp>
+#include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/main/settings.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
@@ -151,7 +152,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(
   duckdb::Connection& con,
   std::string const& sql,
   std::size_t* moved_joins                       = nullptr,
-  sirius::planner::plan_description* description = nullptr)
+  sirius::planner::plan_description* description = nullptr,
+  duckdb::PreparedStatementData* prepared        = nullptr)
 {
   auto& context = *con.context;
   con.Query("BEGIN TRANSACTION");
@@ -163,6 +165,10 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(
     duckdb::Planner planner(context);
     planner.CreatePlan(std::move(parser.statements[0]));
     REQUIRE(planner.plan);
+    if (prepared) {
+      prepared->names = planner.names;
+      prepared->types = planner.types;
+    }
     auto plan = std::move(planner.plan);
     if (duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context)) {
       duckdb::Optimizer optimizer(*planner.binder, context);
@@ -173,9 +179,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(
       *moved_joins =
         sirius::transparent::join_dimensions_after_aggregate(context, plan, *planner.binder, 0);
     }
-    plan->ResolveOperatorTypes();
-    duckdb::ColumnBindingResolver resolver;
-    resolver.VisitOperator(*plan);
+    // Let the generator choose the build side before it resolves column positions.
     sirius::planner::sirius_physical_plan_generator generator(context);
     // A description lowers each scan to its worker's shard without connecting the exchange.
     generator.describe_into = description;
@@ -200,16 +204,19 @@ void collect_hash_joins(sirius::op::sirius_physical_operator* root,
   }
 }
 
-/// Whether the plan of @p sql has exactly one hash join, and that join's build keys are proven
-/// unique.
-bool join_proven_unique(duckdb::Connection& con, std::string const& sql)
+/// Whether the plan of @p sql has a proof for its single hash join, including a pin proof
+/// that scan preparation still has to confirm.
+bool join_proven_unique(duckdb::Connection& con,
+                        std::string const& sql,
+                        sirius::planner::plan_description* description = nullptr)
 {
-  auto plan = sirius_plan(con, sql);
+  auto plan = sirius_plan(con, sql, nullptr, description);
   REQUIRE(plan);
   std::vector<sirius::op::sirius_physical_hash_join*> joins;
   collect_hash_joins(plan.get(), joins);
   REQUIRE(joins.size() == 1);
-  return joins.front()->unique_build_keys;
+  auto const& join = *joins.front();
+  return join.unique_build_keys || !join.unique_build_pins.empty();
 }
 
 /// Writes a distinct key split over two files whose key ranges overlap (even and odd keys), so the
@@ -975,6 +982,152 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
   }
 
   con.Query("CALL unpin_table('pin_unique_join_key_only');");
+}
+
+TEST_CASE("a swapped build uses a pin's unique keys only when the pin serves the scan",
+          "[integration][pin_unique_join][pin_build_proof]")
+{
+  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
+    sirius::test::g_shared_env->pause();
+  }
+  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
+    sirius::test::g_integration_env->pause();
+  }
+  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
+    sirius::test::g_integration_env_2gpu->pause();
+  }
+  sirius::test::scratch_dir scratch{"pin_build_proof"};
+  auto const& tmp        = scratch.path();
+  auto const dim         = tmp / "dim_*.parquet";
+  auto const fact        = tmp / "fact.parquet";
+  auto const config      = tmp / "pin_build_proof.yaml";
+  auto const write_parts = [&](std::string const& key) {
+    sirius::test::scoped_sirius_disable disable;
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection gen(db);
+    for (auto const part : {0, 1}) {
+      auto const file = tmp / ("dim_" + std::to_string(part) + ".parquet");
+      run_generator(gen,
+                    "COPY (SELECT " + key + " AS k, range AS payload FROM range(" +
+                      std::to_string(part * dim_rows / 2) + ", " +
+                      std::to_string((part + 1) * dim_rows / 2) + ")) TO " +
+                      sirius::test::sql_literal(file.string()) +
+                      " (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)");
+    }
+  };
+  write_parts("range");
+  write_dim(fact, "range AS k, range * 3 AS v");
+  write_config(config);
+  sirius::test::shared_test_env local_env(config);
+  auto con = local_env.make_connection();
+  set_option(con, "SET enable_duckdb_fallback = false");
+  set_option(con, "SET enable_late_dimension_join = false");
+  set_option(con, "SET enable_dynamic_filter = false");
+  set_option(con, "SET enable_runtime_distinct_build_probe = false");
+  // Leave the filtered input on the probe side until Sirius makes the build decision.
+  set_option(con,
+             "SET disabled_optimizers = 'statistics_propagation,join_order,build_side_probe_side,"
+             "in_clause,compressed_materialization,partial_aggregate_pushdown,grouping_sets,"
+             "aggregate_reuse,distinct_aggregate_rewrite,scalar_fn_pushdown,late_materialization'");
+  set_option(con, "SET pin_table_prove_unique_keys = true");
+  pin(con, dim, "pin_build_proof");
+  auto const query = [&](std::string const& estimate) {
+    return "SELECT count(*), sum(d.payload + f.v) FROM read_parquet(" +
+           sirius::test::sql_literal(dim.string()) + ") d JOIN read_parquet(" +
+           sirius::test::sql_literal(fact.string()) + ", explicit_cardinality=" + estimate +
+           ") f ON d.k = f.k WHERE d.payload < 18000";
+  };
+  auto const kept    = query("20000");
+  auto const swapped = query("100000000000");
+  auto const pinned  = cpu_answer(swapped);
+  write_parts("range // 2");
+  auto const disk = cpu_answer(swapped);
+  REQUIRE(disk == std::vector<std::string>{"18000|404964000|"});
+  REQUIRE(disk != pinned);
+  REQUIRE_FALSE(join_proven_unique(con, kept));
+  REQUIRE(join_proven_unique(con, swapped));
+  CHECK(gpu_answer(con, swapped) == pinned);
+
+  SECTION("a failed pin reads the duplicate keys from disk")
+  {
+    auto& scans           = sirius::test::get_registered_sirius_context(con)->get_scan_manager();
+    auto const check_miss = [&](std::string const& sql) {
+      std::size_t attempts = 0;
+      scans.probe_pin_serving_for_testing([&](std::string_view) {
+        ++attempts;
+        throw std::runtime_error("made to fail by the test");
+      });
+      auto const before = sirius::test::get_transparent_execution_stats(con);
+      auto const actual = gpu_answer(con, sql);
+      scans.probe_pin_serving_for_testing({});
+      sirius::test::require_execution_path(before,
+                                           sirius::test::get_transparent_execution_stats(con),
+                                           sirius::test::execution_path::gpu);
+      REQUIRE(attempts == 1);
+      CHECK(actual == disk);
+    };
+    check_miss(kept);
+    check_miss(swapped);
+    // A one-byte residency budget forces the STANDARD path.
+    set_option(con, "SET max_build_probe_resident_bytes = 1");
+    check_miss(swapped);
+    set_option(con, "SET pin_table_prove_unique_keys = false");
+    CHECK_FALSE(join_proven_unique(con, swapped));
+    check_miss(swapped);
+  }
+
+  SECTION("the pin's snapshot must survive from planning to execution")
+  {
+    for (bool const replace : {false, true}) {
+      CAPTURE(replace);
+      auto prepared = duckdb::make_shared_ptr<duckdb::PreparedStatementData>(
+        duckdb::StatementType::SELECT_STATEMENT);
+      auto plan = sirius_plan(con, swapped, nullptr, nullptr, prepared.get());
+      std::vector<sirius::op::sirius_physical_hash_join*> joins;
+      collect_hash_joins(plan.get(), joins);
+      REQUIRE(joins.size() == 1);
+      if (replace) {
+        set_option(con, "CALL unpin_table('pin_build_proof')");
+        pin(con, dim, "pin_build_proof");
+      }
+      // Run this exact plan so a replan cannot hide a stale proof.
+      auto statement = duckdb::make_shared_ptr<sirius::sirius_prepared_statement_data>(
+        std::move(prepared), std::move(plan));
+      auto runtime = sirius::test::get_registered_sirius_context(con);
+      con.BeginTransaction();
+      duckdb::SiriusContext::StandaloneQueryScope window(*runtime, *con.context, "pin_build_proof");
+      sirius::sirius_interface interface(*con.context);
+      auto result =
+        interface.sirius_execute_query(*con.context, swapped, statement, window.query_id());
+      REQUIRE(result);
+      if (result->HasError()) { UNSCOPED_INFO(result->GetError()); }
+      REQUIRE_FALSE(result->HasError());
+      CHECK(joins.front()->unique_build_keys == !replace);
+      CHECK(rows_of(*result) == (replace ? disk : pinned));
+      std::move(window).finish();
+      con.Rollback();
+    }
+  }
+
+  SECTION("neither worker can use the full pin for its shard")
+  {
+    for (auto const worker : {0, 1}) {
+      CAPTURE(worker);
+      set_option(con, "SET sirius_exchange_worker = " + std::to_string(worker));
+      set_option(con, "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'");
+      sirius::planner::plan_description description;
+      CHECK_FALSE(join_proven_unique(con, swapped, &description));
+      // The second scan is the swapped build. Each worker reads just one of its two files.
+      REQUIRE(description.scans.size() == 2);
+      auto const& build = description.scans.back();
+      REQUIRE(build.files.size() == 2);
+      REQUIRE(build.shards.size() == 2);
+      REQUIRE(build.shards[worker].size() == 1);
+      CHECK(build.shards[worker].front().file == worker);
+      set_option(con, "SET sirius_exchange_peers = ''");
+    }
+  }
+  set_option(con, "CALL unpin_table('pin_build_proof')");
 }
 
 TEST_CASE("a worker's pin can repeat a lookup label from another shard",

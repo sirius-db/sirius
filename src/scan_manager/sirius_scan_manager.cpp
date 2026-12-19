@@ -37,7 +37,9 @@
 #include "op/scan/scan_filter_analysis.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator_type.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "planner/late_mat_plan_pass.hpp"
 #include "planner/query.hpp"
 #include "scan_manager/late_mat_resolver.hpp"
@@ -1818,6 +1820,16 @@ void sirius_scan_manager::prepare_for_query(
     }
   }
 
+  // Hash joins are pipeline sources. Only a join with a conditional proof needs to know
+  // which pin snapshots serve this execution.
+  std::vector<op::sirius_physical_hash_join*> pin_joins;
+  for (auto const& pipeline : query.get_pipelines()) {
+    auto source = pipeline->get_source();
+    if (!source || source->type != op::SiriusPhysicalOperatorType::HASH_JOIN) { continue; }
+    auto& join = source->Cast<op::sirius_physical_hash_join>();
+    if (!join.unique_build_pins.empty()) { pin_joins.push_back(&join); }
+  }
+  op::sirius_physical_hash_join::scan_pins serving_pins;
   std::vector<cached_assignment> cached_assignments;
   for (auto const& scan_op : query.get_scan_operators()) {
     if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
@@ -1843,7 +1855,17 @@ void sirius_scan_manager::prepare_for_query(
     // split_provider entirely so no read is issued for the cached scan. The
     // provider itself is built after the mask jobs run (below), so it can
     // take a copy of the entry's finished mask set.
-    if (auto assignment = try_match_cached_entry(op, *state)) {
+    auto assignment = try_match_cached_entry(op, *state);
+    // Record the actual provider decision, including misses. Repeated table indices cannot
+    // identify one scan unambiguously, so they cannot confirm a plan-time pin proof.
+    if (!pin_joins.empty() && !op->operator_options().distributed()) {
+      auto const* parquet = dynamic_cast<op::scan::parquet_ingestible_table_info const*>(info);
+      if (parquet && parquet->physical_contract.table_index != duckdb::DConstants::INVALID_INDEX) {
+        auto [it, inserted] = serving_pins.try_emplace(parquet->physical_contract.table_index);
+        it->second = inserted && assignment ? assignment->entry->snapshot_identity : nullptr;
+      }
+    }
+    if (assignment) {
       cached_assignments.push_back(std::move(*assignment));
       state->scans.push_back({op, query_scan_manager_state::cached_scan{}});
       continue;
@@ -1897,6 +1919,11 @@ void sirius_scan_manager::prepare_for_query(
         return io_ctx;
       }});
     state->scans.push_back({op, query_scan_manager_state::disk_scan{std::move(provider)}});
+  }
+
+  // Recheck even when no scan matched, so a reused join cannot retain an earlier proof.
+  for (auto* join : pin_joins) {
+    join->confirm_unique_build_keys(serving_pins);
   }
 
   if (state->scans.empty()) {
@@ -4635,8 +4662,8 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
                                    "' matched operator '" + std::to_string(op->get_operator_id()) +
                                    "' but cannot serve from the cache: ");
       }
-      // Another pinned entry may still serve the scan. The planner counted on one doing so when
-      // it used a fact proven at pin time, so the scan reads disk only when none can.
+      // Try another covering pin before falling back to disk. The final assignment determines
+      // which pin proofs the hash joins can use.
       SIRIUS_LOG_ERROR(
         "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next: {}",
         pinned_name,
