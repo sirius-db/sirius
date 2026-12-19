@@ -529,9 +529,14 @@ set(TEST_SOURCES
     test/cpp/integration/test_s3_tpch.cpp)
 # cmake-format: on
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND SIRIUS_ENABLE_PAIMON_SDK
    AND SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_sdk_deletions.cpp)
+  set_property(
+    SOURCE test/cpp/scan/test_paimon_sdk_deletions.cpp
+    APPEND
+    PROPERTY INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
 endif()
 
 # Orphaned test files (present in the tree but missing from TEST_SOURCES) are
