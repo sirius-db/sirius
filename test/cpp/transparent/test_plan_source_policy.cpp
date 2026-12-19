@@ -1785,6 +1785,13 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(after.fallback_replans == before.fallback_replans);
   CHECK(after.executions == before.executions);
 #endif
+  // An unsupported parent fails planning before any native scan is prepared.
+  auto const early = context->get_transparent_execution_stats();
+  rows("SELECT unnest([id]) AS id" + from + " WHERE amount >= 5.00", {{"1"}, {"1"}, {"3"}});
+  auto const declined = context->get_transparent_execution_stats();
+  CHECK(declined.fallbacks == early.fallbacks + 1);
+  CHECK(declined.fallback_replans == early.fallback_replans);
+  CHECK(declined.executions == early.executions);
   auto const swapped =
     "SELECT x.id*10+y.id AS id FROM (" + scan(2) + ") x CROSS JOIN (" + scan(1) + ") y";
   rows(swapped, {{"11"}, {"11"}, {"11"}, {"11"}, {"31"}, {"31"}});
@@ -1913,6 +1920,15 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
     fixture.run_ok("SET enable_duckdb_fallback=true");
     read("SELECT count(*) FROM paimon_scan()", 1);
     CHECK(probe->binds == 3);
+  }
+  SECTION("Classification failure cannot bypass opaque predicate checks")
+  {
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    fixture.run_ok("SET SESSION sirius_test_inject_provenance_failure=true");
+    CHECK(fixture.query_error("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10")
+            .find("column aliases") != std::string::npos);
+    read(query, 2);
+    fixture.run_ok("RESET SESSION sirius_test_inject_provenance_failure");
   }
   SECTION("Opaque plans reject risky pruning before execution")
   {

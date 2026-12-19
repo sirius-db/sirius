@@ -44,8 +44,10 @@ both are BIGINT. For transparent SELECT and GPU-eligible COPY
 with planning requested, Sirius restores physical field
 names on the bound scan by ordinal before predicate pushdown. SQL output
 names and the complete filter remain in place. The check supports at most
-64 fields. Sirius rejects a scan if it cannot verify the complex filter
-callback or first encounters the live scan after optimization.
+64 fields. When the provider cannot be authenticated, Sirius leaves its
+callbacks untouched. Filtered aliases, potentially negated conjunctions
+and opaque predicates that cannot be checked are rejected. A safe scan
+may use the original CPU plan when fallback is enabled.
 The signed provider also [partially converts negated conjunctions](https://github.com/polardb/duckdb-paimon/issues/158).
 For the verified scan, Sirius withholds filters containing an AND under
 NOT from pruning. Other top-level predicates can still prune files.

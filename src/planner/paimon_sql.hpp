@@ -32,6 +32,8 @@ struct paimon_sql_request {
     uintptr_t opaque_bind = 0;
   };
   std::vector<input> inputs;
+  // Set on the planner thread before the first native preparation request.
+  bool preparation_started = false;
 
   static bool enabled(duckdb::ClientContext&);
   void capture(duckdb::LogicalOperator&,

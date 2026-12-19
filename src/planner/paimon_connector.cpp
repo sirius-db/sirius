@@ -359,9 +359,13 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
 {
   if (params.distributed())
     throw duckdb::NotImplementedException("Paimon native scans require local execution");
-  auto& data    = dynamic_cast<retained_scan&>(*scan.bind_data);
-  auto contract = scan.contract_id;
-  auto& budget  = data.budget.value();
+  auto state = duckdb::get_sirius_connection_state(context);
+  if (!state || !state->paimon_request())
+    throw duckdb::InvalidInputException("Paimon request expired before preparation");
+  state->paimon_request()->preparation_started = true;
+  auto& data                                   = dynamic_cast<retained_scan&>(*scan.bind_data);
+  auto contract                                = scan.contract_id;
+  auto& budget                                 = data.budget.value();
   return sm::preparation_request{
     {{}, {budget.host_request(data.slot)}, true},
     [&data](sm::preparation_ledger& ledger) { data.budget->prepare(ledger); },

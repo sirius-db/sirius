@@ -2468,14 +2468,19 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   unique_ptr<LogicalOperator> logical_plan;
   std::optional<sirius::op::scan::logical_bound_read_view_capture> logical_original_views;
   std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
+  bool declined_attempt = false;
   if (conn_state) {
     logical_plan           = conn_state->take_captured_plan_if_current();
     logical_original_views = conn_state->take_captured_original_views_if_current();
     cte_reader_proofs      = conn_state->take_captured_cte_reader_proofs_if_current();
-    if (sirius::transparent::should_use_duckdb(context, nullptr, &prepared.properties) !=
-        sirius::transparent::decline_reason::none) {
+    using sirius::transparent::decline_reason;
+    auto reason = sirius::transparent::should_use_duckdb(context, nullptr, &prepared.properties);
+    declined_attempt = reason != decline_reason::none;
+    // A failed classification is not proof of a safe CPU predicate. Preserve
+    // internal connection isolation and never attempt a GPU plan on this path.
+    if (declined_attempt && (reason == decline_reason::provider_internal ||
+                             !sirius::planner::paimon_sql_request::enabled(context)))
       return leave_to_duckdb();
-    }
   }
   auto const candidate_source = logical_plan ? sirius::transparent::candidate_origin::copy
                                              : sirius::transparent::candidate_origin::replan;
@@ -2543,23 +2548,11 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   // EXECUTE only names the statement. Before a SQL replan, check the saved syntax
   // too, in case DuckDB eliminated the scan with extension hooks disabled.
   auto const physical_paimon = sirius::transparent::contains_paimon_scan(source_policy);
+  if (declined_attempt && !physical_paimon && !conn_state->has_bound_paimon())
+    return leave_to_duckdb();
   bool retained_paimon = false;
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
-  retained_paimon = physical_paimon && conn_state && conn_state->all_paimon_inputs_verified() &&
-                    !query_operator_options(context)->distributed() &&
-                    logical_plan && logical_original_views && !conn_state->plan_rewritten() &&
-                    mode == PreparedStatementMode::PREPARE_AND_EXECUTE &&
-                    statement.statement_type == StatementType::SELECT_STATEMENT &&
-                    source_policy.discovery_complete &&
-                    source_policy.scans.size() == conn_state->paimon_request()->inputs.size() &&
-                    std::all_of(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
-                      return scan.source == sirius::transparent::byte_source_class::native_reader;
-                    });
-#endif
-  if (!retained_paimon && ((conn_state && conn_state->has_bound_paimon()) || physical_paimon ||
-      (!logical_plan && underlying->unbound_statement &&
-       sirius::transparent::contains_paimon_scan(*underlying->unbound_statement)))) {
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  auto permit_original_paimon = [&] {
     // No takeover or SDK preparation occurred. Running the original bound
     // DuckDB plan here cannot replay a native scan or rebind its snapshot.
     // Preserve every other source veto, including mixed-plan restrictions.
@@ -2570,6 +2563,25 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
         scan.reason.clear();
       }
     }
+  };
+  retained_paimon =
+    !declined_attempt && physical_paimon && conn_state &&
+    conn_state->all_paimon_inputs_verified() && !query_operator_options(context)->distributed() &&
+    logical_plan && logical_original_views && !conn_state->plan_rewritten() &&
+    mode == PreparedStatementMode::PREPARE_AND_EXECUTE &&
+    statement.statement_type == StatementType::SELECT_STATEMENT &&
+    source_policy.discovery_complete &&
+    source_policy.scans.size() == conn_state->paimon_request()->inputs.size() &&
+    std::all_of(source_policy.scans.begin(), source_policy.scans.end(), [](auto const& scan) {
+      return scan.source == sirius::transparent::byte_source_class::native_reader;
+    });
+#endif
+  if (!retained_paimon &&
+      ((conn_state && conn_state->has_bound_paimon()) || physical_paimon ||
+       (!logical_plan && underlying->unbound_statement &&
+        sirius::transparent::contains_paimon_scan(*underlying->unbound_statement)))) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    permit_original_paimon();
 #endif
     auto const allow_fallback = duckdb_fallback_enabled(context);
     sirius::transparent::require_bound_paimon_fallback(
@@ -2654,7 +2666,8 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
     bool plan_is_copyable = !retained_paimon;
     try {
-      if (plan_is_copyable) validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
+      if (plan_is_copyable)
+        validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
     } catch (NotImplementedException&) {
       plan_is_copyable = false;
     }
@@ -2726,7 +2739,15 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     record_transparent_rebind_success();
 
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
-  } catch (std::exception&) {
+  } catch (std::exception& error) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    // Only unsupported operators before native preparation may leave this
+    // validated original in place. Identity failures and late errors stay fatal.
+    if (retained_paimon && prepared.physical_plan && conn_state->paimon_request() &&
+        !conn_state->paimon_request()->preparation_started &&
+        dynamic_cast<NotImplementedException*>(&error))
+      permit_original_paimon();
+#endif
     apply_plan_decline_policy(std::current_exception(),
                               plan_decline_stage::validation,
                               source_policy,
