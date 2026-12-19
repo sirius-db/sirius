@@ -1,0 +1,391 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "op/scan/paimon/append_packing.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/merge_admission.hpp"
+#endif
+
+#include <catch.hpp>
+
+#include <string>
+
+namespace {
+using namespace sirius::op::scan::paimon_parquet;
+append_split example()
+{
+  return {17,
+          4,
+          9,
+          {{7, "price", 12, 2, true}, {1, "key", 0, 0, false}},
+          {{"/p/a", 90, 17, 4}, {"/p/b", 110, 11, 4}, {"/p/c", 95, 19, 4}},
+          append_split::eligibility::independent_append};
+}
+
+TEST_CASE("Paimon append validates independent reads and unambiguous mappings",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto split = example();
+  REQUIRE_NOTHROW(validate(split));
+  auto reject = [&](char const* name, auto change) {
+    DYNAMIC_SECTION(name)
+    {
+      change();
+      REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
+    }
+  };
+  reject("unproven", [&] { split.admission = append_split::eligibility::unknown; });
+  reject("missing snapshot", [&] { split.snapshot_id = 0; });
+  reject("negative schema even when all files agree", [&] {
+    split.schema_id = -1;
+    for (auto& f : split.files)
+      f.schema_id = split.schema_id;
+  });
+  reject("no files", [&] { split.files.clear(); });
+  reject("field ID", [&] { split.fields[0].id = 1; });
+  reject("name", [&] { split.fields[0].name = "key"; });
+  reject("scale", [&] { split.fields[0].scale = 13; });
+  reject("schema", [&] { split.files[1].schema_id = 3; });
+  reject("no rows", [&] { split.files.back().row_count = 0; });
+  reject("shorter than a Parquet envelope", [&] { split.files.back().file_size = 11; });
+  reject("embedded NUL", [&] { split.files.back().path = std::string("/a\0b", 4); });
+  reject("repeated file", [&] { split.files.back().path = split.files.front().path; });
+  reject("remote", [&] { split.files.back().path = "s3://bucket/a"; });
+}
+
+TEST_CASE("Paimon append groups include staging, masks and workspace at exact limits",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto split = example();
+  auto& f    = split.files;
+  group_limits limits{3, 200, 264, 1736, 32, 512};
+  auto g = next_group(f, 2, limits);
+  REQUIRE(g.files == 2);
+  REQUIRE(g.rows == 28);
+  REQUIRE(g.host_bytes == 264);
+  REQUIRE(g.device_bytes == 1736);
+  REQUIRE(next_group(std::span{f}.subspan(g.files), 2, limits).rows == 19);
+  auto check_limit = [&](char const* name, auto change) {
+    DYNAMIC_SECTION(name)
+    {
+      change();
+      REQUIRE(next_group(f, 2, limits).files == 1);
+      limits.device_bytes = 1625;
+      REQUIRE_THROWS_AS(next_group(f, 2, limits), std::length_error);
+    }
+  };
+  check_limit("compressed", [&] { --limits.compressed_bytes; });
+  check_limit("host", [&] { --limits.host_bytes; });
+  check_limit("device", [&] { --limits.device_bytes; });
+  check_limit("count", [&] { limits.files = 1; });
+}
+
+TEST_CASE("Paimon append sizes consecutive groups for the projection and available grant",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  constexpr uint64_t mib = 1 << 20;
+  std::vector<file> files;
+  for (int i = 0; i < 8; ++i)
+    files.push_back({"/p/" + std::to_string(i), 2500000, 187500, 4});
+  group_limits limits{8, 32 * mib, 32 * mib, 128 * mib, 2 * mib, 64 * mib};
+  // Two projected columns hit the footer budget first. Five hit the device budget.
+  REQUIRE(next_group(files, 2, limits).files == 7);
+  auto first = next_group(files, 5, limits);
+  REQUIRE(first.files == 6);
+  auto tail = next_group(std::span{files}.subspan(first.files), 5, limits);
+  REQUIRE(tail.files == 2);
+  REQUIRE(first.rows + tail.rows == 1500000);
+  limits.host_bytes *= 2;
+  limits.device_bytes *= 2;
+  REQUIRE(next_group(files, 5, limits).files == files.size());
+
+  // Row 2049 needs another 256 bytes each for data and validity per column.
+  auto remaining         = std::span{files}.last(2);
+  remaining[0].row_count = 2048;
+  remaining[1].row_count = 1;
+  limits.device_bytes    = limits.workspace_bytes + 5000000 + 2 * (16640 + 512);
+  auto both              = next_group(remaining, 2, limits);
+  REQUIRE(both.files == 2);
+  REQUIRE(both.rows == 2049);
+  REQUIRE(both.device_bytes == limits.device_bytes);
+  --limits.device_bytes;
+  auto one = next_group(remaining, 2, limits);
+  REQUIRE(one.files == 1);
+  REQUIRE(one.rows == 2048);
+  REQUIRE(one.device_bytes == limits.workspace_bytes + 2500000 + 2 * (16384 + 256));
+}
+
+TEST_CASE("Paimon append rejects impossible expansion before reservation",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto f   = example().files;
+  auto max = std::numeric_limits<uint64_t>::max();
+  group_limits limits{3, max, max, max, 32, 512};
+  SECTION("empty remainder") { REQUIRE(next_group({}, 1, limits).files == 0); }
+  SECTION("invalid dimensions")
+  {
+    std::size_t columns = 1;
+    auto reject         = [&](char const* name, auto change) {
+      DYNAMIC_SECTION(name)
+      {
+        change();
+        REQUIRE_THROWS_AS(next_group(f, columns, limits), std::invalid_argument);
+      }
+    };
+    reject("no projection", [&] { columns = 0; });
+    reject("no workspace", [&] { limits.workspace_bytes = 0; });
+    reject("no footer budget", [&] { limits.footer_bytes_per_file = 0; });
+    reject("no rows", [&] { f[0].row_count = 0; });
+    reject("no bytes", [&] { f[0].file_size = 0; });
+  }
+  SECTION("reject before unsigned budget subtraction")
+  {
+    auto const bytes = static_cast<uint64_t>(f[0].file_size);
+    auto reject      = [&](char const* name, auto change) {
+      DYNAMIC_SECTION(name)
+      {
+        change();
+        REQUIRE_THROWS_AS(next_group(f, 1, limits), std::length_error);
+      }
+    };
+    reject("host staging", [&] { limits.host_bytes = bytes - 1; });
+    reject("device staging", [&] { limits.device_bytes = bytes - 1; });
+    reject("workspace", [&] { limits.device_bytes = bytes + limits.workspace_bytes - 1; });
+  }
+  SECTION("column and row overflow")
+  {
+    REQUIRE_THROWS_AS(next_group(f, max, limits), std::length_error);
+    f[0].row_count = std::numeric_limits<int32_t>::max();
+    REQUIRE(next_group(f, 1, limits).files == 1);
+    ++f[0].row_count;
+    REQUIRE_THROWS_AS(next_group(f, 1, limits), std::length_error);
+  }
+}
+}  // namespace
+
+TEST_CASE("Paimon append rejects unknown mappings and invalid projection widths",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto s             = example();
+  s.binding          = append_split::mapping::same_schema_names;
+  s.projection_count = 1;
+  REQUIRE_NOTHROW(validate(s));
+  REQUIRE(s.projection().size() == 1);
+  REQUIRE(s.projection().front().id == 7);
+  auto reject = [&](char const* name, auto change) {
+    DYNAMIC_SECTION(name)
+    {
+      change();
+      REQUIRE_THROWS_AS(validate(s), std::invalid_argument);
+    }
+  };
+  reject("unknown mapping", [&] { s.binding = static_cast<append_split::mapping>(2); });
+  reject("empty", [&] { s.projection_count = 0; });
+  reject("past end", [&] { s.projection_count = 3; });
+  reject("collision outside projection", [&] { s.fields.back().name = "price"; });
+  reject("negative field ID", [&] { s.fields.back().id = -1; });
+  reject("empty name", [&] { s.fields.back().name.clear(); });
+  reject("nested name", [&] { s.fields.back().name = "a.b"; });
+  reject("precision below DECIMAL64", [&] { s.fields.back().precision = 9; });
+  reject("precision above DECIMAL64", [&] { s.fields.back().precision = 19; });
+  reject("negative scale", [&] { s.fields.back().scale = -1; });
+}
+
+TEST_CASE("Paimon scheduled splits must describe one authorized input",
+          "[scan][paimon_append][paimon_append_host][paimon_append_schedule]")
+{
+  auto first = std::make_shared<append_split>(example());
+  auto next  = std::make_shared<append_split>(*first);
+  next->split_index++;
+  next->files = {{"/p/d", 45, 1, 4}};
+  std::vector<std::shared_ptr<append_split const>> splits{first, next};
+  REQUIRE_NOTHROW(validate_input(splits));
+  auto reject = [&](char const* name, auto change) {
+    DYNAMIC_SECTION(name)
+    {
+      change();
+      REQUIRE_THROWS_AS(validate_input(splits), std::invalid_argument);
+    }
+  };
+  reject("missing input", [&] { splits.clear(); });
+  reject("missing split", [&] { splits.back().reset(); });
+  reject("unproven second split", [&] { next->admission = append_split::eligibility::unknown; });
+  reject("snapshot", [&] { ++next->snapshot_id; });
+  reject("schema", [&] {
+    ++next->schema_id;
+    ++next->files.front().schema_id;
+  });
+  reject("mapping", [&] { next->binding = append_split::mapping::same_schema_names; });
+  reject("field order", [&] { std::swap(next->fields[0], next->fields[1]); });
+  reject("projection", [&] { next->projection_count = 1; });
+  reject("split alias", [&] { next->split_index = first->split_index; });
+  reject("file alias", [&] { next->files.front() = first->files.back(); });
+}
+
+TEST_CASE("Paimon MERGE reads metadata and payload before resolving versions",
+          "[scan][paimon_append_host][paimon_mor]")
+{
+  append_split split{1,
+                     0,
+                     0,
+                     {{0, "o_orderkey", 0, 0, false},
+                      {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                      {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                      {1, "o_custkey", 0, 0, true},
+                      {1073741823, "_KEY_o_orderkey", 0, 0, false}},
+                     {{"/a", 1024, 1, 0}},
+                     append_split::eligibility::merge,
+                     append_split::mapping::field_ids,
+                     4};
+  REQUIRE_NOTHROW(validate(split));
+  auto reject = [&](char const* name, auto change) {
+    DYNAMIC_SECTION(name)
+    {
+      change();
+      REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
+    }
+  };
+  reject("missing kind", [&] { split.projection_count = 2; });
+  reject("wrong width", [&] { split.fields[2].signed_byte = false; });
+  reject("key shadow", [&] { split.fields.pop_back(); });
+  reject("wrong order", [&] { std::swap(split.fields[0], split.fields[1]); });
+  reject("DV route", [&] { split.admission = append_split::eligibility::raw_dv; });
+}
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
+          "[scan][paimon_append_host][paimon_mor]")
+{
+  constexpr uint64_t mib = 1 << 20;
+  constexpr int64_t rows = 788000;
+  std::vector<file> files{{"/a", 8 * mib, rows, 0}, {"/b", 8 * mib, rows, 0}};
+  merge_layout layout{{{"/a", rows, 0, rows - 1}, {"/b", rows, 0, rows - 1}}, {{{{0}, {1}}}}};
+  group_limits limits{8, 32 * mib, 64 * mib, 256 * mib, 2 * mib, 64 * mib};
+  auto charge          = [&] { return whole_merge_group(files, layout, limits); };
+  auto const decode    = next_group(files, 4, limits, false, true);
+  auto const copy      = 2 * decoded_column_bytes(decode.rows);
+  auto const workspace = deduplicate_workspace(layout, limits.files);
+  limits.device_bytes  = decode.device_bytes + copy + workspace;
+  auto q               = charge();
+  REQUIRE(q.files == 2);
+  REQUIRE(q.rows == 2 * rows);
+  REQUIRE(q.device_bytes == 16 * mib + 64 * mib + 3 * decoded_column_bytes(rows * 2) +
+                              decoded_column_bytes(rows * 2, 1));
+  REQUIRE(q.delivery_bytes == 25610240);
+  REQUIRE(q.post_decode_bytes(limits.device_bytes) == workspace);
+  SECTION("one byte short")
+  {
+    --limits.device_bytes;
+    REQUIRE_THROWS_AS(charge(), std::length_error);
+    ++limits.device_bytes;
+    REQUIRE(charge().post_decode_bytes(limits.device_bytes) == workspace);
+  }
+  SECTION("only one compressed input fits")
+  {
+    limits.compressed_bytes = 8 * mib;
+    REQUIRE_THROWS_AS(charge(), std::length_error);
+  }
+  SECTION("missing run")
+  {
+    files.pop_back();
+    REQUIRE_THROWS_AS(charge(), std::invalid_argument);
+  }
+  SECTION("different file order")
+  {
+    std::swap(files.front(), files.back());
+    REQUIRE_THROWS_AS(charge(), std::invalid_argument);
+  }
+  SECTION("additional payload")
+  {
+    layout.payload.push_back({merge_field::bigint});
+    REQUIRE_THROWS_AS(charge(), std::invalid_argument);
+  }
+  SECTION("different value type")
+  {
+    layout.payload.front().type = merge_field::date;
+    REQUIRE_THROWS_AS(charge(), std::invalid_argument);
+  }
+  SECTION("multiple groups")
+  {
+    layout.groups.push_back({{{1}}});
+    REQUIRE_THROWS_AS(charge(), std::invalid_argument);
+  }
+}
+
+#endif
+TEST_CASE("Paimon DV reserves aligned window descriptors, mask and both copies",
+          "[scan][paimon_append_host][paimon_dv]")
+{
+  // Two 120-byte windows fit a single 256-byte allocation without the
+  // two run descriptors. With them the upload rounds to 512 bytes.
+  std::vector<file> files{{"/a", 1024, 960, 0}, {"/b", 1024, 960, 0}};
+  group_limits limits{2, 2048, 4096, 1 << 20, 32, 1024};
+  auto const decode   = next_group(files, 2, limits);
+  auto const copy     = 2 * decoded_column_bytes(1920);
+  limits.device_bytes = decode.device_bytes + 2 * copy + 512 + 2048;
+  auto exact          = next_group(files, 2, limits, true);
+  REQUIRE(exact.files == 2);
+  REQUIRE(exact.bitmap_bytes == 240);
+  REQUIRE(exact.host_bytes == 2048 + 64 + 240);
+  REQUIRE(exact.post_decode_bytes(limits.device_bytes) == copy + 512 + 2048);
+  --limits.device_bytes;
+  REQUIRE(next_group(files, 2, limits, true).files == 1);
+}
+
+TEST_CASE("Paimon rejects an oversized later file before the first grant",
+          "[scan][paimon_append][paimon_append_host][paimon_append_schedule]")
+{
+  auto split = std::make_shared<append_split>(example());
+  std::vector<std::shared_ptr<append_split const>> splits{split};
+  group_limits limits{1, 110, 142, 1646, 32, 512};
+  REQUIRE_NOTHROW(validate_input(splits, limits));
+  auto reject = [&](char const* name, auto change) {
+    DYNAMIC_SECTION(name)
+    {
+      change();
+      REQUIRE_THROWS_AS(validate_input(splits, limits), std::length_error);
+    }
+  };
+  reject("same split", [&] { split->files.back().file_size = 111; });
+  reject("later split", [&] {
+    auto tail = std::make_shared<append_split>(*split);
+    tail->split_index++;
+    tail->files = {{"/p/d", 90, 33, 4}};
+    splits.push_back(tail);
+  });
+}
+
+TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk boundary",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto owner = std::make_shared<std::vector<append_split>>(9, example());
+  physical_inputs inputs;
+  for (size_t i = 0; i < owner->size(); ++i) {
+    auto& split       = owner->at(i);
+    split.split_index = i;
+    split.files       = {{"/p/" + std::to_string(i), 90, 17, 4}};
+    inputs.emplace_back(owner, &split);
+  }
+  group_limits limits{8, 1024, 2048, 1 << 20, 32, 512};
+  validate_input(inputs, limits);
+  auto reads = pack_append_reads(inputs, limits);
+  REQUIRE(reads.size() == 3);
+  REQUIRE(reads[0]->files.size() == 4);
+  REQUIRE(reads[1]->split_index == 4);
+  REQUIRE(reads[2] == inputs[8]);
+  uint64_t remaining = limits.workspace_bytes;
+  REQUIRE(admit_chunk(512, remaining, false));
+  REQUIRE_FALSE(admit_chunk(1, remaining, true));
+  REQUIRE_THROWS_AS(admit_chunk(1, remaining, false), std::length_error);
+  append_progress progress;
+  size_t index = 0, first = 0;
+  progress.publish(2);
+  progress.advance(reads, index, first);
+  progress.advance(reads, index, first);
+  REQUIRE(reads[index]->files[first].path == "/p/2");
+  progress.publish(2);
+  progress.advance(reads, index, first);
+  REQUIRE(reads[index]->files[first].path == "/p/4");
+  for (auto route : {append_split::eligibility::merge, append_split::eligibility::raw_dv}) {
+    owner->front().admission = route;
+    REQUIRE(pack_append_reads(inputs, limits).empty());
+  }
+}

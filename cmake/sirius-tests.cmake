@@ -20,6 +20,11 @@ set_target_properties(
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.
+get_property(_paimon_native GLOBAL PROPERTY SIRIUS_PAIMON_NATIVE_SCAN)
+if(_paimon_native)
+  target_compile_definitions(sirius_unittest PRIVATE SIRIUS_PAIMON_NATIVE_SCAN=1)
+endif()
+
 set_target_properties(sirius_unittest PROPERTIES ENABLE_EXPORTS ON)
 # Load Sirius in a DuckDB-only host to avoid a second embedded engine copy.
 add_executable(sirius_extension_host test/cpp/utils/duckdb_extension_host.cpp)

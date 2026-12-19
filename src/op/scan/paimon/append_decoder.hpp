@@ -1,0 +1,95 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "io/ioctx_resolver.hpp"
+#include "op/scan/gpu_ingestible_types.hpp"
+#include "op/scan/paimon/append_group.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/deletion_visibility.hpp"
+#endif
+#include "op/scan/parquet_materialize.hpp"
+#include "op/scan/row_lineage.hpp"
+#include "scan_manager/preparation_stop_token.hpp"
+
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+
+#include <functional>
+
+namespace sirius::op::scan::paimon_parquet {
+// One grant from the execution budget. The caller retains its scan/plan owner
+// in this lease. An empty result signals transient pressure, never EOF.
+// Exceptions propagate unchanged. A budget abort (operation_canceled)
+// alone is not a user interrupt. The query owner signals that separately.
+using reserve_group = std::function<std::shared_ptr<void const>(group_size const&)>;
+
+// Keep the grant until after scan_info releases its datasource references.
+struct group_owner {
+  std::shared_ptr<void const> lease;
+  std::shared_ptr<append_split const> split;
+};
+
+struct prepared_group final : group_owner, scan_info {
+  prepared_group(group_owner owner, std::vector<fadvise_entry> hints);
+  // Scheduled units are numbered in claim order within a contract and generation.
+  uint64_t generation{}, unit{};
+  std::size_t first_file{};
+  group_size charge{};
+  // Read and output allocations share a cap until the synchronous read
+  // retires. Only output can remain charged to this resource afterwards.
+  uint64_t buffer_limit{};
+  row_lineage positions;
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  std::vector<file_deletions> deletions;
+#endif
+  std::vector<parquet_source> sources;
+  cudf::io::parquet_reader_options options =
+    cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
+
+  std::size_t estimated_bytes() const noexcept override;
+  std::size_t preparation_bytes() const noexcept override { return charge.host_bytes; }
+};
+
+// Direct fixture entry for tests of the worker and file lifetime. Production
+// scans use make_append_source and decode_scheduled in append_source.hpp.
+namespace testing {
+std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
+                                        std::size_t first_file,
+                                        scan_contract_id contract,
+                                        group_limits limits,
+                                        reserve_group const& reserve,
+                                        io::ioctx_resolver const& resolve,
+                                        scan_manager::preparation_stop_token stop);
+
+}  // namespace testing
+
+// The table's buffers retain a reference to device. Keep both at stable
+// addresses and lend only a view to downstream operations.
+class decoded_group {
+ public:
+  decoded_group(decoded_group const&)            = delete;
+  decoded_group& operator=(decoded_group const&) = delete;
+  prepared_group const& source() const { return *input; }
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  std::vector<file_deletions> take_deletions() { return std::move(input->deletions); }
+#endif
+  cudf::table_view view() const { return columns->view(); }
+
+ private:
+  std::unique_ptr<prepared_group> input;
+  rmm::mr::limiting_resource_adaptor device;
+  std::unique_ptr<cudf::table> columns;
+  decoded_group(std::unique_ptr<prepared_group> group, rmm::device_async_resource_ref mr);
+  friend std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group>,
+                                               ::cuda::stream_ref,
+                                               rmm::device_async_resource_ref,
+                                               scan_manager::preparation_stop_token);
+};
+
+// Consumes the task exactly once. Keep the result through last device use and
+// keep the borrowed stream and upstream resource alive through result destruction.
+// Cancellation is checked around the synchronous materialization call. A stop
+// request does not interrupt reads inside that call.
+std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
+                                      ::cuda::stream_ref stream,
+                                      rmm::device_async_resource_ref mr,
+                                      scan_manager::preparation_stop_token stop);
+}  // namespace sirius::op::scan::paimon_parquet
