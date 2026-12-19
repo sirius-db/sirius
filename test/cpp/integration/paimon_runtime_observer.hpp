@@ -193,9 +193,7 @@ inline void observe(std::filesystem::path const& output, std::initializer_list<r
 
   std::ostringstream receipt;
   receipt << "{\"pid\":" << ::getpid() << ",\"binary_sha256\":\"" << exe.digest
-          << "\",\"maps_sha256\":\"" << detail::digest_bytes(maps) << "\",\"exe\":";
-  detail::write(receipt, exe);
-  receipt << ",\"images\":{";
+          << "\",\"maps_sha256\":\"" << detail::digest_bytes(maps) << "\",\"images\":{";
   bool first = true;
   for (auto const& role : roles) {
     Dl_info owner{};

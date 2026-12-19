@@ -297,7 +297,15 @@ def file_mappings(raw):
 
 
 def verify_runtime_identity(
-    raw, maps, result, expected, binary_sha, child_pid, native_modules=None
+    raw,
+    maps,
+    result,
+    expected,
+    binary_sha,
+    child_pid,
+    native_modules=None,
+    *,
+    forced_cpu=False,
 ):
     identity = json.loads(raw, object_pairs_hook=unique_object)
     if "native_sdk_modules" in identity:
@@ -341,25 +349,28 @@ def verify_runtime_identity(
         if entry not in mapped:
             raise ValueError(f"Runtime image absent from measured mappings for {role}")
     # The SDK loads plug-ins lazily. The forced CPU control must not map them.
+    known_files = {entry[1:] for entry in allowed}
     for role, pin in (native_modules or {}).items():
         path = Path(pin["path"])
         metadata = module_file_identity(path)
         if any(pin[key] != value for key, value in metadata.items()):
             raise ValueError(f"Native SDK module changed since preflight for {role}")
-        allowed.add(
-            (str(path), os.major(pin["device"]), os.minor(pin["device"]), pin["inode"])
-        )
+        file_id = (os.major(pin["device"]), os.minor(pin["device"]), pin["inode"])
+        known_files.add(file_id)
+        if not forced_cpu:
+            allowed.add((str(path), *file_id))
     # Reject duplicate, stale, and unrequested provider, backend and SDK images.
     for entry in mapped:
         name = Path(entry[0].removesuffix(" (deleted)")).name
         if entry not in allowed and (
-            name.startswith(("libpaimon", "libsirius.so"))
+            entry[1:] in known_files
+            or name.startswith(("libpaimon", "libsirius.so"))
             or name in {"paimon.duckdb_extension", "sirius.duckdb_extension"}
         ):
             raise ValueError(f"Unexpected runtime mapping: {entry[0]}")
     if allowed - mapped:
         raise ValueError(f"Missing SDK module mapping: {sorted(allowed-mapped)}")
-    if native_modules:
+    if native_modules and not forced_cpu:
         identity["native_sdk_modules"] = native_modules
     return identity
 
@@ -812,7 +823,8 @@ def main(argv=None):
                         expected_images,
                         observed,
                         report["process"]["child_pid"],
-                        native_modules if name != "forced-cpu" else None,
+                        native_modules,
+                        forced_cpu=name == "forced-cpu",
                     )
                 )
             report["loaded_module_identity"]["state"] = "PASS"

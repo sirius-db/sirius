@@ -707,14 +707,14 @@ class E2ERunnerTests(unittest.TestCase):
                 inode=path.stat().st_ino,
             )
 
-        def runtime_witness(plugins=(), arms=()):
+        def runtime_witness(plugins=(), arms=(), forced=()):
             return (
                 "import hashlib, json\n"
                 "assert os.environ['SIRIUS_PAIMON_RUNTIME_IDENTITY']=='1'\n"
                 f"images = {images!r}\n"
                 "for role in ('gpu', 'forced-cpu'):\n"
                 "    (root / role / 'result.txt').write_text(f'process_id={os.getpid()}\\n')\n"
-                f"    mapped = list(images.values()) + (list({plugins!r}) if role in {arms!r} else [])\n"
+                f"    mapped = list(images.values()) + (list({plugins!r}) if role in {arms!r} else list({forced!r}))\n"
                 '    maps = \'\'.join(f\'{i+1:x}000-{i+2:x}000 r-xp 00000000 {os.major(image["device"]):x}:{os.minor(image["device"]):x} {image["inode"]} {image["path"]}\\n\' for i,image in enumerate(mapped)).encode()\n'
                 "    (root / role / 'runtime-maps.txt').write_bytes(maps)\n"
                 "    receipt = {'pid': os.getpid(), 'images': images, 'binary_sha256': hashlib.sha256(pathlib.Path(sys.argv[0]).read_bytes()).hexdigest(), 'maps_sha256': hashlib.sha256(maps).hexdigest()}\n"
@@ -835,15 +835,23 @@ class E2ERunnerTests(unittest.TestCase):
             )
             plugins.append(dict(pin, device=p.stat().st_dev, inode=p.stat().st_ino))
         pin_file.write_text(json.dumps(pins))
-        for arms, diagnostic in [
-            (("gpu",), None),
-            ((), "Missing SDK module"),
-            (("gpu", "forced-cpu"), "Unexpected runtime mapping"),
+        alias = self.root / "compat.so"
+        avro = next(
+            p
+            for p in plugins
+            if p["path"] == str(self.root / SHARED_NATIVE_MODULES["sdk_avro"])
+        )
+        os.link(avro["path"], alias)
+        for arms, forced, diagnostic in [
+            (("gpu",), [], None),
+            ((), [], "Missing SDK module"),
+            (("gpu", "forced-cpu"), [], "Unexpected runtime mapping"),
+            (("gpu",), [dict(avro, path=str(alias))], "Unexpected runtime mapping"),
         ]:
             shutil.rmtree(artifacts)
             artifacts.mkdir()
             (self.attempt / "report.json").unlink()
-            script = runtime_witness(plugins, arms)
+            script = runtime_witness(plugins, arms, forced)
             report = self.invoke(
                 ending=ending + script,
                 extra=(*extra, "--require-runtime-identity"),
