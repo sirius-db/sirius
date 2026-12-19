@@ -512,13 +512,15 @@ set(TEST_SOURCES
     test/cpp/integration/test_s3_tpch.cpp)
 # cmake-format: on
 
-if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
-  list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_sdk_merge.cpp)
-  set_property(SOURCE test/cpp/scan/test_paimon_sdk_merge.cpp
-               APPEND PROPERTY INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
-endif()
-
 # Orphaned test files (present in the tree but missing from TEST_SOURCES) are
 # caught by the check-orphan-tests pre-commit hook
 # (scripts/check_orphan_tests.py) rather than a configure-time glob — see
 # test/cpp/orphan_test_allowlist.txt.
+
+if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+  list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_sdk_merge.cpp)
+  set_property(
+    SOURCE test/cpp/scan/test_paimon_sdk_merge.cpp
+    APPEND
+    PROPERTY INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
+endif()
