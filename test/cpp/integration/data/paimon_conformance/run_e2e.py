@@ -237,7 +237,7 @@ def runtime_expectations(inputs, binary):
     owners = {}
     for role, artifact in roles.items():
         alternatives = allowed.get(role)
-        if alternatives is None and role.startswith("sdk_"):
+        if alternatives is None and role in SHARED_NATIVE_MODULES:
             alternatives = {role, backend} if sdk == backend else {role}
         if alternatives is None or artifact not in alternatives:
             raise ValueError(f"Invalid artifact alias for runtime role {role}")
@@ -252,13 +252,18 @@ def runtime_expectations(inputs, binary):
 
 
 def shared_native_modules(images, roles):
-    if roles["sdk"] != "paimon_sdk":
-        return {}
+    shared = roles["sdk"] == "paimon_sdk"
     core_directory = Path(images["sdk"]["path"]).parent
     modules = {}
     for role, filename in SHARED_NATIVE_MODULES.items():
+        if not shared and roles.get(role, roles["backend"]) == roles["backend"]:
+            continue
         pin = images.get(role)
-        if pin is None or Path(pin["path"]) != core_directory / filename:
+        if (
+            pin is None
+            or Path(pin["path"]).name != filename
+            or (shared and Path(pin["path"]).parent != core_directory)
+        ):
             raise ValueError(f"Expected pinned SDK sibling module {role}: {filename}")
         modules[role] = {**pin, **module_file_identity(Path(pin["path"]))}
     return modules
@@ -714,8 +719,9 @@ def main(argv=None):
             native_modules = shared_native_modules(
                 expected_images, report["inputs"]["runtime_images"]
             )
-            for role in native_modules:
-                del expected_images[role]
+            # Embedded plug-ins share the backend anchor. Separate ones use maps.
+            for role in SHARED_NATIVE_MODULES:
+                expected_images.pop(role, None)
         discovery = directory / "discovery"
         discovery.mkdir()
         xml = discovery / "tests.xml"
@@ -765,6 +771,8 @@ def main(argv=None):
             "--out",
             str(directory / "tests.xml"),
         ]
+        if args.group == "pair":
+            command.extend(["--order", "decl"])
         if not signed_cpu:
             warehouse = Path(
                 env.get(

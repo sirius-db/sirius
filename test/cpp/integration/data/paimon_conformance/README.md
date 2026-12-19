@@ -291,8 +291,9 @@ For a shared SDK, pin `sdk_local`, `sdk_avro` and `sdk_parquet` in both
 `libpaimon_avro_file_format.so` and `libpaimon_parquet_file_format.so`
 beside the SDK core. The launcher checks these files against executable
 mappings for the GPU and both history statements. The forced CPU statement
-requires the core without these plug-ins. Standalone signed CPU remains
-a separate control.
+requires the core without these plug-ins. The launcher runs this control first
+because a GPU scan can leave plug-ins loaded for the rest of the process.
+Standalone signed CPU remains a separate control.
 
 With `--require-runtime-identity`, the C++ observer writes Linux
 `runtime-maps.txt` and `runtime-identity.json` beside each `result.txt`.

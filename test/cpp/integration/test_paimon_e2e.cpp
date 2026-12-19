@@ -302,14 +302,15 @@ void qualify_append_snapshot(bool gpu,
 }
 }  // namespace
 
-TEST_CASE("Paimon E2E append snapshot GPU", "[.][paimon_e2e][isolated_context]")
-{
-  qualify_append_snapshot(true, 2, "gpu");
-}
-
+// Run the CPU control before the GPU scan loads process-lifetime SDK plug-ins.
 TEST_CASE("Paimon E2E forced CPU rejects GPU qualification", "[.][paimon_e2e][isolated_context]")
 {
   qualify_append_snapshot(false, 2, "forced-cpu");
+}
+
+TEST_CASE("Paimon E2E append snapshot GPU", "[.][paimon_e2e][isolated_context]")
+{
+  qualify_append_snapshot(true, 2, "gpu");
 }
 
 TEST_CASE("Paimon E2E binds a retained historical snapshot",

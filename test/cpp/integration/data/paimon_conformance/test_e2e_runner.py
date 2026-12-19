@@ -138,6 +138,7 @@ class E2ERunnerTests(unittest.TestCase):
         self.assertEqual(
             r["binary_sha256"], hashlib.sha256(self.binary.read_bytes()).hexdigest()
         )
+        self.assertEqual(r["argv"][-2:], ["--order", "decl"])
         self.assertEqual((self.attempt / "tests.xml").read_text(), XML)
         self.assertEqual(
             r["xml_sha256"],
@@ -808,6 +809,8 @@ class E2ERunnerTests(unittest.TestCase):
         shutil.rmtree(artifacts)
         artifacts.mkdir()
         pins["revisions"].update(revisions)
+        # An embedded format uses the backend's existing image.
+        pins["runtime_images"]["sdk_avro"] = pins["runtime_images"]["backend"]
         pin_file.write_text(json.dumps(pins))
         (self.attempt / "report.json").unlink()
         report = self.invoke(
