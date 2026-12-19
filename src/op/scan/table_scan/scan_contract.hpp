@@ -244,6 +244,7 @@ struct physical_check_counters {
   std::atomic<uint64_t> split_flushed_for_schema{0};
   std::atomic<uint64_t> arrow_batches_imported{0}, arrow_rows_imported{0};
   std::atomic<uint64_t> arrow_schema_drift_refusals{0};
+  std::atomic<uint64_t> ducklake_parallel_snapshot_delete_rows{0};
   std::atomic<uint64_t> iceberg_manifest_walks{0};
   // Manifests delete discovery reads again: each that lists a position delete, and each data
   // manifest of a spec under which a position delete is stored with a partition tuple.
