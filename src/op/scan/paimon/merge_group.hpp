@@ -67,8 +67,8 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
       if (run.empty()) throw std::invalid_argument("Empty Paimon run");
       std::optional<int64_t> previous;
       for (auto i : run) {
-        if (i >= files.size() || seen[i])
-          throw std::invalid_argument("Invalid Paimon run membership");
+        if (i >= files.size()) throw std::invalid_argument("Invalid Paimon file ordinal");
+        if (seen[i]) throw std::invalid_argument("Repeated Paimon merge input");
         seen[i]       = true;
         auto const& f = files[i];
         if (previous && *f.min_key <= *previous)

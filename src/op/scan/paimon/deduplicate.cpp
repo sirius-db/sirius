@@ -1,6 +1,9 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/deduplicate.hpp"
 
+#include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/row_lineage.hpp"
+
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
@@ -8,6 +11,9 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
+#include <cudf/utilities/error.hpp>
+
+#include <rmm/device_uvector.hpp>
 
 #include <stdexcept>
 #include <system_error>
@@ -18,7 +24,95 @@ void require(bool ok, char const* reason)
 {
   if (!ok) throw std::runtime_error(reason);
 }
+
+// Pack the endpoints on the submitting stream. Read them back together
+// instead of constructing and synchronizing a GPU scalar for each key.
+void check_endpoints(merge_layout const& plan,
+                     merge_group const& group,
+                     std::vector<decoded_merge_file> const& files,
+                     std::vector<cudf::table_view> const& chunks,
+                     ::cuda::stream_ref stream,
+                     rmm::device_async_resource_ref mr)
+{
+  auto host = std::make_unique<std::vector<int64_t>>(2 * chunks.size());
+  rmm::device_uvector<int64_t> keys(host->size(), stream, mr);
+  auto unjoined = detail::prepare_unjoined_failure();
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    auto col   = chunks[i].column(0);
+    auto first = col.data<int64_t>();
+    auto last  = first + (col.size() - 1);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      keys.data() + 2 * i, first, sizeof(int64_t), cudaMemcpyDeviceToDevice, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      keys.data() + 2 * i + 1, last, sizeof(int64_t), cudaMemcpyDeviceToDevice, stream.get()));
+  }
+  CUDF_CUDA_TRY(cudaMemcpyAsync(host->data(),
+                                keys.data(),
+                                host->size() * sizeof(int64_t),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  detail::retire_reads(host, stream, unjoined);
+  auto next = host->begin();
+  for (auto const& run : group.runs) {
+    for (auto index : run) {
+      // The descriptor already proves strict order across files. Within
+      // a file, each additional batch must start after the preceding one.
+      auto const& input = plan.files[index];
+      require(*next == *input.min_key, "Paimon MERGE key bounds");
+      auto const count = files[index].batches.size();
+      for (std::size_t i = 1; i < count; ++i) {
+        next += 2;
+        require(next[-1] < *next, "Paimon MERGE unordered run");
+      }
+      require(next[1] == *input.max_key, "Paimon MERGE key bounds");
+      next += 2;
+    }
+  }
+}
 }  // namespace
+
+std::vector<decoded_merge_file> split_merge_input(merge_layout const& layout,
+                                                  lineage_domain const& domain,
+                                                  cudf::table_view decoded,
+                                                  ::cuda::stream_ref stream)
+{
+  if (layout.files.empty() || domain.files.size() != layout.files.size())
+    throw std::invalid_argument("Missing Paimon MERGE positions");
+
+  // Identity lineage can still describe pruned, reordered or overlapping
+  // physical ranges. Require every row exactly once before joining adjacent
+  // row groups into a single zero-copy view per file.
+  std::vector<cudf::size_type> ranges;
+  ranges.reserve(2 * layout.files.size());
+  auto run            = domain.file_runs.begin();
+  cudf::size_type end = 0;
+  for (std::size_t i = 0; i < layout.files.size(); ++i) {
+    auto const& file = layout.files[i];
+    if (domain.files[i].identity != file.path || domain.files[i].rows != file.row_count)
+      throw std::invalid_argument("Paimon MERGE file identity mismatch");
+    if (file.row_count <= 0 || file.row_count > decoded.num_rows() - end)
+      throw std::invalid_argument("Incomplete Paimon MERGE input");
+    int64_t offset = 0;
+    for (; run != domain.file_runs.end() && run->file == i; ++run) {
+      if (run->first != offset || run->count <= 0 || run->count > file.row_count - offset)
+        throw std::invalid_argument("Invalid Paimon MERGE row range");
+      offset += run->count;
+    }
+    if (offset != file.row_count) throw std::invalid_argument("Incomplete Paimon MERGE file");
+    ranges.push_back(end);
+    end += static_cast<cudf::size_type>(offset);
+    ranges.push_back(end);
+  }
+  if (run != domain.file_runs.end() || end != decoded.num_rows())
+    throw std::invalid_argument("Extra Paimon MERGE input");
+
+  auto parts = cudf::slice(decoded, ranges, stream);
+  std::vector<decoded_merge_file> files;
+  files.reserve(layout.files.size());
+  for (std::size_t i = 0; i < layout.files.size(); ++i)
+    files.push_back({domain.files[i].identity, {parts.at(i)}});
+  return files;
+}
 
 std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
   merge_layout const& plan,
@@ -64,10 +158,6 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
     else
       types.emplace_back(field.type == merge_field::date ? id::TIMESTAMP_DAYS : id::INT64);
   }
-  auto key_at = [&](tv batch, cudf::size_type row) {
-    auto key = cudf::get_element(batch.column(0), row, stream, resources);
-    return static_cast<cudf::numeric_scalar<int64_t> const&>(*key).value(stream);
-  };
   cudf::numeric_scalar<int8_t> insert_kind(0, true, stream, resources),
     max_kind(3, true, stream, resources), update_after_kind(2, true, stream, resources);
   merge_stats completed;
@@ -76,7 +166,6 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
     std::vector<tv> chunks;
     int64_t rows = 0;
     for (auto const& run : group.runs) {
-      std::optional<int64_t> previous;
       for (auto index : run) {
         check();
         auto const& input = plan.files[index];
@@ -93,22 +182,18 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
             require(col.type() == types[i] && (i >= 3 || !col.has_nulls()),
                     "Paimon MERGE type or null");
           }
-          auto first_key = key_at(batch, 0);
-          if (remaining == input.row_count)
-            require(first_key == *input.min_key, "Paimon MERGE key bounds");
-          require(!previous || *previous < first_key, "Paimon MERGE unordered run");
           if (batch.num_rows() > 1)
             require(!any(adjacent(batch.column(0), op::GREATER_EQUAL)->view()),
                     "Paimon MERGE unordered run");
-          previous = batch.num_rows() == 1 ? first_key : key_at(batch, batch.num_rows() - 1);
           remaining -= batch.num_rows();
           rows += batch.num_rows();
           chunks.push_back(batch);
         }
         require(remaining == 0, "Paimon MERGE incomplete file");
-        require(*previous == *input.max_key, "Paimon MERGE key bounds");
       }
     }
+    check();
+    check_endpoints(plan, group, files, chunks, stream, mr);
     check();
     // Each chunk is strictly increasing in key, including across boundaries
     // of the same run. Feed views directly to merge without joining runs.

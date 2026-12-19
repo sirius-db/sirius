@@ -21,99 +21,100 @@ TEST_CASE("Paimon requires complete ordered runs and disjoint groups", "[paimon_
   auto& runs = p.groups.front().runs;
   REQUIRE(deduplicate_workspace(p, 3) > 0);
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 2), std::length_error);
-  auto expect_invalid = [&] {
-    REQUIRE_THROWS_AS(deduplicate_workspace(p, 4), std::invalid_argument);
+  auto expect_invalid = [&](char const* reason) {
+    REQUIRE_THROWS_MATCHES(
+      deduplicate_workspace(p, 4), std::invalid_argument, Catch::Matchers::Message(reason));
   };
   SECTION("missing file")
   {
     p.groups.pop_back();
-    expect_invalid();
+    expect_invalid("Missing Paimon merge input");
   }
   SECTION("repeated despite complete membership")
   {
     runs.push_back({0});
-    expect_invalid();
+    expect_invalid("Repeated Paimon merge input");
   }
   SECTION("wrong ordinal")
   {
-    runs[1] = {9};
-    expect_invalid();
+    runs.push_back({9});
+    expect_invalid("Invalid Paimon file ordinal");
   }
   SECTION("missing lower bound")
   {
     p.files[0].min_key.reset();
-    expect_invalid();
+    expect_invalid("Invalid Paimon merge file");
   }
   SECTION("missing upper bound")
   {
     p.files[0].max_key.reset();
-    expect_invalid();
+    expect_invalid("Invalid Paimon merge file");
   }
   SECTION("inverted bounds")
   {
     p.files[0].min_key = 5;
-    expect_invalid();
+    expect_invalid("Invalid Paimon merge file");
   }
   SECTION("empty path")
   {
     p.files[3].path.clear();
-    expect_invalid();
+    expect_invalid("Invalid Paimon merge file");
   }
   SECTION("duplicate identity")
   {
     p.files[3].path = "b";
-    expect_invalid();
+    expect_invalid("Invalid Paimon merge file");
   }
   SECTION("singleton with distinct endpoints")
   {
     p.files[2].max_key = 2;
-    expect_invalid();
+    expect_invalid("Impossible Paimon key bounds");
   }
   SECTION("too many distinct keys for the interval")
   {
     p.files[0].row_count = 4;
-    expect_invalid();
+    expect_invalid("Impossible Paimon key bounds");
   }
   SECTION("missing rows")
   {
     p.files[3].row_count = 0;
-    expect_invalid();
+    expect_invalid("Invalid Paimon merge file");
   }
   SECTION("empty run")
   {
-    runs[0].clear();
-    expect_invalid();
+    runs.emplace_back();
+    expect_invalid("Empty Paimon run");
   }
   SECTION("empty group")
   {
-    runs.clear();
-    expect_invalid();
+    p.groups.emplace_back();
+    expect_invalid("Empty Paimon merge group");
   }
   SECTION("disjoint groups out of order")
   {
     std::swap(p.groups[0], p.groups[1]);
-    expect_invalid();
+    expect_invalid("Overlapping or reversed Paimon groups");
   }
   SECTION("same key split across groups")
   {
     p.files[4].min_key = p.files[4].max_key = 4;
-    expect_invalid();
+    expect_invalid("Overlapping or reversed Paimon groups");
   }
   SECTION("only a later run of the next group overlaps")
   {
     p.files.push_back({"f", 1, 3, 3});
     p.groups[1].runs.push_back({5});
-    expect_invalid();
+    expect_invalid("Overlapping or reversed Paimon groups");
   }
   SECTION("file order")
   {
     runs[0] = {3, 1};
-    expect_invalid();
+    expect_invalid("Unordered Paimon files");
   }
   SECTION("equal adjacent bounds within a run")
   {
     p.files[3].min_key = p.files[3].max_key = 2;
-    expect_invalid();
+    expect_invalid("Unordered Paimon files");
   }
 }
 

@@ -13,11 +13,22 @@
 #include <utility>
 #include <vector>
 
+namespace sirius::op::scan {
+struct lineage_domain;
+}
+
 namespace sirius::op::scan::paimon_parquet {
 struct decoded_merge_file {
   std::string path;
   std::vector<cudf::table_view> batches;
 };
+
+// Borrow the complete decoder output in physical file order. The caller
+// retains the table and validates that no rows were selected or removed.
+std::vector<decoded_merge_file> split_merge_input(merge_layout const& layout,
+                                                  lineage_domain const& domain,
+                                                  cudf::table_view decoded,
+                                                  ::cuda::stream_ref stream);
 
 struct merge_stats {
   uint64_t runs{}, groups{}, input_rows{}, output_rows{};

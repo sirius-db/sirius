@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
 #include "op/scan/paimon/deduplicate.hpp"
+#include "op/scan/row_lineage.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
@@ -218,6 +219,13 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     data[5] = {1, -2, 3, 107};
     REQUIRE_THROWS_WITH(run(), "Paimon MERGE ambiguous sequence");
     data[5].sequence = -3;
+    verify_reopen();
+  }
+  SECTION("a bad first group fails before retry")
+  {
+    data[0].kind = 4;
+    REQUIRE_THROWS_WITH(run(), "Paimon MERGE unknown kind");
+    data[0].kind = 0;
     verify_reopen();
   }
   SECTION("failure in a later group publishes no partial count")
@@ -580,6 +588,83 @@ TEST_CASE("Paimon keeps every winning column and its own validity across sorted 
   }
 }
 
+TEST_CASE("Paimon slices complete physical files before following merge runs",
+          "[paimon_deduplicate]")
+{
+  auto stream = cudf::get_default_stream();
+  merge_layout layout{{{"delta", 2, 1, 3}, {"base", 3, 1, 3}}, {{{{1}, {0}}}}};
+  sirius::op::scan::lineage_domain domain{{{"delta", 2}, {"base", 3}},
+                                          {{0, 0, 1}, {0, 1, 1}, {1, 0, 3}}};
+  auto table = upload({{1, 2, 2, 10}, {3, 2, 3, 30}, {1, 1, 0, 11}, {2, 1, 0, 22}, {3, 1, 0, 33}});
+  auto split = [&] { return split_merge_input(layout, domain, table->view(), stream); };
+  SECTION("overlapping keys across two files with fragmented lineage")
+  {
+    auto files = split();
+    REQUIRE(files.size() == 2);
+    REQUIRE(files[0].batches.size() == 1);
+    REQUIRE(files[0].batches[0].num_rows() == 2);
+    REQUIRE(files[1].batches.at(0).column(0).data<int64_t>() ==
+            table->view().column(0).data<int64_t>() + 2);
+    rows expected{{1, 10}, {2, 22}};
+    auto result = deduplicate(layout,
+                              files,
+                              2,
+                              deduplicate_workspace(layout, 2),
+                              stream,
+                              cudf::get_current_device_resource_ref(),
+                              {});
+    REQUIRE(download(result->view()) == expected);
+  }
+  SECTION("reordered physical files")
+  {
+    std::swap(domain.files[0], domain.files[1]);
+    REQUIRE_THROWS_WITH(split(), "Paimon MERGE file identity mismatch");
+  }
+  SECTION("overlap with unchanged total length")
+  {
+    domain.file_runs[1].first = 0;
+    REQUIRE_THROWS_WITH(split(), "Invalid Paimon MERGE row range");
+  }
+  SECTION("gap")
+  {
+    domain.file_runs[1].first = 2;
+    REQUIRE_THROWS_WITH(split(), "Invalid Paimon MERGE row range");
+  }
+  SECTION("missing final rows")
+  {
+    --domain.file_runs.back().count;
+    REQUIRE_THROWS_WITH(split(), "Incomplete Paimon MERGE file");
+  }
+  SECTION("extra file run")
+  {
+    domain.file_runs.push_back({0, 0, 1});
+    REQUIRE_THROWS_WITH(split(), "Extra Paimon MERGE input");
+  }
+  SECTION("reordered file runs")
+  {
+    std::swap(domain.file_runs[0], domain.file_runs[2]);
+    REQUIRE_THROWS_WITH(split(), "Incomplete Paimon MERGE file");
+  }
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+}
+
+TEST_CASE("Paimon single-row merge keeps an insert in its own group", "[paimon_deduplicate]")
+{
+  auto stream = cudf::get_default_stream();
+  merge_layout layout{{{"only", 1, 7, 7}}, {{{{0}}}}};
+  auto table  = upload({{7, 0, 0, 17}});
+  auto result = deduplicate(layout,
+                            {{"only", {table->view()}}},
+                            1,
+                            deduplicate_workspace(layout, 1),
+                            stream,
+                            cudf::get_current_device_resource_ref(),
+                            {});
+  rows expected{{7, 17}};
+  REQUIRE(download(result->view()) == expected);
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+}
+
 TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_deduplicate]")
 {
   auto stream = cudf::get_default_stream();
@@ -596,6 +681,10 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
                        cudf::get_current_device_resource_ref(),
                        {});
   };
+  auto empty = cudf::slice(table->view(), {0, 0}, stream);
+  files[0].batches.push_back(empty.front());
+  REQUIRE_THROWS_WITH(run(), "Paimon MERGE batch shape");
+  files[0].batches.pop_back();
   auto original       = files[0].batches[0];
   files[0].batches[0] = cudf::table_view{
     {original.column(0), original.column(1), original.column(3), original.column(2)}};
