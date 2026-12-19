@@ -342,7 +342,7 @@ has two forms:
 - `all_gather()` is the same with a wait, for a caller that may block: it returns once every
   worker's table has arrived.
 
-It is used three ways:
+It is used four ways:
 
 - **`SORT_SAMPLE` in distributed mode**, without waiting. Each worker shares up to 1024 evenly
   spaced rows of its sorted sample, and every worker merges them all in worker order. From the same
@@ -458,6 +458,10 @@ It is used three ways:
   go of a summary it copied from host memory.
 - **The description check** (below), with a wait, on the client thread.
 - **The Bloom merge** (below), with a wait.
+- **The complete-group HAVING proof** (`complete_group_pass` in `distributed_plan.cpp`), with a
+  wait, while the plan is built: every worker joins one all-gather for each HAVING above a merge,
+  with or without a key of its own, and sends the key it chose and its files' key ranges; see
+  `enable_complete_group_having` in [Configuration](configuration.md).
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
 the others send. A worker that would ignore the gathered tables uses it, so it never waits on a peer
