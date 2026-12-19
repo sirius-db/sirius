@@ -656,7 +656,8 @@ TEST_CASE_METHOD(late_join_fixture,
   parquet_table(
     "facts",
     "SELECT (i % 4)::BIGINT AS k, CASE WHEN i % 4 = 2 THEN 9e37 ELSE 1 END::DECIMAL(38, "
-    "0) AS x, (i % 10)::DECIMAL(18, 2) AS y FROM range(3000) t(i)");
+    "0) AS x, (i % 10)::DECIMAL(18, 2) AS y, (i % 10)::DECIMAL(19, 4) AS z, (i % "
+    "10)::DECIMAL(20, 4) AS w FROM range(3000) t(i)");
   parquet_table("labels",
                 "SELECT i::BIGINT AS id, 'label' || i AS label FROM range(4) t(i) WHERE i <> 2");
   expect_moved(
@@ -670,8 +671,18 @@ TEST_CASE_METHOD(late_join_fixture,
                "SELECT label, sum(y), sum(k) FROM facts JOIN labels ON k = id GROUP BY label "
                "ORDER BY label",
                3);
-  // TPC-H Q9 over DECIMAL(15, 2) columns sums a DECIMAL(19, 4), a 128-bit input.
-  expect_moved(0, tpch_q9(), names_and_years);
+  // A DECIMAL(19) input is below 10^19, so even 2^63 rows of it sum below 10^38. A DECIMAL(20)
+  // input could overflow on enough rows.
+  expect_moved(1,
+               "SELECT label, sum(z) FROM facts JOIN labels ON k = id "
+               "GROUP BY label ORDER BY label",
+               3);
+  expect_moved(0,
+               "SELECT label, sum(w) FROM facts JOIN labels ON k = id "
+               "GROUP BY label ORDER BY label",
+               3);
+  // TPC-H Q9 over DECIMAL(15, 2) columns sums a DECIMAL(19, 4).
+  expect_moved(1, tpch_q9(), names_and_years);
 }
 
 TEST_CASE_METHOD(late_join_fixture,

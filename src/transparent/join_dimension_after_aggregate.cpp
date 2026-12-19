@@ -358,6 +358,15 @@ std::optional<late_join> find_lookup(aggregate_site const& site,
   return found;
 }
 
+/// Whether every subtotal of a SUM over @p input fits DECIMAL(38), however the rows split by
+/// key: a DECIMAL of at most 19 digits is below 10^19, and DuckDB counts at most 2^63 rows, so a
+/// subtotal stays below 9.3 * 10^37. Its exact sum also merges by key in any order. TPC-H Q9 over
+/// DECIMAL(15, 2) columns sums a DECIMAL(19, 4).
+bool subtotals_fit_decimal38(duckdb::LogicalType const& input)
+{
+  return input.id() == duckdb::LogicalTypeId::DECIMAL && duckdb::DecimalType::GetWidth(input) <= 19;
+}
+
 /// Each aggregate of @p aggregate over its own result, or nothing when one of them is not a plain
 /// one-argument `sum`, `min` or `max` that merges into its own result type. @p grouping says
 /// whether a group above the late join can draw from several lookup keys.
@@ -386,9 +395,11 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
     // separately. A subtotal of a 128-bit input can overflow where the original sum did not.
     // A floating-point sum of several keys adds each key's values first, so a subtotal can
     // overflow or round before another key's values cancel it.
-    if (name == "sum" &&
-        planner::sum_blocker(original.GetChildren()[0]->GetReturnType(), grouping) != nullptr) {
-      return std::nullopt;
+    if (name == "sum") {
+      auto const& input = original.GetChildren()[0]->GetReturnType();
+      if (!subtotals_fit_decimal38(input) && planner::sum_blocker(input, grouping) != nullptr) {
+        return std::nullopt;
+      }
     }
     auto const& type = original.GetReturnType();
     auto function =

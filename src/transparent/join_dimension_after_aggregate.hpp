@@ -49,7 +49,8 @@ inline constexpr duckdb::idx_t max_read_lookup_rows = 100'000;
 /// A second aggregate over the late join merges the groups again, because nothing says the
 /// looked-up columns determine the key: two lookup rows with different keys can carry the same
 /// name. It needs every aggregate to merge with itself, so only one-argument `sum`, `min` and `max`
-/// qualify, and a floating-point `sum` only when each group has one lookup key (see `sum_blocker`).
+/// qualify, a floating-point `sum` only when each group has one lookup key (see `sum_blocker`), and
+/// a 128-bit `sum` only over a DECIMAL of at most 19 digits, whose subtotals cannot overflow.
 /// A row whose foreign key is NULL or has no lookup row is dropped by the late join as the lookup
 /// join dropped it. Leave the join in place if the extra rows or changed multiplicity could
 /// expose a throwing expression or change the number of evaluations of a volatile expression.
