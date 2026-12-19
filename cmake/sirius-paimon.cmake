@@ -28,8 +28,8 @@ target_link_libraries(sirius_shared PRIVATE Paimon::paimon_shared
                                             ${_sirius_paimon_zstd})
 
 if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
-  target_include_directories(sirius_objects SYSTEM PRIVATE
-                            "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
+  target_include_directories(sirius_objects SYSTEM
+                             PRIVATE "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
   target_link_libraries(sirius_core PRIVATE ${CMAKE_DL_LIBS})
   target_link_libraries(sirius_shared PRIVATE ${CMAKE_DL_LIBS})
 endif()

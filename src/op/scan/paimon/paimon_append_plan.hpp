@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "op/scan/paimon/paimon_pool_exhausted.hpp"
 #include "op/scan/paimon/paimon_read_metadata.hpp"
 #include "op/scan/paimon/paimon_split.hpp"
 #include "scan_manager/preparation_stop_token.hpp"

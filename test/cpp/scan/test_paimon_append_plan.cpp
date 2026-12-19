@@ -125,6 +125,17 @@ TEST_CASE("Paimon RAW keeps the grant and checks all writer fields for narrow pr
   refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(p.metadata, {1, 1}); });
   refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(p.metadata, {2}); });
 
+  auto packed = p.metadata;
+  auto at     = packed.schema_json.find('{', packed.schema_json.find(R"("options")"));
+  REQUIRE(at != std::string::npos);
+  packed.schema_json.insert(at + 1, R"("source.split.target-size":"1 mb",)");
+  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(packed, {1}); });
+  packed.schema_json.insert(at + 1,
+                            R"("source.split.open-file-cost":"1 mb","file.compression":"zstd",)");
+  packed.options["source.split.target-size"] = "1 mb";
+  CHECK(classify_paimon_read(packed, {1}) == paimon_split_decision::raw);
+  packed.options["source.split.target-size"] = "1";
+  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(packed, {1}); });
   auto keyed = p.metadata;
   keyed.options.clear();
   keyed.schema_json =

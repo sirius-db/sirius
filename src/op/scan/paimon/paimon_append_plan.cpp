@@ -99,6 +99,19 @@ bool number(yyjson_val* obj, char const* key, int64_t expected)
   return yyjson_is_uint(value) && yyjson_get_uint(value) == uint64_t(expected);
 }
 
+bool packing_key(std::string const& key)
+{
+  return key == "source.split.target-size" || key == "source.split.open-file-cost";
+}
+
+int field_precision(std::string_view type)
+{
+  if (type == "BIGINT") return 0;
+  if (type == "DECIMAL(12, 2)") return 12;
+  if (type == "DECIMAL(15, 2)") return 15;
+  throw paimon_planning_error(paimon_refusal::unsupported, "Unsupported Paimon field");
+}
+
 void table_option(std::string const& key, std::string const& value)
 {
   require((key == "file.format" && value == "parquet") ||
@@ -139,7 +152,15 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   auto opts = yyjson_obj_get(root, "options");
   dv        = false;
   if (empty("primaryKeys")) {
-    object(opts, [](auto const& k, auto v) { table_option(k, text(v)); });
+    auto target = yyjson_obj_get(opts, "source.split.target-size");
+    auto cost   = yyjson_obj_get(opts, "source.split.open-file-cost");
+    if (target || cost)
+      require(target && cost && text(target) == "1 mb" && text(cost) == "1 mb",
+              "Unsupported Paimon table packing");
+    object(opts, [](auto const& k, auto v) {
+      if (packing_key(k) || (k == "file.compression" && text(v) == "zstd")) return;
+      table_option(k, text(v));
+    });
   } else {
 #ifndef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
     require(false, "Keyed Paimon reads require split descriptors");
@@ -157,7 +178,7 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
     auto buckets   = option("bucket");
     auto end       = buckets.data() + buckets.size();
     auto [ptr, ec] = std::from_chars(buckets.data(), end, keyed_buckets);
-    require(ec == std::errc{} && ptr == end && keyed_buckets > 0 &&
+    require(ec == std::errc{} && ptr == end && keyed_buckets > 0 && buckets.front() != '0' &&
               option("file.format") == "parquet" && option("manifest.format") == "avro" &&
               option("merge-engine") == "deduplicate" &&
               (!dv || option("deletion-vectors.enabled") == "true"),
@@ -165,7 +186,7 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
 #endif
   }
   options = m.options;
-  // Keep that fact independent of whether the provider repeats table options.
+  // Keep explicit metadata codecs visible to both scan and read contexts.
   if (auto codec = yyjson_obj_get(opts, "manifest.compression")) {
     auto value             = text(codec);
     auto const& configured = options.try_emplace("manifest.compression", value).first->second;
@@ -177,8 +198,15 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
         (k == "scan.snapshot-id" && m.snapshot_id && v == std::to_string(*m.snapshot_id)) ||
         (k == "read.batch-size" && v == "2048"))
       continue;
+    if (!keyed_buckets && (packing_key(k) || k == "file.compression")) {
+      if (auto stored = yyjson_obj_get(opts, k.c_str())) {
+        require(text(stored) == v, "Conflicting Paimon table property");
+        options.erase(k);
+        continue;
+      }
+    }
     // These read options change packing only. Do not admit arbitrary SDK size expressions.
-    if (k == "source.split.target-size" || k == "source.split.open-file-cost") {
+    if (packing_key(k)) {
       require(!keyed_buckets, "Cannot repack keyed Paimon inputs");
       int64_t bytes{};
       auto end       = v.data() + v.size();
@@ -212,9 +240,9 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
     auto type     = text(yyjson_obj_get(f, "type"));
     bool nullable = !type.ends_with(" NOT NULL");
     if (!nullable) type.resize(type.size() - 9);
+    field_precision(type);
     require(number(f, "id", i) && names.insert(name).second && !name.starts_with("_") &&
-              name.find('.') == name.npos &&
-              (type == "BIGINT" || type == "DECIMAL(12, 2)" || type == "DECIMAL(15, 2)"),
+              name.find('.') == name.npos,
             "Unsupported Paimon field");
     all.push_back({int32_t(i), name, type, nullable});
   }
@@ -233,13 +261,6 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   return result;
 }
 
-// The pinned Avro reader translates bad_alloc into Invalid with only what().
-// Require both the local refusal flag and this marker before reclassifying it.
-struct pool_exhausted final : std::bad_alloc {
-  static constexpr auto marker = "[sirius-paimon-planning-pool]";
-  char const* what() const noexcept override { return marker; }
-};
-
 // Keep the original reservation alive across all SDK borrowers. Reallocation
 // admits both live buffers before copying and freeing the original.
 class planning_pool final : public paimon::MemoryPool {
@@ -253,7 +274,7 @@ class planning_pool final : public paimon::MemoryPool {
     std::lock_guard lock(mutex_);
     if (bytes > limit_ - inner_->CurrentUsage()) {
       refused = true;
-      throw pool_exhausted{};
+      throw paimon_pool_exhausted{};
     }
     return inner_->Malloc(bytes, alignment);
   }
@@ -347,7 +368,7 @@ class planning_filesystem final : public paimon::FileSystem {
       // The caller's binding was checked before planning. Malformed metadata
       // on disk is a read failure, never a reason to replay the query.
       error_ = Status::IOError(e.what());
-    } catch (pool_exhausted const&) {
+    } catch (paimon_pool_exhausted const&) {
       error_ = pool_limit();
     }
     return *error_;
@@ -407,9 +428,10 @@ class planning_filesystem final : public paimon::FileSystem {
     // The pinned SDK preserves the exact status of the failing operation.
     // Never attribute an earlier SDK failure to a later refusal by matching text.
     if (!status.ok() && !(error_ && status.Equals(*error_))) {
-      if (pool_->refused && (status.IsOutOfMemory() ||
-                             (status.IsInvalid() &&
-                              status.message().find(pool_exhausted::marker) != std::string::npos)))
+      if (pool_->refused &&
+          (status.IsOutOfMemory() ||
+           (status.IsInvalid() &&
+            status.message().find(paimon_pool_exhausted::marker) != std::string::npos)))
         throw paimon_planning_error(paimon_refusal::limit, pool_limit().ToString());
       throw std::runtime_error(status.ToString());
     }
@@ -678,12 +700,13 @@ bool matches_writer(descriptor const& d,
       schema->n_children != static_cast<int64_t>(fields.size()) || !schema->children)
     return false;
   for (auto const& field : fields) {
-    auto col = schema->children[field.id];
+    auto col       = schema->children[field.id];
+    auto precision = field_precision(field.type);
     if (!col || !col->release || !col->name || !col->format || col->dictionary || col->n_children ||
         field.name != col->name ||
-        std::string_view(col->format) != (field.type == "BIGINT"           ? "l"
-                                          : field.type == "DECIMAL(15, 2)" ? "d:15,2"
-                                                                           : "d:12,2") ||
+        std::string_view(col->format) != (precision == 0    ? "l"
+                                          : precision == 15 ? "d:15,2"
+                                                            : "d:12,2") ||
         bool(col->flags & ARROW_FLAG_NULLABLE) != field.nullable)
       return false;
   }
@@ -769,12 +792,8 @@ void bind_raw(paimon_append_plan& out,
   std::vector<pq::field> fields;
   std::vector<bool> selected(writer.size());
   auto add = [&](paimon_plan_field const& f) {
-    bool decimal = f.type != "BIGINT";
-    fields.push_back({f.id,
-                      f.name,
-                      decimal ? (f.type == "DECIMAL(15, 2)" ? 15 : 12) : 0,
-                      decimal ? 2 : 0,
-                      f.nullable});
+    auto precision = field_precision(f.type);
+    fields.push_back({f.id, f.name, precision, precision ? 2 : 0, f.nullable});
     selected[f.id] = true;
   };
   for (auto const& f : out.fields)
@@ -877,7 +896,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     owner->scan  = checked(paimon::TableScan::Create(std::move(context)), *fs);
     check_paimon_stop(stop);
     owner->plan = checked(owner->scan->CreatePlan(), *fs);
-  } catch (pool_exhausted const&) {
+  } catch (paimon_pool_exhausted const&) {
     throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
   }
   check_paimon_stop(stop);
@@ -917,7 +936,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
           return out;
         owner->descriptors.clear();
       }
-    } catch (pool_exhausted const&) {
+    } catch (paimon_pool_exhausted const&) {
       throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
     }
   }

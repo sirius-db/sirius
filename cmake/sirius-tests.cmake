@@ -42,6 +42,10 @@ add_dependencies(sirius_unittest sirius_extension_host)
 
 if(SIRIUS_ENABLE_PAIMON_SDK)
   target_link_libraries(sirius_unittest Paimon::paimon_shared)
+  if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    target_include_directories(sirius_unittest SYSTEM
+                               PRIVATE "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
+  endif()
   foreach(module IN ITEMS local_file_system avro_file_format
                           parquet_file_format)
     if(NOT TARGET Paimon::paimon_${module}_shared)

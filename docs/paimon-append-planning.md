@@ -1,4 +1,4 @@
-# Bound Paimon append planning
+# Bound Paimon split planning
 
 This optional CPU component is for testing snapshot selection and resource
 admission before enabling GPU reads. The normal build leaves it disabled.
@@ -16,7 +16,8 @@ fails the scan. An empty binding does no storage I/O.
 Use the intersection of the SQL binding, planner and decoder profiles. The
 planner accepts an unpartitioned append schema (version 3, ID 0) with no
 primary key. Fields have consecutive IDs starting at zero, unique names
-without a leading underscore, and type `BIGINT` or `DECIMAL(12, 2)`, nullable
+without a leading underscore or embedded dot, and type `BIGINT`,
+`DECIMAL(12, 2)` or `DECIMAL(15, 2)`, nullable
 or required. The planner checks the entire schema even for a narrow projection.
 
 The following options are accepted when present. Other table properties and
@@ -34,16 +35,43 @@ determines the actual manifest codec. For Zstd frames without a declared
 size, admission checks a conservative bound before decode. The decoder
 must still validate the actual Parquet footer, codecs and field mappings.
 
-The CPU caller receives field IDs in request order, including filter-only
-columns. Every nonempty split and its plan report
-`missing_split_eligibility`. A test consumer can schedule metadata by split,
-but this result cannot authorize a data read.
-The SDK's append file list does not expose per-split conversion eligibility,
-deletion files or whether a path came from external storage. File names and
-schema IDs also cannot certify actual Parquet footer mappings. See [#2211](https://github.com/sirius-db/sirius/issues/2211).
+Append tables may also specify Zstd data compression and a pair of
+`source.split.target-size` and `source.split.open-file-cost` properties,
+both set to `1 mb`. A provider may repeat these settings exactly. A conflicting
+override is rejected.
+
+## Deciding which splits can be decoded
+
+With the stock SDK below, every nonempty plan reports
+`missing_split_eligibility`. Its append-only `GetFileList()` supplies metadata
+for planning tests and cannot authorize a read.
+
+When the selected SDK exports `paimon/table/source/split_read_descriptor.h`,
+the build enables `SIRIUS_PAIMON_SPLIT_DESCRIPTOR`. Supply
+`SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if CMake cannot find the matching Arrow C
+headers. The planner describes every split against the original plan and the
+same snapshot options, schema and requested field IDs. A missing qualification
+on any split prevents publication of all physical read groups. Check the
+plan decision before submitting any work. A schema classification is only
+an estimate for reserving resources.
+
+* Append requires RAW files. The projection includes filter-only fields and
+  precedes the remaining writer fields for full footer verification.
+* Keyed tables require positive fixed buckets, Parquet, Avro manifests and
+  deduplication. The schema has a required BIGINT key at ID 0 and a nullable
+  BIGINT value at ID 1. Request both in physical order and project SQL output
+  separately. Deletion vectors require RAW with descriptor-owned file
+  associations. The consumer applies masks in original row coordinates.
+* Otherwise keyed reads require MERGE with one complete deduplication group
+  per split. Preserve the descriptor's runs and key bounds. Every file must
+  occur exactly once. The consumer validates run ordering before decode.
+
+The SDK must expose the corresponding capability at runtime. The decoder
+still verifies Parquet footer mappings. These checks do not enable SQL routing
+by themselves. See [#2211](https://github.com/sirius-db/sirius/issues/2211).
 
 Provide explicit byte and row limits plus a reservation for SDK pool requests.
-The reservation lives until the last plan reference is released. Limits cover
+The reservation lives through the last plan or physical split reference. Limits cover
 the numbered snapshot, manifest files, Avro framing counts and conservative
 per-block output bounds. They do not bound the whole process. JSON parsing,
 Avro and Zstd workspaces, STL metadata and later I/O and GPU grants require
@@ -72,6 +100,8 @@ status, including the Avro reader's pool exception marker. Also recheck the
 and the [manifest tasks](https://github.com/apache/paimon-cpp/blob/9520864cb8b222a671eda24cf6c56b48231d63e5/src/paimon/core/operation/file_store_scan.cpp#L329-L390).
 The bound filesystem exposes only retained versions. Its admission state
 depends on the SDK submitting these tasks to the supplied inline executor.
+The metadata filesystem rejects calls from another thread before consulting
+its mutable counters.
 
 ## Share a query budget
 
