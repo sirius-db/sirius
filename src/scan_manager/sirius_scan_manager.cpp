@@ -3263,6 +3263,11 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
     if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
+    // A pin holds every row group of its files. A distributed worker's byte range of a file owns
+    // only some of them, and the other workers read the rest.
+    for (std::size_t i = 0; i < p->resolved_file_paths.size(); ++i) {
+      if (!p->covers_whole_file(i)) { return {}; }
+    }
     return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
