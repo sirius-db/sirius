@@ -2,16 +2,19 @@
 #pragma once
 
 #include "op/scan/paimon/paimon_read_metadata.hpp"
+#include "op/scan/paimon/paimon_split.hpp"
 #include "scan_manager/preparation_stop_token.hpp"
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
 namespace paimon {
 class FileSystem;
-}
+class SplitReadDescriptor;
+}  // namespace paimon
 namespace sirius::op::scan {
 void check_paimon_stop(scan_manager::preparation_stop_token const&);
 
@@ -61,12 +64,9 @@ struct paimon_plan_field {
   std::string name, type;
   bool nullable;
 };
-struct paimon_plan_file {
-  std::string path;
-  int64_t file_size, row_count, schema_id;
-};
+using paimon_plan_file = paimon_parquet::file;
 // A stock SDK file listing cannot establish independent-read eligibility.
-enum class paimon_split_decision { empty, missing_split_eligibility };
+enum class paimon_split_decision { empty, missing_split_eligibility, raw, raw_dv, merge };
 struct paimon_plan_split {
   int32_t bucket;
   std::vector<paimon_plan_file> files;
@@ -80,8 +80,19 @@ struct paimon_append_plan {
   std::vector<paimon_plan_field> fields;
   std::vector<paimon_plan_split> splits;
   using decision = paimon_split_decision;
+  // Aliases keep the bound SDK plan, descriptors and planning grant alive.
+  std::vector<std::shared_ptr<paimon_parquet::append_split const>> raw_splits;
   decision admission;
+  // Borrowed for the lifetime of this plan. Missing or out of range returns null.
+  paimon::SplitReadDescriptor const* descriptor(std::size_t split_index) const;
 };
+
+// Validate the requested IDs and schema before budgeting. Only a plan can authorize I/O.
+paimon_split_decision classify_paimon_read(paimon_read_metadata const&,
+                                           std::vector<int32_t> const&);
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+std::shared_ptr<void> load_paimon_append_modules();
+#endif
 
 // CPU preparation lane only. The caller authenticates an unevolved schema-0 binding, retains local
 // storage and keeps this result through the last consumer. I/O errors (including
