@@ -88,7 +88,7 @@ def check_execution(
             )
             seen.add((split, index))
             require(
-                not {"has_dv", "deleted_positions"}.intersection(event),
+                not {"has_dv", "deleted_positions", "deleted_rows"}.intersection(event),
                 "keyed decode on append scan",
             )
             source = {"source_split_index", "source_file_index"}.intersection(event)
@@ -203,6 +203,9 @@ def check_run(trace, sdk, receipts, warehouse, pid):
         collected = [
             int(x) for x in re.findall(r"^collector_input=(.*)$", receipt, re.M)
         ]
+        require(
+            len(collected) == int(tasks), "expected one collected batch per scan task"
+        )
         if cpu:
             require(
                 not collected and "gpu_device=" not in receipt,

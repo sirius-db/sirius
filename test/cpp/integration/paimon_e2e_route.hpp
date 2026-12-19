@@ -186,7 +186,7 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
         if (operator_id != scan_operator && operator_id != result_collector)
           throw std::runtime_error("Unexpected measured pipeline operator");
         if (operator_id == result_collector &&
-            (!scan_computing || collected || qjson::yyjson_arr_size(batches) == 0))
+            (!scan_computing || collected || qjson::yyjson_arr_size(batches) != 1))
           throw std::runtime_error("Result Collector lacks completed scan input");
         for (std::size_t i = 0; i < qjson::yyjson_arr_size(batches); ++i) {
           auto const batch = quint(qjson::yyjson_arr_get(batches, i));

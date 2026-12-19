@@ -132,6 +132,7 @@ class DecodeTests(unittest.TestCase):
             (0, "field_ids", [1]),
             (0, "optimized_field_ids", [1, 0]),
             (1, "has_dv", True),
+            (1, "deleted_rows", 3),
             (1, "backend", "arrow"),
             (1, "row_groups", []),
             (1, "file_index", 1),
@@ -196,6 +197,28 @@ class DecodeTests(unittest.TestCase):
         for mutate in (cross, skip):
             with self.assertRaises(ValueError):
                 check_run(*fixture(root, 1, mutate=mutate), root, 1)
+
+    def test_one_output_per_scan_task(self):
+        root = Path("/warehouse")
+
+        def two_groups(events):
+            bind, first, second, consume, end = events
+            first.update(files=1)
+            second.update(files=1, first_file=1, unit=1)
+            consume.update(files=1, rows=3)
+            events.insert(
+                3, {**consume, "unit": 1, "first_file": 1, "rows": 1, "batch_id": 1}
+            )
+            end["raw_batches"] = 2
+
+        trace, sdk, receipts = fixture(root, 1, mutate=two_groups)
+        receipts["gpu"] += "collector_input=1\n"
+        with self.assertRaisesRegex(ValueError, "one collected batch"):
+            check_run(trace, sdk, receipts, root, 1)
+        receipts["gpu"] = receipts["gpu"].replace(
+            "gpu_task_starts=1", "gpu_task_starts=2"
+        )
+        check_run(trace, sdk, receipts, root, 1)
 
     def test_process_and_receipt_integrity(self):
         root = Path("/warehouse")

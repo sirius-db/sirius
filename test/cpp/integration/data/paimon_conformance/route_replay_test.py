@@ -138,6 +138,18 @@ class RouteReplay(unittest.TestCase):
         gpu["log"].append(gpu["log"].pop(index))
         self.replay(gpu, 1, "GPU pool end")
 
+    def test_single_scan_task_cannot_collect_two_inputs(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        tasks = gpu["streams"]["Task"]
+        for i, raw in enumerate(tasks):
+            task = json.loads(raw)
+            inputs = task["data"].get("Computing", {}).get("input_batch_ids")
+            if inputs:
+                inputs.append(inputs[0])
+                tasks[i] = json.dumps(task)
+                break
+        self.replay(gpu, 1, "Result Collector lacks completed scan input")
+
     def test_exec_start_count_must_match_completed_tasks(self):
         gpu = copy.deepcopy(self.fixtures["gpu"])
         gpu["observation"][3] += 1
