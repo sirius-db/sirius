@@ -2745,7 +2745,8 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // validated original in place. Identity failures and late errors stay fatal.
     if (retained_paimon && prepared.physical_plan && conn_state->paimon_request() &&
         !conn_state->paimon_request()->preparation_started &&
-        dynamic_cast<NotImplementedException*>(&error))
+        (dynamic_cast<NotImplementedException*>(&error) ||
+         dynamic_cast<sirius::not_implemented_exception*>(&error)))
       permit_original_paimon();
 #endif
     apply_plan_decline_policy(std::current_exception(),

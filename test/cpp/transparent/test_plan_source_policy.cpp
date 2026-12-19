@@ -1925,9 +1925,14 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
   {
     fixture.run_ok("SET enable_paimon_gpu=true");
     fixture.run_ok("SET SESSION sirius_test_inject_provenance_failure=true");
+    auto const before = ctx->get_transparent_execution_stats();
     CHECK(fixture.query_error("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10")
             .find("column aliases") != std::string::npos);
+    auto const failed = ctx->get_transparent_execution_stats();
+    CHECK(failed.classification_failures == before.classification_failures + 1);
     read(query, 2);
+    auto const safe = ctx->get_transparent_execution_stats();
+    CHECK(safe.classification_failures == failed.classification_failures + 1);
     fixture.run_ok("RESET SESSION sirius_test_inject_provenance_failure");
   }
   SECTION("Opaque plans reject risky pruning before execution")
