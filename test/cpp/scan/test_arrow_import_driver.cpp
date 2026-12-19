@@ -2496,7 +2496,8 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
   int allocations                = 0;
   constexpr auto late_read_error = "read failed after stop";
   auto pause                     = [&] {
-    if (!reading.wait_for_release(5s)) {
+    // Leave scheduling slack beyond the coordinator polling deadline.
+    if (!reading.wait_for_release(30s)) {
       read_wait_failed = true;
       throw std::runtime_error("test hold expired");
     }

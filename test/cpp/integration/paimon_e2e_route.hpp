@@ -1,7 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <yyjson.hpp>
+#include "paimon_evidence.hpp"
 
 #include <array>
 #include <cstdint>
@@ -22,62 +22,6 @@
 
 namespace paimon_q {
 namespace {
-std::string read_file(std::filesystem::path const& path)
-{
-  std::ifstream input(path, std::ios::binary);
-  input.exceptions(std::ios::badbit);
-  if (!input.is_open()) throw std::runtime_error("Paimon input file is unreadable");
-  std::string bytes;
-  std::array<char, 4096> buffer;
-  for (;;) {
-    input.read(buffer.data(), buffer.size());
-    bytes.append(buffer.data(), static_cast<std::size_t>(input.gcount()));
-    if (input.eof()) return bytes;
-    if (input.fail()) throw std::runtime_error("Paimon input file read failed");
-  }
-}
-
-namespace qjson = duckdb_yyjson;
-
-void unique_json_keys(qjson::yyjson_val* value)
-{
-  if (qjson::yyjson_is_obj(value)) {
-    std::set<std::string> keys;
-    std::size_t index, size;
-    qjson::yyjson_val *key, *child;
-    yyjson_obj_foreach(value, index, size, key, child)
-    {
-      if (!keys.emplace(qjson::yyjson_get_str(key), qjson::yyjson_get_len(key)).second)
-        throw std::runtime_error("Duplicate Quent JSON key");
-      unique_json_keys(child);
-    }
-  } else if (qjson::yyjson_is_arr(value)) {
-    std::size_t index, size;
-    qjson::yyjson_val* child;
-    yyjson_arr_foreach(value, index, size, child) { unique_json_keys(child); }
-  }
-}
-
-qjson::yyjson_val* qfield(qjson::yyjson_val* object, char const* name)
-{
-  if (!qjson::yyjson_is_obj(object)) throw std::runtime_error("Quent object missing");
-  auto* field = qjson::yyjson_obj_get(object, name);
-  if (!field) throw std::runtime_error("Quent field missing");
-  return field;
-}
-
-std::string qstring(qjson::yyjson_val* value)
-{
-  if (!qjson::yyjson_is_str(value)) throw std::runtime_error("Quent string missing");
-  return {qjson::yyjson_get_str(value), qjson::yyjson_get_len(value)};
-}
-
-std::uint64_t quint(qjson::yyjson_val* value)
-{
-  if (!qjson::yyjson_is_uint(value)) throw std::runtime_error("Quent unsigned integer missing");
-  return qjson::yyjson_get_uint(value);
-}
-
 std::string uuid_text(std::string const& text)
 {
   if (text.size() != 36) throw std::runtime_error("Quent UUID malformed");
@@ -138,7 +82,7 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
                                  std::uint64_t result_collector,
                                  std::uint64_t executing,
                                  std::uint64_t finished,
-                                 std::set<std::uint64_t> const& import_devices,
+                                 std::set<std::uint64_t> const& pool_devices,
                                  std::uint64_t expected_task_starts,
                                  std::uint64_t process_id)
 {
@@ -291,8 +235,7 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
   if (observed_tasks == 0 || observed_tasks != expected_task_starts)
     throw std::runtime_error("Quent Task count does not match independent executor starts");
   if (collected_batches.empty()) throw std::runtime_error("Result-collector inputs missing");
-  if (scan_devices != import_devices)
-    throw std::runtime_error("Native Arrow import and GPU scan devices differ");
+  if (scan_devices != pool_devices) throw std::runtime_error("GPU pool and scan devices differ");
 }
 
 struct isolated_query_observation {
@@ -302,11 +245,6 @@ struct isolated_query_observation {
   std::uint64_t task_starts;
   std::uint64_t process_id;
   bool authenticated_cpu_delegation;
-};
-
-struct expected_snapshot {
-  std::uint64_t id;
-  std::uint64_t rows;
 };
 
 using stream_reader = std::function<std::string(std::string const&)>;
@@ -319,17 +257,20 @@ class cpu_route_rejection final : public std::runtime_error {
   }
 };
 
-void require_gpu(std::string const& log,
-                 std::string const& sql,
-                 stream_reader const& read,
-                 isolated_query_observation const& observation,
-                 expected_snapshot expected)
+struct gpu_window {
+  std::uint64_t device;
+  std::uint64_t execution;
+};
+
+gpu_window require_gpu(std::string const& log,
+                       std::string const& sql,
+                       stream_reader const& read,
+                       isolated_query_observation const& observation)
 {
   std::istringstream input(log);
   std::string line, instance, connection, ordinal, window, query;
   std::string physical_pipeline_id, physical_scan, physical_collector;
-  bool ended                     = false;
-  bool observed_before_execution = false;
+  bool ended = false;
   std::optional<std::uint64_t> pool_device;
   bool pool_end = false;
   static const std::regex begin{
@@ -341,19 +282,6 @@ void require_gpu(std::string const& log,
     R"(^\[gpu_pool\] GPU:([0-9]+) (QueryBegin|QueryEnd) instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) allocated=([0-9]+) bytes peak=([0-9]+) bytes reserved=([0-9]+) bytes$)"};
   static const std::regex physical_pipeline{
     R"(^Pipeline #([0-9]+): GPU_SCAN \(id=([0-9]+)\) -> RESULT_COLLECTOR \(id=([0-9]+)\)$)"};
-  static const std::regex backing{
-    R"(^Paimon reader backing contract=([0-9]+) requested_bytes=([0-9]+) charged_bytes=([0-9]+)$)"};
-  static const std::regex imported{
-    R"(^Native Arrow import joined contract=([0-9]+) generation=([0-9]+) unit=([0-9]+) rows=([0-9]+) device=([0-9]+) attempt=([0-9]+)$)"};
-  static const std::regex eof{
-    R"(^Paimon reader EOF contract=([0-9]+) generation=([0-9]+) attempt=([0-9]+) snapshot=([0-9]+)$)"};
-  static const std::regex driver_detach{
-    R"(^Native Arrow driver ledger detach contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
-  std::string contract, generation, attempt;
-  std::set<std::uint64_t> import_devices;
-  // This binding uses the Arrow driver's serial, zero-based claim sequence.
-  std::uint64_t next_unit = 0, rows = 0;
-  unsigned native_stage = 0;
   while (std::getline(input, line)) {
     std::smatch match;
     if (std::regex_match(line, match, begin)) {
@@ -377,27 +305,17 @@ void require_gpu(std::string const& log,
       line.starts_with("[window] ") || line.starts_with("[gpu_pool] GPU:") ||
       line.starts_with("Pipeline #") ||
       (line.starts_with("query ") && line.find(" telemetry_query=") != std::string::npos);
-    const bool reader_record = line.starts_with("Native Arrow import joined") ||
-                               line.starts_with("Paimon reader EOF") ||
-                               line.starts_with("Native Arrow driver ledger detach");
-    const bool native_record = reader_record || line.starts_with("Paimon reader backing");
+    if (line.starts_with("Native Arrow import") || line.starts_with("Paimon reader") ||
+        line.starts_with("Native Arrow driver"))
+      throw std::runtime_error("Host reader or Arrow import in direct SQL");
     if (ordinal.empty() || ended) {
       if (window_record) throw std::runtime_error("GPU window outside measured SQL execution");
-      if (native_record) throw std::runtime_error("Native evidence outside measured SQL execution");
       continue;
     }
-    if (std::regex_match(line, match, backing)) {
-      auto const contract_id = std::stoull(match[1]);
-      if (!contract.empty() || !window.empty() || contract_id == 0 ||
-          match[1] != std::to_string(contract_id) || std::stoull(match[2]) == 0 ||
-          std::stoull(match[2]) > std::stoull(match[3]))
-        throw std::runtime_error("Paimon backing is ambiguous or uncharged");
-      contract = match[1];
-    } else if (std::regex_match(line, match, window_begin)) {
+    if (std::regex_match(line, match, window_begin)) {
       if (!window.empty() || match[1] != instance || match[2] != connection || match[4] != ordinal)
         throw std::runtime_error("Measured SQL window owner mismatch");
-      window                    = match[3];
-      observed_before_execution = !contract.empty();
+      window = match[3];
     } else if (std::regex_match(line, match, engine_query)) {
       if (window.empty() || match[1] != window || !query.empty() || pool_end ||
           physical_pipeline_id.empty())
@@ -430,39 +348,6 @@ void require_gpu(std::string const& log,
       physical_pipeline_id = match[1].str();
       physical_scan        = match[2].str();
       physical_collector   = match[3].str();
-    } else if (reader_record) {
-      if (query.empty() || !observed_before_execution || pool_end)
-        throw std::runtime_error("Native evidence outside measured GPU execution");
-      if (std::regex_match(line, match, imported) && native_stage == 0) {
-        if (match[1] != contract || (!generation.empty() && match[2] != generation) ||
-            match[2] == "0" || match[2] != std::to_string(observation.planning_generation) ||
-            match[3] != std::to_string(next_unit))
-          throw std::runtime_error("Native Arrow import owner or unit mismatch");
-        auto const imported_attempt = std::stoull(match[6]);
-        if (imported_attempt == 0 || match[6] != std::to_string(imported_attempt) ||
-            (!attempt.empty() && match[6] != attempt))
-          throw std::runtime_error("Native Arrow import attempt is invalid or mismatched");
-        attempt          = match[6];
-        generation       = match[2];
-        auto const count = std::stoull(match[4]);
-        if (match[4] != std::to_string(count) || count == 0 || count > expected.rows - rows)
-          throw std::runtime_error("Unexpected native row count");
-        auto const device = std::stoull(match[5]);
-        if (match[5] != std::to_string(device))
-          throw std::runtime_error("Noncanonical native GPU device");
-        ++next_unit;
-        rows += count;
-        import_devices.emplace(device);
-      } else if (std::regex_match(line, match, eof) && native_stage == 0 && rows == expected.rows &&
-                 match[1] == contract && match[2] == generation && match[3] == attempt &&
-                 match[4] == std::to_string(expected.id)) {
-        native_stage = 1;
-      } else if (std::regex_match(line, match, driver_detach) && native_stage == 1 &&
-                 match[1] == contract && match[2] == generation) {
-        native_stage = 2;
-      } else {
-        throw std::runtime_error("Malformed, out-of-order, or wrong-owner native evidence");
-      }
     } else if (line.starts_with("[window] end ")) {
       auto const expected = "[window] end instance=" + instance + " connection=" + connection +
                             " window=" + window + " query=" + ordinal + " outcome=ok";
@@ -471,22 +356,17 @@ void require_gpu(std::string const& log,
       ended = true;
     } else if (window_record) {
       throw std::runtime_error("Malformed measured GPU window or Quent mapping");
-    } else if (native_record) {
-      throw std::runtime_error("Malformed native evidence");
     }
   }
   if (observation.authenticated_cpu_delegation) {
     if (ordinal.empty()) throw std::runtime_error("Missing measured SQL for CPU delegation");
-    if (!contract.empty() || !window.empty() || observation.task_starts != 0 ||
-        !read("Query").empty() || !read("Task").empty())
+    if (!window.empty() || observation.task_starts != 0 || !read("Query").empty() ||
+        !read("Task").empty())
       throw std::runtime_error("CPU delegation conflicts with GPU evidence");
     throw cpu_route_rejection();
   }
-  if (query.empty() || !ended || !pool_device || !pool_end || native_stage != 2)
-    throw std::runtime_error("Incomplete measured GPU window or native evidence");
-  if (import_devices.size() != 1 || !import_devices.contains(*pool_device))
-    throw std::runtime_error("Native Arrow imports differ from the measured GPU pool device");
-
+  if (query.empty() || !ended || !pool_device || !pool_end)
+    throw std::runtime_error("Incomplete measured GPU window");
   std::map<std::string, std::string> streams;
   for (auto const* name : {"Query",
                            "Plan",
@@ -551,9 +431,10 @@ void require_gpu(std::string const& log,
                               collector_index,
                               lifecycle[2]->timestamp,
                               lifecycle[3]->timestamp,
-                              import_devices,
+                              {*pool_device},
                               observation.task_starts,
                               observation.process_id);
+  return {*pool_device, std::stoull(window)};
 }
 
 }  // namespace

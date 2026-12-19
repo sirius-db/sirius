@@ -1,295 +1,215 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+"""Join the measured SQL windows to the append_basic trace and process-wide SDK counts."""
 
-"""Q01/Q02 assertions for nonempty append scans, independent of the trace backend."""
-
-from collections import Counter
-from dataclasses import dataclass
+import json
 import re
-
-from run_conformance import compare_rows
-
-
-@dataclass(frozen=True)
-class Binding:
-    table: str
-    branch: str
-    snapshot: int
-    schema: int
-    required_ids: tuple[int, ...]
+from pathlib import Path
 
 
-@dataclass(frozen=True)
-class Scan:
-    contract_id: int
-    generation: int
-    binding: Binding
-    decision: str  # authenticated choice for this binding
+# Physical inventory of the two committed writes, independent of the reader.
+FILES = (
+    ("data-d4e61164-1465-4a7e-9d93-a24709c43615-0.parquet", 3),
+    ("data-0e37a213-7502-41ca-a735-1ce737074985-0.parquet", 1),
+)
 
 
-@dataclass(frozen=True)
-class RowGroup:
-    path: str
-    index: int
-    rows: int
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
 
 
-@dataclass(frozen=True)
-class Unit:
-    contract_id: int
-    generation: int
-    unit: int
+def unique_object(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate trace field")
+    return obj
 
 
-@dataclass(frozen=True)
-class Decode:
-    key: Unit
-    window: int
-    backend: str
-    required_ids: tuple[int, ...]
-    groups: tuple[RowGroup, ...]
-    completed_ns: int
+def records(raw):
+    require(raw.endswith(b"\n"), "missing or truncated trace")
+    return [
+        json.loads(line, object_pairs_hook=unique_object)
+        for line in raw[:-1].decode().split("\n")
+    ]
 
 
-@dataclass(frozen=True)
-class Consumption:
-    key: Unit
-    task: tuple[int, int, int]  # execution window, pipeline, task
-    rows: int
+def number(event, key, minimum=0):
+    n = event[key]
+    require(type(n) is int and minimum <= n < 2**64, f"invalid {key}")
+    return n
 
 
-@dataclass(frozen=True)
-class Operator:
-    task: tuple[int, int, int]
-    name: str
-    completed_ns: int
+def check(record, **expected):
+    for key, value in expected.items():
+        # Python compares booleans and floats equal to integers, including inside arrays.
+        require(json.dumps(record[key]) == json.dumps(value), f"unexpected {key}")
 
 
-def require(condition, reason):
-    if not condition:
-        raise AssertionError(reason)
-
-
-def number(value, minimum=0):
-    return type(value) is int and value >= minimum
-
-
-def check_bindings(expected, scans, generation):
-    require(
-        number(generation, 1) and expected and len(expected) == len(scans), "scan count"
+def check_execution(events, table, snapshot, latest, pid, device, execution, count):
+    """One raw scan. Match each scheduled file group exactly once, before consumption."""
+    require(len(events) >= 4, "incomplete execution")
+    bind, *work, end = events
+    query = number(bind, "query_id", 1)
+    scan = number(bind, "scan_id", 1)
+    check(
+        bind,
+        event="bind",
+        pid=pid,
+        table=str(table),
+        branch="main",
+        schema_id=0,
+        snapshot_id=snapshot,
+        field_ids=[0, 1],
     )
-    for binding, scan in zip(expected, scans, strict=True):
-        actual = scan.binding
-        require(
-            number(scan.contract_id, 1)
-            and number(scan.generation, 1)
-            and scan.generation == generation
-            and number(actual.snapshot, 1)
-            and number(actual.schema)
-            and actual.table
-            and actual.branch
-            and actual.required_ids
-            and all(number(i) for i in actual.required_ids)
-            and len(set(actual.required_ids)) == len(actual.required_ids)
-            and actual == binding,
-            "wrong binding or generation",
-        )
-    require(len({s.contract_id for s in scans}) == len(scans), "duplicate scan")
-
-
-def check_work(scans, plans, decoded, inputs, operators, *, window, start_ns, end_ns):
-    """Compare independent planned groups in binding order with actual device work."""
-    require(
-        number(window, 1) and number(start_ns, 1) and number(end_ns, start_ns + 1),
-        "window",
-    )
-    require(scans and len(plans) == len(scans), "missing plan")
-    expected = {}
-    for scan, units in zip(scans, plans, strict=True):
-        units = tuple(units)
-        require(units, "missing planned units")
-        seen = set()
-        for index, groups in enumerate(units):
-            groups = tuple(groups)
-            require(groups, "empty planned unit")
-            for group in groups:
-                identity = (group.path, group.index)
-                require(
-                    group.path
-                    and number(group.index)
-                    and number(group.rows, 1)
-                    and identity not in seen,
-                    "invalid planned row group",
-                )
-                seen.add(identity)
-            key = Unit(scan.contract_id, scan.generation, index)
-            expected[key] = (scan.binding.required_ids, groups)
-
-    for events in (decoded, inputs):
-        for event in events:
-            k = event.key
+    if "optimized_field_ids" in bind:
+        check(bind, optimized_field_ids=[1, 0])
+    inventory = {
+        str(table / "bucket-0" / name): rows for name, rows in FILES[:snapshot]
+    }
+    pending = {}
+    batches = set()
+    seen = set()
+    used = set()
+    contract = number(work[0], "contract", 1)
+    for event in work:
+        check(event, pid=pid, scan_id=scan, snapshot_id=snapshot, contract=contract)
+        split = number(event, "split_index")
+        first = number(event, "first_file")
+        size = number(event, "files", 1)
+        unit = number(event, "unit")
+        key = split, first, size, unit
+        require(unit not in used, "reused decode unit")
+        if event["event"] == "decode":
+            index = number(event, "file_index")
             require(
-                number(k.contract_id, 1) and number(k.generation, 1) and number(k.unit),
-                "invalid unit identity",
+                first <= index < first + size and (split, index) not in seen,
+                "missing or duplicate file index",
             )
-        require(
-            Counter(e.key for e in events) == Counter(expected.keys()), "unit coverage"
-        )
-
-    completions = {}
-    for event in decoded:
-        require(
-            number(event.window, 1)
-            and event.window == window
-            and event.backend == "cudf",
-            "wrong decode route",
-        )
-        fields, groups = expected[event.key]
-        require(
-            all(number(i) for i in event.required_ids)
-            and event.required_ids == fields
-            and all(number(g.index) and number(g.rows, 1) for g in event.groups)
-            and event.groups == groups,
-            "decode does not match plan",
-        )
-        require(
-            number(event.completed_ns) and start_ns < event.completed_ns <= end_ns,
-            "missing device completion",
-        )
-        completions[event.key] = event.completed_ns
-
-    for event in (*inputs, *operators):
-        require(
-            len(event.task) == 3
-            and all(number(i) for i in event.task)
-            and event.task[0] == window,
-            "foreign task",
-        )
-    tasks = {e.task: e for e in inputs}
-    require(len(tasks) == len(inputs), "duplicate task")
-    scans_done = set()
-    for op in operators:
-        require(
-            number(op.completed_ns) and start_ns < op.completed_ns <= end_ns,
-            "operator outside execution",
-        )
-        require(
-            isinstance(op.name, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", op.name),
-            "invalid operator name",
-        )
-        # A matching window and an increased task counter do not tie an
-        # independent task to any of the SQL inputs.
-        require(op.task in tasks, "unattributed operator task")
-        item = tasks[op.task]
-        require(completions[item.key] <= op.completed_ns, "operator before decode")
-        if op.name == "GPU_SCAN":
-            require(op.task not in scans_done, "unrelated GPU scan")
+            seen.add((split, index))
+            path = event["path"]
+            require(path in inventory, "unexpected or replayed file")
+            check(
+                event,
+                backend="cudf",
+                device=device,
+                stream_joined=True,
+                field_ids=[0, 1],
+                row_groups=[0],
+                rows=inventory.pop(path),
+            )
+            pending.setdefault(key, []).append(event["rows"])
+        else:
             require(
-                number(item.rows, 1)
-                and item.rows == sum(g.rows for g in expected[item.key][1]),
-                "wrong consumed row count",
+                key in pending and len(pending[key]) == size, "incomplete decode group"
             )
-            scans_done.add(op.task)
-    require(scans_done == tasks.keys(), "missing GPU scan")
-
-
-class ForcedCPU(AssertionError):
-    """Only a successful, authenticated CPU execution with no GPU work."""
-
-
-@dataclass(frozen=True)
-class Execution:
-    sql: str
-    generation: int
-    scans: tuple[Scan, ...]
-    columns: list
-    rows: list
-    success: bool
-    gpu_enabled: bool
-    fallback_enabled: bool
-    fallbacks: int
-    sdk_batches: int
-    arrow_imports: int
-    gpu_tasks: int
-    window: int
-    start_ns: int
-    end_ns: int
-    decoded: tuple[Decode, ...]
-    inputs: tuple[Consumption, ...]
-    operators: tuple[Operator, ...]
-
-
-def check_execution(case, sql, bindings, plans, generation, result):
+            check(
+                event,
+                event="consume",
+                query_id=query,
+                operator="GPU_SCAN",
+                input="scheduled_group",
+                rows=sum(pending.pop(key)),
+            )
+            batch = number(event, "batch_id")
+            require(batch not in batches, "duplicate GPU batch")
+            batches.add(batch)
+            used.add(unit)
     require(
-        number(result.start_ns, 1) and number(result.end_ns, result.start_ns + 1),
-        "execution interval",
+        {s for s, _ in seen} == set(range(len({s for s, _ in seen}))),
+        "unexpected split",
     )
+    for split in {s for s, _ in seen}:
+        indices = {i for s, i in seen if s == split}
+        require(indices == set(range(len(indices))), "missing file index")
     require(
-        result.success is True and result.sql == sql and sql,
-        "wrong or failed statement",
+        not inventory and not pending and batches,
+        "incomplete snapshot or unconsumed decode",
     )
-    require(
-        number(result.generation, 1) and result.generation == generation,
-        "stale execution",
+    selector = "" if latest else f", snapshot_from_id={snapshot}"
+    quoted = str(table).replace("'", "''")
+    sql = f"SELECT id, amount FROM paimon_scan('{quoted}'{selector})"
+    check(
+        end,
+        event="complete",
+        execution_id=execution,
+        pid=pid,
+        query_id=query,
+        sql=sql,
+        gpu=True,
+        rows=count,
+        raw_batches=len(batches),
+        fallbacks=0,
+        cpu_scans=0,
+        non_raw_batches=0,
+        arrow_imports=0,
     )
-    check_bindings(bindings, result.scans, generation)
-    require(type(result.rows) is list, "missing result rows")
-    require(result.columns == case["columns"], "wrong SQL types")
-    compare_rows(case, result.rows)
-    require(
-        result.fallback_enabled is False
-        and number(result.fallbacks)
-        and result.fallbacks == 0,
-        "fallback",
-    )
-    require(
-        all(
-            number(n)
-            for n in (result.sdk_batches, result.arrow_imports, result.gpu_tasks)
-        ),
-        "missing execution counters",
-    )
-    if result.gpu_enabled is False:
+
+
+def check_run(trace, sdk, receipts, warehouse, pid):
+    ready, end = records(sdk)
+    check(ready, event="ready", pid=pid)
+    check(end, event="end", pid=pid, attempts=0, batches=0, rows=0)
+    cases = json.loads(Path(__file__).with_name("expectations.json").read_bytes())[
+        "cases"
+    ]
+    windows = []
+    queries = set()
+    for name, receipt in receipts.items():
+        snapshot = 1 if name == "history" else 2
+        key = "append_a" if snapshot == 1 else "append_b"
+        (case,) = [c for c in cases if c["id"] == key]
+        expected = [
+            f"{i},{amount if amount is not None else 'NULL'}"
+            for i, amount in case["rows"]
+        ]
         require(
-            all(s.decision == "forced_cpu" for s in result.scans)
-            and result.gpu_tasks == result.arrow_imports == 0
-            and result.decoded == result.inputs == result.operators == ()
-            and number(result.window)
-            and result.window == 0,
-            "CPU control has GPU work",
+            re.findall(r"^observed_row=(.*)$", receipt, re.M) == expected,
+            "wrong SQL rows",
         )
-        raise ForcedCPU("forced CPU")
-    require(
-        result.gpu_enabled is True
-        and all(s.decision == "direct_decode" for s in result.scans),
-        "missing scan authorization",
-    )
-    require(result.sdk_batches == result.arrow_imports == 0, "SDK or Arrow route")
-    require(
-        result.gpu_tasks == len({op.task for op in result.operators}),
-        "missing GPU tasks",
-    )
-    check_work(
-        result.scans,
-        plans,
-        result.decoded,
-        result.inputs,
-        result.operators,
-        window=result.window,
-        start_ns=result.start_ns,
-        end_ns=result.end_ns,
-    )
-
-
-def check_pair(case, sql, bindings, plans, gpu_generation, gpu, cpu_generation, cpu):
-    require(
-        number(gpu_generation, 1)
-        and number(cpu_generation, 1)
-        and gpu_generation != cpu_generation,
-        "expected distinct execution generations",
-    )
-    check_execution(case, sql, bindings, plans, gpu_generation, gpu)
-    try:
-        check_execution(case, sql, bindings, plans, cpu_generation, cpu)
-    except ForcedCPU:
-        return
-    raise AssertionError("CPU control passed direct decode")
+        require(
+            re.findall(r"^process_id=(.*)$", receipt, re.M) == [str(pid)],
+            "wrong SQL PID",
+        )
+        require("recovery=42 type=BIGINT" in receipt.splitlines(), "missing recovery")
+        ((start, stop),) = re.findall(r"^trace_range=(\d+),(\d+)$", receipt, re.M)
+        start, stop = int(start), int(stop)
+        windows.append((start, stop))
+        cpu = name == "forced-cpu"
+        ((gpu, tasks),) = re.findall(
+            r" gpu_execution=([01]) fallback=false .* gpu_task_starts=(\d+)$",
+            receipt,
+            re.M,
+        )
+        require(
+            int(gpu) == (not cpu) and (int(tasks) > 0) == (not cpu),
+            "wrong GPU activity",
+        )
+        if cpu:
+            require(
+                start == stop
+                and "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection"
+                in receipt.splitlines(),
+                "missing forced CPU rejection",
+            )
+        else:
+            ((device, execution),) = re.findall(
+                r"^gpu_device=(\d+) execution_id=([1-9]\d*)$", receipt, re.M
+            )
+            events = records(trace[start:stop])
+            query = number(events[0], "query_id", 1)
+            require(query not in queries, "replayed query")
+            queries.add(query)
+            check_execution(
+                events,
+                warehouse / "reference.db/append_basic",
+                snapshot,
+                name == "history-latest-control",
+                pid,
+                int(device),
+                int(execution),
+                len(expected),
+            )
+    cursor = 0
+    for start, stop in sorted(windows):
+        require(cursor == start <= stop, "unattributed or overlapping trace")
+        cursor = stop
+    require(cursor == len(trace) > 0, "missing or extra trace")

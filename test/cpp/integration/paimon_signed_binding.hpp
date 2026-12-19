@@ -1,6 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "paimon_e2e_route.hpp"
+#include "paimon_evidence.hpp"
 
 #include <catch.hpp>
 #include <dlfcn.h>
@@ -14,7 +14,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <tuple>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;

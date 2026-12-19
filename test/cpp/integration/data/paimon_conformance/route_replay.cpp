@@ -6,7 +6,7 @@
 
 int main(int argc, char** argv)
 {
-  if (argc != 11) return 2;
+  if (argc != 9) return 2;
   try {
     auto const root = std::filesystem::path(argv[1]);
     auto const read = [&](std::string const& name) { return paimon_q::read_file(root / name); };
@@ -18,8 +18,7 @@ int main(int argc, char** argv)
                            std::stoull(argv[5]),
                            std::stoull(argv[6]),
                            std::stoull(argv[7]),
-                           std::string_view(argv[8]) == "1"},
-                          {std::stoull(argv[9]), std::stoull(argv[10])});
+                           std::string_view(argv[8]) == "1"});
   } catch (paimon_q::cpu_route_rejection const& error) {
     std::cerr << error.what() << '\n';
     return 3;

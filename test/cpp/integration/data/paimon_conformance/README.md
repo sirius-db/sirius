@@ -72,30 +72,21 @@ harness behavior, including rejection of failed, incomplete or undiscovered test
 
 ### Direct Parquet decode
 
-[Q01 and Q02](https://github.com/sirius-db/sirius/issues/2213) distinguish cuDF
-decode from SDK reads followed by GPU import. The harness tests above include
-`test_direct_decode.py`. They use the committed append expectations and model
-per-scan events. They do not run a decoder or qualify the installed build.
+[Q01 and Q02](https://github.com/sirius-db/sirius/issues/2213) require direct
+cuDF reads and an authenticated CPU counterexample. The C++ cases check
+typed rows, session settings, executor starts and the measured Quent pipeline.
+They record the byte range emitted by each SQL statement. After process exit,
+`run_e2e.py` checks the matching bind, file and row-group decodes, GPU scan
+consumption and completion against the committed append writes. Every trace
+byte must belong to a measured window. The SDK must emit a separate ready/end
+pair for the child PID with zero reader attempts, batches and rows. The
+signed CPU control uses its own extension. A passing Catch2 report alone
+cannot qualify a route.
 
-`direct_decode.check_pair` checks the same SQL, ordered inputs and independent
-typed answer for the two executions. Supply distinct execution generations
-independently of the observations. The current checker only accepts operators
-on tasks tied to a scan input. A separate downstream task needs independent
-lineage before it can be attributed to the same query. For each nonempty scan, supply the
-planned units in binding order from the file plan, independently of decode and
-consumer records. Restrict all observations to the measured execution. Compare
-the ordered field IDs, file and row-group identities, completed device work
-and consuming GPU scan tasks. Missing counters must remain unknown. Only
-explicit CPU delegation with no GPU work qualifies as the negative control.
-
-### SDK-to-Arrow reference replay
-
-The reference route checker has a CPU replay suite. It compiles the live C++ checker
-against the pinned DuckDB submodule's yyjson sources. Its fixture retains the
-checker inputs derived from a prior successful GPU and forced-CPU pair. Paths,
-process and telemetry IDs, and the timestamp origin are normalized. The replay
-fixture adds attempt fields to exercise the current import contract. The tests
-replay both inputs and reject targeted changes to their route evidence.
+The CPU replay compiles the same C++ window checker against DuckDB's yyjson.
+It uses normalized telemetry and rejects legacy reader and import records.
+The Python tests exercise the launcher and mutate trace fields. Both are
+checker tests. Use the installed build below for execution evidence.
 
 ```bash
 git submodule update --init --depth=1 duckdb
@@ -138,8 +129,7 @@ home and runs the CPU control on Linux x64 with the digest above. Its build
 artifact retains the discovery and execution XML and the launcher report.
 A missing or changed provider fails the job.
 
-Discovery is mandatory for the signed control and all runs with an input
-receipt. The fixed cases must carry exactly the selected group, hidden and
+Discovery is mandatory for every group. The fixed cases must carry exactly the selected group, hidden and
 isolation tags. The launcher checks case names and the execution filter.
 The signed control pins the writer manifest independently of the selected
 warehouse. Update that digest only after reviewing a regenerated corpus.
@@ -150,7 +140,7 @@ even with unchanged names and rows. Snapshot 1 must yield three typed rows, incl
 After the binder rejects missing snapshot 999, the same connection must resolve
 the latest snapshot to 2 and return all four expected rows. This CPU
 control runs without the native SDK or a GPU. The launcher leaves the Sirius
-forced-CPU rejection, GPU reference, historical GPU case and direct decode
+forced-CPU rejection, GPU pair, historical GPU case and direct decode
 `NOT RUN`. Requesting either GPU group against this host fails.
 
 ### Stock SDK controls on Linux
@@ -162,8 +152,8 @@ weekly and on manual dispatch. The build job compiles the pinned stock SDK and
 archive, revisions and fixtures, then lists and executes each selected group.
 Changes to the Paimon planner, scan source policy or its tests trigger this
 workflow. For the bound-scan veto, the GPU job requires the three policy cases
-and the hidden signed join test. With the session setting, a fourth policy
-case must also run. These tests check routing and delegation. They cannot
+and the hidden signed join test. With the session setting, seven policy
+cases must run. These tests check routing and delegation. They cannot
 establish direct GPU decode.
 Keep the build and test checkouts at the same commit.
 
@@ -192,14 +182,50 @@ relocated build, set `SIRIUS_TEST_PROJECT_ROOT` and
 `SIRIUS_TEST_PAIMON_SDK_LIB_DIR` to the absolute checkout and SDK library
 directories on the test machine.
 
-### SDK-to-Arrow reference and forced-CPU pair
+### Generate deletion-vector tables
 
-This historical control cannot qualify [direct Parquet execution](https://github.com/sirius-db/sirius/issues/2213).
-It requires a build with the older [binding and execution integration](https://github.com/sirius-db/sirius/issues/2212).
-The positive and historical cases require an installed execution path that emits
-the SDK reader, Arrow import, EOF and cleanup records. Enabling SDK compilation
-alone cannot supply those records. The launcher reports the reference result
-separately and always marks direct decode as `NOT RUN`.
+Use a JDK supporting Java source-file launch and a directory containing
+`paimon-bundle-1.3.1.jar`, Hadoop client API and runtime 3.3.6, commons-logging
+1.2 and SLF4J API and simple 1.7.36. With `JARS` pointing to that directory,
+create a fresh local warehouse outside the checkout.
+
+```bash
+corpus=test/cpp/integration/data/paimon_conformance
+out="$(mktemp -d)/tables"
+java -Xmx512m -XX:ActiveProcessorCount=2 -cp "$JARS/*" "$corpus/GenerateDeletionVectors.java" "$out"
+mkdir "$out/links"
+for name in history groups; do ln -s "../$name/tpch.db/dv" "$out/links/$name"; done
+export SIRIUS_TEST_DV_ROOT="$out/links"
+```
+
+The history table has 16 buckets. All four keys land in bucket zero. Snapshot
+4 masks all four original rows, updates three keys and deletes key 2. Snapshot
+6 reinserts key 2. The single-bucket groups table updates six of 12,000 rows
+at snapshot 4. The 16 KiB block setting gives 27 row groups in the first file,
+with groups 4, 9 and 26 starting at rows 1816, 4086 and 11804. Check these
+offsets and the 28-byte history index before using positional assertions.
+Keep one frozen copy for both readers. File UUIDs and timestamps change on
+regeneration. These fixtures cover deletion vectors only. Merge-on-read
+requires separate inputs and an independent primary-key oracle.
+
+### Direct SQL and forced-CPU pair
+
+The stock SDK job discovers both hidden groups and reports their execution
+as `NOT RUN`. Direct execution additionally requires the split descriptor API,
+the native scan and SQL connector, and an SDK build that observes row reads
+through `SIRIUS_PAIMON_TRACE` and writes the adjacent `.sdk` counters.
+Use the same SDK runner with the installed library directory on the loader
+path and a signed provider installed in the current home.
+
+```bash
+SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
+  build/release/test/cpp/sirius_unittest build/paimon-direct --descriptor --sql-policy session
+```
+
+This selects eleven descriptor planning tests in place of the ten stock
+planning tests and runs both hidden groups. The command fails on missing
+trace data. For a separate run with pinned installation receipts, follow
+the steps below.
 
 Use an SDK-enabled Linux `sirius_unittest` with the ordinary Paimon GPU path available,
 a matching Paimon extension and SDK modules, and one reserved GPU. Set the
@@ -225,9 +251,9 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
 The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
 and compare its typed rows to the independent append oracle. The same checker
 requires matched GPU execution for the positive and rejects an authenticated
-CPU delegation with no GPU work for the forced-CPU case. That case also
-requires Sirius to recognize the physical scan through its connector registry. Both probe the
-original connection after the measured query.
+CPU delegation with no GPU work for the forced-CPU case. The CPU witness checks the signed
+callbacks, bound metadata and original DuckDB result collector. Both cases
+probe the same connection after the measured query.
 
 The launcher writes Catch2 XML, process status and child logs in a new attempt
 directory. For qualification, supply a JSON receipt from the frozen build and
@@ -260,8 +286,8 @@ for a shared SDK and use its backend's artifact key for an embedded SDK. A
 separate SDK module such as `sdk_avro` uses its own artifact key. Modules
 embedded with the SDK use its containing backend's key.
 The runtime observer is an additional prerequisite for module checks.
-This checkout only validates its output. The observer must record `runtime-identity.json`
-and raw Linux `runtime-maps.txt` beside each statement's `result.txt`. The JSON
+The C++ cases record raw Linux `runtime-maps.txt` after reading each result.
+The observer must provide `runtime-identity.json` beside each `result.txt`. The JSON
 contains the measured `pid`, the `binary_sha256` from `/proc/self/exe`,
 `maps_sha256` and `images`
 with the same roles and actual mapped `path`, `sha256`, `device` and `inode`.

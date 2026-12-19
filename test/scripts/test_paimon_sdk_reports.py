@@ -13,8 +13,10 @@ import xml.etree.ElementTree as ET
 
 from run_paimon_sdk_tests import (
     GROUPS,
+    CASES,
+    HISTORY_CASES,
     POLICY_CASES,
-    SESSION_CASE,
+    SESSION_REQUIRED,
     SIGNED_CASES,
     SIGNED_SQL,
     read_discovery,
@@ -252,6 +254,11 @@ if not listing:
 tags = "[other]" + tag + "[more]"
 if tag == "[paimon_signed_sql]" and mode != "signed-visible":
     tags = "[.]" + tag
+if tag in ("[paimon_e2e]", "[paimon_e2e_history]"):
+    assert listing
+    tags = "[.][isolated_context]" + tag
+    if mode == "hidden-empty":
+        names = []
 if mode == "tag-wrong":
     tags = "[unrelated]"
 if mode == "tag-missing":
@@ -300,7 +307,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             names["[paimon_sql_policy]"] = sorted(POLICY_CASES)
             policy = "bound" if mode == "bound" else "session"
             if policy == "session":
-                names["[paimon_sql_policy]"].append(SESSION_CASE)
+                names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
+            names["[paimon_e2e]"] = sorted(CASES)
+            names["[paimon_e2e_history]"] = sorted(HISTORY_CASES)
             names[SIGNED_SQL] = sorted(SIGNED_CASES)
             result = subprocess.run(
                 [
@@ -334,9 +343,13 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertTrue((reports / group / "discover.xml").exists())
                 self.assertFalse((reports / group / "run.xml").exists())
                 self.assertFalse((root / "summary").exists())
+            elif mode == "hidden-empty":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((reports / "pair/discover.xml").exists())
+                self.assertFalse((root / "summary").exists())
             elif mode in ("ok", "bound"):
                 self.assertEqual(result.returncode, 0, result.stderr)
-                count = 3 if policy == "bound" else 4
+                count = 3 if policy == "bound" else 7
                 self.assertIn(f"policy: {count} cases passed", result.stdout)
                 self.assertIn("signed-sql: 1 cases passed", result.stdout)
                 for group, (_, minimum, _) in GROUPS.items():
@@ -355,6 +368,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
     def test_entry(self):
         for mode in (
             "ok",
+            "hidden-empty",
             "empty",
             "vacant",
             "hollow",

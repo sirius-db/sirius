@@ -3,11 +3,17 @@
 """Run the SDK-on Catch2 groups and require discovery and execution evidence."""
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
-import re
 import subprocess
-import xml.etree.ElementTree as ET
+import sys
+
+CORPUS = Path(__file__).resolve().parents[1] / "cpp/integration/data/paimon_conformance"
+sys.path.insert(0, str(CORPUS))
+from catch_reports import read_discovery, verify_execution  # noqa: E402
+from run_e2e import CASES, HISTORY_CASES  # noqa: E402
 
 
 PLAN_CASES = {
@@ -30,6 +36,12 @@ POLICY_CASES = {
 }
 
 SESSION_CASE = "Paimon GPU planning is a session request"
+SESSION_REQUIRED = {
+    SESSION_CASE,
+    "A Paimon planning decline returns the snapshot bound before publication",
+    "Paimon authentication reports an unavailable or untrusted provider",
+    "Only safe opaque Paimon predicates can use the original CPU plan",
+}
 SIGNED_SQL = "[paimon_signed_sql]"
 SIGNED_CASES = {"Bound Paimon joins keep their original rows or fail before execution"}
 
@@ -53,164 +65,44 @@ GROUPS = {
 }
 
 
-def unique_names(names):
-    if (
-        not names
-        or not all(n and n.strip() for n in names)
-        or len(names) != len(set(names))
-    ):
-        raise ValueError("missing or duplicate Catch2 case names")
-    return set(names)
-
-
-def check_structure(root, children):
-    for node in root.iter():
-        if (node.tail or "").strip() or (
-            node.tag in children and (node.text or "").strip()
-        ):
-            raise ValueError(f"unexpected text in Catch2 {node.tag}")
-        allowed = children.get(node.tag, ())
-        if any(item.tag not in allowed for item in node):
-            raise ValueError(f"unexpected Catch2 child in {node.tag}")
-
-
-def valid_location(filename, line):
-    return bool((filename or "").strip() and re.fullmatch(r"[1-9][0-9]*", line or ""))
-
-
-def matches_group(tags, selector):
-    if selector == SIGNED_SQL:
-        return tags == "[.]" + SIGNED_SQL
-    tokens = re.findall(r"\[[^\[\]]+\]", tags)
-    return (
-        "".join(tokens) == tags
-        and len(tokens) == len({token.casefold() for token in tokens})
-        and selector in tokens
-        and all(tag[1].isalnum() for tag in tokens)
-    )
-
-
-def read_discovery(discovery_path, selector, minimum, required):
-    discovery = ET.parse(discovery_path).getroot()
-    if discovery.tag != "MatchingTests":
-        raise ValueError("unexpected Catch2 discovery report")
-    check_structure(
-        discovery,
-        {
-            "MatchingTests": {"TestCase"},
-            "TestCase": {"Name", "Tags", "ClassName", "SourceInfo"},
-            "SourceInfo": {"File", "Line"},
-        },
-    )
-    cases = discovery.findall("TestCase")
-    if any(
-        len(case.findall("Name")) != 1
-        or len(case.findall("Tags")) != 1
-        or len(case.findall("ClassName")) != 1
-        or not matches_group(case.findtext("Tags") or "", selector)
-        for case in cases
-    ):
-        raise ValueError(f"discovery returned a case outside {selector}")
-    discovered = unique_names([case.findtext("Name") for case in cases])
-    locations = {}
-    for case in cases:
-        (source,) = case.findall("SourceInfo")
-        (filename,) = source.findall("File")
-        (line,) = source.findall("Line")
-        if not valid_location(filename.text, line.text):
-            raise ValueError("missing Catch2 test location")
-        locations[case.findtext("Name")] = (filename.text, line.text)
-    if len(discovered) < minimum:
-        raise ValueError(
-            f"discovered {len(discovered)} cases, expected at least {minimum}"
+def run_direct(binary, reports):
+    """Use the same installed binary and provider as the signed SQL controls."""
+    with binary.open("rb") as stream:
+        sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    for group in ("pair", "history"):
+        root = reports.resolve() / group
+        telemetry = root / "telemetry"
+        telemetry.mkdir(parents=True)
+        config = root / "integration.yaml"
+        config.write_text(
+            (CORPUS.parents[1] / "integration.yaml").read_text()
+            + "\n  telemetry:\n    enable_quent: true\n    enable_nvtx: false\n"
+            + f"    output_directory: {json.dumps(str(telemetry))}\n"
         )
-    if missing := required - discovered:
-        raise ValueError(
-            f"required Catch2 cases were not discovered: {sorted(missing)}"
+        env = dict(
+            os.environ,
+            SIRIUS_PAIMON_E2E_ARTIFACTS=str(root),
+            SIRIUS_METADATA_TEST_WAREHOUSE=str(CORPUS / "warehouse"),
+            SIRIUS_TEST_INTEGRATION_CONFIG=str(config),
+            SIRIUS_TEST_LOG_DIR=str(root),
+            SIRIUS_TEST_SINGLE_GPU="1",
         )
-
-    return locations
-
-
-def verify_execution(execution_path, selector, locations):
-    discovered = locations.keys()
-    execution = ET.parse(execution_path).getroot()
-    if (
-        execution.tag != "Catch2TestRun"
-        or execution.get("filters") != selector
-        or execution.get("xml-format-version") != "3"
-    ):
-        raise ValueError("unexpected Catch2 execution report")
-    body = {"Expression", "Section", "Info", "Warning"}
-    check_structure(
-        execution,
-        {
-            "Catch2TestRun": {"TestCase", "OverallResults", "OverallResultsCases"},
-            "TestCase": body | {"OverallResult"},
-            "Section": body | {"OverallResults"},
-            "OverallResult": {"StdOut", "StdErr"},
-            "OverallResults": set(),
-            "OverallResultsCases": set(),
-            "Expression": {"Original", "Expanded"},
-        },
-    )
-    cases = execution.findall("TestCase")
-    if any(not matches_group(case.get("tags", ""), selector) for case in cases):
-        raise ValueError(f"execution returned a case outside {selector}")
-    executed = unique_names([case.get("name") for case in cases])
-    if executed != discovered:
-        raise ValueError(
-            f"execution differs from discovery: missing {sorted(discovered - executed)}, "
-            f"unexpected {sorted(executed - discovered)}"
+        subprocess.run(
+            [
+                sys.executable,
+                str(CORPUS / "run_e2e.py"),
+                "--group",
+                group,
+                "--binary",
+                str(binary),
+                "--sha256",
+                sha,
+                "--output",
+                str(root),
+            ],
+            env=env,
+            check=True,
         )
-    expected = {
-        "successes": str(len(discovered)),
-        "failures": "0",
-        "expectedFailures": "0",
-        "skips": "0",
-    }
-    totals = execution.findall("OverallResultsCases")
-    if len(totals) != 1 or totals[0].attrib != expected:
-        raise ValueError("Catch2 did not report all cases as passed without skips")
-    assertions = execution.findall("OverallResults")
-    if len(assertions) != 1:
-        raise ValueError("expected one Catch2 assertion summary")
-    # --success lets us check each case even when an input-only SECTION
-    # leaves its assertions to the surrounding test body.
-    count = 0
-    for case in cases:
-        name = case.get("name")
-        if (case.get("filename"), case.get("line")) != locations[name]:
-            raise ValueError(f"Catch2 case location differs from discovery: {name}")
-        outcomes = case.findall("OverallResult")
-        if len(outcomes) != 1 or outcomes[0].attrib != {
-            "success": "true",
-            "skips": "0",
-        }:
-            raise ValueError(f"case did not pass without skips: {case.get('name')}")
-        expressions = case.findall(".//Expression")
-        if not expressions or any(
-            node.get("success") != "true"
-            or not valid_location(node.get("filename"), node.get("line"))
-            or not node.get("type", "").strip()
-            or [item.tag for item in node] != ["Original", "Expanded"]
-            or any(not (item.text or "").strip() for item in node)
-            for node in expressions
-        ):
-            raise ValueError(f"missing or failed assertions: {case.get('name')}")
-        count += len(expressions)
-        for section in case.iter("Section"):
-            results = section.findall("OverallResults")
-            if len(results) != 1 or results[0].attrib != {
-                "successes": str(len(section.findall(".//Expression"))),
-                "failures": "0",
-                "expectedFailures": "0",
-                "skipped": "false",
-            }:
-                raise ValueError("inconsistent Catch2 section summary")
-    if assertions[0].attrib != {**expected, "successes": str(count)}:
-        raise ValueError("inconsistent Catch2 assertion summary")
-    return len(executed)
 
 
 def main():
@@ -222,14 +114,30 @@ def main():
         action="store_true",
         help="Test only the stock SDK and shared Arrow when native planning is absent",
     )
+    parser.add_argument(
+        "--descriptor", action="store_true", help="Require the split descriptor build"
+    )
     parser.add_argument("--sql-policy", choices=("bound", "session"))
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
+    if args.descriptor:
+        if args.stock_controls:
+            parser.error("descriptor support requires native planning")
+        plan = PLAN_CASES - {
+            "Paimon plans bound and historical append snapshots without authorizing direct reads"
+        }
+        plan.update(
+            {
+                "Paimon authorizes only descriptor-backed bound and historical append snapshots",
+                "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
+            }
+        )
+        groups["plan"] = ("[paimon_append_plan]", len(plan), plan)
     if args.sql_policy:
         policy = POLICY_CASES.copy()
         if args.sql_policy == "session":
-            policy.add(SESSION_CASE)
+            policy.update(SESSION_REQUIRED)
         groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
         groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
     for group, (selector, minimum, required) in groups.items():
@@ -258,14 +166,47 @@ def main():
         )
         count = verify_execution(execution, selector, locations)
         print(f"{group}: {count} cases passed", flush=True)
+    if args.descriptor and args.sql_policy == "session":
+        run_direct(binary, args.reports)
+        direct = "Direct pair and history passed"
+    else:
+        for key, selector, required in (
+            ("pair", "[paimon_e2e]", CASES),
+            ("history", "[paimon_e2e_history]", HISTORY_CASES),
+        ):
+            output = args.reports.resolve() / key
+            output.mkdir()
+            listing = output / "discover.xml"
+            subprocess.run(
+                [
+                    str(binary),
+                    selector,
+                    "--list-tests",
+                    "--reporter",
+                    "xml",
+                    "--out",
+                    str(listing),
+                ],
+                env={**os.environ, "SIRIUS_TEST_LOG_DIR": str(output)},
+                check=True,
+            )
+            if (
+                read_discovery(listing, selector, len(required), required).keys()
+                != required
+            ):
+                raise ValueError(f"Unexpected hidden cases for {selector}")
+        direct = (
+            "Direct pair and history NOT RUN (requires descriptors and SQL routing)"
+        )
+    print(direct, flush=True)
     message = (
         "Stock SDK and Arrow passed. Native planning NOT RUN."
         if args.stock_controls
-        else "All Paimon SDK-on groups passed"
+        else "Selected SDK groups passed"
     )
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as stream:
-            stream.write(f"- {message}\n")
+            stream.write(f"- {message}\n- {direct}\n")
 
 
 if __name__ == "__main__":

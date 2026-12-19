@@ -174,7 +174,7 @@ class AnchoredLifecycleTests(unittest.TestCase):
             output = root / "attempts"
             interrupts = run_e2e.Interrupts()
 
-            def exit_then_cancel(argv, directory, timeout, facts, requests):
+            def exit_then_cancel(argv, directory, timeout, facts, requests, env):
                 facts.update(termination="exited", exit_status=0)
                 requests.request(signum, None)
 
@@ -203,7 +203,7 @@ class AnchoredLifecycleTests(unittest.TestCase):
                 (status, report["state"], report["interrupt_signal"]),
                 (128 + signum, "FAIL", signum),
             )
-            return report["process"]
+            return report.get("discovery", report)["process"]
 
     def test_cancellation_preserves_cpp_process_state(self):
         for signum in (signal.SIGINT, signal.SIGTERM):

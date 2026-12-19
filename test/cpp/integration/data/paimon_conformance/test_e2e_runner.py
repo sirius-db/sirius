@@ -54,6 +54,7 @@ class E2ERunnerTests(unittest.TestCase):
             "</MatchingTests>"
         ),
         runner=RUNNER,
+        route=True,
     ):
         self.binary.write_text(
             f"#!{sys.executable}\n"
@@ -71,6 +72,11 @@ class E2ERunnerTests(unittest.TestCase):
                 else ""
             )
             + ending
+            + (
+                f"\nsys.path.insert(0, {str(RUNNER.parent)!r})\nfrom test_direct_decode import write_fixture\nwrite_fixture({selector == '[paimon_e2e_history]'})\n"
+                if route and selector != "[paimon_signed_cpu]"
+                else ""
+            )
         )
         self.binary.chmod(mode)
         digest = (
@@ -96,7 +102,10 @@ class E2ERunnerTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=10,
-            env=env,
+            env={
+                "SIRIUS_METADATA_TEST_WAREHOUSE": str(RUNNER.parent / "warehouse"),
+                **(env or os.environ),
+            },
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         reports = list(output.glob("run-*/report.json"))
@@ -118,7 +127,7 @@ class E2ERunnerTests(unittest.TestCase):
     def test_complete_pair_passes_and_preserves_actual_argv_and_hash(self):
         r = self.invoke()
         self.assertEqual(r["state"], "PASS")
-        self.assertEqual(r["direct_decode"], "NOT RUN")
+        self.assertEqual(r["direct_decode"], "PASS")
         self.assertEqual(r["process"]["exit_status"], 0)
         self.assertEqual(
             r["binary_sha256"], hashlib.sha256(self.binary.read_bytes()).hexdigest()
@@ -128,6 +137,11 @@ class E2ERunnerTests(unittest.TestCase):
             r["xml_sha256"],
             hashlib.sha256((self.attempt / "tests.xml").read_bytes()).hexdigest(),
         )
+
+    def test_successful_xml_without_route_fails(self):
+        report = self.invoke(route=False, expected=1)
+        self.assertEqual(report["direct_decode"], "FAIL")
+        self.assertEqual(report["process"]["exit_status"], 0)
 
     def test_captured_output_belongs_to_overall_result(self):
         xml = XML.replace(
@@ -224,7 +238,13 @@ class E2ERunnerTests(unittest.TestCase):
     def test_signed_cpu_rejects_self_consistent_manifest_drift(self):
         corpus = self.root / "copy"
         corpus.mkdir()
-        for name in ("run_e2e.py", "process_anchor.py", "corpus_checks.py"):
+        for name in (
+            "run_e2e.py",
+            "process_anchor.py",
+            "corpus_checks.py",
+            "direct_decode.py",
+            "catch_reports.py",
+        ):
             shutil.copyfile(RUNNER.parent / name, corpus / name)
         shutil.copytree(RUNNER.parent / "warehouse", corpus / "warehouse")
         latest = "warehouse/reference.db/append_basic/snapshot/LATEST"
@@ -472,22 +492,8 @@ class E2ERunnerTests(unittest.TestCase):
             runtime_expectations(pins, self.binary)
 
     def test_qualification_records_frozen_inputs_and_case_logs(self):
-        warehouse = self.root / "warehouse"
-        warehouse.mkdir()
-        fixture = warehouse / "LATEST"
-        fixture.write_text("2")
-        fixture_manifest = self.root / "manifest.json"
-        fixture_manifest.write_text(
-            json.dumps(
-                {
-                    "files": {
-                        "warehouse/LATEST": hashlib.sha256(
-                            fixture.read_bytes()
-                        ).hexdigest()
-                    }
-                }
-            )
-        )
+        warehouse = RUNNER.parent / "warehouse"
+        fixture_manifest = RUNNER.parent / "manifest.json"
         providers = ("duckdb_host", "sirius", "paimon_provider", "paimon_sdk", "config")
         paths = {role: self.root / role for role in providers}
         for role, p in paths.items():
@@ -525,7 +531,7 @@ class E2ERunnerTests(unittest.TestCase):
         }
         pin_file.write_text(json.dumps(pins))
         extra = ("--input-receipt", str(pin_file))
-        report = self.invoke(extra=extra, env=env, expected=1)
+        report = self.invoke(extra=extra, env=env, expected=1, route=False)
         self.assertEqual(len(report["discovery"]["cases"]), 2)
         self.assertIn("sql.log", report["error"])
         self.assertEqual(report["process"]["exit_status"], 0)
@@ -701,7 +707,7 @@ class E2ERunnerTests(unittest.TestCase):
         self.assertEqual(report["loaded_module_identity"]["state"], "PASS")
         paths["paimon_provider"].write_text("wrong provider")
         (self.attempt / "report.json").unlink()
-        report = self.invoke(extra=extra, env=env, expected=1)
+        report = self.invoke(extra=extra, env=env, expected=1, route=False)
         self.assertIn("paimon_provider", report["error"])
         self.assertEqual(report["process"]["termination"], "not_started")
 
@@ -805,13 +811,15 @@ class E2ERunnerTests(unittest.TestCase):
     def test_exec_refusal_preserves_launch_error_without_child_exit_status(self):
         report = self.invoke(expected=1, mode=0o644)
         self.assertEqual(report["state"], "FAIL")
+        report = report["discovery"]
         self.assertEqual(report["process"]["termination"], "launch_error")
         self.assertIsNone(report["process"]["exit_status"])
         self.assertEqual(
             report["process"]["cleanup"]["state"], "GROUP_SIGNALLED_ANCHOR_REAPED"
         )
         self.assertIn(
-            f"[Errno {errno.EACCES}]", (self.attempt / "stderr.log").read_text()
+            f"[Errno {errno.EACCES}]",
+            (self.attempt / "discovery/stderr.log").read_text(),
         )
         self.assertFalse((self.attempt / "launched").exists())
 
@@ -898,7 +906,7 @@ class E2ERunnerTests(unittest.TestCase):
         try:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                pids = list(output.glob("run-*/child.pid"))
+                pids = list(output.glob("run-*/discovery/child.pid"))
                 if pids:
                     child_pid = int(pids[0].read_text())
                     break
@@ -915,6 +923,7 @@ class E2ERunnerTests(unittest.TestCase):
             self.assertEqual(len(reports), 1)
             report = json.loads(reports[0].read_text())
             self.assertEqual(report["state"], "FAIL")
+            report = report["discovery"]
             self.assertEqual(report["process"]["termination"], "terminated")
             self.assertEqual(report["process"]["exit_status"], -signal.SIGKILL)
         finally:

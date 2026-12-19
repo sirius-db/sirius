@@ -20,15 +20,10 @@
   "gpu": {
     "log": [
       "QueryBegin: instance=fixture connection=2 query=6 SQL: SELECT id, amount FROM paimon_scan('reference.db/append_basic', snapshot_from_id=2)",
-      "Paimon reader backing contract=1 requested_bytes=16777216 charged_bytes=16777216",
       "[window] begin instance=fixture connection=2 window=2 query=6 outcome=-",
       "[gpu_pool] GPU:0 QueryBegin instance=fixture connection=2 window=2 query=6 allocated=0 bytes peak=0 bytes reserved=0 bytes",
       "Pipeline #0: GPU_SCAN (id=0) -> RESULT_COLLECTOR (id=1)",
       "query 2 telemetry_query=00000000000000000000000000000001",
-      "Native Arrow import joined contract=1 generation=6 unit=0 rows=3 device=0 attempt=1",
-      "Native Arrow import joined contract=1 generation=6 unit=1 rows=1 device=0 attempt=1",
-      "Paimon reader EOF contract=1 generation=6 attempt=1 snapshot=2",
-      "Native Arrow driver ledger detach contract=1 generation=6 permits=0 units=0",
       "[gpu_pool] GPU:0 QueryEnd instance=fixture connection=2 window=2 query=6 allocated=0 bytes peak=1600 bytes reserved=0 bytes",
       "[window] end instance=fixture connection=2 window=2 query=6 outcome=ok"
     ],
@@ -110,5 +105,12 @@
         "{\"id\":\"00000000-0000-0000-0000-000000000004\",\"timestamp\":5781,\"data\":{\"Init\":{\"parent_engine_id\":{\"target\":\"00000000-0000-0000-0000-000000000013\",\"data\":null},\"process_id\":\"101\",\"tag\":\"worker\"}}}"
       ]
     }
-  }
+  },
+  "legacy": [
+    "Paimon reader backing contract=1 requested_bytes=16777216 charged_bytes=16777216",
+    "Native Arrow import joined contract=1 generation=6 unit=0 rows=3 device=0 attempt=1",
+    "Native Arrow import joined contract=1 generation=6 unit=1 rows=1 device=0 attempt=1",
+    "Paimon reader EOF contract=1 generation=6 attempt=1 snapshot=2",
+    "Native Arrow driver ledger detach contract=1 generation=6 permits=0 units=0"
+  ]
 }

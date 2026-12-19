@@ -14,7 +14,9 @@ install_provider() {
   export HOME="$provider_home"
   trap 'rm -rf -- "$provider_home"' EXIT
   timeout 180s python -I -c 'import duckdb; duckdb.sql("INSTALL paimon FROM community")'
-  export SIRIUS_PAIMON_TEST_EXTENSION="$HOME/.duckdb/extensions/v2.0.1/linux_amd64/paimon.duckdb_extension"
+  local installed=("$HOME"/.duckdb/extensions/*/*/paimon.duckdb_extension)
+  [[ ${#installed[@]} == 1 && -f "${installed[0]}" ]]
+  export SIRIUS_PAIMON_TEST_EXTENSION="${installed[0]}"
   echo "$provider_sha  $SIRIUS_PAIMON_TEST_EXTENSION" | sha256sum --check -
   sha256sum "$SIRIUS_PAIMON_TEST_EXTENSION"{,.info} > "$REPORT_DIR/provider.sha256"
 }
@@ -31,7 +33,9 @@ if [[ "$phase" == build || "$phase" == test ]]; then
   native=$(git ls-tree -r --name-only HEAD -- "${planner[@]}" "$planning")
   warehouse="$data/paimon_conformance/warehouse"
   configs=(test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml)
-  changes=$(git status --porcelain --untracked-files=all -- "${planner[@]}" "$planning" "$warehouse" "${configs[@]}")
+  sql=(src/planner/paimon_sql.{hpp,cpp})
+  session=$(git ls-tree -r --name-only HEAD -- "${sql[@]}")
+  changes=$(git status --porcelain --untracked-files=all -- "${sql[@]}" src/transparent/plan_source_policy.hpp "${planner[@]}" "$planning" "$warehouse" "${configs[@]}")
   if [[ -n "$changes" ]]; then
     printf 'Unexpected SDK checkout changes:\n%s\n' "$changes" >&2
     exit 1
@@ -116,9 +120,15 @@ elif [[ "$phase" == build ]]; then
     cd "$runtime"
     git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
     printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
+    if [[ -f "$sdk_prefix/include/paimon/table/source/split_read_descriptor.h" && -n "$native" ]]; then
+      touch split-descriptor
+    fi
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
+    if [[ -f split-descriptor ]]; then
+      sha256sum split-descriptor >> runtime.sha256
+    fi
     cp runtime.sha256 "$REPORT_DIR/"
-    tar -cf "$bundle" bin lib sirius-revision.txt paimon-revision.txt runtime.sha256 fixtures.sha256
+    tar -cf "$bundle" .
   )
   echo "paimon_sha=$(sha256sum "$bundle" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 elif [[ "$phase" == test ]]; then
@@ -153,8 +163,8 @@ elif [[ "$phase" == test ]]; then
   if [[ -z "$native" ]]; then
     args+=(--stock-controls)
   fi
-  # The session setting adds a fourth required case to the earlier veto.
-  if [[ -e src/planner/paimon_sql.cpp || -e src/planner/paimon_sql.hpp ]]; then
+  if [[ -n "$session" ]]; then
+    git ls-files --error-unmatch -- "${sql[@]}" >/dev/null
     args+=(--sql-policy session)
     install_provider
   elif grep -F contains_paimon_scan src/transparent/plan_source_policy.hpp >/dev/null; then
@@ -163,6 +173,9 @@ elif [[ "$phase" == test ]]; then
   else
     test "$?" = 1
     echo "SQL policy and signed joins: NOT RUN (no bound-scan veto)"
+  fi
+  if [[ -f "$runtime/split-descriptor" ]]; then
+    args+=(--descriptor)
   fi
   python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"

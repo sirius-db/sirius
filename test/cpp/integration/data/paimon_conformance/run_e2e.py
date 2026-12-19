@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run signed CPU or SDK-to-Arrow reference cases; retain every attempt.
+"""Run signed CPU or direct decode cases; retain every attempt.
 
 This verifies execution/report integrity, not independent build provenance. The
 selected C++ tests must implement the SQL, route and independent-result checks.
@@ -20,7 +20,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
+from io import BytesIO
+
+from catch_reports import read_discovery, verify_execution
+from direct_decode import check_run
 
 from process_anchor import CHILD_STATUS, LAUNCH_FAILED
 from corpus_checks import validate_inventory
@@ -72,17 +75,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def signed_inputs(expected_sha):
-    if os.environ.get("SIRIUS_DISABLE") != "1":
-        raise ValueError("Set SIRIUS_DISABLE=1 for the standalone signed CPU control")
-    provider = Path(os.environ["SIRIUS_PAIMON_TEST_EXTENSION"])
-    warehouse = Path(os.environ["SIRIUS_METADATA_TEST_WAREHOUSE"])
-    for path in (provider, warehouse):
-        if not path.is_absolute() or path.resolve(strict=True) != path:
-            raise ValueError("Expected canonical signed CPU inputs")
-    observed = digest(provider)
-    if not expected_sha or observed != expected_sha:
-        raise ValueError("Signed CPU provider SHA256 mismatch")
+def check_warehouse(warehouse):
     root = warehouse.parent
     if warehouse.name != "warehouse":
         raise ValueError("Expected the conformance warehouse")
@@ -97,6 +90,21 @@ def signed_inputs(expected_sha):
     ):
         raise ValueError("Unexpected signed CPU fixture manifest")
     validate_inventory(root, json.loads(raw))
+    return manifest_sha
+
+
+def signed_inputs(expected_sha):
+    if os.environ.get("SIRIUS_DISABLE") != "1":
+        raise ValueError("Set SIRIUS_DISABLE=1 for the standalone signed CPU control")
+    provider = Path(os.environ["SIRIUS_PAIMON_TEST_EXTENSION"])
+    warehouse = Path(os.environ["SIRIUS_METADATA_TEST_WAREHOUSE"])
+    for path in (provider, warehouse):
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("Expected canonical signed CPU inputs")
+    observed = digest(provider)
+    if not expected_sha or observed != expected_sha:
+        raise ValueError("Signed CPU provider SHA256 mismatch")
+    manifest_sha = check_warehouse(warehouse)
     return {
         "extension": str(provider),
         "extension_sha256": observed,
@@ -334,125 +342,6 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
     return evidence
 
 
-def check_xml_structure(root, allowed, phase):
-    # A descendant ignored by findall() must not hide a failed or extra case.
-    for parent in root.iter():
-        if (parent.tail or "").strip() or (
-            parent.tag
-            not in {"Name", "Tags", "ClassName", "File", "Line", "StdOut", "StdErr"}
-            and (parent.text or "").strip()
-        ):
-            raise ValueError(f"Unexpected text in E2E {phase} {parent.tag}")
-        for child in parent:
-            if child.tag not in allowed.get(parent.tag, ()):
-                raise ValueError(
-                    f"Unexpected {child.tag} under {parent.tag} in E2E {phase}"
-                )
-
-
-def check_tags(tags, selector, phase):
-    # These opt-in tests must stay out of ordinary shards and run in isolation.
-    tokens = re.findall(r"\[[^\[\]]+\]", tags)
-    if "".join(tokens) != tags or sorted(tokens) != sorted(
-        ("[.]", "[isolated_context]", selector)
-    ):
-        raise ValueError(f"Unexpected E2E {phase} tags for {selector}: {tags}")
-
-
-def source_location(filename, line, phase):
-    if not (filename or "").strip() or not re.fullmatch(r"[1-9][0-9]*", line or ""):
-        raise ValueError(f"Invalid E2E {phase} case location")
-    return filename, line
-
-
-def verify_discovery(raw, expected, selector):
-    root = ET.fromstring(raw)
-    check_xml_structure(
-        root,
-        {
-            "MatchingTests": {"TestCase"},
-            "TestCase": {"Name", "ClassName", "Tags", "SourceInfo"},
-            "SourceInfo": {"File", "Line"},
-        },
-        "discovery",
-    )
-    locations = {}
-    for case in root.findall("TestCase"):
-        fields = case.findall("Name")
-        if len(fields) != 1 or not fields[0].text:
-            raise ValueError("Expected one case name in E2E discovery")
-        tags = case.findall("Tags")
-        if len(tags) != 1:
-            raise ValueError("Expected one tag list in E2E discovery")
-        check_tags(tags[0].text or "", selector, "discovery")
-        name = fields[0].text
-        if name in locations or len(case.findall("ClassName")) != 1:
-            raise ValueError("Ambiguous E2E discovery case")
-        sources = case.findall("SourceInfo")
-        if len(sources) != 1 or any(
-            len(sources[0].findall(tag)) != 1 for tag in ("File", "Line")
-        ):
-            raise ValueError("Expected one E2E discovery case location")
-        locations[name] = source_location(
-            sources[0].findtext("File"), sources[0].findtext("Line"), "discovery"
-        )
-    if root.tag != "MatchingTests" or locations.keys() != expected:
-        raise ValueError(
-            f"Incomplete or unexpected E2E case discovery: {list(locations)}"
-        )
-    return locations
-
-
-def verify_xml(raw, expected, selector, locations=None):
-    root = ET.fromstring(raw)
-    if root.tag != "Catch2TestRun" or root.get("xml-format-version") != "3":
-        raise ValueError("Expected Catch2 XML format 3")
-    if root.get("filters") != selector:
-        raise ValueError(f"Expected E2E execution filter {selector}")
-    # These fixed cases have no sections. Without --success, the XML
-    # reporter omits passing expressions, so any expression is unexpected.
-    check_xml_structure(
-        root,
-        {
-            "Catch2TestRun": {"TestCase", "OverallResults", "OverallResultsCases"},
-            "TestCase": {"OverallResult"},
-            "OverallResult": {"StdOut", "StdErr"},
-        },
-        "execution",
-    )
-    cases = root.findall("TestCase")
-    names = [case.get("name") for case in cases]
-    if len(names) != len(expected) or set(names) != expected:
-        raise ValueError(f"Incomplete or unexpected E2E case execution: {names}")
-    for case in cases:
-        check_tags(case.get("tags", ""), selector, "execution")
-        location = source_location(case.get("filename"), case.get("line"), "execution")
-        if locations is not None and locations[case.get("name")] != location:
-            raise ValueError("E2E execution location differs from discovery")
-        results = case.findall("OverallResult")
-        if len(results) != 1 or results[0].attrib != {"success": "true", "skips": "0"}:
-            raise ValueError("E2E case failed, skipped or lacks a complete result")
-    # --warn NoAssertions requires at least one assertion per passing case.
-    for tag in ("OverallResults", "OverallResultsCases"):
-        results = root.findall(tag)
-        if len(results) != 1:
-            raise ValueError(f"Missing or duplicate {tag} aggregate")
-        value = results[0]
-        if value.get("skipped", "false") != "false" or any(
-            value.get(field) != "0"
-            for field in ("failures", "expectedFailures", "skips")
-        ):
-            raise ValueError(f"Unsuccessful {tag} aggregate")
-        count = value.get("successes", "")
-        if not re.fullmatch(r"[1-9][0-9]*", count):
-            raise ValueError(f"Invalid {tag} count")
-        if tag == "OverallResultsCases" and int(count) != len(cases):
-            raise ValueError("Inconsistent E2E case count")
-        if tag == "OverallResults" and int(count) < len(cases):
-            raise ValueError("Fewer assertions than E2E cases")
-    return names
-
-
 def read_child_status(descriptor, data, deadline, interrupts=None):
     """Read a closed launch failure or the anchor's direct child PID and exit."""
     while (remaining := deadline - time.monotonic()) > 0:
@@ -477,7 +366,7 @@ def read_child_status(descriptor, data, deadline, interrupts=None):
     return None
 
 
-def run_child(argv, directory, timeout, facts, interrupts):
+def run_child(argv, directory, timeout, facts, interrupts, env=None):
     process = None
     outcome = None
     primary = None
@@ -512,6 +401,7 @@ def run_child(argv, directory, timeout, facts, interrupts):
                 *argv,
             ],
             cwd=directory,
+            env=env,
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
@@ -628,7 +518,7 @@ def main(argv=None):
     parser.add_argument(
         "--discover",
         action="store_true",
-        help="Require and retain Catch2 discovery before execution",
+        help="Kept for compatibility. Discovery is always required.",
     )
     parser.add_argument(
         "--input-receipt", type=Path, help="Frozen input pins for qualification"
@@ -664,7 +554,7 @@ def main(argv=None):
         "scope": (
             "Signed DuckDB CPU binding only"
             if signed_cpu
-            else f"SDK-to-Arrow reference: selected C++ {args.group} cases"
+            else f"direct decode: selected C++ {args.group} cases"
         ),
         "direct_decode": "NOT RUN",
         "expected_cases": sorted(expected_cases),
@@ -707,7 +597,14 @@ def main(argv=None):
                 report["ci_build"] = verify_build_revisions(
                     raw_revisions.decode(), report["inputs"]["revisions"], os.environ
                 )
-            evidence = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"])
+        env = os.environ.copy()
+        env.pop("SIRIUS_PAIMON_TRACE", None)
+        if not signed_cpu:
+            if "SIRIUS_PAIMON_E2E_ARTIFACTS" not in os.environ:
+                evidence = directory / "cases"
+                evidence.mkdir()
+                env["SIRIUS_PAIMON_E2E_ARTIFACTS"] = str(evidence)
+            evidence = Path(env["SIRIUS_PAIMON_E2E_ARTIFACTS"])
             if not evidence.is_absolute() or evidence.resolve(strict=True) != evidence:
                 raise ValueError("Expected canonical case evidence directory")
             report["case_evidence_root"] = str(evidence)
@@ -724,39 +621,45 @@ def main(argv=None):
             raise ValueError("Test binary SHA256 mismatch")
         if require_identity:
             expected_images = runtime_expectations(report["inputs"], binary)
-        locations = None
-        if args.discover or signed_cpu or args.input_receipt is not None:
-            discovery = directory / "discovery"
-            discovery.mkdir()
-            xml = discovery / "tests.xml"
-            command = [
-                str(binary),
-                selector,
-                "--list-tests",
-                "--reporter",
-                "xml",
-                "--out",
-                str(xml),
-            ]
-            discovery_report = report["discovery"] = {
-                "argv": command,
-                "process": {"termination": "not_started", "exit_status": None},
-            }
-            run_child(
-                command,
-                discovery,
-                args.timeout,
-                discovery_report["process"],
-                interrupts,
+        discovery = directory / "discovery"
+        discovery.mkdir()
+        xml = discovery / "tests.xml"
+        command = [
+            str(binary),
+            selector,
+            "--list-tests",
+            "--reporter",
+            "xml",
+            "--out",
+            str(xml),
+        ]
+        discovery_report = report["discovery"] = {
+            "argv": command,
+            "process": {"termination": "not_started", "exit_status": None},
+        }
+        run_child(
+            command,
+            discovery,
+            args.timeout,
+            discovery_report["process"],
+            interrupts,
+            env,
+        )
+        interrupts.check()
+        if digest(binary) != observed:
+            raise ValueError("Test binary changed during discovery")
+        with regular_reader(xml) as stream:
+            raw_xml = stream.read()
+        discovery_report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
+        try:
+            locations = read_discovery(
+                BytesIO(raw_xml), selector, len(expected_cases), expected_cases
             )
-            interrupts.check()
-            if digest(binary) != observed:
-                raise ValueError("Test binary changed during discovery")
-            with regular_reader(xml) as stream:
-                raw_xml = stream.read()
-            discovery_report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
-            locations = verify_discovery(raw_xml, expected_cases, selector)
-            discovery_report["cases"] = list(locations)
+        except ValueError as exc:
+            raise ValueError(f"Catch2 discovery failed: {exc}") from exc
+        if locations.keys() != expected_cases:
+            raise ValueError("unexpected cases in discovery")
+        discovery_report["cases"] = list(locations)
         command = [
             str(binary),
             selector,
@@ -767,15 +670,31 @@ def main(argv=None):
             "--out",
             str(directory / "tests.xml"),
         ]
+        if not signed_cpu:
+            warehouse = Path(
+                env.get(
+                    "SIRIUS_METADATA_TEST_WAREHOUSE",
+                    Path(__file__).resolve().parent / "warehouse",
+                )
+            )
+            env["SIRIUS_METADATA_TEST_WAREHOUSE"] = str(warehouse)
+            report["manifest_sha256"] = check_warehouse(warehouse)
+            trace = directory / "route"
+            sdk = directory / "route.sdk"
+            if os.path.lexists(trace) or os.path.lexists(sdk):
+                raise ValueError("existing trace before execution")
+            env["SIRIUS_PAIMON_TRACE"] = str(trace)
+            report["direct_decode"] = "FAIL"
         report["argv"] = command
         interrupts.check()
-        run_child(command, directory, args.timeout, report["process"], interrupts)
+        run_child(command, directory, args.timeout, report["process"], interrupts, env)
         interrupts.check()
         if digest(binary) != observed:
             raise ValueError("Test binary changed during execution")
         with regular_reader(directory / "tests.xml") as stream:
             raw_xml = stream.read()
-        report["cases"] = verify_xml(raw_xml, expected_cases, selector, locations)
+        verify_execution(BytesIO(raw_xml), selector, locations, verbose=False)
+        report["cases"] = list(locations)
         if (
             signed_cpu
             and signed_inputs(args.provider_sha256) != report["signed_inputs"]
@@ -810,6 +729,22 @@ def main(argv=None):
                     )
                 )
             report["loaded_module_identity"]["state"] = "PASS"
+        if not signed_cpu:
+            check_warehouse(warehouse)
+            receipts = {}
+            for name in evidence_names:
+                with regular_reader(evidence / name / "result.txt") as stream:
+                    receipts[name] = stream.read().decode()
+            with regular_reader(trace) as events, regular_reader(sdk) as counters:
+                check_run(
+                    events.read(),
+                    counters.read(),
+                    receipts,
+                    warehouse,
+                    report["process"]["child_pid"],
+                )
+            report["trace_sha256"] = {p.name: digest(p) for p in (trace, sdk)}
+            report["direct_decode"] = "PASS"
         interrupts.check()
         report["state"] = "PASS"
         status = 0

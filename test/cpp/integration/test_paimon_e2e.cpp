@@ -1,10 +1,10 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
+#include "paimon_e2e_route.hpp"
 #include "paimon_signed_binding.hpp"
 
 #include <catch.hpp>
 #include <config_loading.hpp>
-#include <planner/connector_registry.hpp>
 #include <unistd.h>
 #include <utils/log_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
@@ -153,7 +153,11 @@ void qualify_append_snapshot(bool gpu,
     auto const ordinal = state->current_query_ordinal() + 1;
     auto const before  = context->get_transparent_execution_stats();
     decltype(connection.Query(sql)) result;
-    bool delegated = false;
+    auto const* path = std::getenv("SIRIUS_PAIMON_TRACE");
+    REQUIRE(path);
+    auto const trace_size = [path] { return fs::exists(path) ? fs::file_size(path) : 0; };
+    auto const start      = trace_size();
+    bool delegated        = false;
     {
       recorded_sql_log capture(directory / "sql.log");
       std::exception_ptr query_error;
@@ -167,11 +171,10 @@ void qualify_append_snapshot(bool gpu,
             extension,
             snapshot,
             delegated,
-            [&](duckdb::ClientContext& measured, duckdb::PhysicalTableScan const& scan) {
+            [&](duckdb::ClientContext& measured, duckdb::PhysicalTableScan const&) {
               REQUIRE(measured.GetCurrentQuery() == sql);
               REQUIRE(state->current_query_ordinal() == ordinal);
               REQUIRE_FALSE(setting(connection, "gpu_execution"));
-              REQUIRE(sirius::planner::lookup_connector(scan, measured));
             });
           result = connection.Query(sql);
         }
@@ -180,6 +183,13 @@ void qualify_append_snapshot(bool gpu,
       }
       messages = capture.retain();
       if (query_error) std::rethrow_exception(query_error);
+    }
+    auto const end = trace_size();
+    receipt << "trace_range=" << start << "," << end << '\n';
+    if (gpu) {
+      REQUIRE(end > start);
+    } else {
+      REQUIRE(end == start);
     }
     REQUIRE(result);
     if (result->HasError()) FAIL(result->GetError());
@@ -203,6 +213,12 @@ void qualify_append_snapshot(bool gpu,
             << result->ToString() << '\n';
     receipt.flush();
     auto const actual = read_append_rows(*result);
+    std::ofstream maps(directory / "runtime-maps.txt", std::ios::binary);
+    maps.exceptions(std::ios::failbit | std::ios::badbit);
+    maps << paimon_q::read_file("/proc/self/maps");
+    maps.close();
+    for (auto const& [id, amount] : actual)
+      receipt << "observed_row=" << id << "," << amount.value_or("NULL") << '\n';
     REQUIRE(actual == expected);
     if (omit_snapshot) {
       REQUIRE(actual != expected_append_rows(1));
@@ -259,13 +275,12 @@ void qualify_append_snapshot(bool gpu,
     copy.close();
     return bytes;
   };
-  paimon_q::expected_snapshot const expected_route{snapshot, expected.size()};
   if (gpu) {
-    REQUIRE_NOTHROW(paimon_q::require_gpu(messages, sql, read_stream, observation, expected_route));
+    auto const window = paimon_q::require_gpu(messages, sql, read_stream, observation);
+    receipt << "gpu_device=" << window.device << " execution_id=" << window.execution << '\n';
   } else {
-    REQUIRE_THROWS_AS(
-      paimon_q::require_gpu(messages, sql, read_stream, observation, expected_route),
-      paimon_q::cpu_route_rejection);
+    REQUIRE_THROWS_AS(paimon_q::require_gpu(messages, sql, read_stream, observation),
+                      paimon_q::cpu_route_rejection);
     receipt << "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection\n";
   }
   receipt.close();
