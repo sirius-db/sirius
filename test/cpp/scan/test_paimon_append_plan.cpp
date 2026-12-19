@@ -961,21 +961,37 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     p.env.filesystem = std::move(local);
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("metadata size changed"));
   }
-  SECTION("a streaming Zstd frame is charged at its output bound")
+  SECTION("Java streaming Zstd frames are charged at their output bound")
   {
-    std::ifstream in(list, std::ios::binary);
-    std::string data{std::istreambuf_iterator<char>(in), {}};
-    // Replace the single-segment descriptor and one-byte size with a
-    // streaming descriptor and a 1 KiB window. The compressed bytes are unchanged.
-    auto pos = data.find("\x28\xb5\x2f\xfd\x20\x54");
-    REQUIRE(pos != std::string::npos);
-    data[pos + 4] = data[pos + 5] = 0;
-    std::ofstream(list, std::ios::binary) << data;
-    p.env.limits.max_block_decompressed_bytes = 1023;
-    refuses(paimon_refusal::limit, [&] { p.run(); });
-    CHECK(p.retained.expired());
-    p.env.limits.max_block_decompressed_bytes = 1024;
-    REQUIRE(p.run()->snapshot_id == 2);
+    planner streaming(sirius::test::test_project_root() /
+                      "test/cpp/integration/data/paimon_planning/plain.db/zstd");
+    streaming.metadata.snapshot_id = 1;
+    for (auto const* name : {"manifest-90e38533-b716-436c-a912-6c090810bdf2-0",
+                             "manifest-list-6530671f-a00d-435b-bf5a-a80d5e612066-1"}) {
+      CAPTURE(name);
+      std::ifstream in(streaming.root / "manifest" / name, std::ios::binary);
+      REQUIRE(in.good());
+      std::string data{std::istreambuf_iterator<char>(in), {}};
+      // Zstd magic followed by a zero descriptor means no frame content size.
+      REQUIRE(data.find("\x28\xb5\x2f\xfd\x00", 0, 5) != std::string::npos);
+    }
+    constexpr uint64_t bound = 128 * 1024;  // One compressed block per frame.
+    streaming.env.limits.max_block_decompressed_bytes = bound - 1;
+    refuses(paimon_refusal::limit, [&] { streaming.run({0}); });
+    REQUIRE(streaming.retained.expired());
+    streaming.env.limits.max_block_decompressed_bytes = bound;
+    {
+      auto plan = streaming.run({0});
+      REQUIRE_FALSE(streaming.retained.expired());
+      REQUIRE(plan->snapshot_id == 1);
+      REQUIRE(plan->splits.size() == 1);
+      REQUIRE(plan->splits.front().files.size() == 1);
+      auto const& file = plan->splits.front().files.front();
+      CHECK(file.row_count == 1);
+      CHECK(file.file_size == 330);
+      CHECK(fs::file_size(file.path) == uint64_t(file.file_size));
+    }
+    CHECK(streaming.retained.expired());
   }
   SECTION("a renamed list still consumes the list allowance")
   {

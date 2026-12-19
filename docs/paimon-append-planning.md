@@ -117,12 +117,14 @@ pixi run cmake --build build/release --target sirius_unittest
 pixi run build/release/test/cpp/sirius_unittest '[paimon_append_plan]'
 ```
 
-The suite uses the checked-in Zstd append table and a one-row table under
-`test/cpp/integration/data/paimon_planning/plain.db/uncompressed`.
-Paimon Java 1.3.1 wrote the latter using a batch commit of `id=11` with
-`BIGINT NOT NULL`, Parquet data and `manifest.compression=null`. Its Avro
-writer rejects the spelling `none`. The unknown-size Zstd case changes a
-copy of a Java frame header for testing.
+The tests use the checked-in append table and two tables under
+`test/cpp/integration/data/paimon_planning/plain.db`. Paimon Java 1.3.1
+wrote each table with one batch commit of `id=11` (`BIGINT NOT NULL`),
+Parquet data and Avro manifests. The `uncompressed` table uses
+`manifest.compression=null`. The `zstd` table uses `manifest.compression=zstd`.
+Its nonempty manifest list and manifest omit the decompressed size. Each
+frame has a 131072-byte output bound. The test rejects a budget one byte
+below that bound and reopens the same snapshot at the bound.
 
 The normal Sirius executable
 still has its standard CUDA build and test environment requirements.
