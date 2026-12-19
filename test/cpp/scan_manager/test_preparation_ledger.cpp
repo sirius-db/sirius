@@ -562,6 +562,30 @@ TEST_CASE("Results keep backing after plan and attempt owners finish", "[scan_pr
   CHECK(provider.outstanding() == 0);
   CHECK(provider.seen->allocated_bytes == 0);
 }
+TEST_CASE("A reservation can outlive consumption without taking a permit",
+          "[scan_preparation][ledger]")
+{
+  test_reservation_provider provider;
+  auto ledger = std::make_unique<preparation_ledger>(provider);
+  CHECK_FALSE(ledger->reservation_lifetime());
+  auto decision = ledger->admit(sample(), host);
+  REQUIRE(decision.deferred);
+  auto held = ledger->reservation_lifetime();
+  REQUIRE(held);
+  preparation_admission admission(std::move(ledger), decision);
+  auto runtime = admission.consume();
+  CHECK(runtime->reservation_lifetime() == held);
+  CHECK(runtime->permits_in_flight() == 0);
+  CHECK(provider.seen->requests == 1);
+  CHECK(provider.seen->allocations == 0);
+  runtime->close();
+  CHECK_FALSE(runtime->reservation_lifetime());
+  runtime.reset();
+  CHECK(provider.outstanding() == 1);
+  held.reset();
+  CHECK(provider.outstanding() == 0);
+}
+
 TEST_CASE("Unexecuted admission releases its grant on finish or destruction",
           "[scan_preparation][ledger]")
 {

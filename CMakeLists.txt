@@ -54,12 +54,33 @@ include(cmake/sirius-duckdb-provider.cmake)
 include(cmake/sirius-dependencies.cmake)
 
 add_library(sirius_objects OBJECT)
+option(SIRIUS_ENABLE_PAIMON_SDK
+       "Build Paimon SDK components (does not enable SQL routing)" OFF)
+set(SIRIUS_PAIMON_SPLIT_DESCRIPTOR OFF)
+if(SIRIUS_ENABLE_PAIMON_SDK)
+  find_package(Paimon CONFIG REQUIRED)
+  get_target_property(_paimon_headers Paimon::paimon_shared
+                      INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(dir IN LISTS _paimon_headers)
+    if(EXISTS "${dir}/paimon/table/source/split_read_descriptor.h")
+      set(SIRIUS_PAIMON_SPLIT_DESCRIPTOR ON)
+      find_path(SIRIUS_PAIMON_ARROW_INCLUDE_DIR arrow/c/abi.h REQUIRED)
+      add_compile_definitions(SIRIUS_PAIMON_SPLIT_DESCRIPTOR=1)
+      break()
+    endif()
+  endforeach()
+endif()
+
 add_subdirectory(src)
 
 include(cmake/sirius-nvrtc-device-runtime.cmake)
 include(cmake/sirius-substrait.cmake)
 
 include(cmake/sirius-targets.cmake)
+
+if(SIRIUS_ENABLE_PAIMON_SDK)
+  include(cmake/sirius-paimon.cmake)
+endif()
 
 include(cmake/sirius-third-party.cmake)
 

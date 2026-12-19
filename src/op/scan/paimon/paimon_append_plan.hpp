@@ -1,0 +1,106 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "op/scan/paimon/paimon_pool_exhausted.hpp"
+#include "op/scan/paimon/paimon_read_metadata.hpp"
+#include "op/scan/paimon/paimon_split.hpp"
+#include "scan_manager/preparation_stop_token.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <vector>
+
+namespace paimon {
+class FileSystem;
+class SplitReadDescriptor;
+}  // namespace paimon
+namespace sirius::op::scan {
+void check_paimon_stop(scan_manager::preparation_stop_token const&);
+
+enum class paimon_refusal { unsupported, limit, pressure };
+class paimon_planning_error : public std::runtime_error {
+ public:
+  paimon_planning_error(paimon_refusal reason, std::string const& message)
+    : std::runtime_error(message), reason(reason)
+  {
+  }
+  paimon_refusal const reason;
+};
+
+// All limits are explicit. Pool bytes cover SDK pool requests, including buffered
+// metadata. The pool does not account for parser, codec or STL allocations.
+struct paimon_planning_limits {
+  paimon_planning_limits(uint64_t list_rows,
+                         uint64_t entry_rows,
+                         uint64_t manifest_bytes,
+                         uint64_t manifest_file_bytes,
+                         uint64_t block_bytes,
+                         uint64_t snapshot_bytes,
+                         uint64_t pool_bytes)
+    : max_manifest_list_rows(list_rows),
+      max_manifest_entry_rows(entry_rows),
+      max_manifest_bytes(manifest_bytes),
+      max_manifest_file_bytes(manifest_file_bytes),
+      max_block_decompressed_bytes(block_bytes),
+      max_snapshot_bytes(snapshot_bytes),
+      max_pool_bytes(pool_bytes)
+  {
+  }
+  uint64_t max_manifest_list_rows, max_manifest_entry_rows, max_manifest_bytes;
+  uint64_t max_manifest_file_bytes, max_block_decompressed_bytes, max_snapshot_bytes,
+    max_pool_bytes;
+};
+struct paimon_planning_environment {
+  std::shared_ptr<void> modules;
+  std::shared_ptr<paimon::FileSystem> filesystem;
+  paimon_planning_limits limits;
+  // Retain a claim from the caller's query budget. Null signals transient pressure.
+  std::function<std::shared_ptr<void>(uint64_t)> reserve_pool;
+};
+
+struct paimon_plan_field {
+  int32_t id;
+  std::string name, type;
+  bool nullable;
+};
+using paimon_plan_file = paimon_parquet::file;
+// A stock SDK file listing cannot establish independent-read eligibility.
+enum class paimon_split_decision { empty, missing_split_eligibility, raw, raw_dv, merge };
+struct paimon_plan_split {
+  int32_t bucket;
+  std::vector<paimon_plan_file> files;
+  paimon_split_decision admission;
+};
+struct paimon_plan_owner;
+struct paimon_append_plan {
+  std::shared_ptr<paimon_plan_owner const> owner;
+  std::optional<int64_t> snapshot_id;
+  int64_t schema_id;
+  std::vector<paimon_plan_field> fields;
+  std::vector<paimon_plan_split> splits;
+  using decision = paimon_split_decision;
+  // Aliases keep the bound SDK plan, descriptors and planning grant alive.
+  std::vector<std::shared_ptr<paimon_parquet::append_split const>> raw_splits;
+  decision admission;
+  // Borrowed for the lifetime of this plan. Missing or out of range returns null.
+  paimon::SplitReadDescriptor const* descriptor(std::size_t split_index) const;
+};
+
+// Validate the requested IDs and schema before budgeting. Only a plan can authorize I/O.
+paimon_split_decision classify_paimon_read(paimon_read_metadata const&,
+                                           std::vector<int32_t> const&);
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+std::shared_ptr<void> load_paimon_append_modules();
+#endif
+
+// CPU preparation lane only. The caller authenticates an unevolved schema-0 binding, retains local
+// storage and keeps this result through the last consumer. I/O errors (including
+// expiration) are hard failures. User cancellation throws sirius::query_interrupted.
+std::shared_ptr<paimon_append_plan const> plan_paimon_append(
+  paimon_read_metadata const&,
+  std::vector<int32_t> const& required_ids,
+  paimon_planning_environment,
+  scan_manager::preparation_stop_token);
+}  // namespace sirius::op::scan
