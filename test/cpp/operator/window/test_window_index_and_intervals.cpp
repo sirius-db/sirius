@@ -453,6 +453,7 @@ TEST_CASE(
                                                                         stream) ==
         sirius::test::operator_utils::copy_column_to_host<std::int32_t>(uncut->view().column(0),
                                                                         stream));
+  stream.sync();
   for (cudf::size_type c = 0; c < 2; ++c) {
     auto const actual_col = combined->view().column(2 + c);
     auto const exp_col    = uncut_eval->view().column(c);
@@ -656,6 +657,7 @@ TEST_CASE("planned ghost slices preserve exact frame-member row IDs across cut p
               uncut_eval->view().column(out_col), {cuts[primary], cuts[primary + 1]}, stream)
               .front();
           auto actual_slice = eval->view().column(out_col);
+          stream.sync();
           CHECK(sirius::test::operator_utils::copy_validity_to_host(actual_slice) ==
                 sirius::test::operator_utils::copy_validity_to_host(expected_slice));
           auto const actual_vals =
@@ -812,6 +814,7 @@ TEST_CASE(
       for (cudf::size_type c = 0; c < uncut_eval->num_columns(); ++c) {
         auto exp =
           cudf::slice(uncut_eval->view().column(c), {cuts[p], cuts[p + 1]}, stream).front();
+        stream.sync();
         CHECK(sirius::test::operator_utils::copy_validity_to_host(eval->view().column(c)) ==
               sirius::test::operator_utils::copy_validity_to_host(exp));
         if (c == 0) {
@@ -984,6 +987,7 @@ TEST_CASE(
         for (cudf::size_type c = 0; c < uncut_eval->num_columns(); ++c) {
           auto exp =
             cudf::slice(uncut_eval->view().column(c), {cuts[p], cuts[p + 1]}, stream).front();
+          stream.sync();
           CHECK(sirius::test::operator_utils::copy_validity_to_host(eval->view().column(c)) ==
                 sirius::test::operator_utils::copy_validity_to_host(exp));
           if (c == 5) {

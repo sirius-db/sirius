@@ -535,6 +535,10 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         gpu_error.Throw();
       }
 
+      // A discard COPY, as the statement or inside a WITH clause, measures or checks this GPU
+      // run: DuckDB's count would report the failed run as done.
+      require_non_discard_cpu_replay(source_policy_, gpu_msg);
+
       // File export is side-effecting. Never replay it after a runtime failure,
       // even when no rows have yet been returned to the client.
       if (cpu_fallback_prepared_ &&

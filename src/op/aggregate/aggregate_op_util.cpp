@@ -20,7 +20,6 @@
 #include "duckdb/common/assert.hpp"
 #include "expression/aggregate_id.hpp"
 #include "expression/ast/node.hpp"
-#include "helper/numeric_narrowing.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "sirius/exception.hpp"
 
@@ -103,6 +102,15 @@ bool is_wide_integer_sum(sirius::aggregate_id id, sirius::logical_type const& in
   }
 }
 
+bool sums_decimal128_input(sirius::ast::aggregate const& aggregate)
+{
+  auto const id = aggregate.function();
+  if (id != sirius::aggregate_id::sum && id != sirius::aggregate_id::avg) { return false; }
+  if (aggregate.arguments().empty()) { return false; }
+  auto const input = sirius::get_cudf_type(aggregate.arguments()[0]->return_type());
+  return input && input->id() == cudf::type_id::DECIMAL128;
+}
+
 grouped_aggregate_layout::grouped_aggregate_layout(std::size_t num_keys,
                                                    std::size_t num_partials,
                                                    std::span<aggregate_slot const> slots)
@@ -149,9 +157,6 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
     auto const fid       = aggr.function();
     auto const& children = aggr.arguments();
     bool const wide = !children.empty() && is_wide_integer_sum(fid, children[0]->return_type());
-    bool const sums_hugeint =
-      (fid == sirius::aggregate_id::sum || fid == sirius::aggregate_id::avg) && !children.empty() &&
-      children[0]->return_type().id() == sirius::type_id::HUGEINT;
 
     if (fid == sirius::aggregate_id::stddev_samp && aggr.distinct()) {
       throw_unsupported_aggregate(fid, "with DISTINCT");
@@ -177,10 +182,10 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
       result.cudf_aggregate_idx.push_back(col_idx);
       result.cudf_aggregate_struct_col_indices.push_back({});
       result.aggregate_slots.push_back(
-        avg_slot{.sum_idx             = sum_position,
-                 .output_type         = sirius::require_cudf_type(aggr.return_type()),
-                 .is_wide_integer_sum = wide,
-                 .sums_hugeint_input  = sums_hugeint});
+        avg_slot{.sum_idx               = sum_position,
+                 .output_type           = sirius::require_cudf_type(aggr.return_type()),
+                 .is_wide_integer_sum   = wide,
+                 .sums_decimal128_input = sums_decimal128_input(aggr)});
       auto sum_type = children[0]->return_type();
       switch (sum_type.id()) {
         case sirius::type_id::TINYINT:
@@ -299,10 +304,10 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
       result.local_types.push_back(sirius::logical_type::make(sirius::type_id::STRUCT));
     } else {
       result.aggregate_slots.push_back(
-        plain_slot{.partial_idx         = current_position,
-                   .is_wide_integer_sum = wide,
-                   .returns_hugeint     = aggr.return_type().id() == sirius::type_id::HUGEINT,
-                   .sums_hugeint_input  = sums_hugeint});
+        plain_slot{.partial_idx           = current_position,
+                   .is_wide_integer_sum   = wide,
+                   .returns_hugeint       = aggr.return_type().id() == sirius::type_id::HUGEINT,
+                   .sums_decimal128_input = sums_decimal128_input(aggr)});
       result.local_types.push_back(aggr.return_type());
     }
   }
@@ -586,32 +591,42 @@ bool decimal_sum_fits_int64(cudf::size_type num_rows, unsigned __int128 max_abs)
     cudf::data_type{cudf::type_id::DECIMAL64}, num_rows, static_cast<std::uint64_t>(max_abs));
 }
 
-/// The DECIMAL128 columns among @p columns whose measured values let their SUM run over DECIMAL64.
-std::unordered_set<int> decimal128_sums_measured_narrow(cudf::table_view const& table,
-                                                        std::vector<int> const& columns,
-                                                        ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+/// Maximum absolute unscaled value of each DECIMAL128 column. Local SUM inputs share a row
+/// count, but partial sums from different batches can have different lengths.
+std::vector<unsigned __int128> decimal128_max_abs(std::span<cudf::column_view const> columns,
+                                                  ::cuda::stream_ref stream,
+                                                  rmm::device_async_resource_ref mr)
 {
-  std::unordered_set<int> narrow;
-  // Per column, one slot {min (16 B), max (16 B), is_valid (8 B)}. The minmax scalars are copied
-  // into the slots on the stream, so the host waits for the device and copies back exactly once.
+  auto const has_values = [](cudf::column_view const& column) {
+    return column.type().id() == cudf::type_id::DECIMAL128 && column.null_count() < column.size();
+  };
+  std::vector<unsigned __int128> maxima(columns.size());
+  if (std::ranges::none_of(columns, has_values)) { return maxima; }
+
+  // One zeroed {min, max} slot per column. Empty and all-null columns contribute zero.
   constexpr size_t value_bytes = sizeof(__int128);
-  constexpr size_t slot_bytes  = 2 * value_bytes + sizeof(int64_t);
+  constexpr size_t slot_bytes  = 2 * value_bytes;
   rmm::device_buffer slots(columns.size() * slot_bytes, stream, mr);
   CUDF_CUDA_TRY(cudaMemsetAsync(slots.data(), 0, slots.size(), stream.get()));
-  auto copy_to_slot = [&](size_t slot, size_t offset, void const* src, size_t bytes) {
+  auto copy_to_slot = [&](size_t slot, size_t offset, void const* src) {
     auto* dst = static_cast<char*>(slots.data()) + slot * slot_bytes + offset;
-    CUDF_CUDA_TRY(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(dst, src, value_bytes, cudaMemcpyDeviceToDevice, stream.get()));
   };
   // The scalars own the device memory read by the copies, so they live until the host copy ends.
   std::vector<std::pair<std::unique_ptr<cudf::scalar>, std::unique_ptr<cudf::scalar>>> extremes;
   extremes.reserve(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
-    auto [lo, hi] = cudf::minmax(table.column(columns[i]), stream, mr);
+    auto const& column = columns[i];
+    if (!has_values(column)) { continue; }
+    // An ungrouped partial is a single value. Its magnitude alone determines the bound.
+    if (column.size() == 1) {
+      copy_to_slot(i, 0, column.data<__int128_t>());
+      continue;
+    }
+    auto [lo, hi] = cudf::minmax(column, stream, mr);
     using scalar  = cudf::fixed_point_scalar<numeric::decimal128>;
-    copy_to_slot(i, 0, static_cast<scalar&>(*lo).data(), value_bytes);
-    copy_to_slot(i, value_bytes, static_cast<scalar&>(*hi).data(), value_bytes);
-    copy_to_slot(i, 2 * value_bytes, lo->validity_data(), sizeof(bool));
+    copy_to_slot(i, 0, static_cast<scalar&>(*lo).data());
+    copy_to_slot(i, value_bytes, static_cast<scalar&>(*hi).data());
     extremes.emplace_back(std::move(lo), std::move(hi));
   }
   pinned_host_buffer host(slots.size(), stream);
@@ -622,23 +637,13 @@ std::unordered_set<int> decimal128_sums_measured_narrow(cudf::table_view const& 
   auto const* bytes = reinterpret_cast<char const*>(host.data());
   for (size_t i = 0; i < columns.size(); ++i) {
     auto const* slot = bytes + i * slot_bytes;
-    bool is_valid    = false;
-    std::memcpy(&is_valid, slot + 2 * value_bytes, sizeof(bool));
-    // A column with no valid value sums to NULL in every group at any width.
-    if (!is_valid) {
-      narrow.insert(columns[i]);
-      continue;
-    }
     __int128 lo_value;
     __int128 hi_value;
     std::memcpy(&lo_value, slot, value_bytes);
     std::memcpy(&hi_value, slot + value_bytes, value_bytes);
-    auto const max_abs = std::max(decimal128_magnitude(lo_value), decimal128_magnitude(hi_value));
-    // cuDF's SUM wraps past 128 bits, where DuckDB raises an overflow error.
-    if (decimal128_sum_may_overflow(table.num_rows(), max_abs)) { throw_decimal128_sum_overflow(); }
-    if (decimal_sum_fits_int64(table.num_rows(), max_abs)) { narrow.insert(columns[i]); }
+    maxima[i] = std::max(decimal128_magnitude(lo_value), decimal128_magnitude(hi_value));
   }
-  return narrow;
+  return maxima;
 }
 
 }  // namespace
@@ -689,33 +694,40 @@ std::unordered_set<int> decimal_sums_to_narrow(cudf::table_view const& table,
       narrow.insert(column);
     }
   }
-  if (!measured.empty()) {
-    narrow.merge(decimal128_sums_measured_narrow(table, measured, stream, mr));
+  if (measured.empty()) { return narrow; }
+  auto const maxima = decimal128_max_abs(table.select(measured), stream, mr);
+  for (size_t i = 0; i < measured.size(); ++i) {
+    // cuDF's SUM wraps past 128 bits, where DuckDB raises an overflow error.
+    if (decimal128_sum_may_overflow(table.num_rows(), maxima[i])) {
+      throw_decimal128_sum_overflow();
+    }
+    if (decimal_sum_fits_int64(table.num_rows(), maxima[i])) { narrow.insert(measured[i]); }
   }
   return narrow;
 }
 
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              rmm::device_async_resource_ref mr,
+                                              std::size_t max_rows_per_key)
 {
   constexpr auto limit = static_cast<unsigned __int128>(std::numeric_limits<__int128_t>::max());
-  // The merged total, and every sum along the way, is at most the sum of rows x max |v| per column.
+  // Bound every intermediate sum for any one key, regardless of merge order.
   unsigned __int128 bound = 0;
-  for (auto const& column : partials) {
-    if (column.type().id() != cudf::type_id::DECIMAL128 || column.is_empty() ||
-        column.null_count() == column.size()) {
-      continue;
-    }
-    auto const range = sirius::compute_exact_numeric_range(column, stream, mr);
-    if (!range) { throw_decimal128_sum_overflow(); }
-    auto const max_abs =
-      std::max(decimal128_magnitude(range->minimum), decimal128_magnitude(range->maximum));
+  auto const maxima       = decimal128_max_abs(partials, stream, mr);
+  for (size_t i = 0; i < partials.size(); ++i) {
+    auto const& column = partials[i];
+    auto const max_abs = maxima[i];
+    if (max_abs == 0) { continue; }
     auto const rows = static_cast<unsigned __int128>(column.size());
-    if (decimal128_sum_may_overflow(rows, max_abs) || rows * max_abs > limit - bound) {
+    // Only rows belonging to the same full grouping key can add to each other.
+    auto const rows_per_key =
+      max_rows_per_key == 0 ? rows : std::min<unsigned __int128>(rows, max_rows_per_key);
+    if (decimal128_sum_may_overflow(rows_per_key, max_abs) ||
+        rows_per_key * max_abs > limit - bound) {
       throw_decimal128_sum_overflow();
     }
-    bound += rows * max_abs;
+    bound += rows_per_key * max_abs;
   }
 }
 

@@ -178,9 +178,12 @@ virtual std::optional<std::size_t>      consumed_primary_input_bytes() const;
 ### Which side to follow
 
 The nominated port must be the side still *arriving* — that is the axis the extrapolation runs
-along. INNER/LEFT/SEMI/ANTI/MARK qualify: `refresh_cross_schedule` folds the build to one whole
-batch and streams the probe. RIGHT/RIGHT_SEMI/RIGHT_ANTI invert it, pinning the probe whole and
-streaming the build, and OUTER pins both — so those nominate nothing. With the probe closed,
+along. INNER/LEFT/SEMI/ANTI/MARK qualify: the probe streams, against a build that is folded to one
+whole batch or, for INNER, LEFT and ANTI without a kept hash table, stays in batches.
+RIGHT-family and OUTER joins nominate nothing. RIGHT, OUTER and a RIGHT_ANTI that keeps no build
+stream both sides, but return their unmatched build rows in last-step tasks that no probe byte
+accounts for. A RIGHT_SEMI inverts the usual shape, pinning the probe whole and streaming the
+build. With the probe closed,
 `consumed` is final from the first pairing while output climbs with each build pairing, so the ratio
 would collapse to "bytes emitted so far" and under-report the unpaired build, worst when the build
 dwarfs the probe. Following the build side would be predictive for RIGHT-family, but needs

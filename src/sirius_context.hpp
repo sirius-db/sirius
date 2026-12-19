@@ -20,6 +20,7 @@
 #include "data/data_repository_manager_registry.hpp"
 #include "downgrade/downgrade_executor.hpp"
 #include "event/query_event_publisher.hpp"
+#include "exec/cancel_token.hpp"
 #include "exec/query_admission.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "log/sink.hpp"
@@ -656,11 +657,6 @@ class SiriusContext : public ClientContextState {
 
     unique_ptr<QueryResult> Query(const string& sql);
     unique_ptr<QueryResult> Submit(const string& sql);
-    /// Runs @p read with this connection's context, in its transaction: a catalog lookup made
-    /// there sees what the connection's queries see. An exception from @p read, whatever its
-    /// type, invalidates that transaction, so a caller that goes on to query should have
-    /// @p read report failure by other means.
-    void read_catalog(const std::function<void(ClientContext&)>& read);
 
    private:
     struct implementation;
@@ -838,15 +834,17 @@ class SiriusContext : public ClientContextState {
   };
 
   /// DuckDB supplies the connection association and query settings to the same opening path.
+  /// An optional token adds cancellation alongside the connection's interrupt.
   class StandaloneQueryScope : private ActiveQuery {
    public:
     StandaloneQueryScope(
       SiriusContext& ctx,
       ClientContext& context,
       std::string_view label,
-      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
+      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
+      std::optional<sirius::exec::cancel_token> token = std::nullopt);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
-    using ActiveQuery::finish;
+    RetiredQuery finish() &&;
     using ActiveQuery::query_id;
     using ActiveQuery::report_failure;
     [[nodiscard]] bool non_rollbackable_state() const;
@@ -1102,6 +1100,14 @@ class SiriusContext : public ClientContextState {
     return *event_publisher_;
   }
 
+  /// Event source of the execution stage: task creation and deployment, pipeline closure and
+  /// memory waits. Null until the runtime is initialized.
+  [[nodiscard]] std::shared_ptr<sirius::event::query_event_publisher> get_query_event_publisher()
+    const noexcept
+  {
+    return query_event_publisher_;
+  }
+
  private:
   void throw_if_not_initialized() const;
   void rebind_fs_cache_on_host_executors();
@@ -1111,7 +1117,9 @@ class SiriusContext : public ClientContextState {
   /// connection's cancellation: a cancelled waiter never late-enters the
   /// window (it releases and throws instead of running any shared mutation).
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
-    ClientContext* context, sirius::exec::query_admission::access kind);
+    ClientContext* context,
+    sirius::exec::query_admission::access kind,
+    const sirius::exec::cancel_token* token = nullptr);
   sirius::exec::query_admission::permit acquire_window_permit(
     sirius::exec::query_admission::access kind,
     const std::function<bool()>& interrupted,

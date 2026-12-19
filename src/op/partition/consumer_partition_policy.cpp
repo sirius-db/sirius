@@ -57,8 +57,13 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                            sirius_physical_partition& build,
                            sirius_physical_partition& probe,
                            sirius_physical_concat* build_concat,
-                           bool probe_drives)
+                           bool probe_drives,
+                           sirius_physical_concat* kept_probe_concat)
 {
+  if (join.kept_build_streaming() != (kept_probe_concat != nullptr) ||
+      (kept_probe_concat && (!build_concat || probe_drives))) {
+    throw std::logic_error("kept build requires both CONCATs and build sizing");
+  }
   build.set_input_barrier(MemoryBarrierType::FULL);
   probe.set_input_barrier(probe_drives ? MemoryBarrierType::FULL : MemoryBarrierType::PARTIAL);
   build.set_input_observer(std::make_unique<hash_join_partition_observer>(join, build));
@@ -67,10 +72,31 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
     {&build, &probe},
     probe_drives ? 1 : 0,
     false,
-    [&join, build_concat, probe_drives](auto const& stats, bool empty) {
-      auto const& sizing = stats[probe_drives ? 1 : 0];
+    [&join, build_concat, probe_drives, kept_probe_concat](
+      auto const& stats, bool empty) -> std::optional<std::vector<partition_layout>> {
+      // Range selectivity and worker shares both assume uniformity. Recheck the complete
+      // local input before routing it. One partition may hold every kept row.
+      bool size_from_probe = probe_drives;
+      if (kept_probe_concat && !empty) {
+        auto const& kept = stats[0];
+        auto const budget =
+          memory::saturating_mul(std::max<std::size_t>(1, join.active_gpu_ids().size()),
+                                 join.max_build_probe_resident_bytes);
+        if (!kept.measured_rows ||
+            *kept.measured_rows >
+              static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()) ||
+            !kept.resident_bytes || *kept.resident_bytes >= budget) {
+          // STANDARD folds the probe instead. Wait for its full size before choosing how
+          // many partitions it needs. No CONCAT can have claimed input before publication.
+          if (!stats[1].complete) { return std::nullopt; }
+          build_concat->set_concat_all(false);
+          kept_probe_concat->set_concat_all(true);
+          size_from_probe = true;
+        }
+      }
+      auto const& sizing = stats[size_from_probe ? 1 : 0];
       partition_sizing_input in{sizing.bytes,
-                                !probe_drives,
+                                !size_from_probe,
                                 build_concat != nullptr,
                                 sirius::memory::saturating_add(stats[0].bytes, stats[1].bytes),
                                 sizing.rows,
@@ -99,7 +125,8 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                                              {partition_mode::local, join.placement()}};
       }
       return hash_layouts(2, join);
-    });
+    },
+    /*may_defer=*/kept_probe_concat != nullptr);
 }
 
 void bind_partition_inputs(sirius_physical_nested_loop_join& join,

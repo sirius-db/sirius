@@ -17,15 +17,11 @@
 #include "core_functions/aggregate/distributive_functions.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
-#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
-#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/aggregate/distributive_function_utils.hpp"
 #include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar/generic_functions.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression_map.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -46,8 +42,6 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
-#include "op/sirius_physical_projection.hpp"
-#include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 #include "planner/decimal_sum_input_bounds.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -887,192 +881,6 @@ sirius_physical_plan_generator::try_plan_dense_count_join(duckdb::LogicalAggrega
 
 namespace {
 
-static uint32_t required_bits_for_value(uint32_t n)
-{
-  std::size_t required_bits = 0;
-  while (n > 0) {
-    n >>= 1;
-    required_bits++;
-  }
-  return duckdb::UnsafeNumericCast<uint32_t>(required_bits);
-}
-
-template <class T>
-duckdb::hugeint_t get_range_hugeint(const duckdb::BaseStatistics& nstats)
-{
-  return duckdb::Hugeint::Convert(duckdb::NumericStats::GetMax<T>(nstats)) -
-         duckdb::Hugeint::Convert(duckdb::NumericStats::GetMin<T>(nstats));
-}
-
-static bool can_use_partitioned_aggregate(duckdb::ClientContext& context,
-                                          duckdb::LogicalAggregate& op,
-                                          sirius::op::sirius_physical_operator& child,
-                                          duckdb::vector<duckdb::column_t>& partition_columns)
-{
-  if (op.grouping_sets.size() > 1 || !op.grouping_functions.empty()) { return false; }
-  // check if the source is partitioned by the aggregate columns
-  // figure out the columns we are grouping by
-  for (auto& group_expr : op.groups) {
-    // only support bound reference here
-    if (group_expr->GetExpressionType() != duckdb::ExpressionType::BOUND_REF) { return false; }
-    auto& ref = group_expr->Cast<duckdb::BoundReferenceExpression>();
-    partition_columns.push_back(ref.Index());
-  }
-  // traverse the children of the aggregate to find the source operator
-  duckdb::reference<sirius::op::sirius_physical_operator> child_ref(child);
-  while (child_ref.get().type != sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN) {
-    auto& child_op = child_ref.get();
-    switch (child_op.type) {
-      case sirius::op::SiriusPhysicalOperatorType::PROJECTION: {
-        // recompute partition columns
-        auto& projection = child_op.Cast<sirius::op::sirius_physical_projection>();
-        duckdb::vector<duckdb::column_t> new_columns;
-        for (auto& partition_col : partition_columns) {
-          // we only support bound reference here
-          auto const* expr = projection.select_list[partition_col].get();
-          if (expr == nullptr) { return false; }
-          if (!expr->holds<sirius::ast::reference>()) { return false; }
-          new_columns.push_back(expr->get<sirius::ast::reference>().column_index);
-        }
-        // continue into child node with new columns
-        partition_columns = std::move(new_columns);
-        child_ref         = *child_op.children[0];
-        break;
-      }
-      case sirius::op::SiriusPhysicalOperatorType::FILTER:
-        // continue into child operators
-        child_ref = *child_op.children[0];
-        break;
-      default:
-        // unsupported operator for partition pass-through
-        return false;
-    }
-  }
-  auto& table_scan = child_ref.get().Cast<sirius::op::sirius_physical_table_scan>();
-  if (!table_scan.function.get_partition_info) {
-    // this source does not expose partition information - skip
-    return false;
-  }
-  // get the base columns by projecting over the projection_ids/column_ids
-  if (!table_scan.projection_ids.empty()) {
-    for (auto& partition_col : partition_columns) {
-      if (partition_col >= table_scan.projection_ids.size()) { return false; }
-      partition_col = table_scan.projection_ids[partition_col];
-    }
-  }
-  duckdb::vector<duckdb::column_t> base_columns;
-  for (const auto& partition_idx : partition_columns) {
-    auto col_idx = partition_idx;
-    col_idx      = table_scan.column_ids[col_idx].GetPrimaryIndex();
-    base_columns.push_back(col_idx);
-  }
-  // check if the source operator is partitioned by the grouping columns
-  duckdb::TableFunctionPartitionInput input(table_scan.bind_data.get(), base_columns);
-  auto partition_info = table_scan.function.get_partition_info(context, input);
-  if (partition_info != duckdb::TablePartitionInfo::SINGLE_VALUE_PARTITIONS) {
-    // we only support single-value partitions currently
-    return false;
-  }
-  // we have single value partitions!
-  return true;
-}
-
-static bool can_use_perfect_hash_aggregate(duckdb::ClientContext& context,
-                                           duckdb::LogicalAggregate& op,
-                                           duckdb::vector<std::size_t>& bits_per_group)
-{
-  if (op.grouping_sets.size() > 1 || !op.grouping_functions.empty()) { return false; }
-  std::size_t perfect_hash_bits = 0;
-  for (std::size_t group_idx = 0; group_idx < op.groups.size(); group_idx++) {
-    auto& group = op.groups[group_idx];
-    auto& stats = op.group_stats[group_idx];
-
-    switch (group->GetReturnType().InternalType()) {
-      case duckdb::PhysicalType::INT8:
-      case duckdb::PhysicalType::INT16:
-      case duckdb::PhysicalType::INT32:
-      case duckdb::PhysicalType::INT64:
-      case duckdb::PhysicalType::UINT8:
-      case duckdb::PhysicalType::UINT16:
-      case duckdb::PhysicalType::UINT32:
-      case duckdb::PhysicalType::UINT64: break;
-      default:
-        // we only support simple integer types for perfect hashing
-        return false;
-    }
-    // check if the group has stats available
-    auto& group_type = group->GetReturnType();
-    if (!stats) {
-      // no stats, but we might still be able to use perfect hashing if the type is small enough
-      // for small types we can just set the stats to [type_min, type_max]
-      switch (group_type.InternalType()) {
-        case duckdb::PhysicalType::INT8:
-        case duckdb::PhysicalType::INT16:
-        case duckdb::PhysicalType::UINT8:
-        case duckdb::PhysicalType::UINT16: break;
-        default:
-          // type is too large and there are no stats: skip perfect hashing
-          return false;
-      }
-      // construct stats with the min and max value of the type
-      stats = duckdb::NumericStats::CreateUnknown(group_type).ToUnique();
-      duckdb::NumericStats::SetMin(*stats, duckdb::Value::MinimumValue(group_type));
-      duckdb::NumericStats::SetMax(*stats, duckdb::Value::MaximumValue(group_type));
-    }
-    auto& nstats = *stats;
-
-    if (!duckdb::NumericStats::HasMinMax(nstats)) { return false; }
-
-    if (duckdb::NumericStats::Max(*stats) < duckdb::NumericStats::Min(*stats)) {
-      // May result in underflow
-      return false;
-    }
-
-    // we have a min and a max value for the stats: use that to figure out how many bits we have
-    // we add two here, one for the NULL value, and one to make the computation one-indexed
-    // (e.g. if min and max are the same, we still need one entry in total)
-    duckdb::hugeint_t range_h;
-    switch (group_type.InternalType()) {
-      case duckdb::PhysicalType::INT8: range_h = get_range_hugeint<int8_t>(nstats); break;
-      case duckdb::PhysicalType::INT16: range_h = get_range_hugeint<int16_t>(nstats); break;
-      case duckdb::PhysicalType::INT32: range_h = get_range_hugeint<int32_t>(nstats); break;
-      case duckdb::PhysicalType::INT64: range_h = get_range_hugeint<int64_t>(nstats); break;
-      case duckdb::PhysicalType::UINT8: range_h = get_range_hugeint<uint8_t>(nstats); break;
-      case duckdb::PhysicalType::UINT16: range_h = get_range_hugeint<uint16_t>(nstats); break;
-      case duckdb::PhysicalType::UINT32: range_h = get_range_hugeint<uint32_t>(nstats); break;
-      case duckdb::PhysicalType::UINT64: range_h = get_range_hugeint<uint64_t>(nstats); break;
-      default:
-        throw duckdb::InternalException(
-          "Unsupported type for perfect hash (should be caught before)");
-    }
-
-    uint64_t range;
-    if (!duckdb::Hugeint::TryCast(range_h, range)) { return false; }
-
-    // bail out on any range bigger than 2^32
-    if (range >= duckdb::NumericLimits<int32_t>::Maximum()) { return false; }
-
-    range += 2;
-    // figure out how many bits we need
-    std::size_t required_bits = required_bits_for_value(duckdb::UnsafeNumericCast<uint32_t>(range));
-    bits_per_group.push_back(required_bits);
-    perfect_hash_bits += required_bits;
-    // check if we have exceeded the bits for the hash
-    if (perfect_hash_bits > duckdb::Settings::Get<duckdb::PerfectHtThresholdSetting>(context)) {
-      // too many bits for perfect hash
-      return false;
-    }
-  }
-  for (auto& expression : op.expressions) {
-    auto& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
-    if (aggregate.IsDistinct() || !aggregate.Function().HasStateCombineCallback()) {
-      // distinct aggregates are not supported in perfect hash aggregates
-      return false;
-    }
-  }
-  return true;
-}
-
 /// Plan an aggregate with several grouping sets or GROUPING() functions on top of @p child.
 ///
 /// The plan is a grouped aggregate with a projection on top:
@@ -1083,7 +891,6 @@ static bool can_use_perfect_hash_aggregate(duckdb::ClientContext& context,
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_grouping_sets_aggregate(
   duckdb::LogicalAggregate& op,
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
-  duckdb::TupleDataValidityType group_validity,
   const std::vector<std::optional<std::uint64_t>>& decimal_sum_bounds)
 {
   auto const num_groups     = op.groups.size();
@@ -1106,8 +913,6 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_grouping_sets_aggr
     std::move(op.grouping_sets),
     std::move(op.grouping_functions),
     op.estimated_cardinality,
-    group_validity,
-    op.distinct_validity,
     decimal_sum_bounds);
   group_by->children.push_back(std::move(child));
 
@@ -1280,77 +1085,20 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
 
   plan = extract_aggregate_expressions(
     context, std::move(plan), op.expressions, op.groups, op.grouping_sets);
-  bool can_use_simple_aggregation = true;
-  for (auto& expression : op.expressions) {
-    auto& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
-    if (!aggregate.Function().HasStateClusterUpdateCallback()) {
-      // unsupported aggregate for simple aggregation: use hash aggregation
-      can_use_simple_aggregation = false;
-      break;
-    }
-  }
-
-  // Check if all groups are valid
-  if (op.group_stats.empty()) { op.group_stats.resize(op.groups.size()); }
-  auto group_validity = duckdb::TupleDataValidityType::CANNOT_HAVE_NULL_VALUES;
-  for (const auto& stats : op.group_stats) {
-    if (stats && !stats->CanHaveNull()) { continue; }
-    group_validity = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
-    break;
-  }
 
   if (op.groups.empty() && op.grouping_sets.size() <= 1) {
-    // Sirius reductions do not depend on DuckDB's optional cluster-update callback.
     auto group_by = duckdb::make_uniq_base<sirius::op::sirius_physical_operator,
                                            sirius::op::sirius_physical_ungrouped_aggregate>(
       sirius::from_duckdb_vec(op.types),
       translate_expressions(std::move(op.expressions)),
       op.estimated_cardinality,
-      op.distinct_validity,
       decimal_sum_bounds);
     group_by->children.push_back(std::move(plan));
     return group_by;
   }
 
   if (has_grouping_sets) {
-    return plan_grouping_sets_aggregate(op, std::move(plan), group_validity, decimal_sum_bounds);
-  }
-
-  // groups! create a GROUP BY aggregator
-  // use a partitioned or perfect hash aggregate if possible
-  duckdb::vector<duckdb::column_t> partition_columns;
-  duckdb::vector<std::size_t> required_bits;
-  if (can_use_simple_aggregation &&
-      can_use_partitioned_aggregate(context, op, *plan, partition_columns)) {
-    auto group_by = duckdb::make_uniq_base<sirius::op::sirius_physical_operator,
-                                           sirius::op::sirius_physical_grouped_aggregate>(
-      sirius::from_duckdb_vec(op.types),
-      translate_expressions(std::move(op.expressions)),
-      translate_expressions(std::move(op.groups)),
-      std::move(op.grouping_sets),
-      std::move(op.grouping_functions),
-      op.estimated_cardinality,
-      group_validity,
-      op.distinct_validity,
-      decimal_sum_bounds);
-    group_by->children.push_back(std::move(plan));
-    return group_by;
-  }
-
-  if (can_use_perfect_hash_aggregate(context, op, required_bits)) {
-    auto group_by = duckdb::make_uniq_base<sirius::op::sirius_physical_operator,
-                                           sirius::op::sirius_physical_grouped_aggregate>(
-      sirius::from_duckdb_vec(op.types),
-      translate_expressions(std::move(op.expressions)),
-      translate_expressions(std::move(op.groups)),
-      std::move(op.grouping_sets),
-      std::move(op.grouping_functions),
-      op.estimated_cardinality,
-      group_validity,
-      op.distinct_validity,
-      decimal_sum_bounds);
-    group_by->children.push_back(std::move(plan));
-    return group_by;
+    return plan_grouping_sets_aggregate(op, std::move(plan), decimal_sum_bounds);
   }
 
   auto group_by = duckdb::make_uniq_base<sirius::op::sirius_physical_operator,
@@ -1361,8 +1109,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
     std::move(op.grouping_sets),
     std::move(op.grouping_functions),
     op.estimated_cardinality,
-    group_validity,
-    op.distinct_validity,
     decimal_sum_bounds);
   group_by->children.push_back(std::move(plan));
   return group_by;

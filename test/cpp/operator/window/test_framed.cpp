@@ -180,7 +180,7 @@ struct key_type {
   char const* name;
 };
 
-constexpr std::int32_t raw_temporal_inf = std::numeric_limits<std::int32_t>::max();
+constexpr auto raw_temporal_inf = std::numeric_limits<std::int32_t>::max();
 
 // The SQL expression of the key from its raw INTEGER column `kraw`.
 std::string key_sql(key_kind kind)
@@ -406,39 +406,46 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     std::int32_t k2;
     std::optional<std::int64_t> v;
   };
-  std::mt19937 rng(20261111);
-  auto const pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
-  std::vector<row> data;
-  for (int i = 0; i < 240; ++i) {
-    row r;
-    if (keyed && pick(0, 19) != 0) { r.g = pick(0, 6); }
-    if (keyed && i >= 236) { r.g = 100 + i; }  // Groups of one row.
-    if (pick(0, 9) != 0) {
-      auto const inf_draw =
-        (key.kind == key_kind::date || key.kind == key_kind::timestamp) ? pick(0, 11) : -1;
-      if (inf_draw == 0) {
-        r.k = -raw_temporal_inf;
-      } else if (inf_draw == 1) {
-        r.k = raw_temporal_inf;
-      } else {
-        r.k = pick(-12, 12);
+  auto const make_data = [&](bool include_infinities) {
+    std::mt19937 rng(20261111);
+    auto const pick = [&](int lo, int hi) {
+      return std::uniform_int_distribution<int>(lo, hi)(rng);
+    };
+    std::vector<row> data;
+    for (int i = 0; i < 240; ++i) {
+      row r;
+      if (keyed && pick(0, 19) != 0) { r.g = pick(0, 6); }
+      if (keyed && i >= 236) { r.g = 100 + i; }  // Groups of one row.
+      if (pick(0, 9) != 0) {
+        auto const inf_draw = include_infinities ? pick(0, 11) : -1;
+        if (inf_draw == 0) {
+          r.k = -raw_temporal_inf;
+        } else if (inf_draw == 1) {
+          r.k = raw_temporal_inf;
+        } else {
+          r.k = pick(-12, 12);
+        }
       }
+      r.k2 = pick(0, 2);
+      if (pick(0, 6) != 0) {
+        r.v = pick(0, 9) == 0 ? std::int64_t{pick(-9, 9)} << 50 : pick(-99, 99);
+      }
+      data.push_back(r);
     }
-    r.k2 = pick(0, 2);
-    if (pick(0, 6) != 0) {
-      r.v = pick(0, 9) == 0 ? std::int64_t{pick(-9, 9)} << 50 : pick(-99, 99);
-    }
-    data.push_back(r);
-  }
-  // Sort on (g, k, k2) as the evaluator requires. The direction of the group key is free.
-  std::stable_sort(data.begin(), data.end(), [&](row const& a, row const& b) {
-    if (a.g != b.g) { return a.g < b.g; }  // nullopt sorts first.
-    if (a.k != b.k) {
-      if (!a.k || !b.k) { return !a.k == nulls_first; }
-      return descending ? *a.k > *b.k : *a.k < *b.k;
-    }
-    return a.k2 < b.k2;
-  });
+    // Sort on (g, k, k2) as the evaluator requires. The direction of the group key is free.
+    std::stable_sort(data.begin(), data.end(), [&](row const& a, row const& b) {
+      if (a.g != b.g) { return a.g < b.g; }  // nullopt sorts first.
+      if (a.k != b.k) {
+        if (!a.k || !b.k) { return !a.k == nulls_first; }
+        return descending ? *a.k > *b.k : *a.k < *b.k;
+      }
+      return a.k2 < b.k2;
+    });
+    return data;
+  };
+  // TODO(duckdb/duckdb#27751): Restore infinity draws for DuckDB comparisons once the pin
+  // includes the fix. DuckDB can truncate an infinity peer group in a PRECEDING end search.
+  auto const data = make_data(false);
 
   duckdb::DuckDB db(nullptr);
   duckdb::Connection con(db);
@@ -458,21 +465,23 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     REQUIRE_FALSE(con.Query(insert)->HasError());
   }
 
-  std::vector<std::optional<std::int32_t>> groups, keys;
-  std::vector<std::int32_t> keys2;
-  std::vector<std::optional<std::int64_t>> values;
-  for (auto const& r : data) {
-    groups.push_back(r.g);
-    keys.push_back(r.k);
-    keys2.push_back(r.k2);
-    values.push_back(r.v);
-  }
-  std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(column(groups, cudf::data_type{cudf::type_id::INT32}, stream, mr));
-  columns.push_back(key_column(key.kind, keys, stream, mr));
-  columns.push_back(column(keys2, cudf::data_type{cudf::type_id::INT32}, stream, mr));
-  columns.push_back(column(values, cudf::data_type{cudf::type_id::INT64}, stream, mr));
-  cudf::table input(std::move(columns));
+  auto const make_input = [&](std::vector<row> const& rows) {
+    std::vector<std::optional<std::int32_t>> groups, keys;
+    std::vector<std::int32_t> keys2;
+    std::vector<std::optional<std::int64_t>> values;
+    for (auto const& r : rows) {
+      groups.push_back(r.g);
+      keys.push_back(r.k);
+      keys2.push_back(r.k2);
+      values.push_back(r.v);
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(column(groups, cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    columns.push_back(key_column(key.kind, keys, stream, mr));
+    columns.push_back(column(keys2, cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    columns.push_back(column(values, cudf::data_type{cudf::type_id::INT64}, stream, mr));
+    return cudf::table(std::move(columns));
+  };
   auto const group_columns =
     keyed ? std::vector<cudf::size_type>{0} : std::vector<cudf::size_type>{};
 
@@ -507,6 +516,7 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     auto expected_rows = expected->Fetch();
     REQUIRE(expected_rows);
     REQUIRE(expected_rows->size() == data.size());
+    auto const input = make_input(data);
     auto result =
       evaluate_framed_window(input.view(), group_columns, order, aggregates, stream, mr);
     REQUIRE(result->num_columns() == static_cast<cudf::size_type>(aggregates.size()));
@@ -523,8 +533,10 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     // position, which is the evaluator's row order.
     run(order, comparison_frames(key.kind), "k" + direction, "k" + direction + ", pos");
 
-    // Check this frame by row membership. DuckDB v2.0.1 can seed its PRECEDING end-bound search
-    // from an uninitialized VALID_END slot and truncate an infinity peer group.
+    // Exercise temporal infinities against independent row membership.
+    auto const membership_data =
+      make_data(key.kind == key_kind::date || key.kind == key_kind::timestamp);
+    auto const input = make_input(membership_data);
     INFO("RANGE BETWEEN UNBOUNDED PRECEDING AND " << offset_sql(key.kind, 1) << " PRECEDING");
     auto const frame  = range(frame_unbounded{}, preceding_range(offset_units(key.kind, 1)));
     auto const result = evaluate_framed_window(input.view(),
@@ -541,8 +553,7 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     std::vector<std::optional<__int128_t>> sums;
     std::vector<std::optional<double>> averages;
     std::vector<std::optional<std::int64_t>> counts, row_counts, minima, maxima;
-    for (auto const& current : data) {
-      // The offset is one raw key unit. Infinite keys retain their value under an offset.
+    for (auto const& current : membership_data) {
       auto end = current.k;
       if (end && *end != -raw_temporal_inf && *end != raw_temporal_inf) {
         *end += descending ? 1 : -1;
@@ -550,7 +561,7 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
       std::int64_t count = 0, row_count = 0;
       __int128_t sum = 0;
       std::optional<std::int64_t> minimum, maximum;
-      for (auto const& candidate : data) {
+      for (auto const& candidate : membership_data) {
         if (candidate.g != current.g) { continue; }
         auto const& k       = candidate.k;
         bool const included = !end ? (!k || !nulls_first)
@@ -1030,20 +1041,24 @@ TEST_CASE("framed evaluator rejects invalid requests", "[window][framed][gpu]")
                            mr));
 }
 
-TEST_CASE("framed evaluator isolates temporal infinities from extreme finite dates",
-          "[window][framed][gpu]")
+TEMPLATE_TEST_CASE("framed evaluator isolates temporal infinities from extreme finite keys",
+                   "[window][framed][gpu]",
+                   std::int32_t,
+                   std::int64_t)
 {
   rmm::cuda_stream owning_stream;
-  auto stream          = static_cast<::cuda::stream_ref>(owning_stream);
-  auto mr              = cudf::get_current_device_resource_ref();
-  constexpr auto inf   = std::numeric_limits<std::int32_t>::max();
-  auto const date_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
-  auto dates =
-    column<std::int32_t>({-inf, -inf, -inf + 1, inf - 1, inf, inf}, date_type, stream, mr);
-  auto vals =
-    column<std::int32_t>({1, 2, 4, 8, 16, 32}, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+  auto stream         = static_cast<::cuda::stream_ref>(owning_stream);
+  auto mr             = cudf::get_current_device_resource_ref();
+  constexpr auto inf  = std::numeric_limits<TestType>::max();
+  auto const key_type = cudf::data_type{sizeof(TestType) == sizeof(std::int32_t)
+                                          ? cudf::type_id::TIMESTAMP_DAYS
+                                          : cudf::type_id::TIMESTAMP_MICROSECONDS};
+  auto keys           = column<TestType>(
+    {-inf, -inf, -inf + 1, inf - 1, inf, inf, std::nullopt, std::nullopt}, key_type, stream, mr);
+  auto vals = column<std::int32_t>(
+    {1, 2, 4, 8, 16, 32, 64, 128}, cudf::data_type{cudf::type_id::INT32}, stream, mr);
   auto result = evaluate_framed_window(
-    cudf::table_view{{dates->view(), vals->view()}},
+    cudf::table_view{{keys->view(), vals->view()}},
     {},
     ascending({0}),
     {{function::count_star, 1, range(frame_current_row{}, following_range(2))},
@@ -1052,10 +1067,12 @@ TEST_CASE("framed evaluator isolates temporal infinities from extreme finite dat
      {function::sum, 1, range(following_range(2), following_range(1))}},
     stream,
     mr);
-  // -inf + 2 == -inf does not reach -inf + 1; +inf - 2 == +inf does not reach +inf - 1.
-  check_column<std::int64_t>(result->view().column(0), {2, 2, 1, 3, 2, 2}, stream);
-  check_column<std::int64_t>(result->view().column(1), {2, 2, 3, 1, 2, 2}, stream);
-  check_column<__int128_t>(result->view().column(2), {3, 3, std::nullopt, 48, 48, 48}, stream);
+  // An offset on an infinity or NULL key retains that key. The nearby finite keys can cover
+  // infinity peers, and reversed endpoints produce an empty frame for finite keys.
+  check_column<std::int64_t>(result->view().column(0), {2, 2, 1, 3, 2, 2, 2, 2}, stream);
+  check_column<std::int64_t>(result->view().column(1), {2, 2, 3, 1, 2, 2, 2, 2}, stream);
   check_column<__int128_t>(
-    result->view().column(3), {3, 3, std::nullopt, std::nullopt, 48, 48}, stream);
+    result->view().column(2), {3, 3, std::nullopt, 48, 48, 48, 192, 192}, stream);
+  check_column<__int128_t>(
+    result->view().column(3), {3, 3, std::nullopt, std::nullopt, 48, 48, 192, 192}, stream);
 }
