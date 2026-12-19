@@ -35,6 +35,13 @@ determines the actual manifest codec. For Zstd frames without a declared
 size, admission checks a conservative bound before decode. The decoder
 must still validate the actual Parquet footer, codecs and field mappings.
 
+When using split descriptors, the request may repeat stored table options
+only with their original values. In particular, if the table omits
+`file.format`, omit it in the request as well. Adding an explicit
+`file.format=parquet` to that request is rejected, even when the default
+format is Parquet. An explicit manifest codec remains in the SDK options
+and can prevent direct read eligibility.
+
 Append tables may also specify Zstd data compression and a pair of
 `source.split.target-size` and `source.split.open-file-cost` properties,
 both set to `1 mb`. A provider may repeat these settings exactly. A conflicting
