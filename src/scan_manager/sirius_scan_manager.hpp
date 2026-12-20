@@ -1239,13 +1239,27 @@ class sirius_scan_manager {
   struct planned_s3_io_ctxs {
     std::mutex mtx;
     std::unordered_map<std::uint64_t, std::shared_ptr<cucascade::io::ioctx>> by_config;
+    // Retain the config itself: an address must not be recycled while its context is cached.
+    std::unordered_map<std::shared_ptr<cucascade::io::object_store_config const>,
+                       std::shared_ptr<cucascade::io::ioctx>>
+      by_route;
   };
 
   /// The ioctx for @p path of the scan @p info describes: the one for the S3 configuration its
-  /// statement planned with when it recorded one, else the one @p path maps to now.
+  /// statement planned with when it recorded one, else the one @p path maps to now. A scan bound
+  /// to its routes goes through @ref ioctx_for_bound_scan instead.
   std::shared_ptr<cucascade::io::ioctx> ioctx_for_scan(ingestible_table_info const& info,
                                                        std::string_view path,
                                                        planned_s3_io_ctxs& planned);
+
+  /// Only absolute local paths may be served without a route. No SQL or default store lookup.
+  std::shared_ptr<cucascade::io::ioctx> ioctx_for_bound_scan(ingestible_table_info const& info,
+                                                             std::string_view path,
+                                                             planned_s3_io_ctxs& planned);
+
+  /// The caller retains even a partially started context until both locks are released.
+  void start_route_ioctx(cucascade::io::object_store_config const& config,
+                         std::shared_ptr<cucascade::io::ioctx>& io_ctx);
 
   /// Why the registry could not build a backend, as far as Sirius can tell.
   struct ioctx_failure {
@@ -1254,8 +1268,8 @@ class sirius_scan_manager {
   };
 
   /// The most likely reason the registry could not build a backend of @p type.
-  /// cuCascade's factories swallow their exceptions and its logging is compiled
-  /// out, so the cause is derived from Sirius's own config and state. @p scoped
+  /// cuCascade's factories return null on exceptions. Derive the likely cause
+  /// from Sirius's own config and state, not the backend's log. @p scoped
   /// is the path-scoped S3 config the build used, or nullptr for the default.
   [[nodiscard]] ioctx_failure explain_ioctx_failure(
     cucascade::io::io_context_type type,

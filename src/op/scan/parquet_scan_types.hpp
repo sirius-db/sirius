@@ -17,6 +17,7 @@
 #pragma once
 
 // sirius
+#include <absl/functional/function_ref.h>
 #include <helper/logical_type.hpp>
 #include <memory/size_arithmetic.hpp>
 #include <op/scan/field_id_mapping.hpp>
@@ -43,18 +44,23 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace sirius::op::scan::lake {
+struct bound_declaration;
 struct scan_observer;
 class statement_report;
 }  // namespace sirius::op::scan::lake
@@ -75,11 +81,77 @@ namespace sirius::op::scan {
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
-struct declared_read {
-  std::vector<std::uint64_t> file_bytes;          ///< In resolved_file_paths order.
-  std::shared_ptr<lake::scan_observer> observer;  ///< May be null.
-  std::shared_ptr<lake::statement_report> report;
+/// Observers need the backend actually selected, not the one requested.
+class selected_backends {
+ public:
+  void record(std::string_view path, std::string_view endpoint)
+  {
+    std::lock_guard lock(_mutex);
+    _endpoints.insert_or_assign(std::string(path), std::string(endpoint));
+  }
+  /// The endpoint last selected for @p path; nullopt when no backend was selected for it.
+  [[nodiscard]] std::optional<std::string> of(std::string_view path) const
+  {
+    std::lock_guard lock(_mutex);
+    auto const found = _endpoints.find(path);
+    if (found == _endpoints.end()) return std::nullopt;
+    return found->second;
+  }
+
+ private:
+  mutable std::mutex _mutex;
+  std::map<std::string, std::string, std::less<>> _endpoints;
 };
+
+/// Parallel to resolved_file_paths. The binding owns the original names, tags and endpoints
+/// even if the host retires the generation before the last split finishes.
+struct declared_read {
+  std::vector<std::uint64_t> file_bytes;
+  std::shared_ptr<lake::scan_observer> observer;
+  std::shared_ptr<lake::statement_report> report;
+  std::shared_ptr<lake::bound_declaration const> binding;
+  std::vector<std::string_view> strong_tags;
+  std::vector<std::string_view> locations;
+  std::vector<std::string_view> endpoints;
+  std::stop_token stop;
+  std::shared_ptr<selected_backends> selected;
+
+  void check_stop() const;
+
+  [[nodiscard]] std::string_view strong_tag_of(std::size_t file) const noexcept
+  {
+    return file < strong_tags.size() ? strong_tags[file] : std::string_view{};
+  }
+  [[nodiscard]] std::string_view location_of(std::size_t file) const noexcept
+  {
+    return file < locations.size() ? locations[file] : std::string_view{};
+  }
+  [[nodiscard]] std::string_view endpoint_of(std::size_t file) const noexcept
+  {
+    return file < endpoints.size() ? endpoints[file] : std::string_view{};
+  }
+};
+
+/// Records context failures, replacing an unbound path or a failed route with a lake error.
+/// Typed control signals remain the caller's to propagate.
+void note_io_context_failure(declared_read const& declared,
+                             bool routed,
+                             std::exception_ptr failure);
+
+[[noreturn]] void rethrow_io_context_failure(declared_read const& declared,
+                                             bool routed,
+                                             std::exception_ptr failure);
+
+/// Allocate fixed, typed failure signals before issuing remote work.
+void prepare_remote_read_errors();
+
+/// The opener and the checks use the same handle. The callable is never retained.
+std::shared_ptr<cucascade::io::datasource> open_declared_file(
+  declared_read const& declared,
+  std::size_t index,
+  std::string_view path,
+  absl::FunctionRef<std::shared_ptr<cucascade::io::datasource>()> open,
+  std::stop_token task_stop = {});
 
 /**
  * @brief Parquet scan description; factory for @c parquet_gpu_ingestible.
@@ -260,7 +332,10 @@ enum class parquet_read_mode { READER, METADATA_ONLY };
  */
 class parquet_split_info : public scan_info {
  public:
-  explicit parquet_split_info(std::vector<fadvise_entry> hints) : scan_info(std::move(hints)) {}
+  explicit parquet_split_info(std::vector<fadvise_entry> hints, std::stop_token prefetch_stop = {})
+    : scan_info(std::move(hints), std::move(prefetch_stop))
+  {
+  }
 
   /// The column-chunk byte ranges this split reads, one vector per entry of
   /// @c rg_slices (empty for a slice with no metadata or no row groups).

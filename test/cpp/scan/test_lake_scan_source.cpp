@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "io/path_utils.hpp"
 #include "op/scan/lake/lake_scan_catalog.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/parquet_metadata.hpp"
@@ -51,6 +52,317 @@ using sirius::test::scoped_sirius_setting;
 using sirius::test::sql_literal;
 namespace fs    = std::filesystem;
 using span_list = std::vector<lake::byte_range>;
+
+TEST_CASE_METHOD(
+  fixture,
+  "G11: context selection preserves typed failures and attributes unknown ones by route",
+  "[lake_route]")
+{
+  auto check_note =
+    [](
+      std::exception_ptr original, bool routed, std::optional<R> replacement, R reported, P phase) {
+      scan::declared_read d;
+      d.report = std::make_shared<lake::statement_report>();
+      std::exception_ptr escaped;
+      try {
+        scan::note_io_context_failure(d, routed, original);
+        escaped = original;
+      } catch (lake::lake_scan_error const& e) {
+        REQUIRE(replacement);
+        CHECK(e.reason() == *replacement);
+        CHECK(e.phase() == P::execution);
+        escaped = std::current_exception();
+      }
+      CHECK((escaped != original) == replacement.has_value());
+      auto o = d.report->result();
+      CHECK(o.reason == reported);
+      CHECK(o.phase == phase);
+    };
+  auto exception = [](auto value) { return std::make_exception_ptr(value); };
+  for (bool routed : {true, false}) {
+    check_note(exception(lake::lake_scan_error(R::lake_object_version, P::execution, "version")),
+               routed,
+               {},
+               R::lake_object_version,
+               P::execution);
+    check_note(exception(std::bad_alloc{}), routed, {}, R::lake_allocation, P::execution);
+    check_note(exception(rmm::bad_alloc("device")), routed, {}, R::lake_internal, P::validation);
+    check_note(exception(std::logic_error("route")),
+               routed,
+               R::lake_internal,
+               R::lake_internal,
+               P::execution);
+  }
+  check_note(exception(std::runtime_error("backend")), true, R::lake_io, R::lake_io, P::execution);
+  check_note(exception(std::runtime_error("local")), false, {}, R::lake_internal, P::validation);
+
+  scan::prepare_remote_read_errors();
+  {
+    scan::declared_read d;
+    d.report = std::make_shared<lake::statement_report>();
+    try {
+      scan::rethrow_io_context_failure(
+        d,
+        true,
+        exception(lake::lake_scan_error(R::lake_credentials, P::execution, "secret-canary")));
+      FAIL("expected routed lake_scan_error replacement");
+    } catch (scan::declared_read_error const& e) {
+      CHECK(e.reason() == R::lake_credentials);
+      CHECK(std::string_view{e.what()}.find("secret-canary") == std::string_view::npos);
+      CHECK(d.report->result().reason == R::lake_credentials);
+    }
+  }
+  {
+    scan::declared_read d;
+    d.report = std::make_shared<lake::statement_report>();
+    try {
+      scan::rethrow_io_context_failure(d, true, exception(rmm::bad_alloc("secret-rmm-canary")));
+      FAIL("expected routed rmm::bad_alloc escape");
+    } catch (rmm::bad_alloc const& e) {
+      CHECK(dynamic_cast<scan::remote_allocation const*>(&e) != nullptr);
+      CHECK(std::string_view{e.what()}.find("secret-rmm-canary") == std::string_view::npos);
+      CHECK(d.report->result().phase == P::validation);
+    }
+  }
+  {
+    scan::declared_read d;
+    d.report = std::make_shared<lake::statement_report>();
+    try {
+      scan::rethrow_io_context_failure(d, true, exception(rmm::out_of_memory("secret-oom-canary")));
+      FAIL("expected routed rmm::out_of_memory escape");
+    } catch (rmm::out_of_memory const& e) {
+      CHECK(dynamic_cast<scan::remote_allocation const*>(&e) != nullptr);
+      CHECK(std::string_view{e.what()}.find("secret-oom-canary") == std::string_view::npos);
+      CHECK(d.report->result().phase == P::validation);
+    }
+  }
+
+  auto const f             = local(write("open_boundary", "SELECT 61::BIGINT a"));
+  auto const local_io      = sirius::test::make_test_local_ioctx();
+  std::string const loc    = "s3://open-canary-bucket/open-canary-key";
+  std::string const ep     = "http://127.0.0.1:9";
+  std::string const chosen = "http://127.0.0.1:10";
+  auto make_remote_read    = [&](std::stop_token stop = {}) {
+    scan::declared_read d;
+    d.file_bytes = {f.size};
+    d.locations  = {loc};
+    d.endpoints  = {ep};
+    d.strong_tags.resize(1);
+    d.observer = std::make_shared<lake::scan_observer>();
+    d.report   = std::make_shared<lake::statement_report>();
+    d.selected = std::make_shared<scan::selected_backends>();
+    d.selected->record(f.location, chosen);
+    d.stop = std::move(stop);
+    return d;
+  };
+
+  {
+    std::stop_source stopped;
+    stopped.request_stop();
+    auto d            = make_remote_read(stopped.get_token());
+    std::size_t calls = 0, issued = 0, verified = 0;
+    d.observer->after_open_issued   = [&](auto) { ++issued; };
+    d.observer->after_verified_open = [&](auto, auto) { ++verified; };
+    REQUIRE_THROWS_AS(scan::open_declared_file(d,
+                                               0,
+                                               f.location,
+                                               [&]() -> std::shared_ptr<cucascade::io::datasource> {
+                                                 ++calls;
+                                                 return nullptr;
+                                               }),
+                      lake::lake_scan_error);
+    CHECK(calls == 0);
+    CHECK(issued == 0);
+    CHECK(verified == 0);
+    CHECK(d.observer->open_attempts.load() == 0);
+    CHECK(d.observer->stat_attempts.load() == 0);
+    CHECK(d.report->result().reason == R::lake_cancelled);
+  }
+  {
+    std::stop_source task_stopped;
+    task_stopped.request_stop();
+    auto d            = make_remote_read();
+    std::size_t calls = 0, issued = 0;
+    d.observer->after_open_issued = [&](auto) { ++issued; };
+    REQUIRE_THROWS_AS(scan::open_declared_file(
+                        d,
+                        0,
+                        f.location,
+                        [&]() -> std::shared_ptr<cucascade::io::datasource> {
+                          ++calls;
+                          return nullptr;
+                        },
+                        task_stopped.get_token()),
+                      std::system_error);
+    CHECK(calls == 0);
+    CHECK(issued == 0);
+    CHECK(d.observer->open_attempts.load() == 0);
+  }
+  {
+    auto d            = make_remote_read();
+    std::size_t calls = 0, issued = 0, verified = 0;
+    d.observer->before_open         = [&](auto, auto) { throw std::runtime_error("before-open"); };
+    d.observer->after_open_issued   = [&](auto) { ++issued; };
+    d.observer->after_verified_open = [&](auto, auto) { ++verified; };
+    REQUIRE_THROWS_AS(scan::open_declared_file(d,
+                                               0,
+                                               f.location,
+                                               [&]() -> std::shared_ptr<cucascade::io::datasource> {
+                                                 ++calls;
+                                                 return nullptr;
+                                               }),
+                      std::runtime_error);
+    CHECK(calls == 0);
+    CHECK(issued == 0);
+    CHECK(verified == 0);
+    CHECK(d.observer->open_attempts.load() == 0);
+  }
+  {
+    auto d = make_remote_read();
+    std::vector<std::string> sequence;
+    d.observer->before_open = [&](auto l, auto e) {
+      CHECK(l == loc);
+      CHECK(e == chosen);
+      sequence.emplace_back("before_open");
+    };
+    d.observer->after_open_issued = [&](auto l) {
+      CHECK(l == loc);
+      sequence.emplace_back("after_open_issued");
+      throw std::runtime_error("diagnostic-observer-throw");
+    };
+    d.observer->after_verified_open = [&](auto l, auto h) {
+      CHECK(l == loc);
+      CHECK(h > 0);
+      sequence.emplace_back("after_verified_open");
+    };
+    std::size_t calls = 0;
+    auto ds           = scan::open_declared_file(
+      d, 0, f.location, [&]() -> std::shared_ptr<cucascade::io::datasource> {
+        ++calls;
+        sequence.emplace_back("open");
+        return sirius::io::open_datasource(
+          local_io, f.location, cucascade::io::open_hint::parquet_footer_probe);
+      });
+    REQUIRE(ds != nullptr);
+    CHECK(calls == 1);
+    CHECK(d.observer->open_attempts.load() == 1);
+    CHECK(d.observer->stat_attempts.load() == 1);
+    CHECK(sequence == std::vector<std::string>{
+                        "before_open", "open", "after_open_issued", "after_verified_open"});
+  }
+  {
+    std::stop_source late_stop;
+    auto d = make_remote_read(late_stop.get_token());
+    d.report->watch(d.stop);
+    std::size_t calls = 0, issued = 0;
+    d.observer->after_open_issued = [&](auto) { ++issued; };
+    REQUIRE_THROWS_AS(
+      scan::open_declared_file(d,
+                               0,
+                               f.location,
+                               [&]() -> std::shared_ptr<cucascade::io::datasource> {
+                                 ++calls;
+                                 throw std::runtime_error("primary-source-failure-canary");
+                               }),
+      scan::declared_read_error);
+    CHECK(calls == 1);
+    CHECK(issued == 1);
+    CHECK_FALSE(d.report->stop_requested());
+    CHECK(d.report->result().cls == C::failed);
+    CHECK(d.report->result().reason == R::lake_io);
+    CHECK(d.report->result().phase == P::execution);
+
+    late_stop.request_stop();
+    CHECK(d.report->stop_requested());
+    REQUIRE_THROWS_AS(d.check_stop(), lake::lake_scan_error);
+    auto const preserved = d.report->result();
+    CHECK(preserved.cls == C::failed);
+    CHECK(preserved.reason == R::lake_io);
+    CHECK(preserved.phase == P::execution);
+  }
+  for (int mode : {0, 1, 2, 3, 4}) {
+    CAPTURE(mode);
+    auto d = make_remote_read();
+    if (mode == 4) ++d.file_bytes[0];
+    std::size_t calls = 0, issued = 0, verified = 0;
+    d.observer->after_open_issued = [&](auto l) {
+      CHECK(l == loc);
+      ++issued;
+      throw std::runtime_error("observer-cannot-mask");
+    };
+    d.observer->after_verified_open = [&](auto, auto) { ++verified; };
+    auto invoke                     = [&] {
+      return scan::open_declared_file(
+        d, 0, f.location, [&]() -> std::shared_ptr<cucascade::io::datasource> {
+          ++calls;
+          if (mode == 0) throw std::runtime_error("secret-open-canary");
+          if (mode == 1) throw std::bad_alloc{};
+          if (mode == 2) throw rmm::bad_alloc("secret-open-canary");
+          if (mode == 3) throw rmm::out_of_memory("secret-open-canary");
+          return sirius::io::open_datasource(
+            local_io, f.location, cucascade::io::open_hint::parquet_footer_probe);
+        });
+    };
+    if (mode == 0) {
+      try {
+        (void)invoke();
+        FAIL("expected ordinary remote open failure");
+      } catch (scan::declared_read_error const& e) {
+        CHECK(e.reason() == R::lake_io);
+        CHECK(std::string_view{e.what()}.find("secret-open-canary") == std::string_view::npos);
+        CHECK(d.report->result().reason == R::lake_io);
+      }
+    } else if (mode == 1) {
+      REQUIRE_THROWS_AS(invoke(), std::bad_alloc);
+      CHECK(d.report->result().reason == R::lake_allocation);
+    } else if (mode == 2) {
+      try {
+        (void)invoke();
+        FAIL("expected non-OOM RMM escape");
+      } catch (rmm::bad_alloc const& e) {
+        CHECK(dynamic_cast<scan::remote_allocation const*>(&e) != nullptr);
+        CHECK(dynamic_cast<rmm::out_of_memory const*>(&e) == nullptr);
+        CHECK(std::string_view{e.what()}.find("secret-open-canary") == std::string_view::npos);
+        CHECK(d.report->result().phase == P::validation);
+      }
+    } else if (mode == 3) {
+      try {
+        (void)invoke();
+        FAIL("expected RMM OOM escape");
+      } catch (rmm::out_of_memory const& e) {
+        CHECK(dynamic_cast<scan::remote_allocation const*>(&e) != nullptr);
+        CHECK(std::string_view{e.what()}.find("secret-open-canary") == std::string_view::npos);
+        CHECK(d.report->result().phase == P::validation);
+      }
+    } else {
+      try {
+        (void)invoke();
+        FAIL("expected declared size refusal");
+      } catch (lake::lake_scan_error const& e) {
+        CHECK(e.reason() == R::lake_object_size);
+      }
+    }
+    CHECK(calls == 1);
+    CHECK(issued == 1);
+    CHECK(verified == 0);
+    CHECK(d.observer->open_attempts.load() == 1);
+    CHECK(d.observer->stat_attempts.load() == 1);
+  }
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G6: the local declared size refusal keeps its diagnostic",
+                 "[integration][lake_scan]")
+{
+  auto f = local(write("local_text", "SELECT 3::BIGINT a"));
+  ++f.size;
+  install(request({f}));
+  auto r = con->Query("SELECT * FROM " + marker());
+  REQUIRE(r->HasError());
+  CHECK(r->GetError().find("the file does not have its declared size") != std::string::npos);
+  CHECK(seen->snapshot() ==
+        std::vector{std::make_tuple(C::failed, R::lake_object_size, P::execution)});
+}
 
 std::vector<lake::column> abc()
 {
@@ -1422,6 +1734,72 @@ TEST_CASE_METHOD(fixture,
   fails("SELECT * FROM " + marker(2), C::unsupported, R::lake_missing_evidence, P::validation);
   CHECK(obs->open_attempts.load() == opens);
   CHECK(obs->cpu_attempts.load() == cpus);
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G3 G4: a local lake open reports the local backend without a probe",
+                 "[lake_route][integration]")
+{
+  auto f = local(write("local_backend", "SELECT 19::BIGINT a"));
+  std::mutex mutex;
+  std::vector<std::string> endpoints;
+  obs->on_factory_request = [&](auto endpoint) {
+    std::lock_guard lock(mutex);
+    endpoints.emplace_back(endpoint);
+  };
+  install(request({f}));
+  (void)ok("DESCRIBE SELECT * FROM " + marker());
+  CHECK(obs->factory_requests.load() == 0);
+  CHECK(obs->open_attempts.load() == 0);
+  CHECK(obs->stat_attempts.load() == 0);
+  CHECK(query("SELECT * FROM " + marker()) == rows{{"19"}});
+  CHECK(obs->open_attempts.load() == 1);
+  CHECK(obs->stat_attempts.load() == 0);
+  std::lock_guard lock(mutex);
+  REQUIRE_FALSE(endpoints.empty());
+  CHECK(endpoints.size() == obs->factory_requests.load());
+  for (auto const& endpoint : endpoints)
+    CHECK(endpoint.empty());
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G4: before open reports the selected backend or none",
+                 "[lake_route][integration]")
+{
+  auto f                            = local(write("selection", "SELECT 23::BIGINT a"));
+  std::string const owned_location  = "s3://fixture/file";
+  std::string const owned_endpoint  = "http://declared.test";
+  std::string const chosen_endpoint = "http://selected.test";
+  for (bool record : {true, false}) {
+    auto declared        = std::make_shared<scan::declared_read>();
+    declared->file_bytes = {f.size};
+    declared->locations  = {owned_location};
+    declared->endpoints  = {owned_endpoint};
+    declared->observer   = obs;
+    declared->selected   = std::make_shared<scan::selected_backends>();
+    if (record) declared->selected->record(f.location, chosen_endpoint);
+    std::vector<std::string> reported, locations;
+    obs->before_open = [&](auto location, auto endpoint) {
+      locations.emplace_back(location);
+      reported.emplace_back(endpoint);
+    };
+    auto info                    = std::make_unique<scan::parquet_ingestible_table_info>();
+    info->resolved_file_paths    = {f.location};
+    info->names                  = {"a"};
+    info->returned_types         = {sirius::logical_type::make(T::BIGINT)};
+    info->column_ids             = {duckdb::ColumnIndex(0)};
+    info->projected_output_count = 1;
+    info->declared               = declared;
+    auto io                      = sirius::test::make_test_local_ioctx();
+    auto reader                  = scan::make_ingestible(std::move(info));
+    auto task = reader->next_split_provider([io](std::string_view) { return io; });
+    REQUIRE(task);
+    REQUIRE(task({}));
+    REQUIRE(locations.size() == declared->locations.size());
+    for (std::size_t i = 0; i < locations.size(); ++i)
+      CHECK(locations[i] == declared->locations[i]);
+    CHECK(reported == std::vector<std::string>{record ? chosen_endpoint : ""});
+  }
 }
 
 TEST_CASE_METHOD(fixture,

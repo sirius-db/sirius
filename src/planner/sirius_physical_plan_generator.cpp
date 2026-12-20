@@ -62,6 +62,7 @@
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/iceberg_gpu_ingestible.hpp"
+#include "op/scan/lake/lake_store_route.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_physical_dynamic_filter.hpp"
@@ -2406,6 +2407,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
   }
   auto const& request = *bind->declaration->entry.value;
   auto report         = sirius::op::scan::lake::statement_report_of(context);
+  // Empty assignments have no reader to observe a stop.
+  report->watch(bind->declaration->stop);
   // An assignment without files is a source of its own: the leaf's empty case only covers a
   // file list that pruning emptied.
   if (request.files().empty()) {
@@ -2432,18 +2435,54 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
   auto declared      = std::make_shared<sirius::op::scan::declared_read>();
   declared->observer = bind->declaration->observer;
   declared->report   = report;
-  info->resolved_file_paths.reserve(request.files().size());
-  info->resolved_file_ranges.reserve(request.files().size());
-  declared->file_bytes.reserve(request.files().size());
+  declared->binding  = bind->declaration;
+  declared->stop     = bind->declaration->stop;
+  auto const& routes = bind->declaration->routes;
+  if (!routes) throw duckdb::InternalException("sirius_lake_scan is missing its routes");
+  auto const count = request.files().size();
+  info->resolved_file_paths.reserve(count);
+  info->resolved_file_ranges.reserve(count);
+  declared->file_bytes.reserve(count);
+  declared->strong_tags.reserve(count);
+  declared->locations.reserve(count);
+  declared->endpoints.reserve(count);
   for (auto const& file : request.files()) {
-    info->resolved_file_paths.push_back(sirius::op::scan::lake::local_path_of(file.location));
+    auto const& route = routes->binding_for(file.location);
+    std::string_view endpoint;
+    if (route.local) {
+      info->resolved_file_paths.push_back(sirius::op::scan::lake::local_path_of(file.location));
+    } else {
+      auto const& config = routes->stores()->io_config_of(route.store_index);
+      endpoint           = config->endpoint;
+      // Preserve every bucket and key byte, including case.
+      auto path = file.location;
+      path.replace(0, 5, "s3://");
+      info->s3_configs.emplace(path, sirius::io::scoped_object_store_configs::snapshot{0, config});
+      info->resolved_file_paths.push_back(std::move(path));
+    }
     declared->file_bytes.push_back(file.size);
+    declared->strong_tags.push_back(file.version ? std::string_view(file.version->value)
+                                                 : std::string_view{});
+    declared->locations.push_back(file.location);
+    declared->endpoints.push_back(endpoint);
     auto& ranges = info->resolved_file_ranges.emplace_back();
     if (file.ranges) {
       ranges.reserve(file.ranges->size());
       for (auto const& range : *file.ranges)
         ranges.emplace_back(range.start, range.length);
     }
+  }
+  if (!info->s3_configs.empty()) sirius::op::scan::prepare_remote_read_errors();
+  info->bound_routes_only = true;
+  if (auto const& observer = declared->observer) {
+    declared->selected          = std::make_shared<sirius::op::scan::selected_backends>();
+    info->on_io_context_request = [observer, selected = declared->selected](
+                                    std::string_view path, std::string_view backend_endpoint) {
+      // Retaining the selection may itself fail.
+      observer->factory_requests.fetch_add(1, std::memory_order_relaxed);
+      if (observer->on_factory_request) observer->on_factory_request(backend_endpoint);
+      selected->record(path, backend_endpoint);
+    };
   }
   info->declared                 = std::move(declared);
   info->approximate_batch_size   = op_params.scan_task_batch_size;
