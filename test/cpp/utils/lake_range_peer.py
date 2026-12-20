@@ -286,20 +286,50 @@ class Handler(BaseHTTPRequestHandler):
             body_status_cfg = int(state.get("body_status", 206))
 
             with self.server.lock:
+                if kind == "warmup":
+                    self.server.active_probe = None
+                elif kind == "probe" and not changed:
+                    self.server.active_probe = {
+                        "id": req_id,
+                        "gen": generation,
+                        "path": req_path,
+                        "object_bytes": object_bytes,
+                        "tag": tag,
+                        "probe_first": lo if rng else object_bytes,
+                    }
+
+                ap = self.server.active_probe
+                probe_bound_ok = (
+                    ap is not None
+                    and ap["gen"] + 1 == generation
+                    and ap["path"] == req_path
+                    and ap["object_bytes"] == object_bytes
+                    and ap["tag"] == tag
+                    and lo < ap["probe_first"]
+                )
+
                 if (
                     kind == "data"
                     and not changed
                     and bool(state.get("retry_once", False))
                 ):
                     slot = self.server.retry_by_gen.get(generation)
-                    if slot is None:
+                    if slot is None and probe_bound_ok:
                         self.server.retry_by_gen[generation] = {
                             "id": req_id,
+                            "path": req_path,
                             "range": rng,
+                            "if_match": if_match_text,
                             "retried": False,
                         }
                         elected_retry_503 = True
-                    elif slot["range"] == rng and not slot["retried"]:
+                    elif (
+                        slot is not None
+                        and slot["path"] == req_path
+                        and slot["range"] == rng
+                        and slot["if_match"] == if_match_text
+                        and not slot["retried"]
+                    ):
                         slot["retried"] = True
                 if (
                     kind == "data"
@@ -309,7 +339,10 @@ class Handler(BaseHTTPRequestHandler):
                     and tag_mode in ("omit", "replace")
                 ):
                     if bool(state.get("body_tag_once", True)):
-                        if generation not in self.server.tag_mutant_by_gen:
+                        if (
+                            generation not in self.server.tag_mutant_by_gen
+                            and probe_bound_ok
+                        ):
                             self.server.tag_mutant_by_gen[generation] = {
                                 "id": req_id,
                                 "range": rng,
@@ -474,6 +507,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if kind == "warmup":
                     self.server.completed_warmups += 1
+                elif (
+                    kind == "probe"
+                    and not complete
+                    and self.server.active_probe is not None
+                    and self.server.active_probe["id"] == req_id
+                ):
+                    self.server.active_probe = None
                 self.server.inflight_requests -= 1
                 if self.server.inflight_requests == 0:
                     self.server.idle_cv.notify_all()
@@ -497,6 +537,7 @@ if __name__ == "__main__":
         service.next_id = 0
         service.inflight_requests = 0
         service.completed_warmups = 0
+        service.active_probe = None
         service.retry_by_gen = {}
         service.tag_mutant_by_gen = {}
         soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)

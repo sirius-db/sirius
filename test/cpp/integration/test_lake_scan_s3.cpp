@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -546,147 +547,102 @@ class isolated_log_window {
 
   drained_logs drain_and_verify_controls()
   {
-    // In-memory attribution negative controls (wrong file, wrong line, control retry :1751,
-    // warm-up failure :1732, wrong level, and quoted/lookalike messages; nothing written to logs).
-    CHECK_FALSE(is_cucascade_data_retry_warning(
-      {sirius::log::level::warn,
-       "parquet_scan_core.cpp",
-       kRestReactorDataRetryLine,
-       "[cucascade] rest_reactor: retrying b/k after HTTP 503 (attempt 1/4)"}));
-    CHECK_FALSE(is_cucascade_data_retry_warning(
-      {sirius::log::level::warn,
-       "rest_reactor.cpp",
-       1751,
-       "[cucascade] rest_reactor: retrying control request after HTTP 503 (attempt 1/4)"}));
-    CHECK_FALSE(is_cucascade_data_retry_warning(
-      {sirius::log::level::debug,
-       "rest_reactor.cpp",
-       1732,
-       "[cucascade] rest_reactor: warm-up exchange to b failed: reset"}));
-    CHECK_FALSE(is_cucascade_data_retry_warning(
-      {sirius::log::level::warn,
-       "rest_reactor.cpp",
-       kRestReactorDataRetryLine + 1,
-       "[cucascade] rest_reactor: retrying b/k after HTTP 503 (attempt 1/4)"}));
-    CHECK_FALSE(is_cucascade_data_retry_warning(
-      {sirius::log::level::error,
-       "rest_reactor.cpp",
-       kRestReactorDataRetryLine,
-       "[cucascade] rest_reactor: retrying b/k after HTTP 503 (attempt 1/4)"}));
-    CHECK_FALSE(is_cucascade_open_etag_warning(
-      {sirius::log::level::warn,
-       "sirius_scan_manager.cpp",
-       kRestIoctxOpenTagWarnLine,
-       "[cucascade] rest_ioctx: 'x' opened with no ETag; its bytes and metadata are cached only "
-       "within this open"},
-      "opened with no ETag"));
-    CHECK_FALSE(is_cucascade_open_etag_warning(
-      {sirius::log::level::warn,
-       "rest_ioctx.cpp",
-       kRestIoctxOpenTagWarnLine - 1,
-       "[cucascade] rest_ioctx: 'x' opened with no ETag; its bytes and metadata are cached only "
-       "within this open"},
-      "opened with no ETag"));
-    CHECK_FALSE(is_cucascade_open_etag_warning(
-      {sirius::log::level::error,
-       "rest_ioctx.cpp",
-       kRestIoctxOpenTagWarnLine,
-       "[cucascade] rest_ioctx: 'x' opened with no ETag; its bytes and metadata are cached only "
-       "within this open"},
-      "opened with no ETag"));
-    CHECK_FALSE(is_cucascade_open_etag_warning(
-      {sirius::log::level::warn,
-       "rest_ioctx.cpp",
-       kRestIoctxOpenTagWarnLine,
-       "quoted [cucascade] rest_ioctx: 'x' opened with no ETag; its bytes and metadata are cached "
-       "only within this open"},
-      "opened with no ETag"));
-    CHECK_FALSE(is_sirius_route_startup_error(
-      {sirius::log::level::error,
-       "sirius_scan_manager.cpp",
-       2595,
-       "[cucascade] [sirius_scan_manager] REST route failed to start or initialize its cache"}));
-    CHECK_FALSE(is_sirius_route_startup_error({sirius::log::level::error,
-                                               "parquet_scan_core.cpp",
-                                               2595,
-                                               std::string(kRouteStartupErrorText)}));
-    CHECK_FALSE(is_sirius_route_startup_error({sirius::log::level::error,
-                                               "sirius_scan_manager.cpp",
-                                               0,
-                                               std::string(kRouteStartupErrorText)}));
-    CHECK_FALSE(is_sirius_route_startup_error({sirius::log::level::warn,
-                                               "sirius_scan_manager.cpp",
-                                               2643,
-                                               std::string(kRouteStartupErrorText)}));
+    using L          = sirius::log::level;
+    auto const retry = "[cucascade] rest_reactor: retrying b/k after HTTP 503 (attempt 1/4)";
+    auto const no_tag =
+      "[cucascade] rest_ioctx: 'x' opened with no ETag; its bytes and metadata are cached only "
+      "within this open";
+    auto const start_txt = std::string(kRouteStartupErrorText);
+    auto const reason_txt =
+      "[parquet_gpu_ingestible] a read of a declared file of a store failed: lake_object_changed";
+    auto br = [](L l, char const* f, std::uint32_t ln, std::string m) {
+      return captured_log_record{l, f, ln, std::move(m)};
+    };
+    for (auto const& [label, r] :
+         {std::pair{"wrong-file",
+                    br(L::warn, "parquet_scan_core.cpp", kRestReactorDataRetryLine, retry)},
+          std::pair{
+            "control-retry",
+            br(L::warn,
+               "rest_reactor.cpp",
+               1751,
+               "[cucascade] rest_reactor: retrying control request after HTTP 503 (attempt 1/4)")},
+          std::pair{"warmup-debug",
+                    br(L::debug,
+                       "rest_reactor.cpp",
+                       1732,
+                       "[cucascade] rest_reactor: warm-up exchange to b failed: reset")},
+          std::pair{"wrong-line",
+                    br(L::warn, "rest_reactor.cpp", kRestReactorDataRetryLine + 1, retry)},
+          std::pair{"wrong-level",
+                    br(L::error, "rest_reactor.cpp", kRestReactorDataRetryLine, retry)}}) {
+      CAPTURE(label);
+      CHECK_FALSE(is_cucascade_data_retry_warning(r));
+    }
+    for (auto const& [label, r] :
+         {std::pair{"open-wrong-file",
+                    br(L::warn, "sirius_scan_manager.cpp", kRestIoctxOpenTagWarnLine, no_tag)},
+          std::pair{"open-wrong-line",
+                    br(L::warn, "rest_ioctx.cpp", kRestIoctxOpenTagWarnLine - 1, no_tag)},
+          std::pair{"open-wrong-level",
+                    br(L::error, "rest_ioctx.cpp", kRestIoctxOpenTagWarnLine, no_tag)},
+          std::pair{"open-quoted",
+                    br(L::warn,
+                       "rest_ioctx.cpp",
+                       kRestIoctxOpenTagWarnLine,
+                       std::string("quoted ") + no_tag)}}) {
+      CAPTURE(label);
+      CHECK_FALSE(is_cucascade_open_etag_warning(r, "opened with no ETag"));
+    }
+    for (auto const& [label, r] :
+         {std::pair{"startup-cucascade-prefix",
+                    br(L::error, "sirius_scan_manager.cpp", 2595, "[cucascade] " + start_txt)},
+          std::pair{"startup-wrong-file", br(L::error, "parquet_scan_core.cpp", 2595, start_txt)},
+          std::pair{"startup-zero-line", br(L::error, "sirius_scan_manager.cpp", 0, start_txt)},
+          std::pair{"startup-wrong-level",
+                    br(L::warn, "sirius_scan_manager.cpp", 2643, start_txt)}}) {
+      CAPTURE(label);
+      CHECK_FALSE(is_sirius_route_startup_error(r));
+    }
     CHECK_FALSE(is_sirius_remote_read_reason_error(
-      {sirius::log::level::error,
-       "sirius_scan_manager.cpp",
-       274,
-       "[parquet_gpu_ingestible] a read of a declared file of a store failed: lake_object_changed"},
-      "lake_object_changed"));
+      br(L::error, "sirius_scan_manager.cpp", 274, reason_txt), "lake_object_changed"));
     CHECK_FALSE(is_sirius_remote_read_reason_error(
-      {sirius::log::level::warn,
-       "parquet_scan_core.cpp",
-       274,
-       "[parquet_gpu_ingestible] a read of a declared file of a store failed: lake_object_changed"},
-      "lake_object_changed"));
+      br(L::warn, "parquet_scan_core.cpp", 274, reason_txt), "lake_object_changed"));
 
-    // In-memory positive/negative classification controls for rest_ioctx.cpp:384 with identity,
-    // without identity, with an unexcused validator leak, and from a wrong site.
-    {
-      auto const with_id = evaluate_open_etag_record(
+    struct open_eval_case {
+      char const* label;
+      char const* file;
+      char const* subject;
+      bool want_site;
+      bool want_id;
+      bool want_leak;
+    };
+    for (auto const& tc :
+         {open_eval_case{"with-id", "rest_ioctx.cpp", "mem-bkt-tok/mem-key-tok", true, true, false},
+          open_eval_case{"without-id", "rest_ioctx.cpp", "<redacted>", true, false, false},
+          open_eval_case{"leaked-val", "rest_ioctx.cpp", "mem-val-tok", true, false, true},
+          open_eval_case{"wrong-site",
+                         "parquet_scan_core.cpp",
+                         "mem-bkt-tok/mem-key-tok",
+                         false,
+                         false,
+                         false}}) {
+      CAPTURE(tc.label);
+      auto const r = evaluate_open_etag_record(
         {sirius::log::level::warn,
-         "rest_ioctx.cpp",
+         tc.file,
          kRestIoctxOpenTagWarnLine,
-         "[cucascade] rest_ioctx: 'mem-bkt-tok/mem-key-tok' opened with a weak ETag; its bytes and "
-         "metadata are cached only within this open"},
+         std::string("[cucascade] rest_ioctx: '") + tc.subject +
+           "' opened with a weak ETag; its bytes and metadata are cached only within this open"},
         "opened with a weak ETag",
         "mem-bkt-tok",
         "mem-key-tok",
         "mem-val-tok");
-      CHECK(with_id.site_matched);
-      CHECK(with_id.identity_observed);
-      CHECK_FALSE(with_id.validator_disclosed);
-
-      auto const without_id = evaluate_open_etag_record(
-        {sirius::log::level::warn,
-         "rest_ioctx.cpp",
-         kRestIoctxOpenTagWarnLine,
-         "[cucascade] rest_ioctx: '<redacted>' opened with a weak ETag; its bytes and metadata are "
-         "cached only within this open"},
-        "opened with a weak ETag",
-        "mem-bkt-tok",
-        "mem-key-tok",
-        "mem-val-tok");
-      CHECK(without_id.site_matched);
-      CHECK_FALSE(without_id.identity_observed);
-      CHECK_FALSE(without_id.validator_disclosed);
-
-      auto const leaked_val = evaluate_open_etag_record(
-        {sirius::log::level::warn,
-         "rest_ioctx.cpp",
-         kRestIoctxOpenTagWarnLine,
-         "[cucascade] rest_ioctx: 'mem-val-tok' opened with a weak ETag; its bytes and metadata "
-         "are cached only within this open"},
-        "opened with a weak ETag",
-        "mem-bkt-tok",
-        "mem-key-tok",
-        "mem-val-tok");
-      CHECK(leaked_val.site_matched);
-      CHECK_FALSE(leaked_val.identity_observed);
-      CHECK(leaked_val.validator_disclosed);
-
-      auto const wrong_site = evaluate_open_etag_record(
-        {sirius::log::level::warn,
-         "parquet_scan_core.cpp",
-         kRestIoctxOpenTagWarnLine,
-         "[cucascade] rest_ioctx: 'mem-bkt-tok/mem-key-tok' opened with a weak ETag; its bytes and "
-         "metadata are cached only within this open"},
-        "opened with a weak ETag",
-        "mem-bkt-tok",
-        "mem-key-tok",
-        "mem-val-tok");
-      CHECK_FALSE(wrong_site.site_matched);
+      CHECK(r.site_matched == tc.want_site);
+      if (tc.want_site) {
+        CHECK(r.identity_observed == tc.want_id);
+        CHECK(r.validator_disclosed == tc.want_leak);
+      }
     }
 
     REQUIRE(capture_ != nullptr);
@@ -742,36 +698,27 @@ class isolated_log_window {
       "quoted [rest_ioctx.cpp:384] [cucascade] rest_ioctx: 'x' opened with no ETag; its bytes and "
       "metadata are cached only within this open",
       "opened with no ETag"));
-    CHECK(is_duckdb_sirius_route_startup_error(
-      out.duckdb_error_level,
-      out.duckdb_error_level,
-      "[sirius_scan_manager.cpp:2595] [sirius_scan_manager] REST route failed to start or "
-      "initialize its cache",
-      2595));
-    CHECK(is_duckdb_sirius_route_startup_error(
-      out.duckdb_error_level,
-      out.duckdb_error_level,
-      "[sirius_scan_manager.cpp:2643] [sirius_scan_manager] REST route failed to start or "
-      "initialize its cache",
-      2643));
-    CHECK_FALSE(is_duckdb_sirius_route_startup_error(
-      out.duckdb_error_level,
-      out.duckdb_error_level,
-      "[sirius_scan_manager.cpp:2643] [sirius_scan_manager] REST route failed to start or "
-      "initialize its cache",
-      2595));
-    CHECK_FALSE(is_duckdb_sirius_route_startup_error(
-      out.duckdb_warn_level,
-      out.duckdb_error_level,
-      "[sirius_scan_manager.cpp:2643] [sirius_scan_manager] REST route failed to start or "
-      "initialize its cache",
-      2643));
-    CHECK_FALSE(is_duckdb_sirius_route_startup_error(
-      out.duckdb_error_level,
-      out.duckdb_error_level,
-      "quoted [sirius_scan_manager.cpp:2643] [sirius_scan_manager] REST route failed to start or "
-      "initialize its cache",
-      2643));
+    struct duckdb_startup_case {
+      char const* label;
+      std::string const& lvl;
+      char const* prefix;
+      std::uint32_t line_in_msg;
+      std::uint32_t want_line;
+      bool expected;
+    };
+    for (auto const& tc :
+         {duckdb_startup_case{"2595-ok", out.duckdb_error_level, "", 2595, 2595, true},
+          duckdb_startup_case{"2643-ok", out.duckdb_error_level, "", 2643, 2643, true},
+          duckdb_startup_case{"mismatch-line", out.duckdb_error_level, "", 2643, 2595, false},
+          duckdb_startup_case{"wrong-lvl", out.duckdb_warn_level, "", 2643, 2643, false},
+          duckdb_startup_case{"quoted", out.duckdb_error_level, "quoted ", 2643, 2643, false}}) {
+      CAPTURE(tc.label);
+      auto const msg = std::string(tc.prefix) +
+                       "[sirius_scan_manager.cpp:" + std::to_string(tc.line_in_msg) +
+                       "] [sirius_scan_manager] REST route failed to start or initialize its cache";
+      CHECK(is_duckdb_sirius_route_startup_error(
+              tc.lvl, out.duckdb_error_level, msg, tc.want_line) == tc.expected);
+    }
     return out;
   }
 
@@ -851,6 +798,38 @@ void check_all_sensitive_fields(std::string_view text, sensitive_field_bans cons
   }
 }
 
+void check_paired_remote_reason_error(isolated_log_window::drained_logs const& logs,
+                                      sensitive_field_bans const& bans,
+                                      std::string_view expected_reason,
+                                      bool forbid_retry_or_warmup      = false,
+                                      std::string_view duckdb_excluded = {})
+{
+  std::size_t bridge_reason_count = 0;
+  std::uint32_t reason_line       = 0;
+  for (auto const& rec : logs.bridge) {
+    if (forbid_retry_or_warmup) { CHECK_FALSE(is_any_backend_retry_or_warmup_failure(rec)); }
+    check_all_sensitive_fields(rec.message, bans);
+    if (is_sirius_remote_read_reason_error(rec, expected_reason)) {
+      ++bridge_reason_count;
+      reason_line = rec.line;
+    }
+  }
+  REQUIRE(bridge_reason_count == 1);
+  REQUIRE(reason_line > 0);
+
+  std::size_t duckdb_reason_count = 0;
+  for (auto const& [lvl, msg] : logs.duckdb_rows) {
+    if (!duckdb_excluded.empty()) { CHECK(msg.find(duckdb_excluded) == std::string::npos); }
+    if (forbid_retry_or_warmup) { CHECK_FALSE(is_any_duckdb_retry_or_warmup_failure(msg)); }
+    check_all_sensitive_fields(msg, bans);
+    if (is_duckdb_sirius_remote_read_reason_error(
+          lvl, logs.duckdb_error_level, msg, reason_line, expected_reason)) {
+      ++duckdb_reason_count;
+    }
+  }
+  CHECK(duckdb_reason_count == 1);
+}
+
 void verify_in_memory_component_ban_controls()
 {
   std::vector<std::string> const sample_bans{
@@ -891,10 +870,10 @@ std::pair<std::size_t, std::size_t> parse_strict_explicit_range(std::string_view
   return {first, last};
 }
 
-void check_valid_open_probe(peer::paired_exchange const& ex,
-                            std::string_view expected_path,
-                            std::string_view expected_tag,
-                            std::size_t expected_object_bytes)
+std::size_t check_valid_open_probe(peer::paired_exchange const& ex,
+                                   std::string_view expected_path,
+                                   std::string_view expected_tag,
+                                   std::size_t expected_object_bytes)
 {
   REQUIRE(expected_object_bytes > 0);
   CHECK(ex.kind == "probe");
@@ -912,23 +891,127 @@ void check_valid_open_probe(peer::paired_exchange const& ex,
     CHECK(ex.expected_bytes == 0);
     CHECK(ex.sent_bytes == 0);
     CHECK(ex.content_length == expected_object_bytes);
-  } else {
-    CHECK(ex.method == "GET");
-    REQUIRE(ex.range.starts_with("bytes=-"));
-    auto const suffix_req = peer::detail::parse_exact_uint<std::size_t>(
-      std::string_view(ex.range).substr(7), "suffix probe length");
-    REQUIRE(suffix_req >= 1);
-    auto const want_lo =
-      suffix_req >= expected_object_bytes ? std::size_t{0} : expected_object_bytes - suffix_req;
-    auto const want_hi  = expected_object_bytes - 1;
-    auto const want_len = want_hi - want_lo + 1;
-    CHECK(ex.status == 206);
-    CHECK(ex.expected_bytes == want_len);
-    CHECK(ex.content_length == want_len);
-    CHECK(ex.sent_bytes == want_len);
-    CHECK(ex.content_range == "bytes " + std::to_string(want_lo) + "-" + std::to_string(want_hi) +
-                                "/" + std::to_string(expected_object_bytes));
+    return expected_object_bytes;
   }
+  CHECK(ex.method == "GET");
+  REQUIRE(ex.range.starts_with("bytes=-"));
+  auto const suffix_req = peer::detail::parse_exact_uint<std::size_t>(
+    std::string_view(ex.range).substr(7), "suffix probe length");
+  REQUIRE(suffix_req >= 1);
+  auto const want_lo =
+    suffix_req >= expected_object_bytes ? std::size_t{0} : expected_object_bytes - suffix_req;
+  auto const want_hi  = expected_object_bytes - 1;
+  auto const want_len = want_hi - want_lo + 1;
+  CHECK(ex.status == 206);
+  CHECK(ex.expected_bytes == want_len);
+  CHECK(ex.content_length == want_len);
+  CHECK(ex.sent_bytes == want_len);
+  CHECK(ex.content_range == "bytes " + std::to_string(want_lo) + "-" + std::to_string(want_hi) +
+                              "/" + std::to_string(expected_object_bytes));
+  return want_lo;
+}
+
+void check_clean_peer_exchange(peer::paired_exchange const& ex)
+{
+  CHECK(ex.kind != "get");
+  CHECK(ex.kind != "invalid_range");
+  CHECK(ex.kind != "unexpected");
+  CHECK(ex.kind != "error");
+  CHECK(ex.complete);
+  CHECK(ex.bytes_exact);
+  CHECK_FALSE(ex.disconnected);
+  CHECK(ex.error.empty());
+}
+
+void finalize_and_check_clean(peer::server& srv)
+{
+  auto const& snap = srv.finalize();
+  for (auto const& ex : snap.exchanges) {
+    CHECK(ex.complete);
+    CHECK(ex.bytes_exact);
+    CHECK_FALSE(ex.disconnected);
+  }
+}
+
+std::pair<std::size_t, std::size_t> check_valid_206_data_exchange(
+  peer::paired_exchange const& ex,
+  std::string_view expected_path,
+  std::string_view expected_if_match,
+  std::string_view expected_object_tag,
+  std::string_view expected_response_tag,
+  std::size_t expected_object_bytes)
+{
+  CHECK(ex.method == "GET");
+  CHECK(ex.path == expected_path);
+  CHECK(ex.status == 206);
+  CHECK(ex.if_match == expected_if_match);
+  CHECK(ex.object_tag == expected_object_tag);
+  CHECK(ex.response_tag == expected_response_tag);
+  auto const [req_first, req_last] = parse_strict_explicit_range(ex.range, expected_object_bytes);
+  auto const want_len              = req_last - req_first + 1;
+  CHECK(ex.object_bytes == expected_object_bytes);
+  CHECK(ex.content_length == want_len);
+  CHECK(ex.expected_bytes == want_len);
+  CHECK(ex.sent_bytes == want_len);
+  CHECK(ex.sent_bytes > 0);
+  CHECK(ex.content_range == "bytes " + std::to_string(req_first) + "-" + std::to_string(req_last) +
+                              "/" + std::to_string(expected_object_bytes));
+  return {req_first, req_last};
+}
+
+std::uint64_t check_clean_206_control_window(peer::transcript_snapshot const& snap,
+                                             std::uint64_t warmup_cut,
+                                             std::string_view expected_path,
+                                             std::string_view expected_tag,
+                                             std::size_t expected_object_bytes)
+{
+  REQUIRE_FALSE(snap.exchanges.empty());
+  bool seen_probe        = false;
+  std::size_t count_206s = 0;
+  for (auto const& ex : snap.exchanges) {
+    check_clean_peer_exchange(ex);
+    if (ex.kind == "probe") {
+      CHECK(ex.id > warmup_cut);
+      (void)check_valid_open_probe(ex, expected_path, expected_tag, expected_object_bytes);
+      seen_probe = true;
+    } else if (ex.kind == "data") {
+      REQUIRE(seen_probe);
+      CHECK_FALSE(ex.tag_mutated);
+      (void)check_valid_206_data_exchange(
+        ex, expected_path, expected_tag, expected_tag, expected_tag, expected_object_bytes);
+      ++count_206s;
+    } else {
+      CHECK(ex.kind == "warmup");
+      CHECK(ex.id <= warmup_cut);
+    }
+  }
+  REQUIRE(seen_probe);
+  REQUIRE(count_206s >= 1);
+  return snap.synced_last_id;
+}
+
+void check_post_cut_412_exchange(peer::paired_exchange const& ex,
+                                 std::uint64_t probe_id,
+                                 std::uint64_t expected_gen,
+                                 std::string_view expected_path,
+                                 std::string_view expected_if_match,
+                                 std::string_view expected_new_tag,
+                                 std::size_t expected_object_bytes)
+{
+  CHECK(ex.generation == expected_gen);
+  CHECK(ex.id > probe_id);
+  CHECK(ex.method == "GET");
+  CHECK(ex.path == expected_path);
+  (void)parse_strict_explicit_range(ex.range, expected_object_bytes);
+  CHECK(ex.if_match == expected_if_match);
+  CHECK(ex.object_tag == expected_new_tag);
+  CHECK(ex.response_tag.empty());
+  CHECK(ex.content_range.empty());
+  CHECK(ex.object_bytes == expected_object_bytes);
+  CHECK(ex.content_length == 0);
+  CHECK(ex.expected_bytes == 0);
+  CHECK(ex.status == 412);
+  CHECK(ex.sent_bytes == 0);
 }
 
 struct resolved_warmup_pool_shape {
@@ -1392,36 +1475,18 @@ TEST_CASE_METHOD(route_fixture,
     std::size_t count_412        = 0;
     for (auto const& ex : snap.exchanges) {
       CHECK(ex.status != 503);
-      CHECK(ex.kind != "get");
-      CHECK(ex.kind != "invalid_range");
-      CHECK(ex.kind != "unexpected");
-      CHECK(ex.kind != "error");
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
-      CHECK_FALSE(ex.disconnected);
+      check_clean_peer_exchange(ex);
       if (ex.id <= after_control_id) continue;
       if (ex.kind == "probe") {
         CHECK(ex.id > query_warmup_cut);
         CHECK(ex.generation < gen_412);
-        check_valid_open_probe(ex, obj_path, old_tag, f.size);
+        (void)check_valid_open_probe(ex, obj_path, old_tag, f.size);
         seen_fresh_probe = true;
         query_probe_id   = ex.id;
       } else if (ex.kind == "data") {
         REQUIRE(seen_fresh_probe);
-        CHECK(ex.generation == gen_412);
-        CHECK(ex.id > query_probe_id);
-        CHECK(ex.method == "GET");
-        CHECK(ex.path == obj_path);
-        (void)parse_strict_explicit_range(ex.range, f.size);
-        CHECK(ex.if_match == old_tag);
-        CHECK(ex.object_tag == fresh_tag);
-        CHECK(ex.response_tag.empty());
-        CHECK(ex.content_range.empty());
-        CHECK(ex.object_bytes == f.size);
-        CHECK(ex.content_length == 0);
-        CHECK(ex.expected_bytes == 0);
-        CHECK(ex.status == 412);
-        CHECK(ex.sent_bytes == 0);
+        check_post_cut_412_exchange(
+          ex, query_probe_id, gen_412, obj_path, old_tag, fresh_tag, f.size);
         ++count_412;
       } else {
         CHECK(ex.kind == "warmup");
@@ -1436,31 +1501,9 @@ TEST_CASE_METHOD(route_fixture,
     CHECK(after_stats.late_failures[index] == before_stats.late_failures[index] + 1);
     CHECK(after_stats.late_replays == before_stats.late_replays);
 
-    auto logs                       = window.drain_and_verify_controls();
-    std::size_t bridge_reason_count = 0;
-    std::uint32_t reason_line       = 0;
-    for (auto const& rec : logs.bridge) {
-      CHECK_FALSE(is_any_backend_retry_or_warmup_failure(rec));
-      check_all_sensitive_fields(rec.message, bans);
-      if (is_sirius_remote_read_reason_error(rec, "lake_object_changed")) {
-        ++bridge_reason_count;
-        reason_line = rec.line;
-      }
-    }
-    REQUIRE(bridge_reason_count == 1);
-    REQUIRE(reason_line > 0);
-
-    std::size_t duckdb_reason_count = 0;
-    for (auto const& [lvl, msg] : logs.duckdb_rows) {
-      CHECK(msg.find("borrowed-preexisting-marker") == std::string::npos);
-      CHECK_FALSE(is_any_duckdb_retry_or_warmup_failure(msg));
-      check_all_sensitive_fields(msg, bans);
-      if (is_duckdb_sirius_remote_read_reason_error(
-            lvl, logs.duckdb_error_level, msg, reason_line, "lake_object_changed")) {
-        ++duckdb_reason_count;
-      }
-    }
-    CHECK(duckdb_reason_count == 1);
+    auto logs = window.drain_and_verify_controls();
+    check_paired_remote_reason_error(
+      logs, bans, "lake_object_changed", true, "borrowed-preexisting-marker");
     window.finish_and_restore();
     (void)server.finalize();
   }
@@ -1543,26 +1586,23 @@ TEST_CASE_METHOD(route_fixture,
       REQUIRE(gen_retry > 1);
     }
 
-    auto const snap             = server.snapshot();
-    bool seen_open_probe        = false;
-    std::uint64_t open_probe_id = 0;
-    std::vector<peer::paired_exchange> data_503s;
+    auto const snap              = server.snapshot();
+    bool seen_open_probe         = false;
+    std::uint64_t open_probe_id  = 0;
+    std::uint64_t open_probe_gen = 0;
+    std::size_t open_probe_first = 0;
+    std::vector<std::pair<peer::paired_exchange, std::size_t>> data_503s;
     std::vector<peer::paired_exchange> gen_data_206s;
     for (auto const& ex : snap.exchanges) {
-      CHECK(ex.kind != "get");
-      CHECK(ex.kind != "invalid_range");
-      CHECK(ex.kind != "unexpected");
-      CHECK(ex.kind != "error");
       CHECK(ex.status != 412);
-      CHECK_FALSE(ex.disconnected);
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
+      check_clean_peer_exchange(ex);
       if (ex.kind == "probe") {
         CHECK(ex.id > retry_warmup_cut);
-        CHECK(ex.generation < gen_retry);
-        check_valid_open_probe(ex, obj_path, vtag, f.size);
-        seen_open_probe = true;
-        open_probe_id   = ex.id;
+        CHECK(ex.generation + 1 == gen_retry);
+        open_probe_first = check_valid_open_probe(ex, obj_path, vtag, f.size);
+        seen_open_probe  = true;
+        open_probe_id    = ex.id;
+        open_probe_gen   = ex.generation;
       } else if (ex.kind != "data") {
         CHECK(ex.kind == "warmup");
         CHECK(ex.id <= retry_warmup_cut);
@@ -1570,30 +1610,25 @@ TEST_CASE_METHOD(route_fixture,
       } else {
         REQUIRE(seen_open_probe);
         CHECK(ex.generation == gen_retry);
+        CHECK(ex.generation == open_probe_gen + 1);
         CHECK(ex.id > open_probe_id);
-        CHECK(ex.method == "GET");
-        CHECK(ex.path == obj_path);
-        CHECK(ex.if_match == vtag);
-        CHECK(ex.object_tag == vtag);
-        CHECK(ex.object_bytes == f.size);
-        auto const [req_first, req_last] = parse_strict_explicit_range(ex.range, f.size);
-        auto const want_len              = req_last - req_first + 1;
         if (ex.status == 503) {
+          CHECK(ex.method == "GET");
+          CHECK(ex.path == obj_path);
+          CHECK(ex.if_match == vtag);
+          CHECK(ex.object_tag == vtag);
+          CHECK(ex.object_bytes == f.size);
+          auto const [req_first, req_last] = parse_strict_explicit_range(ex.range, f.size);
+          (void)req_last;
           CHECK(ex.response_tag.empty());
           CHECK(ex.content_range.empty());
           CHECK(ex.content_length == 0);
           CHECK(ex.sent_bytes == 0);
           CHECK(ex.expected_bytes == 0);
-          data_503s.push_back(ex);
+          data_503s.emplace_back(ex, req_first);
         } else {
-          CHECK(ex.status == 206);
-          CHECK(ex.response_tag == vtag);
-          CHECK(ex.expected_bytes == want_len);
-          CHECK(ex.content_length == want_len);
-          CHECK(ex.sent_bytes == want_len);
-          CHECK(ex.sent_bytes > 0);
-          CHECK(ex.content_range == "bytes " + std::to_string(req_first) + "-" +
-                                      std::to_string(req_last) + "/" + std::to_string(f.size));
+          CHECK_FALSE(ex.tag_mutated);
+          (void)check_valid_206_data_exchange(ex, obj_path, vtag, vtag, vtag, f.size);
           gen_data_206s.push_back(ex);
         }
       }
@@ -1601,10 +1636,12 @@ TEST_CASE_METHOD(route_fixture,
     REQUIRE(seen_open_probe);
     CHECK(open_probe_id > retry_warmup_cut);
     REQUIRE(data_503s.size() == 1);
-    auto const& e503               = data_503s.front();
+    auto const& [e503, e503_first] = data_503s.front();
+    CHECK(e503_first < open_probe_first);
     std::size_t matching_retry_206 = 0;
     for (auto const& e206 : gen_data_206s) {
-      if (e206.range == e503.range) {
+      if (e206.path == e503.path && e206.range == e503.range && e206.if_match == e503.if_match &&
+          e206.generation == e503.generation) {
         CHECK(e206.id > e503.id);
         ++matching_retry_206;
       }
@@ -1625,20 +1662,13 @@ TEST_CASE_METHOD(route_fixture,
     CHECK(duckdb_retry_warns == 1);
     window.finish_and_restore();
 
-    // Follow-on GPU query after normal log restoration (also warm-up ordered so finalization sees
-    // zero disconnected sends).
     {
       scoped_warmup_open_barrier followon_warm(
         *obs, server, path, bucket_path, snap.synced_last_id, warmup_shape.expected_warmups);
       CHECK(query("SELECT sum(a) FROM " + marker(2)) == rows{{"34359607296"}});
       (void)followon_warm.verify_and_disarm();
     }
-    auto const final_snap = server.finalize();
-    for (auto const& ex : final_snap.exchanges) {
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
-      CHECK_FALSE(ex.disconnected);
-    }
+    finalize_and_check_clean(server);
   }
 
   check_borrowed_state();
@@ -1736,6 +1766,97 @@ TEST_CASE("G17: a replaced failure carries its engine classification or inherits
   } catch (cucascade::cuda_status_error const& e) {
     CHECK(e.error_code() == cudaErrorIllegalAddress);
     check_absent_in_text(e.what(), {"canary-fatal-bucket", "canary-fatal-key"});
+  }
+
+  {
+    sirius::test::scratch_dir startup_dir{"lake_peer_startup"};
+    auto const dummy_file = startup_dir.file("dummy.bin");
+    {
+      std::ofstream out(dummy_file, std::ios::binary);
+      out << "ok";
+    }
+    auto check_reaped = [](pid_t pid) {
+      REQUIRE(pid > 0);
+      errno             = 0;
+      auto const waited = ::waitpid(pid, nullptr, WNOHANG);
+      int const err     = errno;
+      CHECK(waited == -1);
+      CHECK(err == ECHILD);
+    };
+
+    struct neg_startup {
+      char const* label;
+      char const* snippet;
+      int timeout_ms;
+      char const* err_substr;
+      void (*hook)();
+    };
+    unsigned sub_idx = 0;
+    for (auto const& tc :
+         {neg_startup{
+            "nonnumeric",
+            "import sys,time;sys.stdout.write('abc\\n');sys.stdout.flush();time.sleep(30)",
+            2000,
+            "non-digit character in peer port",
+            nullptr},
+          neg_startup{"uint-overflow",
+                      "import sys,time;sys.stdout.write('99999999999999999999\\n');"
+                      "sys.stdout.flush();time.sleep(30)",
+                      2000,
+                      "invalid or overflowing peer port",
+                      nullptr},
+          neg_startup{"port-range",
+                      "import sys,time;sys.stdout.write('70000\\n');sys.stdout.flush();"
+                      "time.sleep(30)",
+                      2000,
+                      "invalid TCP port",
+                      nullptr},
+          neg_startup{"early-exit",
+                      "import sys;sys.exit(0)",
+                      2000,
+                      "closed stdout before announcing its port",
+                      nullptr},
+          neg_startup{"timeout",
+                      "import time;time.sleep(30)",
+                      100,
+                      "timed out before announcing its port",
+                      nullptr},
+          neg_startup{"post-port-throw", "", 10000, nullptr, +[] { throw std::bad_alloc{}; }}}) {
+      CAPTURE(tc.label);
+      pid_t spawned = -1;
+      peer::server::startup_test_options opts{
+        startup_dir.path() / ("neg-" + std::to_string(++sub_idx)),
+        sub_idx,
+        tc.timeout_ms,
+        tc.snippet,
+        tc.hook,
+        &spawned};
+      if (tc.hook != nullptr) {
+        REQUIRE_THROWS_AS(peer::server(dummy_file, "\"t\"", opts), std::bad_alloc);
+      } else {
+        bool threw = false;
+        try {
+          peer::server bad_srv(dummy_file, "\"t\"", opts);
+          (void)bad_srv;
+        } catch (std::runtime_error const& e) {
+          threw = true;
+          CHECK(std::string_view{e.what()}.find(tc.err_substr) != std::string_view::npos);
+        }
+        CHECK(threw);
+      }
+      check_reaped(spawned);
+      CHECK_FALSE(std::filesystem::exists(opts.archive_prefix.string() + ".final.json"));
+    }
+
+    pid_t ok_pid = -1;
+    peer::server::startup_test_options ok_opts{
+      startup_dir.path() / "normal-control", 91, 10000, {}, nullptr, &ok_pid};
+    peer::server ok_srv(dummy_file, "\"t\"", ok_opts);
+    REQUIRE(ok_pid > 0);
+    CHECK(ok_srv.probes() == 0);
+    CHECK(ok_srv.finalize().exchanges.empty());
+    check_reaped(ok_pid);
+    CHECK(std::filesystem::exists(ok_opts.archive_prefix.string() + ".final.json"));
   }
 }
 
@@ -3017,6 +3138,68 @@ TEST_CASE_METHOD(route_fixture,
   window.finish_and_restore();
   (void)server.finalize();
   (void)range_server.finalize();
+
+  {
+    observer_callbacks_guard obs_guard{*obs};
+    auto const sirius_ctx = sirius::test::get_registered_sirius_context(*con);
+    REQUIRE(sirius_ctx != nullptr);
+    auto const warmup_shape = resolve_and_record_warmup_pool_shape(*sirius_ctx);
+    auto const so_file      = write("r14_size_only", "SELECT range::BIGINT a FROM range(262144)");
+    auto const so_size      = std::filesystem::file_size(so_file);
+    std::string const so_bucket      = "bkt-r14-size-only-path";
+    std::string const so_key         = "leaf-r14-size-only-path";
+    std::string const so_bucket_path = "/" + so_bucket;
+    std::string const so_obj_path    = so_bucket_path + "/" + so_key;
+    std::string const so_uri         = "s3://" + so_bucket + "/" + so_key;
+    std::string const so_tag         = "\"etag-r14-size-only\"";
+    peer::server so_server(so_file, so_tag, so_obj_path);
+    auto const so_cfg = store(so_server.endpoint(), "s3://" + so_bucket + "/");
+    auto so_decl      = data(so_uri, so_size);
+    REQUIRE_FALSE(so_decl.version.has_value());
+    bind(4, {so_decl}, so_cfg);
+    std::uint64_t so_warmup_cut = 0;
+    {
+      scoped_warmup_open_barrier so_warm(
+        *obs, so_server, so_uri, so_bucket_path, 0, warmup_shape.expected_warmups);
+      CHECK(query("SELECT sum(a) FROM " + marker(4)) == rows{{"34359607296"}});
+      so_warmup_cut = so_warm.verify_and_disarm();
+    }
+    CHECK(obs->cpu_attempts.load() == 0);
+    auto const& so_snap        = so_server.finalize();
+    bool seen_so_probe         = false;
+    std::uint64_t so_probe_id  = 0;
+    std::uint64_t so_probe_gen = 0;
+    std::size_t so_probe_first = 0;
+    std::size_t so_data_count  = 0;
+    std::size_t so_outside     = 0;
+    for (auto const& ex : so_snap.exchanges) {
+      check_clean_peer_exchange(ex);
+      if (ex.kind == "probe") {
+        CHECK(ex.id > so_warmup_cut);
+        CHECK(ex.if_match.empty());
+        so_probe_first = check_valid_open_probe(ex, so_obj_path, so_tag, so_size);
+        seen_so_probe  = true;
+        so_probe_id    = ex.id;
+        so_probe_gen   = ex.generation;
+      } else if (ex.kind == "data") {
+        REQUIRE(seen_so_probe);
+        CHECK(ex.id > so_probe_id);
+        CHECK(ex.generation == so_probe_gen);
+        CHECK_FALSE(ex.tag_mutated);
+        auto const [req_first, req_last] =
+          check_valid_206_data_exchange(ex, so_obj_path, so_tag, so_tag, so_tag, so_size);
+        (void)req_last;
+        if (req_first < so_probe_first) ++so_outside;
+        ++so_data_count;
+      } else {
+        CHECK(ex.kind == "warmup");
+        CHECK(ex.id <= so_warmup_cut);
+      }
+    }
+    REQUIRE(seen_so_probe);
+    REQUIRE(so_data_count >= 1);
+    REQUIRE(so_outside >= 1);
+  }
 }
 
 TEST_CASE_METHOD(route_fixture,
@@ -3166,43 +3349,80 @@ TEST_CASE_METHOD(route_fixture,
   auto const warmup_shape = resolve_and_record_warmup_pool_shape(*sirius_ctx);
   auto id                 = 0;
 
-  // Matching strong tag, wrong-size refusal, and different strong tag refusal.
   for (auto const& observed : std::vector<std::string>{"\"a\"", "\"b\""}) {
+    bool const match_arm     = (observed == "\"a\"");
+    std::string const bucket = match_arm ? "bkt-r09-match-size-path" : "bkt-r10-diff-ver-path";
+    std::string const key    = match_arm ? "leaf-r09-match-size-path" : "leaf-r10-diff-ver-path";
+    std::string const bucket_path = "/" + bucket;
+    std::string const obj_path    = bucket_path + "/" + key;
+    std::string const opath       = "s3://" + bucket + "/" + key;
+    std::atomic<unsigned> verified_opens{0};
     observer_callbacks_guard obs_guard{*obs};
-    peer::server server(p, observed);
-    auto f    = data(uri, std::filesystem::file_size(p));
-    f.version = tag("\"a\"");
-    auto opts = store(server.endpoint());
+    peer::server server(p, observed, obj_path);
+    auto f                   = data(opath, std::filesystem::file_size(p));
+    f.version                = tag("\"a\"");
+    auto opts                = store(server.endpoint(), "s3://" + bucket + "/");
+    obs->after_verified_open = [&](auto loc, auto) {
+      if (loc == opath) ++verified_opens;
+    };
     bind(++id, {f}, opts);
-    if (observed == "\"a\"") {
+    std::uint64_t w0_warm_cut = 0;
+    std::uint64_t after_ok_id = 0;
+    std::uint64_t w1_warm_cut = 0;
+    if (match_arm) {
       {
         scoped_warmup_open_barrier warm_ok(
-          *obs, server, uri, "/lake-peer", 0, warmup_shape.expected_warmups);
+          *obs, server, opath, bucket_path, 0, warmup_shape.expected_warmups);
         CHECK(query("SELECT * FROM " + marker(id)) == rows{{"7"}});
-        (void)warm_ok.verify_and_disarm();
+        w0_warm_cut = warm_ok.verify_and_disarm();
       }
-      auto const after_ok_id = server.max_completed_id();
-      auto wrong             = f;
+      CHECK(verified_opens.load() == 1);
+      after_ok_id = server.max_completed_id();
+      auto wrong  = f;
       ++wrong.size;
       bind(++id, {wrong}, opts);
       {
         scoped_warmup_open_barrier warm_size(
-          *obs, server, uri, "/lake-peer", after_ok_id, warmup_shape.expected_warmups);
+          *obs, server, opath, bucket_path, after_ok_id, warmup_shape.expected_warmups);
         fails("SELECT * FROM " + marker(id), C::failed, R::lake_object_size, P::execution);
-        (void)warm_size.verify_and_disarm();
+        w1_warm_cut = warm_size.verify_and_disarm();
       }
+      CHECK(verified_opens.load() == 1);
     } else {
       scoped_warmup_open_barrier warm_ver(
-        *obs, server, uri, "/lake-peer", 0, warmup_shape.expected_warmups);
+        *obs, server, opath, bucket_path, 0, warmup_shape.expected_warmups);
       fails("SELECT * FROM " + marker(id), C::failed, R::lake_object_version, P::execution);
-      (void)warm_ver.verify_and_disarm();
+      w0_warm_cut = warm_ver.verify_and_disarm();
+      CHECK(verified_opens.load() == 0);
     }
-    auto const final_snap = server.finalize();
+    obs->after_verified_open = {};
+    auto const& final_snap   = server.finalize();
+    std::size_t w0_probes = 0, w1_probes = 0, w1_data = 0;
     for (auto const& ex : final_snap.exchanges) {
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
-      CHECK_FALSE(ex.disconnected);
+      check_clean_peer_exchange(ex);
+      bool const in_w1 = match_arm && ex.id > after_ok_id;
+      if (ex.kind == "probe") {
+        CHECK(ex.id > (in_w1 ? w1_warm_cut : w0_warm_cut));
+        (void)check_valid_open_probe(ex, obj_path, observed, f.size);
+        if (in_w1)
+          ++w1_probes;
+        else
+          ++w0_probes;
+      } else if (ex.kind == "data") {
+        CHECK(match_arm);
+        if (in_w1) {
+          ++w1_data;
+        } else {
+          (void)check_valid_206_data_exchange(ex, obj_path, "\"a\"", "\"a\"", "\"a\"", f.size);
+        }
+      } else {
+        CHECK(ex.kind == "warmup");
+        CHECK(ex.id <= (in_w1 ? w1_warm_cut : w0_warm_cut));
+      }
     }
+    CHECK(w0_probes == 1);
+    CHECK(w1_probes == (match_arm ? 1u : 0u));
+    CHECK(w1_data == 0);
   }
 
   // WARN arms: independent missing ETag and weak ETag on fresh contexts with log capture enabled
@@ -3303,13 +3523,7 @@ TEST_CASE_METHOD(route_fixture,
     std::size_t probe_seen = 0;
     for (auto const& ex : snap.exchanges) {
       CHECK(ex.kind != "data");
-      CHECK(ex.kind != "get");
-      CHECK(ex.kind != "invalid_range");
-      CHECK(ex.kind != "unexpected");
-      CHECK(ex.kind != "error");
-      CHECK_FALSE(ex.disconnected);
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
+      check_clean_peer_exchange(ex);
       if (ex.kind == "probe") {
         CHECK(ex.id > warn_warmup_cut);
         check_valid_open_probe(ex, obj_path, arm.observed_tag, f.size);
@@ -3355,89 +3569,53 @@ TEST_CASE_METHOD(
   "R11: replacing bytes after verified open fails the conditional read on that handle",
   "[lake_route][s3][integration]")
 {
-  auto p                = write("before", "SELECT range::BIGINT a FROM range(262144)"),
-       q                = write("after", "SELECT (range+1)::BIGINT a FROM range(262144)");
+  auto p                = write("before", "SELECT range::BIGINT a FROM range(262144)");
   auto const fsize      = std::filesystem::file_size(p);
   auto const sirius_ctx = sirius::test::get_registered_sirius_context(*con);
   REQUIRE(sirius_ctx != nullptr);
   auto const warmup_shape = resolve_and_record_warmup_pool_shape(*sirius_ctx);
-  REQUIRE(fsize == std::filesystem::file_size(q));
-  peer::server server(p, "\"before\"");
-  auto const base_cfg = store(server.endpoint());
-  auto f              = data(uri, fsize);
-  f.version           = tag("\"before\"");
-  bind(6, {f}, base_cfg);
-  std::uint64_t control6_warmup_cut = 0;
-  {
-    scoped_warmup_open_barrier warm_ctrl6(
-      *obs, server, uri, "/lake-peer", 0, warmup_shape.expected_warmups);
-    CHECK(query("SELECT sum(a) FROM " + marker(6)) == rows{{"34359607296"}});
-    control6_warmup_cut = warm_ctrl6.verify_and_disarm();
-  }
-  auto const control6_snap = server.snapshot();
-  REQUIRE_FALSE(control6_snap.exchanges.empty());
-  auto const after_control6_id = control6_snap.synced_last_id;
-  {
-    bool seen_control6_probe  = false;
-    std::size_t control6_206s = 0;
-    for (auto const& ex : control6_snap.exchanges) {
-      CHECK(ex.kind != "get");
-      CHECK(ex.kind != "invalid_range");
-      CHECK(ex.kind != "unexpected");
-      CHECK(ex.kind != "error");
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
-      CHECK_FALSE(ex.disconnected);
-      if (ex.kind == "probe") {
-        CHECK(ex.id > control6_warmup_cut);
-        check_valid_open_probe(ex, "/lake-peer/object", "\"before\"", fsize);
-        seen_control6_probe = true;
-      } else if (ex.kind == "data") {
-        REQUIRE(seen_control6_probe);
-        CHECK(ex.method == "GET");
-        CHECK(ex.path == "/lake-peer/object");
-        CHECK(ex.status == 206);
-        CHECK(ex.if_match == "\"before\"");
-        CHECK(ex.object_tag == "\"before\"");
-        CHECK(ex.response_tag == "\"before\"");
-        CHECK_FALSE(ex.tag_mutated);
-        auto const [req_first, req_last] = parse_strict_explicit_range(ex.range, fsize);
-        auto const want_len              = req_last - req_first + 1;
-        CHECK(ex.object_bytes == fsize);
-        CHECK(ex.content_length == want_len);
-        CHECK(ex.expected_bytes == want_len);
-        CHECK(ex.sent_bytes == want_len);
-        CHECK(ex.content_range == "bytes " + std::to_string(req_first) + "-" +
-                                    std::to_string(req_last) + "/" + std::to_string(fsize));
-        ++control6_206s;
-      } else {
-        CHECK(ex.kind == "warmup");
-        CHECK(ex.id <= control6_warmup_cut);
-      }
-    }
-    REQUIRE(seen_control6_probe);
-    REQUIRE(control6_206s >= 1);
-  }
 
   SECTION("post-open object replacement fails with conditional 412")
   {
     observer_callbacks_guard obs_guard{*obs};
+    auto q = write("after", "SELECT (range+1)::BIGINT a FROM range(262144)");
+    REQUIRE(fsize == std::filesystem::file_size(q));
+    std::string const r11_bucket      = "bkt-r11-replace-path";
+    std::string const r11_key         = "leaf-r11-replace-path";
+    std::string const r11_bucket_path = "/" + r11_bucket;
+    std::string const r11_obj_path    = r11_bucket_path + "/" + r11_key;
+    std::string const r11_uri         = "s3://" + r11_bucket + "/" + r11_key;
+    peer::server server(p, "\"before\"", r11_obj_path);
+    auto const base_cfg = store(server.endpoint(), "s3://" + r11_bucket + "/");
+    auto f              = data(r11_uri, fsize);
+    f.version           = tag("\"before\"");
+    bind(6, {f}, base_cfg);
+    std::uint64_t control6_warmup_cut = 0;
+    {
+      scoped_warmup_open_barrier warm_ctrl6(
+        *obs, server, r11_uri, r11_bucket_path, 0, warmup_shape.expected_warmups);
+      CHECK(query("SELECT sum(a) FROM " + marker(6)) == rows{{"34359607296"}});
+      control6_warmup_cut = warm_ctrl6.verify_and_disarm();
+    }
+    auto const after_control6_id = check_clean_206_control_window(
+      server.snapshot(), control6_warmup_cut, r11_obj_path, "\"before\"", fsize);
+
     auto const replace_bans = make_sensitive_bans(server,
                                                   base_cfg,
-                                                  {uri, "lake-peer", "/object"},
+                                                  {r11_uri, r11_bucket, r11_key},
                                                   {"\"before\"", "\"after\"", "before", "after"});
     peer::gate hold;
     std::mutex mutex;
     std::vector<std::uint64_t> verified, reads;
     std::optional<std::uint64_t> conditional;
     obs->after_verified_open = [&](auto path, auto handle) {
-      if (path == uri) {
+      if (path == r11_uri) {
         std::lock_guard lock(mutex);
         verified.push_back(handle);
       }
     };
     obs->before_conditional_read = [&](auto path, auto handle) {
-      if (path == uri) {
+      if (path == r11_uri) {
         {
           std::lock_guard lock(mutex);
           conditional = handle;
@@ -3448,9 +3626,8 @@ TEST_CASE_METHOD(
     };
     bind(7, {f}, base_cfg);
     scoped_warmup_open_barrier warm_replace(
-      *obs, server, uri, "/lake-peer", after_control6_id, warmup_shape.expected_warmups);
+      *obs, server, r11_uri, r11_bucket_path, after_control6_id, warmup_shape.expected_warmups);
     auto task = start(7);
-    // Ensure hold is released AND task is joined before warm_replace or local captures unwind.
     struct drain_async_task {
       peer::gate& g;
       decltype(task)& fut;
@@ -3485,35 +3662,17 @@ TEST_CASE_METHOD(
     std::size_t count_gen_412    = 0;
     for (auto const& ex : snap.exchanges) {
       if (ex.id <= after_control6_id) continue;
-      CHECK(ex.kind != "get");
-      CHECK(ex.kind != "invalid_range");
-      CHECK(ex.kind != "unexpected");
-      CHECK(ex.kind != "error");
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
-      CHECK_FALSE(ex.disconnected);
+      check_clean_peer_exchange(ex);
       if (ex.kind == "probe") {
         CHECK(ex.id > replace_warmup_cut);
         CHECK(ex.generation < gen_after);
-        check_valid_open_probe(ex, "/lake-peer/object", "\"before\"", fsize);
+        (void)check_valid_open_probe(ex, r11_obj_path, "\"before\"", fsize);
         seen_fresh_probe = true;
         fresh_probe_id   = ex.id;
       } else if (ex.kind == "data") {
         REQUIRE(seen_fresh_probe);
-        CHECK(ex.generation == gen_after);
-        CHECK(ex.id > fresh_probe_id);
-        CHECK(ex.method == "GET");
-        CHECK(ex.path == "/lake-peer/object");
-        (void)parse_strict_explicit_range(ex.range, fsize);
-        CHECK(ex.if_match == "\"before\"");
-        CHECK(ex.object_tag == "\"after\"");
-        CHECK(ex.response_tag.empty());
-        CHECK(ex.content_range.empty());
-        CHECK(ex.object_bytes == fsize);
-        CHECK(ex.content_length == 0);
-        CHECK(ex.expected_bytes == 0);
-        CHECK(ex.status == 412);
-        CHECK(ex.sent_bytes == 0);
+        check_post_cut_412_exchange(
+          ex, fresh_probe_id, gen_after, r11_obj_path, "\"before\"", "\"after\"", fsize);
         ++count_gen_412;
       } else {
         CHECK(ex.kind == "warmup");
@@ -3523,6 +3682,7 @@ TEST_CASE_METHOD(
     REQUIRE(seen_fresh_probe);
     CHECK(fresh_probe_id > replace_warmup_cut);
     REQUIRE(count_gen_412 >= 1);
+    finalize_and_check_clean(server);
   }
 
   SECTION("complete non-suffix 206 with omitted or wrong strong ETag fails as lake_object_changed")
@@ -3550,8 +3710,6 @@ TEST_CASE_METHOD(
                           {tpath, bucket, key},
                           {orig, wrong, "etag-r11-orig-canary", "etag-r11-wrong-canary"});
 
-    // Matching 206 control on the same 262,144-row fixture; order its warm-ups before open, verify
-    // exact requested/completed bytes, total and tag, then take a completed request-ID boundary.
     bind(8, {tf}, tcfg);
     std::uint64_t control8_warmup_cut = 0;
     {
@@ -3560,50 +3718,8 @@ TEST_CASE_METHOD(
       CHECK(query("SELECT sum(a) FROM " + marker(8)) == rows{{"34359607296"}});
       control8_warmup_cut = warm_ctrl8.verify_and_disarm();
     }
-    auto const control8_snap = tag_server.snapshot();
-    REQUIRE_FALSE(control8_snap.exchanges.empty());
-    auto const after_control8_id = control8_snap.synced_last_id;
-    {
-      bool seen_control8_probe  = false;
-      std::size_t control8_206s = 0;
-      for (auto const& ex : control8_snap.exchanges) {
-        CHECK(ex.kind != "get");
-        CHECK(ex.kind != "invalid_range");
-        CHECK(ex.kind != "unexpected");
-        CHECK(ex.kind != "error");
-        CHECK(ex.complete);
-        CHECK(ex.bytes_exact);
-        CHECK_FALSE(ex.disconnected);
-        if (ex.kind == "probe") {
-          CHECK(ex.id > control8_warmup_cut);
-          check_valid_open_probe(ex, obj_path, orig, fsize);
-          seen_control8_probe = true;
-        } else if (ex.kind == "data") {
-          REQUIRE(seen_control8_probe);
-          CHECK(ex.method == "GET");
-          CHECK(ex.path == obj_path);
-          CHECK(ex.status == 206);
-          CHECK(ex.if_match == orig);
-          CHECK(ex.object_tag == orig);
-          CHECK(ex.response_tag == orig);
-          CHECK_FALSE(ex.tag_mutated);
-          auto const [req_first, req_last] = parse_strict_explicit_range(ex.range, fsize);
-          auto const want_len              = req_last - req_first + 1;
-          CHECK(ex.object_bytes == fsize);
-          CHECK(ex.content_length == want_len);
-          CHECK(ex.expected_bytes == want_len);
-          CHECK(ex.sent_bytes == want_len);
-          CHECK(ex.content_range == "bytes " + std::to_string(req_first) + "-" +
-                                      std::to_string(req_last) + "/" + std::to_string(fsize));
-          ++control8_206s;
-        } else {
-          CHECK(ex.kind == "warmup");
-          CHECK(ex.id <= control8_warmup_cut);
-        }
-      }
-      REQUIRE(seen_control8_probe);
-      REQUIRE(control8_206s >= 1);
-    }
+    auto const after_control8_id = check_clean_206_control_window(
+      tag_server.snapshot(), control8_warmup_cut, obj_path, orig, fsize);
 
     std::mutex mutex;
     std::vector<std::uint64_t> verified, reads;
@@ -3651,7 +3767,6 @@ TEST_CASE_METHOD(
 
     {
       std::lock_guard lock(mutex);
-      // A2 fires once per verified handle, not once per GET.
       REQUIRE(verified.size() == 1);
       CHECK(reads == verified);
       REQUIRE(mutant_gen == pre_mutant_gen + 1);
@@ -3662,57 +3777,40 @@ TEST_CASE_METHOD(
     CHECK(stats_after.late_failures[changed_idx] == stats_before.late_failures[changed_idx] + 1);
     CHECK(stats_after.late_replays == stats_before.late_replays);
 
-    auto const snap               = tag_server.snapshot();
-    bool seen_mutant_probe        = false;
-    std::uint64_t mutant_probe_id = 0;
-    std::uint64_t elected_id      = 0;
-    std::string elected_range;
-    std::size_t mutated_206_seen   = 0;
-    std::size_t unmutated_206_seen = 0;
+    auto const snap                = tag_server.snapshot();
+    bool seen_mutant_probe         = false;
+    std::uint64_t mutant_probe_id  = 0;
+    std::uint64_t mutant_probe_gen = 0;
+    std::size_t mutant_probe_first = 0;
+    std::vector<std::pair<peer::paired_exchange, std::size_t>> altered_206s;
+    std::size_t normal_206s = 0;
     for (auto const& ex : snap.exchanges) {
       if (ex.id <= after_control8_id) continue;
-      CHECK(ex.kind != "get");
-      CHECK(ex.kind != "invalid_range");
-      CHECK(ex.kind != "unexpected");
-      CHECK(ex.kind != "error");
       CHECK(ex.status != 412);
-      CHECK_FALSE(ex.disconnected);
-      CHECK(ex.complete);
-      CHECK(ex.bytes_exact);
-      CHECK(ex.error.empty());
+      check_clean_peer_exchange(ex);
       if (ex.kind == "probe") {
         CHECK(ex.id > mutant_warmup_cut);
-        CHECK(ex.generation < mutant_gen);
-        check_valid_open_probe(ex, obj_path, orig, fsize);
-        seen_mutant_probe = true;
-        mutant_probe_id   = ex.id;
+        CHECK(ex.generation + 1 == mutant_gen);
+        mutant_probe_first = check_valid_open_probe(ex, obj_path, orig, fsize);
+        seen_mutant_probe  = true;
+        mutant_probe_id    = ex.id;
+        mutant_probe_gen   = ex.generation;
       } else if (ex.kind == "data") {
         REQUIRE(seen_mutant_probe);
         CHECK(ex.generation == mutant_gen);
+        CHECK(ex.generation == mutant_probe_gen + 1);
         CHECK(ex.id > mutant_probe_id);
-        CHECK(ex.method == "GET");
-        CHECK(ex.path == obj_path);
-        CHECK(ex.status == 206);
-        CHECK(ex.if_match == orig);
-        CHECK(ex.object_tag == orig);
-        auto const [req_first, req_last] = parse_strict_explicit_range(ex.range, fsize);
-        auto const want_len              = req_last - req_first + 1;
-        CHECK(ex.object_bytes == fsize);
-        CHECK(ex.content_length == want_len);
-        CHECK(ex.expected_bytes == want_len);
-        CHECK(ex.sent_bytes == want_len);
-        CHECK(ex.sent_bytes > 0);
-        CHECK(ex.content_range == "bytes " + std::to_string(req_first) + "-" +
-                                    std::to_string(req_last) + "/" + std::to_string(fsize));
-        if (ex.tag_mutated) {
-          CHECK(ex.response_tag == (omit_etag ? std::string{} : wrong));
-          elected_id    = ex.id;
-          elected_range = ex.range;
-          ++mutated_206_seen;
+        if (ex.response_tag == orig) {
+          CHECK_FALSE(ex.tag_mutated);
+          (void)check_valid_206_data_exchange(ex, obj_path, orig, orig, orig, fsize);
+          ++normal_206s;
         } else {
-          // Unrelated conditional 206 responses in the same generation keep the normal object ETag.
-          CHECK(ex.response_tag == orig);
-          ++unmutated_206_seen;
+          auto const want_resp = omit_etag ? std::string_view{} : std::string_view{wrong};
+          CHECK(ex.tag_mutated);
+          auto const [req_first, req_last] =
+            check_valid_206_data_exchange(ex, obj_path, orig, orig, want_resp, fsize);
+          (void)req_last;
+          altered_206s.emplace_back(ex, req_first);
         }
       } else {
         CHECK(ex.kind == "warmup");
@@ -3721,41 +3819,16 @@ TEST_CASE_METHOD(
     }
     REQUIRE(seen_mutant_probe);
     CHECK(mutant_probe_id > mutant_warmup_cut);
-    // One-shot election mutates exactly one conditional 206 response per generation.
-    REQUIRE(mutated_206_seen == 1);
-    CHECK(elected_id > mutant_probe_id);
-    CHECK_FALSE(elected_range.empty());
-    (void)unmutated_206_seen;
+    REQUIRE(altered_206s.size() == 1);
+    auto const& [altered_ex, altered_first] = altered_206s.front();
+    CHECK(altered_ex.id > mutant_probe_id);
+    CHECK(altered_first < mutant_probe_first);
+    (void)normal_206s;
 
-    auto logs                       = window.drain_and_verify_controls();
-    std::size_t bridge_reason_count = 0;
-    std::uint32_t reason_line       = 0;
-    for (auto const& rec : logs.bridge) {
-      check_all_sensitive_fields(rec.message, tbans);
-      if (is_sirius_remote_read_reason_error(rec, "lake_object_changed")) {
-        ++bridge_reason_count;
-        reason_line = rec.line;
-      }
-    }
-    REQUIRE(bridge_reason_count == 1);
-    REQUIRE(reason_line > 0);
-    std::size_t duckdb_reason_count = 0;
-    for (auto const& [lvl, msg] : logs.duckdb_rows) {
-      check_all_sensitive_fields(msg, tbans);
-      if (is_duckdb_sirius_remote_read_reason_error(
-            lvl, logs.duckdb_error_level, msg, reason_line, "lake_object_changed")) {
-        ++duckdb_reason_count;
-      }
-    }
-    CHECK(duckdb_reason_count == 1);
+    auto logs = window.drain_and_verify_controls();
+    check_paired_remote_reason_error(logs, tbans, "lake_object_changed");
     window.finish_and_restore();
     (void)tag_server.finalize();
-  }
-  auto const final_server_snap = server.finalize();
-  for (auto const& ex : final_server_snap.exchanges) {
-    CHECK(ex.complete);
-    CHECK(ex.bytes_exact);
-    CHECK_FALSE(ex.disconnected);
   }
 }
 

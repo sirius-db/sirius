@@ -299,55 +299,38 @@ inline void write_private_file_checked(std::filesystem::path const& path, std::s
 
 class server {
  public:
+  struct startup_test_options {
+    std::filesystem::path archive_prefix;
+    unsigned instance_id = 0;
+    int poll_timeout_ms  = 10000;
+    std::string python_snippet;
+    void (*after_port_parsed)() = nullptr;
+    pid_t* spawned_pid_out      = nullptr;
+  };
+
   server(std::string const& file, std::string const& tag, std::string extra_path = {})
     : extra_path_(std::move(extra_path)),
       instance_id_(next_instance_id()),
       archive_prefix_(transcript_archive_dir() /
                       ("peer-" + std::to_string(::getpid()) + "-" + std::to_string(instance_id_)))
   {
-    if (std::filesystem::exists(archived_meta_path()) ||
-        std::filesystem::exists(archived_events_path()) ||
-        std::filesystem::exists(archived_final_path())) {
-      throw std::runtime_error("peer archive path collision: " + archive_prefix_.string());
-    }
-    publish(file, tag);
-    std::string script = std::string(SIRIUS_PROJECT_ROOT) + "/test/cpp/utils/lake_range_peer.py";
-    std::string prefix = archive_prefix_.string();
-    int fd[2];
-    if (::pipe(fd) != 0) throw std::runtime_error("peer pipe");
-    child_ = ::fork();
-    if (child_ == 0) {
-      ::close(fd[0]);
-      if (::dup2(fd[1], STDOUT_FILENO) < 0) ::_exit(126);
-      ::close(fd[1]);
-      ::execlp("python3",
-               "python3",
-               "-B",
-               script.c_str(),
-               manifest_.c_str(),
-               prefix.c_str(),
-               static_cast<char*>(nullptr));
-      ::_exit(127);
-    }
-    ::close(fd[1]);
-    pollfd wait{fd[0], POLLIN, 0};
-    char buf[16]{};
-    auto n = child_ > 0 && ::poll(&wait, 1, 10000) > 0 ? ::read(fd[0], buf, sizeof(buf) - 1) : 0;
-    ::close(fd[0]);
-    if (n < 2 || buf[n - 1] != '\n') {
-      stop_best_effort();
-      throw std::runtime_error("range peer did not announce its port");
-    }
-    std::string const port_str(buf, static_cast<std::size_t>(n - 1));
-    auto const parsed_port = detail::parse_exact_uint<unsigned>(port_str, "peer port");
-    if (parsed_port == 0 || parsed_port > 65535u) {
-      stop_best_effort();
-      throw std::runtime_error("range peer announced invalid TCP port");
-    }
-    port_      = static_cast<std::uint16_t>(parsed_port);
-    authority_ = "127.0.0.1:" + port_str;
-    endpoint_  = "http://" + authority_;
+    start_process(file, tag, startup_test_options{});
   }
+
+  server(std::string const& file,
+         std::string const& tag,
+         startup_test_options opts,
+         std::string extra_path = {})
+    : extra_path_(std::move(extra_path)),
+      instance_id_(opts.instance_id),
+      archive_prefix_(opts.archive_prefix)
+  {
+    if (archive_prefix_.empty()) {
+      throw std::invalid_argument("startup_test_options requires a private archive_prefix");
+    }
+    start_process(file, tag, opts);
+  }
+
   ~server() noexcept { stop_best_effort(); }
   server(server const&)            = delete;
   server& operator=(server const&) = delete;
@@ -450,16 +433,6 @@ class server {
     std::size_t n   = 0;
     for (auto const& ex : snap.exchanges) {
       if (ex.kind == "probe") ++n;
-    }
-    return n;
-  }
-
-  std::size_t data_gets() const
-  {
-    auto const snap = snapshot();
-    std::size_t n   = 0;
-    for (auto const& ex : snap.exchanges) {
-      if (ex.kind == "data") ++n;
     }
     return n;
   }
@@ -790,6 +763,101 @@ class server {
       .events_bytes = detail::parse_exact_uint<std::size_t>(
         detail::require_field(fields, "events_bytes"), "events_bytes"),
     };
+  }
+
+  void start_process(std::string const& file,
+                     std::string const& tag,
+                     startup_test_options const& opts)
+  {
+    if (std::filesystem::exists(archived_meta_path()) ||
+        std::filesystem::exists(archived_events_path()) ||
+        std::filesystem::exists(archived_final_path())) {
+      throw std::runtime_error("peer archive path collision: " + archive_prefix_.string());
+    }
+    publish(file, tag);
+    std::string const script =
+      std::string(SIRIUS_PROJECT_ROOT) + "/test/cpp/utils/lake_range_peer.py";
+    std::string const prefix = archive_prefix_.string();
+
+    struct pipe_guard {
+      int fds[2]{-1, -1};
+      void close_at(int idx) noexcept
+      {
+        if (fds[idx] >= 0) {
+          ::close(fds[idx]);
+          fds[idx] = -1;
+        }
+      }
+      ~pipe_guard() noexcept
+      {
+        close_at(0);
+        close_at(1);
+      }
+    } pipe_fds;
+
+    if (::pipe(pipe_fds.fds) != 0) throw std::runtime_error("peer pipe");
+    child_ = ::fork();
+    if (child_ == 0) {
+      pipe_fds.close_at(0);
+      if (::dup2(pipe_fds.fds[1], STDOUT_FILENO) < 0) ::_exit(126);
+      pipe_fds.close_at(1);
+      if (opts.python_snippet.empty()) {
+        ::execlp("python3",
+                 "python3",
+                 "-B",
+                 script.c_str(),
+                 manifest_.c_str(),
+                 prefix.c_str(),
+                 static_cast<char*>(nullptr));
+      } else {
+        ::execlp("python3",
+                 "python3",
+                 "-B",
+                 "-c",
+                 opts.python_snippet.c_str(),
+                 static_cast<char*>(nullptr));
+      }
+      ::_exit(127);
+    }
+    pipe_fds.close_at(1);
+    if (child_ < 0) { throw std::runtime_error("peer fork"); }
+    if (opts.spawned_pid_out != nullptr) { *opts.spawned_pid_out = child_; }
+
+    struct startup_child_guard {
+      server* self;
+      bool armed = true;
+      ~startup_child_guard() noexcept
+      {
+        if (armed && self->child_ > 0) { (void)self->terminate_and_reap_child(); }
+      }
+    } child_guard{this};
+
+    pollfd wait{pipe_fds.fds[0], POLLIN, 0};
+    int const poll_rc = ::poll(&wait, 1, opts.poll_timeout_ms);
+    if (poll_rc < 0) {
+      pipe_fds.close_at(0);
+      throw std::runtime_error("range peer startup poll failed");
+    }
+    if (poll_rc == 0) {
+      pipe_fds.close_at(0);
+      throw std::runtime_error("range peer timed out before announcing its port");
+    }
+    char buf[32]{};
+    auto const n = ::read(pipe_fds.fds[0], buf, sizeof(buf) - 1);
+    pipe_fds.close_at(0);
+    if (n < 2 || buf[n - 1] != '\n') {
+      throw std::runtime_error("range peer closed stdout before announcing its port");
+    }
+    std::string const port_str(buf, static_cast<std::size_t>(n - 1));
+    auto const parsed_port = detail::parse_exact_uint<unsigned>(port_str, "peer port");
+    if (parsed_port == 0 || parsed_port > 65535u) {
+      throw std::runtime_error("range peer announced invalid TCP port");
+    }
+    if (opts.after_port_parsed != nullptr) { opts.after_port_parsed(); }
+    port_             = static_cast<std::uint16_t>(parsed_port);
+    authority_        = "127.0.0.1:" + port_str;
+    endpoint_         = "http://" + authority_;
+    child_guard.armed = false;
   }
 
   void write_manifest(std::string const& file,
