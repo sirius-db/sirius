@@ -60,10 +60,7 @@ fn is_resource_group(entity: SiriusEntityId) -> bool {
 fn derive_resource_scope_types(model: &SiriusModel) -> HashMap<String, ResourceGroupTypeDecl> {
     let mut declarations = HashMap::<_, HashSet<&str>>::default();
     for resource in model.resources() {
-        let mut parent = model.parent_id(resource);
-        while let Some(parent_id) = parent {
-            let (entity, next_parent) = model.resource_tree_entities[&parent_id];
-            parent = next_parent;
+        for entity in model.resource_path(resource.uuid()).skip(1) {
             if !model.resource_types.contains_key(entity.type_name()) {
                 declarations
                     .entry(entity.type_name())
@@ -102,7 +99,7 @@ fn ui_entity_ref(entity: SiriusEntityId) -> EntityRef {
     }
 }
 
-type BatchKey = (Option<Id<schema::Worker>>, u64);
+type BatchKey = (Id<schema::Worker>, u64);
 
 /// Recorded Sirius events and derived indices for a single engine.
 pub struct SiriusModel {
@@ -299,6 +296,16 @@ impl SiriusModel {
         self.resource_tree_entities
             .get(&entity.uuid())
             .and_then(|(_, parent)| *parent)
+    }
+
+    /// Returns the resource followed by its ancestors up to the engine.
+    fn resource_path(&self, id: Uuid) -> impl Iterator<Item = SiriusEntityId> {
+        let mut next = Some(id);
+        std::iter::from_fn(move || {
+            let &(entity, parent) = self.resource_tree_entities.get(&next?)?;
+            next = parent;
+            Some(entity)
+        })
     }
 
     pub(crate) fn resources(&self) -> impl Iterator<Item = SiriusEntityId> + '_ {
@@ -560,10 +567,13 @@ impl SiriusModel {
         model.validate_plans()?;
         for channel in model.store.entities::<schema::Channel>()? {
             let declaration = channel.declaration();
-            model.lookup(Id::<schema::MemorySpace>::from(declaration.source_tier()))?;
-            model.lookup(Id::<schema::MemorySpace>::from(
-                declaration.destination_tier(),
-            ))?;
+            for tier in [declaration.source_tier(), declaration.destination_tier()] {
+                model.validate_resource(
+                    SiriusEntityId::MemorySpace(tier.into()),
+                    declaration.worker_id().into(),
+                    SiriusEntityId::Channel(channel.id()),
+                )?;
+            }
         }
         model.resource_group_types = derive_resource_scope_types(&model);
         model.index_activity()?;
@@ -606,14 +616,18 @@ impl SiriusModel {
     pub(crate) fn pipeline_worker_id(
         &self,
         id: Id<schema::Operator>,
-    ) -> Option<Id<schema::Worker>> {
-        let plan = self.store.entity(id).ok()??.parent_id()?;
-        self.plan(plan).ok()?.worker_id
+    ) -> Result<Id<schema::Worker>> {
+        let plan = self.lookup(id)?.parent_id().ok_or_else(|| {
+            AnalyzerError::Validation(format!("Operator {} has no plan", id.uuid()))
+        })?;
+        self.plan(plan)?.worker_id.ok_or_else(|| {
+            AnalyzerError::Validation(format!("Operator {} has no worker", id.uuid()))
+        })
     }
 
     pub(crate) fn data_batch_on_worker(
         &self,
-        worker: Option<Id<schema::Worker>>,
+        worker: Id<schema::Worker>,
         number: u64,
     ) -> Option<&DataBatch> {
         self.store
@@ -646,12 +660,34 @@ impl SiriusModel {
             })
     }
 
-    fn validate_resource(&self, resource: SiriusEntityId) -> Result<()> {
+    fn validate_resource(
+        &self,
+        resource: SiriusEntityId,
+        worker: Id<schema::Worker>,
+        claimant: SiriusEntityId,
+    ) -> Result<()> {
         let id = resource.uuid();
-        if self.resource_tree_entities.get(&id).map(|entry| entry.0) != Some(resource) {
+        let mut path = self.resource_path(id);
+        if path.next() != Some(resource) {
             return Err(AnalyzerError::Validation(format!(
                 "resource {id} does not identify a {}",
                 resource.type_name()
+            )));
+        }
+        let owner = path
+            .find_map(|entity| match entity {
+                SiriusEntityId::Worker(id) => Some(id),
+                _ => None,
+            })
+            .ok_or_else(|| AnalyzerError::Validation(format!("resource {id} has no worker")))?;
+        if owner != worker {
+            return Err(AnalyzerError::Validation(format!(
+                "{} {} on worker {} references {} {id} on worker {}",
+                claimant.type_name(),
+                claimant.uuid(),
+                worker.uuid(),
+                resource.type_name(),
+                owner.uuid(),
             )));
         }
         Ok(())
@@ -669,11 +705,15 @@ impl SiriusModel {
         };
         for batch in self.store.entities::<schema::DataBatch>()? {
             let producer = batch.parent_id().expect("validated batch");
+            let worker = self.pipeline_worker_id(producer)?;
             record(producer, batch.active_span());
             for (_, _, claim) in batch.usages() {
-                self.validate_resource(claim.resource)?;
+                self.validate_resource(
+                    claim.resource,
+                    worker,
+                    SiriusEntityId::DataBatch(batch.id()),
+                )?;
             }
-            let worker = self.pipeline_worker_id(producer);
             let number = *batch
                 .constructed()
                 .expect("validated batch")
@@ -685,12 +725,12 @@ impl SiriusModel {
                 .or_insert(Some(batch.id()));
         }
         for task in self.store.entities::<schema::Task>()? {
-            for (_, _, claim) in task.usages() {
-                self.validate_resource(claim.resource)?;
-            }
             let op = task.parent_id().expect("validated task");
+            let worker = self.pipeline_worker_id(op)?;
             record(op, task.active_span());
-            let worker = self.pipeline_worker_id(op);
+            for (_, _, claim) in task.usages() {
+                self.validate_resource(claim.resource, worker, SiriusEntityId::Task(task.id()))?;
+            }
             for compute in task.computing() {
                 for &number in compute.input_batch_ids() {
                     if let Some(&Some(id)) = self.batches.get(&(worker, number)) {

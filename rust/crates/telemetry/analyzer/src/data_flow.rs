@@ -87,7 +87,7 @@ struct BatchAttribution<'a, 'b> {
     space_names: &'b HashMap<Uuid, &'a str>,
     pipeline_id: Uuid,
     /// Worker of `pipeline_id`, resolved once per task rather than once per batch id.
-    worker_id: Option<Id<schema::Worker>>,
+    worker_id: Id<schema::Worker>,
     state: &'a str,
     measures: BatchMeasures,
 }
@@ -271,7 +271,7 @@ pub(super) fn build(
     for task in view.tasks() {
         let operator = task.parent_id().expect("validated task");
         let pipeline_id = operator.uuid();
-        let worker_id = model.pipeline_worker_id(operator);
+        let worker_id = model.pipeline_worker_id(operator)?;
         let mut first = true;
         for state in task.states() {
             let schema::task::TaskTransitionHandle::Computing(compute) = state.opening_transition()

@@ -244,7 +244,7 @@ fn generated_events_feed_query_bundle() {
     assert_eq!(
         analyzer
             .model
-            .data_batch_on_worker(Some(id(2).into()), 77)
+            .data_batch_on_worker(id(2).into(), 77)
             .unwrap()
             .id()
             .uuid(),
@@ -573,7 +573,7 @@ fn duplicate_numeric_batch_id_on_one_worker_is_left_unresolved() {
     assert!(
         analyzer
             .model
-            .data_batch_on_worker(Some(id(2).into()), 77)
+            .data_batch_on_worker(id(2).into(), 77)
             .is_none()
     );
 }
@@ -675,7 +675,7 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
     let model = &analyzer.model;
     let resolve = |pipeline: Uuid, number| {
         model
-            .data_batch_on_worker(model.pipeline_worker_id(pipeline.into()), number)
+            .data_batch_on_worker(model.pipeline_worker_id(pipeline.into()).unwrap(), number)
             .map(|batch| batch.id().uuid())
     };
     assert_eq!(resolve(id(6), 77), Some(id(13)));
@@ -1215,6 +1215,65 @@ fn missing_plan_worker_is_rejected() {
         .err()
         .unwrap();
     assert!(error.to_string().contains(&id(99).to_string()), "{error}");
+}
+
+#[test]
+fn task_cannot_claim_a_queue_on_another_worker() {
+    let mut events = two_worker_fixture();
+    for event in &mut events {
+        if let E::TaskQueue(s::TaskQueueEvent::Created {
+            worker_id,
+            gpu_device_id,
+            ..
+        }) = &mut event.data
+        {
+            worker_id.target = id(40);
+            *gpu_device_id = None;
+        }
+    }
+    assert_worker_mismatch(events, 9);
+}
+
+#[test]
+fn batch_cannot_claim_memory_on_another_worker() {
+    let mut events = two_worker_fixture();
+    for event in &mut events {
+        if event.id == id(43)
+            && let E::DataBatch(s::DataBatchEvent::Stationary { memory, .. }) = &mut event.data
+        {
+            memory.target = id(8);
+        }
+    }
+    assert_worker_mismatch(events, 8);
+}
+
+#[test]
+fn channel_cannot_reference_memory_on_another_worker() {
+    for (source, destination) in [(8, 44), (44, 8)] {
+        let mut events = two_worker_fixture();
+        events.push(ev(
+            45,
+            0,
+            E::Channel(s::ChannelEvent::Declaration {
+                source_tier: EntityRef::new(id(source), ()),
+                destination_tier: EntityRef::new(id(destination), ()),
+                worker_id: EntityRef::new(id(2), ()),
+                gpu_id: None,
+                label: "copy".into(),
+            }),
+        ));
+        assert_worker_mismatch(events, 44);
+    }
+}
+
+fn assert_worker_mismatch(events: Vec<Event<E>>, resource: u128) {
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .expect("cross-worker reference was accepted")
+        .to_string();
+    for expected in [resource, 2, 40] {
+        assert!(error.contains(&id(expected).to_string()), "{error}");
+    }
 }
 
 #[test]
