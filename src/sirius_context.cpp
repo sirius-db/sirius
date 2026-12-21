@@ -62,6 +62,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/disk_io_context.hpp>
@@ -927,10 +928,15 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   SiriusContext& ctx,
   ClientContext& context,
   std::string_view label,
-  sirius::exec::query_admission::access kind)
-  : ActiveQuery(AdmittedQuery(ctx, ctx.acquire_query_lifecycle_slot(&context, kind), [&context] {
-                  return context.IsInterrupted();
-                }).open(label, &context))
+  sirius::exec::query_admission::access kind,
+  std::optional<sirius::exec::cancel_token> token)
+  : ActiveQuery(
+      AdmittedQuery(ctx,
+                    ctx.acquire_query_lifecycle_slot(&context, kind, token ? &*token : nullptr),
+                    [&context, token]() noexcept {
+                      return context.IsInterrupted() || (token && token->cancelled());
+                    })
+        .open(label, &context))
 {
 }
 
@@ -1308,7 +1314,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
           sirius::memory::make_host_device_resource_view_checked(small_pinned_allocator_.get()));
         prev_pinned_threshold_ = cudf::get_allocate_host_as_pinned_threshold();
         prev_pinned_mr_        = cudf::set_pinned_memory_resource(
-          rmm::host_device_async_resource_ref{*small_pinned_allocator_view_});
+          ::cuda::mr::host_device_resource_ref{*small_pinned_allocator_view_});
         cudf::set_allocate_host_as_pinned_threshold(
           cucascade::memory::small_pinned_host_memory_resource::MAX_SLAB_SIZE);
         SIRIUS_LOG_INFO(
@@ -2686,7 +2692,9 @@ void SiriusContext::throw_if_not_initialized() const
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slot(
-  ClientContext* context, sirius::exec::query_admission::access kind)
+  ClientContext* context,
+  sirius::exec::query_admission::access kind,
+  const sirius::exec::cancel_token* token)
 {
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
@@ -2703,7 +2711,11 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
     }
   }
   return acquire_window_permit(
-    kind, [context] { return context && context->IsInterrupted(); }, writer);
+    kind,
+    [context, token]() noexcept {
+      return (context && context->IsInterrupted()) || (token && token->cancelled());
+    },
+    writer);
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(

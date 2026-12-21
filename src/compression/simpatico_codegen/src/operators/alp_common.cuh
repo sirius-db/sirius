@@ -8,8 +8,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/exec_policy.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/functional>
 #include <cuda/stream>
 #include <thrust/copy.h>
@@ -44,7 +44,7 @@ alp_exception_columns compact_exceptions(const uint8_t* d_flags,
                                          const ValueT* values_source,
                                          cudf::type_id value_type_id,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   auto exec         = rmm::exec_policy_nosync(stream, mr);
   int64_t exc_count = thrust::reduce(exec,

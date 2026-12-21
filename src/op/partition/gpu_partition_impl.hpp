@@ -20,12 +20,16 @@
 
 #include <cudf/cudf_utils.hpp>
 #include <cudf/hashing.hpp>
+#include <cudf/strings/utilities.hpp>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
+#include <cstddef>
+#include <limits>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace sirius {
@@ -35,6 +39,12 @@ class telemetry_context;
 }  // namespace telemetry
 
 namespace op {
+
+/// An output batch of a partitioning and the partition its rows belong to.
+struct partitioned_batch {
+  std::size_t partition;
+  std::shared_ptr<cucascade::data_batch> batch;
+};
 
 /**
  * @brief Functionalities for partitioning the input data batch into multiple output batches.
@@ -75,6 +85,38 @@ class gpu_partition_impl {
     const telemetry::batch_telemetry_info& telemetry_info = {},
     uint32_t seed                                         = cudf::DEFAULT_HASH_SEED,
     bool preserve_input_order                             = false);
+
+  /**
+   * @brief Hash-partition several input batches into one output batch per partition.
+   *
+   * Rows land in the partition the single-batch overload puts them in. Each input is reordered by
+   * partition and the inputs' rows of one partition are concatenated, in input order, in place of
+   * the per-partition copy the single-batch overload makes: @p inputs.size() batches cost the same
+   * passes over the data as partitioning each alone, and leave `num_partitions` outputs instead
+   * of `inputs.size() * num_partitions`.
+   *
+   * Every partition gets a batch, empty if no input has rows for it. A partition whose rows
+   * exceed what one cuDF column holds, or whose STRING columns hold more than
+   * @p max_string_chars characters between them, gets several.
+   *
+   * @param inputs The batches to partition, all on @p memory_space; at least one.
+   * @param max_string_chars The characters the STRING columns of one output may hold when it
+   * takes rows of several inputs: by default one less than the size at which cuDF gives a strings
+   * column 64-bit offsets, or refuses it where large strings are off. A dictionary carrier decoded
+   * by the concatenation is not counted.
+   * @return The output batches in partition order.
+   */
+  static std::vector<partitioned_batch> hash_partition(
+    std::span<const cucascade::read_only_data_batch> inputs,
+    const std::vector<int>& partition_key_idx,
+    const std::vector<cudf::data_type>& partition_key_cast_types,
+    int num_partitions,
+    ::cuda::stream_ref stream,
+    cucascade::memory::memory_space& memory_space,
+    const telemetry::batch_telemetry_info& telemetry_info = {},
+    uint32_t seed                                         = cudf::DEFAULT_HASH_SEED,
+    std::size_t max_string_chars =
+      static_cast<std::size_t>(cudf::strings::get_offset64_threshold() - 1));
 
   /// Overload without cast types (all keys hashed as-is). Kept for backward compatibility.
   static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition(

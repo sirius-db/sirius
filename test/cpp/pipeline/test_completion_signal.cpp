@@ -605,3 +605,41 @@ TEST_CASE("A fatal finalize failure after an earlier query error still fails the
   sirius::pipeline::report_finalize_failures({pipeline}, lifecycle, pipeline->get_query_id());
   CHECK(lifecycle.runtime_failed());
 }
+
+namespace {
+
+/// An operator whose ports look empty the first time they are checked and then hold work, as a
+/// hash join's ports do when one of its tasks queues probe ranges just before it completes.
+class work_after_first_check_operator final : public sirius::op::test_physical_operator {
+ public:
+  work_after_first_check_operator()
+    : test_physical_operator(SiriusPhysicalOperatorType::HASH_JOIN, {}, 0)
+  {
+    operator_id = 0;
+  }
+
+  [[nodiscard]] bool all_ports_empty() override { return checks++ == 0 || drained; }
+
+  std::atomic<int> checks{0};
+  std::atomic<bool> drained{false};
+};
+
+}  // namespace
+
+TEST_CASE("A pipeline does not finish on emptiness seen before work was queued",
+          "[pipeline][completion]")
+{
+  work_after_first_check_operator op;
+  auto sink     = make_sink(SiriusPhysicalOperatorType::RESULT_COLLECTOR);
+  auto pipeline = make_finishable_pipeline(sink);
+  sirius_pipeline_build_state{}.add_pipeline_operator(*pipeline, op);
+
+  // The task counters are balanced throughout, as they are once the queuing task completes.
+  pipeline->update_pipeline_status(false);
+  CHECK_FALSE(pipeline->is_pipeline_finished());
+  CHECK(op.checks >= 2);
+
+  op.drained = true;
+  pipeline->update_pipeline_status(false);
+  CHECK(pipeline->is_pipeline_finished());
+}

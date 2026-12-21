@@ -128,6 +128,15 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
   }
 }
 
+MemoryBarrierType sirius_physical_exchange_sink::input_barrier_for(
+  sirius_physical_operator const& producer) const
+{
+  if (producer.type == SiriusPhysicalOperatorType::HASH_GROUP_BY) {
+    return MemoryBarrierType::PIPELINE;
+  }
+  return sirius_physical_operator::input_barrier_for(producer);
+}
+
 std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {

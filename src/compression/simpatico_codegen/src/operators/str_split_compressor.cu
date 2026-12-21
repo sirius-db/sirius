@@ -14,6 +14,8 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -48,7 +50,7 @@ std::unique_ptr<cudf::column> str_split_compressed_representation::decompress(
 std::unique_ptr<compressed_representation> str_split_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (column_to_compress.type().id() != cudf::type_id::STRING) {
     throw std::runtime_error("str_split_compressor: column must be STRING, got '" +

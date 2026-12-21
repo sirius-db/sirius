@@ -56,6 +56,12 @@ can supply a read descriptor.
   partition is complete and all required pairs and slices have been claimed. If that
   side produced no batches, keep the survivor for an [orphan task](../../src/op/join_cross_schedule.cpp)
   after both producers finish. Discarding it could lose unmatched rows.
+- **Recorded matches.** For a [hash join that records matches](operators.md#partial-barrier-scheduling-standard--mixed_join),
+  claiming the last pair is too early to decide which rows are unmatched. A recorded
+  batch stays available until the opposite side of its partition is complete and all
+  its pairs have finished updating the match record. If a pair task makes the batch
+  ready for its final pass, that task schedules the join again. Once both inputs
+  close, there may be no other wake-up.
 - **An external wake-up.** In a [distributed sort](../../src/op/sirius_physical_sort_sample.cpp),
   even a worker with no rows must share a sample because its peers are waiting for it.
   The input batches remain spillable while the workers exchange samples. Between sharing
@@ -95,11 +101,13 @@ the decision is pending. Choosing layouts independently could send matching rows
 different partitions.
 
 When a join keeps device-local build state, probes must run on the GPU that owns it.
-The consumer chooses a placement from the query's admitted GPUs and the partition
-emitter stamps it on the input. The creator honors that placement ahead of locality. The
+A hash join that records matches needs a fixed GPU per partition, even if there is
+only one partition, because its tasks share a device-local match record. The consumer
+chooses a placement from the query's admitted GPUs and the partition emitter stamps
+it on the input. The creator honors that placement ahead of locality. The
 [executor](../../src/pipeline/gpu_pipeline_executor.cpp) preserves the device when
-rebuilding task state for a retry. Otherwise a rescheduled probe could access a
-device-local hash table from the wrong GPU.
+rebuilding task state for a retry. Otherwise a retried task could access a
+hash table or match record from the wrong GPU.
 
 For unpinned work, the creator can use [data locality](multi-gpu-architecture.md).
 The scheduler treats a device preference as binding, but may send an unpreferred task

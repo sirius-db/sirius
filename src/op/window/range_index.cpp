@@ -20,6 +20,8 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -247,7 +249,7 @@ cudf::size_type device_bound(cudf::table_view haystack_keys,
                              std::vector<cudf::null_order> const& nulls,
                              bool upper,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             ::cuda::mr::device_resource_ref mr)
 {
   auto const needle = make_key_needle_table(needle_key, stream, mr);
   auto const col    = upper
@@ -401,7 +403,7 @@ std::vector<std::pair<cudf::size_type, cudf::size_type>> resolve_batch_slices_on
   framed_window_plan const& plan,
   cudf::table_view active_batch_table,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (static_cast<std::size_t>(active_batch_table.num_columns()) != plan.input_columns.size()) {
     throw std::invalid_argument("Window slice resolution table width differs from plan");

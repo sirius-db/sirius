@@ -17,11 +17,16 @@
 #include "../operator_test_utils.hpp"
 #include "../operator_type_traits.hpp"
 #include "aggregate_test_utils.hpp"
+#include "data/data_batch_utils.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
+#include "op/sirius_physical_partition.hpp"
+#include "operator/partition_test_utils.hpp"
+#include "sirius/exception.hpp"
 #include "utils/data_utils.hpp"
 #include "utils/test_validation_utility.hpp"
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/structs/structs_column_view.hpp>
@@ -33,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,15 +72,12 @@ std::unique_ptr<sirius_physical_grouped_aggregate> make_mixed_stddev_aggregate(b
     defs.output_types.insert(defs.output_types.begin() + 2,
                              sirius::logical_type::make(sirius::type_id::BIGINT));
   }
-  return std::make_unique<sirius_physical_grouped_aggregate>(
-    std::move(defs.output_types),
-    std::move(defs.aggregates),
-    std::move(defs.groups),
-    std::move(sets),
-    std::move(functions),
-    7,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  return std::make_unique<sirius_physical_grouped_aggregate>(std::move(defs.output_types),
+                                                             std::move(defs.aggregates),
+                                                             std::move(defs.groups),
+                                                             std::move(sets),
+                                                             std::move(functions),
+                                                             7);
 }
 }  // namespace
 
@@ -120,8 +123,6 @@ TEST_CASE("a FIRST before a bounded decimal SUM leaves the bound on the SUM requ
     {},
     {},
     1,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
     {std::nullopt, std::uint64_t{5000}, std::uint64_t{5000}});
 
   // The FIRST adds no cuDF request: SUM is request 0, and AVG is requests 1 (SUM) and 2 (COUNT).
@@ -168,14 +169,7 @@ TEST_CASE("grouped merge returns its partials as output only when they are in ou
     auto defs = sirius::test::create_aggregate_expressions<Traits>(
       {0}, aggregations, std::vector<std::size_t>(aggregations.size(), 1));
     sirius_physical_grouped_aggregate aggregate(
-      std::move(defs.output_types),
-      std::move(defs.aggregates),
-      std::move(defs.groups),
-      {},
-      {},
-      1,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+      std::move(defs.output_types), std::move(defs.aggregates), std::move(defs.groups), {}, {}, 1);
     return sirius_physical_grouped_aggregate_merge(&aggregate).partials_are_output();
   };
 
@@ -230,6 +224,76 @@ TEST_CASE("grouped merge sizing applies the row floor to its strategy and reposi
   CHECK(strategy.placement.num_partitions() == static_cast<std::size_t>(expected_count));
   CHECK_FALSE(strategy.broadcast);
   CHECK_FALSE(strategy.build_probe);
+}
+
+TEST_CASE("grouped HUGEINT SUM bounds the contribution of each batch to one key",
+          "[physical_grouped_aggregate_merge][decimal_sum_overflow]")
+{
+  auto const hugeint = sirius::logical_type::make(sirius::type_id::HUGEINT);
+  auto defs = sirius::test::create_aggregate_expressions<gpu_type_traits<int32_t>>({0}, {}, {});
+  std::vector<std::unique_ptr<sirius::ast::node>> args;
+  args.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{1, hugeint}));
+  defs.aggregates.push_back(std::make_unique<sirius::ast::node>(
+    sirius::ast::aggregate{sirius::aggregate_id::sum, std::move(args), hugeint, false, {}}));
+  defs.output_types.push_back(hugeint);
+  auto local = duckdb::make_uniq<sirius_physical_grouped_aggregate>(
+    std::move(defs.output_types), std::move(defs.aggregates), std::move(defs.groups), 2);
+  sirius_physical_grouped_aggregate_merge merge(local.get());
+  auto partition = duckdb::make_uniq<sirius_physical_partition>(
+    local->types, 2, partition_spec{local->get_output_grouping_indices(), {}, true});
+  auto& router = *partition;
+  router.set_fixed_layout(fixed_hash_layout(1));
+
+  auto& space       = *get_default_gpu_space();
+  auto const stream = default_stream();
+  auto const mr     = get_resource_ref(space);
+  auto const run    = [&](std::size_t count, std::vector<int32_t> const& keys, __int128_t value) {
+    auto const batch = [&] {
+      std::vector<std::unique_ptr<cudf::column>> columns;
+      columns.push_back(vector_to_cudf_column<gpu_type_traits<int32_t>>(keys, stream, mr));
+      cudf::fixed_point_scalar<numeric::decimal128> sum(
+        value, numeric::scale_type{0}, true, stream, mr);
+      columns.push_back(
+        cudf::make_column_from_scalar(sum, static_cast<cudf::size_type>(keys.size()), stream, mr));
+      auto input  = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                           space,
+                                           stream,
+                                           sirius::telemetry::batch_telemetry_info{});
+      auto routed = router.execute(pipelineable_operator_data({std::move(input)}), stream);
+      auto const& outputs =
+        dynamic_cast<pipelineable_operator_data const&>(*routed).get_data_batches();
+      REQUIRE(outputs.size() == 1);
+      return outputs.front();
+    };
+    std::vector<std::shared_ptr<data_batch>> batches(count);
+    std::generate(batches.begin(), batches.end(), batch);
+    REQUIRE(router.max_input_batches_per_output() == 1);
+    return merge.execute(pipelineable_operator_data(std::move(batches)), stream);
+  };
+
+  constexpr auto partial = __int128_t{1} << 125;
+  SECTION("without a local aggregate a key can repeat within a partition batch")
+  {
+    merge.children.push_back(std::move(partition));
+    CHECK_THROWS_AS(run(2, {1, 1}, partial), sirius::not_implemented_exception);
+  }
+  SECTION("each partition batch comes from a single local aggregate")
+  {
+    partition->children.push_back(std::move(local));
+    merge.children.push_back(std::move(partition));
+    // The sum over all keys reaches 2^127 but each key sums to 2^126.
+    auto output = run(2, {1, 2}, partial);
+    auto const& batches =
+      dynamic_cast<pipelineable_operator_data const&>(*output).get_data_batches();
+    REQUIRE(batches.size() == 1);
+    auto const view = sirius::get_cudf_table_view(*batches[0]);
+    CHECK(copy_column_to_host<__int128_t>(view.column(1), stream) ==
+          std::vector<__int128_t>{2 * partial, 2 * partial});
+    // The same total in one key would overflow.
+    CHECK_THROWS_AS(run(2, {1}, 2 * partial), sirius::not_implemented_exception);
+    // With four batches each key reaches 2^127, even though each batch totals only 2^126.
+    CHECK_THROWS_AS(run(4, {1, 2}, partial), sirius::not_implemented_exception);
+  }
 }
 
 // single batch expects to return the exact same data as the input batch, since it assumes it was
@@ -646,4 +710,159 @@ TEST_CASE("mixed stddev grouping states merge across batches including empty par
         Approx(static_cast<double>(std::sqrt(m2 / (expected_values.size() - 1)))).epsilon(1e-4));
     }
   }
+}
+
+TEST_CASE("grouped merge combines the keys that repeat in one batch of a grouped PARTITION",
+          "[physical_grouped_aggregate_merge][partition_input_group]")
+{
+  using Traits = gpu_type_traits<int32_t>;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto stream = default_stream();
+  auto mr     = get_resource_ref(*space);
+  auto defs =
+    sirius::test::create_aggregate_expressions<Traits>({0, 1}, {"min", "max", "count"}, {2, 2, 2});
+  sirius_physical_grouped_aggregate local(
+    std::move(defs.output_types), std::move(defs.aggregates), std::move(defs.groups), 4);
+  shared_data_repository partials;
+  sirius_physical_grouped_aggregate_merge merge(&local);
+  // The planner's PARTITION for an aggregate: two keys, so it may group its input batches.
+  auto partition = duckdb::make_uniq<sirius_physical_partition>(
+    local.types, 4, partition_spec{local.get_output_grouping_indices(), {}, true});
+  auto port  = std::make_unique<sirius_physical_operator::port>();
+  port->type = MemoryBarrierType::PARTIAL;
+  port->repo = &partials;
+  partition->add_port("default", std::move(port));
+  partition->set_fixed_layout({partition_mode::hash, partition_placement::unpinned(2)});
+  auto* const router = partition.get();
+  merge.children.push_back(std::move(partition));
+
+  // Two batches of partials, each with every key once; its value is 10 * key0 + key1 + offset.
+  for (int32_t const offset : {0, 1000}) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(vector_to_cudf_column<Traits>({1, 1, 2, 2}, stream, mr));
+    cols.push_back(vector_to_cudf_column<Traits>({1, 2, 1, 2}, stream, mr));
+    cols.push_back(vector_to_cudf_column<Traits>(
+      {offset + 11, offset + 12, offset + 21, offset + 22}, stream, mr));
+    auto batch   = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
+                                         *space,
+                                         stream,
+                                         sirius::telemetry::batch_telemetry_info{});
+    auto partial = local.execute(pipelineable_operator_data({std::move(batch)}), stream);
+    partials.add_data_batch(
+      dynamic_cast<pipelineable_operator_data&>(*partial).get_data_batches()[0]);
+  }
+  auto group = router->get_next_task_input_data();
+  REQUIRE(group);
+  auto routed = router->execute(*group, stream);
+  REQUIRE(router->max_input_batches_per_output() == 2);
+
+  std::set<std::pair<int32_t, int32_t>> seen;
+  for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(*routed).get_data_batches()) {
+    auto result         = merge.execute(pipelineable_operator_data({batch}), stream);
+    auto const& outputs = dynamic_cast<pipelineable_operator_data&>(*result).get_data_batches();
+    REQUIRE(outputs.size() == 1);
+    auto ro           = outputs[0]->to_read_only();
+    auto view         = ro.get_data()->cast<gpu_table_representation>().get_table_view();
+    auto const key0   = copy_column_to_host<int32_t>(view.column(0));
+    auto const key1   = copy_column_to_host<int32_t>(view.column(1));
+    auto const lows   = copy_column_to_host<int32_t>(view.column(2));
+    auto const highs  = copy_column_to_host<int32_t>(view.column(3));
+    auto const counts = copy_column_to_host<int64_t>(view.column(4));
+    for (std::size_t row = 0; row < key0.size(); ++row) {
+      CHECK(seen.emplace(key0[row], key1[row]).second);
+      CHECK(lows[row] == 10 * key0[row] + key1[row]);
+      CHECK(highs[row] == 10 * key0[row] + key1[row] + 1000);
+      CHECK(counts[row] == 2);
+    }
+  }
+  CHECK(seen.size() == 4);
+}
+
+TEST_CASE("grouped merge sums HUGEINT partials that a grouped PARTITION left in one batch",
+          "[physical_grouped_aggregate_merge][partition_input_group][decimal_sum_overflow]")
+{
+  using Key    = gpu_type_traits<int32_t>;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto stream = default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  // SELECT k0, k1, SUM(h) ... GROUP BY k0, k1 over a HUGEINT column h.
+  auto const hugeint = duckdb::LogicalType::HUGEINT;
+  duckdb::vector<sirius::logical_type> output_types;
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> groups;
+  for (std::size_t key = 0; key < 2; ++key) {
+    output_types.push_back(sirius::from_duckdb(Key::logical_type()));
+    groups.push_back(sirius::ast::from_duckdb(
+      *duckdb::make_uniq<duckdb::BoundReferenceExpression>(Key::logical_type(), key)));
+  }
+  output_types.push_back(sirius::from_duckdb(hugeint));
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> sum_children;
+  sum_children.push_back(duckdb::make_uniq<duckdb::BoundReferenceExpression>(hugeint, 2));
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> aggregates;
+  aggregates.push_back(
+    sirius::ast::from_duckdb(*duckdb::make_uniq<duckdb::BoundAggregateExpression>(
+      duckdb::BoundAggregateFunction(sirius::test::MakeDummyAggregate("sum", {hugeint}, hugeint)),
+      std::move(sum_children),
+      nullptr,
+      nullptr,
+      duckdb::AggregateType::NON_DISTINCT)));
+  sirius_physical_grouped_aggregate local(
+    std::move(output_types), std::move(aggregates), std::move(groups), 4);
+  shared_data_repository partials;
+  sirius_physical_grouped_aggregate_merge merge(&local);
+  auto partition = duckdb::make_uniq<sirius_physical_partition>(
+    local.types, 4, partition_spec{local.get_output_grouping_indices(), {}, true});
+  auto port  = std::make_unique<sirius_physical_operator::port>();
+  port->type = MemoryBarrierType::PARTIAL;
+  port->repo = &partials;
+  partition->add_port("default", std::move(port));
+  partition->set_fixed_layout({partition_mode::hash, partition_placement::unpinned(2)});
+  auto* const router = partition.get();
+  merge.children.push_back(std::move(partition));
+
+  // Two batches of partials for one key, one row each: 2^126 and 2^64, or 2^126 and 2^126 - 1.
+  // Their sum fits HUGEINT, the second one exactly; twice the larger one does not.
+  constexpr auto big = __int128_t{1} << 126;
+  auto const small   = GENERATE(__int128_t{1} << 64, (__int128_t{1} << 126) - 1);
+  for (auto const value : {big, small}) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(vector_to_cudf_column<Key>({7}, stream, mr));
+    cols.push_back(vector_to_cudf_column<Key>({9}, stream, mr));
+    auto sum = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::DECIMAL128, 0}, 1, cudf::mask_state::UNALLOCATED, stream, mr);
+    REQUIRE(cudaMemcpy(sum->mutable_view().data<__int128_t>(),
+                       &value,
+                       sizeof(value),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    cols.push_back(std::move(sum));
+    partials.add_data_batch(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
+                                                    *space,
+                                                    stream,
+                                                    sirius::telemetry::batch_telemetry_info{}));
+  }
+  auto group = router->get_next_task_input_data();
+  REQUIRE(group);
+  REQUIRE(dynamic_cast<pipelineable_operator_data&>(*group).get_data_batches().size() == 2);
+  auto routed = router->execute(*group, stream);
+  REQUIRE(router->max_input_batches_per_output() == 2);
+
+  std::vector<__int128_t> sums;
+  for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(*routed).get_data_batches()) {
+    // No fallback to DuckDB: the merge must not refuse a sum that fits.
+    std::unique_ptr<operator_data> result;
+    REQUIRE_NOTHROW(result = merge.execute(pipelineable_operator_data({batch}), stream));
+    auto const& outputs = dynamic_cast<pipelineable_operator_data&>(*result).get_data_batches();
+    REQUIRE(outputs.size() == 1);
+    auto ro   = outputs[0]->to_read_only();
+    auto view = ro.get_data()->cast<gpu_table_representation>().get_table_view();
+    for (auto const sum : copy_column_to_host<__int128_t>(view.column(2))) {
+      sums.push_back(sum);
+    }
+  }
+  REQUIRE(sums.size() == 1);
+  CHECK(sums[0] == big + small);
 }

@@ -23,8 +23,8 @@
 #include <cudf/table/table.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -52,7 +52,7 @@ class iceberg_delete_filter {
   virtual std::unique_ptr<cudf::table> apply(std::unique_ptr<cudf::table> tbl,
                                              batch_layout layout,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr) = 0;
+                                             ::cuda::mr::device_resource_ref mr) = 0;
 };
 
 struct IcebergDeleteData;  // iceberg_metadata_reader.hpp
@@ -67,7 +67,7 @@ class positional_delete_filter : public iceberg_delete_filter {
   std::unique_ptr<cudf::table> apply(std::unique_ptr<cudf::table> tbl,
                                      batch_layout layout,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) override;
+                                     ::cuda::mr::device_resource_ref mr) override;
 
   /// Whether any run in @p layout names a file this filter holds deletes for. Lets the
   /// caller skip the mask build entirely for batches drawn only from undeleted files.
@@ -98,7 +98,7 @@ class equality_delete_filter : public iceberg_delete_filter {
   std::unique_ptr<cudf::table> apply(std::unique_ptr<cudf::table> tbl,
                                      batch_layout layout,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) override;
+                                     ::cuda::mr::device_resource_ref mr) override;
 
  private:
   std::shared_ptr<const IcebergDeleteData> _delete_data;

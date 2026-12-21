@@ -21,8 +21,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -114,7 +113,7 @@ class kway_key_comparator {
                                     std::span<const cudf::order> column_order,
                                     std::span<const cudf::null_order> null_precedence,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr);
+                                    ::cuda::mr::device_resource_ref mr);
 
   kway_key_comparator(kway_key_comparator&&) noexcept;
   kway_key_comparator& operator=(kway_key_comparator&&) noexcept;
@@ -314,7 +313,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
                                          cudf::device_span<const std::int32_t> src_input,
                                          cudf::device_span<const cudf::size_type> src_row,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr,
+                                         ::cuda::mr::device_resource_ref mr,
                                          gather_read_back read_back = {});
 
 /// Test-only: out[i] = less(ia[i], ra[i], ib[i], rb[i]) of the comparator's device view. All

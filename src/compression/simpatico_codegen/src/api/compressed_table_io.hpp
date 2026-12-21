@@ -53,6 +53,8 @@
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -73,9 +75,9 @@ std::string write_compressed_table(compressed_table const& table,
 /// compressed_table.
 compressed_table read_compressed_table(
   std::string const& path,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr);
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out             = nullptr);
 
 // ─── In-memory (pinned host) serialization ──────────────────────────────────
 //
@@ -132,10 +134,10 @@ using payload_fetch_fn = std::function<void(
 compressed_table read_compressed_table_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr,
-  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out             = nullptr,
+  std::optional<::cuda::mr::device_resource_ref> leaf_mr = std::nullopt);
 
 /// Give every Bitpack rep of @p table that owns its chunk_count and chunk_bits the per-chunk word
 /// offsets the encoder computed but the header does not store, so each later decode skips its
@@ -144,8 +146,8 @@ compressed_table read_compressed_table_from_memory(
 /// must add to the table's payload.
 std::vector<std::size_t> keep_bitpack_word_offsets(
   compressed_table& table,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Like @ref read_compressed_table_from_memory but reconstructs only the columns
 /// in @p selected_columns (indices into the full table's column order, in the
@@ -156,8 +158,8 @@ compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
   std::span<const std::size_t> selected_columns,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr);
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out             = nullptr);
 
 }  // namespace simpatico

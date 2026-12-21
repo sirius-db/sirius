@@ -62,16 +62,35 @@ impl ScanFilePaths {
     /// Ranges arrive either per node (`per_node_scan_ranges`) or, for pipeline
     /// fragments, per driver sequence (`node_to_per_driver_seq_scan_ranges`);
     /// both are collected.
-    pub(crate) fn from_fragment(
+    pub(crate) fn from_fragment<T>(
         params: &TExecPlanFragmentParams,
-        desc: &DescriptorTable,
+        desc: &DescriptorTable<T>,
+    ) -> Result<Self> {
+        // Preserve the Substrait translator's existing error contract for rejected ranges.
+        Self::from_fragment_checked(params, desc, |_, _| Ok(())).map_err(|err| match err {
+            TranslateError::MalformedScanRange { node_id, reason } => {
+                TranslateError::UnsupportedScanRange { node_id, reason }
+            }
+            other => other,
+        })
+    }
+
+    /// Apply target-specific assignment constraints before normalizing ranges.
+    pub(crate) fn from_fragment_checked<T>(
+        params: &TExecPlanFragmentParams,
+        desc: &DescriptorTable<T>,
+        check: impl Fn(i32, &[TScanRangeParams]) -> Result<()>,
     ) -> Result<Self> {
         let mut paths = Self::default();
+        let mut add = |node_id, ranges: &[TScanRangeParams]| {
+            check(node_id, ranges)?;
+            paths.add_ranges(node_id, ranges, desc)
+        };
         let Some(exec_params) = params.params.as_ref() else {
             return Ok(paths);
         };
         for (node_id, ranges) in &exec_params.per_node_scan_ranges {
-            paths.add_ranges(*node_id, ranges, desc)?;
+            add(*node_id, ranges)?;
         }
         if let Some(per_driver) = exec_params.node_to_per_driver_seq_scan_ranges.as_ref() {
             for (node_id, per_seq) in per_driver {
@@ -81,13 +100,13 @@ impl ScanFilePaths {
                 // in both would have its whole-file paths collected — and read —
                 // twice, silently duplicating rows.
                 if exec_params.per_node_scan_ranges.contains_key(node_id) {
-                    return Err(Self::unsupported(
-                        *node_id,
-                        "scan node appears in both per-node and per-driver scan-range maps",
-                    ));
+                    return Err(TranslateError::MalformedScanRange {
+                        node_id: *node_id,
+                        reason: "scan node appears in both per-node and per-driver scan-range maps",
+                    });
                 }
                 for ranges in per_seq.values() {
-                    paths.add_ranges(*node_id, ranges, desc)?;
+                    add(*node_id, ranges)?;
                 }
             }
         }
@@ -105,11 +124,11 @@ impl ScanFilePaths {
     }
 
     /// Validates and appends parquet paths and byte ranges in `ranges` to `node_id`.
-    fn add_ranges(
+    fn add_ranges<T>(
         &mut self,
         node_id: i32,
         ranges: &[TScanRangeParams],
-        desc: &DescriptorTable,
+        desc: &DescriptorTable<T>,
     ) -> Result<()> {
         for range in ranges {
             // Incremental delivery: more ranges follow through deliver_scan_ranges, which this
@@ -188,15 +207,21 @@ impl ScanFilePaths {
                     .iter()
                     .any(|range| range.file_size != Some(file_size))
                 {
-                    return Err(Self::unsupported(
+                    return Err(TranslateError::MalformedScanRange {
                         node_id,
-                        "scan ranges disagree on the parquet file size",
-                    ));
+                        reason: "scan ranges disagree on the parquet file size",
+                    });
                 }
                 // Its own branch, not folded into the disagreement above: an empty file is a
                 // coherent thing the frontend can describe, and reporting it as a disagreement
                 // sends the reader looking for a second, differing range.
-                if file_size <= 0 {
+                if file_size < 0 {
+                    return Err(TranslateError::MalformedScanRange {
+                        node_id,
+                        reason: "parquet scan range reports an empty or negative file size",
+                    });
+                }
+                if file_size == 0 {
                     return Err(Self::unsupported(
                         node_id,
                         "parquet scan range reports an empty or negative file size",
@@ -207,27 +232,27 @@ impl ScanFilePaths {
                 let mut intervals = Vec::with_capacity(ranges.len());
                 for range in ranges {
                     if range.start < 0 {
-                        return Err(Self::unsupported(
+                        return Err(TranslateError::MalformedScanRange {
                             node_id,
-                            "scan range has a negative start offset",
-                        ));
+                            reason: "scan range has a negative start offset",
+                        });
                     }
                     let start = range.start as u64;
                     let end = match range.size {
                         -1 => file_size, // "to end of file"
                         size if size >= 0 => start.saturating_add(size as u64),
                         _ => {
-                            return Err(Self::unsupported(
+                            return Err(TranslateError::MalformedScanRange {
                                 node_id,
-                                "scan range has a negative size",
-                            ));
+                                reason: "scan range has a negative size",
+                            });
                         }
                     };
-                    if end > file_size {
-                        return Err(Self::unsupported(
+                    if start > file_size || end > file_size {
+                        return Err(TranslateError::MalformedScanRange {
                             node_id,
-                            "byte range extends past the end of the parquet file",
-                        ));
+                            reason: "byte range extends past the end of the parquet file",
+                        });
                     }
                     // Empty ranges (size 0, or -1 starting at EOF) own nothing.
                     if start >= end {
@@ -283,10 +308,10 @@ impl ScanFilePaths {
     }
 
     /// Rejects scan-range params outside the supported `FILES()`-query slice.
-    fn check_params(
+    fn check_params<T>(
         node_id: i32,
         params: &TBrokerScanRangeParams,
-        desc: &DescriptorTable,
+        desc: &DescriptorTable<T>,
     ) -> Result<()> {
         // Only FILES() *query* scans are plain reads; LOAD and FILES_INSERT carry
         // load semantics (strict mode, transforms) this translation does not model.

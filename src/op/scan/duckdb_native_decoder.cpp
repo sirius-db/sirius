@@ -36,6 +36,7 @@
 #include <rmm/detail/error.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/cudf/datasource.hpp>
@@ -922,7 +923,7 @@ std::unique_ptr<cudf::column> build_rowid_column(
   std::vector<duckdb_row_group_metadata> const& row_groups,
   cudf::size_type total_rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> per_rg;
   per_rg.reserve(row_groups.size());

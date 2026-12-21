@@ -9,6 +9,8 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -110,7 +112,7 @@ std::unique_ptr<cudf::table> import_arrow_device_columns(ArrowArray const& root,
                                                          arrow_source_profile const& profile,
                                                          arrow_device_validation_status& observed,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   auto rows = static_cast<cudf::size_type>(root.length);
   rmm::device_buffer status_buffer(sizeof(validation_status), stream, mr);

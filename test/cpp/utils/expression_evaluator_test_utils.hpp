@@ -34,8 +34,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
@@ -96,7 +95,7 @@ inline memory_space* get_default_gpu_space()
   return const_cast<memory_space*>(manager->get_memory_space(Tier::GPU, 0));
 }
 
-inline rmm::device_async_resource_ref get_resource_ref(memory_space& space)
+inline ::cuda::mr::device_resource_ref get_resource_ref(memory_space& space)
 {
   return space.get_default_allocator();
 }

@@ -28,7 +28,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <atomic>
@@ -282,7 +282,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! A device INT32 column holding @p indices.
   static std::unique_ptr<cudf::column> index_column(std::vector<int32_t> const& indices,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
   //! The row boundary @p i of @p parts is picked from, among @p rows rows that start at
   //! @p first: first + i * rows / parts.
@@ -301,7 +301,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     cudf::size_type rows,
                                                     std::size_t parts,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
   //! The rows of a sorted table equal to one key: [first, past).
   struct equal_key_run {
@@ -316,7 +316,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::vector<cudf::order> const& column_order,
     std::vector<cudf::null_order> const& null_precedence,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    ::cuda::mr::device_resource_ref mr);
 
   //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
   //! @p parts: how far through the rows equal to it the picked row sits, 0 for the first of them.
@@ -330,7 +330,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::vector<cudf::order> const& column_order,
     std::vector<cudf::null_order> const& null_precedence,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    ::cuda::mr::device_resource_ref mr);
 
  private:
   //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted

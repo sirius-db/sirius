@@ -21,6 +21,10 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
 
+#include <rmm/detail/error.hpp>
+
+#include <cuda/memory_resource>
+
 #include <cstdint>
 #include <cstdlib>
 
@@ -39,7 +43,7 @@ std::unique_ptr<cudf::column> create_numeric_column_with_random_data(
   const cudf::data_type& dtype,
   const std::optional<std::pair<int, int>>& range,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto& gen = global_rng();
   auto col  = cudf::make_numeric_column(dtype, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
@@ -62,7 +66,7 @@ std::unique_ptr<cudf::table> create_cudf_table_with_random_data(
   const std::vector<cudf::data_type>& column_types,
   const std::vector<std::optional<std::pair<int, int>>>& ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   bool use_int64_string_offsets)
 {
   auto& gen = global_rng();

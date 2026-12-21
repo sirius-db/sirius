@@ -16,12 +16,16 @@
 
 #pragma once
 
+#include <duckdb/common/file_system.hpp>
 #include <duckdb/common/open_file_info.hpp>
 #include <duckdb/common/types.hpp>
+#include <duckdb/parallel/task_executor.hpp>
 
+#include <exception>
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -32,12 +36,19 @@ class CachingFileHandle;
 
 namespace sirius::op::scan {
 
+/// Recognize descriptor exhaustion in native system errors and direct DuckDB I/O errors.
+/// An error parsing the exception metadata propagates and must never trigger a retry.
+[[nodiscard]] bool is_descriptor_exhausted_error(std::exception_ptr const& error);
+
 struct parquet_delete_column {
   std::string name;
   duckdb::LogicalType type;
 };
 
 struct parquet_delete_read_options {
+  // One slot per file, shared only by successive attempts. The first successful
+  // Stats() supplies the identity checked on every subsequent open.
+  std::optional<duckdb::FileMetadata>* retry_identity = nullptr;
   std::optional<uint64_t> expected_size;
   // Only a bound footer size triggers an explicit trailer read. The opened handle's
   // identity is always rechecked after ParquetReader construction.
@@ -60,11 +71,13 @@ struct parquet_delete_read_options {
 using parquet_delete_bind =
   std::function<std::vector<uint64_t>(std::vector<parquet_delete_column> const&, uint64_t)>;
 
-using parquet_delete_consumer = std::function<void(duckdb::DataChunk&)>;
+// @p row_group is the index, in the file, of the row group the batch was decoded from.
+using parquet_delete_consumer = std::function<void(duckdb::DataChunk&, uint64_t row_group)>;
 
 // The factory runs on the caller's thread once per worker. Each consumer receives
 // batches from its worker only. Consumers may overlap. A callback admitted
-// before a peer publishes failure may finish. Batches across workers are unordered.
+// before a peer publishes failure may finish. One worker decodes a whole row group, so
+// its batches arrive in file order; row groups are unordered, across and within workers.
 // Stop and identity callbacks must be safe to invoke concurrently. All workers
 // use the caller's ClientContext and finish before this call returns or throws.
 // The caller owns the active query/transaction needed for filesystem secret lookup.
@@ -77,5 +90,23 @@ void read_parquet_delete_batches(duckdb::ClientContext& context,
                                  parquet_delete_read_options const& options,
                                  parquet_delete_bind const& bind,
                                  std::function<parquet_delete_consumer()> const& make_consumer);
+
+/// A TaskExecutor task that runs one callable. A cancelled task drops it without running it.
+class delete_scan_task : public duckdb::BaseExecutorTask {
+ public:
+  delete_scan_task(duckdb::TaskExecutor& executor, std::function<void()> run)
+    : BaseExecutorTask(executor), run(std::move(run))
+  {
+  }
+  void ExecuteTask() override
+  {
+    auto execute = std::move(run);
+    execute();
+  }
+  void Cancel() override { run = nullptr; }
+
+ private:
+  std::function<void()> run;
+};
 
 }  // namespace sirius::op::scan

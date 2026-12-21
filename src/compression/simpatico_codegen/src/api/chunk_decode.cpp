@@ -12,6 +12,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -63,7 +64,7 @@ class staged_ranges {
                          std::uint64_t begin,
                          std::uint64_t size,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
   {
     if (auto const* staged = find(begin, size)) { return staged; }
     auto const end = begin + size;
@@ -148,7 +149,7 @@ class staged_leaf_access final : public leaf_access {
   staged_leaf_access(std::shared_ptr<const hpln_description> description,
                      std::size_t column,
                      std::shared_ptr<payload_source> payload,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
     : _description{std::move(description)}, _column{column}, _payload{std::move(payload)}, _mr{mr}
   {
     auto const& col = this->column();
@@ -255,7 +256,7 @@ class staged_leaf_access final : public leaf_access {
     return _transient.stage(*_payload, begin, size, stream, _mr);
   }
 
-  [[nodiscard]] rmm::device_async_resource_ref mr() const noexcept override { return _mr; }
+  [[nodiscard]] ::cuda::mr::device_resource_ref mr() const noexcept override { return _mr; }
 
   /// Frees everything staged except the kept dictionary keys. Pointers into the freed bytes are
   /// dead; work already enqueued on the stream they were staged on is unaffected, as with any
@@ -287,7 +288,7 @@ class staged_leaf_access final : public leaf_access {
   std::shared_ptr<const hpln_description> _description;
   std::size_t _column;
   std::shared_ptr<payload_source> _payload;
-  rmm::device_async_resource_ref _mr;
+  ::cuda::mr::device_resource_ref _mr;
   std::vector<bool> _kept_leaf;  ///< per leaf: its buffers are staged for the access's lifetime
   staged_ranges _kept;
   staged_ranges _transient;
@@ -341,7 +342,7 @@ std::unique_ptr<leaf_access> make_staged_leaf_access(
   std::shared_ptr<const hpln_description> description,
   std::size_t column,
   std::shared_ptr<payload_source> payload,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   check_cursor_arguments(description, column, payload);
   return std::make_unique<staged_leaf_access>(
@@ -449,7 +450,7 @@ struct compressed_column_cursor::impl {
   impl(std::shared_ptr<const hpln_description> description,
        std::size_t column,
        std::shared_ptr<payload_source> payload,
-       rmm::device_async_resource_ref mr)
+       ::cuda::mr::device_resource_ref mr)
     : access{std::move(description), column, std::move(payload), mr}
   {
   }
@@ -464,7 +465,7 @@ compressed_column_cursor::compressed_column_cursor(
   std::size_t column,
   std::shared_ptr<payload_source> payload,
   ::cuda::stream_ref /*stream*/,  // nothing is staged eagerly
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   chunk::check_cursor_arguments(description, column, payload);
   _impl = std::make_unique<impl>(std::move(description), column, std::move(payload), mr);

@@ -17,6 +17,7 @@
 #include "transparent/physical_sirius_execution.hpp"
 
 #include "log/logging.hpp"
+#include "op/scan/lake/lake_scan_catalog.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
@@ -292,6 +293,15 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     // this thread; finished (mandatory cleanup and release) below, before the
     // first Fetch exposes the result, so an abandoned result holds nothing.
     std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
+    // Only the window knows which error won. Preserve it before formatting or cleanup can throw.
+    auto capture_window_failure = [&] {
+      if (!window) return;
+      failure_trace.cause = window->failure().cause;
+      if (failure_trace.cause == late_failure_cause::certificate) {
+        op::scan::lake::note_statement_cause(context.client,
+                                             op::scan::lake::reason::lake_certificate_mismatch);
+      }
+    };
     try {
       if (state.sirius_context) {
         state.sirius_context->observe_native_checkpoint_for_testing(context.client,
@@ -467,6 +477,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         context.client, "transparent_execution", std::move(gpu_prepared), window->query_id());
 
       if (result->HasError()) {
+        capture_window_failure();
         gpu_error  = result->GetErrorObject();
         auto error = std::make_exception_ptr(std::runtime_error(gpu_error.RawMessage()));
         state.sirius_context->get_query_lifecycle_registry().record_error(window->query_id(),
@@ -483,6 +494,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       // Pre-existing unavailability (this query never touched the runtime):
       // a local query may fall back to CPU, but the S3 branch below must not
       // rewrite the stable error.
+      capture_window_failure();
       gpu_error                 = duckdb::ErrorData(e);
       gpu_failed                = true;
       runtime_unavailable_error = true;
@@ -492,6 +504,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       else
         state.sirius_context->get_query_lifecycle_registry().report_failure(
           std::current_exception());
+      capture_window_failure();
       gpu_error  = duckdb::ErrorData(e);
       gpu_failed = true;
     }
@@ -508,9 +521,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     if (window) {
       injections             = window->injections();
       non_rollbackable_state = window->non_rollbackable_state();
-      if (gpu_failed) {
-        failure_trace.cause = window->failure().cause;
-        if (state.sirius_context) state.sirius_context->record_late_failure(*failure_trace.cause);
+      if (failure_trace.cause && state.sirius_context) {
+        state.sirius_context->record_late_failure(*failure_trace.cause);
       }
       failure = std::move(*window).finish().failure().value_or(failure);
       window.reset();

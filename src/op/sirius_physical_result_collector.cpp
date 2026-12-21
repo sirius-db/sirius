@@ -78,18 +78,8 @@ sirius_physical_result_collector::get_children() const
 void sirius_physical_result_collector::build_pipelines(
   pipeline::sirius_pipeline& current, pipeline::sirius_meta_pipeline& meta_pipeline)
 {
-  // operator is a sink, build a pipeline
   D_ASSERT(children.empty());
-
-  // RESULT_COLLECTOR is both the root of `current` (appended here, operators[0]
-  // post-reverse) and the sink of its own child_meta (pre-populated by
-  // create_child_meta_pipeline).
-  auto& state = meta_pipeline.get_state();
-  state.add_pipeline_operator(current, *this);
-
-  // we create a new pipeline starting from the child
-  auto& child_meta_pipeline = meta_pipeline.create_child_meta_pipeline(current, *this);
-  child_meta_pipeline.build(plan);
+  meta_pipeline.build_terminal(current, *this, plan);
 }
 
 sirius_physical_materialized_collector::sirius_physical_materialized_collector(

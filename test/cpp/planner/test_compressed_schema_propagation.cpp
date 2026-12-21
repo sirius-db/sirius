@@ -244,9 +244,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_grouped_a
     std::move(groups),
     std::move(grouping_sets),
     duckdb::vector<duckdb::unsafe_vector<duckdb::ProjectionIndex>>{},
-    /*estimated_cardinality=*/1,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES,
-    duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+    /*estimated_cardinality=*/1);
   aggregate->children.push_back(std::move(child));
   return aggregate;
 }
