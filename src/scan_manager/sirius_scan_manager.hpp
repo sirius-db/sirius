@@ -917,9 +917,19 @@ class sirius_scan_manager {
   [[nodiscard]] std::vector<std::shared_ptr<const pinned_entry>>
   find_pinned_entries_for_parquet_files(std::span<std::string const> resolved_file_paths) const;
 
+  /// Every pinned Parquet entry whose files are all among @p resolved_file_paths: the pins that
+  /// can serve a scan of any subset of them, such as a distributed worker's shard. OWNING.
+  [[nodiscard]] std::vector<std::shared_ptr<const pinned_entry>>
+  find_pinned_entries_within_parquet_files(std::span<std::string const> resolved_file_paths) const;
+
   /// @p planned, when set, is the S3 configuration to open with instead of the path's current one.
   parquet_bind_result describe_parquet(std::string const& uri,
                                        s3_config_snapshot const* planned = nullptr);
+
+  /// The parsed footer of the Parquet file @p uri, parked in the metadata store like
+  /// describe_parquet's, so the scan of the file reuses it. @p planned as in describe_parquet.
+  [[nodiscard]] std::shared_ptr<cudf::io::parquet::FileMetaData const> parquet_footer(
+    std::string const& uri, s3_config_snapshot const* planned = nullptr);
 
   /// \brief Pin @p file_paths' column-chunk bytes into the prefetching cache.
   ///
