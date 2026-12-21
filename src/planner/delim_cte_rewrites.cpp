@@ -39,6 +39,7 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -229,6 +230,24 @@ void commit(exists_edit& edit) noexcept
   edit.join_back->join_type = JoinType::INNER;
 }
 
+/**
+ * @brief Decide whether the `EXISTS` filter inside delim CTE @p cte is answered by its twin
+ *        grouped aggregate subquery over the same rows.
+ *
+ * Verifies that @p cte matches a restrictable delim CTE whose outer side is filtered solely by a
+ * `MARK` join, whose join-back is a `LEFT` or `INNER` join onto an aggregate grouped by the same
+ * correlation keys, and whose `EXISTS` and aggregate subtrees flatten to the same scans, key
+ * columns, covered optional filters (@c flat::optional_filters_covered), equal predicate sets
+ * (@c flat::match_predicates), and preserved relative evaluation order around throwing predicates
+ * (@c flat::same_throwing_predicate_order). Also checks that NULL keys are handled identically and
+ * that the unfiltered outer side remains small relative to the subquery's largest scan.
+ *
+ * @param context DuckDB client context used to compare scan sources and row estimates.
+ * @param root    Root of the logical plan, searched to verify CTE reference counts.
+ * @param cte     Materialized delim CTE candidate to inspect.
+ * @return A fully prepared @c exists_edit for @c commit, or @c std::nullopt when the rewrite does
+ *         not apply.
+ */
 std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
                                              LogicalOperator& root,
                                              duckdb::LogicalMaterializedCTE& cte)
@@ -443,16 +462,10 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     if (tested && key_of(*tested)) { continue; }
     sub_predicates.push_back(std::move(mapped));
   }
-  if (sub_predicates.size() != exists_predicates.size()) { return std::nullopt; }
-  std::vector<bool> matched(sub_predicates.size(), false);
-  for (auto const* predicate : exists_predicates) {
-    bool found = false;
-    for (std::size_t i = 0; i < sub_predicates.size() && !found; ++i) {
-      if (!matched[i] && flat::same_predicate(*predicate, *sub_predicates[i])) {
-        matched[i] = found = true;
-      }
-    }
-    if (!found) { return std::nullopt; }
+  auto const matched = flat::match_predicates(exists_predicates, sub_predicates);
+  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); }) ||
+      !flat::same_throwing_predicate_order(exists_predicates, sub_predicates, *matched)) {
+    return std::nullopt;
   }
   // The subquery matches keys with `=`, which no NULL satisfies. A null-safe EXISTS agrees only
   // when its own side has no NULL key to match a NULL outer key with.

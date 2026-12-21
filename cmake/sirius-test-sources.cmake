@@ -391,6 +391,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_delim_cte_rewrites.cpp
     test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
+    test/cpp/planner/test_flat_tree.cpp
     test/cpp/planner/test_generator_plan.cpp
     test/cpp/planner/test_scalar_subquery_scan_sharing.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp

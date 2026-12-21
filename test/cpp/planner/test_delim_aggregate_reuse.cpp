@@ -398,11 +398,12 @@ TEST_CASE_METHOD(
   CHECK(rewrites(q17_shape("AND " + by_divisor("2.0"),
                            "0.2 * avg(l_quantity)",
                            "l_partkey = p_partkey AND " + by_divisor("2.0"))) == 1);
-  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
-  // infinities of opposite sign; positive 0.0 outside a direct comparison is declined too.
+  // Control: identical 0.0 on both sides pairs under lockstep bit-exact comparison.
   CHECK(rewrites(q17_shape("AND " + by_divisor("0.0"),
                            "0.2 * avg(l_quantity)",
-                           "l_partkey = p_partkey AND " + by_divisor("0.0"))) == 0);
+                           "l_partkey = p_partkey AND " + by_divisor("0.0"))) == 1);
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
+  // infinities of opposite sign.
   CHECK(rewrites(q17_shape("AND " + by_divisor("0.0"),
                            "0.2 * avg(l_quantity)",
                            "l_partkey = p_partkey AND " + by_divisor("-0.0"))) == 0);
@@ -435,7 +436,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
     {"positive zero arithmetic",
      "l_discount / '0.0'::DOUBLE > 0",
      "l_discount / '0.0'::DOUBLE > 0",
-     0},
+     1},
     {"negative zero FLOAT direct comparison",
      "l_discount::FLOAT > '0.0'::FLOAT",
      "l_discount::FLOAT > '-0.0'::FLOAT",
@@ -453,17 +454,17 @@ TEST_CASE_METHOD(delim_reuse_fixture,
      "l_discount::FLOAT + 'NaN'::FLOAT > l_suppkey",
      "l_discount::FLOAT + 'NaN'::FLOAT > l_suppkey",
      0},
-    // Nested constants holding floats or intervals, and non-NULL VARIANT constants.
+    // Nested constants compare lockstep element by element; non-NULL VARIANT fails closed.
     {"nested float constant",
      "list_extract([1.0, 2.0]::DOUBLE[], (l_suppkey % 2 + 1)::BIGINT) > l_discount",
      "list_extract([1.0, 2.0]::DOUBLE[], (l_suppkey % 2 + 1)::BIGINT) > l_discount",
-     0},
+     1},
     {"nested interval constant",
      "DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH, INTERVAL 2 MONTH], "
      "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
      "DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH, INTERVAL 2 MONTH], "
      "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
-     0},
+     1},
     {"nested interval 1 month vs 30 days",
      "DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH, INTERVAL 2 MONTH], "
      "(l_suppkey % 2 + 1)::BIGINT) > DATE '2008-06-16'",
@@ -502,7 +503,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
     {"lambda body positive zero arithmetic",
      "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
      "list_transform([l_discount], lambda x: x / '0.0'::DOUBLE)[1] > 0",
-     0},
+     1},
     {"lambda body positive zero direct comparison control",
      "len(list_filter([l_discount], lambda x: x > '0.0'::DOUBLE)) > 0",
      "len(list_filter([l_discount], lambda x: x > '0.0'::DOUBLE)) > 0",
@@ -511,8 +512,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
      "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
      "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
      1},
-    // NULL constants of scalar float, interval and VARIANT types are not declined; nested
-    // floating-point NULLs outside direct comparisons stay declined.
+    // NULL constants of scalar, nested, and VARIANT types pair when their exact types match.
     {"NULL DOUBLE constant",
      "CASE WHEN l_suppkey > 10 THEN l_discount ELSE CAST(NULL AS DOUBLE) END > 0",
      "CASE WHEN l_suppkey > 10 THEN l_discount ELSE CAST(NULL AS DOUBLE) END > 0",
@@ -526,7 +526,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
     {"NULL nested DOUBLE[] constant",
      "len(CASE WHEN l_suppkey > 10 THEN [l_discount] ELSE CAST(NULL AS DOUBLE[]) END) > 0",
      "len(CASE WHEN l_suppkey > 10 THEN [l_discount] ELSE CAST(NULL AS DOUBLE[]) END) > 0",
-     0},
+     1},
     {"NULL VARIANT constant",
      "variant_typeof(CASE WHEN l_suppkey > 10 THEN l_discount::VARIANT "
      "ELSE CAST(NULL AS VARIANT) END) = 'DOUBLE'",
@@ -542,6 +542,100 @@ TEST_CASE_METHOD(delim_reuse_fixture,
 }
 
 TEST_CASE_METHOD(delim_reuse_fixture,
+                 "delim reuse declines throwing conditions whose operands are swapped",
+                 "[delim_reuse][plan]")
+{
+  struct order_case {
+    char const* label;
+    char const* outer_cond;
+    char const* sub_cond;
+    std::size_t expected;
+  };
+  auto const tc = GENERATE(values<order_case>({
+    {"same-order throwing OR reuses",
+     "(l_suppkey = 1 OR CAST(l_quantity AS TINYINT) > l_partkey)",
+     "(l_suppkey = 1 OR CAST(l_quantity AS TINYINT) > l_partkey)",
+     1},
+    {"swapped throwing OR declines",
+     "(l_suppkey = 1 OR CAST(l_quantity AS TINYINT) > l_partkey)",
+     "(CAST(l_quantity AS TINYINT) > l_partkey OR l_suppkey = 1)",
+     0},
+    {"same-order throwing nested AND reuses",
+     "(l_suppkey = 2 OR (l_suppkey = 1 AND CAST(l_quantity AS TINYINT) > l_partkey))",
+     "(l_suppkey = 2 OR (l_suppkey = 1 AND CAST(l_quantity AS TINYINT) > l_partkey))",
+     1},
+    {"swapped throwing nested AND declines",
+     "(l_suppkey = 2 OR (l_suppkey = 1 AND CAST(l_quantity AS TINYINT) > l_partkey))",
+     "(l_suppkey = 2 OR (CAST(l_quantity AS TINYINT) > l_partkey AND l_suppkey = 1))",
+     0},
+    {"swapped non-throwing OR still reuses",
+     "(l_suppkey = 1 OR l_suppkey > 35)",
+     "(l_suppkey > 35 OR l_suppkey = 1)",
+     1},
+  }));
+  CAPTURE(tc.label, tc.outer_cond, tc.sub_cond);
+  auto const query = q17_shape(std::string{"AND "} + tc.outer_cond,
+                               "0.2 * avg(l_quantity)",
+                               std::string{"l_partkey = p_partkey AND "} + tc.sub_cond);
+  check_rewrites(query, tc.expected);
+}
+
+TEST_CASE_METHOD(delim_reuse_fixture,
+                 "delim reuse declines separate filter predicates reordered around a throwing cast",
+                 "[delim_reuse][plan]")
+{
+  auto const find_subquery_lineitem_filter = [](LogicalOperator& plan) -> LogicalOperator* {
+    auto* const cte = find_materialized_cte(plan);
+    REQUIRE(cte != nullptr);
+    LogicalOperator* found = nullptr;
+    auto const walk        = [&](auto const& self, LogicalOperator& op) -> void {
+      if (op.type == LogicalOperatorType::LOGICAL_FILTER && op.children.size() == 1 &&
+          op.children[0]->type == LogicalOperatorType::LOGICAL_GET) {
+        auto const& get = op.children[0]->Cast<LogicalGet>();
+        if (auto const table = get.GetTable(); table && table->name == "lineitem") {
+          found = &op;
+          return;
+        }
+      }
+      for (auto& child : op.children) {
+        self(self, *child);
+      }
+    };
+    // Search only the CTE consumer side (where the subquery lives), leaving the outer side intact.
+    walk(walk, *cte->children[1]);
+    return found;
+  };
+
+  std::string const throwing_cond = "l_suppkey % 2 = 0 AND CAST(l_partkey AS TINYINT) > l_suppkey";
+  auto const throwing_query       = q17_shape(
+    "AND " + throwing_cond, "0.2 * avg(l_quantity)", "l_partkey = p_partkey AND " + throwing_cond);
+  // Same filter order reuses; swapping the subquery's filter expressions around the throwing cast
+  // declines.
+  check_rewrites(throwing_query, 1);
+  check_rewrites(throwing_query, 0, [&](LogicalOperator& plan) {
+    auto* const sub_filter = find_subquery_lineitem_filter(plan);
+    REQUIRE(sub_filter != nullptr);
+    REQUIRE(sub_filter->expressions.size() == 2);
+    std::swap(sub_filter->expressions[0], sub_filter->expressions[1]);
+  });
+
+  // Control: swapping truly non-throwing separate filter expressions still reuses.
+  std::string const safe_cond =
+    "(CASE WHEN l_suppkey > 5 THEN true ELSE l_partkey > 10 END) AND "
+    "(CASE WHEN l_suppkey > 3 THEN true ELSE l_partkey > 20 END)";
+  auto const safe_query = q17_shape(
+    "AND " + safe_cond, "0.2 * avg(l_quantity)", "l_partkey = p_partkey AND " + safe_cond);
+  check_rewrites(safe_query, 1, [&](LogicalOperator& plan) {
+    auto* const sub_filter = find_subquery_lineitem_filter(plan);
+    REQUIRE(sub_filter != nullptr);
+    REQUIRE(sub_filter->expressions.size() == 2);
+    REQUIRE_FALSE(sub_filter->expressions[0]->CanThrow());
+    REQUIRE_FALSE(sub_filter->expressions[1]->CanThrow());
+    std::swap(sub_filter->expressions[0], sub_filter->expressions[1]);
+  });
+}
+
+TEST_CASE_METHOD(delim_reuse_fixture,
                  "delim reuse declines lambdas whose captures hold an ambiguous constant",
                  "[delim_reuse][plan]")
 {
@@ -554,7 +648,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
   auto const [label, outer_val, sub_val, expected] =
     GENERATE(table<char const*, double, double, std::size_t>({
       {"non-zero control", 1.0, 1.0, 1},
-      {"positive zero on both", 0.0, 0.0, 0},
+      {"positive zero on both", 0.0, 0.0, 1},
       {"negative zero on subquery", 0.0, -0.0, 0},
       {"negative zero on outer", -0.0, 0.0, 0},
       {"NaN on both",
@@ -637,7 +731,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
     auto const [label, outer_val, sub_val, expected] =
       GENERATE(table<char const*, double, double, std::size_t>({
         {"non-zero control", 0.02, 0.02, 1},
-        {"positive zero on both", 0.0, 0.0, 0},
+        {"positive zero on both", 0.0, 0.0, 1},
         {"negative zero on subquery", 0.0, -0.0, 0},
         {"negative zero on outer", -0.0, 0.0, 0},
         {"NaN on both",
