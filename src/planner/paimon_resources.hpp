@@ -18,6 +18,32 @@ namespace sirius::planner {
 struct paimon_resources {
   uint64_t host, hard, stop, trigger, limit_share;
   size_t execution_slots, window;
+
+  // Whole compressed inputs also occupy device space. Estimate one parallel
+  // position at the query's soft share. This is NOT a per-group refusal line.
+  uint64_t input_target() const
+  {
+    auto soft = std::min({stop, trigger, limit_share});
+    return std::max<uint64_t>(1, soft / execution_slots);
+  }
+
+  struct file_budget {
+    size_t live_groups;
+    uint64_t handles;
+  };
+
+  // Partition the FD snapshot across queries and scans. The ledger limits
+  // live leases including work that has finished but has not retired yet.
+  file_budget source_handles(uint64_t free, size_t queries, size_t scans) const
+  {
+    if (!queries || !scans) throw std::invalid_argument("Invalid Paimon file handle consumers");
+    auto per_scan = free / queries / scans;
+    // Local opens may hold both buffered and direct descriptors. Reduce live
+    // work before declining a scan. The reader gets raw FDs, not file count.
+    auto live = std::min<uint64_t>(memory::saturating_add(execution_slots, window), per_scan / 2);
+    if (!live) throw std::invalid_argument("Insufficient Paimon file handle headroom");
+    return {live, per_scan / live};
+  }
 };
 
 inline paimon_resources resolve_paimon_resources(
@@ -69,11 +95,18 @@ inline paimon_resources resolve_paimon_resources(
 // One initial preparation per scan. The other K-1 waiting positions and
 // the P running positions are shared across the statement.
 struct paimon_host_request {
-  size_t floors{}, largest{};
+  size_t floors{}, largest{}, pools{};
   void add_scan(size_t pool, size_t group)
   {
+    pools   = memory::saturating_add(pools, pool);
     floors  = memory::saturating_add(floors, memory::saturating_add(pool, group));
     largest = std::max(largest, group);
+  }
+  uint64_t group_limit(uint64_t requested) const
+  {
+    if (requested <= pools)
+      throw std::invalid_argument("Paimon HOST share cannot fund scan pools and input");
+    return requested - pools;
   }
   uint64_t bytes(paimon_resources const& resources) const
   {

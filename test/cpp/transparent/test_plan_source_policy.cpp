@@ -23,6 +23,7 @@
 #include "planner/connector_registry.hpp"
 #include "planner/paimon_resources.hpp"
 #include "scan_manager/preparation_ledger.hpp"
+#include "scan_manager/preparation_test_support.hpp"
 #include "sirius_context.hpp"
 #include "sirius_extension.hpp"  // IWYU pragma: keep
 #include "sirius_sql_rewrite.hpp"
@@ -1443,6 +1444,85 @@ TEST_CASE("Paimon shares effective space limits once and keeps physical group ca
   CHECK_THROWS_AS(resolve(1, 3), std::invalid_argument);
   spaces = {host};
   CHECK_THROWS_AS(resolve(1, 3), std::invalid_argument);
+}
+
+TEST_CASE("Paimon dynamic admission shares the statement across Append and DV scans",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  constexpr uint64_t mib = 1ULL << 20;
+  constexpr auto pool    = 16 * mib;
+  // Q10 shape: P=4, K=2. The mock provider must round the final
+  // statement request, never a per-scan or per-position amount.
+  paimon_resources r{8192 * mib, 3200 * mib, 1920 * mib, 2560 * mib, 3200 * mib, 4, 2};
+  paimon_host_request host;
+  for (size_t scans = 1; scans <= 3; ++scans) {
+    host.add_scan(pool, r.input_target());
+    auto const request = host.bytes(r);
+    CHECK(request == (scans * 16 + (scans + 5) * 480) * mib);
+    CHECK(host.group_limit(request) == (scans + 5) * 480 * mib);
+    CHECK(host.group_limit(request) > r.input_target());
+    CHECK(r.source_handles(1200, 2, scans).handles == 600 / scans / 6);
+  }
+  // Small HOST share: positions may shrink, but never duplicate the grant.
+  r.host = 96 * mib;
+  CHECK(host.bytes(r) == r.host);
+  CHECK(host.group_limit(host.bytes(r)) == 48 * mib);
+  r.host = 3 * pool;
+  CHECK_THROWS_AS(host.group_limit(host.bytes(r)), std::invalid_argument);
+  r.host++;
+  CHECK(host.group_limit(host.bytes(r)) == 1);
+  // Mixed Join: keep a separate immutable merge bound and fund the largest shared position.
+  paimon_host_request join;
+  r.host        = 2048 * mib;
+  r.limit_share = 128 * mib;
+  join.add_scan(pool, r.input_target());
+  join.add_scan(pool, 80 * mib);
+  CHECK(join.bytes(r) == (32 + 32 + 80 + 5 * 80) * mib);
+  CHECK(join.group_limit(join.bytes(r)) == (32 + 6 * 80) * mib);
+  r.execution_slots = 16;
+  r.window          = 8;
+  auto tight        = r.source_handles(32, 1, 1);
+  CHECK(tight.live_groups == 16);
+  CHECK(tight.handles == 2);
+  auto pairs = r.source_handles(96, 1, 1);
+  CHECK(pairs.live_groups == 24);
+  CHECK(pairs.handles == 4);
+  CHECK(r.source_handles(8, 2, 2).live_groups == 1);
+  CHECK_THROWS_AS(r.source_handles(7, 2, 2), std::invalid_argument);
+  CHECK_THROWS_AS(r.source_handles(1, 1, 1), std::invalid_argument);
+  r.window = SIZE_MAX;
+  CHECK(r.source_handles(4096, 1, 2).live_groups == 1024);
+  CHECK(join.bytes(r) == r.host);
+}
+
+TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  namespace sm = sirius::scan_manager;
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 4, 2};
+  paimon_host_request host;
+  for (size_t n = 1; n <= 3; ++n) {
+    host.add_scan(16, r.input_target());
+    auto const expected = (16 * n + 250 * (n + 5) + 63) / 64 * 64;
+    std::vector<sm::scan_envelope> inputs(n, sm::scan_envelope{{}, {0}, true});
+    inputs.front().retained.front() = host.bytes(r);
+    for (auto grant : {expected - 1, expected, expected + 1}) {
+      sm::test::test_reservation_provider provider;
+      provider.quantum     = 64;
+      provider.grant_bytes = grant;
+      {
+        sm::preparation_ledger ledger(provider);
+        auto result = ledger.admit(inputs, sm::memory_space_id{cucascade::memory::Tier::HOST, 0});
+        CHECK(result.c_requested == expected);
+        CHECK(result.c_obtained == grant);
+        CHECK(result.deferred == (grant >= expected));
+        CHECK(provider.seen->requests == 1);
+      }
+      CHECK(provider.outstanding() == 0);
+    }
+  }
 }
 
 TEST_CASE("A Paimon name can only veto acceleration and cannot override sibling policies",

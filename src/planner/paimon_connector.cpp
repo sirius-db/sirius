@@ -21,6 +21,7 @@
 #include "transparent/read_view_registry.hpp"
 #include "yyjson.hpp"
 
+#include <dirent.h>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
 #include <duckdb/planner/binder.hpp>
@@ -30,10 +31,12 @@
 #include <duckdb/planner/operator/logical_projection.hpp>
 #include <duckdb/transaction/meta_transaction.hpp>
 #include <paimon/fs/file_system_factory.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -49,15 +52,35 @@ namespace sm                  = scan_manager;
 namespace pq                  = op::scan::paimon_parquet;
 constexpr uint64_t mib        = 1ULL << 20;
 constexpr uint64_t pool_bytes = 16 * mib;
-constexpr pq::group_limits default_limits{8, 32 * mib, 64 * mib, 256 * mib, 2 * mib, 64 * mib};
+// Only merge admission uses files as max_runs. Keep the original decode,
+// workspace and per-run bounds independent of raw file batching.
+constexpr pq::group_limits merge_limits{8, 64 * mib, 80 * mib, 1440 * mib, 2 * mib, 224 * mib};
+
+uint64_t file_headroom()
+{
+  struct rlimit limit{};
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
+    throw std::runtime_error("Cannot inspect Paimon file descriptor limit");
+  auto close = [](DIR* dir) { closedir(dir); };
+  std::unique_ptr<DIR, decltype(close)> dir(opendir("/proc/self/fd"), close);
+  if (!dir) throw std::runtime_error("Cannot inspect Paimon open file descriptors");
+  // Include the directory itself as headroom for a trace or diagnostic open.
+  uint64_t remaining = limit.rlim_cur;
+  errno              = 0;
+  while (auto* entry = readdir(dir.get())) {
+    if (entry->d_name[0] != '.' && remaining) --remaining;
+  }
+  if (errno) throw std::runtime_error("Cannot count Paimon open file descriptors");
+  return remaining;
+}
 using plan_ptr = duckdb::unique_ptr<duckdb::LogicalOperator>;
 struct retained_scan final : duckdb::FunctionData {
   paimon_sql_request::input request;
   paimon_split_decision route;
   std::vector<int32_t> optimized_ids;
   size_t slot;
-  size_t window{}, pipeline_slots{};
-  pq::group_limits group_limits = default_limits;
+  uint64_t fd_headroom{}, max_live_groups{};
+  pq::group_limits group_limits{};
   std::optional<paimon_query_budget> budget;
   uintptr_t identity;
   uint64_t scan_id;
@@ -276,6 +299,10 @@ void trace_binding(retained_scan const& scan,
       !yyjson_mut_obj_add_uint(d, root, "scan_id", scan.scan_id) ||
       !yyjson_mut_obj_add_uint(d, root, "host_requested", admission.c_requested) ||
       !yyjson_mut_obj_add_uint(d, root, "host_granted", admission.c_obtained) ||
+      !yyjson_mut_obj_add_uint(d, root, "fd_headroom", scan.fd_headroom) ||
+      !yyjson_mut_obj_add_uint(d, root, "max_live_groups", scan.max_live_groups) ||
+      !yyjson_mut_obj_add_uint(d, root, "handle_share", scan.group_limits.handle_share) ||
+      !yyjson_mut_obj_add_uint(d, root, "group_host_limit", scan.group_limits.host_bytes) ||
       !yyjson_mut_obj_add_uint(d, root, "device_hard", scan.group_limits.grant_limit) ||
       !yyjson_mut_obj_add_uint(
         d, root, "max_concurrent_queries", config.max_concurrent_queries()) ||
@@ -283,12 +310,12 @@ void trace_binding(retained_scan const& scan,
                                root,
                                "pipeline_workers_per_gpu",
                                config.get_gpu_pipeline_executor_config().num_threads) ||
-      !yyjson_mut_obj_add_uint(d, root, "pipeline_slots", scan.pipeline_slots) ||
+      !yyjson_mut_obj_add_uint(d, root, "pipeline_slots", scan.group_limits.execution_slots) ||
       !yyjson_mut_obj_add_uint(d, root, "metadata_workers", workers) ||
       !yyjson_mut_obj_add_uint(d, root, "lookahead_batches", options.lookahead_batches) ||
       !yyjson_mut_obj_add_uint(
         d, root, "max_inflight_metadata_jobs", options.max_inflight_metadata_jobs) ||
-      !yyjson_mut_obj_add_uint(d, root, "window_limit", scan.window) ||
+      !yyjson_mut_obj_add_uint(d, root, "window_limit", scan.group_limits.preparation_depth) ||
       !yyjson_mut_obj_add_str(d, root, "table", meta.path.c_str()) ||
       !yyjson_mut_obj_add_str(d, root, "branch", meta.branch.c_str()) ||
       !yyjson_mut_obj_add_sint(d, root, "schema_id", meta.schema_id) ||
@@ -436,7 +463,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       }
       // The source checks remaining work before claiming. Keep its byte
       // estimate and the budget's unstarted count on the same window.
-      auto const window = data.window;
+      auto const window = data.group_limits.preparation_depth;
       auto const merge  = data.route == paimon_split_decision::merge;
       data.prepared     = pq::make_append_scan(
         std::move(plan),
@@ -461,6 +488,10 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         // The layout owner retains this backing. Group leases cover only transient work.
         [budget = *data.budget, slot = data.slot](uint64_t peak) {
           return budget.reserve_resident(slot, peak);
+        },
+        [budget = *data.budget, slot = data.slot] {
+          auto a = budget.available(slot);
+          return pq::group_capacity{a.host_bytes, a.device_bytes, a.window};
         });
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
     },
@@ -542,24 +573,45 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     auto& scan = dynamic_cast<retained_scan&>(*get.bind_data);
     if (scans.at(scan.slot)) throw duckdb::InvalidInputException("Repeated Paimon binding");
     scans[scan.slot] = &scan;
-    auto& limits     = scan.group_limits;
-    if (scan.route != paimon_split_decision::raw) {
-      bool merge              = scan.route == paimon_split_decision::merge;
-      limits.compressed_bytes = 64 * mib;
-      limits.host_bytes       = 80 * mib;
-      limits.workspace_bytes  = (merge ? 224 : 160) * mib;
-      limits.device_bytes =
-        (merge ? 1280 : 640) * mib + (limits.workspace_bytes - default_limits.workspace_bytes);
+    host.add_scan(pool_bytes,
+                  scan.route == paimon_split_decision::merge ? merge_limits.host_bytes
+                                                             : resources.input_target());
+  }
+  auto const requested   = host.bytes(resources);
+  auto const net         = host.group_limit(requested);
+  auto const independent = std::any_of(scans.begin(), scans.end(), [](auto scan) {
+    return scan->route != paimon_split_decision::merge;
+  });
+  auto const headroom    = independent ? file_headroom() : 0;
+  paimon_resources::file_budget files{};
+  if (independent) files = resources.source_handles(headroom, config.max_concurrent_queries(), n);
+  for (auto* scan : scans) {
+    auto& limits = scan->group_limits;
+    if (scan->route == paimon_split_decision::merge) {
+      limits = merge_limits;
+    } else {
+      // The budget deducts resident layouts, other scans' protected floors
+      // and live groups before choosing a prefix. Never multiply net by P or K.
+      limits.host_bytes       = net;
+      limits.compressed_bytes = net;
+      limits.device_bytes     = resources.hard;
+      limits.workspace_bytes  = (scan->route == paimon_split_decision::raw ? 64 : 160) * mib;
+      // Temporary serialized-footer guard only. The reader bounds serialized
+      // lengths per input. This is not a bound on parsed metadata.
+      limits.footer_bytes_per_file = 2 * mib;
+      limits.handle_share          = files.handles;
+      scan->max_live_groups        = files.live_groups;
+      scan->fd_headroom            = headroom;
     }
-    // Keep the decoder's grouping limits separate from the full execution grant.
-    limits.grant_limit  = resources.hard;
-    scan.window         = resources.window;
-    scan.pipeline_slots = resources.execution_slots;
-    host.add_scan(pool_bytes, limits.host_bytes);
-    slots[scan.slot] = {pool_bytes, limits.host_bytes, resources.hard};
+    limits.grant_limit       = resources.hard;
+    limits.execution_slots   = resources.execution_slots;
+    limits.preparation_depth = resources.window;
+    auto& slot               = slots[scan->slot];
+    slot                     = {pool_bytes, limits.host_bytes, resources.hard};
+    if (scan->route != paimon_split_decision::merge) slot.max_live_groups = files.live_groups;
   }
   paimon_query_budget budget(
-    host.bytes(resources),
+    requested,
     {resources.hard, resources.stop, resources.trigger, UINT64_MAX, resources.limit_share},
     slots);
   for (auto* scan : scans)
