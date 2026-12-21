@@ -35,12 +35,15 @@ struct merge_stats {
   uint64_t runs{}, groups{}, input_rows{}, output_rows{};
 };
 
+// The scheduler supplies the admitted reduction bytes with the input. The
+// requested cap must match them, including on a retry or out-of-order delivery.
 // Keep the decoder's grant, result and capped resource alive together.
 // A failed stream join must retain them all. Publish stats only after joining.
 owning_table_view merge_owned(merge_layout const& layout,
                               lineage_domain const& domain,
                               owning_table_view decoded,
                               std::size_t max_runs,
+                              uint64_t reserved_bytes,
                               uint64_t workspace_bytes,
                               ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr,

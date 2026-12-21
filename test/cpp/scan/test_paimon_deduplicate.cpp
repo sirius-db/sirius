@@ -1,13 +1,17 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
 #include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/append_source.hpp"
 #include "op/scan/paimon/deduplicate.hpp"
+#include "op/scan/paimon/sdk_merge_decode.hpp"
 #include "op/scan/row_lineage.hpp"
+#include "utils/local_ioctx.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
@@ -17,10 +21,15 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <future>
 #include <limits>
 #include <map>
 #include <random>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -649,6 +658,19 @@ TEST_CASE("Paimon slices complete physical files before following merge runs",
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
 }
 
+sirius::op::scan::owning_table_view leased_input(std::weak_ptr<int>& grant,
+                                                 std::vector<version> const& data)
+{
+  struct owner {
+    std::shared_ptr<int> lease;
+    std::unique_ptr<cudf::table> table;
+  };
+  owner input{std::make_shared<int>(0), upload(data)};
+  grant     = input.lease;
+  auto view = input.table->view();
+  return sirius::op::scan::owning_table_view{std::move(input), view};
+}
+
 TEST_CASE("Paimon retires a complete merge before publishing stats and releasing its grant",
           "[paimon_deduplicate]")
 {
@@ -660,41 +682,42 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
   scan::lineage_domain domain{{{"a", 2}, {"b", 1}}, {{0, 0, 2}, {1, 0, 1}}};
   merge_stats stats{99};
   std::weak_ptr<int> grant;
-  struct owner {
-    std::shared_ptr<int> lease;
-    std::unique_ptr<cudf::table> table;
-  };
+  auto const reserved = deduplicate_workspace(layout, 2);
+
   auto run = [&](uint64_t budget) {
-    owner input{std::make_shared<int>(0), upload({{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}})};
-    grant     = input.lease;
-    auto view = input.table->view();
+    auto input = leased_input(grant, {{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}});
     return merge_owned(layout,
                        domain,
-                       scan::owning_table_view{std::move(input), view},
+                       std::move(input),
                        2,
+                       reserved,
                        budget,
                        stream,
                        cudf::get_current_device_resource_ref(),
                        {},
                        stats);
   };
-  constexpr uint64_t available = 1ULL << 20;
   SECTION("workspace refusal returns the grant")
   {
-    REQUIRE_THROWS_AS(run(deduplicate_workspace(layout, 2) - 1), std::length_error);
-    REQUIRE(grant.expired());
+    for (auto requested : {reserved - 1, reserved + 1}) {
+      REQUIRE_THROWS_MATCHES(
+        run(requested),
+        std::length_error,
+        Catch::Matchers::Message("Paimon MERGE workspace does not match reservation"));
+      REQUIRE(grant.expired());
+    }
   }
   SECTION("late failure drains and returns the grant")
   {
     read_retirement_test_hooks fault{read_checkpoint::PAYLOAD};
-    REQUIRE_THROWS_AS(run(available), rmm::out_of_memory);
+    REQUIRE_THROWS_AS(run(reserved), rmm::out_of_memory);
     REQUIRE(fault.checkpoint_reached);
     REQUIRE(grant.expired());
   }
   SECTION("unconfirmed completion retains the grant")
   {
     read_retirement_test_hooks fault{read_checkpoint::PAYLOAD, true};
-    REQUIRE_THROWS_AS(run(available), sirius::unjoined_gpu_work);
+    REQUIRE_THROWS_AS(run(reserved), sirius::unjoined_gpu_work);
     REQUIRE(fault.checkpoint_reached);
     REQUIRE(fault.retained.has_value());
     REQUIRE_FALSE(grant.expired());
@@ -703,7 +726,7 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
   REQUIRE(stats.runs == 99);
   REQUIRE(stats.output_rows == 0);
   {
-    auto result = run(available);
+    auto result = run(reserved);
     REQUIRE_FALSE(grant.expired());
     REQUIRE(stats.runs == 2);
     REQUIRE(stats.groups == 1);
@@ -713,6 +736,207 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
     REQUIRE(download(result.view()) == expected);
   }
   REQUIRE(grant.expired());
+}
+
+TEST_CASE("Paimon independent merge grants retire out of order", "[paimon_deduplicate]")
+{
+  using namespace std::chrono_literals;
+  int device{};
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  auto mr = cudf::get_current_device_resource_ref();
+  rmm::cuda_stream slow_stream, fast_stream;
+  namespace sm = sirius::scan_manager;
+  auto const dir =
+    std::filesystem::canonical(std::filesystem::path(__FILE__).parent_path() / "data/paimon");
+  auto io = sirius::test::make_test_local_ioctx();
+  group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
+  auto const planner = std::this_thread::get_id();
+  struct probe {
+    std::atomic<unsigned> builds{}, worker_calls{};
+    std::weak_ptr<int> backing, lease;
+    group_size granted;
+    uint64_t peak{}, resident{};
+    merge_file const* inventory{};
+  };
+  // Two independent scans of the same bucket at different snapshots. The
+  // second adds a newer run that retracts key 2. Both use split index zero.
+  auto prepare = [&](int64_t snapshot, probe& log, ::cuda::stream_ref stream) {
+    auto split =
+      std::make_shared<append_split>(append_split{snapshot,
+                                                  0,
+                                                  0,
+                                                  {{0, "o_orderkey", 0, 0, false},
+                                                   {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                                                   {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                                                   {1, "o_custkey", 0, 0, true},
+                                                   {1073741823, "_KEY_o_orderkey", 0, 0, false}},
+                                                  {{(dir / "mor-b.parquet").string(), 1698, 51, 0}},
+                                                  append_split::eligibility::merge,
+                                                  append_split::mapping::field_ids,
+                                                  4});
+    if (snapshot == 2) split->files.push_back({(dir / "mor-a.parquet").string(), 1717, 51, 0});
+    keyed_read keyed;
+    keyed.merge = [&, split](size_t index) {
+      if (std::this_thread::get_id() != planner) ++log.worker_calls;
+      if (index || ++log.builds != 1 || log.backing.expired())
+        throw std::logic_error("unexpected layout construction");
+      merge_layout plan;
+      plan.names = {"o_orderkey", "o_custkey"};
+      auto& runs = plan.groups.emplace_back().runs;
+      runs.reserve(split->files.size());
+      plan.files.reserve(split->files.size());
+      for (auto const& f : split->files) {
+        runs.push_back({plan.files.size()});
+        plan.files.push_back({f.path, f.row_count, 2, 994, f.file_size});
+      }
+      log.inventory = plan.files.data();
+      return plan;
+    };
+    group_hooks hooks;
+    hooks.reserve_resident = [&](uint64_t bytes) {
+      log.peak     = bytes;
+      auto backing = std::make_shared<int>();
+      log.backing  = backing;
+      return backing;
+    };
+    hooks.window      = 1;
+    hooks.start_group = hooks.finish_group = [](auto const&) {};
+    hooks.register_bounds                  = [&](uint64_t, uint64_t, uint64_t, uint64_t bytes) {
+      log.resident = bytes;
+    };
+    auto source = make_append_source(
+      {split},
+      42,
+      snapshot,
+      limits,
+      [&](group_size const& g) {
+        log.granted = g;
+        auto lease  = std::make_shared<int>();
+        log.lease   = lease;
+        return lease;
+      },
+      [](auto) {},
+      [&](std::string_view) { return io; },
+      std::move(keyed),
+      std::move(hooks));
+    REQUIRE(log.builds.load() == 1);
+    REQUIRE(log.peak > log.resident);
+    auto claim = source.try_claim();
+    auto input = std::get<sm::preparation_job>(claim).run({});
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+    auto decoded  = decode_scheduled(*input, 42, snapshot, stream, mr, {}, split.get());
+    auto const& g = decoded->source();
+    REQUIRE(g.merge_plan);
+    REQUIRE(g.merge_plan->files.data() == log.inventory);
+    REQUIRE(merge_layout_host_bytes(*g.merge_plan) <= log.resident);
+    REQUIRE(merge_layout_host_bytes(*g.merge_plan) <= merge_layout_host_bound(*split));
+    REQUIRE(g.charge.reduction_bytes == log.granted.reduction_bytes);
+    REQUIRE(g.charge.delivery_bytes == log.granted.delivery_bytes);
+    REQUIRE(g.charge.device_bytes == log.granted.device_bytes);
+    REQUIRE(g.granted_device == log.granted.device_bytes);
+    REQUIRE(g.sources.size() == split->files.size());
+    return decoded;
+  };
+
+  for (bool cancel : {false, true}) {
+    CAPTURE(cancel);
+    probe first, second;
+    auto a                = prepare(1, first, ::cuda::stream_ref{slow_stream});
+    auto b                = prepare(2, second, ::cuda::stream_ref{fast_stream});
+    auto const slow_bytes = first.granted.reduction_bytes;
+    auto const fast_bytes = second.granted.reduction_bytes;
+    REQUIRE(fast_bytes > slow_bytes);
+    auto const base = a->view();
+    auto original =
+      download(cudf::table_view{std::vector<cudf::column_view>{base.column(0), base.column(3)}});
+    REQUIRE(original.size() == 51);
+    REQUIRE(original.front() == rows::value_type(2, 207));
+    REQUIRE(original.back() == rows::value_type(994, 800));
+    rows expected;
+    for (auto [key, value] : original) {
+      if (key == 2 || key == 3) continue;
+      expected.emplace_back(key, key == 4 ? 407 : value);
+    }
+    merge_stats slow_stats{99}, fast_stats{};
+    // Block once inside the first grant, after its first real allocation.
+    // Use a separate stop source for the rendezvous, never the query token.
+    std::stop_source allocated, stop;
+    std::promise<void> entered, resume;
+    auto ready     = entered.get_future();
+    auto release   = resume.get_future();
+    bool timed_out = false;
+    std::stop_callback pause{allocated.get_token(), [&] {
+                               entered.set_value();
+                               timed_out = release.wait_for(30s) != std::future_status::ready;
+                             }};
+    using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+    rmm::mr::statistics_resource_adaptor tracker{resource{mr}};
+    interrupt_state state{rmm::device_async_resource_ref{tracker}, allocated, 1};
+    auto blocked = interrupt_resource(state);
+    auto pending = std::async(std::launch::async, [&] {
+      if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("task device unavailable");
+      return merge_decoded(std::move(a),
+                           limits.files,
+                           slow_bytes,
+                           ::cuda::stream_ref{slow_stream},
+                           rmm::device_async_resource_ref{blocked},
+                           sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                           slow_stats);
+    });
+    REQUIRE(ready.wait_for(30s) == std::future_status::ready);
+    {
+      auto result = merge_decoded(std::move(b),
+                                  limits.files,
+                                  fast_bytes,
+                                  ::cuda::stream_ref{fast_stream},
+                                  mr,
+                                  {},
+                                  fast_stats);
+      REQUIRE(pending.wait_for(0s) == std::future_status::timeout);
+      REQUIRE_FALSE(first.lease.expired());
+      REQUIRE_FALSE(first.backing.expired());
+      REQUIRE_FALSE(second.lease.expired());
+      REQUIRE_FALSE(second.backing.expired());
+      REQUIRE(fast_stats.input_rows == 102);
+      REQUIRE(fast_stats.runs == 2);
+      REQUIRE(fast_stats.output_rows == expected.size());
+      REQUIRE(download(result.view()) == expected);
+      if (cancel) stop.request_stop();
+      resume.set_value();
+      if (cancel) {
+        try {
+          pending.get();
+          FAIL("cancelled group published a result");
+        } catch (std::system_error const& e) {
+          REQUIRE(e.code() == std::errc::operation_canceled);
+        }
+        REQUIRE(slow_stats.runs == 99);
+        REQUIRE(slow_stats.output_rows == 0);
+      } else {
+        auto late = pending.get();
+        REQUIRE_FALSE(first.lease.expired());
+        REQUIRE_FALSE(first.backing.expired());
+        REQUIRE(slow_stats.input_rows == 51);
+        REQUIRE(slow_stats.output_rows == 51);
+        REQUIRE(download(late.view()) == original);
+      }
+      REQUIRE_FALSE(timed_out);
+      REQUIRE(tracker.get_bytes_counter().peak > 0);
+      REQUIRE(tracker.get_bytes_counter().peak <= static_cast<int64_t>(slow_bytes));
+      REQUIRE(tracker.get_bytes_counter().value == 0);
+      REQUIRE(first.lease.expired());
+      REQUIRE(first.backing.expired());
+      REQUIRE_FALSE(second.lease.expired());
+      REQUIRE_FALSE(second.backing.expired());
+      REQUIRE(download(result.view()) == expected);
+    }
+    REQUIRE(second.lease.expired());
+    REQUIRE(second.backing.expired());
+    for (auto* log : {&first, &second}) {
+      REQUIRE(log->builds.load() == 1);
+      REQUIRE(log->worker_calls.load() == 0);
+    }
+  }
 }
 
 TEST_CASE("Paimon single-row merge keeps an insert in its own group", "[paimon_deduplicate]")

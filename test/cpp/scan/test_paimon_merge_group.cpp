@@ -1,6 +1,9 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
 #include "op/scan/paimon/merge_group.hpp"
+#ifdef SIRIUS_PAIMON_MOR
+#include "op/scan/paimon/paimon_split.hpp"
+#endif
 
 namespace {
 using namespace sirius::op::scan::paimon_parquet;
@@ -157,6 +160,69 @@ TEST_CASE("Paimon budgets reinsert runs and compacted output separately", "[paim
   REQUIRE(deduplicate_workspace(compacted, 1) < bytes);
   compacted.files[0] = {"a", 2500000, 1, 2500000};
   REQUIRE(deduplicate_workspace(compacted, 1) > grant);
+}
+
+#ifdef SIRIUS_PAIMON_MOR
+TEST_CASE("Paimon bounds retained layout storage before descriptor conversion",
+          "[paimon_merge_group]")
+{
+  std::string const key(200, 'k'), value(257, 'v');
+  append_split split{1,
+                     0,
+                     0,
+                     {{0, key, 0, 0, false},
+                      {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                      {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                      {1, value, 0, 0, true},
+                      {1073741823, "_KEY_" + key, 0, 0, false}},
+                     {},
+                     append_split::eligibility::merge,
+                     append_split::mapping::field_ids,
+                     4};
+  for (int i = 0; i < 8; ++i)
+    split.files.push_back({"/" + std::string(1024 + i, 'a'), 128, 1, 0});
+  auto const peak = merge_layout_host_bound(split);
+  merge_layout plan;
+  plan.names = {key, value};
+  auto& runs = plan.groups.emplace_back().runs;
+  plan.files.reserve(split.files.size());
+  runs.reserve(split.files.size());
+  for (auto const& f : split.files) {
+    runs.push_back({plan.files.size()});
+    plan.files.push_back({f.path, 1, 1, 1, f.file_size});
+  }
+  auto const retained = merge_layout_host_bytes(plan);
+  REQUIRE(retained >= sizeof(plan) + key.size() + value.size() + 8 * 1024);
+  REQUIRE(peak >=
+          retained + 2 * sizeof(std::string) + 8 * (sizeof(std::string_view) + sizeof(uint8_t)));
+  // A foreign builder that retains excess capacity must fail reconciliation.
+  runs.front().reserve(peak / sizeof(std::size_t) + 1);
+  REQUIRE(merge_layout_host_bytes(plan) > peak);
+  merge_detail::layout_size bytes;
+  REQUIRE_THROWS_AS(bytes.add(UINT64_MAX, 2), std::length_error);
+  REQUIRE_THROWS_AS(bytes.text(UINT64_MAX - sizeof(plan)), std::length_error);
+}
+#endif
+
+TEST_CASE("Paimon covers all winners and their masks before delivery", "[paimon_merge_group]")
+{
+  // 2049 rows cross both a data boundary and a 256-byte validity mask.
+  // The two runs can interleave without collapsing even one row.
+  merge_layout plan{{{"a", 1025, 0, 2048}, {"b", 1024, 1, 2047}}, {{{{0}, {1}}}}};
+  constexpr uint64_t mask    = 512;
+  constexpr uint64_t wide    = 16640 + mask;
+  constexpr uint64_t kind    = 2304 + mask;
+  constexpr uint64_t visible = 2 * wide;
+  constexpr uint64_t winners = visible + kind;
+  constexpr uint64_t full    = winners + wide;
+  auto const bytes           = deduplicate_workspace(plan, 2);
+  // The later delivery copy has its own grant and must not be charged twice.
+  REQUIRE(bytes == 8 * 256 + 2 * full + winners);
+  REQUIRE(bytes >= winners + visible + 3 * kind);
+  // The planner cannot assume a better collapse ratio for identical ranges.
+  plan.files[1].min_key = 0;
+  plan.files[1].max_key = 2048;
+  REQUIRE(deduplicate_workspace(plan, 2) == bytes);
 }
 
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")

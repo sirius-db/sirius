@@ -19,7 +19,22 @@ TEST_CASE("Paimon SDK merge preserves file ordinals and complete runs", "[paimon
     files.push_back({name, 256, 0, 256, "parquet", 0, 2, std::nullopt});
   merge.groups.push_back(
     {{D::Run{{interval(2, -3, -2), interval(0, 4, 5)}}, D::Run{{interval(1, -2, 4)}}}});
-  auto convert = [&] { return sdk_merge_detail::convert(merge, files, 2); };
+  std::array<std::string, 2> names{"key", "value"};
+  auto convert = [&] { return sdk_merge_detail::convert(merge, files, names, 2); };
+  SECTION("the admitted layout outlives all descriptor storage")
+  {
+    auto const layout = convert();
+    files.clear();
+    merge.groups.clear();
+    names = {};
+    REQUIRE(layout.names[0] == "key");
+    REQUIRE(layout.names[1] == "value");
+    REQUIRE(layout.files.at(2).path == "early");
+    REQUIRE(layout.files.at(2).file_size == 256);
+    REQUIRE(layout.files.at(2).min_key == -3);
+    REQUIRE(layout.groups.at(0).runs.at(0) == std::vector<std::size_t>{2, 0});
+    REQUIRE(deduplicate_workspace(layout, 2) > 0);
+  }
   SECTION("descriptor order differs from run order")
   {
     auto layout = convert();
@@ -30,13 +45,18 @@ TEST_CASE("Paimon SDK merge preserves file ordinals and complete runs", "[paimon
     REQUIRE(layout.groups.size() == 1);
     REQUIRE(layout.groups[0].runs.at(0) == std::vector<std::size_t>{2, 0});
     REQUIRE(layout.groups[0].runs.at(1) == std::vector<std::size_t>{1});
-    REQUIRE_THROWS_AS(sdk_merge_detail::convert(merge, files, 1), std::length_error);
+    REQUIRE_THROWS_AS(sdk_merge_detail::convert(merge, files, names, 1), std::length_error);
   }
   SECTION("malformed descriptor")
   {
     auto expect_invalid = [&](char const* reason) {
       REQUIRE_THROWS_MATCHES(convert(), std::invalid_argument, Catch::Matchers::Message(reason));
     };
+    SECTION("ambiguous writer names")
+    {
+      names[1] = names[0];
+      expect_invalid("Invalid Paimon MERGE column names");
+    }
     SECTION("unknown rule")
     {
       merge.rule = static_cast<D::Rule>(0);
@@ -104,14 +124,19 @@ TEST_CASE("Paimon SDK merge preserves file ordinals and complete runs", "[paimon
       expect_invalid("Unordered Paimon files");
     }
 
+    SECTION("too many ordinals across runs")
+    {
+      merge.groups[0].runs[1].inputs.push_back(interval(1, 6, 7));
+      expect_invalid("Invalid Paimon MERGE run size");
+    }
     SECTION("bad ordinal")
     {
-      merge.groups[0].runs[0].inputs.push_back(interval(files.size(), 6, 7));
+      merge.groups[0].runs[0].inputs[1] = interval(files.size(), 6, 7);
       expect_invalid("Invalid Paimon MERGE file ordinal");
     }
     SECTION("reused ordinal")
     {
-      merge.groups[0].runs[0].inputs.push_back(interval(0, 4, 5));
+      merge.groups[0].runs[0].inputs[1] = interval(2, 4, 5);
       expect_invalid("Repeated Paimon MERGE file");
     }
     SECTION("wrong bound type")

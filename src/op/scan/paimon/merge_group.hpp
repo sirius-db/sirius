@@ -2,13 +2,13 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 namespace sirius::op::scan::paimon_parquet {
@@ -19,6 +19,7 @@ struct merge_file {
   std::string path;
   int64_t row_count;
   std::optional<int64_t> min_key, max_key;
+  int64_t file_size{};  // Required by the native decoder for physical identity.
 };
 struct merge_group {
   std::vector<std::vector<std::size_t>> runs;
@@ -33,7 +34,72 @@ struct merge_layout {
   std::vector<merge_file> files;
   std::vector<merge_group> groups;
   std::vector<merge_field> payload{{merge_field::bigint}};
+  std::array<std::string, 2> names{};  // Owned SDK key and value names, in writer order.
 };
+
+namespace merge_detail {
+struct layout_size {
+  uint64_t bytes = sizeof(merge_layout);
+  void add(uint64_t count, uint64_t width)
+  {
+    if (count > (std::numeric_limits<uint64_t>::max() - bytes) / width)
+      throw std::length_error("Paimon MERGE layout size overflow");
+    bytes += count * width;
+  }
+  void text(uint64_t capacity)
+  {
+    add(capacity, 1);
+    add(1, 1);  // Null terminator, also charged for inline strings.
+  }
+};
+}  // namespace merge_detail
+
+// Called before the first layout allocation, on the planner-validated
+// physical split. The caller accounts for its outer storage and backing.
+// SDK08 and the converter reserve empty vectors at their final size. On
+// the supported libstdc++ ABI, copied strings have capacity max(size, SSO).
+// Count at least sizeof(string) even for a short name and check the actual
+// capacities against this bound before publishing the scan.
+template <typename Split>
+inline uint64_t merge_layout_host_bound(Split const& split)
+{
+  auto const fields = split.projection();
+  if (fields.size() != 4 || split.files.empty())
+    throw std::invalid_argument("Incomplete Paimon MERGE split");
+  merge_detail::layout_size size;
+  auto const n = split.files.size();
+  size.add(n, sizeof(merge_file));
+  size.add(1, sizeof(merge_group) + sizeof(merge_field));
+  // Each file occurs once, and no run is empty.
+  size.add(n, sizeof(std::vector<std::size_t>) + sizeof(std::size_t));
+  for (auto const& f : split.files)
+    size.text(std::max(f.path.size(), sizeof(std::string)));
+  // FieldNames reserves two strings. Move their storage into the layout.
+  size.add(2, sizeof(std::string));
+  size.text(std::max(fields[0].name.size(), sizeof(std::string)));
+  size.text(std::max(fields[3].name.size(), sizeof(std::string)));
+  // Validation uses two fixed-size scratch vectors, never a hash table.
+  size.add(n, sizeof(std::string_view) + sizeof(uint8_t));
+  return size.bytes;
+}
+
+inline uint64_t merge_layout_host_bytes(merge_layout const& layout)
+{
+  merge_detail::layout_size size;
+  size.add(layout.files.capacity(), sizeof(merge_file));
+  size.add(layout.groups.capacity(), sizeof(merge_group));
+  size.add(layout.payload.capacity(), sizeof(merge_field));
+  for (auto const& name : layout.names)
+    size.text(name.capacity());
+  for (auto const& f : layout.files)
+    size.text(f.path.capacity());
+  for (auto const& group : layout.groups) {
+    size.add(group.runs.capacity(), sizeof(std::vector<std::size_t>));
+    for (auto const& run : group.runs)
+      size.add(run.capacity(), sizeof(std::size_t));
+  }
+  return size.bytes;
+}
 
 // Validate the partition independently of which eligible version wins.
 inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs)
@@ -43,10 +109,11 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
     throw std::invalid_argument("Missing Paimon merge group");
 
   int64_t remaining = std::numeric_limits<int32_t>::max();
-  std::unordered_set<std::string_view> paths;
+  std::vector<std::string_view> paths;
+  paths.reserve(files.size());
   for (auto const& f : files) {
-    if (f.path.empty() || !paths.insert(f.path).second || f.row_count <= 0 || !f.min_key ||
-        !f.max_key || *f.min_key > *f.max_key)
+    paths.push_back(f.path);
+    if (f.path.empty() || f.row_count <= 0 || !f.min_key || !f.max_key || *f.min_key > *f.max_key)
       throw std::invalid_argument("Invalid Paimon merge file");
     // Strict keys must fit the inclusive interval, including at signed extrema.
     auto span = uint64_t(*f.max_key) - uint64_t(*f.min_key);
@@ -56,7 +123,10 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
     remaining -= f.row_count;
   }
 
-  std::vector<bool> seen(files.size());
+  std::sort(paths.begin(), paths.end());
+  if (std::adjacent_find(paths.begin(), paths.end()) != paths.end())
+    throw std::invalid_argument("Invalid Paimon merge file");
+  std::vector<uint8_t> seen(files.size());
   std::optional<int64_t> previous_group_end;
   for (auto const& group : plan.groups) {
     if (group.runs.empty()) throw std::invalid_argument("Empty Paimon merge group");
@@ -86,28 +156,29 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
   }
   if (std::find(seen.begin(), seen.end(), false) != seen.end())
     throw std::invalid_argument("Missing Paimon merge input");
+
+  if (plan.payload.empty() || plan.payload.size() > std::numeric_limits<int32_t>::max() - 3)
+    throw std::invalid_argument("Invalid Paimon payload width");
+  for (auto field : plan.payload) {
+    if (field.type == merge_field::decimal64 && field.scale >= -18 && field.scale <= 0) continue;
+    if ((field.type == merge_field::bigint || field.type == merge_field::date) && !field.scale)
+      continue;
+    throw std::invalid_argument("Invalid Paimon payload type");
+  }
 }
 
-// Preflight each complete group before decoding. Budget for the merge input
-// and output overlapping inside cuDF, and for either winners or index pairs.
-// This estimate cannot bound library scratch. The caller must cap allocations
-// through the supplied resource and reserve retained input and delivery separately.
+// The reduction grant includes the retained winners. The decoder and the
+// final delivery copy have separate grants. Library scratch routed through
+// the supplied resource must fit the same cap as the explicit allocations.
 inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_runs)
 {
   validate_merge_groups(plan, max_runs);
-  if (plan.payload.empty() || plan.payload.size() > std::numeric_limits<int32_t>::max() - 3)
-    throw std::invalid_argument("Invalid Paimon payload width");
-  uint64_t wide_fields = 1, dates = 0;  // Key, followed by visible payloads.
-  for (auto field : plan.payload) {
-    if (field.type == merge_field::decimal64 && field.scale >= -18 && field.scale <= 0)
-      ++wide_fields;
-    else if (field.type == merge_field::bigint && !field.scale)
-      ++wide_fields;
-    else if (field.type == merge_field::date && !field.scale)
-      ++dates;
-    else
-      throw std::invalid_argument("Invalid Paimon payload type");
-  }
+  uint64_t const dates = std::count_if(plan.payload.begin(), plan.payload.end(), [](auto field) {
+    return field.type == merge_field::date;
+  });
+  uint64_t const wide_fields = 1 + plan.payload.size() - dates;  // Include the key.
+  // validate_merge_groups bounds the sum of positive row counts by INT32_MAX.
+  // Even 8 * n and the additional alignment padding therefore fit uint64_t.
   auto round     = [](uint64_t n) { return (n + 255) / 256 * 256; };
   uint64_t bytes = 8 * 256;  // Scalar data and validity buffers.
   for (auto const& group : plan.groups) {
@@ -125,7 +196,11 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_
     auto visible = wide_fields * wide + dates * (round(4 * n) + mask);
     auto winners = visible + kind;
     auto full    = winners + wide;
-    // A single run can also contain many independently decoded chunks.
+    // A fragmented run may need two full tables and a pair of indices
+    // per row. This also covers the earlier two endpoints per chunk.
+    // After unique, the merged table is freed before filtering. Even if
+    // every row survives, winners + visible + three BOOL8 predicates fit
+    // in the same envelope (wide >= kind, visible >= 2 * kind).
     bytes += 2 * full + std::max(winners, 2 * round(8 * n));
   }
   return bytes;

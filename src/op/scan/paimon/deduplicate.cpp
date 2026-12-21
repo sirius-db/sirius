@@ -23,6 +23,14 @@
 
 namespace sirius::op::scan::paimon_parquet {
 namespace {
+std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
+  merge_layout const& plan,
+  std::vector<decoded_merge_file> const& files,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  scan_manager::preparation_stop_token stop,
+  merge_stats* stats);
+
 void require(bool ok, char const* reason)
 {
   if (!ok) throw std::runtime_error(reason);
@@ -121,6 +129,7 @@ owning_table_view merge_owned(merge_layout const& layout,
                               lineage_domain const& domain,
                               owning_table_view decoded,
                               std::size_t max_runs,
+                              uint64_t reserved_bytes,
                               uint64_t workspace_bytes,
                               ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr,
@@ -129,6 +138,10 @@ owning_table_view merge_owned(merge_layout const& layout,
 {
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  if (!reserved_bytes || workspace_bytes != reserved_bytes)
+    throw std::length_error("Paimon MERGE workspace does not match reservation");
+  if (layout.groups.size() != 1) throw std::invalid_argument("Expected one Paimon merge group");
+  validate_merge_groups(layout, max_runs);
   auto const rows = decoded.view().num_rows();
   struct pending {
     owning_table_view input;
@@ -144,15 +157,12 @@ owning_table_view merge_owned(merge_layout const& layout,
   auto unjoined = detail::prepare_unjoined_failure();
   merge_stats completed{};
   try {
-    auto files   = split_merge_input(layout, domain, work->input.view(), stream);
-    work->output = deduplicate(layout,
-                               files,
-                               max_runs,
-                               workspace_bytes,
-                               stream,
-                               rmm::device_async_resource_ref{work->device},
-                               stop,
-                               &completed);
+    auto files = split_merge_input(layout, domain, work->input.view(), stream);
+    // Admission sized this complete group before decode. Consume that grant
+    // directly, independently of completion order and other groups' lifetimes.
+    auto outputs = reduce_validated_groups(
+      layout, files, stream, rmm::device_async_resource_ref{work->device}, stop, &completed);
+    work->output = std::move(outputs.front());
     detail::check_read_checkpoint(detail::read_checkpoint::PAYLOAD);
   } catch (...) {
     detail::retire_reads(work, stream, unjoined);
@@ -172,11 +182,10 @@ owning_table_view merge_owned(merge_layout const& layout,
   return result;
 }
 
-std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
+namespace {
+std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
   merge_layout const& plan,
   std::vector<decoded_merge_file> const& files,
-  std::size_t max_runs,
-  uint64_t workspace_bytes,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   scan_manager::preparation_stop_token stop,
@@ -190,8 +199,6 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   };
   check();
-  if (deduplicate_workspace(plan, max_runs) > workspace_bytes)
-    throw std::length_error("Paimon MERGE workspace limit");
   require(files.size() == plan.files.size(), "Paimon MERGE file count");
   cudf::memory_resources resources{mr, mr};
   auto pred = [&](cv lhs, auto const& rhs, op operation) {
@@ -294,6 +301,9 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
     auto inserted = pred(w.column(1), insert_kind, op::EQUAL);
     auto updated  = pred(w.column(1), update_after_kind, op::EQUAL);
     auto visible  = pred(inserted->view(), updated->view(), op::LOGICAL_OR);
+    inserted.reset();
+    updated.reset();
+    check();
     std::vector<cv> values{w.column(0)};
     values.insert(values.end(), w.begin() + 2, w.end());
     outputs.push_back(cudf::apply_retention_mask(tv{values}, visible->view(), stream, resources));
@@ -305,5 +315,23 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
   }
   if (stats) *stats = completed;
   return outputs;
+}
+}  // namespace
+
+std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
+  merge_layout const& plan,
+  std::vector<decoded_merge_file> const& files,
+  std::size_t max_runs,
+  uint64_t workspace_bytes,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  scan_manager::preparation_stop_token stop,
+  merge_stats* stats)
+{
+  if (stop.stop_requested())
+    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  if (deduplicate_workspace(plan, max_runs) > workspace_bytes)
+    throw std::length_error("Paimon MERGE workspace limit");
+  return reduce_validated_groups(plan, files, stream, mr, stop, stats);
 }
 }  // namespace sirius::op::scan::paimon_parquet

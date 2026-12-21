@@ -5,6 +5,8 @@
 
 #include <paimon/table/source/split_read_descriptor.h>
 
+#include <utility>
+
 namespace sirius::op::scan::paimon_parquet {
 namespace sdk_merge_detail {
 using descriptor = ::paimon::SplitReadDescriptor;
@@ -19,26 +21,38 @@ inline int64_t bound(std::vector<::paimon::Literal> const& key)
 
 inline merge_layout convert(descriptor::Merge const& merge,
                             std::vector<descriptor::File> const& files,
+                            std::array<std::string, 2> names,
                             std::size_t max_runs)
 {
   if (merge.rule != descriptor::Rule::DEDUPLICATE_V1 || merge.key_field_ids.size() != 1 ||
       merge.key_field_ids.front() != 0 || merge.groups.size() != 1 || files.empty())
     throw std::invalid_argument("Unsupported Paimon MERGE descriptor");
   // Writer schema 0 projects exactly one BIGINT value after the system fields.
+  if (names[0].empty() || names[1].empty() || names[0] == names[1])
+    throw std::invalid_argument("Invalid Paimon MERGE column names");
   merge_layout layout;
+  layout.names = std::move(names);
   layout.files.reserve(files.size());
   for (auto const& f : files) {
     if (f.offset != 0 || f.length != f.file_size || f.file_size < 12 || f.format != "parquet" ||
         f.schema_id != 0 || f.deletion || f.path.find('\0') != std::string::npos)
       throw std::invalid_argument("Expected a complete Paimon MERGE Parquet file");
-    layout.files.push_back({f.path, f.row_count, std::nullopt, std::nullopt});
+    layout.files.push_back({f.path, f.row_count, std::nullopt, std::nullopt, f.file_size});
   }
   // Preserve the SDK run order separately from physical file order.
   auto const& group = merge.groups.front();
   if (group.runs.size() > max_runs) throw std::length_error("Paimon merge run limit");
-  auto& runs = layout.groups.emplace_back().runs;
+  if (group.runs.size() > files.size())
+    throw std::invalid_argument("Invalid Paimon MERGE run count");
+  auto remaining = files.size();
+  auto& runs     = layout.groups.emplace_back().runs;
+  runs.reserve(group.runs.size());
   for (auto const& run : group.runs) {
+    if (run.inputs.empty() || run.inputs.size() > remaining)
+      throw std::invalid_argument("Invalid Paimon MERGE run size");
+    remaining -= run.inputs.size();
     auto& ordinals = runs.emplace_back();
+    ordinals.reserve(run.inputs.size());
     for (auto const& input : run.inputs) {
       auto const i = input.file_index;
       if (i >= files.size()) throw std::invalid_argument("Invalid Paimon MERGE file ordinal");
@@ -68,16 +82,14 @@ inline merge_layout make_merge_layout(::paimon::SplitReadDescriptor const& split
   if (!schema || schema->Id() != 0 || schema->HighestFieldId() != 1 || schema->NumBuckets() <= 0 ||
       !schema->PartitionKeys().empty())
     throw std::invalid_argument("Unsupported Paimon MERGE schema");
-  auto const names = schema->FieldNames();
-  auto const& pk   = schema->PrimaryKeys();
+  // bind_fields and matches_writer have checked the two BIGINTs, their
+  // nullability and the writer names against this descriptor. GetFieldType
+  // would copy a DataField including its unbounded description in SDK08.
+  auto names     = schema->FieldNames();
+  auto const& pk = schema->PrimaryKeys();
   if (names.size() != 2 || pk.size() != 1 || pk.front() != names.front())
     throw std::invalid_argument("Expected Paimon MERGE primary key first");
-  for (auto const& name : names) {
-    auto type = schema->GetFieldType(name);
-    if (!type.ok()) throw std::runtime_error(type.status().ToString());
-    if (type.value() != ::paimon::FieldType::BIGINT)
-      throw std::invalid_argument("Paimon MERGE requires BIGINT columns");
-  }
-  return sdk_merge_detail::convert(*merge, split.Files(), max_runs);
+  return sdk_merge_detail::convert(
+    *merge, split.Files(), {std::move(names[0]), std::move(names[1])}, max_runs);
 }
 }  // namespace sirius::op::scan::paimon_parquet

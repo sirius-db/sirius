@@ -1,3 +1,12 @@
+if(SIRIUS_PAIMON_MOR)
+  if(NOT SIRIUS_PAIMON_NATIVE_SCAN
+     OR NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/append_source.hpp")
+    message(
+      FATAL_ERROR "Paimon MOR requires the native Paimon scan implementation")
+  endif()
+  target_sources(sirius_objects PRIVATE scan/paimon/deduplicate.cpp)
+endif()
+
 target_sources(
   sirius_objects
   PRIVATE aggregate/aggregate_op_util.cpp
@@ -31,7 +40,6 @@ target_sources(
           scan/host_keep_mask.cpp
           scan/key_range_pruning.cpp
           scan/owning_table_view.cpp
-          scan/paimon/deduplicate.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_byte_range.cpp
           scan/parquet_source_filter.cpp

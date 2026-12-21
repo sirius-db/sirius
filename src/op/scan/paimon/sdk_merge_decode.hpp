@@ -4,15 +4,13 @@
 #include "op/scan/owning_table_view.hpp"
 #include "op/scan/paimon/append_decoder.hpp"
 #include "op/scan/paimon/deduplicate.hpp"
-#include "op/scan/paimon/sdk_merge_plan.hpp"
 
 #include <system_error>
 
 namespace sirius::op::scan::paimon_parquet {
-// The decoder retains the whole split grant, including delivery. Cap the
-// reduction and its live result at the remainder of that same grant.
+// The decoder retains the whole split grant. Only the reduction partition
+// travels with the winners. Delivery cannot lend it any unused bytes.
 inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
-                                       ::paimon::SplitReadDescriptor const& descriptor,
                                        std::size_t max_runs,
                                        uint64_t workspace_bytes,
                                        ::cuda::stream_ref stream,
@@ -24,7 +22,10 @@ inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   if (!decoded) throw std::invalid_argument("Missing Paimon MERGE input");
   auto const& source = decoded->source();
-  auto const layout  = make_merge_layout(descriptor, max_runs);
+  // The scheduled input owns the exact layout used for admission. Nothing
+  // on this path needs a descriptor, a schema or an SDK-backed view.
+  if (!source.merge_plan) throw std::invalid_argument("Missing Paimon MERGE layout");
+  auto const& layout = *source.merge_plan;
   auto const n       = layout.files.size();
   if (!source.split || source.split->admission != append_split::eligibility::merge ||
       !source.lease || source.first_file || source.charge.files != n ||
@@ -33,7 +34,7 @@ inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
   auto const& domain = source.positions.domain();
   if (!domain) throw std::invalid_argument("Missing Paimon MERGE positions");
   auto const fields = source.split->projection();
-  auto const names  = descriptor.WriterSchema(0)->FieldNames();
+  auto const& names = layout.names;
   if (fields.size() != 4 || fields[0].name != names[0] || fields[0].id != 0 ||
       fields[1].name != "_SEQUENCE_NUMBER" || fields[1].id != 2147483646 ||
       fields[2].name != "_VALUE_KIND" || fields[2].id != 2147483645 || fields[3].name != names[1] ||
@@ -41,8 +42,8 @@ inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
     throw std::invalid_argument("Paimon MERGE projection mismatch");
   for (std::size_t i = 0; i < n; ++i) {
     auto const& f     = source.split->files[i];
-    auto const& input = descriptor.Files()[i];
-    if (f.path != input.path || f.file_size != input.file_size || f.schema_id != input.schema_id ||
+    auto const& input = layout.files[i];
+    if (f.path != input.path || f.file_size != input.file_size || f.schema_id != 0 ||
         f.row_count != input.row_count)
       throw std::invalid_argument("Paimon MERGE file identity mismatch");
   }
@@ -51,10 +52,15 @@ inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
   if (source.charge.rows != static_cast<uint64_t>(rows))
     throw std::invalid_argument("Incomplete Paimon MERGE input");
   source.positions.validate(rows);
+  // Unlike packed Append, a MERGE may never shorten its claimed range.
+  if (source.granted_device != source.charge.device_bytes || !source.charge.delivery_bytes)
+    throw std::invalid_argument("Incomplete Paimon MERGE reservation");
+  auto const reserved = source.charge.reduction_bytes;
   return merge_owned(layout,
                      *domain,
                      owning_table_view{std::move(decoded), view},
                      max_runs,
+                     reserved,
                      workspace_bytes,
                      stream,
                      mr,
