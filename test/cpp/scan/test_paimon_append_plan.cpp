@@ -568,9 +568,11 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   {
     REQUIRE_THROWS_AS(query.require_ready(), std::logic_error);
     query.register_plan(0, {});
+    REQUIRE_THROWS_AS(query.available(0), std::logic_error);
     REQUIRE_THROWS_AS(query.require_ready(), std::logic_error);
     query.register_plan(1, {});
     query.require_ready();
+    CHECK(query.available(0).window == 0);
     REQUIRE_THROWS_AS(query.register_plan(1, {}), std::logic_error);
     REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
   }
@@ -714,7 +716,10 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
       budget::notify_started(first);
       CHECK_FALSE(query.reserve_group(0, 1, 1));
       CHECK(query.reserve_group(1, 3, 4));
-      refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 4, 4); });
+      CHECK(query.available(0).device_bytes == 0);
+      CHECK(query.available(1).host_bytes == 3);
+      CHECK_FALSE(query.reserve_group(1, 4, 4));
+      refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 7, 4); });
     };
     SECTION("Share below the sum")
     {
@@ -736,6 +741,130 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
       device.strict = 8;
       check_progress();
     }
+  }
+  SECTION("A one-byte short statement grant cannot expose a packing window")
+  {
+    --provider.grant_bytes;
+    auto decision = sm::prepare_statement_resources(provider, requests, host, 1);
+    CHECK_FALSE(decision.deferred);
+    CHECK(decision.reason == sm::admission_reason::short_grant);
+    CHECK_FALSE(probe);
+    CHECK_FALSE(build);
+    CHECK(provider.outstanding() == 0);
+    REQUIRE_THROWS_AS(query.available(0), std::logic_error);
+    ++provider.grant_bytes;
+    reopen();
+    CHECK(query.available(1).window == 1);
+  }
+  SECTION("Handle capacity is released only by the last owner of a group")
+  {
+    limits[0].max_live_groups = 0;
+    refuses(paimon_refusal::limit, [&] { budget(provider.grant_bytes, device, limits); });
+    limits[0].max_live_groups = 2;
+    query                     = budget(provider.grant_bytes, device, limits);
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(0, 1, 1);
+    REQUIRE(first);
+    budget::notify_started(first);
+    CHECK(query.available(0).window == 1);
+    auto next = query.reserve_group(0, 1, 1);
+    REQUIRE(next);
+    CHECK(query.available(0).window == 0);
+    budget::notify_started(next);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_finished(first);
+    auto last = first;
+    first.reset();
+    CHECK(query.available(0).window == 0);
+    CHECK(gate->wake_generation == 0);
+    CHECK(query.reserve_group(1, 6, 8));
+    last.reset();
+    CHECK(gate->wake_generation == 1);
+    CHECK(query.available(0).window == 1);
+    REQUIRE(query.reserve_group(0, 1, 1));
+  }
+  SECTION("Packing borrows only live surplus and rechecks stale hints at reservation")
+  {
+    limits.assign(2, {pool, 10, 12});
+    bounds.fill({3, 4, 16, 2});
+    device.trigger = 32;
+    query          = budget(provider.grant_bytes, device, limits);
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto room = [&](size_t index, uint64_t h, uint64_t g, size_t window) {
+      auto actual = query.available(index);
+      CHECK(actual.host_bytes == h);
+      CHECK(actual.device_bytes == g);
+      CHECK(actual.window == window);
+    };
+    room(0, 3, 4, 1);
+    auto left = query.reserve_group(0, 3, 4);
+    REQUIRE(left);
+    room(0, 0, 0, 0);
+    budget::notify_started(left);
+    room(0, 10, 12, 2);
+    auto hint  = query.available(0);
+    auto right = query.reserve_group(1, 3, 4);
+    REQUIRE(right);
+    budget::notify_started(right);
+    auto packed = query.reserve_group(1, 4, 5);
+    REQUIRE(packed);
+    room(0, 6, 7, 2);
+    CHECK_FALSE(query.reserve_group(0, hint.host_bytes, hint.device_bytes));
+    room(0, 6, 7, 2);
+    auto smaller = query.reserve_group(0, 6, 7);
+    REQUIRE(smaller);
+    room(1, 0, 0, 1);
+    CHECK_FALSE(query.reserve_group(1, 3, 4));
+    budget::notify_started(smaller);
+    auto generation = gate->wake_generation;
+    budget::notify_finished(smaller);
+    auto delayed = smaller;
+    smaller.reset();
+    room(1, 0, 0, 1);
+    CHECK(gate->wake_generation == generation);
+    std::thread([held = std::move(delayed)]() mutable { held.reset(); }).join();
+    CHECK(gate->wake_generation == generation + 1);
+    room(1, 6, 7, 1);
+    packed.reset();
+    room(0, 10, 12, 2);
+    budget::notify_finished(left);
+    CHECK_FALSE(query.reserve_group(0, 10, 12));
+    left.reset();
+    room(0, 3, 4, 1);
+    CHECK_FALSE(query.reserve_group(0, 10, 12));
+    REQUIRE(query.reserve_group(0, 3, 4));
+    query.cancel();
+    REQUIRE_THROWS_AS(query.available(1), std::system_error);
+    REQUIRE_THROWS_AS(query.reserve_group(1, 3, 4), std::system_error);
+  }
+  SECTION("Window and trigger cap packing without multiplying the grant by the slot count")
+  {
+    limits.assign(2, {pool, 16, 16});
+    bounds.fill({3, 4, 7, 2});
+    device.trigger = 26;  // Soft target 20 leaves six bytes for the largest group.
+    query          = budget(provider.grant_bytes, device, limits);
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(0, 1, 2);
+    REQUIRE(first);
+    budget::notify_started(first);
+    CHECK(query.available(0).host_bytes == 7);
+    CHECK(query.available(0).device_bytes == 6);
+    refuses(paimon_refusal::limit, [&] { query.reserve_group(0, 8, 1); });
+    refuses(paimon_refusal::limit, [&] { query.reserve_group(0, 1, 7); });
+    auto second = query.reserve_group(0, 5, 6);
+    REQUIRE(second);
+    CHECK(query.available(0).host_bytes == 2);
+    CHECK_FALSE(query.reserve_group(0, 3, 1));
+    auto third = query.reserve_group(0, 2, 1);
+    REQUIRE(third);
+    CHECK(query.available(0).window == 0);
+    CHECK(query.reserve_group(1, 3, 4));
+    budget::notify_started(second);
+    CHECK(query.available(0).window == 1);
+    CHECK(query.available(0).host_bytes == 5);
   }
   SECTION("The trigger reserves the largest actual group across unequal plans")
   {

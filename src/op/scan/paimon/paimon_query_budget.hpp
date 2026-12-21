@@ -18,6 +18,8 @@ class paimon_query_budget {
  public:
   struct scan_limit {
     uint64_t pool_bytes, host_bytes, device_bytes;
+    // A handle allowance covers all groups through final retirement.
+    size_t max_live_groups{SIZE_MAX};
   };
 
   // hard is the physical single-group limit. Share the other thresholds
@@ -25,7 +27,13 @@ class paimon_query_budget {
   struct device_limits {
     uint64_t hard, stop, trigger, strict, limit_share;
   };
+  struct availability {
+    uint64_t host_bytes, device_bytes;
+    size_t window;
+  };
   struct plan_limit {
+    // Protect one largest indivisible unit per scan, not one maximum packed
+    // group per window slot. Larger groups may borrow only while running.
     uint64_t max_h{}, max_g{}, window_host_bytes{};
     size_t window{};
     // Immutable layouts for the entire scan, excluded from h and the window.
@@ -39,7 +47,8 @@ class paimon_query_budget {
     state_->host_limit = host;
     state_->device     = device;
     for (auto limit : scans) {
-      if (!limit.pool_bytes || !limit.host_bytes || !limit.device_bytes || limit.pool_bytes > host)
+      if (!limit.pool_bytes || !limit.host_bytes || !limit.device_bytes || !limit.max_live_groups ||
+          limit.pool_bytes > host)
         throw paimon_planning_error(paimon_refusal::limit, "Invalid Paimon planning envelope");
       host -= limit.pool_bytes;
       state_->slots.push_back({limit});
@@ -144,7 +153,10 @@ class paimon_query_budget {
     if (++state_->registered == state_->slots.size()) {
       auto const& d = state_->device;
       auto soft     = std::min({d.limit_share, d.stop, remaining(d.trigger, state_->max_g)});
-      auto strict   = d.strict;
+      // Preserve room for the largest admitted group at the trigger. Even
+      // below the soft target the indivisible floors still make progress.
+      auto group_cap = std::max(state_->max_g, remaining(d.trigger, soft));
+      auto strict    = d.strict;
       for (auto const& s : state_->slots) {
         soft = remaining(soft, s.bounds.max_g);
         if (d.strict != UINT64_MAX) {
@@ -154,6 +166,14 @@ class paimon_query_budget {
         }
       }
       state_->free_device = std::min(soft, strict);
+      // Seal permanent ceilings once. The shared balances already exclude
+      // all floors, so adding back one scan's floor cannot overflow.
+      for (auto& s : state_->slots) {
+        s.limit.host_bytes = std::min(
+          {s.limit.host_bytes, s.bounds.window_host_bytes, s.bounds.max_h + state_->free_host});
+        s.limit.device_bytes =
+          std::min({s.limit.device_bytes, d.hard, group_cap, s.bounds.max_g + state_->free_device});
+      }
     }
     state_->cancelled = false;
   }
@@ -175,6 +195,17 @@ class paimon_query_budget {
     wake();
   }
 
+  // A sizing hint only. A concurrent claim or execution exit can invalidate
+  // it. Always reserve, retrying the indivisible unit before parking.
+  availability available(size_t index) const
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->check_ready();
+    auto const& scan = state_->slots.at(index);
+    if (scan.bounds.window && scan.pool.expired()) throw std::logic_error("Inactive Paimon scan");
+    return state_->capacity(scan);
+  }
+
   // A pending claim leaves both balances and the caller's cursor untouched.
   std::shared_ptr<void const> reserve_group(size_t index,
                                             uint64_t host,
@@ -187,21 +218,17 @@ class paimon_query_budget {
     state_->check_ready();
     auto& scan    = state_->slots.at(index);
     auto const& b = scan.bounds;
-    if (!host || !device || host > b.max_h || device > b.max_g)
+    if (!host || !device || host > scan.limit.host_bytes || device > scan.limit.device_bytes)
       throw paimon_planning_error(paimon_refusal::limit, "Paimon group exceeds plan bounds");
     pool = scan.pool.lock();
     if (!pool || !state_->wake) throw std::logic_error("Inactive Paimon scan");
-    auto h = shared_bytes(scan.host, host, b.max_h);
-    auto g = shared_bytes(scan.device, device, b.max_g);
-    // Until a group actually executes, protect a single claim. Once the
-    // last execution exits, existing queued work keeps its claims and may
-    // start, but no new work borrows against a historical start.
-    if ((!scan.running && scan.host) || scan.queued >= b.window ||
-        host > b.window_host_bytes - scan.queued_host || h > state_->free_host ||
-        g > state_->free_device) {
+    auto room = state_->capacity(scan);
+    if (host > room.host_bytes || device > room.device_bytes) {
       scan.pending = true;
       return {};
     }
+    auto h = shared_bytes(scan.host, host, b.max_h);
+    auto g = shared_bytes(scan.device, device, b.max_g);
     // The private deleter identifies the original erased lease. If control
     // block allocation fails it deletes an uncharged claim without relocking.
     auto* claim = new group_claim{state_, pool, index, host, device};
@@ -210,6 +237,7 @@ class paimon_query_budget {
     state_->free_device -= g;
     scan.host += host;
     scan.device += device;
+    ++scan.live;
     ++scan.queued;
     scan.queued_host += host;
     claim->charged = true;
@@ -259,7 +287,7 @@ class paimon_query_budget {
     std::weak_ptr<pool_claim> pool{};
     bool planned = false, registered = false, pending = false;
     plan_limit bounds{};
-    size_t queued{}, running{};
+    size_t queued{}, running{}, live{};
     uint64_t layout_peak{}, queued_host{}, host{}, device{};
   };
   struct state {
@@ -272,6 +300,22 @@ class paimon_query_budget {
     std::optional<scan_manager::preparation_wakeup> wake;
     bool cancelled = false;
 
+    availability capacity(slot const& scan) const
+    {
+      auto const& b = scan.bounds;
+      auto window   = std::min(b.window - scan.queued, scan.limit.max_live_groups - scan.live);
+      if (!window) return {};
+      // A queued or retiring group alone cannot authorize borrowing.
+      if (!scan.running) {
+        if (scan.host) return {};
+        return {b.max_h, b.max_g, 1};
+      }
+      return {std::min({scan.limit.host_bytes,
+                        b.window_host_bytes - scan.queued_host,
+                        remaining(b.max_h, scan.host) + free_host}),
+              std::min(scan.limit.device_bytes, remaining(b.max_g, scan.device) + free_device),
+              window};
+    }
     void check_live() const
     {
       if (cancelled) throw std::system_error(std::make_error_code(std::errc::operation_canceled));
@@ -324,6 +368,7 @@ class paimon_query_budget {
           --scan.queued;
           scan.queued_host -= host;
         }
+        --scan.live;
         scan.host -= host;
         scan.device -= device;
         auto h = shared_bytes(scan.host, host, scan.bounds.max_h);
