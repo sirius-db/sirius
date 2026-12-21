@@ -718,6 +718,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
       CHECK_FALSE(query.reserve_group(0, 1, 1));
       CHECK(query.reserve_group(1, 3, 4));
       CHECK(query.available(0).device_bytes == 0);
+      CHECK(query.available(0).positions == 0);
       CHECK(query.available(1).host_bytes == 3);
       CHECK_FALSE(query.reserve_group(1, 4, 4));
       refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 7, 4); });
@@ -816,6 +817,11 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     auto right = query.reserve_group(1, 3, 4);
     REQUIRE(right);
     budget::notify_started(right);
+    auto host_heavy = query.reserve_group(1, 5, 1);
+    REQUIRE(host_heavy);
+    room(0, 5, 11, 2, 1);  // Host credit fits only one floor, device credit fits two.
+    host_heavy.reset();
+    room(0, 10, 12, 2, 3);
     auto packed = query.reserve_group(1, 4, 5);
     REQUIRE(packed);
     room(0, 6, 7, 2, 1);
@@ -950,6 +956,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     budget::notify_started(first);
     auto queued = query.reserve_group(0, 6, 1);
     REQUIRE(queued);
+    CHECK(query.available(0).positions == 0);
     CHECK_FALSE(query.reserve_group(0, 1, 1));
     budget::notify_finished(first);
     budget::notify_finished(first);
