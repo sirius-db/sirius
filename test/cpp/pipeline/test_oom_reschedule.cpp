@@ -1054,3 +1054,125 @@ TEST_CASE("Retry reservation floor remembers its value from before the last OOM"
   attempt5.inherit_retry_reservation_floor_before_last_oom(attempt4);
   CHECK(attempt5.get_retry_reservation_floor() == 2 * first_floor);
 }
+
+TEST_CASE("Paimon scan admission returns the same task to the scheduler before execution",
+          "[gpu_pipeline_executor][paimon_append_schedule]")
+{
+  using namespace std::chrono_literals;
+  namespace pl = sirius::pipeline;
+  enum class scenario { full, release, cancel, impossible };
+  auto const mode =
+    GENERATE(scenario::full, scenario::release, scenario::cancel, scenario::impossible);
+  CAPTURE(mode);
+  struct observations {
+    std::atomic<size_t> bypass{}, followers{}, early{}, requeues{};
+    std::atomic<bool> large_started{};
+  };
+  struct scan_task final : oom_test_task_base {
+    using oom_test_task_base::oom_test_task_base;
+    size_t bytes{kReservationSize};
+    std::shared_ptr<observations> seen;
+    pl::reservation_size_info get_estimated_reservation_size_info(
+      cucascade::memory::memory_space const*) const override
+    {
+      if (get_task_id() == 71 &&
+          _local_state->cast<pl::gpu_pipeline_task_local_state>().paimon_ticket)
+        ++seen->requeues;
+      pl::reservation_size_info info;
+      info.reservation_size = bytes;
+      if (get_task_id() != 70) info.paimon_scan_floor = bytes;
+      return info;
+    }
+    void execute(::cuda::stream_ref) override
+    {
+      auto& local      = _local_state->cast<pl::gpu_pipeline_task_local_state>();
+      auto reservation = local.release_reservation();
+      if (!reservation || reservation->size() < bytes || local.retry_count)
+        throw std::logic_error("invalid Paimon startup");
+      if (get_task_id() == 70) {
+        ++seen->bypass;
+      } else if (get_task_id() == 71) {
+        if (seen->large_started.exchange(true)) throw std::logic_error("duplicate scan");
+        ++_global_state->cast<oom_test_global_state>().completed_count;
+        get_completion_handler()->mark_completed();
+      } else {
+        if (!seen->large_started.load()) ++seen->early;
+        ++seen->followers;
+      }
+    }
+  };
+
+  oom_test_fixture f;
+  REQUIRE(f.setup(1, "paimon-reserve"));
+  auto state = std::make_shared<oom_test_global_state>();
+  state->set_completion_handler(f.completion);
+  auto done     = f.completion->get_awaitable();
+  auto seen     = std::make_shared<observations>();
+  auto schedule = [&](uint64_t id, size_t bytes) {
+    auto task = std::make_unique<scan_task>(
+      id, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), state);
+    task->seen  = seen;
+    task->bytes = bytes;
+    f.executor->schedule(std::move(task));
+  };
+  auto until = [](auto condition) {
+    auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!condition() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    return condition();
+  };
+  auto const id    = sirius::make_query_id(0);
+  auto const limit = f.mem_space->get_max_memory();
+  REQUIRE(limit > kReservationSize);
+  auto const blocked = mode == scenario::release || mode == scenario::cancel;
+  auto hold =
+    blocked ? f.mem_space->make_reservation_or_null(limit - kReservationSize / 2) : nullptr;
+  if (blocked) REQUIRE(hold);
+  f.executor->start();
+  schedule(71, mode == scenario::impossible ? limit + 1 : kReservationSize);
+  constexpr size_t competitors = 20;
+  if (blocked) {
+    REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 1; }));
+    auto since = std::chrono::steady_clock::now();
+    // A non-scan release task can dispatch on the sole worker while the
+    // larger scan waits. A timer must not repeatedly dispatch the blocked task.
+    schedule(70, kReservationSize / 8);
+    REQUIRE(until([&] { return seen->bypass.load() == 1; }));
+    if (mode == scenario::cancel) {
+      f.completion->report_error("cancel while waiting");
+      REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
+    } else {
+      std::this_thread::sleep_until(since + 100ms);
+      for (size_t i = 0; i < competitors; ++i) {
+        schedule(72 + i, kReservationSize / 8);
+        std::this_thread::sleep_for(10ms);
+      }
+      REQUIRE(
+        until([&] { return f.lifecycle.diagnostics().back().memory_waiters == competitors + 1; }));
+      std::this_thread::sleep_until(since + 10s);
+      REQUIRE(done.wait_for(0s) == std::future_status::timeout);
+      REQUIRE(seen->early.load() == 0);
+    }
+    REQUIRE(seen->requeues.load() == 0);
+    REQUIRE(state->completed_count.load() == 0);
+    hold.reset();
+  }
+  REQUIRE(done.wait_for(10s) == std::future_status::ready);
+  if (mode == scenario::impossible) {
+    REQUIRE_THROWS_AS(done.get(), std::length_error);
+  } else if (mode == scenario::cancel) {
+    REQUIRE_THROWS_WITH(done.get(), "cancel while waiting");
+  } else {
+    REQUIRE_NOTHROW(done.get());
+  }
+  if (mode == scenario::release) {
+    REQUIRE(until([&] { return seen->followers.load() == competitors; }));
+    REQUIRE(seen->requeues.load() == 1);
+    REQUIRE(seen->early.load() == 0);
+  }
+  sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, id);
+  f.executor->stop();
+  REQUIRE(state->completed_count.load() ==
+          (mode == scenario::full || mode == scenario::release ? 1 : 0));
+  REQUIRE(f.mem_space->get_total_reserved_memory() == 0);
+}

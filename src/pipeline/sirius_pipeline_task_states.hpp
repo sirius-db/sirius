@@ -54,6 +54,7 @@ struct reservation_size_info {
   /// The input excludes the task from the pipeline's memory history
   /// (operator_data::exclude_from_memory_history): no estimate is read from it, no peak written.
   bool exclude_from_history = false;
+  std::size_t paimon_scan_floor{}, paimon_scan_id{}, paimon_unit{}, original_request{};
 };
 
 /**

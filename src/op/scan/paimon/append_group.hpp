@@ -64,19 +64,22 @@ struct group_limits {
   uint64_t compressed_bytes, host_bytes, device_bytes;
   // Reserved separately from compressed inputs and output buffers.
   uint64_t footer_bytes_per_file, workspace_bytes;
+  // Separate from the legacy Append decoder cap. Zero adds no further limit.
+  uint64_t grant_limit{};
 };
 
 struct group_size {
   std::size_t files{};
   uint64_t rows{}, compressed_bytes{}, host_bytes{}, device_bytes{}, bitmap_bytes{},
-    delivery_bytes{};
+    delivery_bytes{}, reduction_bytes{};
 
-  // The final pipeline copy overlaps both the decoder and the reduction.
-  uint64_t post_decode_bytes(uint64_t limit) const
+  // device_bytes is the full grant. Neither the reduction nor the final
+  // pipeline copy may lend space to the decoder.
+  uint64_t decode_bytes() const
   {
-    if (device_bytes >= limit || !delivery_bytes || delivery_bytes >= limit - device_bytes)
-      throw std::length_error("No Paimon reduction budget");
-    return limit - device_bytes - delivery_bytes;
+    if (delivery_bytes >= device_bytes || reduction_bytes >= device_bytes - delivery_bytes)
+      throw std::length_error("Invalid Paimon group grant");
+    return device_bytes - delivery_bytes - reduction_bytes;
   }
 };
 
@@ -192,22 +195,33 @@ inline group_size next_group(std::span<file const> files,
     // The final release() copies the visible view into the pipeline allocator
     // while the decoded and filtered tables are both live. Leave room for both
     // the filtered output and that copy, even if every row survives.
-    auto delivery  = dv ? columns * per_column : 0;
-    auto remaining = limits.device_bytes - decode_bytes;
+    auto delivery      = merge ? 0 : columns * per_column;
+    auto remaining     = limits.device_bytes - decode_bytes;
+    uint64_t reduction = 0;
     if (dv) {
       // Unknown hits at admission. W is bounded by the full packed bitmap.
       // One 16-byte run per full file shares the upload. BOOL8 is separate.
       // apply_deletion_vectors charges only selected windows, zero on no hits.
       auto masks = rounded_device_bytes(bitmap + 16 * (g.files + 1)) + rounded_device_bytes(rows);
       if (masks > remaining || delivery > (remaining - masks) / 2) break;
+      reduction = masks + delivery;
+    }
+    if (delivery > UINT64_MAX - decode_bytes - reduction)
+      throw std::overflow_error("Paimon delivery grant overflow");
+    auto const total = decode_bytes + reduction + delivery;
+    if (limits.grant_limit && total > limits.grant_limit) {
+      if (g.files) break;
+      throw std::length_error("Paimon group needs " + std::to_string(total) +
+                              " device bytes, available " + std::to_string(limits.grant_limit));
     }
     g = {g.files + 1,
          rows,
          bytes,
          bytes + bitmap + (g.files + 1) * limits.footer_bytes_per_file,
-         decode_bytes,
+         total,
          bitmap,
-         delivery};
+         delivery,
+         reduction};
   }
   if (!g.files && !files.empty()) throw std::length_error("Paimon file exceeds decode budget");
   return g;
@@ -215,10 +229,11 @@ inline group_size next_group(std::span<file const> files,
 
 // Reject deterministic file-size and row-count failures before admitting
 // any work. This does not reserve capacity or advance the live cursor.
-inline void validate_input(std::span<std::shared_ptr<append_split const> const> splits,
-                           group_limits limits)
+inline std::vector<group_size> validate_input(
+  std::span<std::shared_ptr<append_split const> const> splits, group_limits limits)
 {
   validate_input(splits);
+  std::vector<group_size> groups;
   for (auto const& split : splits) {
     if (split->admission == append_split::eligibility::merge)
       throw std::invalid_argument("MERGE requires a complete layout");
@@ -228,8 +243,10 @@ inline void validate_input(std::span<std::shared_ptr<append_split const> const> 
                                     split->projection().size(),
                                     limits,
                                     split->admission == append_split::eligibility::raw_dv);
-      remaining        = remaining.subspan(group.files);
+      groups.push_back(group);
+      remaining = remaining.subspan(group.files);
     }
   }
+  return groups;
 }
 }  // namespace sirius::op::scan::paimon_parquet

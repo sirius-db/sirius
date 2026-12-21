@@ -36,6 +36,7 @@
 
 #include <cucascade/cudf/datasource.hpp>
 
+#include <chrono>
 #include <memory>
 #include <span>
 #include <vector>
@@ -83,6 +84,14 @@ class column_chunk_range_cache {
   std::unique_ptr<cudf::io::parquet::experimental::hybrid_scan_reader> _reader;
 };
 
+// Optional diagnostic for a single call. General readers interleave reads
+// and decode. Only bulk has a distinct logical device-read completion.
+struct parquet_read_metrics {
+  using clock = std::chrono::steady_clock;
+  clock::time_point issued{}, joined{}, decode_begin{}, retired{};
+  std::size_t device_read_bytes{};
+};
+
 /// Materialize @p sources into one table.
 ///
 /// Takes one of two routes, picked from what the backend says it wants:
@@ -115,6 +124,13 @@ class column_chunk_range_cache {
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
   ::cuda::mr::device_resource_ref mr);
+[[nodiscard]] std::unique_ptr<cudf::table> materialize_parquet_profiled(
+  std::span<parquet_source const> sources,
+  cudf::io::parquet_reader_options const& options,
+  std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr,
+  parquet_read_metrics* metrics);
 
 /// Whether @c materialize_parquet would take the bulk route for @p sources and
 /// @p options.  Exposed so a caller can decide *before* paying to build the

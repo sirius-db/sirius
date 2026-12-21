@@ -12,5 +12,6 @@ gpu_ingestible::preparation_source make_packed_append_source(
   group_limits limits,
   reserve_group reserve,
   std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
-  io::ioctx_resolver resolve);
+  io::ioctx_resolver resolve,
+  group_hooks hooks = {});
 }  // namespace sirius::op::scan::paimon_parquet

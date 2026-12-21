@@ -1,6 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/append_packing.hpp"
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
 #endif
 
@@ -61,7 +61,21 @@ TEST_CASE("Paimon append groups include staging, masks and workspace at exact li
   REQUIRE(g.files == 2);
   REQUIRE(g.rows == 28);
   REQUIRE(g.host_bytes == 264);
-  REQUIRE(g.device_bytes == 1736);
+  REQUIRE(g.decode_bytes() == 1736);
+  REQUIRE(g.delivery_bytes == 1024);
+  REQUIRE(g.reduction_bytes == 0);
+  REQUIRE(g.device_bytes == 2760);
+  SECTION("full grant has its own limit")
+  {
+    auto capped        = limits;
+    capped.grant_limit = g.device_bytes;
+    REQUIRE(next_group(f, 2, capped).files == 2);
+    --capped.grant_limit;
+    auto one = next_group(f, 2, capped);
+    REQUIRE(one.files == 1);
+    capped.grant_limit = one.device_bytes - 1;
+    REQUIRE_THROWS_AS(next_group(f, 2, capped), std::length_error);
+  }
   REQUIRE(next_group(std::span{f}.subspan(g.files), 2, limits).rows == 19);
   auto check_limit = [&](char const* name, auto change) {
     DYNAMIC_SECTION(name)
@@ -105,12 +119,12 @@ TEST_CASE("Paimon append sizes consecutive groups for the projection and availab
   auto both              = next_group(remaining, 2, limits);
   REQUIRE(both.files == 2);
   REQUIRE(both.rows == 2049);
-  REQUIRE(both.device_bytes == limits.device_bytes);
+  REQUIRE(both.decode_bytes() == limits.device_bytes);
   --limits.device_bytes;
   auto one = next_group(remaining, 2, limits);
   REQUIRE(one.files == 1);
   REQUIRE(one.rows == 2048);
-  REQUIRE(one.device_bytes == limits.workspace_bytes + 2500000 + 2 * (16384 + 256));
+  REQUIRE(one.decode_bytes() == limits.workspace_bytes + 2500000 + 2 * (16384 + 256));
 }
 
 TEST_CASE("Paimon append rejects impossible expansion before reservation",
@@ -250,7 +264,7 @@ TEST_CASE("Paimon MERGE reads metadata and payload before resolving versions",
   reject("DV route", [&] { split.admission = append_split::eligibility::raw_dv; });
 }
 
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_MOR
 TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
           "[scan][paimon_append_host][paimon_mor]")
 {
@@ -263,20 +277,21 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
   auto const decode    = next_group(files, 4, limits, false, true);
   auto const copy      = 2 * decoded_column_bytes(decode.rows);
   auto const workspace = deduplicate_workspace(layout, limits.files);
-  limits.device_bytes  = decode.device_bytes + copy + workspace;
-  auto q               = charge();
+  REQUIRE(charge().device_bytes == decode.decode_bytes() + copy + workspace);
+  limits.device_bytes = decode.decode_bytes() + copy + workspace;
+  auto q              = charge();
   REQUIRE(q.files == 2);
   REQUIRE(q.rows == 2 * rows);
-  REQUIRE(q.device_bytes == 16 * mib + 64 * mib + 3 * decoded_column_bytes(rows * 2) +
-                              decoded_column_bytes(rows * 2, 1));
+  REQUIRE(q.decode_bytes() == 16 * mib + 64 * mib + 3 * decoded_column_bytes(rows * 2) +
+                                decoded_column_bytes(rows * 2, 1));
   REQUIRE(q.delivery_bytes == 25610240);
-  REQUIRE(q.post_decode_bytes(limits.device_bytes) == workspace);
+  REQUIRE(q.reduction_bytes == workspace);
   SECTION("one byte short")
   {
     --limits.device_bytes;
     REQUIRE_THROWS_AS(charge(), std::length_error);
     ++limits.device_bytes;
-    REQUIRE(charge().post_decode_bytes(limits.device_bytes) == workspace);
+    REQUIRE(charge().reduction_bytes == workspace);
   }
   SECTION("only one compressed input fits")
   {
@@ -318,14 +333,20 @@ TEST_CASE("Paimon DV reserves aligned window descriptors, mask and both copies",
   // two run descriptors. With them the upload rounds to 512 bytes.
   std::vector<file> files{{"/a", 1024, 960, 0}, {"/b", 1024, 960, 0}};
   group_limits limits{2, 2048, 4096, 1 << 20, 32, 1024};
-  auto const decode   = next_group(files, 2, limits);
-  auto const copy     = 2 * decoded_column_bytes(1920);
-  limits.device_bytes = decode.device_bytes + 2 * copy + 512 + 2048;
+  auto const decode = next_group(files, 2, limits);
+  auto const copy   = 2 * decoded_column_bytes(1920);
+  REQUIRE(next_group(files, 2, limits, true).device_bytes ==
+          decode.decode_bytes() + 2 * copy + 512 + 2048);
+  limits.device_bytes = decode.decode_bytes() + 2 * copy + 512 + 2048;
   auto exact          = next_group(files, 2, limits, true);
   REQUIRE(exact.files == 2);
+  REQUIRE(exact.decode_bytes() == decode.decode_bytes());
+  auto corrupt         = exact;
+  corrupt.device_bytes = exact.delivery_bytes + exact.reduction_bytes;
+  REQUIRE_THROWS_AS(corrupt.decode_bytes(), std::length_error);
   REQUIRE(exact.bitmap_bytes == 240);
   REQUIRE(exact.host_bytes == 2048 + 64 + 240);
-  REQUIRE(exact.post_decode_bytes(limits.device_bytes) == copy + 512 + 2048);
+  REQUIRE(exact.reduction_bytes == copy + 512 + 2048);
   --limits.device_bytes;
   REQUIRE(next_group(files, 2, limits, true).files == 1);
 }
@@ -376,14 +397,28 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
   REQUIRE_FALSE(admit_chunk(1, remaining, true));
   REQUIRE_THROWS_AS(admit_chunk(1, remaining, false), std::length_error);
   append_progress progress;
-  size_t index = 0, first = 0;
-  progress.publish(2);
-  progress.advance(reads, index, first);
-  progress.advance(reads, index, first);
-  REQUIRE(reads[index]->files[first].path == "/p/2");
-  progress.publish(2);
-  progress.advance(reads, index, first);
-  REQUIRE(reads[index]->files[first].path == "/p/4");
+  auto a = progress.next(3).value();
+  REQUIRE(progress.next(3)->index == a.index);
+  progress.claimed(a);
+  auto b = progress.next(3).value();
+  progress.claimed(b);
+  REQUIRE(a.index == 0);
+  REQUIRE(b.index == 1);
+  progress.publish(b, 4, 4);
+  progress.publish(a, 2, 4);
+  auto tail = progress.next(3).value();
+  REQUIRE(progress.next(3)->first == tail.first);
+  progress.claimed(tail);
+  REQUIRE(reads[tail.index]->files[tail.first].path == "/p/2");
+  auto last = progress.next(3).value();
+  progress.claimed(last);
+  REQUIRE(last.index == 2);
+  REQUIRE_FALSE(progress.next(3));
+  progress.publish(last, 1, 1);
+  REQUIRE_FALSE(progress.finished(3));
+  REQUIRE_THROWS_AS(progress.publish(tail, 3, 4), std::logic_error);
+  progress.publish(tail, 2, 4);
+  REQUIRE(progress.finished(3));
   for (auto route : {append_split::eligibility::merge, append_split::eligibility::raw_dv}) {
     owner->front().admission = route;
     REQUIRE(pack_append_reads(inputs, limits).empty());

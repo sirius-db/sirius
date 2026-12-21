@@ -144,17 +144,29 @@ target_sources(
 
 add_subdirectory(scan/arrow)
 
-# The SDK-independent decoder remains available to standalone builds. The
-# descriptor-backed scan needs all three production adapters.
-if(SIRIUS_ENABLE_PAIMON_SDK AND SIRIUS_PAIMON_SPLIT_DESCRIPTOR
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/paimon_append_plan.hpp"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/sdk_deletion_vectors.hpp"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/sdk_merge_decode.hpp")
+if(SIRIUS_PAIMON_NATIVE_SCAN)
+  if(NOT SIRIUS_ENABLE_PAIMON_SDK OR NOT SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    message(FATAL_ERROR "Native Paimon Append requires SDK and split descriptor support")
+  endif()
+  set(_paimon_required paimon_append_plan.hpp paimon_append_plan.cpp paimon_split.hpp)
+  if(SIRIUS_PAIMON_DV)
+    list(APPEND _paimon_required sdk_deletion_vectors.hpp deletion_visibility.hpp)
+  endif()
+  if(SIRIUS_PAIMON_MOR)
+    list(APPEND _paimon_required sdk_merge_decode.hpp sdk_merge_plan.hpp merge_group.hpp)
+  endif()
+  foreach(_file IN LISTS _paimon_required)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/${_file}")
+      message(FATAL_ERROR "Missing requested Paimon implementation: ${_file}")
+    endif()
+  endforeach()
   target_sources(sirius_objects PRIVATE scan/paimon/append_scan.cpp)
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/scan/paimon/append_scan.cpp"
                TARGET_DIRECTORY sirius_objects APPEND PROPERTY
                INCLUDE_DIRECTORIES "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
-  set(SIRIUS_PAIMON_NATIVE_SCAN ON PARENT_SCOPE)
-  set_property(GLOBAL PROPERTY SIRIUS_PAIMON_NATIVE_SCAN ON)
-  target_compile_definitions(sirius_objects PRIVATE SIRIUS_PAIMON_NATIVE_SCAN=1)
+  foreach(_feature NATIVE_SCAN DV MOR)
+    if(SIRIUS_PAIMON_${_feature})
+      target_compile_definitions(sirius_objects PRIVATE SIRIUS_PAIMON_${_feature}=1)
+    endif()
+  endforeach()
 endif()

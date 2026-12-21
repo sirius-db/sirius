@@ -1,10 +1,16 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/append_scan.hpp"
 
+#include "log/logging.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
+#ifdef SIRIUS_PAIMON_DV
 #include "op/scan/paimon/sdk_deletion_vectors.hpp"
+#endif
+#ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/sdk_merge_decode.hpp"
+#include "op/scan/paimon/sdk_merge_plan.hpp"
+#endif
 
 #include <rmm/cuda_device.hpp>
 
@@ -67,12 +73,30 @@ void trace_decode(prepared_group const& g, uint64_t scan_id, bool packed)
   auto path = std::getenv("SIRIUS_PAIMON_TRACE");
   if (!path || !*path) return;
   auto const& split = *g.split;
+  SIRIUS_LOG_DEBUG(
+    "Paimon scan {} unit {} granted host {} device {} accepted host {} d {} r {} p {}",
+    scan_id,
+    g.unit,
+    g.granted_host,
+    g.granted_device,
+    g.charge.host_bytes,
+    g.charge.decode_bytes(),
+    g.charge.reduction_bytes,
+    g.charge.delivery_bytes);
   for (size_t i = 0; i < g.charge.files; ++i) {
     auto const& f = split.files.at(g.first_file + i);
     std::ostringstream line;
     line << R"({"event":"decode","backend":"cudf","scan_id":)" << scan_id << R"(,"snapshot_id":)"
          << split.snapshot_id << R"(,"split_index":)" << split.split_index << R"(,"file_index":)"
          << g.first_file + i << R"(,"rows":)" << f.row_count;
+    // One group measurement, never multiply it by the number of files.
+    if (!i && g.metrics.device_read_bytes) {
+      auto const& m = g.metrics;
+      using ns      = std::chrono::nanoseconds;
+      line << R"(,"device_read_bytes":)" << m.device_read_bytes << R"(,"device_read_wall_ns":)"
+           << std::chrono::duration_cast<ns>(m.joined - m.issued).count() << R"(,"decode_join_ns":)"
+           << std::chrono::duration_cast<ns>(m.retired - m.decode_begin).count();
+    }
     // Physical indices join to consume. Each packed source has one file.
     if (packed)
       line << R"(,"source_split_index":)" << split.split_index + g.first_file + i
@@ -89,6 +113,7 @@ void trace_decode(prepared_group const& g, uint64_t scan_id, bool packed)
     for (size_t j = 0; j < groups.size(); ++j)
       line << (j ? "," : "") << groups[j];
     line << "]";
+#ifdef SIRIUS_PAIMON_DV
     if (split.admission == append_split::eligibility::raw_dv) {
       auto bits = std::get_if<std::vector<uint8_t>>(&g.deletions.at(i).mask);
       line << R"(,"has_dv":)" << (bits ? "true" : "false") << R"(,"deleted_positions":[)";
@@ -100,17 +125,19 @@ void trace_decode(prepared_group const& g, uint64_t scan_id, bool packed)
       }
       line << R"(],"deleted_rows":)" << count;
     }
+#endif
     write_event(path, line);
   }
 }
 
+#ifdef SIRIUS_PAIMON_DV
 // Failed stream retirement can retain the input inside apply_deletion_vectors.
 // Anchor its allocator there too, and keep it until the filtered table is gone.
 struct visibility_input {
   std::unique_ptr<decoded_group> decoded;
   rmm::mr::limiting_resource_adaptor device;
   visibility_input(std::unique_ptr<decoded_group> data,
-                   rmm::device_async_resource_ref mr,
+                   ::cuda::mr::device_resource_ref mr,
                    size_t bytes)
     : decoded(std::move(data)),
       device(cuda::mr::any_resource<cuda::mr::device_accessible>{mr}, bytes)
@@ -123,13 +150,12 @@ struct visible_group {
 };
 
 owning_table_view visible(std::unique_ptr<decoded_group> data,
-                          size_t limit,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr,
+                          ::cuda::mr::device_resource_ref mr,
                           std::stop_token stop)
 {
   auto const& g  = data->source();
-  auto remaining = g.charge.post_decode_bytes(limit);
+  auto remaining = g.charge.reduction_bytes;
   if (remaining < g.charge.delivery_bytes) throw std::length_error("No Paimon DV output budget");
   visible_group work{std::make_shared<visibility_input>(std::move(data), mr, remaining), {}};
   auto& input = *work.input->decoded;
@@ -138,7 +164,7 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                                        input.take_deletions(),
                                        {g.charge.bitmap_bytes, remaining - g.charge.delivery_bytes},
                                        stream,
-                                       rmm::device_async_resource_ref{work.input->device},
+                                       ::cuda::mr::device_resource_ref{work.input->device},
                                        stop);
   auto view   = work.output.view();
   if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
@@ -154,6 +180,8 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
   return owning_table_view{std::move(work), view};
 }
 
+#endif
+#ifdef SIRIUS_PAIMON_MOR
 void trace_merge(append_group_identity const& g, merge_stats stats, cudf::size_type rows)
 {
   auto path = std::getenv("SIRIUS_PAIMON_TRACE");
@@ -168,15 +196,16 @@ void trace_merge(append_group_identity const& g, merge_stats stats, cudf::size_t
   write_event(path, line);
 }
 
+#endif
 class append_source final : public gpu_ingestible {
   scan_binding info_;
   std::vector<size_t> order_;
   plan_ptr plan_;
   physical_inputs reads_;
   group_limits limits_;
-  reserve_group reserve_;
   uint64_t scan_id_;
-  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup_;
+  preparation_source source_;
+  std::shared_ptr<io::ioctx_resolver> resolver_ = std::make_shared<io::ioctx_resolver>();
 
  public:
   append_source(plan_ptr plan,
@@ -184,17 +213,20 @@ class append_source final : public gpu_ingestible {
                 group_limits limits,
                 reserve_group reserve,
                 uint64_t scan_id,
-                std::function<void(scan_manager::preparation_wakeup)> bind_wakeup)
-    : plan_(std::move(plan)),
-      limits_(limits),
-      reserve_(std::move(reserve)),
-      scan_id_(scan_id),
-      bind_wakeup_(std::move(bind_wakeup))
+                std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+                group_hooks hooks)
+    : plan_(std::move(plan)), limits_(limits), scan_id_(scan_id)
   {
     bool const dv    = plan_ && plan_->admission == paimon_append_plan::decision::raw_dv;
     bool const merge = plan_ && plan_->admission == paimon_append_plan::decision::merge;
-    if (!scan_id_ || !contract || !reserve_ || !bind_wakeup_ || !plan_ || !plan_->owner ||
-        (!dv && !merge && plan_->admission != paimon_append_plan::decision::raw) ||
+#ifndef SIRIUS_PAIMON_DV
+    if (dv) throw std::invalid_argument("Native Paimon DV disabled");
+#endif
+#ifndef SIRIUS_PAIMON_MOR
+    if (merge) throw std::invalid_argument("Native Paimon MOR disabled");
+#endif
+    if (!scan_id_ || !contract || !reserve || !bind_wakeup || !hooks.register_bounds || !plan_ ||
+        !plan_->owner || (!dv && !merge && plan_->admission != paimon_append_plan::decision::raw) ||
         !plan_->snapshot_id || plan_->fields.empty() || plan_->schema_id != 0)
       throw std::invalid_argument("Expected a bound Paimon scan plan");
     auto const& inputs = plan_->raw_splits;
@@ -233,10 +265,14 @@ class append_source final : public gpu_ingestible {
         info_.paths.push_back(f.path);
     }
     if (!dv && !merge) {
+      bool bound = true;
       for (size_t i = 0; i < inputs.size(); ++i)
-        if (!plan_->descriptor(i)) return;
-      reads_ = pack_append_reads(inputs, limits_);
+        if (!plan_->descriptor(i)) bound = false;
+      if (bound) reads_ = pack_append_reads(inputs, limits_);
     }
+    // Register all bounds before lowering. Only the IO context arrives later,
+    // on the query thread before the coordinator can publish the first job.
+    source_ = build_source(std::move(reserve), std::move(bind_wakeup), std::move(hooks));
   }
   std::pair<uint64_t, int64_t> identity() const noexcept { return {scan_id_, *plan_->snapshot_id}; }
   ingestible_table_info const& table_info() const noexcept override { return info_; }
@@ -252,42 +288,62 @@ class append_source final : public gpu_ingestible {
   }
   preparation_source make_preparation_source(io::ioctx_resolver resolve) override
   {
+    if (!resolve || !source_.try_claim) throw std::logic_error("Invalid Paimon source binding");
+    *resolver_ = std::move(resolve);
+    return std::exchange(source_, preparation_source{});
+  }
+
+ private:
+  preparation_source build_source(reserve_group reserve,
+                                  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+                                  group_hooks hooks)
+  {
+    io::ioctx_resolver resolve = [slot = resolver_](std::string_view path) {
+      return (*slot)(path);
+    };
     // Each split aliases the SDK plan owner. The existing group_owner keeps
     // this alias and the budget lease through the last read of the device view.
     keyed_read keyed;
+#ifdef SIRIUS_PAIMON_DV
     if (plan_->admission == paimon_append_plan::decision::raw_dv) {
       keyed.read = [plan = plan_](prepared_group const& g,
                                   scan_manager::preparation_stop_token stop) {
-        return read_sdk_deletions(plan->descriptor(g.split->split_index),
+        return read_sdk_deletions(plan->dv_mutex(),
+                                  plan->descriptor(g.split->split_index),
                                   g.first_file,
                                   g.positions,
                                   g.charge.bitmap_bytes,
                                   stop.token());
       };
-    } else if (plan_->admission == paimon_append_plan::decision::merge) {
+    }
+#endif
+#ifdef SIRIUS_PAIMON_MOR
+    if (plan_->admission == paimon_append_plan::decision::merge) {
       keyed.merge = [plan = plan_, max_runs = limits_.files](size_t i) {
         return make_merge_layout(*plan->descriptor(i), max_runs);
       };
     }
+#endif
     if (!reads_.empty())
       return make_packed_append_source(reads_,
                                        info_.contract_id,
                                        scan_id_,
                                        limits_,
-                                       std::exchange(reserve_, {}),
-                                       std::exchange(bind_wakeup_, {}),
-                                       std::move(resolve));
+                                       std::move(reserve),
+                                       std::move(bind_wakeup),
+                                       std::move(resolve),
+                                       std::move(hooks));
     return make_append_source(plan_->raw_splits,
                               info_.contract_id,
                               scan_id_,
                               limits_,
-                              std::exchange(reserve_, {}),
-                              std::exchange(bind_wakeup_, {}),
+                              std::move(reserve),
+                              std::move(bind_wakeup),
                               std::move(resolve),
-                              std::move(keyed));
+                              std::move(keyed),
+                              std::move(hooks));
   }
 
- private:
   filtered_table materialize_metadata_to_table(
     scan_info const& input,
     cucascade::memory::memory_space const& space,
@@ -310,21 +366,23 @@ class append_source final : public gpu_ingestible {
         throw std::invalid_argument("Wrong Paimon physical read");
       expected = it->get();
     }
+    running_group running;
     auto result = decode_scheduled(input,
                                    info_.contract_id,
                                    scan_id_,
                                    stream,
                                    space.get_default_allocator(),
                                    scan_manager::preparation_stop_token{execution.stop},
-                                   expected);
+                                   expected,
+                                   &running);
     trace_decode(result->source(), scan_id_, !reads_.empty());
     filtered_table out;
     out.state = filter_state::ROW_FILTERED_AND_PROJECTED;
+#ifdef SIRIUS_PAIMON_MOR
     if (group->merge) {
-      auto workspace = result->source().charge.post_decode_bytes(limits_.device_bytes);
+      auto workspace = result->source().charge.reduction_bytes;
       merge_stats stats{};
       out.table = merge_decoded(std::move(result),
-                                *plan_->descriptor(group->split_index),
                                 limits_.files,
                                 workspace,
                                 stream,
@@ -332,18 +390,25 @@ class append_source final : public gpu_ingestible {
                                 scan_manager::preparation_stop_token{execution.stop},
                                 stats);
       trace_merge(*group, stats, out.table.view().num_rows());
-    } else if (group->raw_dv) {
+    } else
+#endif
+#ifdef SIRIUS_PAIMON_DV
+      if (group->raw_dv) {
       // Original physical positions are invalid after compaction.
-      out.table = visible(std::move(result),
-                          limits_.device_bytes,
-                          stream,
-                          space.get_default_allocator(),
-                          execution.stop);
-    } else {
+      out.table = visible(std::move(result), stream, space.get_default_allocator(), execution.stop);
+    } else
+#endif
+    {
       auto view          = result->view();
       out.lineage_record = std::make_shared<row_lineage const>(result->source().positions);
       out.table          = owning_table_view{std::move(result), view};
     }
+    // The release copy uses the pipeline allocator, which outlives this
+    // call. Every projected field is fixed-width and at most eight bytes.
+    auto const delivered = out.table.view();
+    if (uint64_t(delivered.num_rows()) > group->rows ||
+        size_t(delivered.num_columns()) != order_.size())
+      throw std::length_error("Paimon delivery exceeds the admitted shape");
     out.attempt       = execution.attempt;
     out.logical_input = execution.logical_input;
     return out;
@@ -379,9 +444,23 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   group_limits limits,
   reserve_group reserve,
   uint64_t scan_id,
-  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup)
+  std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
+  size_t window,
+  std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds,
+  std::function<void(std::shared_ptr<void const> const&)> start_group,
+  std::function<void(std::shared_ptr<void const> const&)> finish_group,
+  std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident)
 {
-  return std::make_shared<append_source>(
-    std::move(plan), contract, limits, std::move(reserve), scan_id, std::move(bind_wakeup));
+  return std::make_shared<append_source>(std::move(plan),
+                                         contract,
+                                         limits,
+                                         std::move(reserve),
+                                         scan_id,
+                                         std::move(bind_wakeup),
+                                         group_hooks{window,
+                                                     std::move(register_bounds),
+                                                     std::move(start_group),
+                                                     std::move(finish_group),
+                                                     std::move(reserve_resident)});
 }
 }  // namespace sirius::op::scan::paimon_parquet

@@ -31,6 +31,7 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -91,6 +92,12 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
 
   /// Number of times this task has been retried due to OOM (0 = first attempt).
   uint32_t retry_count = 0;
+  // A reservation miss returns this same unconsumed task to the scheduler.
+  struct admission_ticket {
+    uint64_t number;
+    std::chrono::steady_clock::time_point since;
+  };
+  std::shared_ptr<admission_ticket const> paimon_ticket;
   /// Task ID of the original (non-retried) task; only meaningful when retry_count > 0.
   std::optional<uint64_t> original_task_id = std::nullopt;
 

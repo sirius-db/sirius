@@ -3,36 +3,68 @@
 
 #include "op/scan/paimon/append_group.hpp"
 
-#include <atomic>
+#include <deque>
+#include <mutex>
 #include <utility>
 
 namespace sirius::op::scan::paimon_parquet {
 using physical_inputs = std::vector<std::shared_ptr<append_split const>>;
 
-// A single metadata job may shorten its read at a footer boundary.
-// Publish the actual width together with the existing coalescer handoff.
-struct append_progress {
-  std::atomic_bool busy{false};
-  size_t completed{};
+// Only a shortened pack depends on its previous footer. The coordinator
+// owns the next fresh index and retains a denied cursor. The coalescer
+// publishes a continuation only after accepting the prepared prefix.
+class append_progress {
+ public:
+  struct cursor {
+    size_t index, first;
+  };
 
-  void publish(size_t files) noexcept
+  std::optional<cursor> next(size_t count)
   {
-    completed = files;
-    busy.store(false);
+    std::lock_guard lock(mutex_);
+    if (!tails_.empty()) return tails_.front();
+    if (next_ == count) return {};
+    return cursor{next_, 0};
   }
 
-  // Only the claim owner calls this after observing !busy. Retrying a
-  // denied reservation at the same cursor cannot consume the width twice.
-  void advance(physical_inputs const& reads, size_t& index, size_t& first)
+  // A tail may arrive during reservation. Commit only the original
+  // selection, and only after both the lease and the job exist.
+  void claimed(cursor selected)
   {
-    if (completed > reads[index]->files.size() - first)
-      throw std::logic_error("Invalid Paimon read progress");
-    first += std::exchange(completed, 0);
-    if (first == reads[index]->files.size()) {
-      ++index;
-      first = 0;
+    std::lock_guard lock(mutex_);
+    if (!selected.first) {
+      if (selected.index != next_) throw std::logic_error("Stale Paimon pack");
+      ++next_;
+      return;
     }
+    if (tails_.empty() || tails_.front().index != selected.index ||
+        tails_.front().first != selected.first)
+      throw std::logic_error("Stale Paimon pack suffix");
+    tails_.pop_front();
   }
+
+  void publish(cursor from, size_t accepted, size_t total)
+  {
+    if (!accepted || from.first >= total || accepted > total - from.first)
+      throw std::logic_error("Invalid Paimon pack progress");
+    std::lock_guard lock(mutex_);
+    from.first += accepted;
+    if (from.first < total)
+      tails_.push_back(from);
+    else
+      ++finished_;
+  }
+
+  bool finished(size_t count)
+  {
+    std::lock_guard lock(mutex_);
+    return finished_ == count;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::deque<cursor> tails_;
+  size_t next_{}, finished_{};
 };
 
 // Return false only at a legal boundary between independent files.

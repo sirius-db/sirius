@@ -3,7 +3,7 @@
 
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/paimon/append_decoder.hpp"
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_group.hpp"
 #endif
 
@@ -14,20 +14,31 @@ struct append_group_identity {
   int64_t snapshot_id;
   bool raw_dv{};
   bool merge{};
+  uint64_t granted_device{};
 };
 std::optional<append_group_identity> append_identity(scan_info const&) noexcept;
 std::unique_ptr<batch_coalescer> make_append_coalescer(size_t bytes);
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 // A scheduled input cannot be replayed once its unique payload has moved.
+std::optional<append_group_identity> append_input_identity(operator_data const*) noexcept;
 bool append_input_consumed(operator_data const* input) noexcept;
 
 #endif
 
+struct group_hooks {
+  size_t window{};
+  std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds;
+  std::function<void(std::shared_ptr<void const> const&)> start_group, finish_group;
+  std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident;
+};
+
 // The metadata worker reads each DV against the admitted original file positions.
 struct keyed_read {
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_MOR
   std::function<merge_layout(size_t)> merge;
+#endif
+#ifdef SIRIUS_PAIMON_DV
   std::function<std::vector<file_deletions>(prepared_group const&,
                                             scan_manager::preparation_stop_token)>
     read;
@@ -45,7 +56,22 @@ gpu_ingestible::preparation_source make_append_source(
   reserve_group reserve,
   std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
   io::ioctx_resolver resolve,
-  keyed_read keyed = {});
+  keyed_read keyed  = {},
+  group_hooks hooks = {});
+
+// End execution before handing the view downstream. Its buffers keep
+// their own lease until the final device use, including on failed joins.
+struct running_group {
+  std::function<void(std::shared_ptr<void const> const&)> finish;
+  std::shared_ptr<void const> lease;
+  ~running_group()
+  {
+    if (lease) finish(lease);
+  }
+  running_group()                                = default;
+  running_group(running_group const&)            = delete;
+  running_group& operator=(running_group const&) = delete;
+};
 
 // Pass input.get_scan_info(). One task takes the group, including on failure.
 // The task keeps the returned owner through stream completion, as for decode().
@@ -54,7 +80,8 @@ std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
                                                 scan_contract_id contract,
                                                 uint64_t generation,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 scan_manager::preparation_stop_token stop,
-                                                append_split const* expected = nullptr);
+                                                append_split const* expected = nullptr,
+                                                running_group* running       = nullptr);
 }  // namespace sirius::op::scan::paimon_parquet

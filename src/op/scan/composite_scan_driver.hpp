@@ -19,6 +19,10 @@
 #include "op/scan/table_scan/split_validation.hpp"
 
 namespace sirius::op::scan {
+// Unwrap the single payload of a composite publication for read-only
+// accounting. An empty carrier has no payload.
+scan_info const* scan_payload(scan_info const& input) noexcept;
+
 struct composite_scan_child {
   std::shared_ptr<gpu_ingestible> source;
   std::shared_ptr<split_validator const> validator;

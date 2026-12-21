@@ -54,6 +54,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace sirius {
@@ -611,7 +612,17 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         operators.size(),
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
+      if (auto const& info = local_state.get_reservation_size_info();
+          i == start_index && info && info->paimon_scan_floor && _allocator)
+        SIRIUS_LOG_DEBUG("Paimon scan {} unit {} task {} stream peak through scan {}",
+                         info->paimon_scan_id,
+                         info->paimon_unit,
+                         get_task_id(),
+                         _allocator->get_peak_allocated_bytes(stream));
     } catch (const memory::host_staging_out_of_memory& oom) {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+      if (op::scan::paimon_parquet::append_input_consumed(operator_input_output_data.get())) throw;
+#endif
       // A copy from another GPU ran out of pinned HOST staging, in the operator or in the restore
       // of its deferred columns. As in prepare, the task's GPU memory was not short: the retry
       // floor and the memory history stay as they are, and the exception's type tells the
@@ -812,6 +823,21 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   auto reservation         = local_state.release_reservation();
   if (!reservation) { throw std::runtime_error("GPU pipeline task requires a memory reservation"); }
   auto reservation_bytes = reservation->size();
+  if (auto const& info = local_state.get_reservation_size_info(); info && info->paimon_scan_floor) {
+    if (reservation_bytes < info->reservation_size)
+      throw std::length_error("Partial Paimon reservation before input preparation");
+    if (auto completion = get_completion_handler();
+        completion && completion->execution_stop_token().stop_requested())
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    SIRIUS_LOG_DEBUG("Paimon scan {} unit {} task {} floor {} original {} requested {} granted {}",
+                     info->paimon_scan_id,
+                     info->paimon_unit,
+                     get_task_id(),
+                     info->paimon_scan_floor,
+                     info->original_request,
+                     info->reservation_size,
+                     reservation_bytes);
+  }
   const auto* requested_memory_space =
     reservation != nullptr ? &reservation->get_memory_space() : nullptr;
   auto* allocator = reservation->get_memory_resource_of<cucascade::memory::Tier::GPU>();
@@ -1109,6 +1135,22 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.had_history                = peak_opt.has_value();
   info.exclude_from_history       = exclude_from_history;
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  // A scan_operator_input holds one split, including through composite wrappers.
+  if (auto group = op::scan::paimon_parquet::append_input_identity(ls._input_data.get())) {
+    info.paimon_scan_floor = group->granted_device;
+    info.paimon_scan_id    = group->scan_id;
+    info.paimon_unit       = group->unit;
+  }
+#endif
+  auto cold_peak = [&] {
+    std::size_t peak = 0;
+    if (auto* pipeline = gs.get_pipeline()) {
+      for (auto& op_ref : pipeline->get_operators())
+        peak = std::max(peak, op_ref.get().no_history_peak_memory_estimate(stats));
+    }
+    return peak ? peak : memory::saturating_mul(input_basis, 2);
+  };
   if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;
     // pipeline_memory_history may estimate below the current fresh batch's known decode working
@@ -1124,20 +1166,28 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
       info.peak_memory_estimate = std::max(info.peak_memory_estimate, conversion_floor);
     }
   } else {
-    std::size_t max_estimate = 0;
-    if (auto* pipeline = gs.get_pipeline()) {
-      for (auto& op_ref : pipeline->get_operators()) {
-        max_estimate = std::max(max_estimate, op_ref.get().no_history_peak_memory_estimate(stats));
-      }
-    }
-    // Preserve the task-level 2× fallback when no operator supplies a positive estimate.
-    info.peak_memory_estimate =
-      (max_estimate > 0) ? max_estimate : memory::saturating_mul(input_basis, 2);
+    info.peak_memory_estimate = cold_peak();
   }
 
-  auto const normal_reservation =
-    memory::saturating_add(info.peak_memory_estimate, bytes_to_materialize);
-  info.reservation_size = std::max(normal_reservation, info.retry_reservation_floor);
+  auto apply_floor = [&] {
+    info.peak_memory_estimate = std::max(info.peak_memory_estimate, info.paimon_scan_floor);
+    info.reservation_size =
+      std::max(info.retry_reservation_floor,
+               memory::saturating_add(info.peak_memory_estimate, bytes_to_materialize));
+  };
+  apply_floor();
+  info.original_request = info.reservation_size;
+  if (info.paimon_scan_floor && target_space && info.had_history &&
+      info.reservation_size > target_space->get_max_memory()) {
+    info.peak_memory_estimate = cold_peak();
+    info.had_history          = false;
+    apply_floor();
+    SIRIUS_LOG_DEBUG("Paimon scan {} unit {} history request {} exceeds capacity, cold request {}",
+                     info.paimon_scan_id,
+                     info.paimon_unit,
+                     info.original_request,
+                     info.reservation_size);
+  }
   return info;
 }
 

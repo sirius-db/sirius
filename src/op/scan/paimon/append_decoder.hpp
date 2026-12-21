@@ -3,7 +3,7 @@
 #include "io/ioctx_resolver.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
 #include "op/scan/paimon/append_group.hpp"
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_DV
 #include "op/scan/paimon/deletion_visibility.hpp"
 #endif
 #include "op/scan/parquet_materialize.hpp"
@@ -27,17 +27,28 @@ struct group_owner {
   std::shared_ptr<append_split const> split;
 };
 
+#ifdef SIRIUS_PAIMON_MOR
+struct merge_layout;
+#endif
 struct prepared_group final : group_owner, scan_info {
   prepared_group(group_owner owner, std::vector<fadvise_entry> hints);
   // Scheduled units are numbered in claim order within a contract and generation.
   uint64_t generation{}, unit{};
   std::size_t first_file{};
   group_size charge{};
+  // The packed footer may narrow charge, but the original claim stays live.
+  uint64_t granted_host{}, granted_device{};
+  std::function<void(std::shared_ptr<void const> const&)> start_group, finish_group;
+#ifdef SIRIUS_PAIMON_MOR
+  std::shared_ptr<merge_layout const> merge_plan;
+#endif
+  std::function<void()> confirm_pack;
   // Read and output allocations share a cap until the synchronous read
   // retires. Only output can remain charged to this resource afterwards.
   uint64_t buffer_limit{};
   row_lineage positions;
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  parquet_read_metrics metrics;
+#ifdef SIRIUS_PAIMON_DV
   std::vector<file_deletions> deletions;
 #endif
   std::vector<parquet_source> sources;
@@ -45,7 +56,7 @@ struct prepared_group final : group_owner, scan_info {
     cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
 
   std::size_t estimated_bytes() const noexcept override;
-  std::size_t preparation_bytes() const noexcept override { return charge.host_bytes; }
+  std::size_t preparation_bytes() const noexcept override { return granted_host; }
 };
 
 // Direct fixture entry for tests of the worker and file lifetime. Production
@@ -68,7 +79,7 @@ class decoded_group {
   decoded_group(decoded_group const&)            = delete;
   decoded_group& operator=(decoded_group const&) = delete;
   prepared_group const& source() const { return *input; }
-#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_DV
   std::vector<file_deletions> take_deletions() { return std::move(input->deletions); }
 #endif
   cudf::table_view view() const { return columns->view(); }
@@ -77,10 +88,10 @@ class decoded_group {
   std::unique_ptr<prepared_group> input;
   rmm::mr::limiting_resource_adaptor device;
   std::unique_ptr<cudf::table> columns;
-  decoded_group(std::unique_ptr<prepared_group> group, rmm::device_async_resource_ref mr);
+  decoded_group(std::unique_ptr<prepared_group> group, ::cuda::mr::device_resource_ref mr);
   friend std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group>,
                                                ::cuda::stream_ref,
-                                               rmm::device_async_resource_ref,
+                                               ::cuda::mr::device_resource_ref,
                                                scan_manager::preparation_stop_token);
 };
 
@@ -90,6 +101,6 @@ class decoded_group {
 // request does not interrupt reads inside that call.
 std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr,
+                                      ::cuda::mr::device_resource_ref mr,
                                       scan_manager::preparation_stop_token stop);
 }  // namespace sirius::op::scan::paimon_parquet

@@ -5,8 +5,8 @@
 #include "op/scan/paimon/merge_group.hpp"
 
 namespace sirius::op::scan::paimon_parquet {
-// Caller binds files to the same descriptor as layout and reserves the entire
-// device allowance before dispatch. A prefix could discard winning versions.
+// Caller binds files to the same descriptor as layout and reserves the complete
+// group before dispatch. A prefix could discard winning versions.
 inline group_size whole_merge_group(std::span<file const> files,
                                     merge_layout const& layout,
                                     group_limits limits)
@@ -25,10 +25,16 @@ inline group_size whole_merge_group(std::span<file const> files,
   }
 
   // Decode key, sequence, kind and value. Only key and value are delivered.
-  charge.delivery_bytes = 2 * decoded_column_bytes(charge.rows);
-  auto available        = charge.post_decode_bytes(limits.device_bytes);
-  if (deduplicate_workspace(layout, limits.files) > available)
+  charge.delivery_bytes  = 2 * decoded_column_bytes(charge.rows);
+  charge.reduction_bytes = deduplicate_workspace(layout, limits.files);
+  auto const remaining   = limits.device_bytes - charge.device_bytes;
+  if (charge.delivery_bytes > remaining ||
+      charge.reduction_bytes > remaining - charge.delivery_bytes)
     throw std::length_error("Paimon MERGE workspace exceeds budget");
+  charge.device_bytes += charge.reduction_bytes + charge.delivery_bytes;
+  if (limits.grant_limit && charge.device_bytes > limits.grant_limit)
+    throw std::length_error("Paimon MERGE needs " + std::to_string(charge.device_bytes) +
+                            " device bytes, available " + std::to_string(limits.grant_limit));
   return charge;
 }
 }  // namespace sirius::op::scan::paimon_parquet
