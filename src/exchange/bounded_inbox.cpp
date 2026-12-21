@@ -111,6 +111,7 @@ void bounded_inbox::enqueue(sender_check const& checked,
                             std::uint64_t sequence,
                             bool explicit_sequence,
                             budget_lease& charge,
+                            retirement_capacity::permit& capacity,
                             std::shared_ptr<cucascade::data_batch>& data)
 {
   bool const is_end   = !data;
@@ -124,8 +125,12 @@ void bounded_inbox::enqueue(sender_check const& checked,
     }
     // Pass references, not a temporary event: list allocation must succeed before either
     // the charge or the GPU reference leaves this scope.
-    queue.emplace_back(
-      attempt_directory::attempt_guard{}, sender, sequence, std::move(charge), std::move(data));
+    queue.emplace_back(attempt_directory::attempt_guard{},
+                       sender,
+                       sequence,
+                       std::move(capacity),
+                       std::move(charge),
+                       std::move(data));
   } catch (...) {
     if (explicit_sequence) { it->second.positions.erase(sequence); }
     if (inserted) { senders.erase(it); }

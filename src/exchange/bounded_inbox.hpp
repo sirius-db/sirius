@@ -43,6 +43,8 @@ struct bounded_inbox {
     attempt_directory::attempt_guard retirement;
     worker_t sender;
     std::uint64_t sequence;
+    // The next generation may send as soon as its permit is handed over.
+    retirement_capacity::permit capacity;
     budget_lease charge;
     // Destroy the payload before returning its bytes, including on exception paths.
     std::shared_ptr<cucascade::data_batch> data;
@@ -98,6 +100,7 @@ struct bounded_inbox {
                std::uint64_t sequence,
                bool explicit_sequence,
                budget_lease& charge,
+               retirement_capacity::permit& capacity,
                std::shared_ptr<cucascade::data_batch>& data);
   struct sender_registration_error {
     std::exception_ptr error;

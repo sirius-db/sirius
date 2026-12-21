@@ -80,6 +80,7 @@ set(TEST_SOURCES
     test/cpp/downgrade/test_spill_policy.cpp
     test/cpp/exchange/test_attempt_directory.cpp
     test/cpp/exchange/test_bounded_inbox.cpp
+    test/cpp/exchange/test_retirement_capacity.cpp
     test/cpp/exchange/test_distributed_session.cpp
     test/cpp/exchange/test_exchange_batch_io.cpp
     test/cpp/exchange/test_exchange_byte_ranges.cpp

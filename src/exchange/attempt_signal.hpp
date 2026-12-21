@@ -69,7 +69,22 @@ class cancellation_queue {
   std::binary_semaphore ready{0};
 };
 
+class retirement_capacity;
+// One intrusive FIFO node per generation. A waiter keeps only this signal
+// and the capacity ledger alive, never the directory, service or diagnostics.
+struct generation_slot {
+  cancellation_word* gate{};
+  generation_slot *prev{}, *next{};
+  std::uint64_t epoch{1};
+  std::size_t users{}, subscribers{};
+  unsigned index{};
+  bool waiting{}, granted{};
+  std::chrono::steady_clock::time_point claim_by{};
+};
+
 struct cancellation_word {
+  std::shared_ptr<retirement_capacity> capacity;
+  generation_slot slot{this};
   void notify_ready(unsigned stripe = 0) noexcept
   {
     changes[stripe].fetch_add(tick, std::memory_order_release);
@@ -86,12 +101,61 @@ struct cancellation_word {
   // for both events, so a cancellation between snapshot and wait cannot be lost.
   static constexpr unsigned stripes = 8;
   std::array<std::atomic<version>, stripes> changes{};
+
+  // Linux libstdc++ parks 64-bit atomics on shared proxy words. Give each
+  // generation its own native wait address while retaining the full version
+  // for the snapshot/try/wait protocol and terminal reasons.
+  struct capacity_signal {
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+    static constexpr std::uint32_t saturated = UINT32_MAX;
+    std::atomic<version> state{};
+    std::atomic<std::uint32_t> bell{};
+
+    version snapshot() const noexcept { return state.load(std::memory_order_acquire); }
+
+    void wait(version seen) const noexcept
+    {
+      if (seen & terminal) return;
+      for (;;) {
+        auto const expected = bell.load(std::memory_order_acquire);
+        // Sample the bell first so a grant between the check and park wakes us.
+        if (snapshot() != seen) return;
+        if (expected == saturated) return state.wait(seen, std::memory_order_acquire);
+        bell.wait(expected, std::memory_order_acquire);
+      }
+    }
+
+    void notify() noexcept
+    {
+      state.fetch_add(tick, std::memory_order_release);
+      // Never wrap the bell or overwrite a concurrent stop. The transition
+      // wakes all native sleepers. Subsequent grants use the full version.
+      auto old = bell.load(std::memory_order_relaxed);
+      while (old != saturated &&
+             !bell.compare_exchange_weak(
+               old, old + 1, std::memory_order_release, std::memory_order_relaxed)) {}
+      if (old == saturated)
+        state.notify_all();
+      else
+        bell.notify_all();
+    }
+
+    void stop(version reason) noexcept
+    {
+      state.fetch_or(reason, std::memory_order_release);
+      bell.store(saturated, std::memory_order_release);
+      bell.notify_all();
+      state.notify_all();
+    }
+  };
+  capacity_signal capacity_change;
   std::shared_ptr<cancellation_queue> queue;
   std::unique_ptr<cancellation_ticket> ticket;
   std::exception_ptr cancellation;
 
   void wake_all(version reason) noexcept
   {
+    capacity_change.stop(reason);
     for (auto& v : changes) {
       v.fetch_or(reason, std::memory_order_release);
       v.notify_all();
@@ -172,6 +236,7 @@ class attempt_cancel_handle {
 
  private:
   friend struct detail::attempt_state;
+  friend class capacity_waiter;
   explicit attempt_cancel_handle(std::shared_ptr<detail::cancellation_word> w) : word(std::move(w))
   {
   }
