@@ -112,8 +112,8 @@ Before the file list is available, Sirius budgets one SDK pool per scan.
 It sets aside one allocator block and divides the remaining HOST bytes
 among SDK users, scan inputs (scans plus execution and lookahead slots),
 downstream execution slots and downgrade workers. Each plan gets one SDK
-share. A keyed independent scan gets one share per possible simultaneous
-index read instead, since the same pool funds both planning and reads.
+share. Parallel index reads draw from the same pool after planning.
+An eight-job window can still contain just one large file.
 The pool stays fixed through execution. From the bytes outside the pools, Sirius
 budgets equal shares for live scan positions, downstream pipeline slots and
 downgrade workers. Scan positions include one per scan and the shared
@@ -141,7 +141,7 @@ reads retain the 2 MiB serialized footer check. The per-file allowance
 is capped by the file's possible footer extent and does not measure parser
 memory.
 
-Independent preparation shares scan CPUs, SQL threads and metadata workers
+Independent preparation shares the metadata pool’s NUMA-local CPUs, SQL threads and workers
 among concurrent queries and scans. The configured lookahead, metadata job
 limit, execution slots and file handles also bound the window. A nonempty
 scan can queue at least one job. After planning, the window shrinks to
@@ -158,12 +158,13 @@ the directory probe in the open count), `fd_reserved`, `fd_query_limit`,
 the HOST allocator snapshot (`host_available`), usable query share
 (`host_share`), logical request (`host_retained`), rounded request
 (`host_requested`) and grant (`host_granted`). The bind event also records
-`scan_cpus`, `sql_threads`, `window_limit`, `sdk_pool_bytes`, the current
+`configured_scan_cpus`, `scan_cpus` (manager-wide), `sql_threads`, `window_limit`, `sdk_pool_bytes`, the current
 and peak SDK charges after planning, and `dv_capacity_bytes`. The complete
 event's `budgets` array joins by `scan_id`. It separates SDK allocations
 (`sdk_current_bytes`, `sdk_peak_bytes`) from logical HOST, device and DV
 reservations. `peak_live` counts held groups. `peak_query_dv_jobs` counts
-concurrent DV reservations across the query. `wait_ns` sums elapsed time
+concurrent DV reservations across the query. `wake_count` counts requests
+to notify pending work, including cancellation. Notifications may coalesce. `wait_ns` sums elapsed time
 from denied claims to retry or cancellation, including immediate retries.
 These counters do not measure overlapping IO. A failed execution without
 a complete event has no final counters.

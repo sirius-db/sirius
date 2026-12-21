@@ -68,22 +68,17 @@ struct paimon_resources {
     return std::max<size_t>(1, std::min(window, workers / scans));
   }
 
-  // Reserve one SDK share per plan or per parallel DV job, whichever is
-  // larger. Keep an input position per scan and the downstream/spill slots.
-  struct sdk_budget {
-    uint64_t planning, deletion, total;
-  };
-  sdk_budget sdk_pools(size_t scans, size_t dv, size_t depth) const
+  // A plan and its DV jobs share one pool. More preparation workers must
+  // not multiply the upfront reservation before we know the file count.
+  uint64_t sdk_pool(size_t scans) const
   {
-    if (!scans || dv > scans || !depth || host <= block)
-      throw std::invalid_argument("Invalid Paimon SDK budget");
-    auto borrowers = memory::saturating_add(scans, memory::saturating_mul(dv, depth - 1));
-    auto inputs    = memory::saturating_add(scans, memory::saturating_add(execution_slots, window));
+    if (!scans || host <= block) throw std::invalid_argument("Invalid Paimon SDK budget");
+    auto inputs = memory::saturating_add(scans, memory::saturating_add(execution_slots, window));
     auto downstream = memory::saturating_add(execution_slots, downgrade_workers);
-    auto other      = memory::saturating_add(inputs, downstream);
-    auto share      = (host - block) / memory::saturating_add(borrowers, other);
+    auto share =
+      (host - block) / memory::saturating_add(scans, memory::saturating_add(inputs, downstream));
     if (!share) throw std::invalid_argument("Insufficient Paimon SDK share");
-    return {share, dv ? share * depth : share, share * borrowers};
+    return share;
   }
 
   // Protect the first index open per DV plan before sharing data opens.
@@ -137,10 +132,10 @@ struct paimon_resources {
   // downstream execution and spills alongside the scan positions. Only the
   // ledger rounds the request up. Keep at least one block outside it.
   uint64_t host_request(
-    size_t scans, size_t merges, size_t live, uint64_t pools, uint64_t merge_group) const
+    size_t scans, size_t merges, size_t live, uint64_t pool, uint64_t merge_group) const
   {
-    if (!scans || merges > scans || !live || pools < scans || pools >= host ||
-        host - pools <= block)
+    auto pools = memory::saturating_mul(scans, pool);
+    if (!scans || merges > scans || !live || pools >= host || host - pools <= block)
       throw std::invalid_argument("Paimon HOST share cannot fund pools, input and spill headroom");
     auto extra = memory::saturating_add(execution_slots, window - 1);
     // Merge layouts remain resident independently of open file leases.
