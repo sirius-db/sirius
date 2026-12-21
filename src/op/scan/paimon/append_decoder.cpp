@@ -499,11 +499,16 @@ class ready_ticket final : public scan_info {
   {
     auto limits     = reads_->limits;
     uint64_t chunks = 0;
+    batch_limit bound;
     group_size charge{};
     auto parts =
       reads_->window.drain(first_, [&](prepared_group const& a, prepared_group const& b) {
         auto count = b.first_file - first_ + b.charge.files;
-        if (!chunks) chunks = a.projected_chunks;
+        if (!chunks) {
+          chunks = a.projected_chunks;
+          bound.include(a.available, a.granted_host, a.granted_device);
+        }
+        bound.include(b.available, b.granted_host, b.granted_device);
         if (chunks > limits.workspace_bytes ||
             b.projected_chunks > limits.workspace_bytes - chunks ||
             reads_->layout->partition_prefix(first_, count) != count ||
@@ -514,7 +519,7 @@ class ready_ticket final : public scan_info {
                                     split.projection().size(),
                                     limits,
                                     split.admission == append_split::eligibility::raw_dv);
-        if (candidate.files != count) return false;
+        if (candidate.files != count || !bound.fits(candidate)) return false;
         charge = candidate;
         chunks += b.projected_chunks;
         return true;

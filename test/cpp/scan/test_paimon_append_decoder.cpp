@@ -1044,8 +1044,14 @@ TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files ind
   std::vector<std::weak_ptr<int>> leases;
   size_t started = 0, finished = 0;
   group_hooks hooks{};
-  hooks.available   = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 4}; };
-  hooks.start_group = [&](auto const&) { ++started; };
+  enum class drain_mode { abandon, tight, combine };
+  auto mode       = GENERATE(drain_mode::abandon, drain_mode::tight, drain_mode::combine);
+  auto together   = next_group(std::span{f.split->files}.subspan(1, 2), 2, f.limits);
+  hooks.available = [&] {
+    return group_capacity{
+      f.limits.host_bytes, together.device_bytes - (mode == drain_mode::tight), 4};
+  };
+  hooks.start_group  = [&](auto const&) { ++started; };
   hooks.finish_group = [&](auto const&) { ++finished; };
   auto source        = make_packed_append_source(
     {f.split},
@@ -1069,7 +1075,7 @@ TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files ind
   auto second = claim().run({});
   auto last   = claim().run({});
   REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
-  if (GENERATE(true, false)) {
+  if (mode == drain_mode::abandon) {
     first.reset();
     second.reset();
     last.reset();
@@ -1085,8 +1091,15 @@ TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files ind
   auto batch = drain(first);
   REQUIRE(batch);
   REQUIRE(append_identity(*batch)->first_file == 1);
+  if (mode == drain_mode::tight) {
+    REQUIRE(append_identity(*batch)->files == 1);
+    auto next = drain(second);
+    REQUIRE(next);
+    REQUIRE(append_identity(*next)->first_file == 2);
+    REQUIRE(append_identity(*next)->files == 1);
+    return;
+  }
   REQUIRE(append_identity(*batch)->files == 2);
-  auto together = next_group(std::span{f.split->files}.subspan(1, 2), 2, f.limits);
   REQUIRE(append_identity(*batch)->granted_device == together.device_bytes);
   REQUIRE_FALSE(drain(second));
   auto tail = drain(last);

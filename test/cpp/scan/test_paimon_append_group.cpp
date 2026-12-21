@@ -79,6 +79,11 @@ TEST_CASE("Paimon DV protects a large singleton without inflating later small fi
   file small{"/small", 64437664, 9378754, 0};
   REQUIRE(independent_limits(limits, small, true).workspace_bytes == limits.workspace_bytes);
   auto cost         = next_group({&big, 1}, 2, large, true);
+  auto tight        = limits;
+  tight.grant_limit = next_group({&big, 1}, 2, limits, true).device_bytes;
+  REQUIRE(independent_limits(tight, big, true).workspace_bytes == limits.workspace_bytes);
+  ++tight.grant_limit;
+  REQUIRE(independent_limits(tight, big, true).workspace_bytes == limits.workspace_bytes + 1);
   large.grant_limit = cost.device_bytes;
   REQUIRE(next_group({&big, 1}, 2, large, true).files == 1);
   --large.grant_limit;
@@ -86,6 +91,26 @@ TEST_CASE("Paimon DV protects a large singleton without inflating later small fi
   auto left = large.workspace_bytes;
   REQUIRE(admit_chunk(75000001ULL * 8, left, false));
   REQUIRE_THROWS_AS(admit_chunk(left + 1, left, false), std::length_error);
+}
+
+TEST_CASE("Paimon combined grants respect the single-execution ceiling",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  constexpr uint64_t mib = 1 << 20;
+  group_limits limits{0, 32 * mib, 64 * mib, 1200 * mib, 2 * mib, 160 * mib};
+  std::vector<file> files{{"/a", 2 * mib, 1048576, 0}, {"/b", 2 * mib, 1048576, 0}};
+  auto single = next_group(std::span{files}.first(1), 2, limits, true);
+  auto both   = next_group(files, 2, limits, true);
+  REQUIRE(single.device_bytes < both.device_bytes);
+  REQUIRE(both.device_bytes < 2 * single.device_bytes);
+  batch_limit bound;
+  bound.include(
+    {limits.host_bytes, single.device_bytes, 1}, single.host_bytes, single.device_bytes);
+  bound.include(
+    {limits.host_bytes, single.device_bytes, 1}, single.host_bytes, single.device_bytes);
+  REQUIRE_FALSE(bound.fits(both));
+  bound.include({limits.host_bytes, both.device_bytes, 1}, single.host_bytes, single.device_bytes);
+  REQUIRE(bound.fits(both));
 }
 
 TEST_CASE("Paimon preparation units reflect remaining work and parallel capacity",

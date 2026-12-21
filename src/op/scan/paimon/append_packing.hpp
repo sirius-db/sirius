@@ -283,9 +283,17 @@ auto reserve_prefix(group_size& charge, size_t& attempts, Reserve const& reserve
 inline group_limits independent_limits(group_limits limits, file const& f, bool dv)
 {
   if (dv && limits.workspace_bytes && f.row_count > 0 && f.row_count <= INT32_MAX) {
-    auto rows = uint64_t(f.row_count);
-    limits.workspace_bytes =
-      std::max(limits.workspace_bytes, 2 * (rows * sizeof(int64_t) + (rows + 7) / 8));
+    auto rows      = uint64_t(f.row_count);
+    auto projected = 2 * (rows * sizeof(int64_t) + (rows + 7) / 8);
+    if (projected > limits.workspace_bytes) {
+      // Compressed/dictionary-encoded chunks may fit under the estimate.
+      // Keep every otherwise legal singleton eligible for footer validation.
+      auto minimum = next_group({&f, 1}, 2, limits, true);
+      auto cap     = limits.grant_limit ? std::min(limits.grant_limit, limits.device_bytes)
+                                        : limits.device_bytes;
+      limits.workspace_bytes +=
+        std::min(projected - limits.workspace_bytes, cap - minimum.device_bytes);
+    }
   }
   return limits;
 }
@@ -298,6 +306,22 @@ inline size_t preparation_width(size_t remaining, group_limits limits, group_cap
   auto share = 1 + (remaining - 1) / limits.execution_slots;
   return 1 + (share - 1) / lanes;
 }
+
+// A single execution may have a lower ceiling than the sum of live
+// grants. Every snapshot and successful claim is bounded by that sealed
+// ceiling. Taking their maximum can underfill, never overdraw, a batch.
+struct batch_limit {
+  uint64_t host{}, device{};
+  void include(group_capacity snapshot, uint64_t h, uint64_t g)
+  {
+    host   = std::max({host, snapshot.host_bytes, h});
+    device = std::max({device, snapshot.device_bytes, g});
+  }
+  bool fits(group_size const& size) const
+  {
+    return size.host_bytes <= host && size.device_bytes <= device;
+  }
+};
 
 // The coordinator already queues completion tickets and gates output. Index
 // their payloads only until the first eligible ticket drains them. Never wait
