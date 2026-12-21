@@ -1,4 +1,4 @@
-# Settings of the one-node d-Sirius TPC-H run, read by run_tpch.sh and build_min.sh.
+# Settings of the one-node d-Sirius TPC-H run, read by run_tpch.sh.
 # Export the values marked EDIT before you call the scripts, or edit them in your copy.
 
 # EDIT: the TPC-H Parquet dataset of the scale you run, one subfolder per table, on a file system the
@@ -30,9 +30,15 @@ BRANCH=${BRANCH:-main}
 # Optional: the commit the checkout has to be at (full hash or a prefix). The run stops if the checkout is elsewhere.
 COMMIT=${COMMIT:-}
 
-# Optional: a folder on /scratch for the pixi, sccache and cargo caches (default: each tool's own folder under $HOME).
+# Optional: a folder on /scratch for the pixi and rattler caches (default: each tool's own folder under $HOME).
 CACHE_ROOT=${CACHE_ROOT:-}
 
 # Optional: a folder with bin/pixi (aarch64, 0.84.2 or newer) when ~/.pixi/bin/pixi is missing or older.
-# The stock scripts/sirius_slurm.sbatch looks in ~/.pixi/bin first.
+# scripts/sirius_slurm.sbatch and the harness put it first on PATH.
 PIXI_HOME=${PIXI_HOME:-}
+
+# The cluster: the Slurm partition of the GB200 nodes, the network device UCX sends over between
+# the ranks, and the InfiniBand devices the node check reports.
+PARTITION=${PARTITION:-nvidia-part}
+NET_DEVICE=${NET_DEVICE:-bond0}
+IB_DEVICES=${IB_DEVICES:-mlx5_0 mlx5_1 mlx5_4 mlx5_5}

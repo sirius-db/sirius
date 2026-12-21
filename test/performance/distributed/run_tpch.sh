@@ -12,16 +12,24 @@
 #   queries: "all" (default: the 22 queries in the sessions below), or sessions of your own separated by
 #            ";", for example "9" (Q9 alone), "1,6,12" or "1-8;9;10-22".
 #   runs per query: default 2 at sf10k and sf30k, 1 at sf100k.
-# Settings: DATA, REF, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME in settings.sh.
+# Settings: DATA, REF, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME, PARTITION,
+#   NET_DEVICE, IB_DEVICES in settings.sh.
 # Env: CONFIG (Sirius yaml; default per scale), TIMEOUT (statement timeout in s), TIME_LIMIT (Slurm limit of one
 #   session; default 00:30:00 at sf10k, 01:00:00 above), CAND (candidate nodes, comma separated; default: idle nodes
-#   of nvidia-part), CLEAN=0 to keep the spill files, SIRIUS_PRE_SQL (engine settings, as performance_test.py takes it).
+#   of PARTITION), CLEAN=0 to keep the spill files, KEEP_ANSWERS=1 to keep the answers that match,
+#   SIRIUS_PRE_SQL (engine settings, as performance_test.py takes it).
 # Result: $OUT_ROOT/<run name>/full/summary.md, csv/runtimes.csv, metadata.json and validation.csv. Progress: $OUT_ROOT/progress.txt.
-export PATH=/cm/local/apps/slurm/current/bin:$PATH SLURM_CONF=${SLURM_CONF:-/cm/shared/apps/slurm/etc/slurm/slurm.conf}
+# Exit: 0 the run passed; 1 it failed, or plan or preflight refused it; 2 wrong arguments or settings;
+#   75 not started, no healthy idle node (try again later); 128 + n stopped by signal n.
+# To stop a run, send SIGTERM (or SIGINT): the running Slurm job is cancelled and the spill files are removed,
+#   which can take minutes. After SIGKILL the job cancels itself within 11 minutes.
+export PATH=/cm/local/apps/slurm/current/bin:$PATH
+[ -z "${SLURM_CONF:-}" ] && [ -f /cm/shared/apps/slurm/etc/slurm/slurm.conf ] &&
+  export SLURM_CONF=/cm/shared/apps/slurm/etc/slurm/slurm.conf
 KIT=${KIT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$KIT/settings.sh"
 die() { echo "run_tpch: $*" >&2; exit 2; }
-[ $# -ge 2 ] || { sed -n 2,18p "${BASH_SOURCE[0]}"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,24p "${BASH_SOURCE[0]}"; exit 2; }
 N=$1 SCALE=$2 QUERIES=${3:-all}
 [ -n "$DATA" ] || die "set DATA to the dataset folder of the scale (settings.sh)"
 [ -n "$REF" ] || die "set REF to the folder of the expected answers (settings.sh)"
@@ -52,7 +60,7 @@ PROG=$OUT_ROOT/progress.txt H=$OUT_ROOT/health-$N.txt LOG=$OUT_ROOT/$N.log
 B="python3 $KIT/bench.py"
 log() { echo "$(date -u +%m-%dT%H:%M) $*" | tee -a "$PROG"; }
 count() { echo "$1" | tr , '\n' | grep -c .; }
-idle_nodes() { sinfo -N -h -p nvidia-part -o "%N %T" | sort -u | awk '$2 == "idle" {print $1}'; }
+idle_nodes() { sinfo -N -h -p "$PARTITION" -o "%N %T" | sort -u | awk '$2 == "idle" {print $1}'; }
 
 pick_node() {  # sets NODE to a healthy idle node; waits up to 12 minutes for the load of just-freed nodes to fall
   local try idle cand n
@@ -65,8 +73,8 @@ pick_node() {  # sets NODE to a healthy idle node; waits up to 12 minutes for th
     fi
     n=$(count "$cand")
     if [ "$n" -ge 1 ]; then
-      srun -I300 -p nvidia-part -w "$cand" -N"$n" -n"$n" -c 64 --gpus-per-task=4 --time=8 \
-        bash -c "$KIT/health.sh; $KIT/pread.sh" > "$H" 2>&1
+      IB_DEVICES=$IB_DEVICES srun -I300 -p "$PARTITION" -w "$cand" -N"$n" -n"$n" -c 64 --gpus-per-task=4 --time=8 \
+        bash -c "$(printf '%q/health.sh %q; %q/pread.sh %q' "$KIT" "$DATA" "$KIT" "$DATA")" > "$H" 2>&1
       # The fastest node that reads 64 GiB at 30 GB/s or more, has 4 GPUs without uncorrected ECC errors and a load under 2.
       NODE=$(grep "GiB in" "$H" | awk '$(NF-1) + 0 >= 30 {print $(NF-1), $1}' | sort -rn | awk '{print $2}' | while read -r node; do
         line=$(grep "^$node |" "$H")
@@ -91,29 +99,44 @@ clean() {  # removes the spill files the jobs left, through a short CPU step on 
     sleep 30
   done
   [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] || { log "$N spill files NOT removed ($NODE is not idle): remove the files under $dir yourself"; return; }
-  left=$(srun -I300 -p nvidia-part -w "$NODE" -N1 -n1 --time=120 bash -c "[ -d $qd ] || { echo none; exit 0; }
+  left=$(srun -I300 -p "$PARTITION" -w "$NODE" -N1 -n1 --time=120 bash -c "[ -d $qd ] || { echo none; exit 0; }
     find $qd -type f -name 'batch_*.cucascade' | wc -l
     find $qd -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f" 2>&1 | tail -1)
   log "$N spill files left by the jobs (now removed): $left"
 }
 
 log "$N: TPC-H $SCALE, queries $QUERIES, 1 node, $RUNS run(s) per query, limit $TIME_LIMIT per session, config $(basename "$CONFIG"), checkout $CHECKOUT ${COMMIT:+at $COMMIT}"
-pick_node || { log "$N NOT STARTED: no healthy idle node: ${NODE:-none} (node check: $H)"; exit 1; }
+pick_node || { log "$N NOT STARTED: no healthy idle node: ${NODE:-none} (node check: $H)"; exit 75; }
 log "$N node: $NODE ($(grep "^$NODE " "$H" | grep 'GiB in' | awk '{print $(NF-1)}') GB/s)"
 $B plan --branch "$BRANCH" ${COMMIT:+--commit "$COMMIT"} --checkout "$CHECKOUT" \
   --data "$DATA" --expected "$REF" --sf "$SF" --setup-sql "$KIT/setup/footer_statistics.sql" \
   --config "$CONFIG" \
   --env SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1 --env UCX_TLS=cuda_copy,cuda_ipc,tcp,self --env 'UCX_MODULES=^ib,rdmacm' \
-  --env UCX_NET_DEVICES=bond0 --env UCX_RCACHE_ENABLE=n \
+  --env UCX_NET_DEVICES="$NET_DEVICE" --env UCX_RCACHE_ENABLE=n \
   ${PIXI_HOME:+--env PIXI_HOME="$PIXI_HOME"} \
   ${CACHE_ROOT:+--env PIXI_CACHE_DIR="$CACHE_ROOT/pixi" --env RATTLER_CACHE_DIR="$CACHE_ROOT/pixi"} \
-  --node "$NODE" --partition nvidia-part --time-limit "$TIME_LIMIT" --statement-timeout "$TIMEOUT" \
-  --spill-dir "$SPILL_ROOT/$N" --sessions "$QUERIES" --runs "$RUNS" \
+  --node "$NODE" --partition "$PARTITION" --time-limit "$TIME_LIMIT" --statement-timeout "$TIMEOUT" \
+  --spill-dir "$SPILL_ROOT/$N" --sessions "$QUERIES" --runs "$RUNS" ${KEEP_ANSWERS:+--keep-answers} \
   --out "$OUT" ${ANSWERS_ROOT:+--answers-dir "$ANSWERS_ROOT/$N"} > "$LOG" 2>&1 || { log "$N plan failed: $(tail -2 "$LOG" | tr '\n' ' ' | cut -c1-300)"; exit 1; }
 $B preflight --out "$OUT" >> "$LOG" 2>&1 || { log "$N preflight failed: $(tail -3 "$LOG" | tr '\n' ' ' | cut -c1-400)"; exit 1; }
 [ -n "$PIXI_HOME" ] && export PIXI_HOME
-$B full --out "$OUT" >> "$LOG" 2>&1
+# In the background, so that a signal reaches the trap at once; bench.py cancels the running job.
+stop() {
+  trap - TERM INT HUP
+  log "$N STOPPED by SIG$1"
+  kill -TERM "$full" 2> /dev/null # a background job ignores SIGINT
+  wait "$full"
+  [ "${CLEAN:-1}" = 1 ] && clean
+  exit $((128 + $(kill -l "$1")))
+}
+$B full --out "$OUT" >> "$LOG" 2>&1 &
+full=$!
+trap 'stop TERM' TERM
+trap 'stop INT' INT
+trap 'stop HUP' HUP
+wait "$full"
 rc=$?
+trap - TERM INT HUP
 log "$N rc=$rc: $(grep -E '^\| (Q[0-9]+|\*\*Total\*\*) ' "$OUT/full/summary.md" 2> /dev/null | awk -F'|' '{gsub(/[ *]/, "", $2); gsub(/ /, "", $3); printf "%s=%s ", $2, $3}') $(grep -A6 '^## Problems' "$OUT/full/summary.md" 2> /dev/null | sed -n 2,6p | tr '\n' ' ' | cut -c1-500)"
 [ "${CLEAN:-1}" = 1 ] && clean
 log "$N DONE: $OUT/full/summary.md"

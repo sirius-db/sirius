@@ -245,11 +245,55 @@ class SessionScriptTest(unittest.TestCase):
             self.assertIn("--time=00:30:00", words)
             inner = words[words.index("--wrap") + 1]
             self.assertIn("cd '/scratch/check out'\"'\"'s'", inner)
-            self.assertIn("no longer sets the pixi PATH", inner)
+            self.assertIn("exec bash scripts/sirius_slurm.sbatch", inner)
+            self.assertIn(f"{shlex.quote(str(run_dir))}/heartbeat", inner)
             check = subprocess.run(
                 ["sh", "-n", "-c", inner], capture_output=True, text=True
             )
             self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_a_stopped_session_cancels_its_job(self):
+        """SIGTERM while the queries run: the session cancels the job and stops at once."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
+            for folder in (run_dir, home / ".sirius" / "gateways" / "42", bin_dir):
+                folder.mkdir(parents=True)
+            (home / ".sirius" / "gateways" / "42" / "gateway.conf").write_text("x\n")
+            fakes = {
+                "sbatch": "echo 42",
+                "squeue": f"[ -e {tmp}/cancelled ] || echo RUNNING",
+                "scancel": f"touch {tmp}/cancelled",
+                "srun": "exec sleep 60",
+            }
+            for name, body in fakes.items():
+                (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+                (bin_dir / name).chmod(0o755)
+            plan = make_plan(tmp)
+            plan.update(
+                spill_dir=None,
+                env={},
+                partition=None,
+                time_limit=None,
+                statement_timeout=None,
+            )
+            (run_dir / "session.sh").write_text(bench.session_script(plan, run_dir))
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home)}
+            session = subprocess.Popen(
+                ["bash", str(run_dir / "session.sh")],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,  # the heartbeat's last sleep outlives the session
+            )
+            for _ in range(100):
+                if (run_dir / "job.id").is_file():
+                    break
+                subprocess.run(["sleep", "0.1"])
+            subprocess.run(["sleep", "0.5"])
+            session.terminate()
+            self.assertEqual(session.wait(timeout=20), 143)
+            self.assertTrue((tmp / "cancelled").exists())
+            self.assertTrue((run_dir / "heartbeat").exists())
 
 
 class AnswerCheckTest(unittest.TestCase):
@@ -374,6 +418,17 @@ class CompareAnswersTest(unittest.TestCase):
             self.assertIn("1 of 1 rows differ", found["Q3-run2"])
             self.assertIn("1 of 1 rows differ", found["Q5-run1"])
             self.assertEqual(found["Q7-run1"], "no expected answer q07.parquet")
+
+            args = argparse.Namespace(
+                answers=str(answers), expected=str(expected), remove_matching=True
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                bench.cmd_compare(args)
+            self.assertEqual(json.loads(printed.getvalue()), found)
+            self.assertEqual(
+                sorted(p.name for p in answers.iterdir()),
+                ["Q3-run2.parquet", "Q5-run1.parquet", "Q7-run1.parquet"],
+            )
 
 
 class ReferenceTest(unittest.TestCase):

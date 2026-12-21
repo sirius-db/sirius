@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections import Counter
@@ -27,8 +28,14 @@ from datetime import datetime
 from decimal import Context, Decimal
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import expected_answers  # noqa: E402
+
 TPCH_TABLES = "customer lineitem nation orders part partsupp region supplier".split()
 PIXI_PATH = 'export PATH="${PIXI_HOME:-$HOME/.pixi}/bin:$PATH"'
+# Seconds without a heartbeat from session.sh after which its Slurm job cancels itself.
+HEARTBEAT_STALE = 600
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 ENGINE = "d-sirius"
 q = shlex.quote
 
@@ -126,6 +133,7 @@ def cmd_plan(args):
         "sessions": sessions,
         "runs": args.runs,
         "answers_dir": args.answers_dir,
+        "keep_answers": args.keep_answers,
         "spill_dir": args.spill_dir,
         "out": str(out_dir),
     }
@@ -255,9 +263,7 @@ def reference_problems(plan, manifest_text):
     except (ValueError, KeyError, TypeError) as e:
         return [f"{plan['expected']}/manifest.json is unreadable: {e}"]
     current = reference_fingerprint(plan["sf"], Path(plan["out"]) / "queries")
-    differ = sorted(
-        k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
-    )
+    differ = expected_answers.mismatch(stored, current)
     if differ:
         return [
             f"{plan['expected']} was made for another run: {', '.join(differ)} differ "
@@ -271,9 +277,6 @@ def cmd_reference(args):
     import tempfile
 
     import duckdb
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    import expected_answers
 
     missing = [
         n
@@ -329,7 +332,8 @@ def cmd_preflight(args):
         problems.append(f"{host}: the run folder {plan['out']} is not visible there")
     if facts.get("BUILD") != "yes":
         problems.append(
-            f"{host}: no build in {plan['checkout']}: run build_min.sh first"
+            f"{host}: no build in {plan['checkout']}: build it on the node with "
+            "`pixi run build-distributed` (README.md)"
         )
     want, have = plan.get("commit"), facts.get("HEAD")
     if want and not (have and have.startswith(want)):
@@ -482,15 +486,16 @@ def session_script(plan, run_dir):
     # Wrapped, so that it works when the checkout and the spill folder are visible on the node
     # only. The engine does not create its spill folder.
     spill = f"mkdir -p {q(plan['spill_dir'])} && " if plan.get("spill_dir") else ""
-    # sirius_slurm.sbatch puts $HOME/.pixi/bin first on PATH. A copy that reads PIXI_HOME lets a
-    # site with an older pixi there (0.81 on the GB200 cluster; main needs 0.84.2) give another.
-    pixi_home = r"s|\$HOME/\.pixi/bin|${PIXI_HOME:-$HOME/.pixi}/bin|"
+    # SIGKILL leaves session.sh no time to cancel the job. The job cancels itself once the
+    # session stops touching its heartbeat file.
+    watchdog = (
+        f"{{ while sleep 60; do [ $(( $(date +%s) - $(stat -c %Y {r}/heartbeat 2> /dev/null || echo 0) )) "
+        f"-lt {HEARTBEAT_STALE} ] || {{ echo 'the session that started this job is gone: "
+        'cancelling it\'; scancel "$SLURM_JOB_ID"; }; done; } & '
+    )
     inner = (
-        f"{spill}cd {c} && {{ grep -q '[$]HOME/[.]pixi/bin' scripts/sirius_slurm.sbatch || "
-        "{ echo 'scripts/sirius_slurm.sbatch no longer sets the pixi PATH: PIXI_HOME is not applied'; "
-        "exit 1; }; } && "
-        f"sed {q(pixi_home)} scripts/sirius_slurm.sbatch > {r}/slurm.sbatch && "
-        f"SLURM_SUBMIT_DIR={c} exec bash {r}/slurm.sbatch"
+        f"{spill}cd {c} && {watchdog}"
+        f"SLURM_SUBMIT_DIR={c} exec bash scripts/sirius_slurm.sbatch"
     )
     client = "pixi run sirius-client"
     steps = (
@@ -506,17 +511,24 @@ def session_script(plan, run_dir):
             "set -uo pipefail",
             PIXI_PATH,
             *[f"export {key}={q(value)}" for key, value in sorted(env.items())],
-            f"job=$({' '.join(sbatch)} --wrap {q(inner)}) || {{ echo 'sbatch failed'; exit 1; }}",
-            "job=${job%%;*}",
-            f'echo "$job" > {r}/job.id',
+            "job= step= beat=",
             "cleanup()",
             "{",
+            "  kill $beat $step 2> /dev/null",
+            '  [ -n "$job" ] || return 0',
             '  scancel "$job" 2> /dev/null',
             "  # The job's own exit removes its gateway folder, but can leave it behind half-removed.",
             '  for _ in $(seq 30); do squeue -j "$job" -h -o %T 2> /dev/null | grep -q . || break; sleep 2; done',
             '  rm -rf "$HOME/.sirius/gateways/$job"',
             "}",
             "trap cleanup EXIT",
+            "trap 'exit 143' TERM INT HUP",
+            f"touch {r}/heartbeat",
+            f"while kill -0 $$ 2> /dev/null; do touch {r}/heartbeat; sleep 30; done &",
+            "beat=$!",
+            f"job=$({' '.join(sbatch)} --wrap {q(inner)}) || {{ echo 'sbatch failed'; exit 1; }}",
+            "job=${job%%;*}",
+            f'echo "$job" > {r}/job.id',
             'echo "job $job submitted; waiting for the gateway"',
             'until [ -s "$HOME/.sirius/gateways/$job/gateway.conf" ]; do',
             f'  squeue -j "$job" -h -o %T | grep -q . || {{ echo "job $job ended before the gateway was up: see {r}/job.out"; exit 1; }}',
@@ -524,8 +536,11 @@ def session_script(plan, run_dir):
             "done",
             f'echo "gateway up; sending {r}/run.sql"',
             'export SIRIUS_CLUSTER="$job"    # the client finds the gateway by this name',
-            f'srun --jobid="$job" --overlap -N1 -n1 --gpus=0 bash -c {q(steps)}',
-            "rc=$?",
+            "# In the background: a signal ends `wait` at once, not after the last query.",
+            f'srun --jobid="$job" --overlap -N1 -n1 --gpus=0 bash -c {q(steps)} &',
+            "step=$!",
+            'wait "$step"',
+            "rc=$? step=",
             "sleep 5    # the workers flush their logs every 3 s",
             "exit $rc",
             "",
@@ -566,10 +581,28 @@ def cmd_full(args):
     if args.dry_run:
         say(f"dry run: scripts and SQL written under {run_dir}, nothing started")
         return
-    rc = 0
+    rc, stopped = 0, []
+
+    def stop(signum, _frame):
+        # session.sh cancels its Slurm job on SIGTERM; SIGKILL would leave the job running.
+        stopped.append(signum)
+        session.send_signal(signal.SIGTERM)
+
     for name, group in parts:
         say(f"session {name}: {', '.join(group)}")
-        rc = subprocess.call(["bash", str(run_dir / name / "session.sh")])
+        session = subprocess.Popen(["bash", str(run_dir / name / "session.sh")])
+        handlers = {s: signal.signal(s, stop) for s in STOP_SIGNALS}
+        try:
+            rc = session.wait()
+        finally:
+            for s, handler in handlers.items():
+                signal.signal(s, handler)
+        if stopped:
+            (run_dir / "rc").write_text(f"{rc}\n")
+            say(
+                f"stopped by signal {stopped[0]} in session {name}; its job is cancelled"
+            )
+            sys.exit(128 + stopped[0])
         if rc:  # do not start the next session on a node where this one failed
             break
     fetch_answer_checks(plan, run_dir, answers, [name for name, _ in parts])
@@ -770,9 +803,10 @@ def report(plan):
             "- Exchange paths in the worker logs: "
             + ("; ".join(f"{k} ({v})" for k, v in paths.items()) or "none logged")
         )
-    lines.append(
-        f"- {answer_line}; the answers are under `{meta['answers']}/s*/answers`"
+    kept = (
+        "the answers" if plan.get("keep_answers") else "the answers that do not match"
     )
+    lines.append(f"- {answer_line}; {kept} are under `{meta['answers']}/s*/answers`")
     if problems:
         lines += ["", "## Problems", *[f"- {p}" for p in problems]]
     text = "\n".join(lines) + "\n"
@@ -807,9 +841,6 @@ def compare_answers(answers, expected):
     """{"Q1-run1": None or what differs} for a run's answers against <expected>/qNN.parquet. It
     needs duckdb, so it runs on the node with the checkout's Python."""
     import duckdb
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    import expected_answers
 
     con = duckdb.connect()
     con.execute("SET enable_progress_bar = false")  # the output is the JSON on stdout
@@ -878,9 +909,11 @@ def fetch_answer_checks(plan, run_dir, answers, parts):
         if key.startswith(("PIXI_", "RATTLER_"))
     ]
     me = q(str(Path(__file__).resolve()))
+    remove = "" if plan.get("keep_answers") else " --remove-matching"
     steps = [
         f"pixi run python {me} compare --answers {q(str(answers / name / 'answers'))} "
-        f"--expected {q(plan['expected'])} > {q(str(run_dir / name / 'answer-check.json'))}"
+        f"--expected {q(plan['expected'])}{remove} "
+        f"> {q(str(run_dir / name / 'answer-check.json'))}"
         for name in parts
     ]
     script = "\n".join([*env, PIXI_PATH, f"cd {q(plan['checkout'])} || exit 1", *steps])
@@ -892,7 +925,12 @@ def fetch_answer_checks(plan, run_dir, answers, parts):
 
 
 def cmd_compare(args):
-    print(json.dumps(compare_answers(args.answers, args.expected), indent=1))
+    found = compare_answers(args.answers, args.expected)
+    print(json.dumps(found, indent=1), flush=True)
+    if args.remove_matching:
+        for key, problem in found.items():
+            if problem is None:
+                (Path(args.answers) / f"{key}.parquet").unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------- command line
@@ -963,6 +1001,11 @@ def main():
         help="folder for the Parquet answers, which the node creates (default: the run folder)",
     )
     plan.add_argument(
+        "--keep-answers",
+        action="store_true",
+        help="keep the Parquet answers that match (default: only wrong or unchecked ones stay)",
+    )
+    plan.add_argument(
         "--out", required=True, help="new run folder, visible on the node"
     )
     plan.set_defaults(run=cmd_plan)
@@ -975,6 +1018,11 @@ def main():
         "--answers", required=True, help="folder of Q<n>-run<r>.parquet"
     )
     compare.add_argument("--expected", required=True, help="folder of qNN.parquet")
+    compare.add_argument(
+        "--remove-matching",
+        action="store_true",
+        help="delete the answers that match, after printing the results",
+    )
     compare.set_defaults(run=cmd_compare)
 
     reference = sub.add_parser(
