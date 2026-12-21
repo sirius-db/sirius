@@ -6,6 +6,9 @@ from collections import Counter
 import json
 from pathlib import Path
 
+import duckdb
+
+from corpus_checks import digest
 from direct_decode import check, number, require, unique_object
 from run_conformance import compare_rows, scan_sql
 
@@ -108,6 +111,39 @@ def validate_schema(table, name, names):
     )
 
 
+def check_first_writes(table, flat):
+    # The second value is hidden even in historical visible rows. Verify the
+    # conflicting insert in the original level-zero file before compaction.
+    files = [str(p) for p in table.rglob("*.parquet")]
+    partition = "10" if flat else "p"
+    with duckdb.connect(config={"threads": 1}) as db:
+        rows = db.execute(
+            f"SELECT {partition}, _SEQUENCE_NUMBER, _VALUE_KIND, k, v "
+            "FROM read_parquet(?, hive_partitioning=false) WHERE _KEY_k = 7",
+            [files],
+        ).fetchall()
+    expected = [(10, 0, 0, 7, 101), (10, 2, 0, 7, 102)]
+    if not flat:
+        expected.extend([(20, 0, 0, 7, 201), (20, 2, 0, 7, 202)])
+    require(Counter(rows) == Counter(expected), "missing or changed first-row conflict")
+
+
+def check_inputs(root, inventory):
+    # The inventory is sealed with the writer output, before transfer.
+    require(not root.is_symlink() and root.is_dir(), "expected a warehouse directory")
+    files = {}
+    for path in root.rglob("*"):
+        require(not path.is_symlink(), "unexpected warehouse symlink")
+        if not path.is_dir():
+            require(path.is_file(), "unexpected warehouse entry")
+            files[str(path.relative_to(root.parent))] = digest(path)
+    expected = [line.split("  ", 1) for line in inventory.read_text().splitlines()]
+    require(
+        files and sorted(expected) == sorted([v, k] for k, v in files.items()),
+        "warehouse differs from writer inventory",
+    )
+
+
 def cases(root):
     for name in TABLES:
         table = root / "tpch.db" / name
@@ -120,10 +156,19 @@ def cases(root):
         )
         names = {"single_first": "kv", "append_multi": "kvpq"}.get(name, "kvp")
         validate_schema(table, name, names)
+        if name.endswith("first"):
+            check_first_writes(table, name == "single_first")
         for snapshot, entry in enumerate(history, 1):
             check(entry, snapshot=snapshot)
             metadata = read_json(table / "snapshot" / f"snapshot-{snapshot}")
             check(metadata, id=snapshot, schemaId=0)
+            for key in ("baseManifestList", "deltaManifestList"):
+                manifest = table / "manifest" / metadata[key]
+                require(
+                    manifest.is_file()
+                    and manifest.stat().st_size == number(metadata, key + "Size", 1),
+                    "missing or truncated manifest list",
+                )
             if name == "dv" and snapshot == 4:
                 require(
                     (table / "manifest" / metadata["indexManifest"]).is_file(),
@@ -179,5 +224,7 @@ def cases(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("warehouse", type=Path)
+    parser.add_argument("inventory", type=Path)
     args = parser.parse_args()
+    check_inputs(args.warehouse, args.inventory)
     print(json.dumps(list(cases(args.warehouse.resolve(strict=True))), indent=2))

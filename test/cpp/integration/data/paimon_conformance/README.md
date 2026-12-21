@@ -221,17 +221,19 @@ independent answers before using any SQL cases.
 corpus=test/cpp/integration/data/paimon_conformance
 out="$(mktemp -d)"
 java -Xmx512m -XX:ActiveProcessorCount=2 -cp "$JARS/*" "$corpus/GeneratePartitioned.java" "$out/warehouse"
-python3 "$corpus/partition_cases.py" "$out/warehouse" > "$out/cases.json"
+(cd "$out" && find warehouse -type f -exec sha256sum {} + > warehouse.sha256)
+pixi run python "$corpus/partition_cases.py" "$out/warehouse" "$out/warehouse.sha256" > "$out/cases.json"
 ```
 
 Each output case supplies a snapshot-pinned SQL statement, ordered column
-names and types, and an unordered multiset of rows. Run the second command
+names and types, and an unordered multiset of rows. Run the Python command
 on the machine that will resolve the table paths. Preserve the generated
 warehouse with its per-table JSON and pin the complete inventory before
 sharing it. The Java reader captures every snapshot after both commits.
 Regeneration changes file names. The Python check compares the captured
-answers and layout with the fixture contract. It does not re-read Parquet
-or run the emitted SQL.
+answers and layout with the fixture contract. It uses the existing DuckDB
+Python client to check both physical writes for key 7, including the hidden
+conflicting values. It does not execute the emitted SQL.
 
 Both partitions have bucket 0 and key 7. The two writes supply 101 then
 102 in partition 10 and 201 then 202 in partition 20. Append retains both,
