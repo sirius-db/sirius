@@ -133,10 +133,19 @@ need both buffered and direct descriptors. When a query includes deletion
 vectors, each live independent group also has room for an index open.
 Other processes or threads can still cause a later open to fail.
 
-Merge-on-read keeps its existing limits of 8 runs and 8 files, 64 MiB
-compressed input, 80 MiB HOST, 1440 MiB device decode budget, 2 MiB per
-footer and 224 MiB workspace. A merge group must fit whole. Independent
-reads retain the 2 MiB serialized footer check. The per-file allowance
+Merge-on-read admits only complete groups. Before planning, each file
+accounts for a 2 MiB footer allowance and positive input bytes within an
+80 MiB HOST budget. When dividing handles, Sirius first protects room for the
+footers that can accompany the full 64 MiB compressed input. It shares
+the remaining handles across scans. Within a merge scan, each concurrent
+group needs room for the widest possible split or takes the scan's entire
+share. After planning, the widest actual split must fit two handles per file.
+Each nonempty ordered run must use distinct files from its split, and
+together the runs must cover all files. The decoder still enforces the
+64 MiB compressed input limit and a 1440 MiB device limit including
+224 MiB for decode workspace, output and the layout-dependent merge
+workspace. The actual device grant and shared HOST budget can be tighter.
+Independent reads retain the 2 MiB serialized footer check. The per-file allowance
 is capped by the file's possible footer extent and does not measure parser
 memory.
 

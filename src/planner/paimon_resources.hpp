@@ -2,6 +2,7 @@
 #pragma once
 
 #include "memory/size_arithmetic.hpp"
+#include "planner/paimon_merge_limits.hpp"
 #include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/preparation_options.hpp"
 
@@ -83,9 +84,9 @@ struct paimon_resources {
 
   // Protect the first index open per DV plan before sharing data opens.
   statement_files source_handles(
-    uint64_t free, size_t queries, size_t scans, size_t dv, size_t merges, size_t merge_files) const
+    uint64_t free, size_t queries, size_t scans, size_t dv, size_t merges) const
   {
-    if (!queries || !scans || merges > scans || dv > scans - merges || !merge_files)
+    if (!queries || !scans || merges > scans || dv > scans - merges)
       throw std::invalid_argument("Invalid Paimon file handle consumers");
     // Allow one open per pipeline and metadata worker. Both GPU and HOST
     // spill pools can open buffered and direct descriptors on DISK. Under
@@ -98,27 +99,29 @@ struct paimon_resources {
       memory::saturating_mul(queries, memory::saturating_add(dv, memory::saturating_mul(scans, 2)));
     if (free <= floor) throw std::invalid_argument("Insufficient Paimon file handle headroom");
     statement_files result{};
-    // A merge group cannot shed files to make room for more readers.
-    // Protect its full envelope when possible, then check the actual split.
-    auto peak         = memory::saturating_mul(2, merge_files);
+    // Protect a full compressed group before sharing surplus handles. Charging
+    // the widest possible tiny-file group here would starve sibling scans.
+    constexpr auto protected_opens = 2 * ((merge_host - merge_compressed) / merge_footer);
+    static_assert(merge_host >= merge_compressed + merge_footer);
     auto protected_fd = memory::saturating_add(
-      floor, memory::saturating_mul(queries, memory::saturating_mul(merges, peak - 2)));
+      floor, memory::saturating_mul(queries, memory::saturating_mul(merges, protected_opens - 2)));
     result.reserved    = std::min<uint64_t>(others, free - std::min(free - 1, protected_fd));
     result.query_limit = (free - result.reserved) / queries;
     auto total         = result.query_limit - dv;
     auto raw           = scans - merges;
     auto positions     = memory::saturating_add(execution_slots, window);
-    // Do not let a smaller concurrent prefix split a single merge group.
-    // Give each merge scan up to its worst single open before sharing spare
-    // capacity, always leaving one data open for each independent scan.
+    // Divide each scan's own share into live positions. Do not split a
+    // position further if a legal group could need all of its handles.
     if (merges) {
-      auto each    = std::max(total / scans, std::min<uint64_t>(peak, (total - 2 * raw) / merges));
-      auto live    = std::min(positions, std::max<size_t>(1, each / peak));
-      result.merge = {live, each / live};
+      auto each =
+        std::max(total / scans, std::min<uint64_t>(protected_opens, (total - 2 * raw) / merges));
+      constexpr auto peak = 2 * (merge_host / (merge_footer + 1));
+      auto live           = std::min(positions, std::max<size_t>(1, each / peak));
+      result.merge        = {live, each / live};
       total -= each * merges;
     }
     if (raw) {
-      auto each          = total / raw;
+      auto each = total / raw;
       // With DV, each additional live position can also open its own
       // index. Keep this independent of completion / start ordering.
       auto live          = std::min<uint64_t>(positions, dv ? 1 + (each - 2) / 3 : each / 2);

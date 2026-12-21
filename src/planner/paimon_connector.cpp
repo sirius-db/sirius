@@ -12,6 +12,7 @@
 #include "op/scan/paimon/paimon_query_budget.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/paimon_merge_limits.hpp"
 #include "planner/paimon_resources.hpp"
 #include "planner/paimon_sql.hpp"
 #include "scan_manager/preparation_ledger.hpp"
@@ -54,9 +55,6 @@ constexpr char profile[]      = "paimon.get_bind_info.v1";
 namespace sm                  = scan_manager;
 namespace pq                  = op::scan::paimon_parquet;
 constexpr uint64_t mib        = 1ULL << 20;
-// Only merge admission uses files as max_runs. Keep the original decode,
-// workspace and per-run bounds independent of raw file batching.
-constexpr pq::group_limits merge_limits{8, 64 * mib, 80 * mib, 1440 * mib, 2 * mib, 224 * mib};
 
 struct fd_snapshot {
   uint64_t limit, free;
@@ -474,15 +472,6 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
     throw duckdb::NotImplementedException("Paimon empty plan has no RAW scan");
   if (result->admission != expected_route || result->raw_splits.empty())
     throw duckdb::NotImplementedException("Paimon missing_split_eligibility");
-  // A merge input is indivisible. Only a tight FD share can add a
-  // constraint below its pre-existing file and run bounds.
-  if (expected_route == decision::merge &&
-      scan.group_limits.handle_share / 2 < merge_limits.files) {
-    for (auto const& split : result->raw_splits)
-      if (!split || split->files.size() > scan.group_limits.handle_share / 2)
-        throw paimon_planning_error(paimon_refusal::limit,
-                                    "Paimon MERGE exceeds file handle share");
-  }
   return result;
 }
 
@@ -533,10 +522,12 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
-      auto plan = plan_bound(data, context);
+      auto plan        = plan_bound(data, context);
       auto limits      = data.group_limits;
       auto const merge = data.route == paimon_split_decision::merge;
-      size_t files     = 0;
+      if (merge && !plan->partition_pruned_empty)
+        limits.files = merge_width(*plan, limits.handle_share);
+      size_t files = 0;
       for (auto const& split : plan->splits)
         files += split.files.size();
       // An exhausted reader never registers a group. Keep its construction
@@ -722,8 +713,8 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     merges += scan.route == paimon_split_decision::merge;
   }
   auto const headroom = file_headroom();
-  auto const fd       = resources.source_handles(
-    headroom.free, config.max_concurrent_queries(), n, dv, merges, merge_limits.files);
+  auto const fd =
+    resources.source_handles(headroom.free, config.max_concurrent_queries(), n, dv, merges);
   std::set<int> cpus;
   for (auto const& domain : scan_manager.metadata_domains().cpus)
     cpus.insert(domain.begin(), domain.end());

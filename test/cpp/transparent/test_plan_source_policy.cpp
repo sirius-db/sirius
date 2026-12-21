@@ -21,6 +21,10 @@
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "planner/connector_registry.hpp"
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
+#include "op/scan/paimon/merge_admission.hpp"
+#include "planner/paimon_merge_limits.hpp"
+#endif
 #include "planner/paimon_resources.hpp"
 #include "planner/paimon_sql.hpp"
 #include "scan_manager/preparation_ledger.hpp"
@@ -1642,7 +1646,7 @@ TEST_CASE("Paimon dynamic admission rechecks overlapping plans and protects DISK
   CHECK_FALSE(bound);
   CHECK(provider.outstanding() == 0);
 
-  auto reserved = [&] { return resolve(1, 1, 1, 4).source_handles(206, 1, 1, 0, 0, 8).reserved; };
+  auto reserved = [&] { return resolve(1, 1, 1, 4).source_handles(206, 1, 1, 0, 0).reserved; };
   CHECK(reserved() == 2);
   spaces.emplace_back(disk_memory_space_config{});
   CHECK(reserved() == 18);
@@ -1658,34 +1662,104 @@ TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and mer
   paimon_resources r{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64, 0, 0};
   for (uint64_t limit : {256, 512, 1024}) {
     auto free = limit - 48;
-    auto fd   = r.source_handles(free, 2, 2, 2, 0, 8);
+    auto fd   = r.source_handles(free, 2, 2, 2, 0);
     CHECK(fd.reserved == 34);
     CHECK(fd.query_limit == (free - 34) / 2);
     CHECK(fd.independent.live_groups > 0);
     CHECK(fd.independent.handles >= 2);
     CHECK(2 * (2 * fd.independent.live_groups * (1 + fd.independent.handles)) + fd.reserved <=
           free);
-    CHECK(r.source_handles(free - 1, 2, 2, 2, 0, 8).query_limit <= fd.query_limit);
+    CHECK(r.source_handles(free - 1, 2, 2, 2, 0).query_limit <= fd.query_limit);
   }
-  auto tight = r.source_handles(32, 1, 1, 0, 0, 8);
+  auto tight = r.source_handles(32, 1, 1, 0, 0);
   CHECK(tight.reserved == 30);
   CHECK(tight.independent.live_groups == 1);
   CHECK(tight.independent.handles == 2);
-  CHECK(r.source_handles(131, 1, 1, 0, 0, 8).independent.handles == 4);
-  CHECK_THROWS_AS(r.source_handles(6, 1, 2, 2, 0, 8), std::invalid_argument);
-  auto dv = r.source_handles(7, 1, 2, 2, 0, 8);
+  CHECK(r.source_handles(131, 1, 1, 0, 0).independent.handles == 4);
+  CHECK_THROWS_AS(r.source_handles(6, 1, 2, 2, 0), std::invalid_argument);
+  auto dv = r.source_handles(7, 1, 2, 2, 0);
   CHECK(dv.reserved == 1);
   CHECK(dv.independent.handles == 2);
-  auto mixed = r.source_handles(19, 1, 2, 0, 1, 8);
+  auto shared = r.source_handles(84, 1, 2, 0, 1);
+  CHECK(shared.reserved == 34);
+  CHECK(shared.independent.live_groups == 12);
+  CHECK(shared.merge.handles == 25);
+  auto mixed = r.source_handles(19, 1, 2, 0, 1);
   CHECK(mixed.merge.live_groups == 1);
   CHECK(mixed.merge.handles == 16);
   CHECK(mixed.independent.handles == 2);
-  CHECK(r.source_handles(18, 1, 2, 0, 1, 8).merge.handles == 15);
-  CHECK_THROWS_AS(r.source_handles(8, 2, 2, 0, 0, 8), std::invalid_argument);
-  CHECK_THROWS_AS(r.source_handles(4096, SIZE_MAX, 2, 0, 0, 8), std::invalid_argument);
+  CHECK(r.source_handles(18, 1, 2, 0, 1).merge.handles == 15);
+  CHECK_THROWS_AS(r.source_handles(8, 2, 2, 0, 0), std::invalid_argument);
+  CHECK_THROWS_AS(r.source_handles(4096, SIZE_MAX, 2, 0, 0), std::invalid_argument);
   r.window = SIZE_MAX;
-  CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == (4096 - 34) / 2 / 2);
+  CHECK(r.source_handles(4096, 1, 2, 0, 0).independent.live_groups == (4096 - 34) / 2 / 2);
 }
+
+#if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
+TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their runs",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  using namespace sirius::op::scan::paimon_parquet;
+  // Cross the former eight-file cutoff with one run and with one run per file.
+  constexpr size_t count  = 9;
+  auto split              = std::make_shared<append_split>();
+  split->snapshot_id      = 1;
+  split->schema_id        = 0;
+  split->split_index      = 1;
+  split->admission        = append_split::eligibility::merge;
+  split->projection_count = 4;
+  split->fields           = {{0, "k", 0, 0, false},
+                             {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                             {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                             {1, "v", 0, 0, true},
+                             {1073741823, "_KEY_k", 0, 0, false}};
+  merge_layout layout;
+  auto& runs = layout.groups.emplace_back().runs;
+  runs.emplace_back();
+  for (size_t i = 0; i < count; ++i) {
+    auto path = "/data/" + std::to_string(i);
+    auto key  = static_cast<int64_t>(i);
+    layout.files.push_back({path, 1, key, key, 1698});
+    split->files.push_back({path, 1698, 1, 0});
+    runs.front().push_back(i);
+  }
+  auto small         = std::make_shared<append_split>(*split);
+  small->split_index = 0;
+  small->files       = {{"/data/other", 1698, 1, 0}};
+  sirius::op::scan::paimon_append_plan plan{};
+  plan.raw_splits = {small, split};
+  REQUIRE_NOTHROW(validate_input(plan.raw_splits));
+  auto limits = merge_limits;
+  paimon_resources resources{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64, 0, 0};
+  // Allow all other workers their opens, then divide the remainder equally.
+  auto const enough = resources.execution_slots + resources.metadata_workers + 2 * count * 2;
+  auto handles      = [&](size_t free) {
+    auto fd = resources.source_handles(free, 1, 2, 0, 1);
+    REQUIRE(fd.independent.handles >= 2);
+    return fd.merge.handles;
+  };
+  CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), sirius::op::scan::paimon_planning_error);
+  limits.files = merge_width(plan, handles(enough));
+  REQUIRE(limits.files == count);
+  CHECK(whole_merge_group(split->files, layout, limits).files == count);
+  runs.clear();
+  for (size_t i = count; i > 0; --i)
+    runs.push_back({i - 1});
+  auto charge = whole_merge_group(split->files, layout, limits);
+  REQUIRE(charge.files == count);
+  limits.host_bytes  = charge.host_bytes;
+  limits.grant_limit = charge.device_bytes;
+  for (auto field : {&group_limits::host_bytes, &group_limits::grant_limit}) {
+    --(limits.*field);
+    CHECK_THROWS_AS(whole_merge_group(split->files, layout, limits), std::length_error);
+    ++(limits.*field);
+    CHECK(whole_merge_group(split->files, layout, limits).files == count);
+  }
+  runs.back() = runs.front();
+  CHECK_THROWS_AS(whole_merge_group(split->files, layout, limits), std::invalid_argument);
+}
+#endif
 
 TEST_CASE("Paimon dynamic SDK shares protect input progress across preparation windows",
           "[transparent][policy][paimon_sql_policy]")
