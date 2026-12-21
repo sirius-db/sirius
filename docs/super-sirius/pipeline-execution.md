@@ -297,9 +297,9 @@ device-local data.
 
 `start_query()` schedules exactly the first operator in `query.get_scan_operators()`. Subsequent
 work is exposed by task hints and completion-driven downstream scheduling — plus, under the
-`lookahead` task-creator strategy, the empty-queue look-ahead above (see
-[task-creator.md](task-creator.md)); there is no `schedule_next_scan_tasks()` or
-`_priority_scans` walk.
+`lookahead` task-creator strategy, the
+[empty-queue look-ahead](optimizations.md#task-creator-look-ahead-pr-1174).
+There is no `schedule_next_scan_tasks()` or `_priority_scans` walk.
 
 ### Dynamic-filter independence
 

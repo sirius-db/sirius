@@ -33,11 +33,12 @@ An operator's position in a pipeline is determined by `sirius_engine::initialize
 | `sink(output_data, stream)` | Called on the **last** operator after `compute_task()` to push results downstream |
 | `is_source()` | Whether this operator can produce data (has scan state or owns accumulated data) |
 | `is_sink()` | Whether this operator has a `sink()` implementation for pushing data to downstream ports — true for unconditional sinks, or when the tree parent is a sink parent (PARTITION, BUILD_FILTER, DENSE_COUNT_JOIN) |
-| `get_next_task_hint()` | Checks port readiness, returns `READY` or `WAITING_FOR_INPUT_DATA` |
-| `get_next_task_input_data()` | Pops one data batch from each input port |
-| `can_create_more_tasks()` | Signals task exhaustion |
+| `get_next_task_hint()` | Names a ready operator, reports a wait with an optional upstream producer, or returns no hint |
+| `get_next_task_input_data()` | Claims input for a task or returns no input |
+| `all_ports_empty()` | Checks for empty input repositories by default. Overrides can account for pending input-free work |
 
-See [Task Creator](task-creator.md) for per-operator overrides.
+The [operator header](../../src/op/sirius_physical_operator.hpp) defines the `TaskCreationHint` enum and the `task_creation_hint` struct.
+See [Task Creator](task-creator.md) for how these methods affect pipeline completion.
 
 ## Output ordering
 
