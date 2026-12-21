@@ -177,8 +177,11 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
   in `wait()` would block forever (the S2/S3 hazard in
   [Streaming Sessions](streaming-sessions.md#execbatch_stream)). A result whose `QueryResult`
   carries an error also fails the run. A failed `run()` is final, and `pull()` rethrows its cause.
-- After `run()` the engine owns the plan and the fragment owns the engine, so outputs stay
-  pullable; query-window cleanup does not destroy them.
+- Both execution modes keep the session's borrowed operators alive across window cleanup.
+  The engine binds directly to `_plan_root` during initialization. If allocating the shared
+  control block fails, `_plan_root` still owns the plan. Once the transfer succeeds, the
+  fragment's engine owns it even if registration or pipeline construction fails. Either
+  owner keeps the sink available to report the original error through `pull()`.
 
 Do not open a `StandaloneQueryScope` around `build()` or `run()`: on the same thread both fail
 with "nested execution window"; on another thread they wait for the slot.
