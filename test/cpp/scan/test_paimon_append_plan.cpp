@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -640,6 +641,122 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     REQUIRE(build);
     CHECK(provider.outstanding() == 1);
   };
+  SECTION("One query DV permit is shared across scans until preparation ends")
+  {
+    query = budget(provider.grant_bytes, device, limits, 1);
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {query.host_request(0)}, true}};
+    REQUIRE(ledger.admit(envelope, host).deferred);
+    query.prepare(ledger);
+    auto left  = query.reserve_pool(0, pool);
+    auto right = query.reserve_pool(1, pool);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    for (size_t i : {0, 1})
+      query.register_plan(i, {6, 8, 12, 2, 0, 64, true, true});
+    auto claim = [&](size_t i) { return query.reserve_group(i, 1, 1, {}, 1); };
+    auto first = claim(0);
+    REQUIRE(first);
+    CHECK_FALSE(claim(1));
+    CHECK(query.available(1).dv_bytes == 0);
+    auto unmasked = query.reserve_group(1, 1, 1);
+    REQUIRE(unmasked);
+    CHECK(gate->wake_generation == 0);
+    budget::notify_prepared(first);
+    REQUIRE(gate->wake_generation == 1);
+    auto second = claim(1);
+    REQUIRE(second);
+    REQUIRE_FALSE(claim(0));
+    second.reset();
+    CHECK(gate->wake_generation == 2);
+    auto again = claim(0);
+    REQUIRE(again);
+    REQUIRE_FALSE(claim(1));
+    budget::notify_started(again);
+    CHECK(gate->wake_generation == 3);
+    REQUIRE(claim(1));
+    CHECK(query.statistics(0).peak_query_dv_jobs == 1);
+  }
+  SECTION("Parallel preparation reserves all axes or waits for the same gate")
+  {
+    // Two scans share the surplus, but each pool can fit just one full DV.
+    sm::preparation_ledger ledger(provider);
+    std::array envelope{sm::scan_envelope{{}, {query.host_request(0)}, true}};
+    REQUIRE(ledger.admit(envelope, host).deferred);
+    query.prepare(ledger);
+    auto left  = query.reserve_pool(0, pool);
+    auto right = query.reserve_pool(1, pool);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    constexpr uint64_t scratch = 64;
+    for (size_t i : {0, 1})
+      query.register_plan(i, {6, 8, 12, 2, 0, scratch, true, true});
+    auto claim = [&](size_t i) { return query.reserve_group(i, 4, 6, {}, scratch); };
+    refuses(paimon_refusal::limit, [&] { query.reserve_group(0, 1, 1, {}, scratch + 1); });
+    CHECK(query.statistics(0).pending_count == 0);
+    auto first = claim(0);
+    REQUIRE(first);
+    auto room = query.available(0);
+    REQUIRE(room.window == 1);
+    REQUIRE(room.host_bytes >= 4);
+    REQUIRE(room.device_bytes >= 6);
+    CHECK(room.dv_bytes == 0);
+    CHECK_FALSE(claim(0));
+    CHECK(query.available(0).host_bytes == room.host_bytes);
+    CHECK(query.available(0).device_bytes == room.device_bytes);
+    auto peer = query.reserve_group(1, 6, 8, {}, scratch);
+    REQUIRE(peer);
+    CHECK(gate->wake_generation == 0);
+    budget::notify_prepared(first);
+    CHECK(gate->wake_generation == 1);
+    CHECK(query.available(0).dv_bytes == scratch);
+
+    // Two workers see the same opening. No GPU execution has started.
+    std::array<std::shared_ptr<void const>, 2> next;
+    std::barrier start(2);
+    auto compete = [&](size_t i) {
+      start.arrive_and_wait();
+      next[i] = claim(0);
+    };
+    {
+      std::jthread worker(compete, 0);
+      compete(1);
+    }
+    REQUIRE(bool(next[0]) != bool(next[1]));
+    auto winner = std::move(next[next[0] ? 0 : 1]);
+    budget::notify_prepared(first);
+    CHECK(gate->wake_generation == 1);
+    CHECK(query.available(0).window == 0);
+    winner.reset();  // Preparation failed before notify_prepared.
+    CHECK(gate->wake_generation == 2);
+    CHECK(query.available(0).dv_bytes == scratch);
+    auto retry = claim(0);
+    REQUIRE(retry);
+    budget::notify_started(retry);
+    CHECK(query.available(0).dv_bytes == scratch);
+    CHECK_FALSE(claim(0));  // Device surplus is exhausted. No DV credit is taken.
+    CHECK(query.available(0).dv_bytes == scratch);
+    budget::notify_finished(retry);
+    CHECK(gate->wake_generation == 2);
+    query.cancel();
+    CHECK(gate->wake_generation == 3);
+    CHECK_THROWS_AS(claim(0), std::system_error);
+    auto stats = query.statistics(0);
+    CHECK(stats.pending_count == 3);
+    CHECK(stats.retry_count == 2);
+    CHECK(stats.peak_live == 2);
+    CHECK(stats.peak_host_bytes == 8);
+    CHECK(stats.peak_device_bytes == 12);
+    CHECK(stats.peak_dv_bytes == scratch);
+    CHECK(stats.peak_query_dv_jobs == 2);
+    CHECK(query.statistics(1).pending_count == 0);
+    ledger.close();
+    left.reset();
+    right.reset();
+    peer.reset();
+    first.reset();
+    CHECK(provider.outstanding() == 1);
+    retry.reset();
+    CHECK(provider.outstanding() == 0);
+  }
   SECTION("Only complete actual bounds can authorize publication")
   {
     REQUIRE_THROWS_AS(query.require_ready(), std::logic_error);

@@ -38,12 +38,13 @@ class paimon_query_budget {
     uint64_t dv_bytes{};
   };
   struct scan_statistics {
+    size_t peak_query_dv_jobs{};
     uint64_t pending_count{}, retry_count{}, wait_ns{};
     uint64_t peak_live{}, peak_host_bytes{}, peak_device_bytes{}, peak_dv_bytes{};
   };
   struct plan_limit {
     // Protect one largest indivisible unit per scan, not one maximum packed
-    // group per window slot. Larger groups may borrow only while running.
+    // group per window slot. Borrowing requires running or parallel queued work.
     uint64_t max_h{}, max_g{}, window_host_bytes{};
     size_t window{};
     // Immutable layouts for the entire scan, excluded from h and the window.
@@ -54,12 +55,17 @@ class paimon_query_budget {
     bool parallel_preparation{}, trace{};
   };
 
-  paimon_query_budget(uint64_t host, device_limits device, std::vector<scan_limit> const& scans)
+  paimon_query_budget(uint64_t host,
+                      device_limits device,
+                      std::vector<scan_limit> const& scans,
+                      size_t max_inflight_dv_jobs = 0)
     : state_(std::make_shared<state>())
   {
     if (scans.empty()) throw std::invalid_argument("Missing Paimon scans");
-    state_->host_limit = host;
-    state_->device     = device;
+    // Zero leaves concurrency controlled by the pools and preparation windows.
+    state_->dv_job_limit = max_inflight_dv_jobs;
+    state_->host_limit   = host;
+    state_->device       = device;
     for (auto limit : scans) {
       if (!limit.pool_bytes || !limit.host_bytes || !limit.device_bytes || !limit.max_live_groups ||
           limit.pool_bytes > host)
@@ -104,9 +110,10 @@ class paimon_query_budget {
     if (!backing) throw std::logic_error("Inactive Paimon reservation");
     // A pool is never retried on a group wakeup, even after the plan retires.
     if (scan.planned) throw std::logic_error("Paimon scan slot planned twice");
-    auto claim   = std::make_shared<pool_claim>(std::move(backing));
-    scan.pool    = claim;
-    scan.planned = true;
+    auto claim            = std::make_shared<pool_claim>(std::move(backing));
+    scan.pool             = claim;
+    scan.limit.pool_bytes = bytes;
+    scan.planned          = true;
     return claim;
   }
 
@@ -234,7 +241,9 @@ class paimon_query_budget {
   scan_statistics statistics(size_t index) const
   {
     std::lock_guard lock(state_->mutex);
-    return state_->slots.at(index).stats;
+    auto stats               = state_->slots.at(index).stats;
+    stats.peak_query_dv_jobs = state_->peak_dv_jobs;
+    return stats;
   }
 
   // A pending claim leaves both balances and the caller's cursor untouched.
@@ -278,7 +287,11 @@ class paimon_query_budget {
     ++scan.live;
     ++scan.queued;
     scan.queued_host += host;
-    scan.dv += dv_bytes;
+    if (dv_bytes) {
+      scan.dv += dv_bytes;
+      ++state_->dv_jobs;
+      if (b.trace) state_->peak_dv_jobs = std::max(state_->peak_dv_jobs, state_->dv_jobs);
+    }
     if (b.trace) {
       auto& stats             = scan.stats;
       stats.peak_live         = std::max<uint64_t>(stats.peak_live, scan.live);
@@ -301,8 +314,7 @@ class paimon_query_budget {
       std::lock_guard lock(claim->owner->mutex);
       if (!claim->dv) return;
       auto& scan = claim->owner->slots[claim->index];
-      scan.dv -= std::exchange(claim->dv, 0);
-      wake = claim->owner->take_wake(scan);
+      wake = claim->release_dv(scan) ? claim->owner->take_wake() : claim->owner->take_wake(scan);
     }
     wake();
   }
@@ -320,11 +332,11 @@ class paimon_query_budget {
       if (claim.owner->cancelled || claim.stage != execution::queued) return;
       claim.stage = execution::running;
       auto& scan  = claim.owner->slots[claim.index];
-      scan.dv -= std::exchange(claim.dv, 0);
+      auto shared = claim.release_dv(scan);
       --scan.queued;
       scan.queued_host -= claim.host;
       ++scan.running;
-      wake = claim.owner->take_wake(scan);
+      wake = shared ? claim.owner->take_wake() : claim.owner->take_wake(scan);
     }
     wake();
   }
@@ -369,6 +381,7 @@ class paimon_query_budget {
     std::vector<slot> slots;
     device_limits device{};
     size_t registered{};
+    size_t dv_job_limit{}, dv_jobs{}, peak_dv_jobs{};
     uint64_t host_limit{}, free_host{}, free_device{}, max_g{};
     std::optional<std::weak_ptr<void const>> backing;
     std::optional<scan_manager::preparation_wakeup> wake;
@@ -382,7 +395,7 @@ class paimon_query_budget {
       if (!window) return {};
       // Protect an idle scan's first unit. A retiring group alone does
       // not authorize borrowing. A parallel source can fill its queue.
-      auto dv = b.dv_capacity_bytes - scan.dv;
+      auto dv = dv_job_limit && dv_jobs >= dv_job_limit ? 0 : b.dv_capacity_bytes - scan.dv;
       if (!scan.running && !(b.parallel_preparation && scan.queued)) {
         if (scan.host) return {};
         return {b.max_h, b.max_g, 1, 1, dv};
@@ -440,6 +453,16 @@ class paimon_query_budget {
     bool charged    = false;
     execution stage = execution::queued;
 
+    // Under the claim lock. Only a saturated query limit blocks other scans.
+    bool release_dv(slot& scan)
+    {
+      if (!dv) return false;
+      scan.dv -= std::exchange(dv, 0);
+      bool shared = owner->dv_jobs == owner->dv_job_limit;
+      --owner->dv_jobs;
+      return shared;
+    }
+
     ~group_claim()
     {
       if (!charged) return;
@@ -452,7 +475,7 @@ class paimon_query_budget {
           --scan.queued;
           scan.queued_host -= host;
         }
-        scan.dv -= dv;
+        auto shared = release_dv(scan);
         --scan.live;
         scan.host -= host;
         scan.device -= device;
@@ -460,7 +483,7 @@ class paimon_query_budget {
         auto g = shared_bytes(scan.device, device, scan.bounds.max_g);
         owner->free_host += h;
         owner->free_device += g;
-        wake = h || g ? owner->take_wake() : owner->take_wake(scan);
+        wake = h || g || shared ? owner->take_wake() : owner->take_wake(scan);
       }
       wake();
     }
