@@ -2284,7 +2284,7 @@ TEST_CASE_METHOD(
     std::ranges::sort(paths);
     manifests.emplace(std::move(paths), sum);
   }
-  auto const* query        = number == 2 ? sirius::test::kTpchQ2 : sirius::test::kTpchQ20;
+  auto const query         = sirius::test::read_tpch_query_file(number == 2 ? 2 : 20);
   auto reference           = footer_query_ok(*con, query);
   auto const expected_rows = collect_rows(*reference);
   setup("SET gpu_execution=true");

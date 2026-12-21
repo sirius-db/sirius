@@ -1,24 +1,24 @@
-select
-  n.n_name,
-  sum(l.l_extendedprice * (1 - l.l_discount)) as revenue
-from
-  orders o,
-  lineitem l,
-  supplier s,
-  nation n,
-  region r,
-  customer c
-where
-  c.c_custkey = o.o_custkey
-  and l.l_orderkey = o.o_orderkey
-  and l.l_suppkey = s.s_suppkey
-  and c.c_nationkey = s.s_nationkey
-  and s.s_nationkey = n.n_nationkey
-  and n.n_regionkey = r.r_regionkey
-  and r.r_name = 'EUROPE'
-  and o.o_orderdate >= date '1997-01-01'
-  and o.o_orderdate < date '1998-01-01'
-group by
-  n.n_name
-order by
-  revenue desc;
+SELECT
+    n_name,
+    sum(l_extendedprice * (1 - l_discount)) AS revenue
+FROM
+    customer,
+    orders,
+    lineitem,
+    supplier,
+    nation,
+    region
+WHERE
+    c_custkey = o_custkey
+    AND l_orderkey = o_orderkey
+    AND l_suppkey = s_suppkey
+    AND c_nationkey = s_nationkey
+    AND s_nationkey = n_nationkey
+    AND n_regionkey = r_regionkey
+    AND r_name = 'ASIA'
+    AND o_orderdate >= CAST('1994-01-01' AS date)
+    AND o_orderdate < CAST('1995-01-01' AS date)
+GROUP BY
+    n_name
+ORDER BY
+    revenue DESC;
