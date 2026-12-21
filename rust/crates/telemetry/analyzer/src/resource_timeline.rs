@@ -46,10 +46,23 @@ struct BulkEntry<B> {
     operator_ids: HashSet<Id<schema::Operator>>,
 }
 
+fn entity_filter_error(entry: &TimelineRequest<OperatorFilter>) -> Option<AnalyzerError> {
+    let filter = match entry {
+        TimelineRequest::Resource(r) => &r.entity_filter,
+        TimelineRequest::ResourceGroup(rg) => &rg.entity_filter,
+    };
+    let name = filter.entity_type_name.as_deref()?;
+    (name != Task::type_name() && name != DataBatch::type_name())
+        .then(|| AnalyzerError::UnknownEntityType(name.to_owned()))
+}
+
 pub(super) fn single(
     model: &SiriusModel,
     request: SingleTimelineRequest<QueryFilter, OperatorFilter>,
 ) -> QueryEngineResult<SingleTimelineResponse> {
+    if let Some(error) = entity_filter_error(&request.entry) {
+        return Err(error);
+    }
     let response = bulk(
         model,
         BulkTimelineRequest {
@@ -79,11 +92,21 @@ pub(super) fn bulk(
     let view = model.query_view(query_id)?;
     let visible = view.visible_resource_tree_ids();
 
+    let mut entries = StdHashMap::with_capacity(request.entries.len());
     let mut plain_entries = Vec::new();
     let mut per_state_entries = Vec::new();
     let mut window: Option<SpanNanoSec> = None;
 
     for (entry_id, entry) in request.entries {
+        if let Some(error) = entity_filter_error(&entry) {
+            entries.insert(
+                entry_id,
+                BulkTimelinesResponseEntry::Error {
+                    message: error.to_string(),
+                },
+            );
+            continue;
+        }
         let entry_config = entry.config().try_into_binned_span(epoch)?;
         window = Some(window.map_or(entry_config.span, |span| span.extend(&entry_config.span)));
         let prep = try_prepare_bulk_entry(model, entry, &visible)?;
@@ -108,7 +131,6 @@ pub(super) fn bulk(
         window.as_slice(),
     )?;
 
-    let mut entries = std::collections::HashMap::default();
     for entry in plain_entries {
         let [builder] = entry.builders;
         entries.insert(
@@ -146,10 +168,21 @@ pub(super) fn bulk_chunked(
         .map(|config| config.try_into_binned_span(epoch))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut entries = StdHashMap::with_capacity(request.entries.len());
     let mut plain_entries = Vec::new();
     let mut per_state_entries = Vec::new();
 
     for (entry_id, entry) in request.entries {
+        if let Some(error) = entity_filter_error(&entry) {
+            let errors = configs
+                .iter()
+                .map(|_| BulkTimelinesResponseEntry::Error {
+                    message: error.to_string(),
+                })
+                .collect();
+            entries.insert(entry_id, errors);
+            continue;
+        }
         let prep = try_prepare_bulk_entry(model, entry, &visible)?;
         if prep.entity_filter.entity_type_name.is_some() {
             let mut builders = Vec::with_capacity(configs.len());
@@ -175,7 +208,6 @@ pub(super) fn bulk_chunked(
         &windows,
     )?;
 
-    let mut entries = StdHashMap::with_capacity(plain_entries.len() + per_state_entries.len());
     for entry in plain_entries {
         let mut timelines = Vec::with_capacity(entry.builders.len());
         for builder in entry.builders {
@@ -234,13 +266,13 @@ impl BulkEntryPrep {
     }
 }
 
-/// Resolves the selected resources and validates the entity type filter.
+/// Resolves the selected resources for a timeline entry.
 fn try_prepare_bulk_entry(
     model: &SiriusModel,
     request: TimelineRequest<OperatorFilter>,
     visible: &HashSet<Uuid>,
 ) -> QueryEngineResult<BulkEntryPrep> {
-    let entry = match request {
+    Ok(match request {
         TimelineRequest::Resource(r) if !visible.contains(&r.resource_id) => {
             return Err(AnalyzerError::InvalidId(r.resource_id));
         }
@@ -266,16 +298,7 @@ fn try_prepare_bulk_entry(
                 long_entities_threshold: rg.long_entities_threshold_s.map(to_nanosecs),
             }
         }
-    };
-    if let Some(name) = &entry.entity_filter.entity_type_name
-        && name != Task::type_name()
-        && name != DataBatch::type_name()
-    {
-        return Err(AnalyzerError::Validation(format!(
-            "{name} is not a known entity type in this model"
-        )));
-    }
-    Ok(entry)
+    })
 }
 
 fn populate_bulk_entries<'a, Plain, PerState>(

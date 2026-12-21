@@ -5,7 +5,14 @@ use quent_analyzer::EntityHandle;
 use quent_events::{EntityRef, Event};
 use quent_query_engine_analyzer::ui::{UiAnalyzer, UiTimelineAnalyzer};
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
-use quent_ui::timeline::{categorical::CategoricalTimelineRequest, request::TimelineConfig};
+use quent_ui::timeline::{
+    categorical::CategoricalTimelineRequest,
+    request::{
+        EntityFilter, ResourceTimelineRequest, SingleTimelineRequest, TimelineConfig,
+        TimelineRequest,
+    },
+    response::ResourceTimeline,
+};
 use uuid::Uuid;
 
 use crate::SiriusUiAnalyzer;
@@ -451,15 +458,25 @@ fn empty_query_has_supported_empty_data_flow() {
     );
 }
 
+fn memory_timeline(entity_type: &str, config: TimelineConfig) -> TimelineRequest<OperatorFilter> {
+    TimelineRequest::Resource(ResourceTimelineRequest {
+        resource_id: id(8),
+        long_entities_threshold_s: None,
+        entity_filter: EntityFilter {
+            entity_type_name: Some(entity_type.into()),
+        },
+        application: OperatorFilter {
+            operator_ids: vec![id(6)],
+        },
+        config,
+    })
+}
+
 #[test]
 fn resource_timelines_and_entity_listing_use_generated_fsms() {
     use quent_ui::entities::request::{
         EntityListEntry, EntityListFilter, EntityListRequest, EntitySortKey, Sort, SortDir,
         TimeWindow,
-    };
-    use quent_ui::timeline::{
-        request::{EntityFilter, ResourceTimelineRequest, SingleTimelineRequest, TimelineRequest},
-        response::ResourceTimeline,
     };
 
     let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
@@ -471,17 +488,7 @@ fn resource_timelines_and_entity_listing_use_generated_fsms() {
     for (entity_type, state) in [("Task", "computing"), ("DataBatch", "stationary")] {
         let response = analyzer
             .single_resource_timeline(SingleTimelineRequest {
-                entry: TimelineRequest::Resource(ResourceTimelineRequest {
-                    resource_id: id(8),
-                    long_entities_threshold_s: None,
-                    entity_filter: EntityFilter {
-                        entity_type_name: Some(entity_type.into()),
-                    },
-                    application: OperatorFilter {
-                        operator_ids: vec![id(6)],
-                    },
-                    config,
-                }),
+                entry: memory_timeline(entity_type, config),
                 app_params: QueryFilter { query_id: id(4) },
             })
             .unwrap();
@@ -980,12 +987,54 @@ fn incomplete_task_is_rejected() {
 }
 
 #[test]
+fn unknown_entity_type_only_fails_the_requested_timeline() {
+    use quent_query_engine_analyzer::AnalyzerError;
+    use quent_ui::timeline::{request::BulkTimelineRequest, response::BulkTimelinesResponseEntry};
+
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
+    let config = TimelineConfig {
+        start: 3.0,
+        end: 5.0,
+        num_bins: 2,
+    };
+    let single = analyzer.single_resource_timeline(SingleTimelineRequest {
+        app_params: QueryFilter { query_id: id(4) },
+        entry: memory_timeline("Taks", config),
+    });
+    assert!(matches!(single, Err(AnalyzerError::UnknownEntityType(name)) if name == "Taks"));
+
+    let response = analyzer
+        .bulk_resource_timeline(BulkTimelineRequest {
+            app_params: QueryFilter { query_id: id(4) },
+            entries: [
+                ("bad".into(), memory_timeline("Taks", config)),
+                ("batch".into(), memory_timeline("DataBatch", config)),
+            ]
+            .into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        &response.entries["bad"],
+        BulkTimelinesResponseEntry::Error { message } if message.contains("Taks")
+    ));
+    let BulkTimelinesResponseEntry::Ok {
+        data: ResourceTimeline::BinnedByState(timeline),
+        ..
+    } = &response.entries["batch"]
+    else {
+        panic!("expected state timeline")
+    };
+    assert_eq!(
+        timeline.capacities_states_values["bytes"]["stationary"],
+        [400.0; 2]
+    );
+}
+
+#[test]
 fn chunked_gpu_memory_includes_residency_and_reservations() {
     use quent_ui::timeline::{
-        request::{
-            BulkChunkedTimelineRequest, EntityFilter, ResourceGroupTimelineRequest, TimelineRequest,
-        },
-        response::{BulkTimelinesResponseEntry, ResourceTimeline},
+        request::{BulkChunkedTimelineRequest, ResourceGroupTimelineRequest},
+        response::BulkTimelinesResponseEntry,
     };
     let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
     let first = TimelineConfig {
@@ -1018,11 +1067,19 @@ fn chunked_gpu_memory_includes_residency_and_reservations() {
             entries: [
                 ("total".into(), entry(None)),
                 ("batch".into(), entry(Some("DataBatch"))),
+                ("bad".into(), entry(Some("Taks"))),
             ]
             .into(),
             configs: vec![first, second],
         })
         .unwrap();
+    assert_eq!(response.entries["bad"].len(), 2);
+    for slot in &response.entries["bad"] {
+        assert!(matches!(
+            slot,
+            BulkTimelinesResponseEntry::Error { message } if message.contains("Taks")
+        ));
+    }
     let totals = response.entries["total"]
         .iter()
         .map(|entry| {
