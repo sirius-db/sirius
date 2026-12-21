@@ -1194,16 +1194,33 @@ fn chunked_gpu_memory_includes_residency_and_reservations() {
 }
 
 #[test]
-fn query_finished_before_plan_declaration_is_accepted() {
+fn query_timings_include_early_finishes_and_only_started_phases() {
     let mut events = fixture();
     let [init, planning, ..] = other_query();
     events.extend([
         init,
         planning,
         ev(20, 2, E::Query(s::QueryEvent::Finished { seq: 2 })),
+        ev(
+            21,
+            3,
+            E::Query(s::QueryEvent::Init {
+                seq: 0,
+                instance_name: "before planning".into(),
+                query_group_id: EntityRef::new(id(3), ()),
+            }),
+        ),
+        ev(21, 4, E::Query(s::QueryEvent::Finished { seq: 1 })),
     ]);
     let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
-    assert!(analyzer.queries().unwrap().iter().any(|q| q.id == id(20)));
+    let queries = analyzer.queries().unwrap();
+    let timings = |n| {
+        let query = queries.iter().find(|q| q.id == id(n)).unwrap();
+        (query.planning_s, query.executing_s, query.completed_s)
+    };
+    assert_eq!(timings(21), (None, None, Some(1.0)));
+    assert_eq!(timings(20), (Some(1.0), None, Some(2.0)));
+    assert_eq!(timings(4), (Some(1.0), Some(2.0), Some(10.0)));
 }
 
 #[test]
