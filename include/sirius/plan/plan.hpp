@@ -750,7 +750,11 @@ class Relation {
   {
     switch (node.kind()) {
       case PlanNodeKind::parquet_scan:
-      case PlanNodeKind::filter: return Relation(node);
+      case PlanNodeKind::filter:
+      case PlanNodeKind::aggregate:
+      case PlanNodeKind::project:
+      case PlanNodeKind::sort:
+      case PlanNodeKind::top_n: return Relation(node);
       case PlanNodeKind::output: return std::nullopt;
     }
     return std::nullopt;

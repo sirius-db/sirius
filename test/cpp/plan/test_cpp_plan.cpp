@@ -407,6 +407,7 @@ TEST_CASE("A C++ project node over a file scan names the columns its expressions
                                {"one", Expression::literal_int32(1).value()}};
   auto projected            = scan.project(columns).value();
   CHECK(projected.node().kind() == PlanNodeKind::project);
+  CHECK(Relation::from_node(projected.node()).has_value());
   CHECK(projected.node().input().value().kind() == PlanNodeKind::parquet_scan);
   // A column has its expression's type and nullability.
   CHECK(columns_of(projected) == "id? doubled one");
@@ -451,6 +452,7 @@ TEST_CASE("A C++ aggregate over a file scan states its keys and measures as colu
   // NULL, and a count that is never NULL.
   auto grouped = scan.aggregate(AggregatePhase::single, keys, measures).value();
   CHECK(grouped.node().kind() == PlanNodeKind::aggregate);
+  CHECK(Relation::from_node(grouped.node()).has_value());
   CHECK(grouped.node().input().value().kind() == PlanNodeKind::parquet_scan);
   CHECK(columns_of(grouped) == "flag total? mean? sold");
   CHECK(grouped.node().schema().field(2).value().type == DataType::float64);
@@ -501,10 +503,12 @@ TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state the
                      {0, SortDirection::ascending, NullOrder::first}};
   auto sorted     = scan.sort(order).value();
   CHECK(sorted.node().kind() == PlanNodeKind::sort);
+  CHECK(Relation::from_node(sorted.node()).has_value());
   CHECK(sorted.node().input().value().kind() == PlanNodeKind::parquet_scan);
   CHECK(columns_of(sorted) == "id? price");
   auto first = sorted.top_n(10, order).value();
   CHECK(first.node().kind() == PlanNodeKind::top_n);
+  CHECK(Relation::from_node(first.node()).has_value());
   CHECK(first.node().input().value().kind() == PlanNodeKind::sort);
   CHECK(columns_of(first) == "id? price");
   CHECK(Plan::from_root(first.output("result").value()).value().describe().value() ==
