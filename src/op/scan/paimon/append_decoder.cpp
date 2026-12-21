@@ -15,6 +15,8 @@
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #endif
 
+#include <cudf/version_config.hpp>
+
 #include <cucascade/io/uring/uring_reactor.hpp>
 
 #include <algorithm>
@@ -23,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <system_error>
+#include <utility>
 
 namespace sirius::op::scan::paimon_parquet {
 namespace {
@@ -253,7 +256,12 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       t->schema = now_ns() - start;
       start     = now_ns();
     }
-    int64_t offset = 0;
+    // uring discards hints to keep prefetch from pinning descriptors. For our flat,
+    // case-sensitive projection, check the same ranges while walking the chunks.
+    auto const uring = src.datasource->io_ctx()->type() == cucascade::io::io_context_type::uring;
+    bool direct = uring && CUDF_VERSION_EQ(26, 12, 0) && options.is_enabled_case_sensitive_names();
+    int64_t remaining = f.file_size;
+    int64_t offset    = 0;
     for (auto const& rg : src.metadata->row_groups) {
       check_stop(stop);
       // This decoder requires a nonempty lineage run for each row group.
@@ -269,7 +277,18 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
             col.type != field.type || col.num_values != rg.num_rows ||
             col.path_in_schema.size() != 1 || col.path_in_schema.front() != field.name)
           throw std::invalid_argument("Unsupported Paimon column chunk");
+        if (direct && !std::cmp_equal(rg.columns[i].schema_idx, i + 1)) direct = false;
         if (std::find(names.begin(), names.end(), field.name) != names.end()) {
+          if (direct) {
+            // cuDF 26.12 get_input_column_chunk_byte_ranges treats zero as no dictionary.
+            // Leave unusual or invalid metadata to the reader after group admission.
+            auto const start = col.dictionary_page_offset != 0
+                                 ? std::min(col.data_page_offset, col.dictionary_page_offset)
+                                 : col.data_page_offset;
+            auto const size  = col.total_compressed_size;
+            direct = start > 0 && size > 0 && size <= remaining && start <= f.file_size - size;
+            if (direct) remaining -= size;
+          }
           if (col.total_uncompressed_size <= 0)
             throw std::invalid_argument("Invalid Paimon uncompressed chunk size");
           auto const bytes = static_cast<uint64_t>(col.total_uncompressed_size);
@@ -293,6 +312,10 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     if (split->admission == append_split::eligibility::raw_dv)
       domain->file_runs.push_back({domain->files.size(), 0, offset});
     domain->files.push_back({f.path, offset});
+    if (direct && remaining < f.file_size) {
+      hints.push_back({src.datasource, {}});
+      continue;
+    }
     auto ranges   = column_chunk_ranges(*src.metadata, options, src.row_group_indices);
     uint64_t left = f.file_size;
     for (auto const& range : ranges) {
@@ -302,9 +325,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       left -= range.size();
     }
     if (ranges.empty()) throw std::runtime_error("Missing Paimon column ranges");
-    // Cached uring prefetches can pin file descriptors beyond the group grant.
-    // Keep the validated datasource for demand reads, without scheduling read ahead.
-    if (src.datasource->io_ctx()->type() == cucascade::io::io_context_type::uring) ranges.clear();
+    if (uring) ranges.clear();
     hints.push_back({src.datasource, std::move(ranges)});
   }
   require_same_parquet_schema(sources);
