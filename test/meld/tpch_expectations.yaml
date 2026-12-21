@@ -76,6 +76,7 @@ queries:
     with_sirius:
       - [DENSE_COUNT_JOIN, "Meld is not offered it"]
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
+      - [PROJECTION, "Meld does not support this kind of expression"]
       - [PROJECTION, "Meld is not offered it"]
   Q14:
     in_meld: [HASH_JOIN, PROJECTION, UNGROUPED_AGGREGATE]
