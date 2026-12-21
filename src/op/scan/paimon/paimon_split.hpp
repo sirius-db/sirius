@@ -52,7 +52,8 @@ struct append_split {
   std::span<field const> projection() const
   {
     auto n = projection_count.value_or(fields.size());
-    if (!n || n > fields.size()) throw std::invalid_argument("Invalid Paimon projection");
+    if (!n || n > fields.size() || partition.size() > fields.size() - n)
+      throw std::invalid_argument("Invalid Paimon projection");
     return std::span<field const>{fields}.first(n);
   }
 };

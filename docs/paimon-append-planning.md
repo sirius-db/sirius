@@ -14,7 +14,7 @@ fails the scan. An empty binding does no storage I/O.
 ## Supported planning inputs
 
 Use the intersection of the SQL binding, planner and decoder profiles. The
-planner accepts an unpartitioned append schema (version 3, ID 0) with no
+stock planner accepts an unpartitioned append schema (version 3, ID 0) with no
 primary key. Fields have consecutive IDs starting at zero, unique names
 without a leading underscore or embedded dot, and type `BIGINT`,
 `DECIMAL(12, 2)` or `DECIMAL(15, 2)`, nullable
@@ -62,16 +62,30 @@ on any split prevents publication of all physical read groups. Check the
 plan decision before submitting any work. A schema classification is only
 an estimate for reserving resources.
 
-* Append requires RAW files. The projection includes filter-only fields and
-  precedes the remaining writer fields for full footer verification.
-* Keyed tables require positive fixed buckets, Parquet, Avro manifests and
-  deduplication. The schema has a required BIGINT key at ID 0 and a nullable
-  BIGINT value at ID 1. Request both in physical order and project SQL output
-  separately. Deletion vectors require RAW with descriptor-owned file
-  associations. The consumer applies masks in original row coordinates.
-* Otherwise keyed reads require MERGE with one complete deduplication group
-  per split. Preserve the descriptor's runs and key bounds. Every file must
-  occur exactly once. The consumer validates run ordering before decode.
+* Append requires RAW files. Request all fields needed by residual filters.
+  A partition-only projection still reads one data column for the row count.
+* Keyed tables require fixed positive buckets, Parquet, Avro manifests,
+  a required BIGINT key at ID 0 and a nullable BIGINT value at ID 1.
+  Additional columns must be required BIGINT partition keys included in
+  the primary key. Request all fields in schema order.
+* First Row requires RAW for every split of the bound snapshot. First Row
+  with deletion vectors, embedded retractions or MERGE is unsupported.
+  The keyed RAW layout also serves deduplication with deletion vectors.
+  Apply each descriptor's mask in original file coordinates. A snapshot
+  predating the first index can have no masks.
+* Other keyed reads require MERGE with one complete deduplication group
+  per split. Keep runs, key bounds and bucket identity within each partition.
+  Every file must occur exactly once.
+
+For partitioned inputs, pass BIGINT equality hints by field ID before
+planning and retain the SQL predicate. The SDK supplies constants in
+partition-key order, including nullable append keys. Verify any stored
+partition columns against the footer and use the constants for output.
+On a bound snapshot, only a successful filtered plan with zero splits
+can set `partition_pruned_empty`. First Row and deletion-vector scans can
+skip level-zero files. For these scans we also require evidence that no
+data manifest survived partition pruning, before file-level filtering.
+A missing proof declines the read.
 
 The SDK must expose the corresponding capability at runtime. The decoder
 still verifies Parquet footer mappings. These checks do not enable SQL routing

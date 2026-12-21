@@ -21,6 +21,8 @@
 #include <arrow/c/abi.h>
 #include <dlfcn.h>
 #include <paimon/memory/memory_pool.h>
+#include <paimon/metrics.h>
+#include <paimon/table/source/scan_metrics.h>
 #include <paimon/table/source/split_read_descriptor.h>
 #endif
 
@@ -502,9 +504,12 @@ class planning_filesystem final : public paimon::FileSystem {
   }
   void verify() const
   {
-    require(!dv_ || index_verified_, "SDK bypassed Paimon DV index manifest");
+    require(index_name_.empty() || index_verified_, "SDK bypassed Paimon DV index manifest");
     require(verified_schema_ && opened_[0] && opened_[1], "SDK bypassed admitted metadata");
   }
+
+  bool has_index() const { return index_verified_; }
+  bool read_data_manifest() const { return read_data_manifest_; }
 
  private:
   Status check_thread() const
@@ -537,19 +542,19 @@ class planning_filesystem final : public paimon::FileSystem {
       return Status::IOError("Bound Paimon snapshot identity changed");
     auto index   = yyjson_obj_get(root, "indexManifest");
     auto changes = yyjson_obj_get(root, "changelogManifestList");
-    if (dv_) {
-      if (!index || yyjson_is_null(index))
-        return Status::NotImplemented("Missing Paimon DV index manifest");
-      auto name = text(index);
-      if (!name.starts_with("index-manifest-") || name.find('/') != name.npos ||
-          name.find('\0') != name.npos)
+    if (changes && !yyjson_is_null(changes))
+      return Status::NotImplemented("Unsupported Paimon changelog");
+    // A DV-enabled table need not have any deletion vectors in an older snapshot.
+    std::string name;
+    if (index && !yyjson_is_null(index)) {
+      if (!dv_) return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
+      name = text(index);
+      if (!name.starts_with("index-manifest-") || name.find('/') != name.npos)
         return Status::IOError("Paimon DV index manifest identity mismatch");
-      index_name_ = name;
-      if (changes && !yyjson_is_null(changes))
-        return Status::NotImplemented("Unsupported Paimon changelog");
     }
-    if (!dv_ && ((index && !yyjson_is_null(index)) || (changes && !yyjson_is_null(changes))))
-      return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
+    if (!lists_[0].empty() && name != index_name_)
+      return Status::IOError("Bound Paimon DV index changed");
+    index_name_ = std::move(name);
     std::array names{text(yyjson_obj_get(root, "baseManifestList")),
                      text(yyjson_obj_get(root, "deltaManifestList"))};
     if (!manifest_basename(names[0]) || !manifest_basename(names[1]) || names[0] == names[1] ||
@@ -655,6 +660,7 @@ class planning_filesystem final : public paimon::FileSystem {
                                           : "Paimon max_manifest_entry_rows exceeded");
       used += counts.rows;
       if (index) index_verified_ = true;
+      if (!index && !list) read_data_manifest_ = true;
     }
     return std::unique_ptr<paimon::InputStream>(
       std::make_unique<admitted_planning_stream>(std::move(bytes), name));
@@ -666,6 +672,7 @@ class planning_filesystem final : public paimon::FileSystem {
   bool const dv_;
   mutable std::string index_name_;
   std::thread::id const planner_thread_ = std::this_thread::get_id();
+  mutable bool read_data_manifest_      = false;
   mutable bool index_verified_          = false;
   std::shared_ptr<paimon::FileSystem> local_;
   paimon_planning_limits limits_;
@@ -805,7 +812,7 @@ bool describe_append(paimon_plan_owner& owner,
       check_paimon_stop(stop);
       auto const& f = d->Files()[i];
       if (f.deletion) {
-        if (!profile.dv) return false;
+        if (!fs.has_index()) return false;
         auto const& dv = *f.deletion;
         path file(dv.path);
         if (file.parent_path() != table / "index" || file.lexically_normal().native() != dv.path ||
@@ -976,11 +983,30 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     throw std::runtime_error("SDK did not retain bound Paimon snapshot");
   fs->verify();
 #ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
-  // The SDK can filter level-zero files. Without a descriptor there is no
-  // validation result to distinguish that case from a genuinely empty table.
+  // First Row and DV scans can hide level-zero files. A zero-split result
+  // is safe here only when partition pruning eliminated every manifest
+  // before any entry-level filter. Both lists were admitted and cache is off.
   if (profile.keyed() && owner->plan->Splits().empty()) {
-    out->admission = paimon_append_plan::decision::missing_split_eligibility;
-    return out;
+    auto pruned = [&] {
+      if (m.partition_equals.empty()) return false;
+      if (mor) return true;  // Ordinary deduplication scans retain every level.
+      if (fs->read_data_manifest()) return false;
+      auto metrics = owner->scan->GetMetrics();
+      if (!metrics) return false;
+      auto matches = [&](char const* name, uint64_t expected) {
+        auto counter = metrics->GetCounter(name);
+        return counter.ok() && counter.value() == expected;
+      };
+      using scan = paimon::ScanMetrics;
+      return matches(scan::LAST_SCANNED_SNAPSHOT_ID, *m.snapshot_id) &&
+             matches(scan::LAST_SNAPSHOT_CACHE_ENABLED, 0) &&
+             matches(scan::LAST_SCANNED_MANIFESTS, 0);
+    };
+    if (!pruned()) {
+      check_paimon_stop(stop);
+      out->admission = paimon_append_plan::decision::missing_split_eligibility;
+      return out;
+    }
   }
   if (!owner->plan->Splits().empty()) {
     try {

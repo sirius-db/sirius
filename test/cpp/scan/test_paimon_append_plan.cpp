@@ -466,6 +466,81 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
     REQUIRE(requests == 0);
     p.metadata = original;
   };
+  // A physical partition column cannot displace its descriptor constant.
+  paimon_parquet::append_split split{};
+  split.fields    = {{0, "k", 0, 0, false}, {3, "q", 0, 0, true}, {2, "p", 0, 0, true}};
+  split.partition = {{3, 10}, {2, std::nullopt}};
+  CHECK_THROWS_AS(split.projection(), std::invalid_argument);
+  split.projection_count = 2;
+  CHECK_THROWS_AS(split.projection(), std::invalid_argument);
+  split.projection_count = 1;
+  REQUIRE(split.projection().size() == 1);
+  CHECK(split.projection().front().id == 0);
+  auto zero         = split.partition;
+  zero.back().value = 0;
+  CHECK(zero != split.partition);
+  // A non-partition residual must never become an SDK partition filter.
+  p.metadata.partition_equals.emplace(0, 10);
+  reject();
+  auto keyed = original;
+  keyed.schema_json =
+    R"({"version":3,"id":0,"highestFieldId":2,"partitionKeys":["p"],"primaryKeys":["p","k"],
+    "fields":[{"id":0,"name":"k","type":"BIGINT NOT NULL"},{"id":1,"name":"v","type":"BIGINT"},
+              {"id":2,"name":"p","type":"BIGINT NOT NULL"}],
+    "options":{"bucket":"1","bucket-key":"k","file.format":"parquet",
+               "manifest.format":"avro","merge-engine":"first-row"}})";
+  keyed.partition_equals.emplace(2, 10);
+  auto classify = [&] { return classify_paimon_read(keyed, {0, 1, 2}); };
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+  auto multi = original;
+  multi.schema_json =
+    R"({"version":3,"id":0,"highestFieldId":3,"partitionKeys":["q","p"],"primaryKeys":[],
+    "fields":[{"id":0,"name":"k","type":"BIGINT"},{"id":1,"name":"v","type":"BIGINT"},
+              {"id":2,"name":"p","type":"BIGINT"},{"id":3,"name":"q","type":"BIGINT"}],
+    "options":{"bucket":"1","bucket-key":"k","file.format":"parquet","manifest.format":"avro"}})";
+  multi.partition_equals = {{2, 0}, {3, 20}};
+  CHECK(classify_paimon_read(multi, {2}) == paimon_split_decision::raw);
+  CHECK(classify_paimon_read(multi, {1, 0}) == paimon_split_decision::raw);
+  multi.partition_equals.emplace(1, 5);
+  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(multi, {2}); });
+  CHECK(classify() == paimon_split_decision::raw_dv);
+  // Classification is only a layout hint. It cannot authorize a read or
+  // label a missing snapshot as a successful pruning result.
+  auto unbound = keyed;
+  unbound.snapshot_id.reset();
+  auto empty = plan_paimon_append(unbound, {0, 1, 2}, p.env, {});
+  CHECK_FALSE(empty->partition_pruned_empty);
+  CHECK_FALSE(empty->owner);
+  CHECK(empty->raw_splits.empty());
+  refuses(paimon_refusal::unsupported, [&] { plan_paimon_append(keyed, {2, 0, 1}, p.env, {}); });
+  auto const keyed_schema = keyed.schema_json;
+  auto replace            = [&](std::string const& from, std::string const& to) {
+    keyed.schema_json = keyed_schema;
+    auto pos          = keyed.schema_json.find(from);
+    REQUIRE(pos != std::string::npos);
+    keyed.schema_json.replace(pos, from.size(), to);
+  };
+  for (auto bad : {R"("deletion-vectors.enabled":"true",)", R"("sequence.field":"v",)"}) {
+    replace(R"("bucket":)", std::string(bad) + R"("bucket":)");
+    refuses(paimon_refusal::unsupported, classify);
+  }
+  replace(R"(["p","k"])", R"(["v","k"])");
+  refuses(paimon_refusal::unsupported, classify);
+  replace(R"(["p"])", R"(["p","p"])");
+  refuses(paimon_refusal::unsupported, classify);
+  replace(R"("bucket-key":"k")", R"("bucket-key":"p")");
+  refuses(paimon_refusal::unsupported, classify);
+  replace(R"("p","type":"BIGINT NOT NULL")", R"("p","type":"DECIMAL(12, 2) NOT NULL")");
+  refuses(paimon_refusal::unsupported, classify);
+  replace("first-row", "deduplicate");
+  CHECK(classify() == paimon_split_decision::merge);
+  keyed.schema_json.insert(keyed.schema_json.find(R"("bucket":)"),
+                           R"("deletion-vectors.enabled":"true",)");
+  CHECK(classify() == paimon_split_decision::raw_dv);
+#else
+  refuses(paimon_refusal::unsupported, classify);
+#endif
+  CHECK(requests == 0);
   p.metadata.snapshot_id.reset();
   reject(99);
   p.metadata.snapshot_id.reset();
