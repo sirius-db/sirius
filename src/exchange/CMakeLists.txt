@@ -1,6 +1,7 @@
 target_sources(
   sirius_objects
   PRIVATE all_gather.cpp
+          attempt_directory.cpp
           batch_io.cpp
           distributed_session.cpp
           exchange_runtime.cpp
