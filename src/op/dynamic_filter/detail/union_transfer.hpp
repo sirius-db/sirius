@@ -62,8 +62,7 @@
 
 #pragma once
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -168,7 +167,7 @@ struct union_request {
   /**
    * @brief Device memory resource used to allocate merge scratch on the root GPU
    */
-  rmm::device_async_resource_ref root_scratch;
+  ::cuda::mr::device_resource_ref root_scratch;
 
   /**
    * @brief Pinned fixed-size host memory resource supplying Stage 2 staging blocks; may be null

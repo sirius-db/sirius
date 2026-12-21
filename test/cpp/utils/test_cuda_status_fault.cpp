@@ -112,6 +112,7 @@ TEST_CASE("rearm chains a stream-scoped follow-up fault from on_match", "[cuda_s
   CHECK(cudaStreamSynchronize(second.value()) == cudaSuccess);
   CHECK_FALSE(follow_up_fired);
   // Real stream queries are left untouched for synchronize_stream_unjoined.
+  REQUIRE(cudaEventSynchronize(event) == cudaSuccess);
   CHECK(cudaStreamQuery(first.value()) == cudaSuccess);
   CHECK(cudaStreamSynchronize(first.value()) == cudaErrorInvalidValue);
   CHECK(follow_up_fired);
@@ -123,7 +124,7 @@ TEST_CASE("rearm chains a stream-scoped follow-up fault from on_match", "[cuda_s
   REQUIRE(cudaEventDestroy(event) == cudaSuccess);
 }
 
-TEST_CASE("set_device fault intercepts cudaSetDevice and supports rearm", "[cuda_status_fault]")
+TEST_CASE("select_device fault intercepts cudaSetDevice and supports rearm", "[cuda_status_fault]")
 {
   int initial_device = 0;
   REQUIRE(cudaGetDevice(&initial_device) == cudaSuccess);

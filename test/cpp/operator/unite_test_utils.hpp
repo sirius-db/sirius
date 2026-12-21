@@ -351,6 +351,43 @@ class gpu_arrays {
   }
 
   /**
+   * @brief Compares every array on every GPU with its initial post-@c reset(@p mask) content.
+   *
+   * Contributors must still hold their staged content and non-contributors must hold all zeros.
+   *
+   * @param mask Bit `m` is set iff member `m` contributes
+   * @return An empty string if all match, else where the first difference is
+   */
+  [[nodiscard]] std::string initial_difference(unsigned mask) const
+  {
+    for (std::size_t index = 0; index < _members.size(); ++index) {
+      auto const& member      = _members[index];
+      bool const contributing = (mask >> index & 1U) != 0;
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{static_cast<int>(index)}};
+      for (std::size_t array = 0; array < _shapes.size(); ++array) {
+        if (member.pointers[array] == nullptr) { continue; }
+        std::vector<std::byte> got(_shapes[array].bytes);
+        check(cudaMemcpyAsync(got.data(),
+                              member.pointers[array],
+                              got.size(),
+                              cudaMemcpyDeviceToHost,
+                              member.stream->value()),
+              "read array");
+        check(cudaStreamSynchronize(member.stream->value()), "read array");
+        std::vector<std::byte> const zeros(contributing ? 0 : _shapes[array].bytes);
+        auto const& expected_bytes = contributing ? member.content[array] : zeros;
+        if (got == expected_bytes) { continue; }
+        auto const at =
+          static_cast<std::size_t>(std::ranges::mismatch(got, expected_bytes).in1 - got.begin());
+        return "GPU " + std::to_string(index) + " array " + std::to_string(array) + " byte " +
+               std::to_string(at) + " of " + std::to_string(got.size()) + " (chunk " +
+               std::to_string(at / _shapes[array].chunk_bytes) + ")";
+      }
+    }
+    return {};
+  }
+
+  /**
    * @brief Whether no work is pending on any member array stream of this object.
    *
    * Excludes `root_stream`, where `unite()` allows asynchronous scratch deallocations to remain

@@ -144,6 +144,12 @@ std::span<std::uint8_t const> resolve_islands(topology_kind kind,
 
 constexpr char const* k_unjoined_child_env = "SIRIUS_UNITE_UNJOINED_CHILD";
 
+bool is_unjoined_child_process()
+{
+  auto const* child_env = std::getenv(k_unjoined_child_env);
+  return child_env != nullptr && std::string{child_env} == "1";
+}
+
 struct isolated_child_result {
   bool timed_out = false;
   int exit_code  = -1;
@@ -151,7 +157,9 @@ struct isolated_child_result {
   std::string output;
 };
 
-isolated_child_result run_isolated_fault_child(std::string const& test_name)
+isolated_child_result run_isolated_fault_child(
+  std::string const& test_name,
+  std::vector<sirius::test::child_process_environment::override> extra_env = {})
 {
   namespace fs = std::filesystem;
   static std::atomic<unsigned> next_id{0};
@@ -169,7 +177,10 @@ isolated_child_result run_isolated_fault_child(std::string const& test_name)
   }
   argv.push_back(nullptr);
 
-  sirius::test::child_process_environment environment({{k_unjoined_child_env, "1"}});
+  std::vector<sirius::test::child_process_environment::override> overrides{
+    {k_unjoined_child_env, "1"}};
+  overrides.insert(overrides.end(), extra_env.begin(), extra_env.end());
+  sirius::test::child_process_environment environment(std::move(overrides));
 
   posix_spawn_file_actions_t actions;
   REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
@@ -479,13 +490,17 @@ TEST_CASE(
   "reservations",
   "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
 {
-  if (acc::visible_gpus() < 2) {
+  bool const is_child = is_unjoined_child_process();
+  if (auto const visible = acc::visible_gpus(); visible < 2) {
+    if (is_child) {
+      std::cerr << "FAIL: isolated child expected at least 2 visible GPUs, found " << visible
+                << '\n';
+      std::fflush(stderr);
+      std::_Exit(1);
+    }
     WARN("test needs 2 GPUs; skipping");
     return;
   }
-
-  auto const* child_env = std::getenv(k_unjoined_child_env);
-  bool const is_child   = child_env != nullptr && std::string{child_env} == "1";
 
   if (!is_child) {
     // Single-error control: gate the first accepted download and fail the second enqueue without
@@ -742,13 +757,17 @@ TEST_CASE(
   "stream",
   "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
 {
-  if (acc::visible_gpus() < 2) {
+  bool const is_child = is_unjoined_child_process();
+  if (auto const visible = acc::visible_gpus(); visible < 2) {
+    if (is_child) {
+      std::cerr << "FAIL: isolated child expected at least 2 visible GPUs, found " << visible
+                << '\n';
+      std::fflush(stderr);
+      std::_Exit(1);
+    }
     WARN("test needs 2 GPUs; skipping");
     return;
   }
-
-  auto const* child_env = std::getenv(k_unjoined_child_env);
-  bool const is_child   = child_env != nullptr && std::string{child_env} == "1";
 
   constexpr std::size_t bytes = 4096;
   std::vector<std::byte> const init0(bytes, std::byte{0x5A});
@@ -866,27 +885,22 @@ TEST_CASE(
 
     // Case 1: if restoring GPU 0 at the end of the completion-record loop fails, the explicit
     // `cudaSetDevice(root_device)` in `wait()` switches back from GPU 1 to GPU 0 so
-    // `cudaStreamSynchronize(root_stream)` waits for GPU 0's pending work.
+    // `cudaStreamSynchronize(root_stream)` waits for GPU 0's independent pending work.
     {
       reset_buffers();
       auto const baseline    = fixture.allocated_bytes();
       auto const host_before = host->get_total_allocated_bytes();
       std::atomic<bool> root_done{false};
       stream_sync_guard const drain_root{0, root_stream};
-      {
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
-        REQUIRE(cudaLaunchHostFunc(
-                  root_stream,
-                  [](void* flag) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds{40});
-                    static_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_release);
-                  },
-                  &root_done) == cudaSuccess);
-      }
 
-      int device_at_last_record   = -1;
-      int device_at_explicit_root = -1;
-      bool explicit_root_seen     = false;
+      cudaError_t host_func_status  = cudaErrorInvalidValue;
+      int device_at_last_record     = -1;
+      int device_at_explicit_root   = -1;
+      bool explicit_root_seen       = false;
+      bool wait_sync_seen           = false;
+      cudaStream_t wait_sync_stream = nullptr;
+      int wait_sync_device          = -1;
+      bool root_done_at_wait_sync   = false;
       std::optional<union_report> report;
       {
         std::optional<fault> injection;
@@ -898,8 +912,21 @@ TEST_CASE(
           std::chrono::milliseconds{},
           [&] {
             (void)cudaGetDevice(&device_at_last_record);
+            // Queue independent work on GPU 0's `root_stream` after submission has finished so no
+            // member stream transitively waits for it via `root_scratch_ready`.
+            {
+              rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+              host_func_status = cudaLaunchHostFunc(
+                root_stream,
+                [](void* flag) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds{40});
+                  static_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_release);
+                },
+                &root_done);
+            }
             // Fail the guard destructor's restore to GPU 0 so GPU 1 remains current, then observe
-            // the explicit `cudaSetDevice(root_device)` recovering back to GPU 0.
+            // the explicit `cudaSetDevice(root_device)` recovering back to GPU 0 and synchronizing
+            // `root_stream` on GPU 0.
             injection->rearm(
               fault::select_device,
               cudaErrorInvalidValue,
@@ -911,14 +938,31 @@ TEST_CASE(
                   fault::select_device, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
                     (void)cudaGetDevice(&device_at_explicit_root);
                     explicit_root_seen = true;
+                    injection->rearm(fault::synchronize_stream,
+                                     cudaSuccess,
+                                     0,
+                                     nullptr,
+                                     std::chrono::milliseconds{},
+                                     [&] {
+                                       wait_sync_seen   = true;
+                                       wait_sync_stream = injection->matched_stream();
+                                       (void)cudaGetDevice(&wait_sync_device);
+                                       root_done_at_wait_sync =
+                                         root_done.load(std::memory_order_acquire);
+                                     });
                   });
               });
           });
         report = call_unite();
       }
+      REQUIRE(host_func_status == cudaSuccess);
       CHECK(device_at_last_record == 1);
       CHECK(explicit_root_seen);
       CHECK(device_at_explicit_root == 1);
+      CHECK(wait_sync_seen);
+      CHECK(wait_sync_stream == root_stream);
+      CHECK(wait_sync_device == 0);
+      CHECK(root_done_at_wait_sync);
       REQUIRE(report);
       CHECK(root_done.load(std::memory_order_acquire));
       CHECK(fixture.allocated_bytes() == baseline);
@@ -928,52 +972,75 @@ TEST_CASE(
 
     // Case 2: if both the restore and the explicit `cudaSetDevice(root_device)` fail while GPU 1
     // is still current, `wait()` throws `accumulation_cuda_error` instead of synchronizing GPU 1,
-    // failure cleanup selects GPU 0 and joins GPU 0's `root_stream`, and retry completes the union.
+    // failure cleanup selects GPU 0 and independently joins GPU 0's `root_stream`, and retry
+    // completes the union.
     {
       reset_buffers();
       auto const baseline    = fixture.allocated_bytes();
       auto const host_before = host->get_total_allocated_bytes();
       std::atomic<bool> root_done{false};
       stream_sync_guard const drain_root{0, root_stream};
-      {
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
-        REQUIRE(cudaLaunchHostFunc(
-                  root_stream,
-                  [](void* flag) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds{40});
-                    static_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_release);
-                  },
-                  &root_done) == cudaSuccess);
-      }
 
-      int device_at_explicit_root = -1;
-      bool threw_cuda_error       = false;
-      cudaError_t cuda_code       = cudaSuccess;
-      bool consumed               = false;
+      cudaError_t host_func_status     = cudaErrorInvalidValue;
+      int device_at_explicit_root      = -1;
+      bool cleanup_sync_seen           = false;
+      cudaStream_t cleanup_sync_stream = nullptr;
+      int cleanup_sync_device          = -1;
+      bool root_done_at_cleanup_sync   = false;
+      bool threw_cuda_error            = false;
+      cudaError_t cuda_code            = cudaSuccess;
+      bool consumed                    = false;
       {
         std::optional<fault> injection;
-        injection.emplace(fault::record_event,
-                          cudaSuccess,
-                          total_records - 1,
-                          nullptr,
-                          std::chrono::milliseconds{},
-                          [&] {
-                            injection->rearm(
-                              fault::select_device,
-                              cudaErrorInvalidValue,
-                              0,
-                              nullptr,
-                              std::chrono::milliseconds{},
-                              [&] {
-                                injection->rearm(
-                                  fault::select_device,
-                                  cudaErrorInvalidValue,
-                                  0,
-                                  nullptr,
-                                  std::chrono::milliseconds{},
-                                  [&] { (void)cudaGetDevice(&device_at_explicit_root); });
-                              });
-                          });
+        injection.emplace(
+          fault::record_event,
+          cudaSuccess,
+          total_records - 1,
+          nullptr,
+          std::chrono::milliseconds{},
+          [&] {
+            // Queue independent work on GPU 0's `root_stream` after submission has finished so
+            // member cleanup cannot satisfy `root_done` transitively via `root_scratch_ready`.
+            {
+              rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+              host_func_status = cudaLaunchHostFunc(
+                root_stream,
+                [](void* flag) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds{40});
+                  static_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_release);
+                },
+                &root_done);
+            }
+            injection->rearm(fault::select_device,
+                             cudaErrorInvalidValue,
+                             0,
+                             nullptr,
+                             std::chrono::milliseconds{},
+                             [&] {
+                               injection->rearm(fault::select_device,
+                                                cudaErrorInvalidValue,
+                                                0,
+                                                nullptr,
+                                                std::chrono::milliseconds{},
+                                                [&] {
+                                                  (void)cudaGetDevice(&device_at_explicit_root);
+                                                  injection->rearm(
+                                                    fault::synchronize_stream,
+                                                    cudaSuccess,
+                                                    0,
+                                                    nullptr,
+                                                    std::chrono::milliseconds{},
+                                                    [&] {
+                                                      cleanup_sync_seen = true;
+                                                      cleanup_sync_stream =
+                                                        injection->matched_stream();
+                                                      (void)cudaGetDevice(&cleanup_sync_device);
+                                                      root_done_at_cleanup_sync =
+                                                        root_done.load(std::memory_order_acquire);
+                                                    });
+                                                });
+                             });
+          });
         try {
           (void)call_unite();
         } catch (sirius::op::detail::accumulation_cuda_error const& error) {
@@ -982,8 +1049,13 @@ TEST_CASE(
         }
         consumed = injection->consumed();
       }
+      REQUIRE(host_func_status == cudaSuccess);
       CHECK(consumed);
       CHECK(device_at_explicit_root == 1);
+      CHECK(cleanup_sync_seen);
+      CHECK(cleanup_sync_stream == root_stream);
+      CHECK(cleanup_sync_device == 0);
+      CHECK(root_done_at_cleanup_sync);
       CHECK(threw_cuda_error);
       CHECK(cuda_code == cudaErrorInvalidValue);
       int device_after_failure = -1;
@@ -1054,6 +1126,32 @@ TEST_CASE(
                                         host});
     };
 
+    auto const reset_child_buffers = [&] {
+      {
+        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+        expect(cudaMemcpyAsync(buf0.data(),
+                               init0.data(),
+                               bytes,
+                               cudaMemcpyHostToDevice,
+                               fixture.publication_stream(0).get()) == cudaSuccess,
+               "child init buf0 copy");
+        expect(cudaStreamSynchronize(fixture.publication_stream(0).get()) == cudaSuccess,
+               "child init buf0 sync");
+      }
+      {
+        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+        expect(cudaMemcpyAsync(buf1.data(),
+                               init1.data(),
+                               bytes,
+                               cudaMemcpyHostToDevice,
+                               fixture.publication_stream(1).get()) == cudaSuccess,
+               "child init buf1 copy");
+        expect(cudaStreamSynchronize(fixture.publication_stream(1).get()) == cudaSuccess,
+               "child init buf1 sync");
+      }
+    };
+
+    reset_child_buffers();
     std::size_t total_records = 0;
     {
       std::optional<fault> counter;
@@ -1067,7 +1165,35 @@ TEST_CASE(
         fault::record_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, count_next);
       expect(call_unite().has_value(), "warmup unite succeeded");
     }
+    {
+      std::vector<std::byte> out0(bytes);
+      std::vector<std::byte> out1(bytes);
+      {
+        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+        expect(cudaMemcpyAsync(out0.data(),
+                               buf0.data(),
+                               bytes,
+                               cudaMemcpyDeviceToHost,
+                               fixture.publication_stream(0).get()) == cudaSuccess,
+               "warmup read buf0 copy");
+        expect(cudaStreamSynchronize(fixture.publication_stream(0).get()) == cudaSuccess,
+               "warmup read buf0 sync");
+      }
+      {
+        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+        expect(cudaMemcpyAsync(out1.data(),
+                               buf1.data(),
+                               bytes,
+                               cudaMemcpyDeviceToHost,
+                               fixture.publication_stream(1).get()) == cudaSuccess,
+               "warmup read buf1 copy");
+        expect(cudaStreamSynchronize(fixture.publication_stream(1).get()) == cudaSuccess,
+               "warmup read buf1 sync");
+      }
+      expect(out0 == expected && out1 == expected, "warmup union yielded 0xFF on both GPUs");
+    }
 
+    reset_child_buffers();
     auto const baseline      = fixture.allocated_bytes();
     auto const host_before   = host->get_total_allocated_bytes();
     auto const active_before = fixture.allocator(1).get_active_reservation_count();
@@ -1078,42 +1204,48 @@ TEST_CASE(
     std::string unexpected_error;
     {
       std::optional<fault> injection;
-      injection.emplace(
-        fault::record_event,
-        cudaSuccess,
-        total_records - 1,
-        nullptr,
-        std::chrono::milliseconds{},
-        [&] {
-          // Gate GPU 0's `root_stream` after submission has finished so other streams do not wait
-          // on `root_scratch_ready` behind this gate during failure cleanup.
-          {
-            rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
-            try {
-              gate.emplace(::cuda::stream_ref{root_stream});
-            } catch (...) {
-            }
-          }
-          // 1) Fail guard restore to GPU 0; 2) fail explicit root select in wait();
-          // 3) fail cleanup's select of GPU 0 for root_stream.
-          injection->rearm(
-            fault::select_device, cudaErrorInvalidValue, 0, nullptr, std::chrono::milliseconds{}, [&] {
-              injection->rearm(fault::select_device,
-                               cudaErrorInvalidValue,
-                               0,
-                               nullptr,
-                               std::chrono::milliseconds{},
-                               [&] {
-                                 injection->rearm(
-                                   fault::select_device,
-                                   cudaErrorInvalidValue,
-                                   0,
-                                   nullptr,
-                                   std::chrono::milliseconds{},
-                                   [&] { (void)cudaGetDevice(&device_at_cleanup_root); });
-                               });
-            });
-        });
+      injection.emplace(fault::record_event,
+                        cudaSuccess,
+                        total_records - 1,
+                        nullptr,
+                        std::chrono::milliseconds{},
+                        [&] {
+                          // Gate GPU 0's `root_stream` after submission has finished so other
+                          // streams do not wait on `root_scratch_ready` behind this gate during
+                          // failure cleanup.
+                          {
+                            rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+                            try {
+                              gate.emplace(::cuda::stream_ref{root_stream});
+                            } catch (...) {
+                            }
+                          }
+                          // 1) Fail guard restore to GPU 0; 2) fail explicit root select in wait();
+                          // 3) fail cleanup's select of GPU 0 for root_stream.
+                          injection->rearm(
+                            fault::select_device,
+                            cudaErrorInvalidValue,
+                            0,
+                            nullptr,
+                            std::chrono::milliseconds{},
+                            [&] {
+                              injection->rearm(
+                                fault::select_device,
+                                cudaErrorInvalidValue,
+                                0,
+                                nullptr,
+                                std::chrono::milliseconds{},
+                                [&] {
+                                  injection->rearm(
+                                    fault::select_device,
+                                    cudaErrorInvalidValue,
+                                    0,
+                                    nullptr,
+                                    std::chrono::milliseconds{},
+                                    [&] { (void)cudaGetDevice(&device_at_cleanup_root); });
+                                });
+                            });
+                        });
       try {
         (void)call_unite();
       } catch (sirius::unjoined_gpu_work const& error) {
@@ -1127,7 +1259,7 @@ TEST_CASE(
       } catch (std::exception const& other) {
         unexpected_error = other.what();
       }
-      expect(injection->consumed(), "cleanup set_device fault consumed");
+      expect(injection->consumed(), "cleanup select_device fault consumed");
     }
 
     bool const gate_still_held = gate.has_value() && !gate->passed();
@@ -1167,4 +1299,313 @@ TEST_CASE(
   std::fflush(stdout);
   std::fflush(stderr);
   std::_Exit(ok ? 0 : 1);
+}
+
+TEST_CASE("isolated quarantine child fails fast when GPU discovery fails in the child",
+          "[dynamic_filter][unite][cuda_status_fault]")
+{
+  auto const test_name = GENERATE(
+    std::string{
+      "failed cleanup of a pending unite transfer quarantines workspace and detaches scratch "
+      "reservations"},
+    std::string{
+      "wait explicitly selects and checks the root device before joining a device-relative root "
+      "stream"});
+  CAPTURE(test_name);
+  auto const child = run_isolated_fault_child(test_name, {{"CUDA_VISIBLE_DEVICES", ""}});
+  INFO(child.output);
+  REQUIRE_FALSE(child.timed_out);
+  REQUIRE(child.signal == -1);
+  REQUIRE(child.exit_code != 0);
+  CHECK(child.output.find("FAIL:") != std::string::npos);
+}
+
+TEST_CASE(
+  "peer device selection failure at wait or copy joins gated source without misdirected copy and "
+  "retries cleanly",
+  "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
+{
+  if (acc::visible_gpus() < 2) {
+    WARN("test needs 2 GPUs; skipping");
+    return;
+  }
+  acc::fixture fixture({.devices = 2});
+  auto const real = ut::real_islands(fixture);
+  if (real.size() < 2 || real[0] != real[1]) {
+    WARN("test needs peer access between GPU 0 and GPU 1; skipping");
+    return;
+  }
+
+  auto const peer_stream = GENERATE(cudaStream_t{nullptr}, cudaStreamPerThread);
+  // 1 chunk exercises Stage 3 all-gather; 2 chunks exercises Stage 1 direct-source reduce-scatter.
+  auto const chunks       = GENERATE(std::size_t{1}, std::size_t{2});
+  bool const fail_at_copy = GENERATE(false, true);
+  CAPTURE(peer_stream, chunks, fail_at_copy);
+
+  constexpr std::size_t chunk_bytes = 4096;
+  auto const bytes                  = chunks * chunk_bytes;
+  std::vector<std::byte> const stale_source(bytes, std::byte{0x11});
+  std::vector<std::byte> const final_source(bytes, std::byte{0x5A});
+  std::vector<std::byte> const zero_bytes(bytes, std::byte{0x00});
+
+  rmm::device_buffer buf0{
+    bytes, fixture.publication_stream(0), fixture.gpu(0).get_default_allocator()};
+  auto buf1 = [&] {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+    return rmm::device_buffer{
+      bytes, ::cuda::stream_ref{peer_stream}, fixture.gpu(1).get_default_allocator()};
+  }();
+
+  std::array<std::byte*, 1> ptr0{static_cast<std::byte*>(buf0.data())};
+  std::array<std::byte*, 1> ptr1{static_cast<std::byte*>(buf1.data())};
+  std::array<sirius::op::detail::union_member, 2> const members{
+    sirius::op::detail::union_member{&fixture.gpu(0), fixture.publication_stream(0), ptr0, true},
+    sirius::op::detail::union_member{
+      &fixture.gpu(1), ::cuda::stream_ref{peer_stream}, ptr1, false}};
+  std::array<std::uint8_t, 2> const same_island{0, 0};
+  std::array<sirius::op::detail::union_shape, 1> const shapes{
+    sirius::op::detail::union_shape{bytes, chunk_bytes}};
+  auto* const host = fixture.spaces[0]
+                       .get_host_staging_space()
+                       .get_memory_resource_of<cucascade::memory::Tier::HOST>();
+
+  auto const call_unite = [&] {
+    rmm::cuda_set_device_raii root_guard{rmm::cuda_device_id{0}};
+    return sirius::op::detail::unite({members,
+                                      same_island,
+                                      shapes,
+                                      0,
+                                      fixture.publication_stream(0),
+                                      fixture.gpu(0).get_default_allocator(),
+                                      host});
+  };
+  auto const read_gpu0 = [&] {
+    std::vector<std::byte> out(bytes);
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+    REQUIRE(cudaMemcpyAsync(out.data(),
+                            buf0.data(),
+                            bytes,
+                            cudaMemcpyDeviceToHost,
+                            fixture.publication_stream(0).get()) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(fixture.publication_stream(0).get()) == cudaSuccess);
+    return out;
+  };
+  auto const read_gpu1 = [&] {
+    std::vector<std::byte> out(bytes);
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+    REQUIRE(cudaMemcpyAsync(out.data(), buf1.data(), bytes, cudaMemcpyDeviceToHost, peer_stream) ==
+            cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(peer_stream) == cudaSuccess);
+    return out;
+  };
+
+  // Warm up runtime state before enqueuing behind a stream_gate.
+  {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+    REQUIRE(cudaMemcpyAsync(buf0.data(),
+                            final_source.data(),
+                            bytes,
+                            cudaMemcpyHostToDevice,
+                            fixture.publication_stream(0).get()) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(fixture.publication_stream(0).get()) == cudaSuccess);
+  }
+  {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+    REQUIRE(cudaMemsetAsync(buf1.data(), 0, bytes, peer_stream) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(peer_stream) == cudaSuccess);
+  }
+  REQUIRE(call_unite());
+  REQUIRE(read_gpu0() == final_source);
+  REQUIRE(read_gpu1() == final_source);
+
+  // Seed GPU 0 with stale bytes and GPU 1 with zeros, then gate GPU 0's pending write of
+  // `final_source` on its nonblocking member stream.
+  {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+    REQUIRE(cudaMemcpyAsync(buf0.data(),
+                            stale_source.data(),
+                            bytes,
+                            cudaMemcpyHostToDevice,
+                            fixture.publication_stream(0).get()) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(fixture.publication_stream(0).get()) == cudaSuccess);
+  }
+  {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+    REQUIRE(cudaMemsetAsync(buf1.data(), 0, bytes, peer_stream) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(peer_stream) == cudaSuccess);
+  }
+
+  auto const baseline    = fixture.allocated_bytes();
+  auto const host_before = host->get_total_allocated_bytes();
+
+  std::optional<sirius::test::stream_gate> gate;
+  {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+    gate.emplace(fixture.publication_stream(0));
+    REQUIRE(cudaMemcpyAsync(buf0.data(),
+                            final_source.data(),
+                            bytes,
+                            cudaMemcpyHostToDevice,
+                            fixture.publication_stream(0).get()) == cudaSuccess);
+  }
+
+  std::atomic<bool> fault_fired{false};
+  std::atomic<bool> unite_finished{false};
+  auto releaser = std::async(std::launch::async, [&] {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!fault_fired.load(std::memory_order_acquire) &&
+           !unite_finished.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    if (unite_finished.load(std::memory_order_acquire)) { return false; }
+    std::this_thread::sleep_for(std::chrono::milliseconds{40});
+    bool const waited_on_gate = !unite_finished.load(std::memory_order_acquire);
+    gate->open();
+    return waited_on_gate;
+  });
+
+  struct gate_unblocker {
+    std::atomic<bool>& finished;
+    std::optional<sirius::test::stream_gate>& gate;
+    ~gate_unblocker() noexcept
+    {
+      finished.store(true, std::memory_order_release);
+      if (gate) { gate->open(); }
+    }
+  };
+
+  int device_at_wait    = -1;
+  int device_at_fault   = -1;
+  bool peer_copy_called = false;
+  bool threw_cuda_error = false;
+  cudaError_t cuda_code = cudaSuccess;
+  bool joined           = false;
+  {
+    gate_unblocker const unblock{unite_finished, gate};
+    std::optional<fault> injection;
+    auto const arm_copy_observer = [&] {
+      (void)cudaGetDevice(&device_at_fault);
+      fault_fired.store(true, std::memory_order_release);
+      injection->rearm(fault::copy_peer, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+        peer_copy_called = true;
+      });
+    };
+    injection.emplace(
+      fault::record_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+        if (!fail_at_copy) {
+          injection->rearm(fault::select_device,
+                           cudaErrorInvalidValue,
+                           0,
+                           nullptr,
+                           std::chrono::milliseconds{},
+                           arm_copy_observer);
+        } else {
+          injection->rearm(
+            fault::wait_event, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+              (void)cudaGetDevice(&device_at_wait);
+              // Skip the wait guard's destructor restoring GPU 0, then fail the peer copy's
+              // `cudaSetDevice(1)`.
+              injection->rearm(fault::select_device,
+                               cudaErrorInvalidValue,
+                               1,
+                               nullptr,
+                               std::chrono::milliseconds{},
+                               arm_copy_observer);
+            });
+        }
+      });
+    try {
+      (void)call_unite();
+    } catch (sirius::op::detail::accumulation_cuda_error const& error) {
+      threw_cuda_error = true;
+      cuda_code        = error.code();
+    }
+    joined = injection->all_submitted_streams_joined() && !injection->invalid_join();
+  }
+
+  CHECK(fault_fired.load(std::memory_order_acquire));
+  CHECK(releaser.get());
+  CHECK(threw_cuda_error);
+  CHECK(cuda_code == cudaErrorInvalidValue);
+  CHECK(joined);
+  if (fail_at_copy) { CHECK(device_at_wait == 1); }
+  CHECK(device_at_fault == 0);
+  CHECK_FALSE(peer_copy_called);
+  CHECK_FALSE(gate->timed_out());
+  CHECK(gate->passed());
+  int device_after_failure = -1;
+  CHECK(cudaGetDevice(&device_after_failure) == cudaSuccess);
+  CHECK(device_after_failure == 0);
+  CHECK(fixture.allocated_bytes() == baseline);
+  CHECK(host->get_total_allocated_bytes() == host_before);
+  CHECK(read_gpu0() == final_source);
+  CHECK(read_gpu1() == zero_bytes);
+
+  auto const retry = call_unite();
+  REQUIRE(retry);
+  CHECK(read_gpu0() == final_source);
+  CHECK(read_gpu1() == final_source);
+}
+
+TEST_CASE("a refused unite submits zero transfers and leaves every member unchanged before retry",
+          "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
+{
+  if (acc::visible_gpus() < 2) {
+    WARN("test needs 2 GPUs; skipping");
+    return;
+  }
+  auto const mask      = GENERATE(0b10U, 0b11U);
+  auto const operation = GENERATE(fault::enqueue_copy_batch,
+                                  fault::copy_peer,
+                                  fault::launch_kernel,
+                                  fault::record_event,
+                                  fault::wait_event,
+                                  fault::synchronize_stream);
+  CAPTURE(mask, static_cast<int>(operation));
+
+  acc::fixture fixture({.devices = 2});
+  constexpr std::size_t chunk = 256 * kib;
+  std::vector<std::uint8_t> const separate{0, 1};
+  ut::gpu_arrays data{fixture, {{2 * chunk + 32, chunk}}, 8};
+  auto* const host         = data.host(0);
+  auto const block         = host->get_block_size();
+  auto const slot          = (chunk + block - 1) / block * block;
+  auto const minimum_slots = mask == 0b10U ? std::size_t{1} : std::size_t{2};
+  auto const want          = data.expected(mask);
+  auto const baseline      = fixture.allocated_bytes();
+  data.reset(mask);
+
+  {
+    auto const reserved = host->reserve_upto(host->get_available_memory());
+    REQUIRE(reserved);
+    auto const taken =
+      host->allocate_multiple_blocks(host->get_available_memory() - (minimum_slots * slot - block));
+    auto const host_before = host->get_total_allocated_bytes();
+
+    sirius::test::cuda_transfer_observation obs{};
+    bool consumed                = false;
+    std::size_t observed_streams = 0;
+    std::optional<union_report> report;
+    {
+      sirius::test::scoped_cuda_transfer_observer observer{*host};
+      fault injection{operation, cudaErrorInvalidValue};
+      report           = data.unite(separate, mask, 0);
+      consumed         = injection.consumed();
+      observed_streams = injection.observed_stream_count();
+      obs              = observer.snapshot();
+    }
+    REQUIRE_FALSE(report);
+    CHECK_FALSE(consumed);
+    CHECK(observed_streams == 0);
+    CHECK(obs.batch_submissions == 0);
+    CHECK(obs.synchronizations == 0);
+    CHECK(host->get_total_allocated_bytes() == host_before);
+    CHECK(fixture.allocated_bytes() == baseline);
+    CHECK(data.initial_difference(mask) == "");
+  }
+
+  auto const retry = data.unite(separate, mask, 0);
+  REQUIRE(retry);
+  CHECK(data.difference(want) == "");
 }

@@ -377,6 +377,7 @@ TEST_CASE(
       return;
     }
     REQUIRE_FALSE(report);
+    CHECK(data.initial_difference(mask) == "");
   }
   // The refused call changed no array: with the pinned pool free again the union completes.
   auto const report = data.unite(separate, mask, 0);

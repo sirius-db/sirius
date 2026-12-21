@@ -32,7 +32,6 @@
 #include "memory/held_gpu_memory.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
-#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 
@@ -629,8 +628,7 @@ class union_run {
   {
     auto const root_device = device_of(_request.root);
     for (auto const& target : _completion_targets) {
-      scoped_device_noexcept guard{target.device};
-      check_cuda(guard.status(), "cudaSetDevice(completed)");
+      scoped_device guard{target.device, "cudaSetDevice(completed)"};
       check_cuda(cudaEventRecord(target.completed->get(), target.stream.get()),
                  "cudaEventRecord(completed)");
     }
@@ -840,7 +838,7 @@ class union_run {
       return true;
     }
     auto const [bytes, charge] = scratch_budget(m.owned_chunks, slots);
-    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+    scoped_device guard{m.device, "cudaSetDevice(scratch)"};
     bool refused = false;
     try {
       if (m.member == _request.root) {
@@ -1101,7 +1099,7 @@ class union_run {
       bool const has_allgather = entry.needs_allgather(_crosses_host);
 
       for (auto& m : entry.members) {
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+        scoped_device guard{m.device, "cudaSetDevice(acquire)"};
         auto const& space  = *_request.members[m.member].space;
         auto const buffers = std::min<std::size_t>(2, m.owned_chunks);
         if (m.ws.ingress_lease) { join(m.ws.ingress_lease->get(), m.device); }
@@ -1167,26 +1165,26 @@ class union_run {
     for (auto& entry : _islands) {
       for (auto& m : entry.members) {
         if (m.ready) {
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+          scoped_device guard{m.device, "cudaSetDevice(source ready)"};
           check_cuda(cudaEventRecord(m.ready->get(), stream_of(m.member)),
                      "cudaEventRecord(source ready)");
         }
         if (m.root_scratch_ready) {
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+          scoped_device guard{m.device, "cudaSetDevice(root scratch ready)"};
           check_cuda(cudaEventRecord(m.root_scratch_ready->get(), _request.root_stream.get()),
                      "cudaEventRecord(root scratch ready)");
         }
       }
       for (auto& m : entry.members) {
         if (m.direct_source) {
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+          scoped_device guard{m.device, "cudaSetDevice(direct source ready)"};
           check_cuda(
             cudaStreamWaitEvent(stream_of(m.member), _ready_by_member[*m.direct_source]->get(), 0),
             "cudaStreamWaitEvent(direct source ready)");
           continue;
         }
         if (m.sources.empty()) { continue; }
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+        scoped_device guard{m.device, "cudaSetDevice(source ready)"};
         for (auto const src : m.sources) {
           check_cuda(cudaStreamWaitEvent(m.ws.ingress, _ready_by_member[src]->get(), 0),
                      "cudaStreamWaitEvent(source ready)");
@@ -1199,7 +1197,7 @@ class union_run {
       for (auto& entry : _islands) {
         auto& owner = entry.owner_of(sequence);
         if (owner.direct_source) {
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner.device}};
+          scoped_device guard{owner.device, "cudaSetDevice(reduce-scatter direct)"};
           auto const source = *owner.direct_source;
           check_cuda(cudaMemcpyPeerAsync(chunk_of(owner.member, piece),
                                          owner.device,
@@ -1211,7 +1209,7 @@ class union_run {
           continue;
         }
         if (owner.sources.empty()) { continue; }
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner.device}};
+        scoped_device guard{owner.device, "cudaSetDevice(reduce-scatter)"};
         auto const turn   = owner.s1_count++;
         auto const buffer = turn % owner.s1_merged.size();
         if (turn >= 2) {
@@ -1348,7 +1346,7 @@ class union_run {
       auto& island_q = _islands[q];
       if (!island_q.input) { continue; }
       auto& owner_q = island_q.owner_of(sequence);
-      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_q.device}};
+      scoped_device guard{owner_q.device, "cudaSetDevice(download)"};
       auto const dstream = owner_q.ws.download_stream();
       if (reuse_wait == window_reuse_wait::REMOTE_UPLOADS && sequence >= _window) {
         for (std::size_t p = 0; p < _islands.size(); ++p) {
@@ -1388,13 +1386,13 @@ class union_run {
       auto const& entry = _islands[idx];
       if (entry.input) {
         auto const& owner = entry.owner_of(sequence);
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner.device}};
+        scoped_device guard{owner.device, "cudaSetDevice(download sync)"};
         check_cuda(cudaEventSynchronize(_last_down.at(idx, win)->get()),
                    "cudaEventSynchronize(download)");
       }
       if (entry.uploads && sequence >= _window) {
         auto const& prev_owner = entry.owner_of(sequence - _window);
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{prev_owner.device}};
+        scoped_device guard{prev_owner.device, "cudaSetDevice(upload sync)"};
         check_cuda(cudaEventSynchronize(_last_up.at(idx, win)->get()),
                    "cudaEventSynchronize(upload)");
       }
@@ -1460,7 +1458,7 @@ class union_run {
         auto& island_p = _islands[p];
         if (!island_p.uploads) { continue; }
         auto& owner_p = island_p.owner_of(sequence);
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_p.device}};
+        scoped_device guard{owner_p.device, "cudaSetDevice(host combine upload)"};
         auto const ustream = owner_p.ws.upload_stream();
         submit_host_copy(ustream,
                          chunk_of(owner_p.member, piece),
@@ -1493,7 +1491,7 @@ class union_run {
         auto& island_p = _islands[p];
         if (!island_p.uploads) { continue; }
         auto& owner_p = island_p.owner_of(sequence);
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_p.device}};
+        scoped_device guard{owner_p.device, "cudaSetDevice(stage2 gpu combine)"};
         auto const ustream = owner_p.ws.upload_stream();
         if (_inputs == 1) {
           check_cuda(cudaStreamWaitEvent(ustream, _last_down.at(single_src, win)->get(), 0),
@@ -1558,7 +1556,7 @@ class union_run {
     for (auto& entry : _islands) {
       for (auto& m : entry.members) {
         if (!m.stage1_done) { continue; }
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+        scoped_device guard{m.device, "cudaSetDevice(stage1 done)"};
         check_cuda(cudaEventRecord(m.stage1_done->get(), stream_of(m.member)),
                    "cudaEventRecord(stage1 done)");
       }
@@ -1566,7 +1564,7 @@ class union_run {
       // is still copying from it over P2P.
       for (auto& m : entry.members) {
         if (!m.ws.download && !m.ws.upload) { continue; }
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+        scoped_device guard{m.device, "cudaSetDevice(stage2 barrier)"};
         for (auto const& peer : entry.members) {
           if (!peer.stage1_done) { continue; }
           if (m.ws.download) {
@@ -1594,7 +1592,7 @@ class union_run {
     for (auto& entry : _islands) {
       for (auto& m : entry.members) {
         if (!m.download_settled && !m.upload_settled) { continue; }
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
+        scoped_device guard{m.device, "cudaSetDevice(stage2 settled)"};
         if (m.download_settled) {
           check_cuda(cudaEventRecord(m.download_settled->get(), m.ws.download_stream()),
                      "cudaEventRecord(download settled)");
@@ -1624,14 +1622,14 @@ class union_run {
       for (auto& owner : entry.members) {
         if (!owner.settled) { continue; }
         {
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner.device}};
+          scoped_device guard{owner.device, "cudaSetDevice(owner settled)"};
           check_cuda(cudaEventRecord(owner.settled->get(), stream_of(owner.member)),
                      "cudaEventRecord(owner settled)");
         }
         for (auto const& peer : entry.members) {
           if (peer.member == owner.member) { continue; }
           if (_sole_contributor && peer.member == *_sole_contributor) { continue; }
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{peer.device}};
+          scoped_device guard{peer.device, "cudaSetDevice(all-gather wait)"};
           check_cuda(cudaStreamWaitEvent(stream_of(peer.member), owner.settled->get(), 0),
                      "cudaStreamWaitEvent(all-gather)");
         }
@@ -1650,7 +1648,7 @@ class union_run {
             auto const& owner = entry.members[pos];
             auto const& peer  = entry.members[(pos + step) % count];
             if (_sole_contributor && peer.member == *_sole_contributor) { continue; }
-            rmm::cuda_set_device_raii guard{rmm::cuda_device_id{peer.device}};
+            scoped_device guard{peer.device, "cudaSetDevice(all-gather copy)"};
             check_cuda(cudaMemcpyPeerAsync(chunk_of(peer.member, piece),
                                            peer.device,
                                            chunk_of(owner.member, piece),

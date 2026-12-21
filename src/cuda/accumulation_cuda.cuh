@@ -25,14 +25,13 @@
  *   @c sirius::op::detail::unite).
  * - Converts failing CUDA runtime status codes into @c accumulation_cuda_error (declared in
  *   @c accumulated_bloom_builder.hpp) via @c check_cuda.
- * - Provides @c scoped_device_noexcept for exception-safe CUDA device switching inside destructors
- *   and failure-cleanup paths, and wraps @c cucascade::cuda::cuda_event via @c make_event_on and
- *   @c device_event so multi-GPU events are created and destroyed with their owning GPU current.
+ * - Provides @c scoped_device_noexcept (non-throwing, for destructors and failure-cleanup paths)
+ *   and @c scoped_device (checked, throwing @c accumulation_cuda_error on failure), and wraps
+ *   @c cucascade::cuda::cuda_event via @c make_event_on and @c device_event so multi-GPU events are
+ *   created and destroyed with their owning GPU current.
  */
 
 #pragma once
-
-#include <rmm/cuda_device.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -69,10 +68,9 @@ inline void check_cuda(cudaError_t status, char const* call, bool kernel_launch 
 /**
  * @brief RAII guard that switches the current CUDA device without throwing
  *
- * Unlike @c rmm::cuda_set_device_raii, @c scoped_device_noexcept records any CUDA runtime failure
- * in @c status instead of throwing. This keeps destructors (such as @c ~device_event and workspace
- * cleanup in @c union_transfer.cu) and stack-unwinding paths @c noexcept even when a sticky CUDA
- * error is already active.
+ * Records any CUDA runtime failure in @c status instead of throwing. This keeps destructors (such
+ * as @c ~device_event and workspace cleanup in @c union_transfer.cu) and stack-unwinding paths
+ * @c noexcept even when a sticky CUDA error is already active.
  */
 class scoped_device_noexcept {
  public:
@@ -119,10 +117,40 @@ class scoped_device_noexcept {
 };
 
 /**
+ * @brief RAII guard that switches the current CUDA device and checks the switch status
+ *
+ * Throws @c accumulation_cuda_error if querying or switching to @p device fails, while restoring
+ * the previous device non-throwingly on destruction. Unlike @c rmm::cuda_set_device_raii (which
+ * discards @c cudaSetDevice failures in release builds), this prevents subsequent device-dependent
+ * CUDA calls from silently targeting the wrong GPU.
+ */
+class scoped_device {
+ public:
+  /**
+   * @brief Selects @p device and throws @c accumulation_cuda_error if switching fails
+   *
+   * @throw accumulation_cuda_error if querying or selecting @p device fails
+   *
+   * @param[in] device Target CUDA device ID to select for the lifetime of this guard
+   * @param[in] call   Context string included in @c accumulation_cuda_error on failure
+   */
+  scoped_device(int device, char const* call) : _guard{device}
+  {
+    check_cuda(_guard.status(), call);
+  }
+
+  scoped_device(scoped_device const&)            = delete;
+  scoped_device& operator=(scoped_device const&) = delete;
+
+ private:
+  scoped_device_noexcept _guard;  ///< Underlying non-throwing device guard
+};
+
+/**
  * @brief Creates a timing-disabled @c cucascade::cuda::cuda_event on @p device, restoring the
  *        previous current CUDA device before returning
  *
- * @throw rmm::cuda_error if selecting @p device via @c rmm::cuda_set_device_raii fails
+ * @throw accumulation_cuda_error if selecting @p device fails
  * @throw cucascade::cuda_error if creating the CUDA event on @p device fails
  *
  * @param[in] device CUDA device ID on which to create the event
@@ -130,7 +158,7 @@ class scoped_device_noexcept {
  */
 [[nodiscard]] inline cucascade::cuda::cuda_event make_event_on(int device)
 {
-  rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
+  scoped_device guard{device, "cudaSetDevice(event)"};
   return cucascade::cuda::cuda_event{};
 }
 
@@ -147,7 +175,7 @@ class device_event {
   /**
    * @brief Creates a timing-disabled CUDA event owned by @p device
    *
-   * @throw rmm::cuda_error if selecting @p device fails
+   * @throw accumulation_cuda_error if selecting @p device fails
    * @throw cucascade::cuda_error if creating the CUDA event on @p device fails
    *
    * @param[in] device CUDA device ID that owns the created event
