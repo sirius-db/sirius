@@ -241,6 +241,22 @@ TEST_CASE("Paimon scheduled splits must describe one authorized input",
   reject("file alias", [&] { next->files.front() = first->files.back(); });
 }
 
+size_t packed_width(physical_inputs const& inputs, size_t first)
+{
+  validate_input(inputs);
+  read_layout layout;
+  auto packed = pack_append_reads(inputs, layout);
+  REQUIRE(packed.size() == 1);
+  auto const& split = *packed.front();
+  auto files        = std::span{split.files}.subspan(first);
+  workload total;
+  for (auto const& file : files)
+    total.add(file, split.admission == append_split::eligibility::raw_dv);
+  append_progress progress(total);
+  group_limits limits{0, 1 << 20, 1 << 20, 1 << 20, 32, 512};
+  return choose_group(split, files, first, limits, {1 << 20, 1 << 20, 1}, layout, progress).files;
+}
+
 TEST_CASE("Paimon MERGE reads metadata and payload before resolving versions",
           "[scan][paimon_append_host][paimon_mor]")
 {
@@ -273,11 +289,25 @@ TEST_CASE("Paimon MERGE reads metadata and payload before resolving versions",
     split.projection_count = 2;
     split.admission        = append_split::eligibility::raw_dv;
     REQUIRE_NOTHROW(validate(split));
+    // Two complete RAW descriptors can share a mask read. A retried
+    // partial descriptor cannot absorb its neighbour, even for the same p.
+    auto owner = std::make_shared<std::vector<append_split>>(3, split);
+    physical_inputs inputs;
+    for (size_t i = 0; i < 3; ++i) {
+      auto& raw       = owner->at(i);
+      raw.split_index = i;
+      raw.files = {{"/a" + std::to_string(i), 1024, 1, 0}, {"/b" + std::to_string(i), 1024, 1, 0}};
+      if (i == 2) raw.partition[0].value = 20;
+      inputs.emplace_back(owner, &raw);
+    }
+    REQUIRE(packed_width(inputs, 0) == 4);
+    REQUIRE(packed_width(inputs, 1) == 1);
+    REQUIRE(packed_width(inputs, 2) == 2);
+    REQUIRE(packed_width(inputs, 4) == 2);
     split.partition.front().value.reset();
     REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
     split.partition.clear();
     REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
-    return;
   }
   reject("missing kind", [&] { split.projection_count = 2; });
   reject("wrong width", [&] { split.fields[2].signed_byte = false; });
@@ -690,21 +720,10 @@ TEST_CASE("Packed Paimon reads stop at partition changes including null versus z
     inputs.emplace_back(owner, &split);
   }
   owner->back().partition.back().value = 0;
-  validate_input(inputs);
-  read_layout layout;
-  auto packed = pack_append_reads(inputs, layout);
-  REQUIRE(packed.size() == 1);
-  group_limits limits{0, 1024, 2048, 1 << 20, 32, 512};
-  auto pick = [&](size_t first) {
-    auto files = std::span{packed.front()->files}.subspan(first);
-    append_progress progress({90 * files.size(), 17 * files.size(), 0, files.size()});
-    return choose_group(*packed.front(), files, first, limits, {2048, 1 << 20, 1}, layout, progress)
-      .files;
-  };
-  REQUIRE(pick(0) == 2);
-  REQUIRE(pick(1) == 1);
-  REQUIRE(pick(2) == 2);
-  REQUIRE(pick(4) == 1);
+  REQUIRE(packed_width(inputs, 0) == 2);
+  REQUIRE(packed_width(inputs, 1) == 1);
+  REQUIRE(packed_width(inputs, 2) == 2);
+  REQUIRE(packed_width(inputs, 4) == 1);
   std::swap(owner->back().partition[0], owner->back().partition[1]);
   REQUIRE_THROWS_AS(validate_input(inputs), std::invalid_argument);
   owner->back().partition = {{2, 10}, {2, 20}};

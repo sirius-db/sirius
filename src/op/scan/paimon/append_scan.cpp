@@ -263,12 +263,15 @@ owning_table_view restore_partition(owning_table_view data,
   state->columns.reserve(count);
   std::vector<cudf::column_view> views;
   views.reserve(slots.size());
-  auto resource = ::cuda::mr::device_resource_ref{state->device};
-  auto unjoined = detail::prepare_unjoined_failure();
+  auto resource   = ::cuda::mr::device_resource_ref{state->device};
+  auto unjoined   = detail::prepare_unjoined_failure();
+  auto check_stop = [&] {
+    if (stop.stop_requested())
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  };
   try {
     for (auto slot : slots) {
-      if (stop.stop_requested())
-        throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+      check_stop();
       if (slot < width) {
         views.push_back(input.column(slot));
         continue;
@@ -285,6 +288,7 @@ owning_table_view restore_partition(owning_table_view data,
     throw;
   }
   detail::retire_reads(state, stream, unjoined);
+  check_stop();
   return owning_table_view{std::move(state), cudf::table_view{views}};
 }
 

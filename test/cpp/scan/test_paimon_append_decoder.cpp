@@ -668,30 +668,35 @@ TEST_CASE("Partition columns may be stored or omitted but never decoded as data"
   auto& split            = *f.split;
   split.projection_count = 2;
   split.fields.push_back({5, "unused", 0, 0, true});
-  SECTION("stored") { split.partition = {{5, 10}}; }
+  auto check_data_only = [&] {
+    auto group          = f.open(0);
+    auto const& columns = group->sources.at(0).metadata->row_groups.at(0).columns;
+    REQUIRE(group->projected_chunks == uint64_t(columns.at(0).meta_data.total_uncompressed_size +
+                                                columns.at(2).meta_data.total_uncompressed_size));
+  };
+  SECTION("stored")
+  {
+    split.partition = {{5, 10}};
+    check_data_only();
+  }
   SECTION("omitted")
   {
     split.fields.push_back({6, "p", 0, 0, true});
     split.partition = {{6, std::nullopt}};
+    check_data_only();
   }
   SECTION("stored with wrong ID")
   {
     split.fields.back().id = 6;
     split.partition        = {{6, 10}};
     REQUIRE_THROWS_AS(f.open(0), std::invalid_argument);
-    return;
   }
   SECTION("physical projection includes a partition")
   {
     split.partition        = {{5, 10}};
     split.projection_count = 3;
     REQUIRE_THROWS_AS(f.open(0), std::invalid_argument);
-    return;
   }
-  auto group          = f.open(0);
-  auto const& columns = group->sources.at(0).metadata->row_groups.at(0).columns;
-  REQUIRE(group->projected_chunks == uint64_t(columns.at(0).meta_data.total_compressed_size +
-                                              columns.at(2).meta_data.total_compressed_size));
 }
 
 TEST_CASE("Paimon append verifies every unnumbered column before decoding a projection",
