@@ -23,7 +23,7 @@ import tempfile
 from decimal import Context, Decimal, InvalidOperation
 from pathlib import Path
 
-_QUERY_DIR = Path(__file__).with_name("tpch_queries") / "orig"
+_QUERY_DIR = Path(__file__).with_name("tpch_queries")
 
 # The 22 texts are DuckDB's tpch_queries(): the TPC-H validation parameters, so a run's answers
 # compare with expected answers made from the same texts. test_queries.py checks the files

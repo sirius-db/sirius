@@ -16,7 +16,7 @@ class RunnerLogChecks:
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         scripts = self.root / "test/performance"
-        queries = scripts / "tpch_queries/orig"
+        queries = scripts / "tpch_queries"
         queries.mkdir(parents=True)
         self.runner = scripts / self.runner_name
         shutil.copyfile(Path(__file__).with_name(self.runner_name), self.runner)

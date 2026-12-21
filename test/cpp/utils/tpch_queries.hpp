@@ -15,7 +15,7 @@
 
 namespace sirius::test {
 
-//! Path to the canonical TPC-H queries (`test/performance/tpch_queries/orig/`), DuckDB's
+//! Path to the canonical TPC-H queries (`test/performance/tpch_queries/`), DuckDB's
 //! tpch_queries() texts.
 std::filesystem::path tpch_queries_dir();
 

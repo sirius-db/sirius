@@ -987,7 +987,7 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 
 ## Query Files
 
-- `tpch_queries/orig/q*.sql` — the 22 TPC-H queries with the validation parameters, as DuckDB's
+- `tpch_queries/q*.sql` — the 22 TPC-H queries with the validation parameters, as DuckDB's
   `tpch_queries()` gives them. `queries.py` reads them, and `queries.py render <SF>` writes a copy
   with Q11's fraction set to `0.0001 / SF` (4 significant digits) for the shell runners.
 
