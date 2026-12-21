@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -30,6 +31,7 @@
 #include <future>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <semaphore>
@@ -96,7 +98,6 @@ row_lineage original(std::vector<lineage_domain::file> files,
 TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no deletions",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
-  std::mutex dv_mutex;
   auto missing = describe(fixture("history"), 2);
   REQUIRE(missing->GetRoute() == descriptor::Route::SDK_PLAN);
   auto plan = describe(fixture("history"), 6);
@@ -107,26 +108,23 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   auto b         = files[1].path;
   auto c         = files[2].path;
   auto positions = original({{a, 4}, {b, 3}, {c, 1}}, {{0, 0, 4}, {1, 0, 3}, {2, 0, 1}});
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, nullptr, 0, positions, 1), std::invalid_argument);
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, missing.get(), 0, positions, 1),
+  CHECK_THROWS_AS(read_sdk_deletions(nullptr, 0, positions, 1), std::invalid_argument);
+  CHECK_THROWS_AS(read_sdk_deletions(missing.get(), 0, positions, 1), std::invalid_argument);
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 0), std::length_error);
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 1, positions, 1), std::invalid_argument);
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, original({{a, 4}, {b, 3}, {a, 1}}), 1),
                   std::invalid_argument);
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, plan.get(), 0, positions, 0), std::length_error);
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, plan.get(), 1, positions, 1), std::invalid_argument);
-  CHECK_THROWS_AS(
-    read_sdk_deletions(dv_mutex, plan.get(), 0, original({{a, 4}, {b, 3}, {a, 1}}), 1),
-    std::invalid_argument);
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, plan.get(), 0, original({{a, 3}}), 1),
-                  std::invalid_argument);
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, original({{a, 3}}), 1), std::invalid_argument);
   std::stop_source stop;
   stop.request_stop();
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, plan.get(), 0, positions, 1, stop.get_token()),
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, stop.get_token()),
                   sirius::query_interrupted);
   auto last = original({{c, 1}}, {{0, 0, 1}});
-  auto none = read_sdk_deletions(dv_mutex, plan.get(), 2, last, 0);
+  auto none = read_sdk_deletions(plan.get(), 2, last, 0);
   REQUIRE(none.size() == 1);
   CHECK(std::holds_alternative<no_deletions>(none[0].mask));
   CHECK(measure_deletion_masks(last, 1, none).device == 0);
-  auto masks = read_sdk_deletions(dv_mutex, plan.get(), 0, positions, 1);
+  auto masks = read_sdk_deletions(plan.get(), 0, positions, 1);
   plan.reset();
   REQUIRE(masks.size() == 3);
   CHECK(std::get<std::vector<uint8_t>>(masks[0].mask) == std::vector<uint8_t>{15});
@@ -139,19 +137,26 @@ struct dv_test_pool final : paimon::MemoryPool {
   std::unique_ptr<paimon::MemoryPool> inner = paimon::GetMemoryPool();
   std::exception_ptr failure;
   std::binary_semaphore entered{0}, resume{0};
-  bool pause_alloc{}, pause_free{}, timed_out{};
-  void pause_once(bool& enabled)
+  std::atomic<bool> pause_alloc{}, pause_free{};
+  bool timed_out{};
+  std::mutex mutex;
+  uint64_t limit = std::numeric_limits<uint64_t>::max();
+  uint64_t peak{};
+  void pause_once(std::atomic<bool>& enabled)
   {
-    if (!enabled) return;
-    enabled = false;
+    if (!enabled.exchange(false)) return;
     entered.release();
     timed_out = !resume.try_acquire_for(std::chrono::seconds(5));
   }
   void* Malloc(uint64_t n, uint64_t alignment) override
   {
     pause_once(pause_alloc);
+    std::lock_guard guard(mutex);
     if (failure) std::rethrow_exception(failure);
-    return inner->Malloc(n, alignment);
+    if (n > limit - inner->CurrentUsage()) throw paimon_pool_exhausted{};
+    auto ptr = inner->Malloc(n, alignment);
+    peak     = std::max(peak, inner->CurrentUsage());
+    return ptr;
   }
   void* Realloc(void* ptr, size_t old, size_t n, uint64_t alignment) override
   {
@@ -160,6 +165,7 @@ struct dv_test_pool final : paimon::MemoryPool {
   void Free(void* ptr, uint64_t n) override
   {
     pause_once(pause_free);
+    std::lock_guard guard(mutex);
     inner->Free(ptr, n);
   }
   uint64_t CurrentUsage() const override { return inner->CurrentUsage(); }
@@ -183,10 +189,7 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
                                           {b->Files()[1].path, 6}};
   std::vector<lineage_domain::file_run> runs{{0, 0, 4}, {1, 0, 3}, {2, 0, 12000}, {3, 0, 6}};
   auto positions = original(files, runs);
-  std::mutex mutex;
-  auto load = [&](std::size_t bytes) {
-    return read_sdk_deletions(mutex, splits, positions, bytes);
-  };
+  auto load      = [&](std::size_t bytes) { return read_sdk_deletions(splits, positions, bytes); };
   // Any premature index read fails with bad_alloc, even for a bad last file.
   pool->failure = std::make_exception_ptr(std::bad_alloc{});
   CHECK_THROWS_AS(load(1501), std::bad_alloc);
@@ -204,7 +207,7 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   CHECK_THROWS_AS(load(1501), std::invalid_argument);
   splits.push_back(b.get());
   auto reject = [&](row_lineage const& bad) {
-    CHECK_THROWS_AS(read_sdk_deletions(mutex, splits, bad, 1501), std::invalid_argument);
+    CHECK_THROWS_AS(read_sdk_deletions(splits, bad, 1501), std::invalid_argument);
   };
   reject(original({files[0], files[1], files[2]}, {runs[0], runs[1], runs[2]}));
   reject(original(files, {runs[0], runs[1], {2, 1, 11999}, runs[3]}));
@@ -220,18 +223,21 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   reject(original(wrong, runs));
   pool->failure = nullptr;
 
-  // Stop between the two actual reads. No partial result may escape, and
-  // a fresh call on the same descriptors must restart at SDK file zero.
-  struct cancel_after_first {
-    std::stop_source stop;
-    int reads{};
-    void lock() { ++reads; }
-    void unlock() { stop.request_stop(); }
-  } cancel;
+  // Cancel inside the first SDK read. No second read or partial pack may escape.
+  std::stop_source stop;
+  std::array<dv::read_timing, 4> times{};
   auto const baseline = pool->CurrentUsage();
-  CHECK_THROWS_AS(read_sdk_deletions(cancel, splits, positions, 1501, cancel.stop.get_token()),
-                  sirius::query_interrupted);
-  CHECK(cancel.reads == 1);
+  pool->pause_free    = true;
+  auto pending        = std::async(std::launch::async, [&] {
+    return read_sdk_deletions(splits, positions, 1501, stop.get_token(), times);
+  });
+  REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
+  stop.request_stop();
+  pool->resume.release();
+  CHECK_THROWS_AS(pending.get(), sirius::query_interrupted);
+  CHECK_FALSE(pool->timed_out);
+  CHECK(times[0].read_ns > 0);
+  CHECK(times[2].read_ns == 0);
   CHECK(pool->CurrentUsage() == baseline);
   auto masks = load(1501);
   REQUIRE(masks.size() == 4);
@@ -249,8 +255,8 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
     auto const off = 2 * i;
     auto part      = original({files[off], files[off + 1]},
                               {{0, 0, files[off].rows}, {1, 0, files[off + 1].rows}});
-    auto alone     = read_sdk_deletions(mutex, splits[i], 0, part, 1501);
-    auto one       = read_sdk_deletions(mutex, std::span{splits}.subspan(i, 1), part, 1501);
+    auto alone     = read_sdk_deletions(splits[i], 0, part, 1501);
+    auto one       = read_sdk_deletions(std::span{splits}.subspan(i, 1), part, 1501);
     REQUIRE(one.size() == 2);
     REQUIRE(alone.size() == 2);
     CHECK(std::get<std::vector<uint8_t>>(one[0].mask) ==
@@ -261,37 +267,17 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   }
 }
 
-// Signal actual contention inside lock(), after the last preflight stop check.
-struct observed_lock {
-  std::mutex& mutex;
-  std::binary_semaphore waiting{0};
-  void lock()
-  {
-    if (mutex.try_lock()) return;
-    waiting.release();
-    mutex.lock();
-  }
-  void unlock() { mutex.unlock(); }
-};
-
-TEST_CASE("Paimon DV protects shared pool reads and frees while later unmasked files finish",
+TEST_CASE("Paimon shared DV reads overlap allocation and release without mixing file positions",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
-  std::mutex dv_mutex;
-  auto pool = std::make_shared<dv_test_pool>();
-  auto plan = describe(fixture("history"), 4, pool);
-  REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
-  REQUIRE(plan->Files().size() == 2);
-  auto first = original({{plan->Files()[0].path, 4}}, {{0, 0, 4}});
-  auto last  = original({{plan->Files()[1].path, 3}}, {{0, 0, 3}});
-  // A different descriptor can still share the same planning pool.
+  auto pool  = std::make_shared<dv_test_pool>();
+  auto plan  = describe(fixture("history"), 4, pool);
   auto other = describe(fixture("groups"), 4, pool);
-  REQUIRE(other->GetRoute() == descriptor::Route::RAW);
-  REQUIRE_FALSE(other->Files().empty());
-  auto pruned      = original({{other->Files()[0].path, 12000}}, {{0, 4086, 454}});
-  auto independent = describe(fixture("groups"), 4, std::make_shared<dv_test_pool>());
-  REQUIRE(independent->GetRoute() == descriptor::Route::RAW);
-  std::mutex independent_mutex;
+  REQUIRE(plan->Files().size() == 2);
+  REQUIRE(other->Files().size() == 2);
+  auto first    = original({{plan->Files()[0].path, 4}}, {{0, 0, 4}});
+  auto last     = original({{plan->Files()[1].path, 3}}, {{0, 0, 3}});
+  auto pruned   = original({{other->Files()[0].path, 12000}}, {{0, 4086, 454}});
   auto baseline = pool->CurrentUsage();
 
   for (bool allocating : {true, false}) {
@@ -299,74 +285,108 @@ TEST_CASE("Paimon DV protects shared pool reads and frees while later unmasked f
     pool->pause_alloc = allocating;
     pool->pause_free  = !allocating;
     std::stop_source stop;
+    std::array<dv::read_timing, 1> slow{}, fast{};
     auto pending = std::async(std::launch::async, [&] {
-      return read_sdk_deletions(dv_mutex, plan.get(), 0, first, 1, stop.get_token());
+      return read_sdk_deletions(plan.get(), 0, first, 1, stop.get_token(), slow);
     });
     REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
-    // The other descriptor needs the same lock, but the unmasked tail does not.
-    observed_lock contender{dv_mutex};
-    auto competing = std::async(std::launch::async, [&] {
-      return read_sdk_deletions(contender, other.get(), 0, pruned, 1500);
-    });
-    REQUIRE(contender.waiting.try_acquire_for(std::chrono::seconds(5)));
-    // The same index on an independent local filesystem and pool can finish first.
-    auto parallel = read_sdk_deletions(independent_mutex, independent.get(), 0, pruned, 1500);
-    auto later    = read_sdk_deletions(dv_mutex, plan.get(), 1, last, 0);
-    stop.request_stop();
+    // Same descriptor, same pool, independent stream. An operation-wide lock
+    // would hit the bounded pause timeout before this call can return.
+    auto same   = read_sdk_deletions(plan.get(), 0, first, 1, {}, fast);
+    auto loaded = read_sdk_deletions(other.get(), 0, pruned, 1500);
+    auto later  = read_sdk_deletions(plan.get(), 1, last, 0);
+    if (allocating) stop.request_stop();
     pool->resume.release();
-    CHECK_THROWS_AS(pending.get(), sirius::query_interrupted);
-    auto loaded = competing.get();
+    if (allocating) {
+      CHECK_THROWS_AS(pending.get(), sirius::query_interrupted);
+    } else {
+      auto resumed = pending.get();
+      REQUIRE(resumed.size() == 1);
+      CHECK(std::get<std::vector<uint8_t>>(resumed.front().mask) == std::vector<uint8_t>{15});
+    }
     REQUIRE_FALSE(pool->timed_out);
+    CHECK(slow[0].read_ns <= fast[0].begin_ns);
+    CHECK(fast[0].begin_ns <= fast[0].read_ns);
+    CHECK(fast[0].read_ns <= fast[0].bitmap_ns);
+    CHECK(fast[0].bitmap_ns <= fast[0].release_ns);
+    CHECK(fast[0].release_ns <= fast[0].end_ns);
+    CHECK(fast[0].end_ns <= slow[0].bitmap_ns);
+    REQUIRE(same.size() == 1);
+    CHECK(std::get<std::vector<uint8_t>>(same.front().mask) == std::vector<uint8_t>{15});
     REQUIRE(loaded.size() == 1);
-    REQUIRE(parallel.size() == 1);
-    CHECK(std::get<std::vector<uint8_t>>(parallel.front().mask) ==
-          std::get<std::vector<uint8_t>>(loaded.front().mask));
+    CHECK(std::get<std::vector<uint8_t>>(loaded.front().mask).at(0) == 2);
     CHECK(loaded.front().source == pruned.domain()->files.front());
     CHECK(measure_deletion_masks(pruned, 454, loaded).device == 58 + 16 + 454);
     REQUIRE(later.size() == 1);
     CHECK(later.front().source == last.domain()->files.front());
     CHECK(std::holds_alternative<no_deletions>(later.front().mask));
     CHECK(pool->CurrentUsage() == baseline);
-    auto retry = read_sdk_deletions(dv_mutex, plan.get(), 0, first, 1);
-    REQUIRE(retry.size() == 1);
-    CHECK(std::get<std::vector<uint8_t>>(retry.front().mask) == std::vector<uint8_t>{15});
   }
 }
 
-TEST_CASE("Paimon DV cancellation at a contended owner lock prevents SDK allocation",
+TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocations on refusal",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
-  std::mutex mutex;
-  observed_lock owner{mutex};
   auto pool = std::make_shared<dv_test_pool>();
   auto plan = describe(fixture("history"), 4, pool);
-  REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
-  REQUIRE_FALSE(plan->Files().empty());
-  auto positions = original({{plan->Files().front().path, 4}}, {{0, 0, 4}});
-  pool->failure  = std::make_exception_ptr(std::bad_alloc{});
-  std::stop_source stop;
-  std::unique_lock held(mutex);
-  auto pending = std::async(std::launch::async, [&] {
-    return read_sdk_deletions(owner, plan.get(), 0, positions, 1, stop.get_token());
-  });
-  auto waiting = owner.waiting.try_acquire_for(std::chrono::seconds(5));
-  stop.request_stop();
-  held.unlock();
-  REQUIRE(waiting);
-  CHECK_THROWS_AS(pending.get(), sirius::query_interrupted);
-  CHECK_THROWS_AS(read_sdk_deletions(owner, plan.get(), 0, positions, 1), std::bad_alloc);
+  REQUIRE(plan->Files().size() == 2);
+  auto const& file = plan->Files()[0];
+  REQUIRE(file.deletion);
+  CHECK(dv::read_pool_bytes(plan->Files()[1]) == 0);
+  auto bad             = file;
+  bad.deletion->length = -1;
+  CHECK_THROWS_AS(dv::read_pool_bytes(bad), std::invalid_argument);
+  auto positions = original({{file.path, 4}, {plan->Files()[1].path, 3}}, {{0, 0, 4}, {1, 0, 3}});
+  std::array<dv::read_timing, 2> times{};
+  times[1].read_ns    = 1;
+  auto const baseline = pool->CurrentUsage();
+  pool->peak          = baseline;
+  pool->limit         = baseline + dv::read_pool_bytes(file);
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, {}, std::span{times}.first(1)),
+                  std::invalid_argument);
+  CHECK(pool->peak == baseline);
+  auto load = [&] { return read_sdk_deletions(plan.get(), 0, positions, 1, {}, times); };
+  REQUIRE(load().size() == 2);
+  CHECK(times[0].end_ns > 0);
+  CHECK(times[1].read_ns == 0);
+  REQUIRE(pool->peak > baseline);
+  // This fixture is DV32. The reservation also covers the wider DV64 decoder.
+  CHECK(pool->peak - baseline == file.deletion->length + 40);
+  CHECK(pool->limit - baseline == file.deletion->length + 48);
+  CHECK(pool->peak <= pool->limit);
+  CHECK(pool->CurrentUsage() == baseline);
+  auto const exact = pool->peak;
+  pool->limit      = exact - 1;
+  CHECK_THROWS_AS(load(), std::length_error);
+  CHECK(pool->CurrentUsage() == baseline);
+  // One reader can finish on the exact peak while a second cannot take
+  // its bytes. Refusal must not disturb the first reader or its retry.
+  pool->limit      = exact;
+  pool->pause_free = true;
+  auto pending =
+    std::async(std::launch::async, [&] { return read_sdk_deletions(plan.get(), 0, positions, 1); });
+  REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
+  CHECK(pool->CurrentUsage() == exact);
+  CHECK_THROWS_AS(load(), std::length_error);
+  pool->resume.release();
+  auto completed = pending.get();
+  REQUIRE_FALSE(pool->timed_out);
+  REQUIRE(completed.size() == 2);
+  CHECK(std::get<std::vector<uint8_t>>(completed.front().mask) == std::vector<uint8_t>{15});
+  CHECK(pool->CurrentUsage() == baseline);
+  REQUIRE(load().size() == 2);
+  CHECK(pool->CurrentUsage() == baseline);
 }
 
 TEST_CASE("Paimon DV distinguishes the planning pool limit from allocator failure",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
-  std::mutex dv_mutex;
   auto pool = std::make_shared<dv_test_pool>();
   auto plan = describe(fixture("history"), 4, pool);
   REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
   REQUIRE_FALSE(plan->Files().empty());
   auto positions = original({{plan->Files().front().path, 4}}, {{0, 0, 4}});
-  auto load      = [&] { return read_sdk_deletions(dv_mutex, plan.get(), 0, positions, 1); };
+  auto load      = [&] { return read_sdk_deletions(plan.get(), 0, positions, 1); };
   auto baseline  = pool->CurrentUsage();
   pool->failure  = std::make_exception_ptr(paimon_pool_exhausted{});
   CHECK_THROWS_AS(load(), std::length_error);
@@ -383,7 +403,6 @@ TEST_CASE("Paimon DV distinguishes the planning pool limit from allocator failur
 TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing its path",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
-  std::mutex dv_mutex;
   sirius::test::scoped_temp_directory temp;
   auto path = std::filesystem::path(temp.directory) / "private-table";
   std::filesystem::copy(fixture("history"), path, std::filesystem::copy_options::recursive);
@@ -400,9 +419,9 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   std::filesystem::rename(index, parked);
   // The invalid second file must be rejected before any read of the missing first index.
   auto wrong = original({{file.path, 4}, {file.path, 3}}, {{0, 0, 4}, {1, 0, 3}});
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, d.get(), 0, wrong, 1), std::invalid_argument);
+  CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, wrong, 1), std::invalid_argument);
   try {
-    (void)read_sdk_deletions(dv_mutex, d.get(), 0, positions, 1);
+    (void)read_sdk_deletions(d.get(), 0, positions, 1);
     FAIL("missing DV index became visible");
   } catch (std::runtime_error const& error) {
     auto const msg = std::string_view(error.what());
@@ -423,7 +442,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     auto bad = d->ReadDeletionVector(0);
     REQUIRE_FALSE(bad.ok());
     CHECK(bad.status().message().find(reason) != std::string::npos);
-    CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, d.get(), 0, positions, 1), std::runtime_error);
+    CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, positions, 1), std::runtime_error);
     std::filesystem::remove(index);
   };
   // [1, 5) contains the first position outside this four-row file.
@@ -431,7 +450,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   // [0, 3) is in bounds but disagrees with the declared cardinality of four.
   reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14}, "deletion vector cardinality mismatch");
   std::filesystem::rename(parked, index);
-  auto recovered = read_sdk_deletions(dv_mutex, d.get(), 0, positions, 1);
+  auto recovered = read_sdk_deletions(d.get(), 0, positions, 1);
   REQUIRE(recovered.size() == 1);
   CHECK(std::get<std::vector<uint8_t>>(recovered[0].mask) == std::vector<uint8_t>{15});
 }
@@ -439,14 +458,13 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
 TEST_CASE("Paimon descriptor retains original bitmap coordinates across nonadjacent groups",
           "[.][dv3073sdk][dv3073sdk_host]")
 {
-  std::mutex dv_mutex;
   auto d = describe(fixture("groups"), 4);
   REQUIRE(d->GetRoute() == descriptor::Route::RAW);
   REQUIRE(d->Files().size() == 2);
   auto pos =
     original({{d->Files().front().path, 12000}}, {{0, 1816, 454}, {0, 4086, 454}, {0, 11804, 196}});
-  CHECK_THROWS_AS(read_sdk_deletions(dv_mutex, d.get(), 0, pos, 1499), std::length_error);
-  auto masks = read_sdk_deletions(dv_mutex, d.get(), 0, pos, 1500);
+  CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, pos, 1499), std::length_error);
+  auto masks = read_sdk_deletions(d.get(), 0, pos, 1500);
   REQUIRE(masks.size() == 1);
   std::vector<uint8_t> expected(1500);
   for (auto index : {1, 2099, 2299, 4400, 7799, 10999})
@@ -495,7 +513,6 @@ rows read_rows(cudf::table_view table, ::cuda::stream_ref stream)
 TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six and four",
           "[.][dv3073sdk][dv3073sdk_device]")
 {
-  std::mutex dv_mutex;
   rows const stale{{2, 78002}, {6789, 102727}, {186789, 134707}, {3552389, 93106}};
   rows const updates{{6789, 102728}, {186789, 134708}, {3552389, 93107}};
   rows inserted = updates;
@@ -564,9 +581,8 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
       }
     }
     row_lineage positions{row_position_state::identity, std::move(domain)};
-    auto masks = splits.size() == 1
-                   ? read_sdk_deletions(dv_mutex, splits.front(), 0, positions, exact.host)
-                   : read_sdk_deletions(dv_mutex, splits, positions, exact.host);
+    auto masks = splits.size() == 1 ? read_sdk_deletions(splits.front(), 0, positions, exact.host)
+                                    : read_sdk_deletions(splits, positions, exact.host);
     plans.clear();
     require_same_parquet_schema(batch->sources);
     auto fail   = detail::prepare_unjoined_failure();
