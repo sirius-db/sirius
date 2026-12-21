@@ -400,6 +400,15 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
   }
   if (result->admission != expected_route || result->raw_splits.empty())
     throw duckdb::NotImplementedException("Paimon missing_split_eligibility");
+  // A merge input is indivisible. Only a tight FD share can add a
+  // constraint below its pre-existing file and run bounds.
+  if (expected_route == decision::merge &&
+      scan.group_limits.handle_share / 2 < merge_limits.files) {
+    for (auto const& split : result->raw_splits)
+      if (!split || split->files.size() > scan.group_limits.handle_share / 2)
+        throw paimon_planning_error(paimon_refusal::limit,
+                                    "Paimon MERGE exceeds file handle share");
+  }
   return result;
 }
 
@@ -491,7 +500,7 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         },
         [budget = *data.budget, slot = data.slot] {
           auto a = budget.available(slot);
-          return pq::group_capacity{a.host_bytes, a.device_bytes, a.window};
+          return pq::group_capacity{a.host_bytes, a.device_bytes, a.window, a.positions};
         });
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
     },
@@ -566,49 +575,55 @@ plan_ptr copy_paimon_query(plan_ptr& root,
                              config.get_gpu_pipeline_executor_config().num_threads,
                              manager.thread_pool.num_threads,
                              manager.preparation,
-                             block);
+                             block,
+                             config.get_downgrade_executor_config().thread_pool.num_threads);
   paimon_host_request host;
+  size_t dv = 0, merges = 0;
   for (auto& item : guard.scans) {
     auto& get  = item.candidate->Cast<duckdb::LogicalGet>();
     auto& scan = dynamic_cast<retained_scan&>(*get.bind_data);
     if (scans.at(scan.slot)) throw duckdb::InvalidInputException("Repeated Paimon binding");
     scans[scan.slot] = &scan;
-    host.add_scan(pool_bytes,
-                  scan.route == paimon_split_decision::merge ? merge_limits.host_bytes
-                                                             : resources.input_target());
+    dv += scan.route == paimon_split_decision::raw_dv;
+    merges += scan.route == paimon_split_decision::merge;
   }
-  auto const requested   = host.bytes(resources);
-  auto const net         = host.group_limit(requested);
-  auto const independent = std::any_of(scans.begin(), scans.end(), [](auto scan) {
-    return scan->route != paimon_split_decision::merge;
-  });
-  auto const headroom    = independent ? file_headroom() : 0;
-  paimon_resources::file_budget files{};
-  if (independent) files = resources.source_handles(headroom, config.max_concurrent_queries(), n);
+  auto const headroom = file_headroom();
+  auto const fd       = resources.source_handles(
+    headroom, config.max_concurrent_queries(), n, dv, merges, merge_limits.files);
   for (auto* scan : scans) {
     auto& limits = scan->group_limits;
     if (scan->route == paimon_split_decision::merge) {
       limits = merge_limits;
     } else {
-      // The budget deducts resident layouts, other scans' protected floors
-      // and live groups before choosing a prefix. Never multiply net by P or K.
-      limits.host_bytes       = net;
-      limits.compressed_bytes = net;
-      limits.device_bytes     = resources.hard;
-      limits.workspace_bytes  = (scan->route == paimon_split_decision::raw ? 64 : 160) * mib;
+      limits.device_bytes    = resources.hard;
+      limits.workspace_bytes = (scan->route == paimon_split_decision::raw ? 64 : 160) * mib;
       // Temporary serialized-footer guard only. The reader bounds serialized
       // lengths per input. This is not a bound on parsed metadata.
       limits.footer_bytes_per_file = 2 * mib;
-      limits.handle_share          = files.handles;
-      scan->max_live_groups        = files.live_groups;
-      scan->fd_headroom            = headroom;
     }
-    limits.grant_limit       = resources.hard;
+    auto const& files     = scan->route == paimon_split_decision::merge ? fd.merge : fd.independent;
+    limits.handle_share   = files.handles;
+    scan->max_live_groups = files.live_groups;
+    scan->fd_headroom     = headroom;
+    limits.grant_limit    = resources.hard;
     limits.execution_slots   = resources.execution_slots;
     limits.preparation_depth = resources.window;
-    auto& slot               = slots[scan->slot];
-    slot                     = {pool_bytes, limits.host_bytes, resources.hard};
-    if (scan->route != paimon_split_decision::merge) slot.max_live_groups = files.live_groups;
+    auto const estimate      = scan->route == paimon_split_decision::merge
+                                 ? limits.host_bytes
+                                 : resources.input_target(limits.workspace_bytes, files.live_groups);
+    host.add_scan(pool_bytes, estimate, files.live_groups);
+  }
+  auto const requested = host.bytes(resources);
+  auto const net       = host.group_limit(requested);
+  for (auto* scan : scans) {
+    auto& limits = scan->group_limits;
+    // The budget deducts resident layouts, other protected floors and live
+    // groups. A single input can use more than its estimated position.
+    if (scan->route != paimon_split_decision::merge) {
+      limits.host_bytes       = net;
+      limits.compressed_bytes = net;
+    }
+    slots[scan->slot] = {pool_bytes, limits.host_bytes, resources.hard, scan->max_live_groups};
   }
   paimon_query_budget budget(
     requested,
