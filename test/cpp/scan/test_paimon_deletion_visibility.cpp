@@ -35,7 +35,9 @@ row_lineage original(std::vector<file_deletions> const& files,
 TEST_CASE("Paimon deletion vectors require a decision for each original file",
           "[scan][paimon_dv][paimon_dv_host]")
 {
-  std::vector<file_deletions> files{{{"a", 9}, bitmap{0, 1}}, {{"b", 9}, no_deletions{}}};
+  // Even equal-sized files with the same bucket and basename are distinct.
+  std::vector<file_deletions> files{{{"p=10/bucket-0/data.parquet", 9}, bitmap{0, 1}},
+                                    {{"p=20/bucket-0/data.parquet", 9}, no_deletions{}}};
   auto positions = original(files, {{0, 6, 3}, {1, 0, 2}});
   auto measure   = [&] { return measure_deletion_masks(positions, 5, files); };
   auto charge    = measure();
@@ -344,6 +346,34 @@ TEST_CASE("Paimon deletion vectors use file positions across skipped groups and 
   auto out = apply_deletion_vectors(std::move(input), positions, files, {3, 0}, gpu.stream, gpu.mr);
   CHECK(out.column(0).data<int64_t>() == before);
   CHECK_FALSE(hooks.checkpoint_reached);
+}
+
+TEST_CASE("Paimon deletion vectors isolate equal keys and file ordinals across partitions",
+          "[scan][paimon_dv][paimon_dv_device]")
+{
+  // Deduplicate updates key 7 in both partitions. The old row is at a
+  // different offset in each base file. Both updates are unmasked.
+  device_group gpu;
+  std::vector<file_deletions> files{{{"p=10/bucket-0/base.parquet", 2}, bitmap{1}},
+                                    {{"p=10/bucket-0/update.parquet", 1}, no_deletions{}},
+                                    {{"p=20/bucket-0/base.parquet", 2}, bitmap{2}},
+                                    {{"p=20/bucket-0/update.parquet", 1}, no_deletions{}}};
+  auto positions = original(files, {{0, 0, 2}, {1, 0, 1}, {2, 0, 2}, {3, 0, 1}});
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(gpu.upload_column({7, 8, 7, 6, 7, 7}));
+  columns.push_back(gpu.upload_column({101, 108, 102, 206, 201, 202}));
+  columns.push_back(gpu.upload_column({10, 10, 10, 20, 20, 20}));
+  auto charge = measure_deletion_masks(positions, 6, files);
+  auto out =
+    apply_deletion_vectors(owning_table_view{std::make_unique<cudf::table>(std::move(columns))},
+                           positions,
+                           files,
+                           charge,
+                           gpu.stream,
+                           gpu.mr);
+  CHECK(gpu.download(out, 0) == values{8, 7, 6, 7});
+  CHECK(gpu.download(out, 1) == values{108, 102, 206, 202});
+  CHECK(gpu.download(out, 2) == values{10, 10, 20, 20});
 }
 
 TEST_CASE("Paimon deletion vectors hide the old file across reinsertion and reread",

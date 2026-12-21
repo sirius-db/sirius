@@ -210,6 +210,12 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   reject(original(files, {runs[0], runs[1], {2, 1, 11999}, runs[3]}));
   reject(original(files, {runs[0], runs[1], runs[3], runs[2]}));
   auto wrong = files;
+  // Preserve the bucket, basename and row count but change the partition prefix.
+  auto const last       = std::filesystem::path(files.back().identity);
+  auto const bucket     = last.parent_path();
+  wrong.back().identity = bucket.parent_path() / "p=20" / bucket.filename() / last.filename();
+  reject(original(wrong, runs));
+  wrong = files;
   wrong.back().identity += ".other";
   reject(original(wrong, runs));
   pool->failure = nullptr;
