@@ -59,6 +59,7 @@ owning_table_view merge_owned(merge_layout const& layout,
 // The caller retains input buffers through stream completion even on error.
 // The resource and deallocation stream must outlive the returned tables.
 //
+// Reserve with deduplicate_workspace(plan, max_runs, merge_storage::independent_batches).
 // Submit independently reserved groups separately for parallel execution.
 // For one grant spanning disjoint groups, retain one result per group in
 // descriptor order. Throws leave stats unchanged. Publish outputs and stats

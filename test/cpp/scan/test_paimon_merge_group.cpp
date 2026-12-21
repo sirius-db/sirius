@@ -234,12 +234,15 @@ TEST_CASE("Paimon charges packing only while interleaved runs compete", "[paimon
                   {"e", 256, 1, 256}},
                  {{{{0, 1}, {2, 3}, {4}}}}};
   auto const borrowed = deduplicate_workspace(p, 3);
+  auto const batches  = deduplicate_workspace(p, 3, merge_storage::independent_batches);
   std::swap(p.files[1], p.files[2]);
   p.groups[0].runs = {{0, 2}, {1, 3}, {4}};
   // 1024 packed rows, 1280 merged rows. Each mask fits in 256 bytes.
   constexpr uint64_t packed  = 1024 * 25 + 4 * 256;
   constexpr uint64_t winners = 1280 * 17 + 3 * 256;
   REQUIRE(deduplicate_workspace(p, 3) == borrowed - winners + packed + 16 * 1280);
+  REQUIRE(batches == borrowed - winners + (1280 * 25 + 4 * 256) + 16 * 1280);
+  REQUIRE(deduplicate_workspace(p, 3, merge_storage::independent_batches) == batches);
   p.files.pop_back();
   p.groups[0].runs.pop_back();
   auto const two = deduplicate_workspace(p, 2);

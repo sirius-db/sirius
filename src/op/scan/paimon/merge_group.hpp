@@ -167,10 +167,16 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
   }
 }
 
+// File ordinals imply adjacent storage only for a single physical decoder
+// table. Independent batches can fragment even a single file.
+enum class merge_storage { decoded_table, independent_batches };
+
 // The reduction grant includes the retained winners. The decoder and the
 // final delivery copy have separate grants. Library scratch routed through
 // the supplied resource must fit the same cap as the explicit allocations.
-inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_runs)
+inline uint64_t deduplicate_workspace(merge_layout const& plan,
+                                      std::size_t max_runs,
+                                      merge_storage storage = merge_storage::decoded_table)
 {
   validate_merge_groups(plan, max_runs);
   uint64_t const dates = std::count_if(plan.payload.begin(), plan.payload.end(), [](auto field) {
@@ -184,8 +190,6 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_
   for (auto const& group : plan.groups) {
     uint64_t n = 0, packed = 0;
     for (auto const& run : group.runs) {
-      // The decoder supplies one table in physical file order. Adjacent
-      // file ordinals share a view. Interleaved runs need a packed copy.
       auto next       = run.front();
       bool contiguous = true;
       uint64_t rows   = 0;
@@ -194,27 +198,27 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_
         rows += plan.files[i].row_count;
       }
       n += rows;
-      if (!contiguous) packed += rows;
+      if (!contiguous || (storage == merge_storage::independent_batches && rows > 1))
+        packed += rows;
     }
     auto mask = round((n + 7) / 8);
     auto wide = round(8 * n) + mask;
-    auto kind = round(n) + mask;
     // Check multiplication as well as addition, even for hostile schema sizes.
     auto available = std::numeric_limits<uint64_t>::max() - bytes;
     if (wide_fields + dates + 2 > available / 4 / wide)
       throw std::length_error("Paimon merge workspace overflow");
-    auto visible = wide_fields * wide + dates * (round(4 * n) + mask);
-    auto winners = visible + kind;
-    auto full    = winners + wide;
+    auto table_bytes = [&](uint64_t rows) {
+      auto validity = round((rows + 7) / 8);
+      return (wide_fields + 1) * (round(8 * rows) + validity) +
+             dates * (round(4 * rows) + validity) + round(rows) + validity;
+    };
+    auto full    = table_bytes(n);
+    auto winners = full - wide;
     // For two inputs the packed table and merge result fit in two full
     // tables. A wider merge may also hold intermediate results while
     // reading the packed rows. Only charge that overlap during merge.
     auto merge_scratch = 2 * round(8 * n);
-    if (group.runs.size() > 2 && packed) {
-      auto validity = round((packed + 7) / 8);
-      merge_scratch += (wide_fields + 1) * (round(8 * packed) + validity) +
-                       dates * (round(4 * packed) + validity) + round(packed) + validity;
-    }
+    if (group.runs.size() > 2) merge_scratch += table_bytes(packed);
     // The packed copy is gone before unique. A single run skips unique
     // and retains at most one full table alongside predicates and output.
     bytes += 2 * full + std::max(winners, merge_scratch);

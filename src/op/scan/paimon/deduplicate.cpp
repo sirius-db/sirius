@@ -394,7 +394,7 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
 {
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-  if (deduplicate_workspace(plan, max_runs) > workspace_bytes)
+  if (deduplicate_workspace(plan, max_runs, merge_storage::independent_batches) > workspace_bytes)
     throw std::length_error("Paimon MERGE workspace limit");
   return reduce_validated_groups(plan, files, stream, mr, stop, stats);
 }

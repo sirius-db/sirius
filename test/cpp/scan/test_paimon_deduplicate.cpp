@@ -140,7 +140,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
 {
   merge_layout p{{{"a", 3, 1, 3}, {"b", 2, 1, 2}, {"c", 1, 1, 1}, {"d", 1, 4, 4}, {"e", 1, 5, 5}},
                  {{{{1, 3}, {0}, {2}}}, {{{4}}}}};
-  auto budget    = deduplicate_workspace(p, 3);
+  auto budget    = deduplicate_workspace(p, 3, merge_storage::independent_batches);
   auto stream    = cudf::get_default_stream();
   using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
   rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
@@ -403,7 +403,7 @@ TEST_CASE("Paimon applies a stale-value filter after version resolution", "[paim
     auto out    = deduplicate(plan,
                            files,
                            3,
-                           deduplicate_workspace(plan, 3),
+                           deduplicate_workspace(plan, 3, merge_storage::independent_batches),
                            stream,
                            cudf::get_current_device_resource_ref(),
                               {});
@@ -516,6 +516,52 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   REQUIRE(tracker.get_bytes_counter().value == 0);
 }
 
+TEST_CASE("Paimon admits independent batches under the full four-run packing grant",
+          "[paimon_deduplicate]")
+{
+  constexpr int n = 16384;
+  auto stream     = cudf::get_default_stream();
+  merge_layout plan;
+  auto& runs = plan.groups.emplace_back().runs;
+  std::vector<std::unique_ptr<cudf::table>> owners;
+  std::vector<decoded_merge_file> files;
+  rows expected;
+  for (int r : {1, 3, 0, 2}) {
+    auto path = std::to_string(r);
+    runs.push_back({files.size()});
+    plan.files.push_back({path, n, 0, n - 1});
+    auto& file = files.emplace_back(decoded_merge_file{path, {}});
+    for (int first : {0, n / 2}) {
+      std::vector<version> batch;
+      for (int i = first; i < first + n / 2; ++i) {
+        batch.push_back({i, r, 0, i + r});
+        if (r == 3) expected.emplace_back(i, i + 3);
+      }
+      file.batches.push_back(owners.emplace_back(upload(batch))->view());
+    }
+  }
+  auto grant = deduplicate_workspace(plan, 4, merge_storage::independent_batches);
+  REQUIRE(grant > deduplicate_workspace(plan, 4));
+  using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+  rmm::mr::limiting_resource_adaptor cap{resource{cudf::get_current_device_resource_ref()}, grant};
+  merge_stats stats{};
+  auto run = [&](uint64_t bytes) {
+    return deduplicate(
+      plan, files, 4, bytes, stream, rmm::device_async_resource_ref{cap}, {}, &stats);
+  };
+  REQUIRE_THROWS_AS(run(grant - 1), std::length_error);
+  REQUIRE(cap.get_allocated_bytes() == 0);
+  REQUIRE(stats.runs == 0);
+  auto result = run(grant);
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  REQUIRE(stats.merge_inputs == 4);
+  REQUIRE(stats.packed_rows == 4 * n);
+  REQUIRE(download(result->view()) == expected);
+  result.reset();
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  REQUIRE(cap.get_allocated_bytes() == 0);
+}
+
 TEST_CASE("Paimon keeps every winning column and its own validity across sorted runs",
           "[paimon_deduplicate]")
 {
@@ -559,7 +605,14 @@ TEST_CASE("Paimon keeps every winning column and its own validity across sorted 
   }
   merge_stats stats{};
   auto resolve = [&] {
-    return deduplicate(plan, files, 4, deduplicate_workspace(plan, 4), stream, mr, {}, &stats);
+    return deduplicate(plan,
+                       files,
+                       4,
+                       deduplicate_workspace(plan, 4, merge_storage::independent_batches),
+                       stream,
+                       mr,
+                       {},
+                       &stats);
   };
   SECTION("incompatible decimal scale")
   {
