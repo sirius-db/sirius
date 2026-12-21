@@ -544,7 +544,10 @@ std::optional<std::shared_ptr<cucascade::data_batch>> streaming_fragment::pull(s
 bool streaming_fragment::drained(stream_id_t id) const
 {
   require_built("drained()");
-  return _session.drained(id);
+  // The sink can close before the worker's transaction finishes. Always validate the id.
+  auto const completed = _phase.load() == phase::ran;
+  auto const drained   = _session.drained(id);
+  return completed && drained;
 }
 
 duckdb::unique_ptr<duckdb::QueryResult> streaming_fragment::take_result()

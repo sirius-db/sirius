@@ -149,7 +149,8 @@ class streaming_fragment {
   /// @throws the output's poison error, which after a failed run() is that run's cause.
   std::optional<std::shared_ptr<cucascade::data_batch>> pull(stream_id_t id);
 
-  /// False while batches remain, before EOS, and on a poisoned output.
+  /// True only after successful execution and clean EOS with no batches left. For start(),
+  /// success includes transaction completion. Use wait() to join the worker and callback.
   /// @throws sirius::invalid_input_exception before build() or on an unknown id.
   [[nodiscard]] bool drained(stream_id_t id) const;
 

@@ -193,6 +193,12 @@ the same as "ended"; relaying early would close the input after zero batches. On
 after a batch moves: if the input already ended, the first push is refused and that batch is lost.
 `pull`, `close_input`, and `drained` wrap the session, which is not public.
 
+`drained(id)` reports clean EOS only after the fragment succeeds and the closed output
+has no batches left. A sink can close an empty output while the asynchronous worker is
+still committing its transaction. During that interval `drained(id)` returns false and
+`pull(id)` rejects the read. If commit fails, the output stays poisoned and `drained(id)`
+remains false. Unknown output ids still throw. Use `wait()` to join the worker and callback.
+
 **Member declaration order is the lifetime contract** (C++ destroys in reverse; reordering is a
 use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` references it), then
 `_plan_root` and the engine (one owns the plan, whose operators the session points at), then
