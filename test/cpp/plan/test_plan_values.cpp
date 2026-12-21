@@ -230,7 +230,9 @@ std::string measured_select(std::initializer_list<int> positions)
     values += (values.empty() ? "" : ", ") + std::string(measured_rows[position]);
   }
   return "SELECT k::BIGINT AS k, b::BOOLEAN AS b, i::INTEGER AS i, l::BIGINT AS l, d::DOUBLE AS "
-         "d, s::VARCHAR AS s, t::DATE AS t, d::FLOAT AS f FROM (VALUES " +
+         "d, s::VARCHAR AS s, t::DATE AS t, (CASE WHEN k = 1 AND l = 10 THEN 16777216.0 "
+         "WHEN k = 1 AND l = 20 THEN 1.0 WHEN k = 2 AND l = 7 THEN -16777216.0 "
+         "ELSE d END)::FLOAT AS f FROM (VALUES " +
          values + ") AS r(k, b, i, l, d, s, t)";
 }
 
@@ -272,10 +274,10 @@ const measured measures[] = {{F::count_star, 0, "3", "3", "6"},
                              {F::avg, 3, "15.0", "8.0", "10.8"},
                              {F::avg, 4, "2.0", "1.0", "1.4"},
                              {F::count, 7, "2", "3", "5"},
-                             {F::min, 7, "1.5", "-1.0", "-1.0"},
-                             {F::max, 7, "2.5", "3.75", "3.75"},
-                             {F::sum, 7, "4.0", "3.0", "7.0"},
-                             {F::avg, 7, "2.0", "1.0", "1.4"}};
+                             {F::min, 7, "1.0", "-16777216.0", "-16777216.0"},
+                             {F::max, 7, "16777216.0", "3.75", "16777216.0"},
+                             {F::sum, 7, "16777217.0", "-16777212.0", "5.0"},
+                             {F::avg, 7, "8388608.5", "-5592404.0", "1.0"}};
 
 /// The port of edge 3 with two senders: hashed on the first column, or a single partition.
 sirius::Port two_senders(bool keyed)
