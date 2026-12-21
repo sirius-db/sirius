@@ -743,6 +743,45 @@ sirius::op::scan::owning_table_view leased_input(std::weak_ptr<int>& grant,
   return sirius::op::scan::owning_table_view{std::move(input), view};
 }
 
+TEST_CASE("Paimon keeps overlapping bucket keys local to each partition descriptor",
+          "[paimon_deduplicate]")
+{
+  auto resolve = [](int partition, int physical) {
+    auto prefix = [](int p) { return "p=" + std::to_string(p) + "/bucket-0/"; };
+    auto path   = prefix(partition);
+    int old_key = partition == 10 ? 8 : 9;
+    int new_key = old_key + 3;
+    merge_layout layout{{{path + "old", 2, 7, old_key}, {path + "new", 2, 7, new_key}},
+                        {{{{0}, {1}}}}};
+    auto file = prefix(physical);
+    sirius::op::scan::lineage_domain domain{{{file + "old", 2}, {file + "new", 2}},
+                                            {{0, 0, 2}, {1, 0, 2}}};
+    std::weak_ptr<int> grant;
+    auto input  = leased_input(grant,
+                               {{7, 0, 0, physical * 10 + 1},
+                                {old_key, 1, 0, physical * 10 + old_key},
+                                {7, 2, 0, physical * 10 + 2},
+                                {new_key, 3, 0, physical * 10 + new_key}});
+    auto budget = deduplicate_workspace(layout, 2);
+    merge_stats stats{};
+    return merge_owned(layout,
+                       domain,
+                       std::move(input),
+                       2,
+                       budget,
+                       budget,
+                       cudf::get_default_stream(),
+                       cudf::get_current_device_resource_ref(),
+                       {},
+                       stats);
+  };
+  REQUIRE_THROWS_WITH(resolve(10, 20), "Paimon MERGE file identity mismatch");
+  auto first  = resolve(10, 10);
+  auto second = resolve(20, 20);
+  REQUIRE(download(second.view()) == rows{{7, 202}, {9, 209}, {12, 212}});
+  REQUIRE(download(first.view()) == rows{{7, 102}, {8, 108}, {11, 111}});
+}
+
 TEST_CASE("Paimon retires a complete merge before publishing stats and releasing its grant",
           "[paimon_deduplicate]")
 {

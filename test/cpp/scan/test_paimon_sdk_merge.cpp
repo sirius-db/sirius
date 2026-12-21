@@ -11,6 +11,60 @@ D::Input interval(std::size_t index, int64_t lo, int64_t hi)
   return {index, {Literal(lo)}, {Literal(hi)}};
 }
 
+TEST_CASE("Paimon binds MERGE partitions before comparing the trimmed key", "[paimon_sdk_merge]")
+{
+  struct partition_literal {
+    int32_t field_id;
+    std::optional<int64_t> value;
+  };
+  std::vector<partition_literal> planned{{2, 10}};
+  std::vector<D::PartitionField> actual{{2, Literal(int64_t{10})}};
+  std::vector<std::string> partitions{"p"}, primary{"p", "k"};
+  auto check = [&] {
+    sdk_merge_detail::check_partition(actual, planned, partitions, primary, "k");
+  };
+  REQUIRE_NOTHROW(check());
+  SECTION("same bucket and key range cannot substitute another partition")
+  {
+    actual.front().value = Literal(int64_t{20});
+    REQUIRE_THROWS_WITH(check(), "Paimon MERGE partition mismatch");
+    planned.front().value = 20;
+    REQUIRE_NOTHROW(check());
+  }
+  SECTION("schema order is independent of field id and primary key order")
+  {
+    actual.insert(actual.begin(), {3, Literal(int64_t{0})});
+    planned.insert(planned.begin(), {3, 0});
+    partitions = {"q", "p"};
+    primary    = {"p", "k", "q"};
+    REQUIRE_NOTHROW(check());
+    std::swap(actual[0], actual[1]);
+    REQUIRE_THROWS_WITH(check(), "Paimon MERGE partition mismatch");
+    actual[1]  = actual[0];
+    planned[0] = planned[1];
+    REQUIRE_THROWS_WITH(check(), "Repeated Paimon MERGE partition field");
+  }
+  SECTION("missing tuple or extra nonpartition primary key")
+  {
+    primary.push_back("v");
+    REQUIRE_THROWS_WITH(check(), "Unsupported Paimon MERGE partition key");
+    primary.pop_back();
+    actual.clear();
+    REQUIRE_THROWS_WITH(check(), "Unsupported Paimon MERGE partition key");
+  }
+  SECTION("reject the wrong field, type or a null primary key")
+  {
+    actual[0].field_id = 1;
+    REQUIRE_THROWS_WITH(check(), "Paimon MERGE partition mismatch");
+    actual[0] = {2, Literal(int32_t{10})};
+    REQUIRE_THROWS_WITH(check(), "Paimon MERGE partition mismatch");
+    actual[0].value = Literal(::paimon::FieldType::BIGINT);
+    REQUIRE_THROWS_WITH(check(), "Paimon MERGE partition mismatch");
+    planned[0].value.reset();
+    REQUIRE_THROWS_WITH(check(), "Paimon MERGE partition mismatch");
+  }
+}
+
 TEST_CASE("Paimon SDK merge preserves file ordinals and complete runs", "[paimon_sdk_merge]")
 {
   D::Merge merge{D::Rule::DEDUPLICATE_V1, {0}, {}};
