@@ -702,6 +702,9 @@ void remember_value_bounds(duckdb::MultiFileList const* list,
 /// same files several times, as a view referenced more than once does; its other scans take this
 /// instead of checking every file again.
 struct scan_outcome {
+  /// The scan's parameters. Different ones can print the same, as the list `['a', 'b']` and the
+  /// glob `'[a, b]'` do, so a match on the key alone does not make two scans' files the same.
+  decltype(duckdb::LogicalGet::parameters) parameters;
   decltype(duckdb::MultiFileBindData::names) names;
   decltype(duckdb::MultiFileBindData::types) types;
   /// False when the scan was over a read limit, and gets nothing.
@@ -717,6 +720,14 @@ struct scan_outcome {
 
 /// Keyed by the reader options' identity and the scan's parameters.
 using planning_outcomes = std::unordered_map<std::string, scan_outcome>;
+
+bool same_parameters(decltype(duckdb::LogicalGet::parameters) const& left,
+                     decltype(duckdb::LogicalGet::parameters) const& right)
+{
+  return std::ranges::equal(left, right, [](duckdb::Value const& l, duckdb::Value const& r) {
+    return l.type() == r.type() && duckdb::Value::NotDistinctFrom(l, r);
+  });
+}
 
 /// Gives the scan bound as \p bind what \p outcome concluded, and whether it gained statistics.
 bool apply(duckdb::MultiFileBindData& bind, scan_outcome const& outcome)
@@ -760,12 +771,12 @@ bool add_statistics(duckdb::ClientContext& context,
   auto outcome_key            = op::scan::parquet_options_identity(parquet_options);
   outcome_key += '\0';
   outcome_key += scan_key;
-  if (auto const found = outcomes.find(outcome_key); found != outcomes.end() &&
-                                                     found->second.names == bind->names &&
-                                                     found->second.types == bind->types) {
+  if (auto const found = outcomes.find(outcome_key);
+      found != outcomes.end() && same_parameters(found->second.parameters, get.parameters) &&
+      found->second.names == bind->names && found->second.types == bind->types) {
     return apply(*bind, found->second);
   }
-  scan_outcome outcome{bind->names, bind->types};
+  scan_outcome outcome{get.parameters, bind->names, bind->types};
   auto const all_files = bind->file_list->GetAllFiles();
   auto scan            = cached_statistics(context, all_files, parquet_options, limits.local);
   // All or nothing: the statistics of some files say nothing true about the scan, and the
