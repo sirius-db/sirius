@@ -89,7 +89,7 @@ TEST_CASE("Paimon append groups include staging, masks and workspace at exact li
   check_limit("compressed", [&] { --limits.compressed_bytes; });
   check_limit("host", [&] { --limits.host_bytes; });
   check_limit("device", [&] { --limits.device_bytes; });
-  check_limit("count", [&] { limits.files = 1; });
+  check_limit("local handles", [&] { limits.handle_share = 3; });
 }
 
 TEST_CASE("Paimon append sizes consecutive groups for the projection and available grant",
@@ -387,40 +387,115 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
   }
   group_limits limits{8, 1024, 2048, 1 << 20, 32, 512};
   validate_input(inputs, limits);
-  auto reads = pack_append_reads(inputs, limits);
-  REQUIRE(reads.size() == 3);
-  REQUIRE(reads[0]->files.size() == 4);
-  REQUIRE(reads[1]->split_index == 4);
-  REQUIRE(reads[2] == inputs[8]);
+  read_layout layout;
+  auto reads = pack_append_reads(inputs, layout);
+  REQUIRE(reads.size() == 1);
+  REQUIRE(reads[0]->files.size() == 9);
+  REQUIRE(layout.segment(8) == 8);
   uint64_t remaining = limits.workspace_bytes;
   REQUIRE(admit_chunk(512, remaining, false));
   REQUIRE_FALSE(admit_chunk(1, remaining, true));
   REQUIRE_THROWS_AS(admit_chunk(1, remaining, false), std::length_error);
   append_progress progress;
-  auto a = progress.next(3).value();
-  REQUIRE(progress.next(3)->index == a.index);
-  progress.claimed(a);
-  auto b = progress.next(3).value();
-  progress.claimed(b);
-  REQUIRE(a.index == 0);
-  REQUIRE(b.index == 1);
-  progress.publish(b, 4, 4);
-  progress.publish(a, 2, 4);
-  auto tail = progress.next(3).value();
-  REQUIRE(progress.next(3)->first == tail.first);
-  progress.claimed(tail);
+  auto a = progress.next(reads).value();
+  REQUIRE(progress.next(reads)->first == a.first);
+  progress.claimed(a, 4);
+  auto b = progress.next(reads).value();
+  REQUIRE(b.first == 4);
+  progress.claimed(b, 4);
+  auto last = progress.next(reads).value();
+  REQUIRE(last.first == 8);
+  b.end = 8;
+  a.end = 4;
+  progress.publish(b, 4, 512, 4);
+  progress.publish(a, 2, 256, 2);
+  progress.claimed(last, 1);
+  auto tail = progress.next(reads).value();
+  REQUIRE(tail.end == 4);
+  REQUIRE(tail.first == 2);
   REQUIRE(reads[tail.index]->files[tail.first].path == "/p/2");
-  auto last = progress.next(3).value();
-  progress.claimed(last);
-  REQUIRE(last.index == 2);
-  REQUIRE_FALSE(progress.next(3));
-  progress.publish(last, 1, 1);
-  REQUIRE_FALSE(progress.finished(3));
-  REQUIRE_THROWS_AS(progress.publish(tail, 3, 4), std::logic_error);
-  progress.publish(tail, 2, 4);
-  REQUIRE(progress.finished(3));
+  progress.claimed(tail, 2);
+  REQUIRE_FALSE(progress.next(reads));
+  progress.publish(last, 1, 128, 1);
+  REQUIRE_FALSE(progress.finished(1));
+  REQUIRE_THROWS_AS(progress.publish(tail, 3, 0, 0), std::logic_error);
+  progress.publish(tail, 2, 256, 2);
+  REQUIRE(progress.finished(1));
   for (auto route : {append_split::eligibility::merge, append_split::eligibility::raw_dv}) {
     owner->front().admission = route;
-    REQUIRE(pack_append_reads(inputs, limits).empty());
+    read_layout rejected;
+    REQUIRE(pack_append_reads(inputs, rejected).empty());
+  }
+}
+
+TEST_CASE("Independent reads follow resource limits beyond eight files",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  std::vector<file> files(17, file{"/f", 4096, 100, 4});
+  group_limits limits{8, 1 << 20, 64 << 20, 64 << 20, 2 << 20, 1 << 20};
+  REQUIRE(next_group(files, 2, limits).files == files.size());
+  REQUIRE(next_group(files, 2, limits, true).files == files.size());
+}
+
+TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and observed work",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto split = example();
+  split.files.assign(60, file{"/a", 1024, 100, 4});
+  group_limits limits{0, 1 << 20, 64 << 20, 64 << 20, 2 << 20, 1 << 20, 64 << 20, 2, 1, 120};
+  group_capacity free{64 << 20, 64 << 20, 1};
+  read_layout layout;
+  for (size_t i = 2; i <= 60; i += 2)
+    layout.ends.push_back(i);
+  append_progress progress;
+  auto choose = [&](size_t first = 0) {
+    workload total;
+    for (auto const& f : split.files)
+      total.add(f);
+    return choose_group(
+      split, std::span{split.files}.subspan(first), first, limits, free, layout, total, progress);
+  };
+  auto before = choose();
+  REQUIRE(before.files == 20);
+  REQUIRE(before.host_bytes == 20 * (1024 + 1012));
+  SECTION("large first unit uses one claim; later small files can still combine")
+  {
+    split.files[0].row_count = 200000;
+    REQUIRE(choose().files == 1);
+    REQUIRE(choose(1).files == 20);
+  }
+  SECTION("two local descriptors can coexist, an odd spare cannot open another pair")
+  {
+    limits.handle_share = 23;
+    REQUIRE(choose().files == 11);
+    limits.handle_share = 1;
+    REQUIRE_THROWS_AS(choose(), std::length_error);
+  }
+  SECTION("exact short or unavailable balances still try an actual minimum claim")
+  {
+    free.device_bytes = before.device_bytes - 1;
+    REQUIRE(choose().files < before.files);
+    free = {};
+    REQUIRE(choose().files == 1);
+    limits.grant_limit = choose().device_bytes - 1;
+    REQUIRE_THROWS_AS(choose(), std::length_error);
+  }
+  SECTION("DV starts on a whole segment or finishes an isolated remainder")
+  {
+    split.admission     = append_split::eligibility::raw_dv;
+    limits.handle_share = 23;
+    REQUIRE(choose().files == 10);
+    REQUIRE(choose(1).files == 1);
+    REQUIRE(choose(2).files == 10);
+    REQUIRE(layout.prefix(0, 3) == 2);
+    REQUIRE(layout.prefix(1, 3) == 1);
+    REQUIRE_THROWS_AS(layout.segment(60), std::out_of_range);
+  }
+  SECTION("completion changes only unclaimed widths")
+  {
+    progress.claimed({0, 0, 60}, 20);
+    progress.publish({0, 0, 20}, 6, limits.workspace_bytes, 12);
+    REQUIRE(choose(20).files == 5);
+    REQUIRE(before.files == 20);
   }
 }

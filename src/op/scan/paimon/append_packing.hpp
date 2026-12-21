@@ -10,62 +10,192 @@
 namespace sirius::op::scan::paimon_parquet {
 using physical_inputs = std::vector<std::shared_ptr<append_split const>>;
 
-// Only a shortened pack depends on its previous footer. The coordinator
-// owns the next fresh index and retains a denied cursor. The coalescer
-// publishes a continuation only after accepting the prepared prefix.
+// Flatten only the physical read order. The plan still owns all original
+// descriptors. Offsets recover their exact coordinates, including on retry.
+struct read_layout {
+  std::vector<size_t> ends;
+  size_t segment(size_t file) const
+  {
+    auto it = std::upper_bound(ends.begin(), ends.end(), file);
+    if (it == ends.end()) throw std::out_of_range("Unknown Paimon file");
+    return it - ends.begin();
+  }
+  size_t start(size_t i) const { return i ? ends.at(i - 1) : 0; }
+
+  // An isolated descriptor may use its existing partial-file-range reader.
+  // Never attach another descriptor to a fragment.
+  size_t prefix(size_t first, size_t width) const
+  {
+    const auto i   = segment(first);
+    const auto end = first + width;
+    if (first != start(i) || end <= ends[i]) return std::min(end, ends[i]) - first;
+    return *std::prev(std::upper_bound(ends.begin(), ends.end(), end)) - first;
+  }
+};
+
+inline physical_inputs pack_append_reads(physical_inputs const& inputs, read_layout& layout)
+{
+  if (inputs.empty()) return {};
+  auto const& first = inputs.front();
+  if (first->admission == append_split::eligibility::merge) return {};
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto const& s = inputs[i];
+    if (s->admission != first->admission || s->split_index != i || s.owner_before(first) ||
+        first.owner_before(s))
+      return {};
+  }
+  // Alias the plan owner for the lifetime of the last outstanding read.
+  struct read_group : append_split {
+    std::shared_ptr<append_split const> anchor;
+  };
+  if (inputs.size() == 1) {
+    layout.ends.push_back(first->files.size());
+    return inputs;
+  }
+  auto group = std::make_shared<read_group>(read_group{*first, first});
+  layout.ends.push_back(group->files.size());
+  for (size_t i = 1; i < inputs.size(); ++i) {
+    auto const& files = inputs[i]->files;
+    group->files.insert(group->files.end(), files.begin(), files.end());
+    layout.ends.push_back(group->files.size());
+  }
+  return {std::move(group)};
+}
+
+// The coordinator alone claims fresh intervals. Only coalesced prefixes may
+// return shortened suffixes. A later job can finish before the first job.
 class append_progress {
  public:
   struct cursor {
-    size_t index, first;
+    size_t index, first, end;
   };
-
-  std::optional<cursor> next(size_t count)
+  std::optional<cursor> next(physical_inputs const& inputs)
   {
     std::lock_guard lock(mutex_);
     if (!tails_.empty()) return tails_.front();
-    if (next_ == count) return {};
-    return cursor{next_, 0};
+    if (next_ == inputs.size()) return {};
+    return cursor{next_, first_, inputs[next_]->files.size()};
   }
 
-  // A tail may arrive during reservation. Commit only the original
-  // selection, and only after both the lease and the job exist.
-  void claimed(cursor selected)
+  void claimed(cursor selected, size_t count)
   {
     std::lock_guard lock(mutex_);
-    if (!selected.first) {
-      if (selected.index != next_) throw std::logic_error("Stale Paimon pack");
-      ++next_;
-      return;
+    if (!count || selected.first >= selected.end || count > selected.end - selected.first)
+      throw std::logic_error("Invalid Paimon claim");
+    auto end = selected.first + count;
+    if (selected.index == next_ && selected.first == first_) {
+      first_ = end;
+      if (end == selected.end) {
+        ++next_;
+        first_ = 0;
+      }
+    } else {
+      if (tails_.empty() || tails_.front().index != selected.index ||
+          tails_.front().first != selected.first || tails_.front().end != selected.end)
+        throw std::logic_error("Stale Paimon pack suffix");
+      tails_.front().first = end;
+      if (end == selected.end) tails_.pop_front();
     }
-    if (tails_.empty() || tails_.front().index != selected.index ||
-        tails_.front().first != selected.first)
-      throw std::logic_error("Stale Paimon pack suffix");
-    tails_.pop_front();
+    ++pending_;
   }
 
-  void publish(cursor from, size_t accepted, size_t total)
+  void publish(cursor from, size_t accepted, uint64_t chunks, uint64_t row_groups)
   {
-    if (!accepted || from.first >= total || accepted > total - from.first)
-      throw std::logic_error("Invalid Paimon pack progress");
     std::lock_guard lock(mutex_);
+    if (!pending_ || !accepted || from.first >= from.end || accepted > from.end - from.first)
+      throw std::logic_error("Invalid Paimon pack progress");
     from.first += accepted;
-    if (from.first < total)
-      tails_.push_back(from);
-    else
-      ++finished_;
+    if (from.first < from.end) tails_.push_back(from);
+    --pending_;
+    // Observed projected bytes and row-group fanout only affect future choices.
+    chunks_     = std::max<uint64_t>(1, chunks / accepted + (chunks % accepted != 0));
+    row_groups_ = std::max<uint64_t>(1, row_groups / accepted + (row_groups % accepted != 0));
+    shortened_  = from.first < from.end ? accepted : SIZE_MAX;
   }
 
   bool finished(size_t count)
   {
     std::lock_guard lock(mutex_);
-    return finished_ == count;
+    return next_ == count && !pending_ && tails_.empty();
+  }
+
+  size_t forecast(uint64_t workspace, size_t files)
+  {
+    std::lock_guard lock(mutex_);
+    return std::max<uint64_t>(
+      1, std::min({workspace / chunks_, files / row_groups_, uint64_t(shortened_)}));
   }
 
  private:
   std::mutex mutex_;
   std::deque<cursor> tails_;
-  size_t next_{}, finished_{};
+  size_t next_{}, first_{}, pending_{};
+  size_t shortened_{SIZE_MAX};
+  uint64_t chunks_{1}, row_groups_{1};
 };
+
+struct workload {
+  uint64_t bytes{}, rows{}, bitmap{};
+  size_t files{};
+  void add(file const& f)
+  {
+    if (uint64_t(f.file_size) > UINT64_MAX - bytes || uint64_t(f.row_count) > UINT64_MAX - rows)
+      throw std::overflow_error("Paimon work overflow");
+    bitmap += (uint64_t(f.row_count) + 7) / 8;
+    bytes += f.file_size;
+    rows += f.row_count;
+    ++files;
+  }
+};
+
+// Equal shares of projected fixed-width rows (including the DV pass),
+// compressed input and file opens. Do not borrow estimated savings against
+// either account. One valid file always reaches the atomic reservation.
+inline group_size choose_group(append_split const& split,
+                               std::span<file const> files,
+                               size_t first,
+                               group_limits limits,
+                               group_capacity capacity,
+                               read_layout const& layout,
+                               workload total,
+                               append_progress& progress)
+{
+  bool dv      = split.admission == append_split::eligibility::raw_dv;
+  auto columns = split.projection().size();
+  auto minimum = next_group(files.first(1), columns, limits, dv);
+  if (!capacity.window || capacity.host_bytes < minimum.host_bytes ||
+      capacity.device_bytes < minimum.device_bytes)
+    return minimum;
+  auto slots = std::max<uint64_t>(1,
+                                  std::min({limits.execution_slots,
+                                            capacity.device_bytes / minimum.device_bytes,
+                                            capacity.host_bytes / minimum.host_bytes}));
+  auto depth = std::min<uint64_t>(capacity.window, limits.preparation_depth);
+  auto shares =
+    std::min<uint64_t>(total.files, slots + std::min<uint64_t>(depth, UINT64_MAX - slots));
+  auto share = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
+  auto count =
+    std::min(files.size(), progress.forecast(limits.workspace_bytes, share(total.files)));
+  limits.host_bytes  = std::min(limits.host_bytes, capacity.host_bytes);
+  limits.grant_limit = limits.grant_limit ? std::min(limits.grant_limit, capacity.device_bytes)
+                                          : capacity.device_bytes;
+  limits.compressed_bytes =
+    std::min(limits.compressed_bytes, std::max(minimum.compressed_bytes, share(total.bytes)));
+  auto group   = next_group(files.first(count), columns, limits, dv);
+  auto rows    = share(total.rows);
+  auto masks   = share(total.bitmap);
+  size_t width = 0;
+  for (auto const& f : files.first(group.files)) {
+    auto mask = (uint64_t(f.row_count) + 7) / 8;
+    if (uint64_t(f.row_count) > rows || (dv && mask > masks)) break;
+    if (dv) masks -= mask;
+    rows -= f.row_count;
+    ++width;
+  }
+  width = std::max<size_t>(1, width);
+  if (dv) width = layout.prefix(first, width);
+  return width == group.files ? group : next_group(files.first(width), columns, limits, dv);
+}
 
 // Return false only at a legal boundary between independent files.
 // A single oversized file must still fail on its own.
@@ -79,37 +209,4 @@ inline bool admit_chunk(uint64_t bytes, uint64_t& remaining, bool can_split)
   return true;
 }
 
-// Called after validation of the bound plan. Only adjacent singletons of this
-// scan can share a read. Keep the SDK split array and descriptor indices intact.
-inline physical_inputs pack_append_reads(physical_inputs const& inputs, group_limits limits)
-{
-  if (inputs.size() < 2 || limits.files < 2) return {};
-  auto const& first = inputs.front();
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    auto const& s = inputs[i];
-    if (s->admission != append_split::eligibility::independent_append || s->split_index != i ||
-        s->files.size() != 1 || s.owner_before(first) || first.owner_before(s))
-      return {};
-  }
-  // The first alias retains the common owner even during delayed retirement.
-  struct read_group : append_split {
-    std::shared_ptr<append_split const> anchor;
-  };
-  physical_inputs reads;
-  for (size_t i = 0; i < inputs.size();) {
-    auto group  = std::make_shared<read_group>(read_group{*inputs[i], inputs[i]});
-    auto& files = group->files;
-    for (size_t j = 1; j < 4 && j < inputs.size() - i; ++j)
-      files.push_back(inputs[i + j]->files.front());
-    auto width = next_group(files, group->projection().size(), limits).files;
-    files.resize(width);
-    if (width == 1)
-      reads.push_back(inputs[i]);
-    else
-      reads.push_back(std::move(group));
-    i += width;
-  }
-  if (reads.size() == inputs.size()) return {};
-  return reads;
-}
 }  // namespace sirius::op::scan::paimon_parquet

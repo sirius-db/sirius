@@ -29,5 +29,6 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds,
   std::function<void(std::shared_ptr<void const> const&)> start_group,
   std::function<void(std::shared_ptr<void const> const&)> finish_group,
-  std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident);
+  std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident,
+  std::function<group_capacity()> available = {});
 }  // namespace sirius::op::scan::paimon_parquet

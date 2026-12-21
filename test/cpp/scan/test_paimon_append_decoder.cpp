@@ -2,6 +2,7 @@
 #include "io/bulk_read.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
+#include "op/scan/paimon/append_packing.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "scan_manager/preparation_fixture.hpp"
 
@@ -61,7 +62,7 @@ struct fixture {
                                                 {{11, "v", 15, 2, true}, {41, "k", 0, 0, true}},
                                                 {},
                                                 append_split::eligibility::independent_append});
-  group_limits limits{2, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20};
+  group_limits limits{0, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20, 0, 1, 1, 4};
   std::weak_ptr<void const> lease;
   std::stop_source cancel;
   int opened{};
@@ -403,7 +404,7 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
   {
     f.write(2111);
     f.write(2150);
-    f.limits.files = 3;
+    f.limits.handle_share = 6;
     f.stop_on      = 2;
     REQUIRE_THROWS_AS(f.open(), std::system_error);
     REQUIRE(f.opened == 2);
@@ -468,7 +469,7 @@ TEST_CASE("Paimon append waits for the previous output and reopens after a later
   fixture f;
   f.write(5000);
   f.write(2111);
-  f.limits.files = 1;
+  f.limits.handle_share = 2;
   auto ctx       = sirius::test::make_test_local_ioctx();
   rmm::cuda_stream stream;
   auto read = [&](size_t first) {
@@ -833,7 +834,7 @@ TEST_CASE("Paimon append fails before publication on claim errors",
   scheduled_scan run;
   SECTION("late impossible file is rejected before scheduling")
   {
-    f.limits.files = 1;
+    f.limits.handle_share = 2;
     f.write(20);
     f.split->files.back().file_size = f.limits.compressed_bytes + 1;
     REQUIRE_THROWS_AS(run.start(f.limits, {f.split}), std::length_error);
@@ -930,6 +931,65 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   REQUIRE_FALSE(run.runner.completion.has_error());
   REQUIRE(run.out->connector->is_closed());
   REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon adaptive source retries the minimum before waiting and never skips a file",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  for (int i = 0; i < 24; ++i)
+    f.write(100);
+  f.limits.handle_share = 48;
+  auto layout           = std::make_shared<read_layout>();
+  for (size_t i = 1; i <= 24; ++i)
+    layout->ends.push_back(i);
+  std::vector<size_t> attempts;
+  std::weak_ptr<int> live;
+  group_hooks hooks{};
+  hooks.available = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 1}; };
+  auto source     = make_packed_append_source(
+    {f.split},
+    42,
+    17,
+    f.limits,
+    [&](group_size const& g) -> std::shared_ptr<void const> {
+      attempts.push_back(g.files);
+      if (attempts.size() <= 2 || !live.expired()) return {};
+      auto token = std::make_shared<int>(1);
+      live       = token;
+      return token;
+    },
+    [](auto) {},
+    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+    hooks,
+    {},
+    layout);
+  REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+  REQUIRE(attempts.size() == 2);
+  REQUIRE(attempts.front() > 8);
+  REQUIRE(attempts.back() == 1);
+  auto claim = source.try_claim();
+  REQUIRE(attempts.at(2) == attempts.front());
+  auto& job     = std::get<sm::preparation_job>(claim);
+  auto prepared = job.run({});
+  size_t cursor = 0;
+  auto step     = source.coalescer->advance(*prepared, cursor, 1);
+  REQUIRE(step.finished);
+  REQUIRE(step.batch);
+  auto identity = append_identity(*step.batch).value();
+  REQUIRE(identity.first_file == 0);
+  REQUIRE(identity.files == attempts.front());
+  REQUIRE(identity.unit == 0);
+  REQUIRE_FALSE(live.expired());
+  step.batch.reset();
+  REQUIRE(live.expired());
+  auto next = source.try_claim();
+  std::stop_source stop;
+  stop.request_stop();
+  REQUIRE_THROWS_AS(
+    std::get<sm::preparation_job>(next).run(sm::preparation_stop_token{stop.get_token()}),
+    std::system_error);
+  REQUIRE(live.expired());
 }
 
 TEST_CASE("Paimon append retries the unconsumed packed file after a workspace split",
@@ -1057,7 +1117,7 @@ TEST_CASE("Paimon append prepares the next footer during device materialization"
           "[scan][paimon_append][paimon_append_schedule]")
 {
   fixture f;
-  f.limits.files = 1;
+  f.limits.handle_share = 2;
   f.write(5000);
   f.write(3111);
   rmm::cuda_stream stream;
@@ -1139,7 +1199,7 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
     SECTION("later metadata fails while the first output is borrowed")
     {
       f.write(279);
-      f.limits.files = 1;
+      f.limits.handle_share = 2;
       auto held      = run.runner.make_hold();
       run.capacity   = 2;
       run.before_open = [held, second = f.split->files.back().path](std::string_view path) {
@@ -1159,7 +1219,7 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
       REQUIRE_FALSE(run.published.try_acquire());
       REQUIRE(run.live.load() == 1);
       check_output(*batch, *f.split, 0);
-      f.limits.files = 2;
+      f.limits.handle_share = 4;
     }
     SECTION("throw after the device read")
     {
@@ -1751,7 +1811,7 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
 
   SECTION("fixed DV files have independent jobs and physical coordinates")
   {
-    limits.files = 1;
+    limits.handle_share = 2;
     scheduled_scan run;
     run.capacity = 2;
     auto held    = run.runner.make_hold();

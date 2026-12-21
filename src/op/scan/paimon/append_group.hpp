@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -60,12 +61,19 @@ struct append_split {
 
 namespace sirius::op::scan::paimon_parquet {
 struct group_limits {
+  // Run limit for MOR only. Independent reads use resource limits.
   std::size_t files;
   uint64_t compressed_bytes, host_bytes, device_bytes;
   // Reserved separately from compressed inputs and output buffers.
   uint64_t footer_bytes_per_file, workspace_bytes;
   // Separate from the legacy Append decoder cap. Zero adds no further limit.
   uint64_t grant_limit{};
+  uint64_t execution_slots{1}, preparation_depth{1}, handle_share{};
+};
+
+struct group_capacity {
+  uint64_t host_bytes, device_bytes;
+  size_t window;
 };
 
 struct group_size {
@@ -155,6 +163,15 @@ inline uint64_t decoded_column_bytes(uint64_t rows, uint64_t width = 8)
   return rounded_device_bytes(rows * width) + rounded_device_bytes((rows + 7) / 8);
 }
 
+// The trailer excludes both magic words and the four-byte length. Keep the
+// existing per-object parser guard until cuDF exposes bounded host parsing.
+// This charge covers serialized bytes, not a bound on shared metadata RSS.
+inline uint64_t footer_allowance(file const& f, group_limits limits)
+{
+  if (f.file_size < 12) throw std::invalid_argument("Invalid Parquet envelope");
+  return std::min<uint64_t>(f.file_size - 12, limits.footer_bytes_per_file);
+}
+
 // Pick a prefix of the remaining files from this split only. The full file is
 // an upper bound on the selected compressed ranges. Round data and masks per
 // column for device allocation. These are reservations, not peak measurements.
@@ -168,10 +185,12 @@ inline group_size next_group(std::span<file const> files,
       !limits.footer_bytes_per_file)
     throw std::invalid_argument("Missing Paimon decode limits");
   group_size g{};
+  uint64_t metadata = 0;
   for (auto const& f : files) {
     if (f.row_count <= 0 || f.file_size <= 0)
       throw std::invalid_argument("Invalid file dimensions");
-    if (g.files >= limits.files ||
+    if ((merge && g.files >= limits.files) ||
+        (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
         uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||
         uint64_t(f.file_size) > limits.compressed_bytes - g.compressed_bytes)
       break;
@@ -183,9 +202,11 @@ inline group_size next_group(std::span<file const> files,
     // File bitmaps are packed separately. Reserve even when the descriptor
     // later supplies a no-deletions decision for this file.
     auto bitmap = g.bitmap_bytes + (dv ? (uint64_t(f.row_count) + 7) / 8 : 0);
+    auto footer = merge ? limits.footer_bytes_per_file : footer_allowance(f, limits);
     if (bytes > limits.host_bytes || bitmap > limits.host_bytes - bytes ||
-        g.files + 1 > (limits.host_bytes - bytes - bitmap) / limits.footer_bytes_per_file ||
-        bytes > limits.device_bytes || limits.workspace_bytes > limits.device_bytes - bytes ||
+        metadata > limits.host_bytes - bytes - bitmap ||
+        footer > limits.host_bytes - bytes - bitmap - metadata || bytes > limits.device_bytes ||
+        limits.workspace_bytes > limits.device_bytes - bytes ||
         narrow > limits.device_bytes - bytes - limits.workspace_bytes ||
         columns - size_t(merge) >
           (limits.device_bytes - bytes - limits.workspace_bytes - narrow) / per_column)
@@ -214,14 +235,8 @@ inline group_size next_group(std::span<file const> files,
       throw std::length_error("Paimon group needs " + std::to_string(total) +
                               " device bytes, available " + std::to_string(limits.grant_limit));
     }
-    g = {g.files + 1,
-         rows,
-         bytes,
-         bytes + bitmap + (g.files + 1) * limits.footer_bytes_per_file,
-         total,
-         bitmap,
-         delivery,
-         reduction};
+    metadata += footer;
+    g = {g.files + 1, rows, bytes, bytes + bitmap + metadata, total, bitmap, delivery, reduction};
   }
   if (!g.files && !files.empty()) throw std::length_error("Paimon file exceeds decode budget");
   return g;

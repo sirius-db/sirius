@@ -31,6 +31,7 @@ struct group_hooks {
   std::function<void(uint64_t, uint64_t, uint64_t, uint64_t)> register_bounds;
   std::function<void(std::shared_ptr<void const> const&)> start_group, finish_group;
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident;
+  std::function<group_capacity()> available;
 };
 
 // The metadata worker reads each DV against the admitted original file positions.
