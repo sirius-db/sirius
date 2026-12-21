@@ -23,9 +23,6 @@
 #include <thrust/system/system_error.h>
 
 #include <paimon/fs/file_system_factory.h>
-#ifdef SIRIUS_PAIMON_DV
-#include <paimon/table/source/split_read_descriptor.h>
-#endif
 
 #include <fstream>
 #include <map>
@@ -1745,24 +1742,17 @@ TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
       {},
       capacity);
   };
-  if (route == decision::raw_dv) {
-    bool masked = false;
-    for (auto const& split : plan->raw_splits) {
-      auto descriptor = plan->descriptor(split->split_index);
-      REQUIRE(descriptor);
-      for (auto const& f : descriptor->Files())
-        masked |= f.deletion.has_value();
+  if (name == "dv") {
+    // This fixture must mask both stale versions of key 7. A compacted
+    // replacement with the same visible rows cannot exercise this guard.
+    try {
+      bind(0);
+      FAIL("expected a DV scratch refusal before registration");
+    } catch (scan::paimon_planning_error const& e) {
+      CHECK(e.reason == scan::paimon_refusal::limit);
     }
-    if (masked) {
-      try {
-        bind(0);
-        FAIL("bound a masked scan without scratch");
-      } catch (scan::paimon_planning_error const& e) {
-        CHECK(e.reason == scan::paimon_refusal::limit);
-      }
-      REQUIRE(registrations == 0);
-      REQUIRE(grants == 0);
-    }
+    REQUIRE(registrations == 0);
+    REQUIRE(grants == 0);
   }
   auto reader = bind(plan->dv_capacity_bytes());
   REQUIRE(reader->materialized_column_order() == std::vector<size_t>(ids.begin(), ids.end()));
