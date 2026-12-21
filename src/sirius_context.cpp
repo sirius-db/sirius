@@ -27,6 +27,7 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_runtime.hpp"
@@ -2281,6 +2282,23 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
          StringUtil::Lower(copy.function.name.GetIdentifierName()) == "parquet";
 }
 
+bool needs_limit_rebind(LogicalOperator const& op)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_LIMIT) {
+    auto const& limit = op.Cast<LogicalLimit>();
+    auto const type   = limit.limit_val.Type();
+    // A bound offset cannot make a percentage limit eligible.
+    if (type == LimitNodeType::EXPRESSION_VALUE ||
+        ((type == LimitNodeType::CONSTANT_VALUE || type == LimitNodeType::UNSET) &&
+         limit.offset_val.Type() == LimitNodeType::EXPRESSION_VALUE)) {
+      return true;
+    }
+  }
+  return std::any_of(op.children.begin(), op.children.end(), [](auto const& child) {
+    return needs_limit_rebind(*child);
+  });
+}
+
 // With enable_duckdb_fallback off, surface a GPU plan-generation failure as a
 // normal query error. Sanitize INTERNAL/FATAL (which would invalidate the whole
 // database) to ExecutorException; keep other exception types as-is.
@@ -2561,6 +2579,14 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       return leave_to_duckdb();
     }
     if (!logical_plan) { return leave_to_duckdb(); }
+  }
+
+  // In DuckDB v2, both SQL PREPARE and C++ Connection::Prepare use a PREPARE wrapper.
+  // DuckDB can fold a parameter out of a LIMIT expression but leave it tagged as an
+  // expression. OnRebindPreparedStatement requests a plan with bound values at EXECUTE.
+  if (statement.statement_type == StatementType::PREPARE_STATEMENT && !prepared.value_map.empty() &&
+      needs_limit_rebind(*logical_plan)) {
+    return leave_to_duckdb();
   }
 
   bool took_over = false;
