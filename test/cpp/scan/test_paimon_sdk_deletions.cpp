@@ -166,6 +166,95 @@ struct dv_test_pool final : paimon::MemoryPool {
   uint64_t MaxMemoryUsage() const override { return inner->MaxMemoryUsage(); }
 };
 
+TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts file positions",
+          "[.][dv3073sdk][dv3073sdk_host]")
+{
+  // Feed two real RAW descriptors to the mask reader. The scan planner owns
+  // same-snapshot admission. These fixtures have different masks for row 0.
+  auto pool = std::make_shared<dv_test_pool>();
+  auto a    = describe(fixture("history"), 4, pool);
+  auto b    = describe(fixture("groups"), 4, pool);
+  REQUIRE(a->Files().size() == 2);
+  REQUIRE(b->Files().size() == 2);
+  std::vector<descriptor const*> splits{a.get(), b.get()};
+  std::vector<lineage_domain::file> files{{a->Files()[0].path, 4},
+                                          {a->Files()[1].path, 3},
+                                          {b->Files()[0].path, 12000},
+                                          {b->Files()[1].path, 6}};
+  std::vector<lineage_domain::file_run> runs{{0, 0, 4}, {1, 0, 3}, {2, 0, 12000}, {3, 0, 6}};
+  auto positions = original(files, runs);
+  std::mutex mutex;
+  auto load = [&](std::size_t bytes) {
+    return read_sdk_deletions(mutex, splits, positions, bytes);
+  };
+  // Any premature index read fails with bad_alloc, even for a bad last file.
+  pool->failure = std::make_exception_ptr(std::bad_alloc{});
+  CHECK_THROWS_AS(load(1501), std::bad_alloc);
+  CHECK_THROWS_AS(load(1500), std::length_error);
+  auto missing = describe(fixture("history"), 2);
+  splits[1]    = missing.get();
+  CHECK_THROWS_AS(load(1501), std::invalid_argument);
+  splits[1] = nullptr;
+  CHECK_THROWS_AS(load(1501), std::invalid_argument);
+  splits[1] = a.get();
+  CHECK_THROWS_AS(load(1501), std::invalid_argument);
+  splits = {b.get(), a.get()};
+  CHECK_THROWS_AS(load(1501), std::invalid_argument);
+  splits = {a.get()};
+  CHECK_THROWS_AS(load(1501), std::invalid_argument);
+  splits.push_back(b.get());
+  auto reject = [&](row_lineage const& bad) {
+    CHECK_THROWS_AS(read_sdk_deletions(mutex, splits, bad, 1501), std::invalid_argument);
+  };
+  reject(original({files[0], files[1], files[2]}, {runs[0], runs[1], runs[2]}));
+  reject(original(files, {runs[0], runs[1], {2, 1, 11999}, runs[3]}));
+  reject(original(files, {runs[0], runs[1], runs[3], runs[2]}));
+  auto wrong = files;
+  wrong.back().identity += ".other";
+  reject(original(wrong, runs));
+  pool->failure = nullptr;
+
+  // Stop between the two actual reads. No partial result may escape, and
+  // a fresh call on the same descriptors must restart at SDK file zero.
+  struct cancel_after_first {
+    std::stop_source stop;
+    int reads{};
+    void lock() { ++reads; }
+    void unlock() { stop.request_stop(); }
+  } cancel;
+  auto const baseline = pool->CurrentUsage();
+  CHECK_THROWS_AS(read_sdk_deletions(cancel, splits, positions, 1501, cancel.stop.get_token()),
+                  sirius::query_interrupted);
+  CHECK(cancel.reads == 1);
+  CHECK(pool->CurrentUsage() == baseline);
+  auto masks = load(1501);
+  REQUIRE(masks.size() == 4);
+  CHECK(std::get<std::vector<uint8_t>>(masks[0].mask) == std::vector<uint8_t>{15});
+  CHECK(std::holds_alternative<no_deletions>(masks[1].mask));
+  CHECK(std::get<std::vector<uint8_t>>(masks[2].mask).at(0) == 2);
+  CHECK(std::holds_alternative<no_deletions>(masks[3].mask));
+  auto charge = measure_deletion_masks(positions, 12013, masks);
+  CHECK(charge.host == 1501);
+  CHECK(charge.device == 1501 + 4 * 16 + 12013);
+
+  // A shortened pack ends at a descriptor boundary. Resume with the next
+  // complete descriptor, matching the existing single-split call byte for byte.
+  for (std::size_t i = 0; i < splits.size(); ++i) {
+    auto const off = 2 * i;
+    auto part      = original({files[off], files[off + 1]},
+                              {{0, 0, files[off].rows}, {1, 0, files[off + 1].rows}});
+    auto alone     = read_sdk_deletions(mutex, splits[i], 0, part, 1501);
+    auto one       = read_sdk_deletions(mutex, std::span{splits}.subspan(i, 1), part, 1501);
+    REQUIRE(one.size() == 2);
+    REQUIRE(alone.size() == 2);
+    CHECK(std::get<std::vector<uint8_t>>(one[0].mask) ==
+          std::get<std::vector<uint8_t>>(alone[0].mask));
+    CHECK(std::get<std::vector<uint8_t>>(one[0].mask) ==
+          std::get<std::vector<uint8_t>>(masks[off].mask));
+    CHECK(std::holds_alternative<no_deletions>(one[1].mask));
+  }
+}
+
 // Signal actual contention inside lock(), after the last preflight stop check.
 struct observed_lock {
   std::mutex& mutex;
@@ -420,52 +509,59 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
   auto options = cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
   options.set_column_names({"o_orderkey", "o_custkey"});
 
-  auto run = [&](char const* name,
+  auto run = [&](std::initializer_list<char const*> names,
                  int snapshot,
                  std::initializer_list<size_t> first_file_groups,
                  rows const& raw,
                  rows const& expected,
                  deletion_mask_bytes exact) {
     bool const single = first_file_groups.size() != 0;
-    auto plan         = describe(fixture(name), snapshot);
-    REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
-    REQUIRE(plan->Files().size() == (snapshot == 4 ? 2u : 3u));
+    std::vector<std::unique_ptr<descriptor>> plans;
+    std::vector<descriptor const*> splits;
     auto batch  = std::make_shared<decoded>();
     pending     = batch;
     auto domain = std::make_shared<lineage_domain>();
-    for (auto const& file : plan->Files()) {
-      auto const& path = file.path;
-      auto& src        = batch->sources.emplace_back();
-      src.datasource =
-        sirius::io::open_datasource(ctx, path, cucascade::io::open_hint::parquet_footer_probe);
-      REQUIRE(src.datasource);
-      auto proof = resolve_parquet_metadata_with_identity(*src.datasource, 3073, path, options);
-      REQUIRE(proof.identity == src.datasource->get_io_object().identity_cache_key());
-      src.metadata = proof.artifact->file_metadata();
+    for (auto name : names) {
+      auto& plan = plans.emplace_back(describe(fixture(name), snapshot));
+      REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
+      REQUIRE(plan->Files().size() == (snapshot == 4 ? 2u : 3u));
+      splits.push_back(plan.get());
+      for (auto const& file : plan->Files()) {
+        auto const& path = file.path;
+        auto& src        = batch->sources.emplace_back();
+        src.datasource =
+          sirius::io::open_datasource(ctx, path, cucascade::io::open_hint::parquet_footer_probe);
+        REQUIRE(src.datasource);
+        auto proof = resolve_parquet_metadata_with_identity(*src.datasource, 3073, path, options);
+        REQUIRE(proof.identity == src.datasource->get_io_object().identity_cache_key());
+        src.metadata = proof.artifact->file_metadata();
 
-      REQUIRE(src.metadata->num_rows == file.row_count);
-      auto const& groups = src.metadata->row_groups;
-      REQUIRE(groups.size() == (file.row_count == 12000 ? 27u : 1u));
-      int64_t offset = 0;
-      for (size_t j = 0; j < groups.size(); ++j) {
-        auto n = groups[j].num_rows;
-        if (!single || std::find(first_file_groups.begin(), first_file_groups.end(), j) !=
-                         first_file_groups.end()) {
-          src.row_group_indices.push_back(static_cast<cudf::size_type>(j));
-          // Pruned component checks need the original row offset of each selected group.
-          if (single) domain->file_runs.push_back({domain->files.size(), offset, n});
+        REQUIRE(src.metadata->num_rows == file.row_count);
+        auto const& groups = src.metadata->row_groups;
+        REQUIRE(groups.size() == (file.row_count == 12000 ? 27u : 1u));
+        int64_t offset = 0;
+        for (size_t j = 0; j < groups.size(); ++j) {
+          auto n = groups[j].num_rows;
+          if (!single || std::find(first_file_groups.begin(), first_file_groups.end(), j) !=
+                           first_file_groups.end()) {
+            src.row_group_indices.push_back(static_cast<cudf::size_type>(j));
+            // Pruned component checks need the original row offset of each selected group.
+            if (single) domain->file_runs.push_back({domain->files.size(), offset, n});
+          }
+          offset += n;
         }
-        offset += n;
+        REQUIRE(offset == file.row_count);
+        // The native DV decoder reads every row group in physical order.
+        if (!single) domain->file_runs.push_back({domain->files.size(), 0, offset});
+        domain->files.push_back({path, offset});
+        if (single) break;
       }
-      REQUIRE(offset == file.row_count);
-      // The native DV decoder reads every row group in physical order.
-      if (!single) domain->file_runs.push_back({domain->files.size(), 0, offset});
-      domain->files.push_back({path, offset});
-      if (single) break;
     }
     row_lineage positions{row_position_state::identity, std::move(domain)};
-    auto masks = read_sdk_deletions(dv_mutex, plan.get(), 0, positions, exact.host);
-    plan.reset();
+    auto masks = splits.size() == 1
+                   ? read_sdk_deletions(dv_mutex, splits.front(), 0, positions, exact.host)
+                   : read_sdk_deletions(dv_mutex, splits, positions, exact.host);
+    plans.clear();
     require_same_parquet_schema(batch->sources);
     auto fail   = detail::prepare_unjoined_failure();
     auto holder = std::make_unique<std::shared_ptr<decoded>>(std::move(batch));
@@ -487,8 +583,8 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
       owning_table_view{std::move(*holder), view}, positions, std::move(masks), exact, stream, mr);
     REQUIRE(pending.expired() == (exact.device != 0));
     REQUIRE(read_rows(result.view(), stream) == expected);
-    std::cout << "DV " << name << " " << snapshot << " decoded " << raw.size() << " visible "
-              << expected.size() << '\n';
+    std::cout << "DV " << (names.size() == 1 ? *names.begin() : "packed") << " " << snapshot
+              << " decoded " << raw.size() << " visible " << expected.size() << '\n';
   };
   auto released = [&] {
     REQUIRE(pending.expired());
@@ -499,10 +595,10 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
     auto const& live = snapshot == 4 ? updates : inserted;
     rows raw         = stale;
     raw.insert(raw.end(), live.begin(), live.end());
-    run("history", snapshot, {}, raw, live, {1, snapshot == 4 ? 40u : 57u});
+    run({"history"}, snapshot, {}, raw, live, {1, snapshot == 4 ? 40u : 57u});
     released();
   }
-  run("history", 4, {0}, stale, {}, {1, 1 + 16 + 4});
+  run({"history"}, 4, {0}, stale, {}, {1, 1 + 16 + 4});
   released();
   // Mix a 27-group base with an unmasked update file. Position 1 is deleted
   // only in the base. The second file must restart at its own physical row 0.
@@ -517,7 +613,16 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
     all.emplace_back(key, 90000 + key);
     kept_all.push_back(all.back());
   }
-  run("groups", 4, {}, all, kept_all, {1500, 1500 + 2 * 16 + 12006});
+  run({"groups"}, 4, {}, all, kept_all, {1500, 1500 + 2 * 16 + 12006});
+  released();
+  // Exercise the same device call on two independent descriptors. The
+  // fully masked first file and unmasked update both precede another DV.
+  rows packed = stale;
+  packed.insert(packed.end(), updates.begin(), updates.end());
+  packed.insert(packed.end(), all.begin(), all.end());
+  rows survivors = updates;
+  survivors.insert(survivors.end(), kept_all.begin(), kept_all.end());
+  run({"history", "groups"}, 4, {}, packed, survivors, {1501, 1501 + 4 * 16 + 12013});
   released();
   rows raw, visible;
   struct group_case {
@@ -534,12 +639,12 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
       part.emplace_back(i + 1, 70001 + i);
       if (i != 2099 && i != 4400) kept.push_back(part.back());
     }
-    run("groups", 4, {group}, part, kept, {1500, bytes});
+    run({"groups"}, 4, {group}, part, kept, {1500, bytes});
     released();
     raw.insert(raw.end(), part.begin(), part.end());
     visible.insert(visible.end(), kept.begin(), kept.end());
   }
-  run("groups", 4, {4, 9, 26}, raw, visible, {1500, 1267});
+  run({"groups"}, 4, {4, 9, 26}, raw, visible, {1500, 1267});
   released();
 }
 }  // namespace
