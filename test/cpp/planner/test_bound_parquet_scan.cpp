@@ -41,6 +41,7 @@
 #include "utils/transparent_execution_test_utils.hpp"
 
 #include <cudf/utilities/type_dispatcher.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
@@ -154,6 +155,10 @@ cells host_column(cudf::column_view const& column, type_id type)
     BOUND_COLUMN(UBIGINT, std::uint64_t, UBIGINT);
     BOUND_COLUMN(FLOAT, float, FLOAT);
     BOUND_COLUMN(DOUBLE, double, DOUBLE);
+    case type_id::DATE:
+      return host_column<cudf::timestamp_D>(column, [](cudf::timestamp_D value) {
+        return duckdb::Value::DATE(duckdb::date_t{value.time_since_epoch().count()});
+      });
     case type_id::VARCHAR:
       return host_column<std::string>(
         column, [](std::string value) { return duckdb::Value(std::move(value)); });
@@ -663,6 +668,13 @@ TEST_CASE("bound scan: scalar declarations require matching Parquet storage", "[
       check_storage(P::BYTE_ARRAY, D::VARCHAR, true, L{logical});
     for (auto legacy : {C::UTF8, C::ENUM, C::JSON})
       check_storage(P::BYTE_ARRAY, D::VARCHAR, true, {}, legacy);
+  }
+  SECTION("Date32 requires INT32 and the DATE annotation")
+  {
+    check_storage(P::INT32, D::DATE, true, L{L::DATE});
+    check_storage(P::INT32, D::DATE, true, {}, C::DATE);
+    check_storage(P::INT32, D::DATE, false);
+    check_storage(P::INT64, D::DATE, false, L{L::DATE});
   }
   SECTION("invalid physical and logical pairings never certify a field")
   {
@@ -1792,7 +1804,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
-                 "bound scan: twelve scalar types preserve values and nulls",
+                 "bound scan: scalar types preserve values and nulls",
                  "[bound_scan][integration]")
 {
   struct sample {
@@ -1813,6 +1825,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
     {type_id::UBIGINT, "UBIGINT", "0", "18446744073709551615"},
     {type_id::FLOAT, "FLOAT", "-1.25", "2.5"},
     {type_id::DOUBLE, "DOUBLE", "-1.25", "2.5"},
+    {type_id::DATE, "DATE", "'0001-01-01'", "'9999-12-31'"},
     {type_id::VARCHAR, "VARCHAR", "''", "'hello 世界'"}};
   for (auto const& sample : samples) {
     DYNAMIC_SECTION(sample.sql)
@@ -1973,7 +1986,6 @@ TEST_CASE_METHOD(bound_scan_fixture,
                     type_id::SQLNULL,
                     type_id::HUGEINT,
                     type_id::UHUGEINT,
-                    type_id::DATE,
                     type_id::TIMESTAMP_SEC,
                     type_id::TIMESTAMP_MS,
                     type_id::TIMESTAMP,

@@ -116,8 +116,9 @@ class Context {
    *         - ErrorCode::internal_error if the engine has failed and can no longer run
    *           plans, or on an unexpected failure.
    *
-   * The plan root must be an explicit named output terminal over a local Parquet scan
-   * with optional filters. Preparation resolves relative scan paths against the working directory,
+   * The plan root must be an explicit named output terminal over local Parquet scans, filters,
+   * projects, SINGLE aggregates, sorts or top-N nodes. Preparation resolves relative scan paths
+   * against the working directory,
    * and never changes the plan, opens files, builds operators or admits a query. The same as
    * prepare_with() with PrepareOptions::defaults().
    *

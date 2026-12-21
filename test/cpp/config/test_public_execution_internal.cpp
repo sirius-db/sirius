@@ -985,3 +985,392 @@ TEMPLATE_TEST_CASE("host Arrow numeric export preserves sliced values and validi
   CHECK(data[1] == TestType{30});
   CHECK(data[2] == TestType{40});
 }
+
+namespace {
+template <class T, class F, class... Args>
+sirius::c_api::plan::owner<T> make_public_handle(F function, Args... args)
+{
+  T* result = nullptr;
+  REQUIRE(function(args..., &result, nullptr) == SIRIUS_SUCCESS);
+  return sirius::c_api::plan::owner<T>(result);
+}
+
+auto public_nodes_scan(const std::filesystem::path& path)
+{
+  const sirius_field fields[] = {{"a", 1, SIRIUS_TYPE_STRING, 1},
+                                 {"b", 1, SIRIUS_TYPE_FLOAT32, 1},
+                                 {"c", 1, SIRIUS_TYPE_DATE32, 1},
+                                 {"d", 1, SIRIUS_TYPE_INT64, 1}};
+  auto schema = make_public_handle<sirius_schema>(sirius_schema_create, fields, std::size(fields));
+  return make_public_handle<sirius_plan_node>(
+    sirius_plan_scan_parquet, path.c_str(), path.native().size(), schema.get());
+}
+
+using public_rows = std::vector<std::vector<std::string>>;
+public_rows execute_public_node(sirius_context& context,
+                                const sirius_plan_node& node,
+                                bool expect_error = false)
+{
+  auto terminal =
+    make_public_handle<sirius_plan_node>(sirius_plan_output, &node, "result", std::size_t{6});
+  auto plan     = make_public_handle<sirius_plan>(sirius_plan_from_root, terminal.get());
+  auto bindings = make_local_bindings();
+  sirius_prepare_options* raw_options = nullptr;
+  REQUIRE(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_AT_PREPARE, &raw_options, nullptr) ==
+          SIRIUS_SUCCESS);
+  auto options                   = own<sirius_prepare_options_destroy>(raw_options);
+  sirius_prepared_plan* prepared = nullptr;
+  sirius_error* diagnostic       = nullptr;
+  auto status                    = sirius_context_prepare_with(
+    &context, plan.get(), bindings.get(), options.get(), &prepared, &diagnostic);
+  auto error = own<sirius_error_destroy>(diagnostic);
+  INFO((diagnostic ? sirius_error_message(diagnostic) : "No preparation diagnostic"));
+  REQUIRE(status == SIRIUS_SUCCESS);
+  // Start must use the immutable binding and retained plan after the caller drops its handles.
+  plan.reset();
+  terminal.reset();
+  auto owned_prepared             = own<sirius_prepared_plan_destroy>(prepared);
+  auto* slot                      = owned_prepared.release();
+  sirius_execution* raw_execution = nullptr;
+  ArrowArrayStream stream{};
+  status = start_stream(&slot, &raw_execution, &stream, nullptr);
+  owned_prepared.reset(slot);
+  auto execution = own<sirius_execution_destroy>(raw_execution);
+  auto reader    = own<release_reader>(&stream);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  ArrowSchema schema{};
+  REQUIRE(stream.get_schema(&stream, &schema) == 0);
+  auto schema_owner = own<[](ArrowSchema* value) {
+    if (value->release) value->release(value);
+  }>(&schema);
+  public_rows result;
+  bool read_error = false;
+  for (;;) {
+    ArrowArray batch{};
+    int code = stream.get_next(&stream, &batch);
+    if (code) {
+      read_error = true;
+      break;
+    }
+    if (!batch.release) break;
+    auto batch_owner = own<[](ArrowArray* value) {
+      if (value->release) value->release(value);
+    }>(&batch);
+    for (int64_t row = 0; row < batch.length; ++row) {
+      std::vector<std::string> values;
+      for (int64_t col = 0; col < batch.n_children; ++col) {
+        const auto& field    = *batch.children[col];
+        const auto index     = field.offset + row;
+        const auto* validity = static_cast<const uint8_t*>(field.buffers[0]);
+        if (validity && !(validity[index / 8] & (1u << (index % 8)))) {
+          values.emplace_back("NULL");
+          continue;
+        }
+        const std::string_view format(schema.children[col]->format);
+        if (format == "u") {
+          const auto* offsets = static_cast<const int32_t*>(field.buffers[1]);
+          const auto length   = offsets[index + 1] - offsets[index];
+          values.push_back(
+            length
+              ? std::string(static_cast<const char*>(field.buffers[2]) + offsets[index], length)
+              : "");
+        } else if (format == "g")
+          values.push_back(
+            duckdb::Value::DOUBLE(static_cast<const double*>(field.buffers[1])[index]).ToString());
+        else if (format == "f")
+          values.push_back(
+            duckdb::Value::FLOAT(static_cast<const float*>(field.buffers[1])[index]).ToString());
+        else if (format == "l")
+          values.push_back(
+            duckdb::Value::BIGINT(static_cast<const int64_t*>(field.buffers[1])[index]).ToString());
+        else if (format == "i")
+          values.push_back(
+            duckdb::Value::INTEGER(static_cast<const int32_t*>(field.buffers[1])[index])
+              .ToString());
+        else if (format == "tdD")
+          values.push_back(duckdb::Value::DATE(
+                             duckdb::date_t{static_cast<const int32_t*>(field.buffers[1])[index]})
+                             .ToString());
+        else
+          FAIL("Unexpected public result format: " << format);
+      }
+      result.push_back(std::move(values));
+    }
+  }
+  auto* running                       = execution.release();
+  sirius_execution_report* raw_report = nullptr;
+  status                              = sirius_execution_wait(&running, &raw_report, nullptr);
+  auto report                         = own<sirius_execution_report_destroy>(raw_report);
+  if (expect_error) {
+    CHECK(status != SIRIUS_SUCCESS);
+    CHECK(read_error);
+  } else {
+    CHECK_FALSE(read_error);
+    REQUIRE(status == SIRIUS_SUCCESS);
+    CHECK(sirius_execution_report_rows(report.get()) == result.size());
+  }
+  return result;
+}
+
+public_rows cpu_rows(duckdb::Connection& connection, const std::string& sql)
+{
+  auto result = connection.Query(sql);
+  REQUIRE_FALSE(result->HasError());
+  public_rows rows;
+  for (const auto& row : *result) {
+    std::vector<std::string> values;
+    for (std::size_t col = 0; col < result->ColumnCount(); ++col)
+      values.push_back(row.GetBaseValue(col).ToString());
+    rows.push_back(std::move(values));
+  }
+  return rows;
+}
+}  // namespace
+
+TEST_CASE("public preparation executes project aggregate sort and top-N across batches",
+          "[public_context][isolated_context][start][prepared_nodes]")
+{
+  sirius::test::scoped_temp_directory temporary;
+  auto path     = std::filesystem::path(temporary.directory) / "nodes.parquet";
+  auto settings = std::filesystem::path(temporary.directory) / "nodes.yaml";
+  duckdb::DuckDB db(nullptr);
+  db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+  db.LoadStaticExtension<duckdb::ParquetExtension>();
+  duckdb::Connection connection(db);
+  sirius::test::query(
+    connection,
+    "CREATE TABLE input AS SELECT CASE WHEN i%11=0 THEN NULL ELSE 'g'||(i%5)::VARCHAR END AS a, "
+    "CASE WHEN i%13=0 THEN NULL ELSE (i%17-8)::FLOAT END AS b, "
+    "CASE WHEN i%19=0 THEN NULL ELSE DATE '2020-01-01'+(i%23)::INTEGER END AS c, "
+    "CASE WHEN i%17=0 THEN NULL ELSE i%31 END AS d FROM range(8192) t(i)");
+  sirius::test::query(
+    connection, "COPY input TO '" + path.native() + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)");
+  {
+    std::ofstream file(settings);
+    file << "sirius:\n  topology: {num_gpus: 1}\n  operator_params: {scan_task_batch_size: 1024}\n";
+    REQUIRE(file.good());
+  }
+  auto context    = make_c_context(settings.native());
+  const auto scan = public_nodes_scan(path);
+  std::array<sirius::c_api::plan::owner<sirius_expression>, 4> columns;
+  std::array<sirius_named_expression, 4> projected;
+  const char* names[] = {"a", "b", "c", "d"};
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    columns[i]   = make_public_handle<sirius_expression>(sirius_expression_column, scan.get(), i);
+    projected[i] = {columns[i].get(), names[i], 1};
+  }
+  auto one = make_public_handle<sirius_expression>(sirius_expression_literal_int64, int64_t{1});
+  auto increment          = make_public_handle<sirius_expression>(sirius_expression_binary,
+                                                         columns[3].get(),
+                                                         sirius_binary_operator{SIRIUS_BINARY_ADD},
+                                                         one.get());
+  projected[3].expression = increment.get();
+  auto project            = make_public_handle<sirius_plan_node>(
+    sirius_plan_project, scan.get(), projected.data(), projected.size());
+  auto d =
+    make_public_handle<sirius_expression>(sirius_expression_column, project.get(), std::size_t{3});
+  auto predicate = make_public_handle<sirius_expression>(
+    sirius_expression_compare, d.get(), sirius_comparison{SIRIUS_COMPARISON_GREATER}, one.get());
+  auto filter =
+    make_public_handle<sirius_plan_node>(sirius_plan_filter, project.get(), predicate.get());
+  const std::size_t keys[]        = {0};
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_AVG, 1, "mean", 4},
+                                     {SIRIUS_AGGREGATE_MIN, 2, "first_day", 9},
+                                     {SIRIUS_AGGREGATE_SUM, 1, "total", 5},
+                                     {SIRIUS_AGGREGATE_SUM, 3, "units", 5},
+                                     {SIRIUS_AGGREGATE_COUNT, 1, "count", 5},
+                                     {SIRIUS_AGGREGATE_MAX, 2, "last_day", 8},
+                                     {SIRIUS_AGGREGATE_COUNT_STAR, 0, "rows", 4}};
+  auto aggregate =
+    make_public_handle<sirius_plan_node>(sirius_plan_aggregate,
+                                         filter.get(),
+                                         sirius_aggregate_phase{SIRIUS_AGGREGATE_SINGLE},
+                                         keys,
+                                         std::size(keys),
+                                         measures,
+                                         std::size(measures));
+  const sirius_sort_key order[] = {{0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_FIRST}};
+  auto sorted                   = make_public_handle<sirius_plan_node>(
+    sirius_plan_sort, aggregate.get(), order, std::size(order));
+  auto top = make_public_handle<sirius_plan_node>(
+    sirius_plan_top_n, aggregate.get(), uint64_t{3}, order, std::size(order));
+  const std::string sql =
+    "SELECT a, AVG(b), MIN(c), SUM(b), SUM(d+1), COUNT(b), MAX(c), COUNT(*) "
+    "FROM input WHERE d+1>1 GROUP BY a ORDER BY a DESC NULLS FIRST";
+  for (auto strategy : {sirius::expression_evaluator_strategy::AST_JIT,
+                        sirius::expression_evaluator_strategy::AST_INTERPRET,
+                        sirius::expression_evaluator_strategy::NVRTC_JIT,
+                        sirius::expression_evaluator_strategy::MATERIALIZE}) {
+    context->engine->get_config().get_operator_params().expression_strategy = strategy;
+    CHECK(execute_public_node(*context, *sorted) == cpu_rows(connection, sql));
+    CHECK(execute_public_node(*context, *top) == cpu_rows(connection, sql + " LIMIT 3"));
+  }
+  // Early checks must traverse every added node to a source not already opened by execution.
+  auto missing = public_nodes_scan(std::filesystem::path(temporary.directory) / "missing.parquet");
+  auto missing_key =
+    make_public_handle<sirius_expression>(sirius_expression_column, missing.get(), std::size_t{0});
+  const sirius_named_expression missing_columns[] = {{missing_key.get(), "a", 1}};
+  auto missing_project                            = make_public_handle<sirius_plan_node>(
+    sirius_plan_project, missing.get(), missing_columns, std::size(missing_columns));
+  const sirius_measure missing_count[] = {{SIRIUS_AGGREGATE_COUNT_STAR, 0, "rows", 4}};
+  auto missing_aggregate =
+    make_public_handle<sirius_plan_node>(sirius_plan_aggregate,
+                                         missing_project.get(),
+                                         sirius_aggregate_phase{SIRIUS_AGGREGATE_SINGLE},
+                                         keys,
+                                         std::size(keys),
+                                         missing_count,
+                                         std::size(missing_count));
+  auto missing_sort = make_public_handle<sirius_plan_node>(
+    sirius_plan_sort, missing_aggregate.get(), order, std::size(order));
+  auto missing_top = make_public_handle<sirius_plan_node>(
+    sirius_plan_top_n, missing_sort.get(), uint64_t{1}, order, std::size(order));
+  auto terminal = make_public_handle<sirius_plan_node>(
+    sirius_plan_output, missing_top.get(), "result", std::size_t{6});
+  auto plan     = make_public_handle<sirius_plan>(sirius_plan_from_root, terminal.get());
+  auto bindings = make_local_bindings();
+  sirius_prepare_options* raw_options = nullptr;
+  REQUIRE(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_AT_PREPARE, &raw_options, nullptr) ==
+          SIRIUS_SUCCESS);
+  auto options                   = own<sirius_prepare_options_destroy>(raw_options);
+  sirius_prepared_plan* prepared = nullptr;
+  CHECK(sirius_context_prepare_with(
+          context.get(), plan.get(), bindings.get(), options.get(), &prepared, nullptr) ==
+        SIRIUS_SOURCE_MISMATCH);
+  CHECK(prepared == nullptr);
+}
+
+TEST_CASE("public SINGLE aggregates handle empty groups and reject an overflowing Int64 sum",
+          "[public_context][isolated_context][start][prepared_nodes]")
+{
+  sirius::test::scoped_temp_directory temporary;
+  auto path = std::filesystem::path(temporary.directory) / "empty.parquet";
+  duckdb::DuckDB db(nullptr);
+  db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+  db.LoadStaticExtension<duckdb::ParquetExtension>();
+  duckdb::Connection connection(db);
+  sirius::test::query(
+    connection,
+    "COPY (SELECT CASE WHEN i=3 THEN 'y' ELSE 'x' END a, "
+    "(CASE i WHEN 0 THEN 16777216 WHEN 1 THEN 1 WHEN 2 THEN -16777216 ELSE NULL END)::FLOAT b, "
+    "DATE '2020-01-01' c, 9223372036854775807::BIGINT d FROM range(4) t(i)) TO '" +
+      path.native() + "' (FORMAT PARQUET)");
+  auto context = make_c_context();
+  auto scan    = public_nodes_scan(path);
+  auto no = make_public_handle<sirius_expression>(sirius_expression_literal_boolean, uint32_t{0});
+  auto empty = make_public_handle<sirius_plan_node>(sirius_plan_filter, scan.get(), no.get());
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_COUNT_STAR, 0, "rows", 4},
+                                     {SIRIUS_AGGREGATE_COUNT, 1, "count", 5},
+                                     {SIRIUS_AGGREGATE_AVG, 1, "mean", 4},
+                                     {SIRIUS_AGGREGATE_SUM, 3, "sum", 3},
+                                     {SIRIUS_AGGREGATE_MIN, 2, "day", 3}};
+  auto global =
+    make_public_handle<sirius_plan_node>(sirius_plan_aggregate,
+                                         empty.get(),
+                                         sirius_aggregate_phase{SIRIUS_AGGREGATE_SINGLE},
+                                         static_cast<const std::size_t*>(nullptr),
+                                         std::size_t{0},
+                                         measures,
+                                         std::size(measures));
+  const std::size_t keys[] = {0};
+  auto grouped =
+    make_public_handle<sirius_plan_node>(sirius_plan_aggregate,
+                                         empty.get(),
+                                         sirius_aggregate_phase{SIRIUS_AGGREGATE_SINGLE},
+                                         keys,
+                                         std::size(keys),
+                                         measures,
+                                         std::size(measures));
+  const sirius_measure sum[] = {{SIRIUS_AGGREGATE_SUM, 3, "sum", 3}};
+  auto overflowing =
+    make_public_handle<sirius_plan_node>(sirius_plan_aggregate,
+                                         scan.get(),
+                                         sirius_aggregate_phase{SIRIUS_AGGREGATE_SINGLE},
+                                         static_cast<const std::size_t*>(nullptr),
+                                         std::size_t{0},
+                                         sum,
+                                         std::size(sum));
+  const sirius_measure precision[] = {{SIRIUS_AGGREGATE_SUM, 1, "sum", 3},
+                                      {SIRIUS_AGGREGATE_AVG, 1, "mean", 4},
+                                      {SIRIUS_AGGREGATE_COUNT, 1, "count", 5}};
+  auto precise =
+    make_public_handle<sirius_plan_node>(sirius_plan_aggregate,
+                                         scan.get(),
+                                         sirius_aggregate_phase{SIRIUS_AGGREGATE_SINGLE},
+                                         keys,
+                                         std::size(keys),
+                                         precision,
+                                         std::size(precision));
+  const sirius_sort_key order[] = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
+  auto precise_sorted =
+    make_public_handle<sirius_plan_node>(sirius_plan_sort, precise.get(), order, std::size(order));
+  const auto precise_expected = cpu_rows(connection,
+                                         "SELECT a, SUM(b), AVG(b), COUNT(b) FROM read_parquet('" +
+                                           path.native() + "') GROUP BY a ORDER BY a");
+  const public_rows expected{{"0", "0", "NULL", "NULL", "NULL"}};
+  for (auto strategy : {sirius::expression_evaluator_strategy::AST_JIT,
+                        sirius::expression_evaluator_strategy::AST_INTERPRET,
+                        sirius::expression_evaluator_strategy::NVRTC_JIT,
+                        sirius::expression_evaluator_strategy::MATERIALIZE}) {
+    context->engine->get_config().get_operator_params().expression_strategy = strategy;
+    CHECK(execute_public_node(*context, *precise_sorted) == precise_expected);
+    CHECK(execute_public_node(*context, *global) == expected);
+    CHECK(execute_public_node(*context, *grouped).empty());
+    execute_public_node(*context, *overflowing, true);
+  }
+}
+
+TEST_CASE("host Arrow output rebases sliced String offsets and exports Date32 days",
+          "[public_context][start][prepared_nodes]")
+{
+  auto stream = cudf::get_default_stream();
+  const std::array<int32_t, 6> offsets{0, 6, 6, 6, 10, 16};
+  auto device_offsets = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, 6, cudf::mask_state::UNALLOCATED, stream);
+  REQUIRE(cudaMemcpyAsync(device_offsets->mutable_view().data<int32_t>(),
+                          offsets.data(),
+                          sizeof(offsets),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  auto mask                     = cudf::create_null_mask(5, cudf::mask_state::ALL_VALID, stream);
+  const cudf::bitmask_type bits = 0b11011;
+  REQUIRE(cudaMemcpyAsync(mask.data(), &bits, sizeof(bits), cudaMemcpyHostToDevice, stream.get()) ==
+          cudaSuccess);
+  auto strings      = cudf::make_strings_column(5,
+                                           std::move(device_offsets),
+                                           rmm::device_buffer("prefixtailsuffix", 16, stream),
+                                           1,
+                                           std::move(mask));
+  auto slice        = cudf::slice(strings->view(), {1, 4}, stream).front();
+  auto batch        = sirius::output::export_host_arrow(cudf::table_view{{slice}}, stream, {});
+  const auto& field = *batch->children[0];
+  REQUIRE(field.n_buffers == 3);
+  CHECK(field.offset == 0);
+  CHECK(field.null_count == 1);
+  auto* out = static_cast<const int32_t*>(field.buffers[1]);
+  CHECK(std::vector<int32_t>(out, out + 4) == std::vector<int32_t>{0, 0, 0, 4});
+  CHECK(std::string(static_cast<const char*>(field.buffers[2]), 4) == "tail");
+  CHECK((static_cast<const uint8_t*>(field.buffers[0])[0] & 7) == 5);
+  CHECK_THROWS_AS(
+    sirius::output::export_host_arrow(
+      cudf::table_view{{slice}}, stream, [](std::size_t) -> void* { return nullptr; }),
+    std::bad_alloc);
+  auto empty = cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING});
+  auto empty_batch =
+    sirius::output::export_host_arrow(cudf::table_view{{empty->view()}}, stream, {});
+  CHECK(empty_batch->children[0]->length == 0);
+  CHECK(static_cast<const int32_t*>(empty_batch->children[0]->buffers[1])[0] == 0);
+  const std::array<int32_t, 4> days{-10, 0, 123, 456};
+  auto dates = cudf::make_timestamp_column(
+    cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, 4, cudf::mask_state::UNALLOCATED, stream);
+  REQUIRE(cudaMemcpyAsync(dates->mutable_view().data<cudf::timestamp_D>(),
+                          days.data(),
+                          sizeof(days),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  auto date_slice = cudf::slice(dates->view(), {1, 3}, stream).front();
+  auto date_batch = sirius::output::export_host_arrow(cudf::table_view{{date_slice}}, stream, {});
+  auto* exported  = static_cast<const int32_t*>(date_batch->children[0]->buffers[1]);
+  CHECK(exported[0] == 0);
+  CHECK(exported[1] == 123);
+}
