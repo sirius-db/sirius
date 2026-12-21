@@ -22,14 +22,6 @@
 #include <list>
 
 namespace sirius::exchange::detail {
-// A drain borrows the preallocated registration by transferring its list node.
-// Its final owner always submits it to the disposal lane outside the inbox lock.
-struct receiver_entry {
-  attempt_directory::attempt_guard pin;
-  std::shared_ptr<local_inbound> consumer;
-};
-using receiver_list = std::list<receiver_entry>;
-
 using deadline_key = std::pair<host_callbacks::time_point, std::uintptr_t>;
 struct deadline_target {
   std::weak_ptr<attempt_state> generation;
