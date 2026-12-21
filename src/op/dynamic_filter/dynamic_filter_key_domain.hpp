@@ -47,9 +47,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -163,7 +162,7 @@ struct membership_key_domain {
  */
 [[nodiscard]] bool membership_build_fits_rep(cudf::column_view const& keys,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr);
+                                             ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief True when a probe column of type @p probe can be adapted to @p domain
@@ -218,7 +217,7 @@ struct dynamic_filter_key_range {
  * value
  */
 [[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
-  cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+  cudf::column_view const& keys, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief The same range from bounds that are already reduced
@@ -260,6 +259,6 @@ struct membership_build_keys {
 [[nodiscard]] membership_build_keys prepare_membership_build(std::string_view filter_name,
                                                              cudf::column_view const& keys,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr);
+                                                             ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

@@ -34,8 +34,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 // standard library
@@ -246,7 +245,7 @@ struct bound_virtual_column {
 [[nodiscard]] owning_table_view select_scan_columns(owning_table_view&& table,
                                                     std::span<std::size_t const> positions,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
 /// Reshape the materialized M-order batch to the plan's output layout.
 ///
@@ -274,7 +273,7 @@ struct bound_virtual_column {
   owning_table_view&& table,
   std::vector<std::string> const& partition_values,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /// Materialized-batch (M-space) positions of the output DATA columns, in @c output_layout order.
 /// Empty when @c output_layout has no DATA entries (SELECT count(*) or a partition-only output), in

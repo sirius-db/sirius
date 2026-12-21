@@ -21,6 +21,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -243,7 +244,7 @@ void run_column_workers(size_t n_items, stream_pool& pool, Body&& body)
 compressed_table compress_columns_parallel(cudf::table_view table,
                                            std::vector<std::string> const& plans,
                                            stream_pool& pool,
-                                           rmm::device_async_resource_ref mr,
+                                           ::cuda::mr::device_resource_ref mr,
                                            std::vector<std::string> const& column_names)
 {
   compressed_table out;
@@ -277,7 +278,7 @@ std::unique_ptr<cudf::table> decode_table_columns(
   std::span<std::size_t const> selected,
   std::span<decode_predicate const> predicates,
   std::span<const ::cuda::stream_ref> streams,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::span<const std::optional<cudf::data_type>> output_types = {})
 {
   for (auto index : selected) {
@@ -356,7 +357,7 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
   sirius::codegen::scan_filter_request const& request,
   sirius::codegen::scan_filter_result& result,
   std::span<const ::cuda::stream_ref> streams,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   namespace sc = sirius::codegen;
 
@@ -950,7 +951,7 @@ std::int64_t compressed_table::num_rows() const
 }
 
 std::unique_ptr<cudf::table> compressed_table::decompress(::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr) const
+                                                          ::cuda::mr::device_resource_ref mr) const
 {
   return simpatico::decompress(*this, stream, mr);
 }
@@ -984,7 +985,7 @@ std::vector<std::string> split_and_validate_plans(std::string_view plan_dsl,
 compressed_table compress_with_plan(cudf::table_view table,
                                     std::string_view plan_dsl,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr,
+                                    ::cuda::mr::device_resource_ref mr,
                                     std::vector<std::string> column_names)
 {
   nvtx_scoped_range nvtx_range{"simpatico::compress_table[serial]"};
@@ -1010,7 +1011,7 @@ compressed_table compress_with_plan(cudf::table_view table,
 compressed_table compress_with_plan(cudf::table_view table,
                                     std::string_view plan_dsl,
                                     int column_threads,
-                                    rmm::device_async_resource_ref mr,
+                                    ::cuda::mr::device_resource_ref mr,
                                     std::vector<std::string> column_names)
 {
   nvtx_scoped_range nvtx_range{"simpatico::compress_table[threads]"};
@@ -1022,7 +1023,7 @@ compressed_table compress_with_plan(cudf::table_view table,
 compressed_table compress_with_plan(cudf::table_view table,
                                     std::string_view plan_dsl,
                                     simpatico::stream_pool& pool,
-                                    rmm::device_async_resource_ref mr,
+                                    ::cuda::mr::device_resource_ref mr,
                                     std::vector<std::string> column_names)
 {
   nvtx_scoped_range nvtx_range{"simpatico::compress_table[pool]"};
@@ -1032,7 +1033,7 @@ compressed_table compress_with_plan(cudf::table_view table,
 
 compressed_column store_column(std::unique_ptr<cudf::column>& column,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               ::cuda::mr::device_resource_ref mr)
 {
   if (!column) throw plan_error("store: no column");
   compressed_column out;
@@ -1048,7 +1049,7 @@ compressed_column store_column(std::unique_ptr<cudf::column>& column,
 
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[serial]"};
   return decode_table_columns(table, all_columns(table), {}, {&stream, 1}, mr);
@@ -1056,7 +1057,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
 
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         int column_threads,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[threads]"};
   leased_pool lp(column_threads);
@@ -1065,7 +1066,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
 
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         simpatico::stream_pool& pool,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[pool]"};
   return decode_table_columns(table, all_columns(table), {}, pool.refs(), mr);
@@ -1074,7 +1075,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         std::span<const std::size_t> selected_columns,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[selected,serial]"};
   return decode_table_columns(table, selected_columns, {}, {&stream, 1}, mr);
@@ -1103,7 +1104,7 @@ PlanTree const* column_plan(const compressed_table& table,
 std::unique_ptr<cudf::column> decode_complete_column(PlanTree const& plan,
                                                      cudf::data_type stored_type,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr,
+                                                     ::cuda::mr::device_resource_ref mr,
                                                      decode_selection const* selection,
                                                      std::string* error_out)
 {
@@ -1148,7 +1149,7 @@ std::unique_ptr<cudf::column> decompress_column_rows(const compressed_table& tab
                                                      std::size_t column_index,
                                                      sirius::codegen::chunk_row_set const& rows,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr,
+                                                     ::cuda::mr::device_resource_ref mr,
                                                      std::string* error_out,
                                                      validity_sidecar const** stripped_validity)
 {
@@ -1185,7 +1186,7 @@ std::unique_ptr<cudf::column> decompress_column_compacted(
   std::size_t column_index,
   sirius::codegen::selection_mask const& mask,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out,
   validity_sidecar const** stripped_validity)
 {
@@ -1218,7 +1219,7 @@ std::unique_ptr<cudf::column> decompress_column_compacted(
 std::unique_ptr<cudf::column> decompress_column_full(const compressed_table& table,
                                                      std::size_t column_index,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr,
+                                                     ::cuda::mr::device_resource_ref mr,
                                                      std::string* error_out)
 {
   auto const* tree = column_plan(table, column_index, error_out, "decompress_column_full");
@@ -1230,7 +1231,7 @@ std::unique_ptr<cudf::column> decompress_column_full(const compressed_table& tab
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         std::span<const std::size_t> selected_columns,
                                         int column_threads,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[selected,threads]"};
   leased_pool lp(column_threads);
@@ -1240,7 +1241,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         std::span<const std::size_t> selected_columns,
                                         simpatico::stream_pool& pool,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   return decompress(table, selected_columns, pool.refs(), mr);
 }
@@ -1249,7 +1250,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         std::span<const std::size_t> selected_columns,
                                         std::span<const decode_predicate> predicates,
                                         simpatico::stream_pool& pool,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   return decompress(table, selected_columns, predicates, pool.refs(), mr);
 }
@@ -1257,7 +1258,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         std::span<const std::size_t> selected_columns,
                                         std::span<const ::cuda::stream_ref> streams,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[selected,streams]"};
   return decode_table_columns(table, selected_columns, {}, streams, mr);
@@ -1267,7 +1268,7 @@ std::unique_ptr<cudf::table> decompress(const compressed_table& table,
                                         std::span<const std::size_t> selected_columns,
                                         std::span<const decode_predicate> predicates,
                                         std::span<const ::cuda::stream_ref> streams,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[selected,predicated,streams]"};
   if (predicates.size() != selected_columns.size()) {
@@ -1282,7 +1283,7 @@ std::unique_ptr<cudf::table> decompress(
   std::span<const decode_predicate> predicates,
   std::span<const std::optional<cudf::data_type>> output_types,
   std::span<const ::cuda::stream_ref> streams,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[selected,typed,streams]"};
   if ((!predicates.empty() && predicates.size() != selected_columns.size()) ||
@@ -1300,7 +1301,7 @@ std::unique_ptr<cudf::table> decompress_scan_filter(
   sirius::codegen::scan_filter_result& result,
   std::span<const ::cuda::stream_ref> streams,
   ::cuda::stream_ref /*stream*/,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[scan_filter,streams]"};
   result = sirius::codegen::scan_filter_result{};
@@ -1358,7 +1359,7 @@ std::unique_ptr<cudf::table> decompress_scan_filter(
   sirius::codegen::scan_filter_result& result,
   simpatico::stream_pool& pool,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* /*error_out*/)
 {
   return decompress_scan_filter(table, selected_columns, request, result, pool.refs(), stream, mr);

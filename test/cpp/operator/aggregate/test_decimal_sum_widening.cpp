@@ -18,7 +18,7 @@
  * @file test_decimal_sum_widening.cpp
  * @brief Direct tests of sums_needing_widening, the exact overflow proof that decides
  * whether a DECIMAL32/DECIMAL64 SUM input or an INT64 wide integer SUM input must be widened, and
- * of the merge-side checks for wide integer SUMs.
+ * of the merge-side checks for wide integer and decimal SUMs.
  *
  * The proof widens a column when rows * max|value| exceeds the storage width's maximum
  * (2^31 - 1 or 2^63 - 1). The extremes below sit exactly on that boundary, including the most
@@ -32,6 +32,8 @@
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/aggregate/gpu_aggregate_impl.hpp"
 #include "op/aggregate/wide_integer_sum.hpp"
+#include "op/sirius_physical_grouped_aggregate_merge.hpp"
+#include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "sirius/exception.hpp"
 
@@ -380,6 +382,25 @@ TEST_CASE("decimal sum narrowing - a batch whose SUM could pass 128 bits falls b
                   sirius::not_implemented_exception);
 }
 
+TEST_CASE("decimal128 partial sums - a partition task can combine several local batches",
+          "[aggregate][decimal_sum_overflow]")
+{
+  constexpr auto value = __int128{1} << 125;
+  auto const combined  = d128({value, value, value, value});
+  auto const single    = d128({value});
+  auto const check = [](std::vector<cudf::column_view> const& partials, std::size_t max_inputs) {
+    sirius::op::require_decimal128_partial_sums_in_range(
+      partials, cudf::get_default_stream(), cudf::get_current_device_resource_ref(), max_inputs);
+  };
+  // With two inputs a key can occur twice in the combined batch, and just once in the
+  // singleton. Four contributions of 2^125 would overflow a single key.
+  CHECK_NOTHROW(check({combined->view(), single->view()}, 2));
+  CHECK_THROWS_AS(check({combined->view(), combined->view()}, 2),
+                  sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({combined->view()}, 4), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({combined->view()}, 0), sirius::not_implemented_exception);
+}
+
 TEST_CASE("decimal128 partial sums - the merge falls back unless the total stays below 2^127",
           "[aggregate][decimal_sum_overflow]")
 {
@@ -401,7 +422,85 @@ TEST_CASE("decimal128 partial sums - the merge falls back unless the total stays
   // INT64 partials and empty or all-null columns cannot contribute.
   auto const int64_partials = i64({std::numeric_limits<int64_t>::max()});
   auto const empty          = cudf::make_empty_column(wide_integer_sum_type());
-  CHECK_NOTHROW(check({half->view(), int64_partials->view(), empty->view()}));
+  auto all_null             = d128({std::numeric_limits<__int128>::min()});
+  set_all_null(*all_null);
+  CHECK_NOTHROW(check({half->view(), int64_partials->view(), empty->view(), all_null->view()}));
+  CHECK_NOTHROW(check({empty->view(), all_null->view()}));
+
+  // The one-row slice contributes 2^126. The minimum in the longer batch determines whether
+  // the combined bound reaches 2^127. Null rows and unrelated columns must leave it unchanged.
+  auto const values      = d128({0, -(__int128{1} << 126)});
+  auto const sliced      = cudf::slice(values->view(), {1, 2})[0];
+  constexpr auto quarter = __int128{1} << 125;
+  auto const fits        = d128({-quarter + 1, 7});
+  // The range alone reaches 2^127 for both. Only the second actually reaches it.
+  auto const uneven  = d128({-quarter, 7});
+  auto const exceeds = d128({-quarter, -quarter});
+  CHECK_NOTHROW(check({sliced, all_null->view(), fits->view()}));
+  CHECK_NOTHROW(check({sliced, all_null->view(), uneven->view()}));
+  CHECK_THROWS_AS(check({sliced, all_null->view(), exceeds->view()}),
+                  sirius::not_implemented_exception);
+}
+
+TEST_CASE("decimal128 partial sums - partials that met in one column are measured",
+          "[aggregate][decimal_sum_overflow]")
+{
+  constexpr auto max128 = std::numeric_limits<__int128>::max();
+  auto const check      = [](std::vector<cudf::column_view> const& partials,
+                        std::size_t max_rows_per_key = 0) {
+    sirius::op::require_decimal128_partial_sums_in_range(partials,
+                                                         cudf::get_default_stream(),
+                                                         cudf::get_current_device_resource_ref(),
+                                                         max_rows_per_key);
+  };
+  constexpr auto big   = __int128{1} << 126;
+  constexpr auto small = __int128{1} << 64;
+  // Two local aggregate batches can each have both keys. Their combined column
+  // reaches 2^127 across keys, but a single key has at most two partials.
+  constexpr auto quarter = __int128{1} << 125;
+  auto const grouped     = d128({quarter, quarter, quarter, quarter});
+  CHECK_NOTHROW(check({grouped->view()}, 2));
+  CHECK_THROWS_AS(check({grouped->view()}, 4), sirius::not_implemented_exception);
+
+  auto const one_big   = d128({big});
+  auto const one_small = d128({small});
+  // One partial per batch: 2^126 + 2^64 stays below 2^127.
+  CHECK_NOTHROW(check({one_big->view(), one_small->view()}));
+  // The same partials in one column, as a PARTITION that hashed both batches in one task leaves
+  // them: rows x max |v| is 2^127, the sum of the magnitudes is not.
+  auto const both = d128({big, small});
+  CHECK_NOTHROW(check({both->view()}));
+  auto const mixed_signs = d128({-big, small, -small, 0});
+  CHECK_NOTHROW(check({mixed_signs->view(), one_small->view()}));
+  // A total that could pass 2^127 still falls back, whatever the signs.
+  auto const two_big  = d128({big, big});
+  auto const opposite = d128({big, -big});
+  CHECK_THROWS_AS(check({two_big->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({opposite->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({both->view(), both->view()}), sirius::not_implemented_exception);
+  auto const near_max = d128({max128 - small, small, 1});
+  CHECK_THROWS_AS(check({near_max->view()}), sirius::not_implemented_exception);
+  auto const lowest = d128({std::numeric_limits<__int128>::min(), 1});
+  CHECK_THROWS_AS(check({lowest->view()}), sirius::not_implemented_exception);
+  // The sum of the magnitudes is exact: a total of 2^127 - 1 passes, in one column or over
+  // several, and one more falls back.
+  auto const at_max = d128({big, big - 1});
+  CHECK_NOTHROW(check({at_max->view()}));
+  auto const at_max_signed = d128({-big, big - 1});
+  CHECK_NOTHROW(check({at_max_signed->view()}));
+  auto const rest = d128({big - small - 1});
+  CHECK_NOTHROW(check({both->view(), rest->view()}));
+  constexpr auto unit      = __int128{10'000'000'000};
+  auto const at_max_units  = d128({max128 - unit, unit});
+  auto const one_past_max  = d128({max128 - unit, unit, 1});
+  auto const one_past_rest = d128({big - small});
+  CHECK_NOTHROW(check({at_max_units->view()}));
+  CHECK_THROWS_AS(check({one_past_max->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({both->view(), one_past_rest->view()}), sirius::not_implemented_exception);
+  // NULL partials count for nothing.
+  auto with_null = d128({big, big, small});
+  set_validity(*with_null, 0b101);
+  CHECK_NOTHROW(check({with_null->view()}));
 }
 
 TEST_CASE("decimal sum narrowing - nulls, empty input and no candidates",
@@ -454,6 +553,73 @@ TEST_CASE("decimal sum narrowing - plan-time bounds are decided on the host, the
   // Columns are independent.
   CHECK(to_narrow({big->view(), small->view()}, {{0, std::nullopt}, {1, std::nullopt}}) ==
         ids({1}));
+}
+
+TEST_CASE("DECIMAL128 SUM and AVG check for overflow when merging partial batches",
+          "[aggregate][decimal_sum_overflow]")
+{
+  using namespace sirius::op;
+  using sirius::logical_type;
+  using sirius::ast::node;
+  using sirius::ast::reference;
+  auto const grouped = GENERATE(false, true);
+  auto const average = GENERATE(false, true);
+  auto const scale   = GENERATE(0, 2);
+  CAPTURE(grouped, average, scale);
+
+  auto const decimal = logical_type::make_decimal(38, scale);
+  auto const result  = average ? logical_type::make(sirius::type_id::DOUBLE) : decimal;
+  auto const id      = average ? sirius::aggregate_id::avg : sirius::aggregate_id::sum;
+  std::vector<std::unique_ptr<node>> args;
+  args.push_back(std::make_unique<node>(reference{grouped ? 1u : 0u, decimal}));
+  duckdb::vector<std::unique_ptr<node>> aggregates;
+  aggregates.push_back(
+    std::make_unique<node>(sirius::ast::aggregate{id, std::move(args), result, false, {}}));
+
+  std::unique_ptr<sirius_physical_operator> merge;
+  if (grouped) {
+    auto const key = logical_type::make(sirius::type_id::INTEGER);
+    duckdb::vector<std::unique_ptr<node>> groups;
+    groups.push_back(std::make_unique<node>(reference{0, key}));
+    merge = std::make_unique<sirius_physical_grouped_aggregate_merge>(
+      duckdb::vector<logical_type>{key, result}, std::move(aggregates), std::move(groups), 1);
+  } else {
+    merge = std::make_unique<sirius_physical_ungrouped_aggregate_merge>(
+      duckdb::vector<logical_type>{result}, std::move(aggregates), 1);
+  }
+
+  auto const stream  = cudf::get_default_stream();
+  auto* space        = sirius::test::operator_utils::get_default_gpu_space();
+  auto const type    = cudf::data_type{cudf::type_id::DECIMAL128, -scale};
+  auto const partial = [&](__int128_t sum) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    if (grouped) { columns.push_back(i32({1})); }
+    columns.push_back(make_column<__int128_t>(type, {sum}));
+    if (average) { columns.push_back(i64({1})); }
+    return sirius::make_data_batch(cudf::table(std::move(columns)), *space, stream, {});
+  };
+
+  // Each one-row batch fits DECIMAL(38, scale), but adding the two unscaled sums exceeds 2^127.
+  constexpr __int128_t large =
+    __int128_t{9} * 10'000'000'000'000'000'000ULL * 1'000'000'000'000'000'000LL;
+  pipelineable_operator_data overflow({partial(large), partial(large)});
+  CHECK_THROWS_AS(merge->execute(overflow, stream), sirius::not_implemented_exception);
+
+  pipelineable_operator_data safe({partial(100), partial(150)});
+  auto output         = merge->execute(safe, stream);
+  auto const& batches = dynamic_cast<pipelineable_operator_data&>(*output).get_data_batches();
+  REQUIRE(batches.size() == 1);
+  auto const column = sirius::get_cudf_table_view(*batches[0]).column(grouped ? 1 : 0);
+  REQUIRE(column.size() == 1);
+  REQUIRE(column.null_count() == 0);
+  if (average) {
+    REQUIRE(column.type().id() == cudf::type_id::FLOAT64);
+    CHECK(sirius::test::operator_utils::copy_column_to_host<double>(column, stream)[0] ==
+          (scale == 0 ? 125.0 : 1.25));
+  } else {
+    REQUIRE(column.type() == type);
+    CHECK(to_host_128(column)[0] == 250);
+  }
 }
 
 TEST_CASE("wide integer sum - which aggregates DuckDB accumulates in HUGEINT",

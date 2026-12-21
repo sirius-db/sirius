@@ -18,11 +18,13 @@ struct sirius_bindings {};
 
 struct sirius_prepare_options {
   sirius_source_check source_check;
+  sirius_output_delivery delivery;
 };
 
 namespace sirius::c_api {
 using planner::prepared_filter;
 using planner::prepared_node;
+using planner::prepared_output;
 
 namespace {
 
@@ -72,6 +74,18 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
                                     planner::lower_prepared_expression(*filter->predicate)}});
   }
   throw prepare_failure(SIRIUS_UNSUPPORTED, "Preparation does not support this plan node");
+}
+
+prepared_output bind_root(const sirius_plan_node& root, sirius_output_delivery delivery)
+{
+  const auto* collector = std::get_if<plan::output>(&root.value);
+  if (!collector) {
+    throw prepare_failure(SIRIUS_UNSUPPORTED, "Plan root must be an output terminal");
+  }
+  for (const auto& field : root.schema->fields) {
+    arrow_format(field.type);
+  }
+  return {delivery, root, bind_node(*collector->input)};
 }
 
 }  // namespace
@@ -133,9 +147,6 @@ void verify_sources(const prepared_node& node,
     verify_parquet_files(*scan, manager, source_check);
   } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
     verify_sources(*filter->input, manager, source_check);
-  } else {
-    throw prepare_failure(SIRIUS_UNSUPPORTED,
-                          "Source verification does not support this plan node");
   }
 }
 
@@ -158,13 +169,22 @@ sirius_status sirius_prepare_options_create(sirius_source_check source_check,
                                             sirius_prepare_options** out,
                                             sirius_error** error) noexcept
 {
+  return sirius_prepare_options_create_with_output_delivery(
+    source_check, SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW, out, error);
+}
+
+sirius_status sirius_prepare_options_create_with_output_delivery(sirius_source_check source_check,
+                                                                 sirius_output_delivery delivery,
+                                                                 sirius_prepare_options** out,
+                                                                 sirius_error** error) noexcept
+{
   if (out) *out = nullptr;
   return sirius::c_api::invoke(error, [&] {
-    if (!out || source_check > SIRIUS_SOURCE_CHECK_AT_PREPARE) {
+    if (!out || delivery > SIRIUS_OUTPUT_DISCARD || source_check > SIRIUS_SOURCE_CHECK_AT_PREPARE) {
       return sirius::c_api::fail(
-        SIRIUS_INVALID_ARGUMENT, "Invalid source check or NULL options output", error);
+        SIRIUS_INVALID_ARGUMENT, "Invalid source check, output delivery or options output", error);
     }
-    *out = new sirius_prepare_options{source_check};
+    *out = new sirius_prepare_options{source_check, delivery};
     return sirius_status{SIRIUS_SUCCESS};
   });
 }
@@ -177,7 +197,8 @@ sirius_status sirius_context_prepare(const sirius_context* context,
                                      sirius_prepared_plan** out,
                                      sirius_error** error) noexcept
 {
-  constexpr sirius_prepare_options options{SIRIUS_SOURCE_CHECK_AT_OPEN};
+  constexpr sirius_prepare_options options{SIRIUS_SOURCE_CHECK_AT_OPEN,
+                                           SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW};
   return sirius_context_prepare_with(context, plan, bindings, &options, out, error);
 }
 
@@ -200,9 +221,9 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
       if (engine->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE) {
         engine->throw_runtime_unavailable();
       }
-      auto root = bind_node(*plan->root);
+      auto root = bind_root(*plan->root, options->delivery);
       if (options->source_check != SIRIUS_SOURCE_CHECK_AT_OPEN) {
-        verify_sources(*root, engine->get_scan_manager(), options->source_check);
+        verify_sources(*root.input, engine->get_scan_manager(), options->source_check);
       }
       *out = new sirius_prepared_plan{engine, sirius::c_api::plan::acquire(plan), std::move(root)};
       return sirius_status{SIRIUS_SUCCESS};

@@ -22,9 +22,7 @@
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
@@ -527,7 +525,7 @@ classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expres
 
 // One window expression, validated, with the function it computes and its kind.
 struct classified_expression {
-  duckdb::idx_t index;
+  std::size_t index;
   duckdb::BoundWindowExpression const* expression;
   std::variant<aggregate_id, op::ranking_function, framed_function> function;
   window_kind kind;
@@ -545,7 +543,7 @@ std::vector<classified_expression> classify_window_expressions(duckdb::LogicalWi
 {
   std::vector<classified_expression> result;
   result.reserve(window.expressions.size());
-  for (duckdb::idx_t i = 0; i < window.expressions.size(); ++i) {
+  for (std::size_t i = 0; i < window.expressions.size(); ++i) {
     auto const& bound = *window.expressions[i];
     if (bound.GetExpressionClass() != duckdb::ExpressionClass::BOUND_WINDOW) {
       decline("expected a bound window expression");
@@ -607,7 +605,7 @@ op::whole_partition_plan plan_aggregate_evaluation(window_plan const& plan)
 {
   std::vector<cudf::data_type> types(plan.prepared_types.size(),
                                      cudf::data_type{cudf::type_id::EMPTY});
-  auto const read = [&](duckdb::idx_t slot) {
+  auto const read = [&](std::size_t slot) {
     auto const type = sirius::get_cudf_type(sirius::from_duckdb(plan.prepared_types[slot]));
     if (!type) { decline("key or argument type"); }
     types[slot] = *type;
@@ -635,7 +633,7 @@ op::framed_window_plan plan_framed_evaluation(window_plan const& plan)
 {
   std::vector<cudf::data_type> types(plan.prepared_types.size(),
                                      cudf::data_type{cudf::type_id::EMPTY});
-  auto const read = [&](duckdb::idx_t slot) {
+  auto const read = [&](std::size_t slot) {
     auto const type = sirius::get_cudf_type(sirius::from_duckdb(plan.prepared_types[slot]));
     if (!type) { decline("key or argument type"); }
     types[slot] = *type;
@@ -646,7 +644,7 @@ op::framed_window_plan plan_framed_evaluation(window_plan const& plan)
     keys.push_back(read(slot));
   }
   for (auto const slot : plan.order.columns) {
-    read(static_cast<duckdb::idx_t>(slot));
+    read(static_cast<std::size_t>(slot));
   }
   std::vector<op::framed_aggregate> aggregates;
   for (auto const& expression : plan.framed) {
@@ -680,7 +678,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
       input_types.size() < child_width) {
     decline("output width");
   }
-  for (duckdb::idx_t i = 0; i < child_width; ++i) {
+  for (std::size_t i = 0; i < child_width; ++i) {
     if (window.types[i] != input_types[i]) { decline("input column mapping"); }
   }
   for (auto const& entry : stage) {
@@ -693,7 +691,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
   // and DuckDB prunes every original input column. It is hidden from the SQL output.
   duckdb::BoundConstantExpression count_all_argument(duckdb::Value::INTEGER(1));
   std::vector<duckdb::Expression const*> hidden;
-  auto prepare = [&](duckdb::Expression const& expression) -> duckdb::idx_t {
+  auto prepare = [&](duckdb::Expression const& expression) -> std::size_t {
     if (expression.IsVolatile()) { decline("volatile key or argument"); }
     if (expression.GetExpressionType() == duckdb::ExpressionType::BOUND_REF) {
       auto const& ref = expression.Cast<duckdb::BoundReferenceExpression>();
@@ -727,7 +725,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
   plan.kind = stage.front().kind;
   if (plan.kind != window_kind::whole_partition) { plan_window_order(plan, first, prepare); }
 
-  for (duckdb::idx_t i = 0; i < stage.size(); ++i) {
+  for (std::size_t i = 0; i < stage.size(); ++i) {
     auto const& entry      = stage[i];
     auto const& expression = *entry.expression;
     auto const output_slot = plan.input_width + i;
@@ -803,7 +801,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> prepare_window_input(
     throw duckdb::InternalException("Window preparation schema does not match its child");
   }
   auto prepared = sirius::from_duckdb_vec(plan.prepared_types);
-  for (duckdb::idx_t i = 0; i < plan.input_width; ++i) {
+  for (std::size_t i = 0; i < plan.input_width; ++i) {
     if (child->types[i] != prepared[i]) {
       throw duckdb::InternalException("Window child type mismatch");
     }
@@ -833,7 +831,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_input(
 
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,
-  std::vector<duckdb::idx_t> const& partition_slots,
+  std::vector<std::size_t> const& partition_slots,
   std::size_t estimated_cardinality,
   uint64_t hash_partition_bytes)
 {
@@ -846,7 +844,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
   keys.reserve(partition_slots.size());
   for (auto slot : partition_slots) {
     if (slot >= prepared.size() ||
-        slot > static_cast<duckdb::idx_t>(std::numeric_limits<cudf::size_type>::max())) {
+        slot > static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
       throw duckdb::NotImplementedException("Window partition slot exceeds the native index range");
     }
     keys.push_back(static_cast<cudf::size_type>(slot));
@@ -881,7 +879,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
 
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,
-  std::vector<duckdb::idx_t> const& partition_slots,
+  std::vector<std::size_t> const& partition_slots,
   op::window_order const& order,
   std::size_t estimated_cardinality,
   sort_exchange_options options,
@@ -904,7 +902,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   }
   auto const types = child->types;
   // The sort operators only read the slot of a reference. Its type is the carrier's.
-  auto const reference = [&](duckdb::idx_t slot) {
+  auto const reference = [&](std::size_t slot) {
     if (slot >= types.size()) {
       throw std::invalid_argument("Window sort key is outside its prepared schema");
     }
@@ -925,9 +923,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
       throw std::invalid_argument("Window sort key is outside its prepared schema");
     }
     auto const sql_order = op::to_duckdb_order(order.directions[i], order.nulls[i]);
-    orders.emplace_back(sql_order.type,
-                        sql_order.null_order,
-                        reference(static_cast<duckdb::idx_t>(order.columns[i])));
+    orders.emplace_back(
+      sql_order.type, sql_order.null_order, reference(static_cast<std::size_t>(order.columns[i])));
   }
   duckdb::vector<std::size_t> identity(types.size());
   std::iota(identity.begin(), identity.end(), 0);
@@ -1050,21 +1047,21 @@ duckdb::unique_ptr<op::sirius_physical_operator> sirius_physical_plan_generator:
     result = build_window_stage(std::move(result), stage_plan, window.estimated_cardinality);
   }
   // The stages append their results in stage order. Restore the order of the window's expressions.
-  std::vector<duckdb::idx_t> source(window.expressions.size());
-  duckdb::idx_t next = 0;
+  std::vector<std::size_t> source(window.expressions.size());
+  std::size_t next = 0;
   for (auto const& stage : stages) {
     for (auto const& entry : stage) {
       source[entry.index] = child_width + next++;
     }
   }
   bool in_order = true;
-  for (duckdb::idx_t i = 0; i < source.size(); ++i) {
+  for (std::size_t i = 0; i < source.size(); ++i) {
     in_order &= source[i] == child_width + i;
   }
   if (in_order) { return result; }
   auto const output_types = sirius::from_duckdb_vec(window.types);
   duckdb::vector<std::unique_ptr<ast::node>> select;
-  for (duckdb::idx_t i = 0; i < output_types.size(); ++i) {
+  for (std::size_t i = 0; i < output_types.size(); ++i) {
     auto const slot = i < child_width ? i : source[i - child_width];
     select.push_back(
       std::make_unique<ast::node>(ast::reference{static_cast<uint32_t>(slot), output_types[i]}));

@@ -50,7 +50,7 @@ if [ $# -lt 1 ]; then
     echo "  DUCKDB             - path to DuckDB binary (default: sirius-duckdb/build/release/duckdb)"
     echo "  SIRIUS_EXTENSION_PATH - path to the Sirius extension (default: wrapper release build)"
     echo "  PARQUET_DIR        - path to parquet data directory (default: test_datasets/tpch_parquet_sf<SF>)"
-    echo "  QUERY_DIR          - path to TPC-H query SQL files (default: test/performance/tpch_queries/orig)"
+    echo "  QUERY_DIR          - path to TPC-H query SQL files (default: tpch_queries/orig, Q11 for <scale_factor>)"
     echo "  OUTPUT_DIR         - output directory for profiles (default: nsys_profiles/sf<SF>)"
     echo "  QUERY_TIMEOUT      - per-query timeout in seconds (default: 90)"
     echo "  ITERATIONS         - number of query iterations (default: 2 for cold+hot)"
@@ -65,7 +65,10 @@ else
 fi
 
 PARQUET_DIR="${PARQUET_DIR:-$PROJECT_DIR/test_datasets/tpch_parquet_sf${SF}}"
-QUERY_DIR="${QUERY_DIR:-$SCRIPT_DIR/tpch_queries/orig}"
+if [ -z "${QUERY_DIR:-}" ]; then
+    # q11.sql holds the SF1 fraction; queries.py writes the files with 0.0001 / SF.
+    QUERY_DIR="$(python3 "$SCRIPT_DIR/queries.py" render "$SF")" || exit 1
+fi
 OUTPUT_DIR="${OUTPUT_DIR:-$PROJECT_DIR/nsys_profiles/sf${SF}}"
 
 if [ ! -f "$DUCKDB" ]; then

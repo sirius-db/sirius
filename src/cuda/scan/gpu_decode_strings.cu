@@ -58,6 +58,7 @@
 
 #include <cub/device/device_scan.cuh>
 #include <cuda/cmath>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -102,7 +103,7 @@ std::unique_ptr<cudf::column> decode_strings_column(
   gpu_string_column_decode_input const& col,
   std::optional<prepared_dict_fsst> prepared_dict_fsst_runs,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   uint32_t const total_rows = col.total_rows;
   if (total_rows == 0) { return cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING}); }
@@ -404,7 +405,7 @@ std::unique_ptr<cudf::column> decode_strings_column(
 
 std::unique_ptr<cudf::column> gpu_decode_strings_column(gpu_string_column_decode_input const& col,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   return decode_strings_column(col, std::nullopt, stream, mr);
 }
@@ -413,7 +414,7 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
   gpu_string_column_decode_input const& col,
   std::size_t max_keys_bytes,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   uint32_t const total_rows = col.total_rows;
   if (total_rows == 0 ||

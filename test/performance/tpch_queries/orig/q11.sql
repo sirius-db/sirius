@@ -1,27 +1,27 @@
-select
-  ps.ps_partkey,
-  sum(ps.ps_supplycost * ps.ps_availqty) as value
-from
-  partsupp ps,
-  supplier s,
-  nation n
-where
-  ps.ps_suppkey = s.s_suppkey
-  and s.s_nationkey = n.n_nationkey
-  and n.n_name = 'GERMANY'
-group by
-  ps.ps_partkey having
-    sum(ps.ps_supplycost * ps.ps_availqty) > (
-      select
-        sum(ps.ps_supplycost * ps.ps_availqty) * 0.00001
-      from
-        partsupp ps,
-        supplier s,
-        nation n
-      where
-        ps.ps_suppkey = s.s_suppkey
-        and s.s_nationkey = n.n_nationkey
-        and n.n_name = 'GERMANY'
-    )
-order by
-  value desc;
+SELECT
+    ps_partkey,
+    sum(ps_supplycost * ps_availqty) AS value
+FROM
+    partsupp,
+    supplier,
+    nation
+WHERE
+    ps_suppkey = s_suppkey
+    AND s_nationkey = n_nationkey
+    AND n_name = 'GERMANY'
+GROUP BY
+    ps_partkey
+HAVING
+    sum(ps_supplycost * ps_availqty) > (
+        SELECT
+            sum(ps_supplycost * ps_availqty) * 0.0001000000
+        FROM
+            partsupp,
+            supplier,
+            nation
+        WHERE
+            ps_suppkey = s_suppkey
+            AND s_nationkey = n_nationkey
+            AND n_name = 'GERMANY')
+ORDER BY
+    value DESC;

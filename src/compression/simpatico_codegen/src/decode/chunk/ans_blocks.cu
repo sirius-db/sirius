@@ -23,6 +23,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <nvcomp/ans.h>
@@ -97,7 +98,7 @@ inline void check(nvcompStatus_t s, char const* what)
 void* ensure(std::optional<rmm::device_buffer>& buffer,
              std::size_t bytes,
              ::cuda::stream_ref stream,
-             rmm::device_async_resource_ref mr)
+             ::cuda::mr::device_resource_ref mr)
 {
   if (!buffer.has_value() || buffer->size() < bytes) {
     buffer.reset();

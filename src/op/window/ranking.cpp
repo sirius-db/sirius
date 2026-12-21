@@ -24,6 +24,8 @@
 #include <cudf/sorting.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
@@ -109,7 +111,7 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   window_order const& order,
   std::vector<ranking_function> const& functions,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   validate(input, partition_columns, order, functions);
   if (input.num_rows() == 0) {

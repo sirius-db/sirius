@@ -27,6 +27,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <limits>
@@ -113,7 +114,7 @@ bool is_keys_chars_path(std::string const& path)
 std::unique_ptr<cudf::column> copy_identity_leaf(cudf::column_view const& view,
                                                  std::string const& path,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   return is_keys_chars_path(path) ? copy_column_view_as_uint8(view, stream, mr)
                                   : copy_column_view(view, stream, mr);
@@ -179,7 +180,7 @@ struct CompressWalk {
     reprs_by_input;
   std::vector<bool>& visited;
   ::cuda::stream_ref stream{cudaStream_t{}};
-  rmm::device_async_resource_ref mr;
+  ::cuda::mr::device_resource_ref mr;
   std::string* error_out;
   bool failed = false;
 
@@ -660,7 +661,7 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
 std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
                                           std::string_view plan_dsl,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
+                                          ::cuda::mr::device_resource_ref mr,
                                           std::string* error_out)
 {
   nvtx_scoped_range nvtx_range{"simpatico::compress_column"};
@@ -753,7 +754,7 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
 
 std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& column,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr,
+                                             ::cuda::mr::device_resource_ref mr,
                                              std::string* error_out)
 {
   nvtx_scoped_range nvtx_range{"simpatico::store_owned_column"};
@@ -893,7 +894,7 @@ struct single_op_representation : compressed_representation {
 std::unique_ptr<compressed_representation> compress_single_op(std::string const& op_name,
                                                               cudf::column_view input,
                                                               ::cuda::stream_ref stream,
-                                                              rmm::device_async_resource_ref mr,
+                                                              ::cuda::mr::device_resource_ref mr,
                                                               std::string* error_out)
 {
   if (error_out) error_out->clear();

@@ -16,15 +16,20 @@
 
 #pragma once
 
-#include "duckdb/execution/physical_operator.hpp"
-#include "duckdb/planner/bound_result_modifier.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <mutex>
+#include <optional>
 
 namespace sirius {
 namespace op {
+
+struct limit_spec {
+  std::size_t limit;
+  std::optional<std::size_t> offset = std::nullopt;
+};
 
 class sirius_physical_unordered_streaming_limit : public sirius_physical_operator {
  public:
@@ -33,13 +38,11 @@ class sirius_physical_unordered_streaming_limit : public sirius_physical_operato
 
  public:
   sirius_physical_unordered_streaming_limit(duckdb::vector<sirius::logical_type> types,
-                                            duckdb::BoundLimitNode limit_val_p,
-                                            duckdb::BoundLimitNode offset_val_p,
+                                            limit_spec spec_p,
                                             std::size_t estimated_cardinality,
                                             bool parallel);
 
-  duckdb::BoundLimitNode limit_val;
-  duckdb::BoundLimitNode offset_val;
+  const limit_spec spec;
   bool parallel;
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
@@ -130,13 +133,11 @@ class sirius_physical_streaming_limit : public sirius_physical_operator {
 
  public:
   sirius_physical_streaming_limit(duckdb::vector<sirius::logical_type> types,
-                                  duckdb::BoundLimitNode limit_val_p,
-                                  duckdb::BoundLimitNode offset_val_p,
+                                  limit_spec spec_p,
                                   std::size_t estimated_cardinality,
                                   bool parallel);
 
-  duckdb::BoundLimitNode limit_val;
-  duckdb::BoundLimitNode offset_val;
+  const limit_spec spec;
   bool parallel;
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,

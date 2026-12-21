@@ -33,9 +33,8 @@
 
 #include <variant>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -248,7 +247,7 @@ class expression_evaluator {
    * operators).
    *
    * @param expressions The expressions to evaluate.
-   * @param resource_ref The rmm::device_async_resource_ref to pass to cuDF APIs for allocations.
+   * @param resource_ref The ::cuda::mr::device_resource_ref to pass to cuDF APIs for allocations.
    * @param stream The ::cuda::stream_ref in which to evaluate any cuDF operations.
    * @param policy Expression strategy and regex JIT policy, copied from the query snapshot.
    * Standalone callers use fixed defaults; SQL execution passes its policy explicitly.
@@ -263,18 +262,18 @@ class expression_evaluator {
    */
   expression_evaluator(
     duckdb::vector<std::unique_ptr<sirius::ast::node>> const& expressions,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
    * @brief Construct a expression_evaluator with the given expression (for FILTER operators).
    *
    * @param expression The expressions to evaluate.
-   * @param resource_ref The rmm::device_async_resource_ref to pass to cuDF APIs for allocations.
+   * @param resource_ref The ::cuda::mr::device_resource_ref to pass to cuDF APIs for allocations.
    * @param stream The ::cuda::stream_ref in which to evaluate any cuDF operations.
    * @param policy Expression strategy and regex JIT policy, copied from the query snapshot.
    * Standalone callers use fixed defaults; SQL execution passes its policy explicitly.
@@ -289,11 +288,11 @@ class expression_evaluator {
    */
   expression_evaluator(
     sirius::ast::node const& expression,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -308,11 +307,11 @@ class expression_evaluator {
    */
   expression_evaluator(
     sirius::ast::node const* expression,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -339,11 +338,11 @@ class expression_evaluator {
    */
   explicit expression_evaluator(
     filter_set_predicate filters,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -361,11 +360,11 @@ class expression_evaluator {
    */
   expression_evaluator(
     std::vector<sirius::ast::node const*> expressions,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -506,7 +505,7 @@ class expression_evaluator {
 
   std::vector<sirius::ast::node const*> _ast_expressions;  ///< The AST expressions to evaluate
   const expression_query_policy _policy;  ///< Immutable policy retained for every evaluation
-  rmm::device_async_resource_ref _mr;  ///< The allocator to pass to cudf APIs for any allocations
+  ::cuda::mr::device_resource_ref _mr;  ///< The allocator to pass to cudf APIs for any allocations
   ::cuda::stream_ref _stream{
     cudaStream_t{}};          ///< The stream in which to evaluate any cuDF operations
   std::size_t _min_ast_size;  ///< The minimum number of nodes in an AST tree before we switch from

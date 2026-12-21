@@ -31,6 +31,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <limits>
 
 namespace sirius::op {
@@ -38,7 +40,7 @@ std::unique_ptr<cudf::column> make_stddev_state(std::unique_ptr<cudf::column> co
                                                 std::unique_ptr<cudf::column> mean,
                                                 std::unique_ptr<cudf::column> m2,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                ::cuda::mr::device_resource_ref mr)
 {
   auto const rows = count->size();
   std::vector<std::unique_ptr<cudf::column>> children;
@@ -59,7 +61,7 @@ std::unique_ptr<cudf::column> make_stddev_state(std::unique_ptr<cudf::column> co
 
 std::unique_ptr<cudf::column> local_stddev_state(cudf::column_view input,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   auto const f64 = cudf::data_type{cudf::type_id::FLOAT64};
   // M2 has no reduce API. Population variance uses the same centered accumulation; multiply
@@ -86,7 +88,7 @@ std::unique_ptr<cudf::column> local_stddev_state(cudf::column_view input,
 
 std::unique_ptr<cudf::column> merge_stddev_states(cudf::column_view states,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   // cuDF exposes MERGE_M2 only through groupby. The input contains one row per partial,
   // so a constant key here groups the small state column, rather than the original rows.
@@ -102,7 +104,7 @@ std::unique_ptr<cudf::column> merge_stddev_states(cudf::column_view states,
 
 std::unique_ptr<cudf::column> finalize_stddev(cudf::column_view states,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   cudf::structs_column_view state(states);
   auto count = state.get_sliced_child(0, stream);

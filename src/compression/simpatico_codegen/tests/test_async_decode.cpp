@@ -215,7 +215,7 @@ class checked_resource {
     std::map<void*, allocation> live;
   };
 
-  explicit checked_resource(rmm::device_async_resource_ref upstream)
+  explicit checked_resource(::cuda::mr::device_resource_ref upstream)
     : observations(std::make_shared<state>()), upstream_(upstream)
   {
   }
@@ -311,7 +311,7 @@ class checked_resource {
   std::shared_ptr<state> observations;
 
  private:
-  rmm::device_async_resource_ref upstream_;
+  ::cuda::mr::device_resource_ref upstream_;
 };
 
 static_assert(cuda::mr::resource_with<checked_resource, cuda::mr::device_accessible>);
@@ -537,7 +537,7 @@ simpatico::PlanNode dictionary_plan_node(std::int64_t hint = -1)
 // A standalone representation decoded through the public single-request helper, completed.
 std::unique_ptr<cudf::column> decode_completed(simpatico::compressed_representation const& rep,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   return simpatico::decompress_standalone_representation(&rep, stream, mr, nullptr);
 }
@@ -545,7 +545,7 @@ std::unique_ptr<cudf::column> decode_completed(simpatico::compressed_representat
 // An int32 table of `columns` columns compressed with `plan` each, with `lanes` streams and a
 // checked resource to decode it.
 struct decode_fixture {
-  decode_fixture(rmm::device_async_resource_ref upstream,
+  decode_fixture(::cuda::mr::device_resource_ref upstream,
                  std::string const& plan,
                  int columns,
                  int rows,
@@ -609,7 +609,7 @@ void verify_projection(cudf::table_view expected,
   }
 }
 
-void test_table_contracts(rmm::device_async_resource_ref mr)
+void test_table_contracts(::cuda::mr::device_resource_ref mr)
 {
   std::array<char const*, 8> const plans{
     "input -> identity\n",
@@ -737,7 +737,7 @@ void test_table_contracts(rmm::device_async_resource_ref mr)
   verify_projection(mixed_input->view(), mixed_output->view(), mixed_indices);
 }
 
-void test_completed_public_return(rmm::device_async_resource_ref upstream)
+void test_completed_public_return(::cuda::mr::device_resource_ref upstream)
 {
   auto input      = make_int32_table(8, 65549, 53);
   auto compressed = simpatico::compress_with_plan(
@@ -804,7 +804,7 @@ void test_completed_public_return(rmm::device_async_resource_ref upstream)
 // The span overloads borrow their streams. Repeated streams are accepted and give the same result
 // as the stream_pool overloads; the call waits on each distinct stream at most once, and that wait
 // also covers work others queued there; the streams stay usable afterwards.
-void test_borrowed_streams(rmm::device_async_resource_ref upstream)
+void test_borrowed_streams(::cuda::mr::device_resource_ref upstream)
 {
   auto input      = make_int32_table(6, 65549, 59);
   auto compressed = simpatico::compress_with_plan(
@@ -847,7 +847,7 @@ void test_borrowed_streams(rmm::device_async_resource_ref upstream)
     cuda_check(cudaStreamSynchronize(handle));
 }
 
-void test_identity_owned_children(rmm::device_async_resource_ref upstream)
+void test_identity_owned_children(::cuda::mr::device_resource_ref upstream)
 {
   rmm::cuda_stream input_stream(rmm::cuda_stream::flags::non_blocking);
   std::vector<std::unique_ptr<cudf::column>> inputs;
@@ -928,7 +928,7 @@ void test_identity_owned_children(rmm::device_async_resource_ref upstream)
   }
 }
 
-void test_dictionary_width_metadata(rmm::device_async_resource_ref mr)
+void test_dictionary_width_metadata(::cuda::mr::device_resource_ref mr)
 {
   struct fixture {
     std::vector<std::string> values;
@@ -1083,7 +1083,7 @@ void test_dictionary_width_metadata(rmm::device_async_resource_ref mr)
 // nothing on the host, while a reconstruction without a hint still measures through the frame; a
 // hint that contradicts the key channels is rejected as corrupt metadata. What the compress walk
 // and the readers publish is covered by test_compressed_table_io.
-void test_dictionary_key_width_hint(rmm::device_async_resource_ref mr)
+void test_dictionary_key_width_hint(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   constexpr cudf::size_type rows = 1037;
@@ -1177,7 +1177,7 @@ bool bool8_equal_where_valid_completed(cudf::column_view expected, cudf::column_
 // without a cuDF scalar: the needles upload from frame-owned host storage and nothing on the path
 // waits for the stream. Its semantics are cuDF's EQUAL folded with LOGICAL_OR over the decoded
 // strings.
-void test_dictionary_predicate_lookup(rmm::device_async_resource_ref mr)
+void test_dictionary_predicate_lookup(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   std::array const streams{::cuda::stream_ref{stream}};
@@ -1287,7 +1287,7 @@ void test_dictionary_predicate_lookup(rmm::device_async_resource_ref mr)
   }
 }
 
-void test_dictionary_offsets_validation(rmm::device_async_resource_ref mr)
+void test_dictionary_offsets_validation(::cuda::mr::device_resource_ref mr)
 {
   struct fixture {
     cudf::size_type offsets;
@@ -1352,7 +1352,7 @@ void test_dictionary_offsets_validation(rmm::device_async_resource_ref mr)
 // A dictionary the decoder rebuilds keeps its decoded INT32 indices, type and buffer, so the
 // constant-width gather and the lookup-table predicate, which both require INT32 codes, still
 // apply.
-void test_dictionary_rebuild_keeps_indices(rmm::device_async_resource_ref mr)
+void test_dictionary_rebuild_keeps_indices(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   std::array const streams{::cuda::stream_ref{stream}};
@@ -1391,7 +1391,7 @@ void test_dictionary_rebuild_keeps_indices(rmm::device_async_resource_ref mr)
 // both the decoder and the loader. cuDF retags them as the signed type of the same width, so these
 // codes stay within that range; UINT8 codes above 127 would read as negative on every path, a known
 // limitation tracked outside this test.
-void test_dictionary_unsigned_indices(rmm::device_async_resource_ref mr)
+void test_dictionary_unsigned_indices(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   std::array const streams{::cuda::stream_ref{stream}};
@@ -1457,7 +1457,7 @@ void test_dictionary_unsigned_indices(rmm::device_async_resource_ref mr)
 
 // OnPair and ALP-RD rebuild from their stored channels and header record without reading a value
 // back, so a rebuild on a held stream returns before the stream runs.
-void test_rebuild_reads_nothing_back(rmm::device_async_resource_ref mr)
+void test_rebuild_reads_nothing_back(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   auto const numbers = make_f64_table(1, 4096, 37);
@@ -1502,7 +1502,7 @@ void test_rebuild_reads_nothing_back(rmm::device_async_resource_ref mr)
   }
 }
 
-void test_dictionary_width_sliced_input(rmm::device_async_resource_ref mr)
+void test_dictionary_width_sliced_input(::cuda::mr::device_resource_ref mr)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   auto input = make_strings_column({"a", "long-prefix", "aa", "bb", "aa", "suffix"}, {}, stream);
@@ -1517,7 +1517,7 @@ void test_dictionary_width_sliced_input(rmm::device_async_resource_ref mr)
          "sliced dictionary roundtrip mismatch");
 }
 
-void test_dictionary_width_large_keys(rmm::device_async_resource_ref mr)
+void test_dictionary_width_large_keys(::cuda::mr::device_resource_ref mr)
 {
   enum class key_shape { fixed, last_wide, first_empty };
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
@@ -1606,7 +1606,7 @@ void test_dictionary_width_large_keys(rmm::device_async_resource_ref mr)
   }
 }
 
-void test_dictionary_width_failures(rmm::device_async_resource_ref upstream)
+void test_dictionary_width_failures(::cuda::mr::device_resource_ref upstream)
 {
   simpatico::stream_pool pool;
   expect(pool.init(1), "dictionary observation failure pool init");
@@ -1692,7 +1692,7 @@ void test_dictionary_width_failures(rmm::device_async_resource_ref upstream)
 // Publication measures the key width, longest key and decoded chars on whichever stream it is
 // given, with device scratch for a nonempty key set and none for an empty one, and returns only
 // after that stream completes.
-void test_dictionary_width_across_streams(rmm::device_async_resource_ref upstream)
+void test_dictionary_width_across_streams(::cuda::mr::device_resource_ref upstream)
 {
   simpatico::stream_pool pool;
   expect(pool.init(2), "dictionary width stream pool init");
@@ -1729,7 +1729,7 @@ void test_dictionary_width_across_streams(rmm::device_async_resource_ref upstrea
   cuda_check(pool.sync_all());
 }
 
-void test_submission_and_kernel_lifetime(rmm::device_async_resource_ref upstream)
+void test_submission_and_kernel_lifetime(::cuda::mr::device_resource_ref upstream)
 {
   decode_fixture fixture(upstream, "input -> bitpack\n", 2, 65549, 59, 2);
   auto& [input, compressed, pool, resource] = fixture;
@@ -1788,7 +1788,7 @@ void test_submission_and_kernel_lifetime(rmm::device_async_resource_ref upstream
   gate.expect_not_timed_out("submission watchdog expired");
 }
 
-void test_abandoned_session(rmm::device_async_resource_ref upstream)
+void test_abandoned_session(::cuda::mr::device_resource_ref upstream)
 {
   decode_fixture fixture(upstream, "input -> bitpack\n", 1, 65549, 67, 1);
   auto& [input, compressed, pool, resource] = fixture;
@@ -1808,7 +1808,7 @@ void test_abandoned_session(rmm::device_async_resource_ref upstream)
   gate.expect_not_timed_out("abandon watchdog expired");
 }
 
-void test_session_state_contracts(rmm::device_async_resource_ref upstream)
+void test_session_state_contracts(::cuda::mr::device_resource_ref upstream)
 {
   auto input      = make_int32_table(1, 13, 69);
   auto compressed = simpatico::compress_with_plan(
@@ -1835,7 +1835,7 @@ void test_session_state_contracts(rmm::device_async_resource_ref upstream)
          "failed session accepted another request");
 }
 
-void test_stream_completion_failures(rmm::device_async_resource_ref upstream)
+void test_stream_completion_failures(::cuda::mr::device_resource_ref upstream)
 {
   decode_fixture fixture(upstream, "input -> identity\n", 1, 1037, 83, 3);
   auto& [input, compressed, pool, resource] = fixture;
@@ -1965,7 +1965,7 @@ void expect_probe_outputs(std::vector<std::unique_ptr<cudf::column>> const& outp
   }
 }
 
-void test_duplicate_stream_handles(rmm::device_async_resource_ref upstream)
+void test_duplicate_stream_handles(::cuda::mr::device_resource_ref upstream)
 {
   for (bool aliases : {false, true}) {
     simpatico::stream_pool pool;
@@ -2021,7 +2021,7 @@ void test_duplicate_stream_handles(rmm::device_async_resource_ref upstream)
   }
 }
 
-void test_external_phase_tail(rmm::device_async_resource_ref upstream)
+void test_external_phase_tail(::cuda::mr::device_resource_ref upstream)
 {
   decode_fixture fixture(upstream, "input -> identity\n", 1, 1037, 89, 1);
   auto& [input, compressed, pool, resource] = fixture;
@@ -2061,13 +2061,13 @@ struct throwing_probe_copy {
   std::unique_ptr<cudf::column> operator()(cudf::column_view,
                                            std::uint32_t const*,
                                            ::cuda::stream_ref,
-                                           rmm::device_async_resource_ref) const
+                                           ::cuda::mr::device_resource_ref) const
   {
     throw std::logic_error("copy-failure probe must never execute");
   }
 };
 
-void test_request_copy_failure(rmm::device_async_resource_ref upstream)
+void test_request_copy_failure(::cuda::mr::device_resource_ref upstream)
 {
   decode_fixture fixture(upstream, "input -> identity\n", 1, 1037, 97, 1);
   auto& [input, compressed, pool, resource] = fixture;
@@ -2105,7 +2105,7 @@ void test_request_copy_failure(rmm::device_async_resource_ref upstream)
   gate.expect_not_timed_out("request copy failure watchdog expired");
 }
 
-void test_host_upload_growth(rmm::device_async_resource_ref upstream)
+void test_host_upload_growth(::cuda::mr::device_resource_ref upstream)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   std::array const streams{::cuda::stream_ref{stream}};
@@ -2157,7 +2157,7 @@ void test_host_upload_growth(rmm::device_async_resource_ref upstream)
 // The second part checks that a real leaf (nvCOMP) keeps its uploaded chunk tables in the frame
 // until the drain. Whether every leaf uploads only from frame storage or the request copy is
 // enforced by review, not by this test.
-void test_host_uploads_survive_until_completion(rmm::device_async_resource_ref upstream)
+void test_host_uploads_survive_until_completion(::cuda::mr::device_resource_ref upstream)
 {
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
   std::array const streams{::cuda::stream_ref{stream}};
@@ -2218,7 +2218,7 @@ void test_host_uploads_survive_until_completion(rmm::device_async_resource_ref u
 // Host observations stage through the thread's pinned slab below its cap and copy straight into
 // the caller's storage above it; either way the bytes are exact and the frame's stream has
 // completed before the call returns.
-void test_host_observation_staging(rmm::device_async_resource_ref upstream)
+void test_host_observation_staging(::cuda::mr::device_resource_ref upstream)
 {
   simpatico::stream_pool pool;
   expect(pool.init(1), "observation pool init");
@@ -2287,7 +2287,7 @@ void test_host_observation_staging(rmm::device_async_resource_ref upstream)
 // Device temporaries are released during the append that allocates them, so the call-time ledger
 // holds only prior outputs plus the active request's working set. Library temporaries count too,
 // because the ledger is also the current device resource.
-void test_temporaries_released_at_submission(rmm::device_async_resource_ref upstream)
+void test_temporaries_released_at_submission(::cuda::mr::device_resource_ref upstream)
 {
   struct fixture {
     char const* plan;
@@ -2436,7 +2436,7 @@ void test_temporaries_released_at_submission(rmm::device_async_resource_ref upst
 // one gated lane, while the call-time ledger never holds more than one request's scratch. Each
 // request writes its own byte, so a scratch block reused out of stream order would show up in a
 // neighbour's output.
-void test_submission_never_waits_for_memory(rmm::device_async_resource_ref upstream)
+void test_submission_never_waits_for_memory(::cuda::mr::device_resource_ref upstream)
 {
   constexpr std::size_t requests      = 256;
   constexpr std::size_t scratch_bytes = 32U << 20;
@@ -2472,7 +2472,7 @@ void test_submission_never_waits_for_memory(rmm::device_async_resource_ref upstr
 
 // A failure after work was queued releases the request's temporaries during unwinding, on their
 // allocation stream and before the stream completes; the session then drains before rethrowing.
-void test_failure_after_enqueue_unwinds_stream_ordered(rmm::device_async_resource_ref upstream)
+void test_failure_after_enqueue_unwinds_stream_ordered(::cuda::mr::device_resource_ref upstream)
 {
   simpatico::stream_pool pool;
   expect(pool.init(1), "failure-unwind pool init");
@@ -2516,7 +2516,7 @@ class host_selection {
   host_selection(std::int64_t rows,
                  std::function<bool(std::int64_t)> const& keep,
                  ::cuda::stream_ref stream,
-                 rmm::device_async_resource_ref mr)
+                 ::cuda::mr::device_resource_ref mr)
   {
     using sirius::codegen::selection_mask;
     std::vector<std::uint32_t> words(static_cast<std::size_t>(selection_mask::WordsFor(rows)));
@@ -2566,7 +2566,7 @@ class host_selection {
 };
 
 // Out-of-range arguments are rejected on the host, before any allocation or device work.
-void test_constant_width_offsets_bounds(rmm::device_async_resource_ref upstream)
+void test_constant_width_offsets_bounds(::cuda::mr::device_resource_ref upstream)
 {
   constexpr auto max_rows = std::numeric_limits<cudf::size_type>::max();
   expect(throws<std::invalid_argument>([&] {
@@ -2597,7 +2597,7 @@ void test_constant_width_offsets_bounds(rmm::device_async_resource_ref upstream)
 // membership and range masks. After each append only earlier outputs remain charged; values must
 // match. Use after release on these paths is visible only to tools such as compute-sanitizer, not
 // to this test.
-void test_selection_and_predicate_routes(rmm::device_async_resource_ref upstream)
+void test_selection_and_predicate_routes(::cuda::mr::device_resource_ref upstream)
 {
   namespace sc                    = sirius::codegen;
   constexpr cudf::size_type rows  = 5000;
@@ -2658,7 +2658,7 @@ void test_selection_and_predicate_routes(rmm::device_async_resource_ref upstream
     [threshold_view](cudf::column_view keys,
                      std::uint32_t const*,
                      ::cuda::stream_ref probe_stream,
-                     rmm::device_async_resource_ref mr) {
+                     ::cuda::mr::device_resource_ref mr) {
       return cudf::binary_operation(keys,
                                     threshold_view,
                                     cudf::binary_operator::LESS,
@@ -2819,7 +2819,7 @@ void test_selection_and_predicate_routes(rmm::device_async_resource_ref upstream
 
 // The filtered decode completes the lanes that carry its own work, including a BOOL8 gather that no
 // session request covers, and leaves a supplied lane that received no work alone.
-void test_scan_filter_phase_lanes(rmm::device_async_resource_ref upstream)
+void test_scan_filter_phase_lanes(::cuda::mr::device_resource_ref upstream)
 {
   namespace sc                   = sirius::codegen;
   constexpr cudf::size_type rows = 1037;
@@ -2887,7 +2887,7 @@ void test_scan_filter_phase_lanes(rmm::device_async_resource_ref upstream)
          "phase lane fixture BOOL8 values");
 }
 
-void test_resources_and_failures(rmm::device_async_resource_ref upstream)
+void test_resources_and_failures(::cuda::mr::device_resource_ref upstream)
 {
   // A FOR cascade: an encoded bitpack leaf keeps its word offsets, so alone it allocates no
   // scratch.

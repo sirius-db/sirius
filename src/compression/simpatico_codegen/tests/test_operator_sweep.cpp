@@ -110,11 +110,10 @@ using simpatico::try_operator;
 
 // ── RMM pool guard (mirrors bench/compress_with_plan_benchmark.cpp) ───────────
 struct pool_mr_guard {
-  rmm::mr::cuda_async_memory_resource mr{};
-  std::optional<::cuda::mr::any_resource<::cuda::mr::device_accessible>> previous;
+  std::optional<::cuda::mr::any_device_resource> previous;
   void install()
   {
-    previous.emplace(cudf::set_current_device_resource(rmm::device_async_resource_ref{mr}));
+    previous.emplace(cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{}));
   }
   ~pool_mr_guard()
   {
@@ -234,7 +233,7 @@ void verify_chain(cudf::column_view fixture_col,
                   std::string const& dsl,
                   std::string const& tag,
                   ::cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr,
+                  ::cuda::mr::device_resource_ref mr,
                   sweep_stats& st)
 {
   ++st.chains;
@@ -264,7 +263,7 @@ void dfs(cudf::column_view fixture_col,
          std::string const& dsl_prefix,
          std::string const& tag_prefix,
          ::cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr,
+         ::cuda::mr::device_resource_ref mr,
          sweep_stats& st);
 
 // Try one op at one node; on success, verify the chain and (if non-terminal
@@ -280,7 +279,7 @@ void try_op_and_recurse(std::string const& op,
                         std::string const& dsl_prefix,
                         std::string const& tag_prefix,
                         ::cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr,
+                        ::cuda::mr::device_resource_ref mr,
                         sweep_stats& st)
 {
   auto trial = try_operator(op, cur, stream, mr);
@@ -318,7 +317,7 @@ void dfs(cudf::column_view fixture_col,
          std::string const& dsl_prefix,
          std::string const& tag_prefix,
          ::cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr,
+         ::cuda::mr::device_resource_ref mr,
          sweep_stats& st)
 {
   for (auto const& op : all_compressor_names()) {
@@ -393,7 +392,7 @@ void run_work_item(std::string const& op1,
                    cudf::column_view fixture_col,
                    int max_depth,
                    ::cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr,
+                   ::cuda::mr::device_resource_ref mr,
                    sweep_stats& st)
 {
   auto trial1 = try_operator(op1, fixture_col, stream, mr);

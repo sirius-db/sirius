@@ -1832,6 +1832,21 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
   }
   REQUIRE(duckdb::session_operator_params(*con.context).iceberg_equality_key_bound_max_length ==
           48);
+  auto check_delete_limit = [&](uint64_t expected) {
+    auto value = con.Query("SELECT current_setting('iceberg_position_delete_max_files')");
+    REQUIRE_FALSE(value->HasError());
+    REQUIRE(value->Collection().GetValue(0, 0).GetValue<uint64_t>() == expected);
+    REQUIRE(duckdb::session_operator_params(*con.context).iceberg_position_delete_max_files ==
+            expected);
+  };
+  check_delete_limit(8);
+  REQUIRE_FALSE(con.Query("SET iceberg_position_delete_max_files = 1")->HasError());
+  for (auto const* invalid : {"0", "-1", "NULL"})
+    REQUIRE(
+      con.Query(std::string("SET iceberg_position_delete_max_files = ") + invalid)->HasError());
+  check_delete_limit(1);
+  REQUIRE_FALSE(con.Query("RESET iceberg_position_delete_max_files")->HasError());
+  check_delete_limit(8);
   REQUIRE(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu() ==
           4 * mib);
   for (auto const* name : {"enable_late_materialization",
@@ -3110,13 +3125,11 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
   }
   CHECK_FALSE(runtime.window_completion(*first_id));
 
-  // Flip health after admission's health check, before the window registers any resources.
-  REQUIRE_THROWS_AS(admission::acquire(runtime,
-                                       [&] {
-                                         runtime.mark_runtime_unavailable();
-                                         return false;
-                                       })
-                      .open("unavailable"),
+  // Fail after admission so it is open() that must reject and release the permit.
+  auto permit = admission::acquire(runtime);
+  REQUIRE(runtime.admission_counts().active_queries == 1);
+  runtime.mark_runtime_unavailable();
+  REQUIRE_THROWS_AS(std::move(permit).open("unavailable"),
                     duckdb::SiriusRuntimeUnavailableException);
   CHECK(runtime.admission_counts().active_queries == 0);
   CHECK(registry.size() == 0);

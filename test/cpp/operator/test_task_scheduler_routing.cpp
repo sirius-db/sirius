@@ -25,15 +25,41 @@
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 using namespace std::chrono_literals;
+
+namespace sirius::pipeline {
+
+struct task_scheduler_test_access {
+  // Before starting the matcher, park each real executor in a known order. Its subsequent
+  // start() from task_scheduler::start() is a no-op while it holds this reservation.
+  static void park(task_scheduler& scheduler, int device_id)
+  {
+    scheduler._gpu_executors.at(device_id)->start();
+    auto const deadline = std::chrono::steady_clock::now() + 10s;
+    auto ready          = scheduler._task_request_channel.try_get();
+    while (!ready && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+      ready = scheduler._task_request_channel.try_get();
+    }
+    REQUIRE(ready);
+    REQUIRE(ready->kind == task_request_kind::device_ready);
+    REQUIRE(ready->device_id == device_id);
+    scheduler._ready_devices.push_back(ready->device_id);
+  }
+};
+
+}  // namespace sirius::pipeline
 
 namespace {
 
@@ -43,6 +69,8 @@ class routing_test_global_state : public sirius::pipeline::gpu_pipeline_task_glo
     : sirius_pipeline_task_global_state(nullptr, sirius::test::make_test_telemetry_context())
   {
   }
+
+  std::shared_future<void> release;
 
   void record_execution(uint64_t task_id, cudaError_t status, int device_id)
   {
@@ -104,6 +132,7 @@ class routing_test_task : public sirius::pipeline::gpu_pipeline_task {
     int device_id{-1};
     auto const status = cudaGetDevice(&device_id);
     global.record_execution(local._task_id, status, device_id);
+    if (global.release.valid()) { global.release.wait(); }
   }
 
  private:
@@ -151,4 +180,44 @@ TEST_CASE("task_scheduler matches tasks to ready devices", "[task_scheduler][mgp
   auto const [status_2, device_2] = state->execution_for(2);
   REQUIRE(status_2 == cudaSuccess);
   REQUIRE(device_2 == 1);
+}
+
+TEST_CASE("task_scheduler runs higher-priority unbound work alongside a pinned task",
+          "[task_scheduler][mgpu][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) { SKIP("Requires two GPUs"); }
+
+  auto manager = initialize_memory_manager(2);
+  for (int first : {0, 1}) {
+    CAPTURE(first);
+    sirius::exec::query_lifecycle_registry lifecycle;
+    lifecycle.open_query(sirius::make_query_id(0));
+    sirius::pipeline::task_scheduler scheduler(
+      lifecycle, {1}, *manager, sirius::test::make_test_telemetry_context());
+    sirius::pipeline::task_scheduler_test_access::park(scheduler, first);
+    sirius::pipeline::task_scheduler_test_access::park(scheduler, 1 - first);
+
+    // Hold both workers until both tasks have entered execute(). One worker per GPU
+    // rules out serial execution on the pinned GPU even if the tasks finish quickly.
+    std::promise<void> release;
+    auto unbound     = std::make_shared<routing_test_global_state>();
+    auto pinned      = std::make_shared<routing_test_global_state>();
+    unbound->release = pinned->release = release.get_future().share();
+    unbound->set_priority(1);
+    pinned->set_priority(2);
+    scheduler.schedule(std::make_unique<routing_test_task>(0, std::nullopt, unbound));
+    scheduler.schedule(std::make_unique<routing_test_task>(1, 0, pinned));
+    scheduler.start();
+
+    bool const concurrent = unbound->wait_for_executions(1) && pinned->wait_for_executions(1);
+    release.set_value();
+    scheduler.stop();
+    REQUIRE(concurrent);
+    auto const [unbound_status, unbound_gpu] = unbound->execution_for(0);
+    auto const [pinned_status, pinned_gpu]   = pinned->execution_for(1);
+    CHECK(unbound_status == cudaSuccess);
+    CHECK(pinned_status == cudaSuccess);
+    CHECK(unbound_gpu == 1);
+    CHECK(pinned_gpu == 0);
+  }
 }

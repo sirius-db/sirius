@@ -38,6 +38,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/utility>
 #include <cuda_runtime.h>
 
@@ -304,7 +305,7 @@ inline sirius::codegen::membership_filter_directive make_probe_directive(
           [filter = std::move(filter), saw_prior](cudf::column_view keys,
                                                   std::uint32_t const* prior_mask_words,
                                                   ::cuda::stream_ref s,
-                                                  rmm::device_async_resource_ref mr) {
+                                                  ::cuda::mr::device_resource_ref mr) {
             if (saw_prior != nullptr) { *saw_prior = prior_mask_words != nullptr; }
             return filter->compute_mask(keys, prior_mask_words, /*device_id=*/0, s, mr);
           }};

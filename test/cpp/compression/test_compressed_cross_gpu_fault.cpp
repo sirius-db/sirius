@@ -44,8 +44,8 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -404,7 +404,7 @@ namespace {
 /// are and no key width in its header, as an older writer left it. Reading such a table back
 /// derives the key width from a host readback of those offsets.
 simpatico::compressed_table compress_string_keys(::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   constexpr std::string_view keys[] = {"AB", "CD", "EF"};
   std::string chars;

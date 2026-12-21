@@ -36,7 +36,8 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <absl/cleanup/cleanup.h>
 #include <api/compressed_table_io.hpp>
@@ -758,7 +759,7 @@ column_encodes encode_columns_on_workers(
   std::condition_variable column_finished;
   std::size_t in_flight_bytes = 0;
   std::size_t encoding        = 0;
-  auto const mr               = rmm::device_async_resource_ref{gpu_mr};
+  auto const mr               = ::cuda::mr::device_resource_ref{gpu_mr};
   auto const finish           = [&](std::size_t i) {
     if (budget > 0 || reserve) {
       {
@@ -949,7 +950,7 @@ std::unique_ptr<cudf::table> restore_released(
   std::vector<simpatico::compressed_column_record> const& records,
   column_stager const* stage,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::spill_restore"};
   std::vector<std::unique_ptr<cudf::column>> restored(columns.size());
@@ -1084,7 +1085,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
                                      spill::encode_outcome::small_saving);
   }
 
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
   // Under per-thread tracking, filled in by the encode workers.
   std::vector<simpatico::compressed_column_record> records(num_columns);
   auto const schema = compression::plan_cache_schema(view);
@@ -1401,7 +1402,7 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
         std::uint64_t payload_bytes = 0;
         auto const header           = simpatico::assemble_compressed_table_header(
           std::span{&record, 1}, buffers, payload_bytes, std::span{&offsets[column], 1});
-        auto const mr = rmm::device_async_resource_ref{
+        auto const mr = ::cuda::mr::device_resource_ref{
           *gpu.get_memory_space().get_memory_resource_of<cucascade::memory::Tier::GPU>()};
         std::string error;
         auto const table = simpatico::read_compressed_table_from_memory(
@@ -1517,7 +1518,7 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
         {},
         nullptr,
         stream,
-        rmm::device_async_resource_ref{
+        ::cuda::mr::device_resource_ref{
           *gpu.get_memory_space().get_memory_resource_of<cucascade::memory::Tier::GPU>()});
     });
   }

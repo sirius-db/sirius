@@ -35,6 +35,7 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <api/compressed_table_io.hpp>
@@ -160,7 +161,7 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   if (!gpu_mr) {
     throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
   }
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
   // Reconstruct only the requested columns. read_compressed_table_subset_from_memory
   // fetches just those columns' payload buffers, so serving a projection of a wide
   // pin does not pull every column's compressed bytes onto the GPU — that over-fetch
@@ -201,7 +202,7 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
 /// its bytes, so the copy has that much slack after the payload's last byte.
 rmm::device_buffer upload_payload(pinned_compressed_blob const& blob,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  ::cuda::mr::device_resource_ref mr)
 {
   rmm::device_buffer image(blob.payload_bytes + rmm::CUDA_ALLOCATION_ALIGNMENT, stream, mr);
   cuda::device_copy_batch copies;
@@ -237,7 +238,7 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   std::optional<rmm::device_buffer> image;
   simpatico::resident_payload resident;
   if (gpu_mr != nullptr && !rep.selected_indices().has_value()) {
-    image.emplace(upload_payload(blob, stream, rmm::device_async_resource_ref{*gpu_mr}));
+    image.emplace(upload_payload(blob, stream, ::cuda::mr::device_resource_ref{*gpu_mr}));
     resident = resident_in(*image, blob);
   }
   cuda::device_copy_batch copies;
@@ -382,7 +383,7 @@ std::unique_ptr<cucascade::idata_representation> decompress_local_device_to_gpu(
   auto const& ct      = rep.table();
   auto* const gpu_mr  = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (!gpu_mr) { throw std::logic_error("decompress_device_to_gpu: missing GPU allocator"); }
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
 
   // Projected column count — what the scan's request is indexed by.
   auto const n_selected =

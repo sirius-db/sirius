@@ -18,6 +18,7 @@ target_sources(
           config_loading.cpp
           debug_utils.cpp
           pin_table.cpp
+          output/host_arrow_export.cpp
           output/parquet_session.cpp
           output/parquet_writer.cpp
           sirius_config.cpp

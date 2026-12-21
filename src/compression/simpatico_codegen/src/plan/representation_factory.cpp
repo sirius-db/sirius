@@ -18,7 +18,8 @@
 #include <cudf/dictionary/dictionary_factories.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <cstdint>
@@ -105,7 +106,7 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
                                                            channel_columns& channels,
                                                            std::optional<dictionary_hints> hints,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   auto const key_width =
     hints ? std::optional<std::int64_t>{hints->key_width} : std::optional<std::int64_t>{};
@@ -154,7 +155,7 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
                                                        leaf_meta_v const& meta,
                                                        std::optional<dictionary_hints> hints,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+                                                       ::cuda::mr::device_resource_ref mr)
 {
   if (names.size() != channels.size() ||
       std::any_of(channels.begin(), channels.end(), [](auto const& column) { return !column; })) {
@@ -326,7 +327,7 @@ std::unique_ptr<compressed_representation> reconstruct_representation(
   std::vector<std::string> const& output_names,
   std::vector<std::unique_ptr<cudf::column>> outputs,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out,
   leaf_meta_v const& meta)
 {
@@ -378,7 +379,7 @@ std::unique_ptr<cudf::column> decode_standalone(compressed_representation const&
 std::unique_ptr<cudf::column> decompress_standalone_representation(
   compressed_representation const* rep,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out)
 {
   if (!rep) {

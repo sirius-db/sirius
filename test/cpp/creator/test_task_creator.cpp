@@ -21,8 +21,10 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
+#include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
+#include "planner/query.hpp"
 #include "utils/telemetry_utils.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
@@ -680,4 +682,71 @@ TEST_CASE(
   CHECK(making->_input_data->get_type() == sirius::op::operator_data_type::INPUT_FREE);
   // It is claimed: no third task.
   CHECK(sample.get_next_task_input_data() == nullptr);
+}
+
+TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first", "[task_creator]")
+{
+  test_fixture fixture;
+  // build --FULL--> join <--PIPELINE-- probe;  join, other --PIPELINE--> merge --> result.
+  // One operator per pipeline is its source and its sink, as the planner wires ports.
+  std::vector<std::unique_ptr<mock_sirius_physical_operator>> ops;
+  std::vector<std::shared_ptr<sirius_pipeline>> pipelines;
+  sirius_pipeline_build_state build_state;
+  auto const add = [&] {
+    auto pipeline = fixture.create_mock_pipeline();
+    auto& op      = *ops.emplace_back(std::make_unique<mock_sirius_physical_operator>());
+    op.set_pipeline(pipeline);
+    build_state.set_pipeline_source(*pipeline, op);
+    build_state.set_pipeline_sink(
+      *pipeline, sirius::optional_ptr<sirius_physical_operator>(&op), 0);
+    pipelines.push_back(pipeline);
+    return pipelines.back();
+  };
+  auto const connect = [](std::shared_ptr<sirius_pipeline> const& from,
+                          std::shared_ptr<sirius_pipeline> const& to,
+                          MemoryBarrierType barrier,
+                          std::string_view port_name) {
+    auto port           = std::make_unique<sirius_physical_operator::port>();
+    port->type          = barrier;
+    port->src_pipeline  = from;
+    port->dest_pipeline = to;
+    to->get_source()->add_port(port_name, std::move(port));
+    from->get_sink()->add_next_port_after_sink(
+      {to->get_source().get(), port_name, quent::now_v7()});
+  };
+  auto build  = add();
+  auto probe  = add();
+  auto join   = add();
+  auto other  = add();
+  auto merge  = add();
+  auto result = add();
+  connect(build, join, MemoryBarrierType::FULL, "build");
+  connect(probe, join, MemoryBarrierType::PIPELINE, "default");
+  connect(join, merge, MemoryBarrierType::PIPELINE, "left");
+  connect(other, merge, MemoryBarrierType::PIPELINE, "right");
+  connect(merge, result, MemoryBarrierType::PIPELINE, "default");
+  sirius::pipeline::assign_operator_ids(pipelines);
+
+  auto tctx           = sirius::test::make_test_telemetry_context();
+  auto const query_id = make_query_id(1);
+  sirius::planner::query query(
+    pipelines, tctx->context(), query_id, {quent::now_v7(), tctx->worker_id().raw(), query_id});
+
+  // Ranks within the query, in the order build, probe, join, other, merge, result.
+  auto const ranks = [&](bool downstream_first) {
+    task_creator creator(fixture.lifecycle,
+                         task_creator_config{.downstream_first = downstream_first},
+                         *fixture.memory_manager);
+    auto const priorities = creator.compute_pipeline_priorities(query);
+    std::vector<queue_priority> out;
+    for (auto const& pipeline : pipelines) {
+      out.push_back(priorities.at(pipeline.get()) & 0xFFFF'FFFF);
+    }
+    return out;
+  };
+  // Source-first: a shared endpoint (merge) runs as soon as its first branch wants it.
+  CHECK(ranks(false) == std::vector<queue_priority>{0, 1, 2, 5, 3, 4});
+  // Downstream-first: merge ranks ahead of both branches that feed it, and the probe-side scan
+  // ranks ahead of the build-side scan.
+  CHECK(ranks(true) == std::vector<queue_priority>{5, 4, 3, 2, 1, 0});
 }

@@ -27,6 +27,7 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_runtime.hpp"
@@ -62,6 +63,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/disk_io_context.hpp>
@@ -927,10 +929,15 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   SiriusContext& ctx,
   ClientContext& context,
   std::string_view label,
-  sirius::exec::query_admission::access kind)
-  : ActiveQuery(AdmittedQuery(ctx, ctx.acquire_query_lifecycle_slot(&context, kind), [&context] {
-                  return context.IsInterrupted();
-                }).open(label, &context))
+  sirius::exec::query_admission::access kind,
+  std::optional<sirius::exec::cancel_token> token)
+  : ActiveQuery(
+      AdmittedQuery(ctx,
+                    ctx.acquire_query_lifecycle_slot(&context, kind, token ? &*token : nullptr),
+                    [&context, token]() noexcept {
+                      return context.IsInterrupted() || (token && token->cancelled());
+                    })
+        .open(label, &context))
 {
 }
 
@@ -1062,6 +1069,16 @@ std::shared_ptr<sirius::op::scan::test_injections const>
 SiriusContext::StandaloneQueryScope::injections() const
 {
   return registration().completion->injections;
+}
+
+SiriusContext::RetiredQuery SiriusContext::StandaloneQueryScope::finish() &&
+{
+  try {
+    return std::move(static_cast<ActiveQuery&>(*this)).finish();
+  } catch (sirius::query_interrupted const&) {
+    // Cleanup can rethrow the original cancellation after a later reader close failure.
+    throw InterruptException();
+  }
 }
 
 SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
@@ -1298,7 +1315,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
           sirius::memory::make_host_device_resource_view_checked(small_pinned_allocator_.get()));
         prev_pinned_threshold_ = cudf::get_allocate_host_as_pinned_threshold();
         prev_pinned_mr_        = cudf::set_pinned_memory_resource(
-          rmm::host_device_async_resource_ref{*small_pinned_allocator_view_});
+          ::cuda::mr::host_device_resource_ref{*small_pinned_allocator_view_});
         cudf::set_allocate_host_as_pinned_threshold(
           cucascade::memory::small_pinned_host_memory_resource::MAX_SLAB_SIZE);
         SIRIUS_LOG_INFO(
@@ -2265,6 +2282,23 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
          StringUtil::Lower(copy.function.name.GetIdentifierName()) == "parquet";
 }
 
+bool needs_limit_rebind(LogicalOperator const& op)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_LIMIT) {
+    auto const& limit = op.Cast<LogicalLimit>();
+    auto const type   = limit.limit_val.Type();
+    // A bound offset cannot make a percentage limit eligible.
+    if (type == LimitNodeType::EXPRESSION_VALUE ||
+        ((type == LimitNodeType::CONSTANT_VALUE || type == LimitNodeType::UNSET) &&
+         limit.offset_val.Type() == LimitNodeType::EXPRESSION_VALUE)) {
+      return true;
+    }
+  }
+  return std::any_of(op.children.begin(), op.children.end(), [](auto const& child) {
+    return needs_limit_rebind(*child);
+  });
+}
+
 // With enable_duckdb_fallback off, surface a GPU plan-generation failure as a
 // normal query error. Sanitize INTERNAL/FATAL (which would invalidate the whole
 // database) to ExecutorException; keep other exception types as-is.
@@ -2547,24 +2581,39 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     if (!logical_plan) { return leave_to_duckdb(); }
   }
 
+  // In DuckDB v2, both SQL PREPARE and C++ Connection::Prepare use a PREPARE wrapper.
+  // DuckDB can fold a parameter out of a LIMIT expression but leave it tagged as an
+  // expression. OnRebindPreparedStatement requests a plan with bound values at EXECUTE.
+  if (statement.statement_type == StatementType::PREPARE_STATEMENT && !prepared.value_map.empty() &&
+      needs_limit_rebind(*logical_plan)) {
+    return leave_to_duckdb();
+  }
+
   bool took_over = false;
   try {
     // Copy can rebind table functions, whose bind callbacks may acquire maintenance access.
     // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
     duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
-    bool plan_is_copyable = true;
-    try {
-      validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
-    } catch (NotImplementedException&) {
-      plan_is_copyable = false;
+    // An execution that cannot use the validated plan plans a parameterless SELECT again from its
+    // text, through the optimizer hooks, so that statement needs no template.
+    bool const replannable = candidate_source == sirius::transparent::candidate_origin::copy &&
+                             statement.statement_type == StatementType::SELECT_STATEMENT &&
+                             prepared.value_map.empty() && !current_query_sql.empty();
+    bool plan_is_copyable = !replannable;
+    if (plan_is_copyable) {
+      try {
+        validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
+      } catch (NotImplementedException&) {
+        plan_is_copyable = false;
+      }
     }
 
     // Protect pin-registry reads and GPU plan validation against maintenance. Both SQL
     // replanning and logical-plan copying must finish before entering this window.
     // Keep acquisition inside this try so runtime-unavailable errors use the fallback below.
     SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
-    // If Copy is unsupported, consume the logical plan for the first execution. Once that
-    // validated plan is consumed, PhysicalSiriusExecution re-plans from SQL.
+    // Without a copy, validation consumes the logical plan. An execution that cannot use the
+    // validated plan then plans from SQL again.
     auto validated = sirius::transparent::validate_gpu_plan(
       *this,
       context,
@@ -2676,7 +2725,9 @@ void SiriusContext::throw_if_not_initialized() const
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slot(
-  ClientContext* context, sirius::exec::query_admission::access kind)
+  ClientContext* context,
+  sirius::exec::query_admission::access kind,
+  const sirius::exec::cancel_token* token)
 {
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
@@ -2693,7 +2744,11 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
     }
   }
   return acquire_window_permit(
-    kind, [context] { return context && context->IsInterrupted(); }, writer);
+    kind,
+    [context, token]() noexcept {
+      return (context && context->IsInterrupted()) || (token && token->cancelled());
+    },
+    writer);
 }
 
 sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(

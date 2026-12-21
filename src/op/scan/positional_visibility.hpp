@@ -4,6 +4,8 @@
 #include "op/scan/gpu_row_positions.hpp"
 #include "op/scan/materialization_contract.hpp"
 
+#include <cuda/memory_resource>
+
 #include <span>
 
 namespace sirius::op::scan {
@@ -16,14 +18,14 @@ std::unique_ptr<cudf::table> apply_positional_visibility(std::unique_ptr<cudf::t
                                                          std::unique_ptr<gpu_row_positions>,
                                                          position_lookup const&,
                                                          ::cuda::stream_ref,
-                                                         rmm::device_async_resource_ref);
+                                                         ::cuda::mr::device_resource_ref);
 std::unique_ptr<cudf::table> apply_positional_visibility(std::unique_ptr<cudf::table>,
                                                          std::span<batch_row_run const>,
                                                          position_lookup const&,
                                                          ::cuda::stream_ref,
-                                                         rmm::device_async_resource_ref);
+                                                         ::cuda::mr::device_resource_ref);
 void apply_positional_visibility(materialized_batch&,
                                  position_lookup const&,
                                  ::cuda::stream_ref,
-                                 rmm::device_async_resource_ref);
+                                 ::cuda::mr::device_resource_ref);
 }  // namespace sirius::op::scan

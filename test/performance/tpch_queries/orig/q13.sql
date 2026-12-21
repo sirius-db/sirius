@@ -1,21 +1,19 @@
-select
-  c_count,
-  count(*) as custdist
-from
-  (
-    select
-      c.c_custkey,
-      count(o.o_orderkey)
-    from
-      customer c
-      left outer join orders o
-        on c.c_custkey = o.o_custkey
-        and o.o_comment not like '%special%requests%'
-    group by
-      c.c_custkey
-  ) as orders (c_custkey, c_count)
-group by
-  c_count
-order by
-  custdist desc,
-  c_count desc;
+SELECT
+    c_count,
+    count(*) AS custdist
+FROM (
+    SELECT
+        c_custkey,
+        count(o_orderkey)
+    FROM
+        customer
+    LEFT OUTER JOIN orders ON c_custkey = o_custkey
+    AND o_comment NOT LIKE '%special%requests%'
+GROUP BY
+    c_custkey) AS c_orders (c_custkey,
+        c_count)
+GROUP BY
+    c_count
+ORDER BY
+    custdist DESC,
+    c_count DESC;
