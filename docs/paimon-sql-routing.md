@@ -22,12 +22,29 @@ With both components, a local, directly executed SELECT can use the
 native reader. Each occurrence must retain its bound snapshot and schema,
 pass resource admission and receive eligible SDK splits. The reader
 supports BIGINT and DECIMAL(12,2) or DECIMAL(15,2) on eligible append
-files and the supported two-field keyed layouts with deletion vectors
-or merge-on-read. A keyed reader reads both fields and restores the
-requested projection before applying residual filters. Partitioned
-tables, mixed sources and prepared execution stay outside this path.
-A missing snapshot, stale validated plan or late native failure cannot
-trigger a second bind or whole-query replay.
+files. For keyed tables the supported layout has a BIGINT key and value
+plus any supported BIGINT partition fields. Deduplicate can use deletion
+vectors or merge-on-read. First Row requires a snapshot for which the SDK
+proves independent RAW reads without deletion vectors. It uses the keyed
+decoder. A missing proof never authorizes an append read or a merge.
+
+Sirius can pass a non-null BIGINT equality from a filter directly above
+the scan to partition planning. It maps the optimized column position
+back to the bound field ID for each scan. For example, in
+`SELECT v FROM paimon_scan('…') WHERE p = 10 AND v = 102` only the
+partition equality on `p` is eligible for pruning. The whole filter
+remains above the scan. Keyed scans restore partition values and then
+restore the requested columns in optimizer order, including filter inputs.
+
+A trace `bind` event follows successful planning. It reports
+`partition_equals` by field ID, `planned_splits`, `planned_files` and
+`partition_pruned_empty`. A verified filter miss on a bound snapshot
+returns an exhausted source with zero data files. An unbound snapshot,
+missing eligibility or a planning error cannot establish a filter miss.
+
+Mixed sources and prepared execution stay outside this path. A missing
+snapshot, stale validated plan or late native failure cannot trigger a
+second bind or whole-query replay.
 
 The supported provider is the signed Linux amd64 Community build for
 DuckDB 8d78114e90, paimon v0.1.4-cyanoptera (587ede24). On first request

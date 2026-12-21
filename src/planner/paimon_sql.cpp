@@ -6,6 +6,10 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/database.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/expression/bound_comparison_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
@@ -89,6 +93,15 @@ std::vector<field> bind_schema(duckdb::LogicalGet& scan, std::string& json, char
       mismatch();
     all.push_back({number, std::string(name), nullable, kind});
   }
+  // Match physical names before restoring them on a scan with SQL aliases.
+  auto keys = yyjson_obj_get(root, "partitionKeys");
+  if (yyjson_arr_size(keys) > all.size()) mismatch();
+  for (size_t i = 0; i < yyjson_arr_size(keys); ++i) {
+    auto name = text(yyjson_arr_get(keys, i));
+    auto it   = std::find_if(all.begin(), all.end(), [&](auto const& f) { return f.name == name; });
+    if (it == all.end() || it->partition) mismatch();
+    it->partition = true;
+  }
   // Binding has already resolved SQL aliases to ordinals. The signed provider
   // builds its pruning predicates from LogicalGet::GetColumnName, including
   // when aliases exchange two same-typed fields. Keep the SQL result names
@@ -165,6 +178,50 @@ void each_scan(duckdb::LogicalOperator& op, F const& visit)
     each_scan(*child, visit);
 }
 }  // namespace
+
+std::map<int32_t, int64_t> paimon_sql_request::input::partition_equals(
+  duckdb::LogicalOperator const* parent) const
+{
+  using namespace duckdb;
+  std::map<int32_t, int64_t> result;
+  // Only a filter immediately above this GET constrains its input. Do not
+  // infer equalities through joins, casts, OR or NOT. Keep every residual.
+  if (!parent || parent->type != LogicalOperatorType::LOGICAL_FILTER ||
+      std::none_of(schema.begin(), schema.end(), [](auto const& f) { return f.partition; }))
+    return result;
+  auto inspect = [&](auto const& self, Expression const& expr) -> void {
+    if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+      for (auto const& child : expr.Cast<BoundConjunctionExpression>().GetChildren())
+        self(self, *child);
+      return;
+    }
+    if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+        expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION)
+      return;
+    auto const& cmp = expr.Cast<BoundFunctionExpression>();
+    auto col        = &BoundComparisonExpression::Left(cmp);
+    auto literal    = &BoundComparisonExpression::Right(cmp);
+    if (col->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) std::swap(col, literal);
+    if (col->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        literal->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+        col->GetReturnType() != LogicalType::BIGINT)
+      return;
+    auto const& ref   = col->Cast<BoundColumnRefExpression>();
+    auto const& value = literal->Cast<BoundConstantExpression>().GetValue();
+    if (ref.Depth() || ref.Binding().table_index.index != table_index || value.IsNull() ||
+        value.type() != LogicalType::BIGINT)
+      return;
+    auto index = ref.Binding().column_index.GetIndex();
+    if (index >= field_ids.size()) mismatch();
+    auto id = field_ids[index];
+    for (auto const& f : schema)
+      if (f.partition && f.id == id && f.type == field::kind::bigint)
+        result.emplace(id, BigIntValue::Get(value));
+  };
+  for (auto const& expr : parent->expressions)
+    inspect(inspect, *expr);
+  return result;
+}
 
 void register_paimon_option(duckdb::DBConfig& config)
 {

@@ -3,6 +3,7 @@
 
 #include "planner/paimon_metadata_provider.hpp"
 
+#include <map>
 #include <vector>
 
 namespace duckdb {
@@ -20,6 +21,7 @@ struct paimon_sql_request {
     std::string name;
     bool nullable;
     enum class kind { bigint, decimal12, decimal15, unsupported } type;
+    bool partition = false;
   };
   struct input {
     uint64_t table_index;
@@ -30,6 +32,7 @@ struct paimon_sql_request {
     // Opaque inputs cannot be re-authenticated. Compare the original handle
     // within this planning attempt, without retaining or dereferencing it.
     uintptr_t opaque_bind = 0;
+    std::map<int32_t, int64_t> partition_equals(duckdb::LogicalOperator const* parent) const;
   };
   std::vector<input> inputs;
   // Set on the planner thread before the first native preparation request.

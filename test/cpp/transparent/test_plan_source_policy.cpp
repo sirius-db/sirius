@@ -22,6 +22,7 @@
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/paimon_resources.hpp"
+#include "planner/paimon_sql.hpp"
 #include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/preparation_test_support.hpp"
 #include "sirius_context.hpp"
@@ -54,7 +55,12 @@
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parallel/thread_context.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/expression/bound_comparison_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
+#include <duckdb/planner/operator/logical_filter.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <parquet_extension.hpp>
 
@@ -1375,6 +1381,53 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
   check_runtime_failure_fallback("QueryBegin: transparent_execution");
 }
 #endif
+
+TEST_CASE("Paimon partition equality uses the optimized scan binding and keeps the residual",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace duckdb;
+  using request = sirius::planner::paimon_sql_request;
+  using kind    = request::field::kind;
+  request::input scan{7,
+                      std::nullopt,
+                      {{0, "k", false, kind::bigint},
+                       {1, "v", false, kind::bigint},
+                       {2, "p", true, kind::bigint, true},
+                       {3, "q", false, kind::bigint, true}},
+                      {1, 3, 2},
+                      nullptr};
+  auto equality =
+    [](idx_t index, Value value, bool reverse = false, idx_t table = 7, idx_t depth = 0) {
+      unique_ptr<Expression> col = make_uniq<BoundColumnRefExpression>(
+        LogicalType::BIGINT, ColumnBinding(TableIndex(table), ProjectionIndex(index)), depth);
+      unique_ptr<Expression> constant = make_uniq<BoundConstantExpression>(std::move(value));
+      if (reverse) std::swap(col, constant);
+      return BoundComparisonExpression::Create(
+        ExpressionType::COMPARE_EQUAL, std::move(col), std::move(constant));
+    };
+  LogicalFilter filter;
+  filter.expressions.push_back(equality(0, Value::BIGINT(102)));
+  filter.expressions.push_back(equality(2, Value::BIGINT(10), true, 8));
+  filter.expressions.push_back(equality(1, Value::BIGINT(20), false, 7, 1));
+  filter.expressions.push_back(equality(2, Value(LogicalType::BIGINT)));
+  filter.expressions.push_back(
+    make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR,
+                                          equality(1, Value::BIGINT(10)),
+                                          equality(2, Value::BIGINT(20))));
+  CHECK(scan.partition_equals(&filter).empty());
+  filter.expressions.push_back(
+    make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+                                          equality(1, Value::BIGINT(0)),
+                                          equality(2, Value::BIGINT(999), true)));
+  auto residual = filter.expressions.back()->Copy();
+  auto selected = scan.partition_equals(&filter);
+  REQUIRE(selected.size() == 2);
+  CHECK(selected.at(2) == 999);
+  CHECK(selected.at(3) == 0);
+  CHECK(filter.expressions.size() == 6);
+  CHECK(residual->Equals(*filter.expressions.back()));
+  CHECK(scan.partition_equals(nullptr).empty());
+}
 
 TEST_CASE("Paimon shares effective space limits once and keeps physical group capacity",
           "[transparent][policy][paimon_sql_policy]")
