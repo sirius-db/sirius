@@ -30,5 +30,7 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   std::function<void(std::shared_ptr<void const> const&)> start_group,
   std::function<void(std::shared_ptr<void const> const&)> finish_group,
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident,
-  std::function<group_capacity()> available = {});
+  std::function<group_capacity()> available                               = {},
+  std::function<void(std::shared_ptr<void const> const&)> notify_prepared = {},
+  uint64_t dv_capacity_bytes                                              = 0);
 }  // namespace sirius::op::scan::paimon_parquet

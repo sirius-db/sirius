@@ -20,6 +20,58 @@ append_split example()
           append_split::eligibility::independent_append};
 }
 
+TEST_CASE("Paimon ready work drains without waiting for a slow first file",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  struct unit {
+    group_size charge{1};
+    std::shared_ptr<int> lease;
+  };
+  ready_window<unit> queue(2);
+  auto token   = std::make_shared<int>(0);
+  auto publish = [&](size_t i) {
+    auto v   = std::make_unique<unit>();
+    v->lease = token;
+    queue.publish(i, std::move(v), [&](unit&, size_t depth) { *token = int(depth); });
+  };
+  auto drain = [&](size_t i) { return queue.drain(i, [](auto&, auto&) { return true; }); };
+  REQUIRE(drain(0).empty());
+  publish(2);
+  REQUIRE(*token == 1);
+  REQUIRE_THROWS_AS(publish(2), std::logic_error);
+  publish(3);
+  REQUIRE(*token == 2);
+  REQUIRE_THROWS_AS(publish(1), std::logic_error);
+  {
+    auto ready = drain(2);
+    REQUIRE(ready.size() == 2);
+    REQUIRE(drain(3).empty());
+    REQUIRE(token.use_count() == 3);
+  }
+  REQUIRE(token.use_count() == 1);
+  publish(0);
+  publish(4);
+  REQUIRE(drain(0).size() == 1);
+  queue.discard(4);
+  REQUIRE(token.use_count() == 1);
+  REQUIRE(drain(4).empty());
+  publish(1);
+  REQUIRE(drain(1).size() == 1);
+}
+
+TEST_CASE("Paimon preparation units reflect remaining work and parallel capacity",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  group_limits limits{};
+  limits.execution_slots   = 4;
+  limits.preparation_depth = 8;
+  REQUIRE(preparation_width(320, limits, {0, 0, 8}) == 10);
+  REQUIRE(preparation_width(320, limits, {0, 0, 2}) == 40);
+  limits.execution_slots = 8;
+  REQUIRE(preparation_width(320, limits, {0, 0, 2}) == 20);
+  REQUIRE(preparation_width(3, limits, {0, 0, 2}) == 1);
+}
+
 TEST_CASE("Paimon append validates independent reads and unambiguous mappings",
           "[scan][paimon_append][paimon_append_host]")
 {

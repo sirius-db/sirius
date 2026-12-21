@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <system_error>
 #include <utility>
@@ -273,6 +274,61 @@ auto reserve_prefix(group_size& charge, size_t& attempts, Reserve const& reserve
   ++attempts;
   return reserve(charge);
 }
+
+// Split an execution share across the available preparation lanes. Keep
+// enough independent jobs for a slow lane, including as the tail drains.
+inline size_t preparation_width(size_t remaining, group_limits limits, group_capacity free)
+{
+  auto lanes = std::min<uint64_t>(limits.preparation_depth, std::max<size_t>(1, free.window));
+  auto share = 1 + (remaining - 1) / limits.execution_slots;
+  return 1 + (share - 1) / lanes;
+}
+
+// The coordinator already queues completion tickets and gates output. Index
+// their payloads only until the first eligible ticket drains them. Never wait
+// for a missing neighbour. A ticket absorbed by another returns no batch.
+template <class T>
+class ready_window {
+ public:
+  explicit ready_window(size_t depth) : depth_(depth) {}
+
+  template <class Stamp>
+  void publish(size_t key, std::unique_ptr<T> value, Stamp stamp)
+  {
+    std::lock_guard lock(mutex_);
+    if (ready_.size() >= depth_ || ready_.contains(key))
+      throw std::logic_error("Invalid Paimon ready window");
+    stamp(*value, ready_.size() + 1);
+    ready_.try_emplace(key, std::move(value));
+  }
+
+  void discard(size_t key) noexcept
+  {
+    typename decltype(ready_)::node_type retired;
+    std::lock_guard lock(mutex_);
+    retired = ready_.extract(key);
+  }
+
+  template <class Fits>
+  std::vector<std::unique_ptr<T>> drain(size_t first, Fits fits)
+  {
+    std::vector<std::unique_ptr<T>> batch;
+    std::lock_guard lock(mutex_);
+    auto it = ready_.find(first);
+    while (it != ready_.end() && it->first == first &&
+           (batch.empty() || fits(*batch.front(), *it->second))) {
+      first += it->second->charge.files;
+      batch.push_back(std::move(it->second));
+      it = ready_.erase(it);
+    }
+    return batch;
+  }
+
+ private:
+  size_t depth_;
+  std::mutex mutex_;
+  std::map<size_t, std::unique_ptr<T>> ready_;
+};
 
 struct open_pressure {
   int error{};

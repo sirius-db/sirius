@@ -83,12 +83,13 @@ struct group_capacity {
   uint64_t host_bytes, device_bytes;
   size_t window;
   size_t positions{SIZE_MAX};  // Free execution + waiting positions, including this claim.
+  uint64_t dv_bytes{};
 };
 
 struct group_size {
   std::size_t files{};
   uint64_t rows{}, compressed_bytes{}, host_bytes{}, device_bytes{}, bitmap_bytes{},
-    delivery_bytes{}, reduction_bytes{}, partition_bytes{};
+    delivery_bytes{}, reduction_bytes{}, partition_bytes{}, dv_bytes{};
 
   // device_bytes is the full grant. Neither the reduction nor the final
   // pipeline copy may lend space to the decoder.

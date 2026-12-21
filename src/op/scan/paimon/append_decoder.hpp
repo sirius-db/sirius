@@ -30,6 +30,13 @@ struct group_owner {
 #ifdef SIRIUS_PAIMON_MOR
 struct merge_layout;
 #endif
+// Only allocated for diagnostic runs. Times are steady-clock nanoseconds.
+struct file_timing {
+  uint64_t task{}, active{}, depth{}, loads{};
+  int64_t begin{}, open{}, trailer{}, fetch{}, parse{}, schema{}, row_groups{}, ready{};
+  int64_t dv_begin{}, dv_read{}, dv_bitmap{}, dv_release{}, dv_end{};
+};
+
 struct prepared_group final : group_owner, scan_info {
   prepared_group(group_owner owner, std::vector<fadvise_entry> hints);
   // Scheduled units are numbered in claim order within a contract and generation.
@@ -55,6 +62,7 @@ struct prepared_group final : group_owner, scan_info {
   uint64_t buffer_limit{};
   row_lineage positions;
   parquet_read_metrics metrics;
+  std::vector<file_timing> timings;
 #ifdef SIRIUS_PAIMON_DV
   std::vector<file_deletions> deletions;
 #endif

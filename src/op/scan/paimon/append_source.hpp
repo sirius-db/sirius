@@ -32,6 +32,8 @@ struct group_hooks {
   std::function<void(std::shared_ptr<void const> const&)> start_group, finish_group;
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident;
   std::function<group_capacity()> available;
+  std::function<void(std::shared_ptr<void const> const&)> notify_prepared{};
+  uint64_t dv_capacity_bytes{};
 };
 
 // The metadata worker reads each DV against the admitted original file positions.
@@ -40,9 +42,9 @@ struct keyed_read {
   std::function<merge_layout(size_t)> merge;
 #endif
 #ifdef SIRIUS_PAIMON_DV
-  std::function<std::vector<file_deletions>(prepared_group const&,
-                                            scan_manager::preparation_stop_token)>
+  std::function<std::vector<file_deletions>(prepared_group&, scan_manager::preparation_stop_token)>
     read;
+  std::function<uint64_t(size_t, size_t)> scratch{};
 #endif
 };
 

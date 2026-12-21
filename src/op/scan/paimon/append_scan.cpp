@@ -107,6 +107,23 @@ void trace_decode(prepared_group const& g,
            << std::chrono::duration_cast<ns>(m.joined - m.issued).count() << R"(,"decode_join_ns":)"
            << std::chrono::duration_cast<ns>(m.retired - m.decode_begin).count();
     }
+    if (!g.timings.empty()) {
+      auto const& t     = g.timings.at(i);
+      auto const submit = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            g.metrics.decode_begin.time_since_epoch())
+                            .count();
+      if (submit < t.ready) throw std::logic_error("Missing Paimon decode submission");
+      line << R"(,"prepare_task":)" << t.task << R"(,"prepare_begin_ns":)" << t.begin
+           << R"(,"prepare_active":)" << t.active << R"(,"ready_depth":)" << t.depth
+           << R"(,"open_ns":)" << t.open << R"(,"trailer_ns":)" << t.trailer
+           << R"(,"footer_loads":)" << t.loads << R"(,"footer_read_ns":)" << t.fetch
+           << R"(,"footer_parse_ns":)" << t.parse << R"(,"schema_ns":)" << t.schema
+           << R"(,"row_group_ns":)" << t.row_groups << R"(,"ready_ns":)" << t.ready
+           << R"(,"gpu_submit_ns":)" << submit << R"(,"ready_to_submit_ns":)" << submit - t.ready
+           << R"(,"dv_begin_ns":)" << t.dv_begin << R"(,"dv_read_ns":)" << t.dv_read
+           << R"(,"dv_bitmap_ns":)" << t.dv_bitmap << R"(,"dv_release_ns":)" << t.dv_release
+           << R"(,"dv_end_ns":)" << t.dv_end;
+    }
     if (layout) {
       auto file    = g.first_file + i;
       auto segment = layout->segment(file);
@@ -450,31 +467,50 @@ class append_source final : public gpu_ingestible {
     keyed_read keyed;
 #ifdef SIRIUS_PAIMON_DV
     if (plan_->admission == paimon_append_plan::decision::raw_dv) {
-      keyed.read = [plan = plan_, layout = layout_](prepared_group const& g,
+      keyed.scratch = [plan = plan_](size_t split, size_t file) {
+        auto descriptor = plan->descriptor(split);
+        if (!descriptor) throw std::invalid_argument("Missing Paimon DV descriptor");
+        return dv::read_pool_bytes(descriptor->Files().at(file));
+      };
+      keyed.read = [plan = plan_, layout = layout_](prepared_group& g,
                                                     scan_manager::preparation_stop_token stop) {
-        auto first = g.first_file;
-        auto index = g.split->split_index;
-        if (layout) {
-          index     = layout->segment(first);
-          auto last = layout->segment(first + g.charge.files - 1);
-          if (index != last) {
-            if (first != layout->start(index) || first + g.charge.files != layout->ends.at(last))
-              throw std::logic_error("Incomplete Paimon DV batch");
-            std::vector<paimon::SplitReadDescriptor const*> descriptors;
-            descriptors.reserve(last - index + 1);
-            for (auto i = index; i <= last; ++i)
-              descriptors.push_back(plan->descriptor(i));
-            return read_sdk_deletions(
-              plan->dv_mutex(), descriptors, g.positions, g.charge.bitmap_bytes, stop.token());
+        size_t first = g.first_file;
+        size_t index = g.split->split_index;
+        std::vector<dv::read_timing> timings(g.timings.size());
+        auto read = [&] {
+          if (layout) {
+            index     = layout->segment(first);
+            auto last = layout->segment(first + g.charge.files - 1);
+            if (index != last) {
+              if (first != layout->start(index) || first + g.charge.files != layout->ends.at(last))
+                throw std::logic_error("Incomplete Paimon DV batch");
+              std::vector<paimon::SplitReadDescriptor const*> descriptors;
+              descriptors.reserve(last - index + 1);
+              for (auto i = index; i <= last; ++i)
+                descriptors.push_back(plan->descriptor(i));
+              return read_sdk_deletions(
+                descriptors, g.positions, g.charge.bitmap_bytes, stop.token(), timings);
+            }
+            first -= layout->start(index);
           }
-          first -= layout->start(index);
+          return read_sdk_deletions(plan->descriptor(index),
+                                    first,
+                                    g.positions,
+                                    g.charge.bitmap_bytes,
+                                    stop.token(),
+                                    timings);
+        };
+        auto masks = read();
+        for (size_t i = 0; i < timings.size(); ++i) {
+          auto& t       = g.timings[i];
+          auto const& d = timings[i];
+          t.dv_begin    = d.begin_ns;
+          t.dv_read     = d.read_ns;
+          t.dv_bitmap   = d.bitmap_ns;
+          t.dv_release  = d.release_ns;
+          t.dv_end      = d.end_ns;
         }
-        return read_sdk_deletions(plan->dv_mutex(),
-                                  plan->descriptor(index),
-                                  first,
-                                  g.positions,
-                                  g.charge.bitmap_bytes,
-                                  stop.token());
+        return masks;
       };
     }
 #endif
@@ -638,7 +674,9 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   std::function<void(std::shared_ptr<void const> const&)> start_group,
   std::function<void(std::shared_ptr<void const> const&)> finish_group,
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident,
-  std::function<group_capacity()> available)
+  std::function<group_capacity()> available,
+  std::function<void(std::shared_ptr<void const> const&)> notify_prepared,
+  uint64_t dv_capacity_bytes)
 {
   return std::make_shared<append_source>(std::move(plan),
                                          contract,
@@ -651,6 +689,8 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
                                                      std::move(start_group),
                                                      std::move(finish_group),
                                                      std::move(reserve_resident),
-                                                     std::move(available)});
+                                                     std::move(available),
+                                                     std::move(notify_prepared),
+                                                     dv_capacity_bytes});
 }
 }  // namespace sirius::op::scan::paimon_parquet

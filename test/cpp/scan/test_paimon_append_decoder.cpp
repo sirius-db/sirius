@@ -973,6 +973,85 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   REQUIRE(run.live.load() == 0);
 }
 
+TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files independent",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  for (int i = 0; i < 4; ++i)
+    f.write(100 + i);
+  f.limits.preparation_depth = 4;
+  f.limits.handle_share      = 8;
+  auto layout                = std::make_shared<read_layout>();
+  layout->ends               = {1, 2, 3, 4};
+  layout->partition_breaks   = {3};
+  std::vector<std::weak_ptr<int>> leases;
+  size_t started = 0, finished = 0;
+  group_hooks hooks{};
+  hooks.available   = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 4}; };
+  hooks.start_group = [&](auto const&) { ++started; };
+  hooks.finish_group = [&](auto const&) { ++finished; };
+  auto source        = make_packed_append_source(
+    {f.split},
+    42,
+    17,
+    f.limits,
+    [&](group_size const& g) {
+      REQUIRE(g.files == 1);
+      auto lease = std::make_shared<int>(0);
+      leases.push_back(lease);
+      return lease;
+    },
+    [](auto) {},
+    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+    hooks,
+    {},
+    layout);
+  auto claim  = [&] { return std::get<sm::preparation_job>(source.try_claim()); };
+  auto slow   = claim();
+  auto first  = claim().run({});
+  auto second = claim().run({});
+  auto last   = claim().run({});
+  REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+  SECTION("abandonment releases queued and not yet opened units")
+  {
+    first.reset();
+    second.reset();
+    last.reset();
+    slow = sm::preparation_job{};
+    for (auto const& lease : leases)
+      REQUIRE(lease.expired());
+    return;
+  }
+  size_t cursor = 0;
+  auto drain    = [&](auto& input) { return source.coalescer->advance(*input, cursor, 1).batch; };
+  auto batch    = drain(first);
+  REQUIRE(batch);
+  REQUIRE(append_identity(*batch)->first_file == 1);
+  REQUIRE(append_identity(*batch)->files == 2);
+  REQUIRE_FALSE(drain(second));
+  auto tail = drain(last);
+  REQUIRE(append_identity(*tail)->first_file == 3);
+  REQUIRE(append_identity(*tail)->files == 1);
+  auto late = slow.run({});
+  auto head = drain(late);
+  REQUIRE(append_identity(*head)->first_file == 0);
+  REQUIRE(append_identity(*head)->files == 1);
+  REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  rmm::cuda_stream stream;
+  auto result =
+    decode_scheduled(*batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {});
+  REQUIRE(started == 2);
+  REQUIRE(finished == 2);
+  check_output(*result, *f.split, 1);
+  REQUIRE_FALSE(leases[1].expired());
+  REQUIRE_FALSE(leases[2].expired());
+  result.reset();
+  head.reset();
+  tail.reset();
+  for (auto const& lease : leases)
+    REQUIRE(lease.expired());
+}
+
 TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or waiting",
           "[scan][paimon_append][paimon_append_schedule]")
 {

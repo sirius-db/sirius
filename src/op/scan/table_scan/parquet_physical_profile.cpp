@@ -184,7 +184,8 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   std::string const& identity,
   cudf::io::parquet_reader_options const& options,
   bool* cache_hit,
-  std::stop_token stop)
+  std::stop_token stop,
+  parquet_footer_timing* timing)
 {
   auto const observed_identity = source.get_io_object().identity_cache_key();
   // Profile all schema-affecting reader options. Custom nested column schemas
@@ -240,7 +241,10 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   }
   if (cache_hit) *cache_hit = false;
   auto build = [&]() -> std::shared_ptr<cucascade::io::io_object_metadata> {
-    auto footer = fetch_plaintext_parquet_footer(source, contract, identity);
+    using clock  = std::chrono::steady_clock;
+    auto start   = timing ? clock::now() : clock::time_point{};
+    auto footer  = fetch_plaintext_parquet_footer(source, contract, identity);
+    auto fetched = timing ? clock::now() : clock::time_point{};
     crypto_reader probe({footer->data(), footer->size()});
     auto encryption = probe.read();
     if (!encryption.complete || probe.original_schema().empty()) {
@@ -265,6 +269,11 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
                                                      probe.original_logical_annotations(),
                                                      observed_identity,
                                                      probe.original_required_fields());
+    if (timing) {
+      timing->fetch += fetched - start;
+      timing->parse += clock::now() - fetched;
+      ++timing->loads;
+    }
     return result;
   };
   auto metadata = use_cache && source.io_ctx()
