@@ -37,6 +37,7 @@ An operator's position in a pipeline is determined by `sirius_engine::initialize
 | `get_next_task_input_data()` | Claims input for a task or returns no input |
 | `all_ports_empty()` | Checks for empty input repositories by default. Overrides can account for pending input-free work |
 
+The [operator header](../../src/op/sirius_physical_operator.hpp) defines the `TaskCreationHint` enum and the `task_creation_hint` struct.
 See [Task Creator](task-creator.md) for how these methods affect pipeline completion.
 
 ## Output ordering
