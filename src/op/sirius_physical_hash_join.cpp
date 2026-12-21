@@ -4276,23 +4276,18 @@ void sirius_physical_hash_join::count_probe_matches(
 }
 
 std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
-  rmm::device_uvector<std::int64_t>&& counts,
+  rmm::device_uvector<std::int64_t> counts,
   cudf::table_view const& build_view,
   ::cuda::stream_ref stream) const
 {
   fill_unmatched_counts(counts, _build_counts->unmatched_fill, stream);
   auto const rows = static_cast<cudf::size_type>(counts.size());
-  auto values =
-    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
-                                   rows,
-                                   counts.release(),
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
-                                   0);
   // Equal build keys, NULLs among them, make one group: P build rows each carry the key's count.
   cudf::groupby::groupby grouped(cudf::table_view({build_view.column(_build_counts->build_key)}),
                                  cudf::null_policy::INCLUDE);
   std::vector<cudf::groupby::aggregation_request> requests(1);
-  requests[0].values = values->view();
+  requests[0].values =
+    cudf::column_view{cudf::data_type{cudf::type_id::INT64}, rows, counts.data(), nullptr, 0};
   requests[0].aggregations.push_back(cudf::make_sum_aggregation<cudf::groupby_aggregation>());
   auto [keys, results] = grouped.aggregate(requests, stream);
   auto columns         = keys->release();

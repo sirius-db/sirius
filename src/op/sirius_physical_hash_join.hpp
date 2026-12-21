@@ -810,7 +810,7 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
                            cudf::device_span<cudf::size_type const> build_rows,
                            ::cuda::stream_ref stream) const;
   /// `[build key, BIGINT count]` from per-build-row match counts, one row per distinct key.
-  std::unique_ptr<cudf::table> build_count_table(rmm::device_uvector<std::int64_t>&& counts,
+  std::unique_ptr<cudf::table> build_count_table(rmm::device_uvector<std::int64_t> counts,
                                                  cudf::table_view const& build_view,
                                                  ::cuda::stream_ref stream) const;
   /// Free a streamed RIGHT partition once its unmatched rows are emitted.
