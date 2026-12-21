@@ -165,7 +165,7 @@ option(SIRIUS_ENABLE_MELD_UNITS "Run pipelines through Meld's execution units"
        OFF)
 # The Meld commit Sirius is built and tested against. A checkout that does not
 # contain it is refused; a later one is built with a warning.
-set(SIRIUS_MELD_COMMIT 90bace6ad486b77974a5eac9d941ca6087c8818f)
+set(SIRIUS_MELD_COMMIT af95eb3489de64f6685dee4b80adca15298519a1)
 option(SIRIUS_MELD_COMMIT_CHECK
        "Refuse a Meld checkout that does not contain SIRIUS_MELD_COMMIT" ON)
 if(SIRIUS_ENABLE_MELD_UNITS)
@@ -230,6 +230,13 @@ if(SIRIUS_ENABLE_MELD_UNITS)
   get_directory_property(
     SIRIUS_MELD_INCLUDE_DIRS DIRECTORY "${SIMPATICO_MELD_SOURCE_DIR}"
                                        INCLUDE_DIRECTORIES)
+  # The group table over a key range a batch is known to span, which Meld ships
+  # beside its libraries rather than in them, and which reads Meld's headers
+  # through that tree's directories too.
+  add_subdirectory("${SIMPATICO_MELD_SOURCE_DIR}/apps/meld-group-range"
+                   "${CMAKE_BINARY_DIR}/meld-group-range" EXCLUDE_FROM_ALL)
+  target_include_directories(MeldGroupRange SYSTEM
+                             PRIVATE ${SIRIUS_MELD_INCLUDE_DIRS})
   endblock()
   message(
     STATUS "Sirius: Meld's execution units from ${SIMPATICO_MELD_SOURCE_DIR}")
