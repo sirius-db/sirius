@@ -57,6 +57,7 @@
 #include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/lake_scan_source.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
@@ -2555,6 +2556,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   // it wherever Sirius is loaded, not just on the FFI's embedded DuckDB, so a fragment plan binds
   // on the transparent path too.
   sirius::exec::register_stream_source_function(instance);
+  sirius::planner::register_lake_scan_function(instance);
   // sirius_generate(...): synthetic data produced on the GPU by the GENERATOR source.
   sirius::op::scan::generator::register_generate_function(instance);
   // COPY ... (FORMAT sirius_discard): runs a query and drops its rows.

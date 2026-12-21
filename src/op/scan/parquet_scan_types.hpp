@@ -54,6 +54,10 @@
 #include <utility>
 #include <vector>
 
+namespace sirius::op::scan::lake {
+struct scan_observer;
+class statement_report;
+}  // namespace sirius::op::scan::lake
 namespace sirius::scan_manager {
 class sirius_scan_manager;
 }  // namespace sirius::scan_manager
@@ -71,6 +75,12 @@ namespace sirius::op::scan {
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
+struct declared_read {
+  std::vector<std::uint64_t> file_bytes;          ///< In resolved_file_paths order.
+  std::shared_ptr<lake::scan_observer> observer;  ///< May be null.
+  std::shared_ptr<lake::statement_report> report;
+};
+
 /**
  * @brief Parquet scan description; factory for @c parquet_gpu_ingestible.
  */
@@ -153,6 +163,8 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// A pinned table is matched by file set and column names; it knows neither the scan's byte
   /// ranges nor a declared type.
   bool cached_rows_allowed = true;
+  /// Only Lake scans carry a declaration here. A bound Parquet scan also checks its schema.
+  std::shared_ptr<declared_read const> declared;
 
   parquet_ingestible_table_info() = default;
 

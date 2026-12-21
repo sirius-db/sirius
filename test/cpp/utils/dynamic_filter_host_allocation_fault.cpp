@@ -27,13 +27,14 @@
 namespace {
 
 struct fault_state {
-  int scope            = 0;
-  std::size_t fail_at  = 0;
-  std::size_t observed = 0;
-  std::size_t largest  = 0;
-  std::size_t bytes    = 0;
-  bool inspecting      = false;
-  bool fired           = false;
+  int scope             = 0;
+  std::size_t fail_at   = 0;
+  std::size_t observed  = 0;
+  std::size_t largest   = 0;
+  std::size_t bytes     = 0;
+  std::size_t min_bytes = 0;
+  bool inspecting       = false;
+  bool fired            = false;
 };
 
 thread_local fault_state fault;
@@ -88,9 +89,15 @@ extern "C" void sirius_test_host_fault_arm(int scope, std::size_t ordinal) noexc
   fault = {.scope = scope, .fail_at = ordinal};
 }
 
+extern "C" void sirius_test_host_fault_min_bytes(std::size_t minimum) noexcept
+{
+  fault.min_bytes = minimum;
+}
+
 extern "C" std::size_t sirius_test_host_fault_disarm() noexcept
 {
-  fault.scope = 0;
+  fault.scope     = 0;
+  fault.min_bytes = 0;
   return fault.observed;
 }
 
@@ -106,15 +113,16 @@ void* operator new(std::size_t bytes)
   static auto const upstream = reinterpret_cast<allocator>(dlsym(RTLD_NEXT, "_Znwm"));
   if (upstream == nullptr) { std::abort(); }
   bool matches = false;
-  if (fault.scope != 0 && !fault.inspecting) {
+  if (fault.scope != 0 && bytes >= fault.min_bytes && !fault.inspecting) {
     fault.inspecting = true;
     matches          = matches_scope();
     fault.inspecting = false;
     if (matches) {
       if (bytes > fault.largest) { fault.largest = bytes; }
       if (++fault.observed == fault.fail_at) {
-        fault.scope = 0;
-        fault.fired = true;
+        fault.scope     = 0;
+        fault.min_bytes = 0;
+        fault.fired     = true;
         throw std::bad_alloc{};
       }
     }
