@@ -3,6 +3,12 @@
 
 #include "op/scan/paimon/append_group.hpp"
 
+#ifdef SIRIUS_PAIMON_DV
+#include "op/scan/paimon/paimon_append_plan.hpp"
+
+#include <functional>
+#endif
+
 #include <atomic>
 #include <cerrno>
 #include <deque>
@@ -13,6 +19,26 @@
 
 namespace sirius::op::scan::paimon_parquet {
 using physical_inputs = std::vector<std::shared_ptr<append_split const>>;
+
+#ifdef SIRIUS_PAIMON_DV
+inline void bind_dv_files(append_split const& split,
+                          std::function<uint64_t(size_t, size_t)> const& scratch,
+                          uint64_t capacity,
+                          std::vector<std::string>& paths)
+{
+  // Original descriptor coordinates, before packing or starting a worker.
+  // SDK reads within a job are sequential. Live contention belongs to reserve_group.
+  for (size_t file = 0; file < split.files.size(); ++file) {
+    auto bytes = scratch(split.split_index, file);
+    if (bytes > capacity)
+      throw paimon_planning_error(
+        paimon_refusal::limit,
+        "Paimon DV split " + std::to_string(split.split_index) + " file " + std::to_string(file) +
+          " needs " + std::to_string(bytes) + " bytes, available " + std::to_string(capacity));
+    paths.push_back(split.files[file].path);
+  }
+}
+#endif
 
 // Flatten only the physical read order. The plan still owns all original
 // descriptors. Offsets recover their exact coordinates, including on retry.

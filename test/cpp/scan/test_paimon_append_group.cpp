@@ -20,6 +20,51 @@ append_split example()
           append_split::eligibility::independent_append};
 }
 
+#ifdef SIRIUS_PAIMON_DV
+TEST_CASE("Paimon binds DV scratch per original file before registration",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  namespace scan = sirius::op::scan;
+  append_split split{1,
+                     0,
+                     0,
+                     {{0, "k", 0, 0, false},
+                      {1, "v", 0, 0, true},
+                      {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                      {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                      {1073741823, "_KEY_k", 0, 0, false}},
+                     {{"/a", 1024, 1, 0}, {"/b", 1024, 1, 0}},
+                     append_split::eligibility::raw_dv,
+                     append_split::mapping::field_ids,
+                     2};
+  std::vector<std::string> paths;
+  std::vector<std::pair<size_t, size_t>> seen;
+  auto scratch = [&](size_t index, size_t file) -> uint64_t {
+    seen.emplace_back(index, file);
+    return index == 0 ? 0 : 60 + file;
+  };
+  bind_dv_files(split, scratch, 0, paths);
+  REQUIRE(paths == std::vector<std::string>{"/a", "/b"});
+  split.split_index = 1;
+  split.files       = {{"/c", 1024, 1, 0}, {"/d", 1024, 1, 0}};
+  try {
+    bind_dv_files(split, scratch, 60, paths);
+    FAIL("oversized final file accepted");
+  } catch (scan::paimon_planning_error const& e) {
+    CHECK(e.reason == scan::paimon_refusal::limit);
+    CHECK(std::string{e.what()} == "Paimon DV split 1 file 1 needs 61 bytes, available 60");
+  }
+  REQUIRE(seen == std::vector<std::pair<size_t, size_t>>{{0, 0}, {0, 1}, {1, 0}, {1, 1}});
+  paths.clear();
+  bind_dv_files(split, scratch, 61, paths);  // Serial peak, not the sum.
+  REQUIRE(paths == std::vector<std::string>{"/c", "/d"});
+  auto malformed = [](size_t, size_t) -> uint64_t {
+    throw std::invalid_argument("invalid length");
+  };
+  REQUIRE_THROWS_AS(bind_dv_files(split, malformed, 0, paths), std::invalid_argument);
+}
+#endif
+
 TEST_CASE("Paimon ready work drains without waiting for a slow first file",
           "[scan][paimon_append][paimon_append_host]")
 {

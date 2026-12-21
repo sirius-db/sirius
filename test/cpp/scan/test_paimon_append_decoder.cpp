@@ -23,6 +23,9 @@
 #include <thrust/system/system_error.h>
 
 #include <paimon/fs/file_system_factory.h>
+#ifdef SIRIUS_PAIMON_DV
+#include <paimon/table/source/split_read_descriptor.h>
+#endif
 
 #include <fstream>
 #include <map>
@@ -1722,22 +1725,46 @@ TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
   REQUIRE(plan->admission == route);
   REQUIRE(plan->snapshot_id == snapshot);
   size_t grants = 0, registrations = 0, opens = 0;
-  auto reader = make_append_scan(
-    plan,
-    42,
-    {16, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
-    [&](group_size const& g) {
-      ++grants;
-      return std::make_shared<group_size>(g);
-    },
-    17,
-    [](auto) {},
-    2,
-    [&](auto...) { ++registrations; },
-    [](auto const&) {},
-    [](auto const&) {},
-    [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); },
-    [] { return group_capacity{4 << 20, 128 << 20, 1}; });
+  auto bind = [&](uint64_t capacity) {
+    return make_append_scan(
+      plan,
+      42,
+      {16, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
+      [&](group_size const& g) {
+        ++grants;
+        return std::make_shared<group_size>(g);
+      },
+      17,
+      [](auto) {},
+      2,
+      [&](auto...) { ++registrations; },
+      [](auto const&) {},
+      [](auto const&) {},
+      [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); },
+      [capacity] { return group_capacity{4 << 20, 128 << 20, 1, 1, capacity}; },
+      {},
+      capacity);
+  };
+  if (route == decision::raw_dv) {
+    bool masked = false;
+    for (auto const& split : plan->raw_splits) {
+      auto descriptor = plan->descriptor(split->split_index);
+      REQUIRE(descriptor);
+      for (auto const& f : descriptor->Files())
+        masked |= f.deletion.has_value();
+    }
+    if (masked) {
+      try {
+        bind(0);
+        FAIL("bound a masked scan without scratch");
+      } catch (scan::paimon_planning_error const& e) {
+        CHECK(e.reason == scan::paimon_refusal::limit);
+      }
+      REQUIRE(registrations == 0);
+      REQUIRE(grants == 0);
+    }
+  }
+  auto reader = bind(plan->dv_capacity_bytes());
   REQUIRE(reader->materialized_column_order() == std::vector<size_t>(ids.begin(), ids.end()));
   auto ctx    = sirius::test::make_test_local_ioctx();
   auto source = reader->make_preparation_source([&](std::string_view) {

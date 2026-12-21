@@ -414,11 +414,27 @@ class append_source final : public gpu_ingestible {
     if (width != std::max<size_t>(1, consumed) ||
         ((dv || merge) && limits_.partition_columns != parts.size()))
       throw std::invalid_argument("Paimon input does not match projection");
+    keyed_read keyed;
+#ifdef SIRIUS_PAIMON_DV
+    if (dv) {
+      keyed.scratch = [plan = plan_](size_t split, size_t file) {
+        auto descriptor = plan->descriptor(split);
+        if (!descriptor) throw std::invalid_argument("Missing Paimon DV descriptor");
+        return dv::read_pool_bytes(descriptor->Files().at(file));
+      };
+    }
+#endif
     for (size_t i = 0; i < inputs.size(); ++i) {
       auto const& split = *inputs[i];
       if (split.split_index != i || ((dv || merge || !parts.empty()) && !plan_->descriptor(i)) ||
           inputs[i].owner_before(plan_->owner) || plan_->owner.owner_before(inputs[i]))
         throw std::invalid_argument("Unbound Paimon split");
+#ifdef SIRIUS_PAIMON_DV
+      if (dv) {
+        bind_dv_files(split, keyed.scratch, hooks.dv_capacity_bytes, info_.paths);
+        continue;
+      }
+#endif
       for (auto const& f : split.files)
         info_.paths.push_back(f.path);
     }
@@ -434,7 +450,8 @@ class append_source final : public gpu_ingestible {
     }
     // Register all bounds before lowering. Only the IO context arrives later,
     // on the query thread before the coordinator can publish the first job.
-    source_ = build_source(std::move(reserve), std::move(bind_wakeup), std::move(hooks));
+    source_ =
+      build_source(std::move(reserve), std::move(bind_wakeup), std::move(hooks), std::move(keyed));
     target_ = source_.coalescer->target_batch_bytes();
   }
   std::pair<uint64_t, int64_t> identity() const noexcept { return {scan_id_, *plan_->snapshot_id}; }
@@ -459,21 +476,16 @@ class append_source final : public gpu_ingestible {
  private:
   preparation_source build_source(reserve_group reserve,
                                   std::function<void(scan_manager::preparation_wakeup)> bind_wakeup,
-                                  group_hooks hooks)
+                                  group_hooks hooks,
+                                  keyed_read keyed)
   {
     io::ioctx_resolver resolve = [slot = resolver_](std::string_view path) {
       return (*slot)(path);
     };
     // Each split aliases the SDK plan owner. The existing group_owner keeps
     // this alias and the budget lease through the last read of the device view.
-    keyed_read keyed;
 #ifdef SIRIUS_PAIMON_DV
     if (plan_->admission == paimon_append_plan::decision::raw_dv) {
-      keyed.scratch = [plan = plan_](size_t split, size_t file) {
-        auto descriptor = plan->descriptor(split);
-        if (!descriptor) throw std::invalid_argument("Missing Paimon DV descriptor");
-        return dv::read_pool_bytes(descriptor->Files().at(file));
-      };
       keyed.read = [plan = plan_, layout = layout_](prepared_group& g,
                                                     scan_manager::preparation_stop_token stop) {
         size_t first = g.first_file;
