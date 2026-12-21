@@ -76,7 +76,8 @@ void pipelineable_operator_data::adopt_row_identity(pipelineable_operator_data c
       "pipelineable_operator_data: a row-preserving replacement must replace each batch in place");
   }
   if (auto const device = source.get_preferred_device_id()) { set_preferred_device_id(*device); }
-  _position = source._position;
+  _position         = source._position;
+  _whole_row_groups = source._whole_row_groups;
   // The replacement holds the same rows for the same consumer, so it is read the same way.
   _materialize_on_gpu = source._materialize_on_gpu;
   _replaced_batch_ids.clear();
