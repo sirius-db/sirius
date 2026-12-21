@@ -564,8 +564,8 @@ class append_source final : public gpu_ingestible {
     }
     // A packed split holds all files and only the first tuple. Recover the
     // original descriptor for this accepted range, including retried tails.
-    if (layout_ && layout_->partition_prefix(group->first_file, group->files) != group->files)
-      throw std::invalid_argument("Paimon group spans partitions");
+    if (layout_ && !layout_->accepts(group->first_file, group->files, expected->admission))
+      throw std::invalid_argument("Paimon group crosses a partition or partial DV descriptor");
     auto const& original =
       *plan_->raw_splits.at(layout_ ? layout_->segment(group->first_file) : group->split_index);
     running_group running;

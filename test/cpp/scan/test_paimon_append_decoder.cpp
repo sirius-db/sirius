@@ -2264,6 +2264,53 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
   }
 
+  SECTION("ready DV fragments cannot absorb the next descriptor")
+  {
+    fixture tmp;
+    for (size_t i = 0; i < 2; ++i) {
+      auto copy = split->files[i];
+      copy.path = (fs::path(tmp.dir) / std::to_string(i)).string();
+      fs::copy_file(split->files[i].path, copy.path);
+      split->files.push_back(copy);
+    }
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {2, 4};
+    limits.preparation_depth = 4;
+    auto source              = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [](auto const&) { return std::make_shared<int>(1); },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      {.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 4, 4}; }},
+      {.read =
+                      [](prepared_group const& g, sm::preparation_stop_token) {
+           REQUIRE(g.charge.files == 1);
+           return std::vector<file_deletions>{{g.positions.domain()->files.at(0), no_deletions{}}};
+         }},
+      layout);
+    auto slow = std::get<sm::preparation_job>(source.try_claim());
+    auto one  = std::get<sm::preparation_job>(source.try_claim()).run({});
+    auto two  = std::get<sm::preparation_job>(source.try_claim()).run({});
+    two->preparation_accounted();
+    auto take = [&](auto& ticket, size_t first, size_t count) {
+      size_t cursor = 0;
+      auto batch    = source.coalescer->advance(*ticket, cursor, 1).batch;
+      REQUIRE(batch);
+      REQUIRE(append_identity(*batch)->first_file == first);
+      REQUIRE(append_identity(*batch)->files == count);
+    };
+    take(one, 1, 1);  // [1,3) is forbidden. File 2 must remain ready.
+    auto three = std::get<sm::preparation_job>(source.try_claim()).run({});
+    three->preparation_accounted();
+    take(two, 2, 2);
+    auto zero = slow.run({});
+    take(zero, 0, 1);
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  }
+
   SECTION("a packed DV read can shorten inside its first descriptor and resume the tail")
   {
     fixture tmp;

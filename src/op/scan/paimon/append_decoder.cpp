@@ -511,7 +511,7 @@ class ready_ticket final : public scan_info {
         bound.include(b.available, b.granted_host, b.granted_device);
         if (chunks > limits.workspace_bytes ||
             b.projected_chunks > limits.workspace_bytes - chunks ||
-            reads_->layout->partition_prefix(first_, count) != count ||
+            !reads_->layout->accepts(first_, count, a.split->admission) ||
             a.sources.front().metadata->schema != b.sources.front().metadata->schema)
           return false;
         auto const& split = *a.split;

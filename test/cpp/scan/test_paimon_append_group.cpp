@@ -67,6 +67,23 @@ TEST_CASE("Paimon ready work drains without waiting for a slow first file",
   REQUIRE(drain(1).size() == 1);
 }
 
+TEST_CASE("Paimon ready DV batches cross only whole descriptors in one partition",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  using route = append_split::eligibility;
+  read_layout layout{{2, 4}};
+  CHECK_FALSE(layout.accepts(1, 2, route::raw_dv));  // [1,3)
+  CHECK_FALSE(layout.accepts(1, 3, route::raw_dv));  // [1,4)
+  CHECK_FALSE(layout.accepts(0, 3, route::raw_dv));  // [0,3)
+  CHECK(layout.accepts(0, 4, route::raw_dv));
+  CHECK(layout.accepts(1, 1, route::raw_dv));
+  CHECK(layout.accepts(2, 1, route::raw_dv));
+  CHECK(layout.accepts(1, 2, route::independent_append));
+  layout.partition_breaks = {2};
+  CHECK_FALSE(layout.accepts(0, 4, route::raw_dv));
+  CHECK_FALSE(layout.accepts(0, 4, route::independent_append));
+}
+
 TEST_CASE("Paimon DV protects a large singleton without inflating later small files",
           "[scan][paimon_append][paimon_append_host]")
 {

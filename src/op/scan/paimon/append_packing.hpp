@@ -33,6 +33,13 @@ struct read_layout {
   }
   size_t start(size_t i) const { return i ? ends.at(i - 1) : 0; }
 
+  bool accepts(size_t first, size_t width, append_split::eligibility route) const
+  {
+    // Joining ready jobs can cross a boundary even when each claim was legal.
+    return partition_prefix(first, width) == width &&
+           (route != append_split::eligibility::raw_dv || prefix(first, width) == width);
+  }
+
   bool can_cut(size_t first, size_t position) const
   {
     return position <= ends[segment(first)] ||
