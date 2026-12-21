@@ -52,7 +52,7 @@ void validate_schema(edge_id edge, exchange_schema const& schema)
   }
 }
 
-void check_schema(exchange_input const& input, exchange_output const& output)
+void check_edge_contract(exchange_input const& input, exchange_output const& output)
 {
   if (input.schema.size() != output.schema.size()) {
     throw invalid_input_exception(
@@ -73,6 +73,10 @@ void check_schema(exchange_input const& input, exchange_output const& output)
         actual.type.to_string(),
         actual.nullable);
     }
+  }
+  if (input.logical_slots &&
+      std::ranges::find(*input.logical_slots, output.slot) == input.logical_slots->end()) {
+    throw invalid_input_exception("edge {} has no sender slot {}", input.edge, output.slot);
   }
 }
 
@@ -166,6 +170,10 @@ void validate_fragment_edges(fragment_edges const& fragment)
     throw invalid_input_exception("edge {} requires unordered Gather with exactly one target",
                                   out->edge);
   }
+  if (out->targets.front() == fragment.worker) {
+    auto const input = std::ranges::find(fragment.inputs, out->edge, &exchange_input::edge);
+    if (input != fragment.inputs.end()) { check_edge_contract(*input, *out); }
+  }
 }
 
 std::optional<stream_key> match_fragment_edge(fragment_edges const& producer,
@@ -189,11 +197,7 @@ std::optional<stream_key> match_fragment_edge(fragment_edges const& producer,
   if (input == consumer.inputs.end()) {
     throw invalid_input_exception("worker {} has no input for edge {}", consumer.worker, out->edge);
   }
-  check_schema(*input, *out);
-  if (input->logical_slots &&
-      std::ranges::find(*input->logical_slots, out->slot) == input->logical_slots->end()) {
-    throw invalid_input_exception("edge {} has no sender slot {}", input->edge, out->slot);
-  }
+  check_edge_contract(*input, *out);
   if (!members) { return std::nullopt; }
   stream_key const key{producer.execution, out->edge, producer.worker, consumer.worker};
   check_members(*input, *members, key, out->slot);

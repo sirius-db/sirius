@@ -89,6 +89,7 @@ struct resolved_members {
 };
 
 /// Check a single declaration without waiting for its peers or resolving any senders.
+/// An output targeting the fragment's own inbox must match its schema and any known slots.
 /// @throws invalid_input_exception for malformed or unsupported declarations.
 void validate_fragment_edges(fragment_edges const& fragment);
 
