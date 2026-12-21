@@ -42,7 +42,14 @@ class channel {
   /// place in send order. A stream gives a sequence either on every send or on none, and never the
   /// same one twice.
   /// @throws sirius::invalid_input_exception when @p batch is null.
-  virtual void send(std::shared_ptr<cucascade::data_batch> batch,
+  /// A retryable local refusal must leave a named source intact, even when
+  /// passed with std::move. Sending an lvalue still sends a copy of its owner.
+  void send(std::shared_ptr<cucascade::data_batch> const& batch,
+            std::optional<std::uint64_t> sequence = std::nullopt)
+  {
+    send(std::shared_ptr<cucascade::data_batch>{batch}, sequence);
+  }
+  virtual void send(std::shared_ptr<cucascade::data_batch>&& batch,
                     std::optional<std::uint64_t> sequence = std::nullopt) = 0;
   /// End of stream: this sender sends no more. Also for a stream that sent nothing.
   virtual void finish() = 0;

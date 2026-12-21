@@ -58,7 +58,7 @@ exchange_service_channel::exchange_service_channel(std::shared_ptr<exchange_serv
   _stream = stream_id_of(_key.execution, _key.edge);
 }
 
-void exchange_service_channel::send(std::shared_ptr<cucascade::data_batch> batch,
+void exchange_service_channel::send(std::shared_ptr<cucascade::data_batch>&& batch,
                                     std::optional<std::uint64_t> sequence)
 {
   if (!batch) { throw sirius::invalid_input_exception("exchange channel: null batch"); }

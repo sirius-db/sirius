@@ -17,6 +17,7 @@
 #include "exchange/local_exchange_runtime.hpp"
 
 #include "exchange/exchange_background.hpp"
+#include "exchange/local_channel_state.hpp"
 #include "exchange/local_exchange_budget.hpp"
 #include "sirius/exception.hpp"
 
@@ -37,18 +38,6 @@
 #include <utility>
 
 namespace sirius::exchange {
-namespace detail {
-// One guard covers validation, optional materialization, commit and unwind.
-// Members release in reverse order. The permit must never outlive its generation.
-struct delivery_admission {
-  attempt_directory::attempt_guard guard;
-  retirement_capacity::permit permit;
-  bool blocked() const noexcept
-  {
-    return !permit && guard.attempt() && !guard.attempt()->stopped();
-  }
-};
-}  // namespace detail
 namespace {
 
 using detail::budget_accounts;
@@ -61,13 +50,7 @@ using phase = detail::bounded_inbox::phase;
 using detail::attempt_state;
 using detail::bounded_inbox;
 
-struct ingress_outcome {
-  ingress_result result{ingress_result::accepted};
-  std::exception_ptr error;
-  bool caused_by_this_call{false};
-  bool is_shutdown{false};
-};
-
+using detail::ingress_outcome;
 }  // namespace
 struct local_exchange_runtime::core {
   using acquire_kind = detail::attempt_directory::acquire_kind;
@@ -225,7 +208,7 @@ struct local_exchange_runtime::core {
     gpu_handoff::batch_footprint footprint;
     std::uint64_t sequence;
     numbering mode;
-    permit& capacity;
+    detail::delivery_admission& admission;
   };
 
   ingress_outcome publish_event(std::shared_ptr<attempt_state> const& attempt,
@@ -277,15 +260,17 @@ struct local_exchange_runtime::core {
                      sequence,
                      explicit_sequence,
                      charge,
-                     frame ? frame->capacity : empty,
+                     frame ? frame->admission.permit : empty,
                      frame ? frame->owner : end);
     } catch (...) {
       return reject(std::current_exception());
     }
-    if (inbox->claim_drain()) {
-      lock.unlock();
-      drain_inbox_claimed(attempt, inbox, /*rethrow_callback_exception=*/false);
-    }
+    bool const drain = inbox->claim_drain();
+    lock.unlock();
+    // Enqueue transferred the owner, budget and retirement permit. Release
+    // producer capacity outside the inbox lock and before synchronous delivery.
+    if (frame) frame->admission.finish_production();
+    if (drain) drain_inbox_claimed(attempt, inbox, /*rethrow_callback_exception=*/false);
     return {};
   }
 
@@ -348,7 +333,7 @@ struct local_exchange_runtime::core {
                          std::uint64_t sequence,
                          batch_frame::numbering mode)
   {
-    batch_frame frame{owner, footprint, sequence, mode, admission.permit};
+    batch_frame frame{owner, footprint, sequence, mode, admission};
     return accept_event(admission.guard, key, &frame);
   }
 
@@ -434,6 +419,8 @@ local_exchange_runtime::local_exchange_runtime(options opts)
     _core(std::make_shared<core>(std::move(opts), *_background))
 {
   try {
+    if (!_core->opts.max_pending_producers_per_attempt)
+      throw sirius::invalid_input_exception("local exchange: producer limit must be positive");
     _background->subscribe({_core, &_core->maintenance});
   } catch (...) {
     _core->maintenance.shutdown();
@@ -442,6 +429,143 @@ local_exchange_runtime::local_exchange_runtime(options opts)
 }
 
 local_exchange_runtime::~local_exchange_runtime() { shutdown(); }
+
+std::unique_ptr<local_channel> local_exchange_runtime::open_local(attempt_handle const& handle,
+                                                                  stream_key key)
+{
+  if (key.execution == execution_id{}) {
+    throw sirius::invalid_input_exception("local exchange: reserved execution_id {0, 0}");
+  }
+  auto acq     = _core->acquire_or_throw(handle, key.execution);
+  auto state   = std::make_unique<local_channel::state>(key, _core, handle);
+  auto channel = std::unique_ptr<local_channel>(new local_channel(std::move(state)));
+  std::set<stream_key> node{key};
+  auto const& limits = _core->opts.limits;
+  auto& attempt      = *acq.attempt();
+  std::lock_guard lock{attempt.mutex};
+  if (attempt.stopped()) {
+    if (auto e = attempt.failure()) std::rethrow_exception(e);
+    throw sirius::invalid_input_exception("local exchange: attempt has already ended");
+  }
+  auto& opened = attempt.opened_local_channels;
+  if (opened.contains(key))
+    throw sirius::invalid_input_exception(
+      "local exchange: local channel already opened for edge {} sender {} receiver {}",
+      key.edge,
+      key.sender,
+      key.receiver);
+  auto& dir = _core->directory;
+  std::lock_guard accounting{dir.accounting_mutex};
+  if (opened.size() >= limits.per_attempt.max_sender_metadata ||
+      dir.opened_local_channels >= limits.per_runtime.max_sender_metadata)
+    throw sirius::internal_exception("local exchange: open channel sender_metadata limit exceeded");
+  opened.merge(node);
+  ++dir.opened_local_channels;
+  return channel;
+}
+
+local_channel::state::admission local_channel::state::reserve(capacity_waiter* waiter) const
+{
+  return runtime->admit(handle, key, waiter);
+}
+
+ingress_result local_channel::state::preflight(admission& slot,
+                                               std::optional<std::uint64_t> position) const
+{
+  auto const& attempt = slot.guard.attempt();
+  if (slot.guard.shutdown_err) return ingress_result::failed;
+  if (!attempt) return ingress_result::dropped_ended;
+  std::exception_ptr error;
+  {
+    std::unique_lock lock{attempt->mutex};
+    if (attempt->stopped()) {
+      lock.unlock();
+      return runtime->terminal_outcome(*attempt).result;
+    }
+    auto found = attempt->inboxes.find(key.inbox());
+    if (found != attempt->inboxes.end()) {
+      auto& inbox = *found->second;
+      std::lock_guard guard{inbox.mutex};
+      if (inbox.state == phase::detached) return ingress_result::dropped_detached;
+      using mode = bounded_inbox::numbering;
+      error      = inbox
+                .check_sender(key.sender,
+                              position ? mode::explicit_local : mode::implicit_local,
+                              position.value_or(0))
+                .error;
+    }
+    if (!error) {
+      if (attempt->active_producers >= runtime->opts.max_pending_producers_per_attempt)
+        return ingress_result::would_block;
+      ++attempt->active_producers;
+      slot.producer_limit = runtime->opts.max_pending_producers_per_attempt;
+      return ingress_result::accepted;
+    }
+  }
+  return runtime
+    ->outcome_from_failure(
+      runtime->fail_attempt(attempt, error, key.edge, key.sender, key.receiver))
+    .result;
+}
+
+void detail::delivery_admission::finish_production() noexcept
+{
+  auto const limit = std::exchange(producer_limit, 0);
+  if (!limit) return;
+  auto& attempt = *guard.attempt();
+  std::lock_guard lock{attempt.mutex};
+  if (attempt.active_producers-- == limit) attempt.gate->capacity_change.notify();
+}
+
+// The producer may outlive the host execution window. Never resolve a reused
+// execution ID to replace the generation held by the original permit.
+ingress_result local_channel::state::recheck(admission const& slot) const
+{
+  auto const& attempt = slot.guard.attempt();
+  if (attempt->stopped()) return runtime->terminal_outcome(*attempt).result;
+  auto& directory = runtime->directory;
+  auto callback   = directory.try_enter_host_callback();
+  if (!callback) return ingress_result::failed;
+  if (attempt->pins.closed() ||
+      (directory.host.is_attempt_ended && directory.host.is_attempt_ended(key.execution)))
+    return ingress_result::dropped_ended;
+  return ingress_result::accepted;
+}
+
+ingress_outcome local_channel::state::submit(admission& slot,
+                                             std::shared_ptr<cucascade::data_batch>& owner,
+                                             gpu_handoff::batch_footprint footprint,
+                                             std::uint64_t position,
+                                             bool explicit_sequence)
+{
+  using mode = local_exchange_runtime::core::batch_frame::numbering;
+  return runtime->commit(slot,
+                         key,
+                         owner,
+                         footprint,
+                         position,
+                         explicit_sequence ? mode::explicit_local : mode::implicit_local);
+}
+
+void local_channel::finish()
+{
+  auto const outcome = _state->runtime->end(_state->handle, key());
+  if (outcome.result == ingress_result::failed &&
+      (outcome.caused_by_this_call || outcome.is_shutdown)) {
+    std::rethrow_exception(outcome.error);
+  }
+}
+
+void local_channel::fail(std::exception_ptr error)
+{
+  if (!error) { throw sirius::invalid_input_exception("local exchange: null error"); }
+  auto& owner = *_state->runtime;
+  auto acq    = owner.directory.acquire(
+    _state->handle, key().execution, local_exchange_runtime::core::acquire_kind::op, true);
+  if (acq.attempt()) {
+    owner.fail_attempt(acq.attempt(), error, key().edge, key().sender, key().receiver);
+  }
+}
 
 consumer_binding local_exchange_runtime::attach(attempt_handle const& handle,
                                                 inbox_key key,
