@@ -44,6 +44,16 @@ def check(record, **expected):
         require(json.dumps(record[key]) == json.dumps(value), f"unexpected {key}")
 
 
+def check_positions(positions):
+    """Check a scan in physical order, allowing a new split at a file boundary."""
+    split, index = 0, 0
+    for position in positions:
+        if index and position == (split + 1, 0):
+            split, index = position
+        require(position == (split, index), "missing or reordered file position")
+        index += 1
+
+
 def check_execution(
     events, table, snapshot, latest, pid, device, execution, count, collected
 ):
@@ -63,13 +73,15 @@ def check_execution(
         field_ids=[0, 1],
     )
     require("optimized_field_ids" not in bind, "keyed projection on append scan")
-    inventory = {
-        str(table / "bucket-0" / name): rows for name, rows in FILES[:snapshot]
-    }
-    packed = None
+    # The fixture has two ordered writes. SDK descriptors and scheduled
+    # groups can have different boundaries, even for a single descriptor.
+    inventory = [
+        (str(table / "bucket-0" / name), rows) for name, rows in FILES[:snapshot]
+    ]
+    origins = {}
+    explicit = None
     pending = {}
     batches = set()
-    seen = set()
     used = set()
     contract = number(work[0], "contract", 1)
     for event in work:
@@ -83,23 +95,28 @@ def check_execution(
         if event["event"] == "decode":
             index = number(event, "file_index")
             require(
-                first <= index < first + size and (split, index) not in seen,
+                first <= index < first + size and (split, index) not in origins,
                 "missing or duplicate file index",
             )
-            seen.add((split, index))
             require(
                 not {"has_dv", "deleted_positions", "deleted_rows"}.intersection(event),
                 "keyed decode on append scan",
             )
-            source = {"source_split_index", "source_file_index"}.intersection(event)
-            if packed is None:
-                packed = bool(source)
-            require(bool(source) == packed, "inconsistent packed input")
-            if packed:
-                require(snapshot == 2 and split == 0, "unexpected packed split")
-                check(event, source_split_index=split + index, source_file_index=0)
-            path = event["path"]
-            require(path in inventory, "unexpected or replayed file")
+            source = "source_split_index" in event
+            require(source == ("source_file_index" in event), "partial source position")
+            if explicit is None:
+                explicit = source
+            require(source == explicit, "inconsistent source positions")
+            origin = (
+                (
+                    number(event, "source_split_index"),
+                    number(event, "source_file_index"),
+                )
+                if source
+                else (split, index)
+            )
+            rows = number(event, "rows", 1)
+            origins[split, index] = origin, (event["path"], rows)
             check(
                 event,
                 backend="cudf",
@@ -107,9 +124,8 @@ def check_execution(
                 stream_joined=True,
                 field_ids=[0, 1],
                 row_groups=[0],
-                rows=inventory.pop(path),
             )
-            pending.setdefault(key, []).append(event["rows"])
+            pending.setdefault(key, []).append(rows)
         else:
             require(
                 key in pending and len(pending[key]) == size, "incomplete decode group"
@@ -127,13 +143,13 @@ def check_execution(
             batches.add(batch)
             used.add(unit)
     require(used == set(range(len(used))), "missing decode unit")
-    splits = {s for s, _ in seen}
-    require(splits == set(range(len(splits))), "unexpected split")
-    for split in splits:
-        indices = {i for s, i in seen if s == split}
-        require(indices == set(range(len(indices))), "missing file index")
+    # Compare in physical order, independent of decode and consume order.
+    physical = sorted(origins)
+    check_positions(physical)
+    check_positions(origins[pos][0] for pos in physical)
+    require([origins[pos][1] for pos in physical] == inventory, "wrong source files")
     require(
-        not inventory and not pending and batches,
+        not pending and batches,
         "incomplete snapshot or unconsumed decode",
     )
     require(sorted(batches) == collected, "GPU scan and collector batch IDs differ")

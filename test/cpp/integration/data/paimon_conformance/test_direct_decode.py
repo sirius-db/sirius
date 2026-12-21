@@ -198,6 +198,31 @@ class DecodeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_run(*fixture(root, 1, mutate=mutate), root, 1)
 
+    def test_source_coordinates_are_bound_to_files(self):
+        root = Path("/warehouse")
+
+        def single_descriptor(events):
+            for index, event in enumerate(events[1:3]):
+                event.update(source_split_index=0, source_file_index=index)
+            events[1], events[2] = events[2], events[1]
+
+        def swapped_files(events):
+            for key in ("rows", "path"):
+                events[1][key], events[2][key] = events[2][key], events[1][key]
+
+        def duplicate_origin(events):
+            single_descriptor(events)
+            events[1]["source_file_index"] = 0
+
+        def half_origin(events):
+            single_descriptor(events)
+            del events[2]["source_file_index"]
+
+        for mutate in (swapped_files, duplicate_origin, half_origin):
+            with self.subTest(case=mutate.__name__), self.assertRaises(ValueError):
+                check_run(*fixture(root, 1, mutate=mutate), root, 1)
+        check_run(*fixture(root, 1, mutate=single_descriptor), root, 1)
+
     def test_one_output_per_scan_task(self):
         root = Path("/warehouse")
 
