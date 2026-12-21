@@ -4,6 +4,8 @@
 #include "op/scan/parquet_materialize.hpp"
 #include "op/scan/parquet_metadata.hpp"
 
+#include <cuda/memory_resource>
+
 #include <duckdb/common/types/value.hpp>
 
 #include <unordered_map>
@@ -61,7 +63,7 @@ class field_id_mapping {
   materialized_batch apply(owning_table_view decoded,
                            int64_t rows,
                            ::cuda::stream_ref,
-                           rmm::device_async_resource_ref) const;
+                           ::cuda::mr::device_resource_ref) const;
 
  private:
   field_id_mapping() = default;
@@ -86,7 +88,7 @@ materialized_batch materialize_mapped_parquet(parquet_source const&,
                                               bound_table_scan const&,
                                               std::span<std::size_t const> row_groups,
                                               ::cuda::stream_ref,
-                                              rmm::device_async_resource_ref);
+                                              ::cuda::mr::device_resource_ref);
 // Group only already-admitted units. Incompatible mapping/default/original-schema
 // boundaries flush a run; distinct object identities do not prevent coalescing.
 // The caller reserves all retained outputs in this bounded unit span, plus the
@@ -99,5 +101,5 @@ std::vector<materialized_batch> materialize_mapped_parquet_runs(
   std::span<mapped_parquet_unit const>,
   bound_table_scan const&,
   ::cuda::stream_ref,
-  rmm::device_async_resource_ref);
+  ::cuda::mr::device_resource_ref);
 }  // namespace sirius::op::scan

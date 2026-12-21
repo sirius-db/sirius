@@ -9,7 +9,8 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <cstdint>
@@ -158,7 +159,7 @@ namespace {
 
 std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& view,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    ::cuda::mr::device_resource_ref mr)
 {
   cudf::data_type const dt = view.type();
   bool const is_fixed      = (dt.id() == cudf::type_id::UINT8 || dt.id() == cudf::type_id::INT8 ||
@@ -208,7 +209,7 @@ std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& vie
 
 std::unique_ptr<cudf::column> copy_column_view(cudf::column_view const& view,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   if (view.type().id() == cudf::type_id::LIST && view.num_children() >= 2) {
     return copy_column_view_impl(view.child(1), stream, mr);
@@ -218,7 +219,7 @@ std::unique_ptr<cudf::column> copy_column_view(cudf::column_view const& view,
 
 std::unique_ptr<cudf::column> copy_column_view_as_uint8(cudf::column_view const& view,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   cudf::column_view data_view = view;
   if (view.num_children() >= 2) { data_view = view.child(1); }

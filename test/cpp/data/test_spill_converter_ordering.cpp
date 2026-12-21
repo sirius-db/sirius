@@ -33,6 +33,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -287,6 +288,9 @@ TEST_CASE("same-GPU batch preparation orders reads and reuse after the producer"
   sentinel.fill(7);
   bool pending_reader = false;
   bool check_reuse    = false;
+  // Both lock functions order a batch that already lies in the consumer's GPU space.
+  bool const in_place = GENERATE(false, true);
+  CAPTURE(in_place);
   SECTION("same-space preparation orders the consumer before rebinding") {}
   SECTION("a pending reader skips rebinding but still orders the read") { pending_reader = true; }
   SECTION("reuse of the original allocation is ordered after the producer") { check_reuse = true; }
@@ -297,7 +301,7 @@ TEST_CASE("same-GPU batch preparation orders reads and reuse after the producer"
   cucascade::memory::memory_space space(cucascade::memory::gpu_memory_space_config{
     .device_id = 0, .memory_capacity = 64 * 1024 * 1024, .per_stream_reservation = false});
   auto const pool  = space.get_default_allocator();
-  auto make_column = [&](::cuda::stream_ref stream, rmm::device_async_resource_ref resource) {
+  auto make_column = [&](::cuda::stream_ref stream, ::cuda::mr::device_resource_ref resource) {
     return cudf::make_numeric_column(
       cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, resource);
   };
@@ -348,7 +352,8 @@ TEST_CASE("same-GPU batch preparation orders reads and reuse after the producer"
 
   // A pending reader event makes try_to_mutable() skip the deallocation-stream rebind.
   if (pending_reader) { batch->to_read_only().record_reader_event(producer); }
-  auto prepared = sirius::pipeline::lock_and_prepare_batch(batch, &space, consumer);
+  auto prepared = in_place ? sirius::pipeline::lock_batch_in_place(batch, &space, consumer)
+                           : sirius::pipeline::lock_and_prepare_batch(batch, &space, consumer);
   REQUIRE(prepared.has_value());
   REQUIRE(std::holds_alternative<sirius::pipeline::lock_to_existing_batch>(*prepared));
   if (pending_reader) {

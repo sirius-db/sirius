@@ -33,6 +33,7 @@
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <api/simpatico_codegen.hpp>
@@ -357,10 +358,10 @@ TEST_CASE("meld_unit takes the device memory of a run from the resource it is gi
   auto y    = doubles({2.0, 4.0, 1.0, 0.5, 64.0, 1.0});
   cudf::table_view batch({x->view(), y->view()});
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
 
   auto answer =
-    unit->run(batch, cudf::get_default_stream(), rmm::device_async_resource_ref{allocations});
+    unit->run(batch, cudf::get_default_stream(), ::cuda::mr::device_resource_ref{allocations});
   CHECK(scalar_at<std::int64_t>(answer->view().column(1)) == 3);
   answer.reset();
   // More than the answer's three buffers, and Meld has given its own back.
@@ -376,11 +377,10 @@ TEST_CASE("meld_unit fails a run the resource it is given cannot hold, as Sirius
   auto y    = doubles({2.0, 4.0, 1.0});
   cudf::table_view batch({x->view(), y->view()});
   rmm::mr::limiting_resource_adaptor tiny{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()},
-    1};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}, 1};
 
   CHECK_THROWS_AS(
-    unit->run(batch, cudf::get_default_stream(), rmm::device_async_resource_ref{tiny}),
+    unit->run(batch, cudf::get_default_stream(), ::cuda::mr::device_resource_ref{tiny}),
     rmm::out_of_memory);
 }
 

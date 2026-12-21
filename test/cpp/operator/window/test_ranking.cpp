@@ -28,6 +28,8 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 #include <duckdb.hpp>
 
@@ -43,7 +45,7 @@ using sirius::op::window_order;
 void set_validity(cudf::column& column,
                   std::vector<bool> const& valid,
                   ::cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr)
+                  ::cuda::mr::device_resource_ref mr)
 {
   REQUIRE(valid.size() == static_cast<std::size_t>(column.size()));
   auto mask = cudf::create_null_mask(column.size(), cudf::mask_state::ALL_VALID, stream, mr);
@@ -62,7 +64,7 @@ template <typename T>
 std::unique_ptr<cudf::column> column(std::vector<T> const& values,
                                      cudf::type_id id,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr,
+                                     ::cuda::mr::device_resource_ref mr,
                                      std::vector<bool> const& valid = {})
 {
   auto result = cudf::make_numeric_column(
@@ -122,7 +124,7 @@ constexpr char const* create_table =
 
 // The columns k, v, w and id of `create_table`, in that order.
 std::unique_ptr<cudf::table> make_input(::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(column<int32_t>({1, 2, 1, 0, 2, 1, 0, 2, 1, 1, 0, 2},

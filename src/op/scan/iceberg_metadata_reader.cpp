@@ -28,9 +28,10 @@
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
-#include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
 #include <duckdb/common/file_system.hpp>
 #include <duckdb/common/path.hpp>
 #include <duckdb/common/types/value_map.hpp>
@@ -38,11 +39,10 @@
 #include <duckdb/common/vector/struct_vector.hpp>
 #include <duckdb/common/vector/unified_vector_format.hpp>
 #include <duckdb/main/client_context.hpp>
-#include <duckdb/main/connection.hpp>
-#include <duckdb/main/database.hpp>
-#include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/main/query_result_stream.hpp>
-#include <duckdb/transaction/meta_transaction.hpp>
+#include <duckdb/parallel/scan_read_ahead.hpp>
+#include <duckdb/parallel/task_executor.hpp>
+#include <duckdb/parallel/task_scheduler.hpp>
 #include <log/logging.hpp>
 #include <memory/device_transfer.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
@@ -57,9 +57,14 @@
 #include <bit>
 #include <cmath>
 #include <deque>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -72,13 +77,36 @@ namespace sirius::op::scan {
 
 namespace {
 
-std::string escape_sql_string(std::string const& s)
+std::string escape_sql_string(std::string_view s)
 {
-  std::string out = s;
+  std::string out(s);
   for (std::string::size_type pos = 0; (pos = out.find('\'', pos)) != std::string::npos; pos += 2) {
     out.replace(pos, 1, "''");
   }
   return out;
+}
+
+// The internal connection sees database macros. Even [...] and {...} bind by name to list_value
+// and struct_pack, and data_file.field to struct_extract. Qualify those just like the readers:
+// a substituted manifest can list the expected files with different partition values.
+std::string manifest_scan_sql(std::span<std::string_view const> manifests,
+                              bool union_by_name = false)
+{
+  std::string sql = "system.main.read_avro(system.main.list_value(";
+  for (std::size_t i = 0; i < manifests.size(); ++i) {
+    if (i) sql += ", ";
+    // A filename struct opens exactly this file. A string is a pattern.
+    sql += "system.main.struct_pack(filename := '";
+    sql += escape_sql_string(manifests[i]);
+    sql += "')";
+  }
+  sql += union_by_name ? "), union_by_name = true)" : "))";
+  return sql;
+}
+
+std::string manifest_scan_sql(std::string_view manifest)
+{
+  return manifest_scan_sql({&manifest, 1});
 }
 
 /// @p path without a `file:` scheme: a view of @p path itself unless it has one, and then of
@@ -148,8 +176,8 @@ std::string read_manifests(
   duckdb::ClientContext& context,
   iceberg_metadata_connection& connection,
   std::vector<std::string_view> const& manifests,
-  std::vector<std::string> const& columns,
-  std::string const& where,
+  std::vector<std::string_view> const& columns,
+  std::string_view where,
   std::function<void(duckdb::DataChunk&, duckdb::idx_t, std::size_t)> const& row,
   std::function<void()> const& again)
 {
@@ -157,16 +185,16 @@ std::string read_manifests(
     // The pattern selects `status` again and, with it, any column of the manifests themselves
     // named `file_index`, which is bound before read_avro's own.
     std::string sql = "SELECT file_index";
-    for (auto const& column : columns)
-      sql += ", " + column;
-    sql += ", COLUMNS('(?i)^(status|file_index)$') FROM read_avro([";
-    // A file given as a struct is opened by its name. A name given as a string is a pattern.
-    for (auto i = first; i < first + count; ++i)
-      sql += (i == first ? "{'filename': '" : ", {'filename': '") +
-             escape_sql_string(std::string(manifests[i])) + "'}";
+    for (auto const column : columns) {
+      sql += ", ";
+      sql += column;
+    }
+    sql += ", COLUMNS('(?i)^(status|file_index)$') FROM ";
     // The manifests bind by name to the union of their columns and a type each casts to, so
     // tuples of one spec that name different fields have another type than the spec's.
-    sql += std::string(count > 1 ? "], union_by_name = true)" : "])") + " WHERE " + where;
+    sql += manifest_scan_sql(std::span(manifests).subspan(first, count), count > 1);
+    sql += " WHERE ";
+    sql += where;
     auto result = connection.get().Submit(sql);
     if (!result || result->HasError()) return result ? result->GetError() : "null result";
     if (result->ColumnCount() != columns.size() + 2) return "a manifest has a column file_index";
@@ -220,18 +248,21 @@ void read_deletion_vectors_from_manifests(
   bool vectors,
   std::unordered_map<std::string_view, manifest_deletes>& out)
 {
-  std::vector<std::string> columns{"data_file.file_path", "lower(data_file.file_format)"};
+  std::vector<std::string_view> columns{
+    "system.main.struct_extract(data_file, 'file_path')",
+    "system.main.lower(system.main.struct_extract(data_file, 'file_format'))"};
   if (vectors)
-    columns.insert(columns.end(),
-                   {"COALESCE(data_file.referenced_data_file, '')",
-                    "COALESCE(data_file.content_offset, -1)",
-                    "COALESCE(data_file.content_size_in_bytes, -1)"});
+    columns.insert(
+      columns.end(),
+      {"COALESCE(system.main.struct_extract(data_file, 'referenced_data_file'), '')",
+       "COALESCE(system.main.struct_extract(data_file, 'content_offset'), -1)",
+       "COALESCE(system.main.struct_extract(data_file, 'content_size_in_bytes'), -1)"});
   else
-    columns.insert(columns.end(), {"''", "-1::BIGINT", "-1::BIGINT"});
+    columns.insert(columns.end(), {"''", "(-1)::system.main.BIGINT", "(-1)::system.main.BIGINT"});
   columns.insert(columns.end(),
-                 {"COALESCE(data_file.record_count, -1)",
-                  "COALESCE(data_file.file_size_in_bytes, -1)",
-                  "data_file.\"partition\""});
+                 {"COALESCE(system.main.struct_extract(data_file, 'record_count'), -1)",
+                  "COALESCE(system.main.struct_extract(data_file, 'file_size_in_bytes'), -1)",
+                  "system.main.struct_extract(data_file, 'partition')"});
   auto const none_read = [&] {
     for (auto const manifest : manifests)
       out[manifest] = {};
@@ -242,7 +273,7 @@ void read_deletion_vectors_from_manifests(
     conn,
     manifests,
     columns,
-    "data_file.content = 1 AND status <> 2",
+    "system.main.struct_extract(data_file, 'content') = 1 AND status <> 2",
     [&](duckdb::DataChunk& chunk, duckdb::idx_t i, std::size_t manifest) {
       auto const manifest_path = std::string(manifests[manifest]);
       IcebergDeleteFileEntry entry;
@@ -304,20 +335,6 @@ std::shared_ptr<physical_check_counters> iceberg_counters(duckdb::ClientContext&
   return state ? state->physical_counters() : nullptr;
 }
 
-bool iceberg_metadata_accepts_expected_table_uuid(duckdb::ClientContext& context)
-{
-  duckdb::ExtensionLoader loader(duckdb::DatabaseInstance::GetDatabase(context), "iceberg");
-  auto entry = loader.TryGetTableFunction(duckdb::Identifier("iceberg_metadata"));
-  if (!entry) return false;
-  duckdb::Identifier const option("expected_table_uuid");
-  auto const& functions = entry->Cast<duckdb::TableFunctionCatalogEntry>().functions.functions;
-  return std::ranges::any_of(functions, [&](auto const& function) {
-    auto const& signature = function->GetSignature();
-    auto const kwargs     = signature.GetTypedKwargs();
-    return signature.GetParameterIndexByName(option).IsValid() || (kwargs && kwargs->Find(option));
-  });
-}
-
 }  // namespace
 
 void validate_deletion_vector_claims(iceberg_delete_discovery const& files)
@@ -358,9 +375,9 @@ std::unordered_set<std::string> iceberg_files_without_partition_values(
     if (entry.content != "DATA") continue;
     auto [it, fresh] = manifests.emplace(entry.manifest_path, false);
     if (fresh) {
-      // The manifest is given as a file to open by its name: as a string it is a pattern.
-      auto result = connection.Query("SELECT data_file.partition FROM read_avro([{'filename': '" +
-                                     escape_sql_string(entry.manifest_path) + "'}]) LIMIT 0");
+      auto result =
+        connection.Query("SELECT system.main.struct_extract(data_file, 'partition') FROM " +
+                         manifest_scan_sql(entry.manifest_path) + " LIMIT 0");
       // The pinned Avro reader represents an empty record as NULL (older builds
       // used INTEGER). Nonempty partition records are STRUCTs. Unknown/
       // unavailable schemas grant no proof.
@@ -379,53 +396,42 @@ std::unordered_set<std::string> iceberg_files_without_partition_values(
   return files;
 }
 
-inventory_result read_delete_inventory(
-  duckdb::ClientContext& context,
-  std::string const& table_path,
-  std::optional<int64_t> snapshot_id,
-  std::string_view injection,
-  std::string_view expected_table_uuid,
-  std::function<std::string(duckdb::ClientContext&)> const& unconfirmed_table)
+inventory_result read_delete_inventory(duckdb::ClientContext& context,
+                                       std::string const& table_path,
+                                       iceberg_snapshot_binding const& snapshot,
+                                       std::string_view injection)
 {
   auto counters = iceberg_counters(context);
   iceberg_metadata_connection metadata_conn(context);
-  auto& conn            = metadata_conn.get();
-  std::string arguments = "('" + escape_sql_string(table_path) + "'";
-  if (snapshot_id.has_value()) {
-    arguments += ", snapshot_from_id = " + std::to_string(snapshot_id.value());
-  }
-  auto source = "iceberg_metadata" + arguments;
-  bool const extension_checks_uuid =
-    !expected_table_uuid.empty() && iceberg_metadata_accepts_expected_table_uuid(context);
-  if (extension_checks_uuid) {
-    source +=
-      ", expected_table_uuid = '" + escape_sql_string(std::string(expected_table_uuid)) + "'";
-  }
-  source += ")";
+  auto& conn           = metadata_conn.get();
+  auto const arguments = "('" + escape_sql_string(table_path) +
+                         "', snapshot_from_id = " + std::to_string(snapshot.snapshot_id);
+  // A path or catalog name can resolve to a different table with the same snapshot ID.
+  // Verify the UUID in the call that lists the entries, including on every replan.
+  auto const source = "system.main.iceberg_metadata" + arguments + ", expected_table_uuid = '" +
+                      escape_sql_string(snapshot.table_uuid) + "')";
   // status is the entry's liveness (ADDED / EXISTING / DELETED); a manifest keeps listing entries
   // that later commits retired. Without this filter a delete file that a compaction replaced is
   // read back as live and removes rows the current snapshot keeps.
   auto const live = source + " WHERE status <> 'DELETED'";
 
+  constexpr auto missing_result =
+    "the iceberg delete probe returned no rows, so the table's delete files could not be inspected";
+  auto const read_error = [](std::string const& detail) {
+    return inventory_query_error("the iceberg delete probe could not read this table's metadata (" +
+                                 detail + "), so its delete files could not be inspected");
+  };
   // Injection is latched by the planning attempt, after the original scan bound successfully.
-  if (injection == "missing") throw inventory_query_error("", true);
-  if (injection == "fail") throw inventory_query_error("injected inventory query failure", false);
-  if (unconfirmed_table && !extension_checks_uuid) {
-    // Returned, not thrown: an exception from the callback would invalidate this connection's
-    // transaction, which the inventory query below runs in.
-    std::string reason;
-    conn.read_catalog([&](duckdb::ClientContext& inner) { reason = unconfirmed_table(inner); });
-    if (!reason.empty()) throw inventory_query_error(reason, false, /*unconfirmed=*/true);
-  }
+  if (injection == "missing") throw inventory_query_error(missing_result);
+  if (injection == "fail") throw read_error("injected inventory query failure");
   // One query supplies the equality count and the inventory the equality plan is checked against.
   if (counters) ++counters->iceberg_manifest_walks;
   auto meta_result = conn.Submit(
-    "SELECT content::VARCHAR, file_path, manifest_sequence_number, file_format, manifest_path, "
-    "data_sequence_number "
-    "FROM " +
+    "SELECT content::system.main.VARCHAR, file_path, manifest_sequence_number, file_format, "
+    "manifest_path, data_sequence_number FROM " +
     live);
-  if (!meta_result) throw inventory_query_error("", true);
-  if (meta_result->HasError()) throw inventory_query_error(meta_result->GetError(), false);
+  if (!meta_result) throw inventory_query_error(missing_result);
+  if (meta_result->HasError()) throw read_error(meta_result->GetError());
   inventory_result result{iceberg_delete_inventory{}, 0};
   result.inventory->table = table_path;
   std::vector<duckdb::unique_ptr<duckdb::DataChunk>> chunks;
@@ -451,7 +457,7 @@ inventory_result read_delete_inventory(
     }
     if (stream.HasError()) throw std::runtime_error(stream.GetError());
   } catch (std::exception const& error) {
-    throw inventory_query_error(error.what(), false);
+    throw read_error(error.what());
   }
   for (auto& chunk : chunks) {
     for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
@@ -482,10 +488,10 @@ inventory_result read_delete_inventory(
   if (std::any_of(result.inventory->entries.begin(),
                   result.inventory->entries.end(),
                   [](auto const& entry) { return entry.content == "POSITION_DELETES"; })) {
-    auto listed =
-      conn.Query("SELECT path, partition_spec_id FROM iceberg_manifests" + arguments + ")");
-    if (!listed) throw inventory_query_error("", true);
-    if (listed->HasError()) throw inventory_query_error(listed->GetError(), false);
+    auto listed = conn.Query("SELECT path, partition_spec_id FROM system.main.iceberg_manifests" +
+                             arguments + ")");
+    if (!listed) throw inventory_query_error(missing_result);
+    if (listed->HasError()) throw read_error(listed->GetError());
     while (auto chunk = listed->Fetch()) {
       if (chunk->size() == 0) break;
       for (duckdb::idx_t i = 0; i < chunk->size(); ++i)
@@ -502,11 +508,9 @@ inventory_result read_delete_inventory(
       if (!result.inventory->manifest_specs.contains(entry.manifest_path))
         throw inventory_query_error(
           "the manifest list read for " + table_path + " does not list manifest '" +
-            entry.manifest_path +
-            "', which its entries were read from: the table was replaced between the two reads, "
-            "so its delete files cannot be tied to the bound table",
-          false,
-          /*unconfirmed=*/true);
+          entry.manifest_path +
+          "', which its entries were read from: the table was replaced between the two reads, "
+          "so its delete files cannot be tied to the bound table");
     }
   }
   if (counters) {
@@ -699,9 +703,9 @@ using key_bounds_sink =
 /// pruning by them, so that is not an error. The query names no optional field, which a
 /// manifest may not have, and is streamed, so the stream's buffer is held and not every entry.
 /// It can still fail, and a failed query aborts the connection's transaction: nothing may
-/// follow it. `file_index` is the position of a row's manifest in the list, whatever the
-/// spelling `read_avro` reports it under; the caller passes only names `read_avro` opens as
-/// they are written, since any other could open several files and shift the positions.
+/// follow it. `manifest_scan_sql` passes filename structs, so each manifest is opened literally
+/// and `file_index` is its position in the list. The caller still conservatively skips bounds
+/// pruning for pattern-like or relative names.
 /// @p before_fetch, when set, is called before each chunk is fetched, with the number fetched
 /// so far.
 bool read_key_bounds(iceberg_metadata_connection& connection,
@@ -715,11 +719,9 @@ bool read_key_bounds(iceberg_metadata_connection& connection,
   // named `file_index`. No other column is asked for: one that a later manifest lacks, as a
   // format version 1 manifest lacks the sequence numbers, would fail the read.
   std::string sql =
-    "SELECT data_file.file_path, file_index, data_file, "
-    "COLUMNS('(?i)^(status|file_index)$') FROM read_avro([";
-  for (auto const manifest : manifests)
-    sql += (sql.back() == '[' ? "'" : ", '") + escape_sql_string(std::string(manifest)) + "'";
-  sql += "]) WHERE status <> 2";
+    "SELECT system.main.struct_extract(data_file, 'file_path'), file_index, data_file, "
+    "COLUMNS('(?i)^(status|file_index)$') FROM " +
+    manifest_scan_sql(manifests) + " WHERE status <> 2";
   try {
     auto result = connection.get().Submit(sql);
     if (!result || result->HasError()) return false;
@@ -837,20 +839,22 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
   // of the manifest: the result hands out the next chunk, or null after the last, and throws
   // when the read fails part way as it does when it fails at once.
   auto const read_manifest = [&](std::string_view manifest, std::string const& columns, int kind) {
-    auto const path       = "'" + escape_sql_string(std::string(manifest)) + "'";
+    auto const path       = "'" + escape_sql_string(manifest) + "'";
     auto const unreadable = [&fail, name = std::string(manifest)](std::string const& why) {
       return fail("manifest '" + name + "' could not be read: " + why);
     };
-    // read_avro is given the manifest as a file to open by its name: as a string it is a pattern.
     auto result = metadata_conn.get().Submit(
-      "SELECT data_file.file_path, data_file.\"partition\", "
-      "(SELECT value FROM avro_metadata(" +
+      "SELECT system.main.struct_extract(data_file, 'file_path'), "
+      "system.main.struct_extract(data_file, 'partition'), "
+      "(SELECT value FROM system.main.avro_metadata(" +
       path +
       ") WHERE key = 'partition-spec-id'), "
-      "(SELECT value FROM avro_metadata(" +
-      path + ") WHERE key = 'partition-spec')" + columns + " FROM read_avro([{'filename': " + path +
-      "}]) WHERE " +
-      (kind == 0 ? "" : "data_file.\"content\" = " + std::to_string(kind) + " AND ") +
+      "(SELECT value FROM system.main.avro_metadata(" +
+      path + ") WHERE key = 'partition-spec')" + columns + " FROM " + manifest_scan_sql(manifest) +
+      " WHERE " +
+      (kind == 0
+         ? ""
+         : "system.main.struct_extract(data_file, 'content') = " + std::to_string(kind) + " AND ") +
       "status <> 2");
     if (!result || result->HasError())
       throw unreadable(result ? result->GetError() : "null result");
@@ -910,16 +914,10 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
     bounds_bytes += bytes;
     return true;
   };
-  // Whether `read_avro` opens every manifest as its name is written: a name without pattern
-  // characters that DuckDB's own path parser calls absolute, a path from the root or a URI. A
-  // pattern may be read from another file than the inventory names. So may a name with a
-  // leading `~`, which is replaced by the home directory before the name is looked at for a
-  // pattern, and one with a backslash, which DuckDB's httpfs takes for a pattern in an S3 name.
-  // Any other name DuckDB resolves against the working directory, the home directory or the
-  // directories of `file_search_path`, where it opens a file in each that has one. In a list
-  // either shifts the positions rows are attributed by. Every read below passes the names as
-  // they are written, so all of them read the same files while this holds; the bounds of a
-  // table with another name are not used.
+  // Keep optional bounds pruning to manifest names DuckDB classifies as absolute, without
+  // glob characters, a leading `~` or backslashes. All manifest queries pass filename structs
+  // and open each path literally; this is a conservative pruning rule. Names outside this
+  // subset disable bounds pruning while preserving sequence and partition applicability.
   auto const named_literally = [](std::unordered_map<std::string_view, listed> const& files) {
     return std::all_of(files.begin(), files.end(), [](auto const& file) {
       auto const name = std::string(file.second.manifest);
@@ -948,8 +946,9 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
     auto const with_bounds = pruning;
     auto const next_chunk =
       read_manifest(manifest,
-                    std::string(", data_file.equality_ids, data_file.record_count, "
-                                "data_file.file_size_in_bytes") +
+                    std::string(", system.main.struct_extract(data_file, 'equality_ids'), "
+                                "system.main.struct_extract(data_file, 'record_count'), "
+                                "system.main.struct_extract(data_file, 'file_size_in_bytes')") +
                       (with_bounds ? ", data_file" : ""),
                     2);
     while (true) {
@@ -1747,7 +1746,8 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
         context,
         metadata_conn,
         names,
-        {"data_file.file_path", "data_file.\"partition\""},
+        {"system.main.struct_extract(data_file, 'file_path')",
+         "system.main.struct_extract(data_file, 'partition')"},
         "status <> 2",
         [&](duckdb::DataChunk& chunk, duckdb::idx_t i, std::size_t manifest) {
           auto const name = std::string(names[manifest]);
@@ -1822,22 +1822,57 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
   return result;
 }
 
+std::vector<int64_t>& position_delete_run_builder::positions_of(uint64_t row_group,
+                                                                std::string data_file)
+{
+  bool const same_group = !runs.empty() && runs.back().row_group == row_group;
+  if (same_group && runs.back().data_file == data_file) return runs.back().positions;
+  if (!same_group) current_.clear();
+  auto const [entry, added] = current_.try_emplace(data_file, runs.size());
+  if (added) runs.push_back({row_group, std::move(data_file), {}});
+  return runs[entry->second].positions;
+}
+
+void append_position_delete_runs(
+  std::vector<position_delete_run> runs,
+  std::unordered_map<std::string, std::vector<int64_t>>& positions_by_data_file)
+{
+  std::stable_sort(runs.begin(), runs.end(), [](auto const& left, auto const& right) {
+    return left.row_group < right.row_group;
+  });
+  std::unordered_map<std::string_view, size_t> remaining;
+  for (auto const& run : runs) {
+    if (!run.positions.empty()) remaining[run.data_file] += run.positions.size();
+  }
+  for (auto& run : runs) {
+    if (run.positions.empty()) continue;
+    auto& dest = positions_by_data_file[run.data_file];
+    if (auto node = remaining.extract(run.data_file)) {
+      if (dest.empty() && run.positions.size() == node.mapped()) {
+        dest = std::move(run.positions);
+        continue;
+      }
+      if (node.mapped() > dest.size()) dest.reserve(dest.size() + node.mapped());
+    }
+    dest.insert(dest.end(), run.positions.begin(), run.positions.end());
+    std::vector<int64_t>().swap(run.positions);
+  }
+}
+
 namespace {
 
-/// Appends one positional-delete file's records to @p out_map, for the data files @p applies_to
-/// accepts; every data file when it is empty. Schema must be { file_path VARCHAR, pos BIGINT }.
-/// CPU read: these files are tiny metadata.
-void read_positional_delete_file(duckdb::ClientContext& context,
-                                 std::string const& delete_file_path,
-                                 std::function<bool(std::string const&)> const& applies_to,
-                                 std::unordered_map<std::string, std::vector<int64_t>>& out_map)
+/// Decodes one positional-delete file into runs matching @p applies_to (all files if empty).
+std::vector<position_delete_run> read_positional_delete_file(
+  duckdb::ClientContext& context,
+  std::string const& delete_file_path,
+  std::optional<duckdb::FileMetadata>& identity,
+  std::function<bool(std::string const&)> const& applies_to)
 {
-  using position_map = std::unordered_map<std::string, std::vector<int64_t>>;
-  std::deque<position_map> partials;
+  std::deque<position_delete_run_builder> partials;
   read_parquet_delete_batches(
     context,
     duckdb::OpenFileInfo(delete_file_path),
-    {},
+    {.retry_identity = &identity},
     [](auto const& columns, uint64_t) {
       std::vector<uint64_t> projection;
       for (auto const& required : {std::string("file_path"), std::string("pos")}) {
@@ -1857,14 +1892,15 @@ void read_positional_delete_file(duckdb::ClientContext& context,
       return projection;
     },
     [&] {
-      auto& positions = partials.emplace_back();
-      return [&positions](duckdb::DataChunk& chunk) {
+      auto& worker = partials.emplace_back();
+      return [&worker, &applies_to](duckdb::DataChunk& chunk, uint64_t row_group) {
         duckdb::UnifiedVectorFormat paths;
         duckdb::UnifiedVectorFormat offsets;
         chunk.data[0].ToUnifiedFormat(paths);
         chunk.data[1].ToUnifiedFormat(offsets);
         auto const* path_data = duckdb::UnifiedVectorFormat::GetData<duckdb::string_t>(paths);
         auto const* pos_data  = duckdb::UnifiedVectorFormat::GetData<int64_t>(offsets);
+        bool has_target       = false;
         std::vector<int64_t>* target = nullptr;
         duckdb::string_t target_key;
         for (duckdb::idx_t i = 0; i < chunk.size(); ++i) {
@@ -1873,36 +1909,98 @@ void read_positional_delete_file(duckdb::ClientContext& context,
           if (!paths.validity.RowIsValid(path_idx) || !offsets.validity.RowIsValid(pos_idx))
             throw std::runtime_error("[iceberg] Invalid null position delete");
           auto const& key = path_data[path_idx];
-          if (target == nullptr || !(key == target_key)) {
-            target     = &positions[key.GetString()];
+          if (!has_target || !(key == target_key)) {
+            has_target = true;
             target_key = key;
+            auto path  = key.GetString();
+            target     = (!applies_to || applies_to(path))
+                           ? &worker.positions_of(row_group, std::move(path))
+                           : nullptr;
           }
           // Preserve signed legacy positions; visibility filtering excludes out-of-range values.
-          target->push_back(pos_data[pos_idx]);
+          if (target != nullptr) target->push_back(pos_data[pos_idx]);
         }
       };
     });
-  if (applies_to) {
-    for (auto& partial : partials)
-      std::erase_if(partial, [&](auto const& entry) { return !applies_to(entry.first); });
-  }
-  std::unordered_map<std::string_view, size_t> remaining;
+  std::vector<position_delete_run> runs;
   for (auto& partial : partials) {
-    out_map.merge(partial);
-    for (auto const& [path, positions] : partial)
-      remaining[path] += positions.size();
+    for (auto& run : partial.runs)
+      runs.push_back(std::move(run));
   }
-  for (auto& partial : partials) {
-    for (auto& [path, positions] : partial) {
-      auto& dest = out_map.at(path);
-      auto total = remaining.extract(path);
-      // For small appends, retain vector's amortized growth across delete files.
-      if (!total.empty() && total.mapped() > dest.size())
-        dest.reserve(dest.size() + total.mapped());
-      dest.insert(dest.end(), positions.begin(), positions.end());
-      std::vector<int64_t>().swap(positions);
+  return runs;
+}
+
+struct position_delete_file_read {
+  std::optional<duckdb::ReadAheadOpenFile> slot{std::in_place};
+  std::optional<duckdb::FileMetadata> identity;
+  std::vector<position_delete_run> runs;
+  std::exception_ptr error;
+
+  void read(auto const& read_one, std::size_t index)
+  {
+    try {
+      runs  = read_one(index, identity);
+      error = nullptr;
+    } catch (...) {
+      error = std::current_exception();
+    }
+    slot.reset();
+  }
+};
+
+// Record each file's error locally, so TaskExecutor only cancels tasks on an executor failure.
+std::exception_ptr read_position_delete_window(duckdb::ClientContext& context,
+                                               std::vector<position_delete_file_read>& batch,
+                                               auto const& read_one)
+{
+  auto const counters = iceberg_counters(context);
+  auto run            = [&](std::size_t index) {
+    if (counters) ++counters->iceberg_delete_payload_loads;
+    batch[index].read(read_one, index);
+  };
+  if (batch.size() == 1) {
+    run(0);
+  } else {
+    duckdb::TaskExecutor executor(context);
+    try {
+      duckdb::vector<duckdb::unique_ptr<duckdb::BaseExecutorTask>> tasks;
+      for (std::size_t index = 0; index < batch.size(); ++index)
+        tasks.push_back(
+          duckdb::make_uniq<delete_scan_task>(executor, [&run, index] { run(index); }));
+      executor.ScheduleTasks(std::move(tasks));
+      executor.WorkOnTasks();
+    } catch (...) {
+      executor.CancelAndDrain();
+      for (auto& file : batch)
+        file.slot.reset();  // Release reservations for tasks that never started.
+      return std::current_exception();
     }
   }
+  return nullptr;
+}
+
+/// Reserves ReadAheadOpenFile slots for the next window (at least 1 for forward progress).
+std::vector<position_delete_file_read> claim_open_file_window(duckdb::ClientContext& context,
+                                                              std::size_t max_window)
+{
+  auto const budget = [&]() -> std::size_t {
+    if (max_window <= 1) return 1;
+    duckdb::idx_t limit = 0;
+    duckdb::Value setting;
+    if (context.TryGetCurrentSetting("debug_file_descriptor_limit", setting) && !setting.IsNull())
+      limit = setting.GetValue<duckdb::idx_t>();
+    if (limit == 0) {
+      auto const system_limit = duckdb::FileSystem::GetFileDescriptorLimit();
+      if (!system_limit.IsValid()) return std::numeric_limits<std::size_t>::max();
+      limit = system_limit.GetIndex();
+    }
+    return static_cast<std::size_t>(duckdb::FileSystem::GetFileDescriptorShare(limit));
+  }();
+  static std::mutex claim_mutex;
+  std::lock_guard lock(claim_mutex);
+  auto const in_use  = static_cast<std::size_t>(duckdb::ReadAheadOpenFile::Count());
+  auto const allowed = in_use < budget ? budget - in_use : std::size_t{1};
+  return std::vector<position_delete_file_read>(std::min(allowed, max_window));
 }
 
 /// Top-level leaf columns of a parquet file by Iceberg field ID. Nested keys are declined by the
@@ -1944,7 +2042,7 @@ std::unique_ptr<cudf::table> read_equality_delete_file(
   std::vector<int32_t> const& key_field_ids,
   iceberg_equality_plan const& plan,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const& delete_file_path = file.file_path;
   // Check the file against the manifest values charged during planning before decoding keys.
@@ -2026,31 +2124,60 @@ std::unique_ptr<cudf::table> read_equality_delete_file(
   return table;
 }
 
-/// Merges V2 positional deletes and V3 deletion vectors into one per-data-file map.
-void materialize_positional_deletes(duckdb::ClientContext& context,
-                                    iceberg_delete_discovery const& files,
-                                    std::unordered_map<std::string, std::vector<int64_t>>& out_map)
+/// Merges V2 positional deletes and V3 deletion vectors into one per-data-file map. Returns the
+/// number of data files whose positions it had to sort.
+std::size_t materialize_positional_deletes(
+  duckdb::ClientContext& context,
+  iceberg_delete_discovery const& files,
+  std::unordered_map<std::string, std::vector<int64_t>>& out_map)
 {
   if (!files.positional_delete_files.empty()) {
     SIRIUS_LOG_INFO("[iceberg] Loading {} positional-delete file(s).",
                     files.positional_delete_files.size());
-    // A delete file's positions are kept for the data files it applies to.
+    auto const& paths = files.positional_delete_files;
     std::optional<delete_reach> reach;
     if (files.position_order) reach.emplace(*files.position_order);
-    for (std::size_t file = 0; file < files.positional_delete_files.size(); ++file) {
-      auto const& del_path = files.positional_delete_files[file];
-      if (auto counters = iceberg_counters(context)) ++counters->iceberg_delete_payload_loads;
-      SIRIUS_LOG_DEBUG("[iceberg] Reading positional-delete file: {}", del_path);
-      std::function<bool(std::string const&)> applies_to;
-      if (reach) {
-        auto const& order = *files.position_order;
-        applies_to        = [&reach,
-                      partition = order.delete_partitions.at(file),
-                      sequence  = order.delete_files.at(file)](std::string const& data_file) {
-          return reach->applies(data_file, sequence, partition);
-        };
+    auto const max_files =
+      duckdb::current_operator_option(context, &operator_params::iceberg_position_delete_max_files)
+        .value_or(config::DEFAULT_ICEBERG_POSITION_DELETE_MAX_FILES);
+    auto const threads = duckdb::TaskScheduler::GetScheduler(context).NumberOfThreads();
+    auto width         = std::clamp<std::size_t>(threads, 1, max_files);
+    for (std::size_t begin = 0; begin < paths.size();) {
+      auto batch    = claim_open_file_window(context, std::min(width, paths.size() - begin));
+      auto read_one = [&](std::size_t index, auto& identity) {
+        auto const file = begin + index;
+        SIRIUS_LOG_DEBUG("[iceberg] Reading positional-delete file: {}", paths[file]);
+        std::function<bool(std::string const&)> applies_to;
+        if (reach) {
+          auto const& order = *files.position_order;
+          applies_to        = [&reach,
+                        partition = order.delete_partitions.at(file),
+                        sequence  = order.delete_files.at(file)](std::string const& data_file) {
+            return reach->applies(data_file, sequence, partition);
+          };
+        }
+        return read_positional_delete_file(context, paths[file], identity, applies_to);
+      };
+      auto executor_error = read_position_delete_window(context, batch, read_one);
+      context.BlockingInterruptCheck();
+
+      // All handles have drained. Resolve failures in manifest order before publishing any runs.
+      for (std::size_t index = 0; index < batch.size(); ++index) {
+        auto& result = batch[index];
+        if (result.error && is_descriptor_exhausted_error(result.error)) {
+          width = 1;  // Keep subsequent batches serial after descriptor exhaustion.
+          SIRIUS_LOG_INFO("[iceberg] File descriptors exhausted, retrying delete file {} serially.",
+                          begin + index + 1);
+          result.slot.emplace();
+          result.read(read_one, index);
+          context.BlockingInterruptCheck();
+        }
+        if (result.error) std::rethrow_exception(result.error);
       }
-      read_positional_delete_file(context, del_path, applies_to, out_map);
+      if (executor_error) std::rethrow_exception(executor_error);
+      for (auto& result : batch)
+        append_position_delete_runs(std::move(result.runs), out_map);
+      begin += batch.size();
     }
   }
 
@@ -2123,13 +2250,19 @@ void materialize_positional_deletes(duckdb::ClientContext& context,
     }
   }
 
+  size_t sorted = 0;
   for (auto& [path, positions] : out_map) {
-    std::sort(positions.begin(), positions.end());
+    if (!std::is_sorted(positions.begin(), positions.end())) {
+      std::sort(positions.begin(), positions.end());
+      ++sorted;
+    }
   }
+  if (sorted) SIRIUS_LOG_INFO("[iceberg] Sorted the delete positions of {} data file(s).", sorted);
 
   if (!out_map.empty()) {
     SIRIUS_LOG_INFO("[iceberg] Loaded positional deletes for {} data file(s).", out_map.size());
   }
+  return sorted;
 }
 
 /// Indexes a group's distinct @p keys for the probe.
@@ -2137,7 +2270,7 @@ EqualityDeleteGroup index_equality_group(std::vector<int32_t> key_field_ids,
                                          std::vector<std::size_t> key_primary_indices,
                                          std::unique_ptr<cudf::table> keys,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   // A NULL delete key matches a NULL data value -- `col IS NULL`, the opposite of a SQL join.
   auto hash_join = std::make_unique<cudf::distinct_hash_join>(
@@ -2338,7 +2471,7 @@ EqualityDeleteGroup build_equality_group(std::vector<int32_t> key_field_ids,
                                          std::vector<std::size_t> key_primary_indices,
                                          std::vector<cudf::table_view> const& views,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   if (views.empty() || key_field_ids.empty() || key_field_ids.size() != key_primary_indices.size())
     throw std::invalid_argument("[iceberg] an equality-delete group needs files and keys");
@@ -2416,7 +2549,8 @@ std::shared_ptr<const IcebergDeleteData> read_iceberg_delete_data_uncached(
 
   data->exact_data_files = discovery.exact_data_files;
   if (has_pos_deletes) {
-    materialize_positional_deletes(context, discovery, data->positional_deletes);
+    data->position_sets_sorted =
+      materialize_positional_deletes(context, discovery, data->positional_deletes);
   }
   if (has_eq_deletes) {
     if (!discovery.equality_plan)

@@ -23,8 +23,8 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/memory/memory_reservation.hpp>
@@ -209,7 +209,7 @@ struct constant_pool_cache::device_copies {
 
   rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
   /** @brief Allocates and frees the copies. */
-  rmm::device_async_resource_ref resource;
+  ::cuda::mr::device_resource_ref resource;
   cucascade::memory::reservation_aware_resource_adaptor* charged;
   /** @brief Guards `copies` and `last_uses`; never held across a CUDA call. */
   std::mutex mutex;

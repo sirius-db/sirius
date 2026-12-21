@@ -17,6 +17,8 @@
 #include <cudf/cudf_utils.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
+
 #include <log/logging.hpp>
 #include <op/scan/iceberg_delete_filter.hpp>
 #include <op/scan/iceberg_equality_delete_mask.hpp>
@@ -38,7 +40,7 @@ equality_delete_filter::equality_delete_filter(std::shared_ptr<const IcebergDele
 std::unique_ptr<cudf::table> equality_delete_filter::apply(std::unique_ptr<cudf::table> tbl,
                                                            batch_layout,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   auto const n_rows = tbl->num_rows();
   if (n_rows == 0 || _probes.empty()) { return tbl; }

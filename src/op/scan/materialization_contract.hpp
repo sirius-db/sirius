@@ -8,6 +8,8 @@
 #include "op/scan/scan_filter_analysis.hpp"
 #include "op/scan/static_predicate_catalogue.hpp"
 
+#include <cuda/memory_resource>
+
 #include <functional>
 #include <optional>
 #include <string>
@@ -97,5 +99,5 @@ void finish_materialization_in_place(materialized_batch&,
 // internal carrier until the consumer that understands zero projected columns runs.
 void ensure_row_count_carrier(materialized_batch&,
                               ::cuda::stream_ref,
-                              rmm::device_async_resource_ref);
+                              ::cuda::mr::device_resource_ref);
 }  // namespace sirius::op::scan

@@ -28,6 +28,8 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 
 #include <algorithm>
@@ -48,7 +50,7 @@ using function = sirius::aggregate_id;
 void set_validity(cudf::column& column,
                   std::vector<bool> const& valid,
                   ::cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr)
+                  ::cuda::mr::device_resource_ref mr)
 {
   if (valid.empty()) { return; }
   REQUIRE(valid.size() == static_cast<std::size_t>(column.size()));
@@ -68,7 +70,7 @@ template <typename T>
 std::unique_ptr<cudf::column> column(std::vector<T> const& values,
                                      cudf::data_type type,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr,
+                                     ::cuda::mr::device_resource_ref mr,
                                      std::vector<bool> const& valid = {})
 {
   auto result =
@@ -231,7 +233,7 @@ void check_against_model(cudf::data_type type,
                          direction const& dir,
                          bool has_sum,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   INFO("type " << static_cast<int>(type.id()) << " keyed " << keyed << " " << dir.sql);
   auto const rows = make_rows(200);

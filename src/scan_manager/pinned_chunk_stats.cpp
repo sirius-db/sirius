@@ -26,6 +26,8 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 
+#include <cuda/memory_resource>
+
 #include <duckdb/common/enums/expression_type.hpp>
 #include <duckdb/common/enums/filter_propagate_result.hpp>
 #include <duckdb/common/types/value.hpp>
@@ -63,7 +65,7 @@ std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> compute_pinned_chunk_sta
   cudf::table_view const& chunk,
   duckdb::vector<duckdb::LogicalType> const& column_types,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const n_columns = static_cast<std::size_t>(chunk.num_columns());
   // Null entries by default (-> no stats for that column, never prunes)

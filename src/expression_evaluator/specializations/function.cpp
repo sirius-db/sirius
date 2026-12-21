@@ -69,7 +69,8 @@
 
 // rmm
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 // standard library
 #include <algorithm>
@@ -98,7 +99,7 @@ template <typename Value>
 std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
                                                  Value const& value,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   if (type.id() == cudf::type_id::DECIMAL128 && type.scale() == 0) {
     return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
@@ -134,7 +135,7 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
                                                              evaluate_result const& left_result,
                                                              evaluate_result const& right_result,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr)
+                                                             ::cuda::mr::device_resource_ref mr)
 {
   if ((!left_result.is_scalar() && left_result.get_column_view().is_empty()) ||
       (!right_result.is_scalar() && right_result.get_column_view().is_empty())) {
@@ -271,7 +272,7 @@ std::optional<unsigned __int128> constant_magnitude(value const& payload)
 // The largest magnitude among @p column's values, 0 when it has none. Synchronizes the stream.
 std::optional<unsigned __int128> column_magnitude(cudf::column_view const& column,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   if (column.is_empty() || column.null_count() == column.size()) { return 0; }
   auto const range = compute_exact_numeric_range(column, stream, mr);
@@ -297,7 +298,7 @@ std::optional<unsigned __int128> bounded_product(unsigned __int128 a, unsigned _
 // Synchronizes the stream.
 bool holds_signed_minimum(cudf::column_view const& column,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   if (!cudf::is_integral(column.type()) || cudf::is_unsigned(column.type()) || column.is_empty()) {
     return false;
@@ -336,7 +337,7 @@ void require_in_small_integer_range(cudf::column_view const& exact,
                                     logical_type const& type,
                                     cudf::binary_operator op,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    ::cuda::mr::device_resource_ref mr)
 {
   struct bounds {
     __int128_t minimum;
@@ -370,7 +371,7 @@ std::unique_ptr<cudf::column> checked_wide_arithmetic(
   cudf::binary_operator op,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const [cpp_type, name] = [&] {
     switch (type.id()) {

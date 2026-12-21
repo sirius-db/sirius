@@ -58,8 +58,8 @@
 #include "codegen/jit/fused_tree.hpp"
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -136,7 +136,7 @@ chunk_row_set_owner build_chunk_row_set(std::int32_t const* row_ids,
                                         std::int64_t num_ids,
                                         std::int64_t num_rows,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr);
+                                        ::cuda::mr::device_resource_ref mr);
 
 // ── Deriving the mask form ──────────────────────────────────────────────────
 //
@@ -161,6 +161,6 @@ void row_set_to_mask(chunk_row_set const& rows,
                      std::uint32_t* mask_words,
                      std::uint32_t* all_chunk_offsets,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr);
+                     ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::codegen

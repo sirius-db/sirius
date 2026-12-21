@@ -4,6 +4,7 @@
 #include "codegen/jit/kernel_cache.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <array>
@@ -116,9 +117,9 @@ enum class mask_source_status { ACCEPTED, DECLINED };
  *
  * The frame owns no device memory. Decoders hold device temporaries in RAII owners allocated on
  * stream() and let them release at scope end, even while work that reads them is still queued. This
- * is safe because deallocation through a `device_async_resource_ref` is stream-ordered: the memory
- * is reused only after earlier work on the same stream. A temporary must therefore never be read or
- * written by work queued on another stream.
+ * is safe because deallocation through a `cuda::mr::device_resource_ref` is stream-ordered: the
+ * memory is reused only after earlier work on the same stream. A temporary must therefore never be
+ * read or written by work queued on another stream.
  *
  * Storage from host_array() and kernels passed to keep_kernel() stay valid until the owning
  * decode_session has drained its streams. All calls run on the session's CPU thread.
@@ -129,7 +130,7 @@ class decode_frame final {
   decode_frame& operator=(decode_frame const&) = delete;
 
   [[nodiscard]] ::cuda::stream_ref stream() const noexcept { return stream_; }
-  [[nodiscard]] rmm::device_async_resource_ref mr() const noexcept { return mr_; }
+  [[nodiscard]] ::cuda::mr::device_resource_ref mr() const noexcept { return mr_; }
 
   /**
    * @brief Allocate host storage for the source of an asynchronous upload.
@@ -184,10 +185,10 @@ class decode_frame final {
 
  private:
   friend class decode_session;
-  decode_frame(::cuda::stream_ref stream, rmm::device_async_resource_ref mr) noexcept;
+  decode_frame(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr) noexcept;
   std::span<std::byte> host_bytes(std::size_t bytes);
   ::cuda::stream_ref stream_;
-  rmm::device_async_resource_ref mr_;
+  ::cuda::mr::device_resource_ref mr_;
   std::vector<std::unique_ptr<std::byte[]>> uploads_;
   // Dropping the final module handle can synchronize the CUDA context.
   std::vector<std::shared_ptr<codegen::jit::CompiledKernel const>> kernels_;
@@ -219,10 +220,10 @@ class decode_session final {
    * @param streams Nonempty list of borrowed streams, assigned to requests in rotation (see
    * next_stream())
    * @param mr Borrowed resource for device allocations; it must honor the stream-ordered
-   * deallocation contract of `device_async_resource_ref` (a synchronous resource may block on
+   * deallocation contract of `cuda::mr::device_resource_ref` (a synchronous resource may block on
    * release)
    */
-  decode_session(std::span<const ::cuda::stream_ref> streams, rmm::device_async_resource_ref mr);
+  decode_session(std::span<const ::cuda::stream_ref> streams, ::cuda::mr::device_resource_ref mr);
   /**
    * @brief Attempt to complete pending work before releasing results and host state; log cleanup
    * errors without throwing.
@@ -286,10 +287,10 @@ class decode_session final {
  */
 [[nodiscard]] std::unique_ptr<cudf::column> decode_one(column_decode_request const& request,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr);
+                                                       ::cuda::mr::device_resource_ref mr);
 mask_source_status decode_one(mask_decode_request const& request,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr);
+                              ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Decode one column request on the frame's stream.

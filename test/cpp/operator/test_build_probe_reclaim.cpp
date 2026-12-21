@@ -105,7 +105,9 @@ struct reclaim_join_harness {
   test_physical_operator probe_sink, probe_op, build_sink, build_op, dest_sink;
 };
 
-std::unique_ptr<reclaim_join_harness> make_reclaim_join_harness(duckdb::JoinType join_type)
+std::unique_ptr<reclaim_join_harness> make_reclaim_join_harness(
+  duckdb::JoinType join_type,
+  uint64_t hash_partition_bytes = sirius::config::DEFAULT_HASH_PARTITION_BYTES)
 {
   auto h = std::make_unique<reclaim_join_harness>();
 
@@ -147,7 +149,10 @@ std::unique_ptr<reclaim_join_harness> make_reclaim_join_harness(duckdb::JoinType
     duckdb::vector<duckdb::idx_t>{},  // left_projection_map (empty = all)
     duckdb::vector<duckdb::idx_t>{},  // right_projection_map
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{}),  // delim_types
-    1000);
+    1000,
+    sirius::config::DEFAULT_MAX_BUILD_HASH_TABLE_BYTES,
+    dynamic_filter_publish_plan{},
+    hash_partition_bytes);
   h->hash_join->set_active_gpu_ids({0});
 
   // Source pipelines with one operator each (the producer a waiting hint names), and a
@@ -658,4 +663,332 @@ TEST_CASE("hash_join kept build allocates its match flags from the build's space
   // current resource.
   CHECK(allocator->get_total_allocated_bytes() - before >= rows + key_copy_bytes);
   CHECK(ambient.allocated_bytes() < 1024);
+}
+
+namespace {
+
+// A streamed RIGHT join over @p rows build keys and one probe batch, sized BUILD_PROBE with one
+// partition, both inputs delivered. It counts its build rows' matches when @p counting.
+std::unique_ptr<reclaim_join_harness> make_streamed_right_join(
+  cucascade::memory::memory_space& space, std::size_t rows, bool counting)
+{
+  auto h = make_reclaim_join_harness(duckdb::JoinType::RIGHT);
+  h->hash_join->set_right_may_stream(true);
+  if (counting) {
+    h->hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+  }
+  auto const strategy = h->hash_join->get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 1);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  h->hash_join->push_data_batch_partitioned("build", make_build_keys_batch(space, rows, false), 0);
+  h->hash_join->push_data_batch_partitioned(
+    "default",
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32),
+    0);
+  h->probe_src_pipeline->finished = true;
+  h->build_src_pipeline->finished = true;
+  return h;
+}
+
+}  // namespace
+
+// A streamed RIGHT join keeps a flag for each build row, or a count when it counts its matches,
+// as long as its table. They are leased with the table: the task that builds is not charged for
+// them, and the emit task that frees them and the table is not credited.
+TEST_CASE("hash_join streamed RIGHT leases its flags and counts with its table",
+          "[hash_join][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t mib         = std::size_t{1} << 20;
+  constexpr std::size_t rows        = std::size_t{1} << 16;
+  constexpr std::size_t table_bytes = rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
+
+  bool const counting             = GENERATE(false, true);
+  std::size_t const per_row_bytes = rows * (counting ? sizeof(std::int64_t) : sizeof(std::uint8_t));
+  CAPTURE(counting);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  auto h            = make_streamed_right_join(*space, rows, counting);
+
+  // The build-and-probe task, under a reservation attached to its thread as a pipeline task's is.
+  // Inputs stay alive past the measurements, so freeing them is not credited to a task.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const probe_input = h->hash_join->get_next_task_input_data();
+  REQUIRE(probe_input != nullptr);
+  REQUIRE(h->hash_join->execute(*probe_input, stream) != nullptr);
+  // Once its output is gone the task holds nothing: the flags or counts are leased.
+  CHECK(allocator->get_allocated_bytes(stream) == 0);
+  allocator->reset_stream_reservation(stream);
+
+  // The emit task. The bytes of the table and of the flags or counts leave the total while the
+  // task still holds its reservation, so they were not credited to it.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const emit_input = h->hash_join->get_next_task_input_data();
+  REQUIRE(emit_input != nullptr);
+  auto const before = allocator->get_total_allocated_bytes();
+  REQUIRE(h->hash_join->execute(*emit_input, stream) != nullptr);
+  CHECK(before - allocator->get_total_allocated_bytes() >= table_bytes + per_row_bytes);
+  allocator->reset_stream_reservation(stream);
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
+// A streamed RIGHT build that fails at its table, after its flags or counts were allocated, keeps
+// none of them: the failing task is left with what it held before, and the task that builds again
+// holds nothing of the build once its output is gone.
+TEST_CASE("hash_join streamed RIGHT keeps nothing of a build that fails",
+          "[hash_join][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t kib  = std::size_t{1} << 10;
+  constexpr std::size_t mib  = std::size_t{1} << 20;
+  constexpr std::size_t rows = std::size_t{1} << 16;
+
+  bool const counting             = GENERATE(false, true);
+  std::size_t const per_row_bytes = rows * (counting ? sizeof(std::int64_t) : sizeof(std::uint8_t));
+  CAPTURE(counting);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  auto h            = make_streamed_right_join(*space, rows, counting);
+  REQUIRE(h->hash_join->get_next_task_hint().has_value());
+  auto const input = h->hash_join->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+
+  // The first task cannot go past its reservation, which has room for the flags or counts and
+  // not for the table, and holds an allocation of its own so that a free credited to it shows. A
+  // blocker leaves the space no room for the lease, so the build is charged to the task.
+  REQUIRE(allocator->attach_reservation_to_tracker(
+    stream,
+    space->make_reservation_or_null(per_row_bytes + 64 * kib),
+    std::make_unique<cucascade::memory::fail_reservation_limit_policy>()));
+  std::optional<rmm::device_buffer> own{
+    std::in_place, 16 * kib, stream, space->get_default_allocator()};
+  auto const held_by_first = allocator->get_allocated_bytes(stream);
+  auto const reservable    = space->get_max_memory() - allocator->get_total_allocated_bytes();
+  auto blocker             = space->make_reservation_or_null(reservable - 64 * kib);
+  REQUIRE(blocker != nullptr);
+  auto const before = allocator->get_total_allocated_bytes();
+
+  REQUIRE_THROWS(h->hash_join->execute(*input, stream));
+  CHECK(allocator->get_total_allocated_bytes() == before);
+  CHECK(allocator->get_allocated_bytes(stream) == held_by_first);
+  own.reset();
+  allocator->reset_stream_reservation(stream);
+  blocker.reset();
+
+  // The task that builds again has room for the lease, and holds an allocation of its own.
+  REQUIRE(
+    allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 * mib)));
+  own.emplace(16 * kib, stream, space->get_default_allocator());
+  auto const held_by_second = allocator->get_allocated_bytes(stream);
+  REQUIRE(h->hash_join->execute(*input, stream) != nullptr);
+  CHECK(allocator->get_allocated_bytes(stream) == held_by_second);
+  own.reset();
+  allocator->reset_stream_reservation(stream);
+
+  h->hash_join->on_finalize_operator();
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
+namespace {
+
+// A RIGHT join over one partition, which records which build rows matched and keeps no hash table.
+// Its build side is one batch with the keys 0 to @p build_rows - 1, its probe side is @p probe,
+// and both sides are complete: the next task is the pair task, then the build batch's last step.
+std::unique_ptr<reclaim_join_harness> make_recorded_right_join(
+  memory_space& space,
+  std::size_t build_rows,
+  std::shared_ptr<::cucascade::data_batch> probe,
+  uint64_t hash_partition_bytes = sirius::config::DEFAULT_HASH_PARTITION_BYTES)
+{
+  auto h              = make_reclaim_join_harness(duckdb::JoinType::RIGHT, hash_partition_bytes);
+  auto const strategy = h->hash_join->get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE_FALSE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 1);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  REQUIRE(h->hash_join->records_matches());
+
+  std::vector<int32_t> build_keys(build_rows);
+  std::iota(build_keys.begin(), build_keys.end(), 0);
+  h->hash_join->push_data_batch_partitioned(
+    "build", make_numeric_batch<int32_t>(space, build_keys, cudf::type_id::INT32), 0);
+  h->hash_join->push_data_batch_partitioned("default", std::move(probe), 0);
+  h->probe_src_pipeline->finished = true;
+  h->build_src_pipeline->finished = true;
+  return h;
+}
+
+// Runs the join's next task under a 1 MiB reservation attached to the thread, as a pipeline
+// task's is, and returns its output. The task's input goes to @p inputs, which keeps it alive.
+std::unique_ptr<operator_data> run_next_join_task(
+  reclaim_join_harness& h,
+  reservation_aware_resource_adaptor& allocator,
+  memory_space& space,
+  std::vector<std::unique_ptr<operator_data>>& inputs)
+{
+  auto const stream = sirius::test::operator_utils::default_stream();
+  REQUIRE(allocator.attach_reservation_to_tracker(
+    stream, space.make_reservation_or_null(std::size_t{1} << 20)));
+  auto const hint = h.hash_join->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+  inputs.push_back(h.hash_join->get_next_task_input_data());
+  REQUIRE(inputs.back() != nullptr);
+  auto output = h.hash_join->execute(*inputs.back(), stream);
+  allocator.reset_stream_reservation(stream);
+  REQUIRE(output != nullptr);
+  return output;
+}
+
+}  // namespace
+
+// The bits a join records matches in outlive the pair task that allocates them, as a kept build's
+// flags do. They come from the allocator of the batch's space, where their lease is, whatever
+// device resource is current, and the batch's last step frees them.
+TEST_CASE("hash_join allocates its match bits from the batch's space",
+          "[hash_join][outer_join][held_gpu_state]")
+{
+  constexpr std::size_t rows       = std::size_t{1} << 20;
+  constexpr std::size_t bits_bytes = rows / 8;
+
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  sirius::test::ambient_device_resource ambient;
+
+  auto h = make_recorded_right_join(
+    *space,
+    rows,
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      *space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32));
+  ambient.install();
+
+  // The inputs stay alive past the measurements, so freeing them does not move the total.
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  auto const run_next_task = [&] { return run_next_join_task(*h, *allocator, *space, inputs); };
+
+  // The pair task. The bits, one a row, are counted in the space and are not with the current
+  // resource.
+  auto const before = allocator->get_total_allocated_bytes();
+  run_next_task();
+  auto const with_bits = allocator->get_total_allocated_bytes();
+  CHECK(with_bits - before >= bits_bytes);
+  CHECK(ambient.allocated_bytes() < 1024);
+
+  // The build batch's last step, which frees them.
+  run_next_task();
+  CHECK(with_bits - allocator->get_total_allocated_bytes() >= bits_bytes);
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
+// The rows a batch's last step returns go out in batches of the join's output size, as its matches
+// do. A row of the padded side is NULL in every column and still takes the slots of its
+// fixed-width ones, so the output of one input batch can be several times the batch.
+TEST_CASE("hash_join stopped early frees a batch's match bits or counts uncharged",
+          "[hash_join][outer_join][held_gpu_state]")
+{
+  // A pair task records one build batch; the join then finalizes before the batch's last step,
+  // as a LIMIT above it does. Its bits, or a counting join's counts, must leave the allocator's
+  // total, also while a reservation is attached to this thread's stream.
+  constexpr std::size_t rows = std::size_t{1} << 16;
+  bool const counting        = GENERATE(false, true);
+  bool const attached        = GENERATE(false, true);
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto h = make_recorded_right_join(
+    *space,
+    rows,
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      *space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32));
+  if (counting) {
+    h->hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+  }
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  run_next_join_task(*h, *allocator, *space, inputs);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  if (attached) {
+    REQUIRE(allocator->attach_reservation_to_tracker(
+      stream, space->make_reservation_or_null(std::size_t{1} << 20)));
+  }
+  auto const before = allocator->get_total_allocated_bytes();
+  h->hash_join->on_finalize_operator();
+  auto const after    = allocator->get_total_allocated_bytes();
+  auto const expected = counting ? rows * sizeof(std::int64_t) : rows / 8;
+  CAPTURE(counting, attached, before, after, expected);
+  CHECK(before >= after);
+  CHECK(before - after >= expected);
+  if (attached) { allocator->reset_stream_reservation(stream); }
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
+
+TEST_CASE("hash_join last step slices a batch's unmatched rows by hash_partition_bytes",
+          "[hash_join][outer_join]")
+{
+  constexpr std::size_t rows        = 1000;
+  constexpr uint64_t max_bytes      = 4096;
+  constexpr std::size_t slots_a_row = 3;
+
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+
+  // A RIGHT join returns its unmatched build rows with the probe's two columns NULL: three INT32
+  // slots a row, 12000 bytes for a build batch of 4000. The one probe row has a key no build row
+  // has.
+  auto h = make_recorded_right_join(
+    *space,
+    rows,
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      *space, {-1}, {42}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32),
+    max_bytes);
+
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  auto const run_next_task = [&] { return run_next_join_task(*h, *allocator, *space, inputs); };
+
+  // The pair task finds no match. The build batch's last step then returns every build row.
+  run_next_task();
+  auto const output   = run_next_task();
+  auto const& batches = dynamic_cast<const pipelineable_operator_data&>(*output).get_data_batches();
+  std::size_t total   = 0;
+  for (auto const& batch : batches) {
+    auto const view = sirius::get_cudf_table_view(*batch);
+    REQUIRE(view.num_columns() == static_cast<cudf::size_type>(slots_a_row));
+    total += static_cast<std::size_t>(view.num_rows());
+    CHECK(static_cast<uint64_t>(view.num_rows()) * slots_a_row * sizeof(int32_t) <= max_bytes);
+    // The probe's columns come first and are NULL in every row.
+    CHECK(view.column(0).null_count() == view.num_rows());
+    CHECK(view.column(1).null_count() == view.num_rows());
+    CHECK(view.column(2).null_count() == 0);
+  }
+  CHECK(total == rows);
+  CHECK(batches.size() >= 3);
 }

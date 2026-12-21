@@ -6,6 +6,8 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -42,14 +44,14 @@ void row_lineage::seal_validation(std::shared_ptr<lineage_domain const> binding)
 void validate_lineage_composition(row_lineage const&,
                                   row_lineage const&,
                                   ::cuda::stream_ref,
-                                  rmm::device_async_resource_ref);
+                                  ::cuda::mr::device_resource_ref);
 row_lineage select_host_lineage(row_lineage const&,
                                 std::span<int64_t const>,
                                 ::cuda::stream_ref,
-                                rmm::device_async_resource_ref);
+                                ::cuda::mr::device_resource_ref);
 std::unique_ptr<cudf::column> concatenate_lineage_ordinals(std::span<row_lineage const>,
                                                            ::cuda::stream_ref,
-                                                           rmm::device_async_resource_ref);
+                                                           ::cuda::mr::device_resource_ref);
 namespace {
 int64_t add(int64_t a, int64_t b)
 {
@@ -65,7 +67,7 @@ bool recoverable(row_position_state state)
 row_lineage compact(std::shared_ptr<lineage_domain const> domain,
                     std::vector<int64_t> ordinals,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr)
+                    ::cuda::mr::device_resource_ref mr)
 {
   auto state = row_position_state::runs;
   std::vector<std::pair<int64_t, int64_t>> runs;
@@ -247,7 +249,7 @@ std::pair<std::size_t, int64_t> row_lineage::resolve(int64_t ordinal) const
 
 row_lineage row_lineage::select(std::span<int64_t const> selected,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr) const
+                                ::cuda::mr::device_resource_ref mr) const
 {
   auto const& [state, domain, runs, per_row, validated, binding] = data();
   if (!recoverable(state)) return *this;
@@ -279,7 +281,7 @@ row_lineage row_lineage::select(std::span<int64_t const> selected,
 row_lineage row_lineage::compose(row_lineage const& before,
                                  row_lineage const& step,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   if (!recoverable(before.state())) return before;
   if (!recoverable(step.state())) { return {row_position_state::lost, before.domain()}; }
@@ -351,7 +353,7 @@ row_lineage row_lineage::compose(row_lineage const& before,
 
 row_lineage row_lineage::concatenate(std::span<row_lineage const> parts,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   auto domain = std::make_shared<lineage_domain>();
   std::vector<std::pair<int64_t, int64_t>> compact_runs;

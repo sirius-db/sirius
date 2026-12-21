@@ -21,6 +21,8 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <cuda/memory_resource>
+
 #include <stdexcept>
 
 namespace sirius::op {
@@ -77,7 +79,7 @@ aggregate_id normalize_window_aggregate(aggregate_id function)
 
 void check_decimal_sum_fits(cudf::column_view sums,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   constexpr auto limit = int128_pow10(38);
   auto bounds          = cudf::minmax(sums, stream, mr);

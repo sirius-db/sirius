@@ -22,6 +22,9 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/scan/parquet_scan_types.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
+#include "op/sirius_physical_discard_sink.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -29,6 +32,7 @@
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "operator/sort_range_test_utils.hpp"
+#include "planner/build_side_choice.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -43,7 +47,9 @@
 #include <duckdb.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/planner/logical_operator.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -56,7 +62,9 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -197,11 +205,12 @@ struct fixture {
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
-  plan lowered(std::string const& sql)
+  plan lowered(std::string const& sql, bool allow_full_key_window_cuts = true)
   {
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
     physical_planner planner(*con->context);
-    auto p = planner.lowered(con->ExtractPlan(sql));
+    planner.allow_full_key_window_cuts = allow_full_key_window_cuts;
+    auto p                             = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
   }
@@ -209,7 +218,9 @@ struct fixture {
   /// The one-process plan of @p sql that GPU execution runs: the copy of DuckDB's plan that
   /// `sirius_optimizer_hook` captures after Sirius's logical rewrites, such as the subquery
   /// aggregate reuse.
-  plan lowered_after_rewrites(std::string const& sql)
+  plan lowered_after_rewrites(
+    std::string const& sql,
+    std::function<void(duckdb::LogicalOperator&)> const& before_binding = {})
   {
     REQUIRE_FALSE(con->Query("SET gpu_execution = true")->HasError());
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
@@ -219,11 +230,22 @@ struct fixture {
     REQUIRE(state);
     auto captured = state->take_captured_plan_if_current();
     REQUIRE(captured);
+    if (before_binding) { before_binding(*captured); }
     physical_planner planner(*con->context);
     auto p = planner.lowered(std::move(captured));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
     return p;
+  }
+
+  /// Reads Parquet footers through the scan manager, as the plan generator does.
+  [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
+  {
+    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return [ctx](std::string const& file,
+                 sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      return ctx->get_scan_manager().parquet_footer(file, planned);
+    };
   }
 
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
@@ -273,7 +295,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                     std::uint64_t query                             = 7,
                                     std::uint64_t sort_sample_bytes                 = 0,
                                     std::vector<sirius::planner::plan_scans>* scans = nullptr,
-                                    sirius::planner::plan_description const* given  = nullptr)
+                                    sirius::planner::plan_description const* given  = nullptr,
+                                    sirius::planner::parquet_footer_reader const& prefetch = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -288,7 +311,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          c.lifecycle,
                                          sort_sample_bytes,
                                          scans ? &scans->at(r) : nullptr,
-                                         given);
+                                         given,
+                                         prefetch);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -645,6 +669,64 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
 }
 
+TEST_CASE("distribute_plan leaves a discard sink on every worker and gathers its counts",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto const copy = [](std::string const& query, std::string const& options = "") {
+    return "COPY (" + query + ") TO '/dev/null' (FORMAT sirius_discard" + options + ")";
+  };
+
+  SECTION("an ORDER BY: each worker drops the range it merged")
+  {
+    auto plans =
+      plan_on_every_worker(f, copy("SELECT k, v FROM big ORDER BY v, k", ", check_order true"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto const& plan : plans) {
+      // The count is on worker 0 once the merge has run: nothing is gathered above the plan, and
+      // the sorted rows cross no exchange after the range exchange.
+      CHECK(plan->type != T::EXCHANGE_SOURCE);
+      auto* sink = find(*plan, T::DISCARD_SINK);
+      REQUIRE(sink);
+      CHECK(sink->children.at(0)->type == T::MERGE_SORT);
+      // Each worker checks the order of the rows it holds.
+      CHECK(sink->Cast<sirius::op::sirius_physical_discard_sink>().order_checked());
+      // The partial sums of the counts are gathered to worker 0, which merges them.
+      auto* merge = find(*plan, T::MERGE_AGGREGATE);
+      REQUIRE(merge);
+      auto& source = *merge->children.at(0);
+      REQUIRE(source.type == T::EXCHANGE_SOURCE);
+      auto const& gather =
+        source.children.at(0)->Cast<sirius::op::sirius_physical_exchange_sink>().spec();
+      CHECK(gather.routing == exchange_spec::mode::gather);
+      CHECK_FALSE(gather.ordered);
+      auto& partial = *source.children.at(0)->children.at(0);
+      CHECK(partial.type == T::UNGROUPED_AGGREGATE);
+      CHECK(partial.children.at(0).get() == sink);
+      auto* partition = find(*plan, T::SORT_PARTITION);
+      REQUIRE(partition);
+      REQUIRE(sink_below(*partition));
+      CHECK(sink_below(*partition)->spec().routing == exchange_spec::mode::range);
+    }
+  }
+
+  SECTION("no ORDER BY: each worker drops the rows it scanned")
+  {
+    auto plans = plan_on_every_worker(f, copy("SELECT k, v FROM big"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    for (auto const& plan : plans) {
+      CHECK(plan->type != T::EXCHANGE_SOURCE);
+      REQUIRE(find(*plan, T::DISCARD_SINK));
+      // The only exchange is the gather of the partial sums.
+      CHECK(find_all(*plan, T::EXCHANGE_SINK).size() == 1);
+      auto* merge = find(*plan, T::MERGE_AGGREGATE);
+      REQUIRE(merge);
+      CHECK(merge->children.at(0)->type == T::EXCHANGE_SOURCE);
+    }
+  }
+}
+
 TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its boundaries are made",
           "[exchange][planner]")
 {
@@ -777,6 +859,30 @@ TEST_CASE("instantiate_plan builds a description only into a plan whose joins it
   auto const instantiate = [&](plan& p, sirius::planner::plan_description const& description) {
     sirius::planner::instantiate_plan(p, description, c.all[1].service, f.gpu(), 7, c.lifecycle);
   };
+
+  SECTION("a self-join cannot follow a description made with the opposite build side")
+  {
+    sirius::test::disabled_optimizers_guard shape{
+      *f.con, "statistics_propagation,join_order,build_side_probe_side"};
+    sirius::test::scoped_sirius_setting no_dynamic_filter{*f.con, "enable_dynamic_filter", false};
+    auto const sql = "SELECT sum(a.v - b.v) FROM big a JOIN big b ON a.k = b.k WHERE a.v < 5";
+    // Each worker plans the same SQL. The 100,000-row build is between their GPU budgets.
+    std::vector<std::uint64_t> swaps;
+    auto described = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      swaps = sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 1);
+    });
+    auto mine      = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      REQUIRE(
+        sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 10'000'000).empty());
+    });
+    REQUIRE(swaps == std::vector<std::uint64_t>{0});
+    REQUIRE(operators_of(*described) == operators_of(*mine));
+    auto const description = sirius::planner::describe_plan(described, 3, 0, swaps);
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring("made for another plan"));
+    CHECK_NOTHROW(sirius::planner::instantiate_plan(
+      described, description, c.all[1].service, f.gpu(), 7, c.lifecycle, {}, swaps));
+  }
 
   SECTION("the same operators with a join that publishes filters are another plan")
   {
@@ -960,9 +1066,8 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
   // A refusal throws before the description check, so one worker is enough.
-  auto const refused = [&](std::string const& sql) {
+  auto const refused = [&](plan p) {
     workers c(2, f.gpu());
-    auto p = f.lowered(sql);
     try {
       sirius::planner::distribute_plan(p, c.all[0].service, f.gpu(), 7, c.lifecycle);
     } catch (sirius::not_implemented_exception const& e) {
@@ -973,7 +1078,8 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 
   SECTION("COUNT(DISTINCT) with grouping sets")
   {
-    CHECK_THAT(refused("SELECT v, count(DISTINCT k) FROM big GROUP BY GROUPING SETS ((v), ())"),
+    auto p = f.lowered("SELECT v, count(DISTINCT k) FROM big GROUP BY GROUPING SETS ((v), ())");
+    CHECK_THAT(refused(std::move(p)),
                Catch::Matchers::ContainsSubstring("COUNT(DISTINCT) with grouping sets"));
   }
 
@@ -983,13 +1089,39 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
     auto const sql = GENERATE(as<std::string>{},
                               "SELECT count(DISTINCT k) FROM big",
                               "SELECT v, stddev_samp(k) FROM big GROUP BY v");
-    CHECK_THAT(refused(sql), Catch::Matchers::ContainsSubstring("an exchange of a column"));
+    CHECK_THAT(refused(f.lowered(sql)),
+               Catch::Matchers::ContainsSubstring("an exchange of a column"));
   }
 
   SECTION("an operator it has no placement for")
   {
-    CHECK_THAT(refused("SELECT k FROM big UNION SELECT k FROM big2"),
+    CHECK_THAT(refused(f.lowered("SELECT k FROM big UNION SELECT k FROM big2")),
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
+  }
+
+  SECTION("a framed window is refused before its sort in either boundary mode")
+  {
+    // Full-key cuts can split equal keys. Only the partition-key mode keeps them together.
+    // Neither sort should reach the distributed boundary hook.
+    auto const full_key = GENERATE(true, false);
+    CAPTURE(full_key);
+    std::string const sql =
+      "SELECT sum(k) OVER (PARTITION BY v ORDER BY k "
+      "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM big";
+    auto p       = f.lowered(sql, full_key);
+    auto* window = find(*p, T::WINDOW);
+    REQUIRE(window);
+    auto* merge = find(*window, T::MERGE_SORT);
+    REQUIRE(merge);
+    auto* sample = find(*merge, T::SORT_SAMPLE);
+    REQUIRE(sample);
+    auto const& sort_sample = sample->Cast<sirius::op::sirius_physical_sort_sample>();
+    using sirius::op::split_equal_keys;
+    CHECK(sort_sample.split_equal_keys() ==
+          (full_key ? split_equal_keys::yes : split_equal_keys::no));
+    CHECK(sort_sample.boundary_key_count() == (full_key ? 2U : 1U));
+    CHECK_THAT(refused(std::move(p)),
+               Catch::Matchers::ContainsSubstring("distributed execution does not support WINDOW"));
   }
 }
 
@@ -1243,5 +1375,51 @@ TEST_CASE("distribute_plan fails on every worker when a worker sees a file of an
   auto const errors = distribute(plans, c, f, 7, 0, &scans);
   for (auto const& error : errors) {
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+  }
+}
+
+TEST_CASE("distribute_plan reads the footers of a hashed join's probe scan before it runs",
+          "[exchange][planner]")
+{
+  fixture f;
+  // On 3 workers this join is hashed, as in "builds as large as their probe are hashed"; a
+  // broadcast join's probe stays where it is and is not read.
+  workers c(3, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k", 3);
+  auto const files_below = [](sirius_physical_operator& partition) {
+    auto* scan = find(partition, T::GPU_SCAN);
+    REQUIRE(scan);
+    auto const* info = dynamic_cast<sirius::op::scan::parquet_ingestible_table_info const*>(
+      &scan->Cast<sirius::op::scan::sirius_gpu_scan_operator>().get_ingestible().table_info());
+    REQUIRE(info);
+    return info->resolved_file_paths;
+  };
+  auto* join = find(*plans[0], T::HASH_JOIN);
+  REQUIRE(join);
+  auto [probe, build]    = join_sides(*join);
+  auto const probe_files = files_below(*probe);
+  auto const build_files = files_below(*build);
+  REQUIRE_FALSE(probe_files.empty());
+
+  std::mutex mutex;
+  std::map<std::string, int> reads;
+  auto const read = f.footers();
+  sirius::planner::parquet_footer_reader const prefetch =
+    [&](std::string const& file, sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      {
+        std::lock_guard lock(mutex);
+        ++reads[file];
+      }
+      return read(file, planned);
+    };
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, prefetch) == std::vector<std::string>(3));
+  REQUIRE(sink_below(*probe));
+  REQUIRE(sink_below(*probe)->spec().routing == exchange_spec::mode::hash);
+  // Once on each worker, before the query runs; the build side is not read.
+  for (auto const& file : probe_files) {
+    CHECK(reads[file] == 3);
+  }
+  for (auto const& file : build_files) {
+    CHECK(reads[file] == 0);
   }
 }
