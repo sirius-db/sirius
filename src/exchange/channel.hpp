@@ -30,9 +30,8 @@ namespace sirius::exchange {
 /**
  * @brief The sending end of one stream (stream_key.hpp): what a sink holds per receiver worker.
  *
- * Its batches arrive in the receiver's inbox of the stream registry, whether the receiver is in
- * this process or another; the sink does not know which. Whether send() blocks is the channel's
- * rule.
+ * Batches arrive in the receiver's logical inbox, whether the receiver is in this process or
+ * another; the sink does not know which. Whether send() blocks is the channel's rule.
  */
 class channel {
  public:
