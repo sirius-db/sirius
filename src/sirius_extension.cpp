@@ -3345,6 +3345,16 @@ static void SetEnableLateDimensionJoin(ClientContext& context, SetScope scope, V
                    params->enable_late_dimension_join);
 }
 
+static void SetEnableScalarSubqueryScanSharing(ClientContext& context,
+                                               SetScope scope,
+                                               Value& parameter)
+{
+  auto* params                                = get_operator_params(context, scope);
+  params->enable_scalar_subquery_scan_sharing = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_SCALAR_SUBQUERY_SCAN_SHARING to {}",
+                   params->enable_scalar_subquery_scan_sharing);
+}
+
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   // 0 is meaningful: it restores the derived budget (a share of GPU tier capacity).
@@ -4046,6 +4056,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::BOOLEAN,
     Value::BOOLEAN(operator_defaults.enable_exists_from_aggregate),
     SetEnableExistsFromAggregate);
+  add_sirius_option(
+    config,
+    option_visibility::internal,
+    "enable_scalar_subquery_scan_sharing",
+    "compute an uncorrelated scalar aggregate subquery from the outer query's scan of its table",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.enable_scalar_subquery_scan_sharing),
+    SetEnableScalarSubqueryScanSharing);
   add_sirius_option(config,
                     option_visibility::internal,
                     "stream_right_joins",
