@@ -2,6 +2,7 @@
 #pragma once
 
 #include "memory/size_arithmetic.hpp"
+#include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/preparation_options.hpp"
 
 #include <cucascade/memory/config.hpp>
@@ -15,6 +16,20 @@
 #include <variant>
 
 namespace sirius::planner {
+struct paimon_host_guard {
+  int node;
+  uint64_t minimum;
+
+  // Planning may overlap even with a single execution slot. Check after
+  // the allocator counts this grant and before any SDK plan is built.
+  void check(int actual_node, uint64_t available) const
+  {
+    if (actual_node != node || available < minimum)
+      throw scan_manager::preparation_resource_error(
+        "Paimon HOST headroom changed during admission", true);
+  }
+};
+
 // Resolved engine limits, before file planning. Only paimon_query_budget owns live claims.
 struct paimon_resources {
   uint64_t host, hard, stop, trigger, limit_share;
@@ -22,6 +37,15 @@ struct paimon_resources {
 
   size_t downgrade_workers, metadata_workers;
   uint64_t block;
+  size_t disk_workers;
+  uint64_t protected_host;
+
+  paimon_host_guard after_grant(int node, uint64_t requested) const
+  {
+    // host is block aligned. Round the remainder down just as the ledger
+    // rounds the request up. Other query slots may consume their shares.
+    return {node, protected_host + (host - requested) / block * block};
+  }
 
   struct file_budget {
     size_t live_groups;
@@ -40,11 +64,13 @@ struct paimon_resources {
   {
     if (!queries || !scans || merges > scans || dv > scans - merges || !merge_files)
       throw std::invalid_argument("Invalid Paimon file handle consumers");
-    // Budget one future open per other worker across the process. Under
+    // Allow one open per pipeline and metadata worker. Both GPU and HOST
+    // spill pools can open buffered and direct descriptors on DISK. Under
     // pressure, keep at least one spare and one local data open per scan.
     // The current snapshot already excludes all currently open descriptors.
     auto others = memory::saturating_add(
-      execution_slots, memory::saturating_add(metadata_workers, downgrade_workers));
+      execution_slots,
+      memory::saturating_add(metadata_workers, memory::saturating_mul(2, disk_workers)));
     auto floor =
       memory::saturating_mul(queries, memory::saturating_add(dv, memory::saturating_mul(scans, 2)));
     if (free <= floor) throw std::invalid_argument("Insufficient Paimon file handle headroom");
@@ -111,7 +137,7 @@ inline paimon_resources resolve_paimon_resources(
   int metadata_workers,
   scan_manager::preparation_config const& preparation,
   uint64_t host_block,
-  size_t downgrade_workers_per_gpu,
+  size_t downgrade_workers_per_space,
   auto const& block_for_node,
   paimon_host_snapshot target)
 {
@@ -126,7 +152,10 @@ inline paimon_resources resolve_paimon_resources(
   auto devices = static_cast<size_t>(std::count_if(spaces.begin(), spaces.end(), [](auto const& s) {
     return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(s);
   }));
-  auto workers = memory::saturating_mul(devices, downgrade_workers_per_gpu);
+  auto workers = memory::saturating_mul(devices, downgrade_workers_per_space);
+  size_t hosts = 0;
+  bool disk    = false;
+  uint64_t protected_host = 0;
   std::optional<uint64_t> available;
   for (auto const& space : spaces) {
     if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
@@ -134,6 +163,7 @@ inline paimon_resources resolve_paimon_resources(
       stop    = std::min<uint64_t>(stop, gpu->downgrade_stop_threshold());
       trigger = std::min<uint64_t>(trigger, gpu->downgrade_trigger_threshold());
     } else if (auto cpu = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+      ++hosts;
       // Configured bytes may be rounded up by the actual allocator.
       auto chunks = memory::saturating_mul(workers, block_for_node(cpu->numa_id));
       auto limit  = cpu->reservation_limit();
@@ -144,10 +174,13 @@ inline paimon_resources resolve_paimon_resources(
       if (cpu->numa_id == target.node) {
         // The allocator includes outstanding reservations in usage. Do not
         // subtract them again or divide the observed remainder by Q.
-        auto capacity = cpu->memory_capacity;
-        auto used     = capacity - std::min<uint64_t>(capacity, target.available);
-        available     = room - std::min(room, used);
+        auto capacity  = cpu->memory_capacity;
+        auto used      = capacity - std::min<uint64_t>(capacity, target.available);
+        available      = room - std::min(room, used);
+        protected_host = capacity - room;
       }
+    } else if (std::holds_alternative<cucascade::memory::disk_memory_space_config>(space)) {
+      disk = true;
     }
   }
   if (!devices || !hard || !available || host == unlimited)
@@ -169,7 +202,9 @@ inline paimon_resources resolve_paimon_resources(
       {options.lookahead_batches, static_cast<size_t>(metadata_workers), slots / 2 + slots % 2}),
     workers,
     static_cast<size_t>(metadata_workers),
-    host_block};
+    host_block,
+    disk ? memory::saturating_mul(devices + hosts, downgrade_workers_per_space) : 0,
+    protected_host};
 }
 
 }  // namespace sirius::planner

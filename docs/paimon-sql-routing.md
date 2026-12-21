@@ -82,7 +82,12 @@ It limits each HOST space by its stop and trigger thresholds and leaves at
 least one allocator block per GPU downgrade worker below the reservation
 limit. The statement uses the smaller of its configured query share and the
 remaining room on the selected NUMA node, rounded down to whole blocks.
-The allocator already counts outstanding reservations in usage.
+The allocator already counts outstanding reservations in usage. Planning
+can overlap even with one execution slot. After the allocator grants the
+request, Sirius rechecks the node and the remaining space before binding
+the SDK plans. A stale grant that consumes the protected slack or the
+unspent portion of this query share rolls back. This check does not
+guarantee a fixed spill size across concurrent queries.
 
 Each scan needs a 16 MiB planning pool. From the remaining bytes, Sirius
 budgets equal shares for live scan positions, downstream pipeline slots and
@@ -96,7 +101,9 @@ groups reduce live charges but do not return unused credit to the allocator.
 
 On Linux, the soft open-file limit and the descriptors already in use can
 change batch width. Sirius aims to leave one future open per pipeline,
-metadata and downgrade worker. Under pressure it preserves at least one
+and metadata worker. With a disk tier, it also budgets two opens per
+downgrade worker across both GPU and HOST pools for buffered and direct
+writes. Under pressure it preserves at least one
 spare descriptor and reduces the number of live groups. A local file can
 need both buffered and direct descriptors. Each deletion-vector scan also
 needs an independent index open. Other processes or threads can still

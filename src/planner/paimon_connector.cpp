@@ -83,6 +83,7 @@ struct retained_scan final : duckdb::FunctionData {
   std::vector<int32_t> optimized_ids;
   size_t slot;
   fd_snapshot descriptors{};
+  paimon_host_guard host_guard{};
   uint64_t fd_reserved{}, fd_query_limit{}, max_live_groups{};
   uint64_t host_available{}, host_share{}, host_retained{}, host_block{}, downgrade_workers{};
   pq::group_limits group_limits{};
@@ -458,7 +459,18 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
   auto& budget                                 = data.budget.value();
   return sm::preparation_request{
     {{}, {budget.host_request(data.slot)}, true},
-    [&data](sm::preparation_ledger& ledger) { data.budget->prepare(ledger); },
+    [&data, &context](sm::preparation_ledger& ledger) {
+      if (data.slot == 0) {
+        auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+        if (!runtime) throw duckdb::InvalidInputException("Missing Paimon runtime");
+        auto hosts =
+          runtime->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+        if (hosts.empty()) throw duckdb::InvalidInputException("Missing Paimon HOST space");
+        data.host_guard.check(hosts.front()->get_id().device_id,
+                              hosts.front()->get_available_memory());
+      }
+      data.budget->prepare(ledger);
+    },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
       if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
@@ -632,13 +644,14 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     auto const& files     = scan->route == paimon_split_decision::merge ? fd.merge : fd.independent;
     limits.handle_share   = files.handles;
     scan->max_live_groups = files.live_groups;
-    scan->descriptors     = headroom;
-    scan->fd_reserved     = fd.reserved;
-    scan->fd_query_limit  = fd.query_limit;
-    scan->host_available  = available;
-    scan->host_share      = resources.host;
-    scan->host_retained   = requested;
-    scan->host_block      = resources.block;
+    scan->descriptors        = headroom;
+    scan->fd_reserved        = fd.reserved;
+    scan->fd_query_limit     = fd.query_limit;
+    scan->host_guard         = resources.after_grant(target.device_id, requested);
+    scan->host_available     = available;
+    scan->host_share         = resources.host;
+    scan->host_retained      = requested;
+    scan->host_block         = resources.block;
     scan->downgrade_workers  = resources.downgrade_workers;
     limits.grant_limit       = resources.hard;
     limits.execution_slots   = resources.execution_slots;

@@ -1458,11 +1458,11 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
                                                      queries,
                                                      4,
                                                      2,
-                                                                        {},
+                                                     {},
                                                      64,
                                                      workers,
                                                      [](int) { return 64; },
-                                                                        {host.numa_id, host.memory_capacity})
+                                                     {host.numa_id, host.memory_capacity})
       .host;
   };
   CHECK(resolve(0, 1) == 768);
@@ -1534,16 +1534,79 @@ TEST_CASE("Paimon dynamic HOST admission leaves space for concurrent consumers",
   }
 }
 
+TEST_CASE("Paimon dynamic admission rechecks overlapping plans and protects DISK writers",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  using namespace cucascade::memory;
+  namespace sm           = sirius::scan_manager;
+  constexpr uint64_t mib = 1ULL << 20;
+  gpu_memory_space_config gpu;
+  gpu.memory_capacity = 12800 * mib;
+  host_memory_space_config host;
+  host.numa_id                    = 0;
+  host.memory_capacity            = 5120 * mib;
+  host.reservation_limit_fraction = 1;
+  host.downgrade_stop_fraction    = 0.8;
+  host.downgrade_trigger_fraction = 0.9;
+  std::vector<memory_space_config> spaces{gpu, host};
+  sm::preparation_config prep;
+  prep.lookahead_batches = 8;
+  auto resolve           = [&](int q, int pipeline, int metadata, size_t workers) {
+    return resolve_paimon_resources(spaces,
+                                    q,
+                                    pipeline,
+                                    metadata,
+                                    prep,
+                                    mib,
+                                    workers,
+                                    [](int) { return mib; },
+                                              {0, host.memory_capacity});
+  };
+  auto r       = resolve(1, 16, 18, 1);
+  auto request = r.host_request(1, 0, 24, 16 * mib, 80 * mib);
+  auto guard   = r.after_grant(0, request);
+  auto grant   = (request + mib - 1) / mib * mib;
+  REQUIRE(guard.minimum == host.memory_capacity - grant);
+  CHECK_NOTHROW(guard.check(0, guard.minimum));
+  CHECK_THROWS_AS(guard.check(0, guard.minimum - 1), sm::preparation_resource_error);
+  CHECK_THROWS_AS(guard.check(1, host.memory_capacity), sm::preparation_resource_error);
+  auto shared = resolve(2, 16, 18, 1);
+  CHECK_NOTHROW(shared.after_grant(0, request / 2).check(0, host.memory_capacity - grant));
+  sm::test::test_reservation_provider provider;
+  provider.quantum     = mib;
+  provider.grant_bytes = grant;
+  bool rolled_back = false, bound = false;
+  sm::preparation_request plan{
+    {{}, {request}, true},
+    [&](sm::preparation_ledger&) { guard.check(0, host.memory_capacity - 2 * grant); },
+    [&](auto) { bound = true; },
+    [&]() noexcept { rolled_back = true; }};
+  CHECK_THROWS_AS(sm::prepare_statement_resources(provider, std::span{&plan, 1}, {Tier::HOST, 0}),
+                  sm::preparation_resource_error);
+  CHECK(rolled_back);
+  CHECK_FALSE(bound);
+  CHECK(provider.outstanding() == 0);
+
+  auto reserved = [&] { return resolve(1, 1, 1, 4).source_handles(206, 1, 1, 0, 0, 8).reserved; };
+  CHECK(reserved() == 2);
+  spaces.emplace_back(disk_memory_space_config{});
+  CHECK(reserved() == 18);
+  host.numa_id = 1;
+  spaces.emplace_back(host);
+  CHECK(reserved() == 26);
+}
+
 TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and merge groups",
           "[transparent][policy][paimon_sql_policy]")
 {
   using namespace sirius::planner;
-  paimon_resources r{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64};
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64, 0, 0};
   for (uint64_t limit : {256, 512, 1024}) {
     auto free = limit - 48;
     auto fd   = r.source_handles(free, 2, 2, 2, 0, 8);
-    CHECK(fd.reserved == 35);
-    CHECK(fd.query_limit == (free - 35) / 2);
+    CHECK(fd.reserved == 34);
+    CHECK(fd.query_limit == (free - 34) / 2);
     CHECK(fd.independent.live_groups > 0);
     CHECK(fd.independent.handles >= 2);
     CHECK(2 * (2 + 2 * fd.independent.live_groups * fd.independent.handles) + fd.reserved <= free);
@@ -1566,7 +1629,7 @@ TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and mer
   CHECK_THROWS_AS(r.source_handles(8, 2, 2, 0, 0, 8), std::invalid_argument);
   CHECK_THROWS_AS(r.source_handles(4096, SIZE_MAX, 2, 0, 0, 8), std::invalid_argument);
   r.window = SIZE_MAX;
-  CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == (4096 - 35) / 2 / 2);
+  CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == (4096 - 34) / 2 / 2);
 }
 
 TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
@@ -1574,7 +1637,7 @@ TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
 {
   using namespace sirius::planner;
   namespace sm = sirius::scan_manager;
-  paimon_resources r{4096, 2400, 1001, 2000, 2400, 4, 2, 1, 18, 64};
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 4, 2, 1, 18, 64, 0, 0};
   for (size_t n = 1; n <= 3; ++n) {
     auto const unrounded = 16 * n + (4096 - 16 * n) / (n + 10) * (n + 5);
     auto const expected  = (unrounded + 63) / 64 * 64;
