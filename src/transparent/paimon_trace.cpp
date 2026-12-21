@@ -80,6 +80,10 @@ void paimon_trace::consume(op::scan::gpu_ingestible const& source,
 void paimon_trace::complete(std::string const& sql, uint64_t rows, bool replayed) const
 {
   write("complete", query, [&](auto doc, auto root) {
+    auto array = yyjson_mut_obj_add_arr(doc, root, "budgets");
+    if (!array) return false;
+    for (auto const& observe : budgets)
+      if (!observe(doc, array)) return false;
     return yyjson_mut_obj_add_uint(doc, root, "execution_id", execution) &&
            yyjson_mut_obj_add_str(doc, root, "sql", sql.c_str()) &&
            yyjson_mut_obj_add_bool(doc, root, "gpu", !replayed && raw.load() > 0) &&

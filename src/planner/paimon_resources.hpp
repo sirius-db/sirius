@@ -57,8 +57,36 @@ struct paimon_resources {
     uint64_t reserved, query_limit;
   };
 
-  // SDK index reads serialize per DV plan. Protect one index open per
-  // plan in addition to local data opens (buffered and direct).
+  // Share process resources across attempts and statement credits across
+  // scans. A one-job window permits progress even when workers must take turns.
+  size_t preparation_window(
+    size_t cpus, size_t threads, size_t queries, size_t scans, size_t jobs) const
+  {
+    if (!queries || !scans) throw std::invalid_argument("Invalid Paimon preparation consumers");
+    auto workers = std::min({metadata_workers, cpus, threads}) / queries;
+    if (jobs) workers = std::min(workers, jobs);
+    return std::max<size_t>(1, std::min(window, workers / scans));
+  }
+
+  // Reserve one SDK share per plan or per parallel DV job, whichever is
+  // larger. Keep an input position per scan and the downstream/spill slots.
+  struct sdk_budget {
+    uint64_t planning, deletion, total;
+  };
+  sdk_budget sdk_pools(size_t scans, size_t dv, size_t depth) const
+  {
+    if (!scans || dv > scans || !depth || host <= block)
+      throw std::invalid_argument("Invalid Paimon SDK budget");
+    auto borrowers = memory::saturating_add(scans, memory::saturating_mul(dv, depth - 1));
+    auto inputs    = memory::saturating_add(scans, memory::saturating_add(execution_slots, window));
+    auto downstream = memory::saturating_add(execution_slots, downgrade_workers);
+    auto other      = memory::saturating_add(inputs, downstream);
+    auto share      = (host - block) / memory::saturating_add(borrowers, other);
+    if (!share) throw std::invalid_argument("Insufficient Paimon SDK share");
+    return {share, dv ? share * depth : share, share * borrowers};
+  }
+
+  // Protect the first index open per DV plan before sharing data opens.
   statement_files source_handles(
     uint64_t free, size_t queries, size_t scans, size_t dv, size_t merges, size_t merge_files) const
   {
@@ -96,8 +124,11 @@ struct paimon_resources {
     }
     if (raw) {
       auto each          = total / raw;
-      auto live          = std::min<uint64_t>(positions, each / 2);
-      result.independent = {live, each / live};
+      // With DV, each additional live position can also open its own
+      // index. Keep this independent of completion / start ordering.
+      auto live          = std::min<uint64_t>(positions, dv ? 1 + (each - 2) / 3 : each / 2);
+      auto indexes       = dv ? live - 1 : 0;
+      result.independent = {live, (each - indexes) / live};
     }
     return result;
   }
@@ -106,10 +137,10 @@ struct paimon_resources {
   // downstream execution and spills alongside the scan positions. Only the
   // ledger rounds the request up. Keep at least one block outside it.
   uint64_t host_request(
-    size_t scans, size_t merges, size_t live, uint64_t pool, uint64_t merge_group) const
+    size_t scans, size_t merges, size_t live, uint64_t pools, uint64_t merge_group) const
   {
-    auto pools = memory::saturating_mul(scans, pool);
-    if (!scans || merges > scans || !live || pools >= host || host - pools <= block)
+    if (!scans || merges > scans || !live || pools < scans || pools >= host ||
+        host - pools <= block)
       throw std::invalid_argument("Paimon HOST share cannot fund pools, input and spill headroom");
     auto extra = memory::saturating_add(execution_slots, window - 1);
     // Merge layouts remain resident independently of open file leases.

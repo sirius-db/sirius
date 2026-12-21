@@ -7,6 +7,7 @@
 #include <variant>
 
 // cuDF 26.10 AST headers require std::variant above.
+#include "exec/thread_util.hpp"
 #include "op/scan/dynamic_filter_merge.hpp"
 #include "op/scan/paimon/append_scan.hpp"
 #include "op/scan/paimon/paimon_query_budget.hpp"
@@ -24,6 +25,7 @@
 #include <dirent.h>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
+#include <duckdb/parallel/task_scheduler.hpp>
 #include <duckdb/planner/binder.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
@@ -51,7 +53,6 @@ constexpr char profile[]      = "paimon.get_bind_info.v1";
 namespace sm                  = scan_manager;
 namespace pq                  = op::scan::paimon_parquet;
 constexpr uint64_t mib        = 1ULL << 20;
-constexpr uint64_t pool_bytes = 16 * mib;
 // Only merge admission uses files as max_runs. Keep the original decode,
 // workspace and per-run bounds independent of raw file batching.
 constexpr pq::group_limits merge_limits{8, 64 * mib, 80 * mib, 1440 * mib, 2 * mib, 224 * mib};
@@ -87,6 +88,7 @@ struct retained_scan final : duckdb::FunctionData {
   paimon_host_guard host_guard{};
   uint64_t fd_reserved{}, fd_query_limit{}, max_live_groups{};
   uint64_t host_available{}, host_share{}, host_retained{}, host_block{}, downgrade_workers{};
+  uint64_t pool_bytes{}, cpus{}, threads{}, scans{}, dv_scans{};
   pq::group_limits group_limits{};
   std::optional<paimon_query_budget> budget;
   uintptr_t identity;
@@ -309,7 +311,9 @@ void trace_binding(retained_scan const& scan,
                    uint64_t query,
                    sirius_config const& config,
                    sm::admission_decision const& admission,
-                   paimon_append_plan const& plan)
+                   paimon_append_plan const& plan,
+                   size_t files,
+                   size_t window)
 {
   using namespace duckdb_yyjson;
   auto path        = std::getenv("SIRIUS_PAIMON_TRACE");
@@ -322,6 +326,7 @@ void trace_binding(retained_scan const& scan,
   auto const& manager = config.get_scan_manager_config();
   auto const workers  = manager.thread_pool.num_threads;
   auto const options  = manager.preparation.resolve(workers);
+  auto const usage    = plan.pool_usage();
   yyjson_mut_doc_set_root(d, root);
   if (!yyjson_mut_obj_add_str(d, root, "event", "bind") ||
       !yyjson_mut_obj_add_uint(d, root, "pid", static_cast<uint64_t>(::getpid())) ||
@@ -353,7 +358,16 @@ void trace_binding(retained_scan const& scan,
       !yyjson_mut_obj_add_uint(d, root, "lookahead_batches", options.lookahead_batches) ||
       !yyjson_mut_obj_add_uint(
         d, root, "max_inflight_metadata_jobs", options.max_inflight_metadata_jobs) ||
-      !yyjson_mut_obj_add_uint(d, root, "window_limit", scan.group_limits.preparation_depth) ||
+      !yyjson_mut_obj_add_uint(d, root, "max_inflight_dv_jobs", options.max_inflight_dv_jobs) ||
+      !yyjson_mut_obj_add_uint(d, root, "scan_cpus", scan.cpus) ||
+      !yyjson_mut_obj_add_uint(d, root, "sql_threads", scan.threads) ||
+      !yyjson_mut_obj_add_uint(d, root, "scan_count", scan.scans) ||
+      !yyjson_mut_obj_add_uint(d, root, "dv_scans", scan.dv_scans) ||
+      !yyjson_mut_obj_add_uint(d, root, "sdk_pool_bytes", scan.pool_bytes) ||
+      !yyjson_mut_obj_add_uint(d, root, "sdk_plan_bytes", usage.current_bytes) ||
+      !yyjson_mut_obj_add_uint(d, root, "sdk_plan_peak_bytes", usage.peak_bytes) ||
+      !yyjson_mut_obj_add_uint(d, root, "dv_capacity_bytes", plan.dv_capacity_bytes()) ||
+      !yyjson_mut_obj_add_uint(d, root, "window_limit", window) ||
       !yyjson_mut_obj_add_str(d, root, "table", meta.path.c_str()) ||
       !yyjson_mut_obj_add_str(d, root, "branch", meta.branch.c_str()) ||
       !yyjson_mut_obj_add_sint(d, root, "schema_id", meta.schema_id) ||
@@ -366,9 +380,6 @@ void trace_binding(retained_scan const& scan,
     auto literal = yyjson_mut_sint(d, value);
     if (!key || !literal || !yyjson_mut_obj_add(predicates, key, literal)) throw std::bad_alloc();
   }
-  size_t files = 0;
-  for (auto const& split : plan.splits)
-    files += split.files.size();
   if (!yyjson_mut_obj_add_bool(d, root, "partition_pruned_empty", plan.partition_pruned_empty) ||
       !yyjson_mut_obj_add_uint(d, root, "planned_splits", plan.splits.size()) ||
       !yyjson_mut_obj_add_uint(d, root, "planned_files", files))
@@ -419,7 +430,7 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
   using decision            = paimon_append_plan::decision;
   auto const expected_route = scan.route;
   paimon_planning_environment env{
-    {}, {}, {4096, 65536, 32 * mib, 8 * mib, 8 * mib, mib, pool_bytes}, {}};
+    {}, {}, {4096, 65536, 32 * mib, 8 * mib, 8 * mib, mib, scan.pool_bytes}, {}};
   if (m.snapshot_id) {
     env.modules = load_paimon_append_modules();
     auto local  = ::paimon::FileSystemFactory::Get("local", m.path, {});
@@ -520,7 +531,19 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
       auto plan = plan_bound(data, context);
-      if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
+      auto limits      = data.group_limits;
+      auto const merge = data.route == paimon_split_decision::merge;
+      size_t files     = 0;
+      for (auto const& split : plan->splits)
+        files += split.files.size();
+      // An exhausted reader never registers a group. Keep its construction
+      // window positive, but report zero jobs for an empty plan.
+      if (!merge && files) limits.preparation_depth = std::min(limits.preparation_depth, files);
+      auto const window   = limits.preparation_depth;
+      auto const capacity = plan->dv_capacity_bytes();
+      auto path           = std::getenv("SIRIUS_PAIMON_TRACE");
+      bool const trace    = path && *path;
+      if (trace) {
         if (!views->paimon_events) {
           static std::atomic<uint64_t> sequence{1};
           views->paimon_events        = std::make_shared<transparent::paimon_trace>();
@@ -528,8 +551,33 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         }
         auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
         if (!runtime || !admission) throw duckdb::InvalidInputException("Missing Paimon admission");
-        trace_binding(
-          data, views->paimon_events->query, runtime->get_config(), admission->decision, *plan);
+        trace_binding(data,
+                      views->paimon_events->query,
+                      runtime->get_config(),
+                      admission->decision,
+                      *plan,
+                      files,
+                      files ? window : 0);
+        views->paimon_events->budgets.emplace_back([pool   = plan->pool_observer(),
+                                                    budget = *data.budget,
+                                                    slot   = data.slot,
+                                                    id     = data.scan_id](auto d, auto array) {
+          using namespace duckdb_yyjson;
+          auto usage = pool();
+          auto stats = budget.statistics(slot);
+          auto row   = yyjson_mut_arr_add_obj(d, array);
+          return row && yyjson_mut_obj_add_uint(d, row, "scan_id", id) &&
+                 yyjson_mut_obj_add_uint(d, row, "sdk_current_bytes", usage.current_bytes) &&
+                 yyjson_mut_obj_add_uint(d, row, "sdk_peak_bytes", usage.peak_bytes) &&
+                 yyjson_mut_obj_add_uint(d, row, "pending_count", stats.pending_count) &&
+                 yyjson_mut_obj_add_uint(d, row, "retry_count", stats.retry_count) &&
+                 yyjson_mut_obj_add_uint(d, row, "wait_ns", stats.wait_ns) &&
+                 yyjson_mut_obj_add_uint(d, row, "peak_live", stats.peak_live) &&
+                 yyjson_mut_obj_add_uint(d, row, "peak_query_dv_jobs", stats.peak_query_dv_jobs) &&
+                 yyjson_mut_obj_add_uint(d, row, "peak_host_bytes", stats.peak_host_bytes) &&
+                 yyjson_mut_obj_add_uint(d, row, "peak_device_bytes", stats.peak_device_bytes) &&
+                 yyjson_mut_obj_add_uint(d, row, "peak_dv_bytes", stats.peak_dv_bytes);
+        });
       }
       // Exact DuckDB output types are in physical projection order, including filter-only fields.
       if (types.size() != plan->fields.size())
@@ -543,25 +591,25 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       }
       // The source checks remaining work before claiming. Keep its byte
       // estimate and the budget's unstarted count on the same window.
-      auto const window = data.group_limits.preparation_depth;
-      auto const merge  = data.route == paimon_split_decision::merge;
-      data.prepared     = pq::make_append_scan(
+      data.prepared = pq::make_append_scan(
         std::move(plan),
         contract,
-        data.group_limits,
+        limits,
         [budget = *data.budget, slot = data.slot](pq::group_size const& group) {
-          return budget.reserve_group(slot, group.host_bytes, group.device_bytes);
+          return budget.reserve_group(
+            slot, group.host_bytes, group.device_bytes, {}, group.dv_bytes);
         },
         data.scan_id,
         [budget = *data.budget](sm::preparation_wakeup wake) {
           budget.bind_wakeup(std::move(wake));
         },
         window,
-        [budget = *data.budget, slot = data.slot, window, merge](
+        [budget = *data.budget, slot = data.slot, window, merge, capacity, trace](
           uint64_t host, uint64_t device, uint64_t waiting, uint64_t resident) {
           if (merge != (resident != 0))
             throw std::logic_error("Paimon resident layout charge does not match scan route");
-          budget.register_plan(slot, {host, device, waiting, window, resident});
+          budget.register_plan(slot,
+                               {host, device, waiting, window, resident, capacity, !merge, trace});
         },
         paimon_query_budget::notify_started,
         paimon_query_budget::notify_finished,
@@ -571,8 +619,11 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         },
         [budget = *data.budget, slot = data.slot] {
           auto a = budget.available(slot);
-          return pq::group_capacity{a.host_bytes, a.device_bytes, a.window, a.positions};
-        });
+          return pq::group_capacity{
+            a.host_bytes, a.device_bytes, a.window, a.positions, a.dv_bytes};
+        },
+        paimon_query_budget::notify_prepared,
+        capacity);
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
     },
     [&data]() noexcept {
@@ -667,13 +718,25 @@ plan_ptr copy_paimon_query(plan_ptr& root,
   auto const headroom = file_headroom();
   auto const fd       = resources.source_handles(
     headroom.free, config.max_concurrent_queries(), n, dv, merges, merge_limits.files);
+  auto cpus = manager.thread_pool.cpu_affinity_list.size();
+  if (!cpus) cpus = sirius::exec::process_affinity().size();
+  auto const threads = duckdb::TaskScheduler::GetScheduler(context).NumberOfThreads();
+  auto const options = manager.preparation.resolve(manager.thread_pool.num_threads);
+  auto const depth   = std::min(
+    fd.independent.live_groups,
+    resources.preparation_window(
+      cpus, threads, config.max_concurrent_queries(), n, options.max_inflight_metadata_jobs));
+  auto const dv_depth = dv && options.max_inflight_dv_jobs
+                          ? std::min(depth, std::max<size_t>(1, options.max_inflight_dv_jobs / dv))
+                          : depth;
+  auto const pools    = resources.sdk_pools(n, dv, dv ? dv_depth : 1);
   auto const requested =
     resources.host_request(n,
                            merges,
                            merges == n ? fd.merge.live_groups : fd.independent.live_groups,
-                           pool_bytes,
+                           pools.total,
                            merge_limits.host_bytes);
-  auto const net = requested - n * pool_bytes;
+  auto const net = requested - pools.total;
   for (auto* scan : scans) {
     auto& limits = scan->group_limits;
     if (scan->route == paimon_split_decision::merge) {
@@ -701,13 +764,23 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     scan->downgrade_workers  = resources.downgrade_workers;
     limits.grant_limit       = resources.hard;
     limits.execution_slots   = resources.execution_slots;
-    limits.preparation_depth = resources.window;
-    slots[scan->slot] = {pool_bytes, limits.host_bytes, resources.hard, scan->max_live_groups};
+    auto const deletion      = scan->route == paimon_split_decision::raw_dv;
+    limits.preparation_depth = scan->route == paimon_split_decision::merge
+                                 ? resources.window
+                                 : (deletion ? dv_depth : depth);
+    scan->cpus               = cpus;
+    scan->threads            = threads;
+    scan->scans              = n;
+    scan->dv_scans           = dv;
+    scan->pool_bytes         = deletion ? pools.deletion : pools.planning;
+    slots[scan->slot]        = {
+      scan->pool_bytes, limits.host_bytes, resources.hard, scan->max_live_groups};
   }
   paimon_query_budget budget(
     requested,
     {resources.hard, resources.stop, resources.trigger, UINT64_MAX, resources.limit_share},
-    slots);
+    slots,
+    options.max_inflight_dv_jobs);
   for (auto* scan : scans)
     scan->budget = budget;
   auto copy = root->Copy(context);

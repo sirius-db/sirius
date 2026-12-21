@@ -1570,7 +1570,7 @@ TEST_CASE("Paimon dynamic HOST admission leaves space for concurrent consumers",
     if (capacity == 5120 * mib) CHECK(capacity - rounded >= 2048 * mib);
     CHECK(request - pool > 102 * mib);
     CHECK(r.host_request(1, 0, 1, pool, 80 * mib) == pool + (h - pool) / 18);
-    CHECK(r.host_request(2, 1, 1, pool, 80 * mib) == 2 * pool + (h - 2 * pool) / 42 * 25);
+    CHECK(r.host_request(2, 1, 1, 2 * pool, 80 * mib) == 2 * pool + (h - 2 * pool) / 42 * 25);
     CHECK(r.host_request(1, 1, 1, pool, 80 * mib) > pool + 80 * mib);
     // Changing GPU memory alone cannot change HOST admission.
     gpu.memory_capacity /= 2;
@@ -1663,7 +1663,8 @@ TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and mer
     CHECK(fd.query_limit == (free - 34) / 2);
     CHECK(fd.independent.live_groups > 0);
     CHECK(fd.independent.handles >= 2);
-    CHECK(2 * (2 + 2 * fd.independent.live_groups * fd.independent.handles) + fd.reserved <= free);
+    CHECK(2 * (2 * fd.independent.live_groups * (1 + fd.independent.handles)) + fd.reserved <=
+          free);
     CHECK(r.source_handles(free - 1, 2, 2, 2, 0, 8).query_limit <= fd.query_limit);
   }
   auto tight = r.source_handles(32, 1, 1, 0, 0, 8);
@@ -1686,6 +1687,39 @@ TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and mer
   CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == (4096 - 34) / 2 / 2);
 }
 
+TEST_CASE("Paimon dynamic SDK shares follow concurrent DV and available HOST",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64, 0, 0};
+  CHECK(r.preparation_window(32, 8, 1, 1, 0) == 8);
+  CHECK(r.preparation_window(6, 16, 1, 2, 0) == 3);
+  CHECK(r.preparation_window(32, 16, 2, 2, 6) == 3);
+  CHECK(r.preparation_window(32, 8, 2, 2, 0) == 2);
+  CHECK(r.preparation_window(0, 8, 1, 3, 0) == 1);
+  auto single   = r.sdk_pools(1, 1, 1);
+  auto parallel = r.sdk_pools(1, 1, 8);
+  CHECK(single.deletion == single.planning);
+  CHECK(parallel.deletion > single.deletion);
+  CHECK(parallel.total == parallel.deletion);
+  auto mixed = r.sdk_pools(3, 2, 2);
+  CHECK(mixed.deletion == 2 * mixed.planning);
+  CHECK(mixed.total == 2 * mixed.deletion + mixed.planning);
+  CHECK(mixed.deletion < parallel.deletion);
+  for (uint64_t host : {4096, 1024, 128, 4096}) {
+    r.host         = host;
+    auto pools     = r.sdk_pools(3, 2, 2);
+    auto requested = r.host_request(3, 0, 8, pools.total, 80);
+    CHECK(requested > pools.total);
+    CHECK(requested <= host - r.block);
+    CHECK(pools.total == (host - r.block) / 49 * 5);
+  }
+  r.host = 65;
+  CHECK_THROWS_AS(r.sdk_pools(2, 1, 1), std::invalid_argument);
+  r.host = UINT64_MAX;
+  CHECK_THROWS_AS(r.sdk_pools(SIZE_MAX, SIZE_MAX, SIZE_MAX), std::invalid_argument);
+}
+
 TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
           "[transparent][policy][paimon_sql_policy]")
 {
@@ -1696,7 +1730,7 @@ TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
     auto const unrounded = 16 * n + (4096 - 16 * n) / (n + 10) * (n + 5);
     auto const expected  = (unrounded + 63) / 64 * 64;
     std::vector<sm::scan_envelope> inputs(n, sm::scan_envelope{{}, {0}, true});
-    inputs.front().retained.front() = r.host_request(n, 0, 6, 16, 80);
+    inputs.front().retained.front() = r.host_request(n, 0, 6, n * 16, 80);
     for (auto grant : {expected - 1, expected, expected + 1}) {
       sm::test::test_reservation_provider provider;
       provider.quantum     = 64;
