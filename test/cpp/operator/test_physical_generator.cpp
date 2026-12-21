@@ -374,7 +374,8 @@ TEST_CASE("query::build_indices lists a GENERATOR source among the scan operator
     std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{pipeline},
     telemetry->context(),
     id,
-    sirius::telemetry::query_telemetry_info{quent::now_v7(), telemetry->worker_id().raw(), id});
+    sirius::telemetry::query_telemetry_info{
+      quent::worker_query::WorkerQueryId{quent::now_v7()}, telemetry->worker_id(), id});
 
   auto const scans = query.get_scan_operators();
   REQUIRE(scans.size() == 1);

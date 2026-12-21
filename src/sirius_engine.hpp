@@ -31,9 +31,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/query.hpp"
 #include "sirius_context.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
-#include "telemetry-bridge/gen/query.rs.h"
-#include "telemetry-bridge/gen/uuid.rs.h"
+#include "telemetry/query_telemetry.hpp"
 #include "telemetry/telemetry_context.hpp"
 
 #include <cucascade/data/data_repository_manager.hpp>
@@ -126,6 +124,8 @@ class sirius_engine {
   //! Whether the query has finished
   bool query_finished;
 
+  [[nodiscard]] quent::query::QueryId telemetry_query_uuid() const;
+
  private:
   void cancel_dynamic_filter_publications() noexcept;
   void quiesce_plan_users();
@@ -149,7 +149,8 @@ class sirius_engine {
   /// so a task still unwinding must be able to report without touching freed memory.
   std::shared_ptr<pipeline::completion_handler> completion_handler_;
   std::shared_ptr<const telemetry::telemetry_context> telemetry_context_;
-  quent::DynamicFsmHandle<quent::Query> query_handle_;
+
+  telemetry::query_telemetry query_telemetry_;
 };
 
 }  // namespace sirius

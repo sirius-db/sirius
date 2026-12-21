@@ -318,6 +318,13 @@ struct operator_params {
   /// worker's queries. Must increase; zero numbers queries per process.
   uint64_t distributed_query_id = 0;
 
+  /// The gateway supplies both UUIDs. Standalone execution leaves both empty.
+  std::string telemetry_query_uuid;
+  std::string telemetry_query_attempt_uuid;
+
+  /// Gateway worker name, e.g. "worker_2". Set before the engine UUID.
+  std::string telemetry_worker_tag;
+
   /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 

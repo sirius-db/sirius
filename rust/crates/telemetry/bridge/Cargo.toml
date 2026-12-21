@@ -12,9 +12,15 @@ instrumentation-model = { path = "../model" }
 quent-dynamic-attributes = { workspace = true }
 quent-instrumentation = { workspace = true, features = ["io-ndjson"] }
 quent-io = { workspace = true, features = ["ndjson"] }
-nvtx-injection = { workspace = true, features = ["static-injection"] }
-quent-nvtx-bridge = { workspace = true }
-quent-nvtx-events = { workspace = true }
+nvtx-injection = { workspace = true, features = ["static-injection"], optional = true }
+quent-nvtx-bridge = { workspace = true, optional = true }
+quent-nvtx-events = { workspace = true, optional = true }
+
+[features]
+# NVTX capture. Opt in: hosts without CUDA (the gateway) build without it.
+nvtx = ["dep:nvtx-injection", "dep:quent-nvtx-bridge", "dep:quent-nvtx-events"]
+# Collector exporter (`quent::Context::collector`), in addition to ndjson.
+collector = ["quent-instrumentation/io-collector", "quent-io/collector"]
 
 [build-dependencies]
 cxx-build = "1"

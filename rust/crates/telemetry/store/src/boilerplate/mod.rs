@@ -12,8 +12,10 @@ use quent_analyzer::{
 };
 use smallvec::{SmallVec, smallvec};
 
-use crate::{DataBatchEvent, QueryEvent, TaskEvent};
+use crate::{DataBatchEvent, QueryAttemptEvent, QueryEvent, TaskEvent, WorkerQueryEvent};
 
 mod data_batch;
 mod query;
+mod query_attempt;
 mod task;
+mod worker_query;

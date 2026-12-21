@@ -52,9 +52,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         instrumentation_path: "instrumentation_model".to_owned(),
         exporters: quent_schema_codegen_cpp::Exporters {
             ndjson: true,
+            collector: cfg!(feature = "collector"),
             ..Default::default()
         },
-        nvtx: quent_schema_codegen_cpp::NvtxSupport::Enabled,
+        nvtx: if cfg!(feature = "nvtx") {
+            quent_schema_codegen_cpp::NvtxSupport::Enabled
+        } else {
+            quent_schema_codegen_cpp::NvtxSupport::Disabled
+        },
         ..Default::default()
     };
     let files = quent_schema_codegen_cpp::emit(&schema, &options)?;

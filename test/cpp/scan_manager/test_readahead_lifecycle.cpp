@@ -389,7 +389,8 @@ class single_scan_query {
       std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{pipeline},
       _telemetry->context(),
       id,
-      sirius::telemetry::query_telemetry_info{quent::now_v7(), _telemetry->worker_id().raw(), id});
+      sirius::telemetry::query_telemetry_info{
+        quent::worker_query::WorkerQueryId{quent::now_v7()}, _telemetry->worker_id(), id});
   }
 
   [[nodiscard]] const sirius::planner::query& get() const { return *_query; }
@@ -645,7 +646,8 @@ class empty_query {
       std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{},
       _telemetry->context(),
       id,
-      sirius::telemetry::query_telemetry_info{quent::now_v7(), _telemetry->worker_id().raw(), id});
+      sirius::telemetry::query_telemetry_info{
+        quent::worker_query::WorkerQueryId{quent::now_v7()}, _telemetry->worker_id(), id});
   }
 
   [[nodiscard]] const sirius::planner::query& get() const { return *_query; }
@@ -742,7 +744,7 @@ local_scan_query make_local_scan_query(sirius::query_id_t query_id)
     q.telemetry->context(),
     query_id,
     sirius::telemetry::query_telemetry_info{
-      quent::now_v7(), q.telemetry->worker_id().raw(), query_id});
+      quent::worker_query::WorkerQueryId{quent::now_v7()}, q.telemetry->worker_id(), query_id});
   return q;
 }
 
@@ -1098,7 +1100,8 @@ TEST_CASE("scan manager logs the cache sample it closes and preserves activity d
   read();
   auto tctx           = sirius::test::make_test_telemetry_context();
   auto const query_id = sirius::make_query_id(7);
-  sirius::telemetry::query_telemetry_info tinfo{quent::now_v7(), tctx->worker_id().raw(), query_id};
+  sirius::telemetry::query_telemetry_info tinfo{
+    quent::worker_query::WorkerQueryId{quent::now_v7()}, tctx->worker_id(), query_id};
   sirius::planner::query empty{std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{},
                                tctx->context(),
                                query_id,

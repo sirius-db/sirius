@@ -161,6 +161,16 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
   // that would fail every client's ATTACH. The workers' catalogs are the same, so worker 0's answer
   // is still everyone's.
   if (q.settings.on_cpu) { statements.push_back("SET gpu_execution = false"); }
+  if (q.settings.sirius_worker) {
+    // Each retry keeps the query UUID and replaces the attempt UUID on every worker.
+    auto const attempt = q.telemetry.attempt_uuid();
+    if (!attempt.empty()) {
+      statements.push_back("SET sirius_telemetry_query_uuid = " +
+                           duckdb::Value(q.telemetry.query_uuid()).ToSQLString());
+      statements.push_back("SET sirius_telemetry_query_attempt_uuid = " +
+                           duckdb::Value(attempt).ToSQLString());
+    }
+  }
   statements.push_back(q.sql);
   // The cancel names this query, so one that comes late finds nothing to stop.
   auto limits = q.settings;

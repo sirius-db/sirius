@@ -90,6 +90,115 @@ full speed. `scripts/sirius_gateway.sh` then starts the gateway with
 is set: workers on other hosts then get GPU memory written directly over RDMA, about twice as fast
 as lanes when every worker sends to every other.
 
+## Quent telemetry
+
+Enable Quent on **both the gateway and the workers**. The gateway records client statements
+and retries. Each Sirius worker records its plans, GPU resources and tasks. Use the same
+Sirius revision for the gateway, workers and analyzer. Older traces without `QueryAttempt`
+use a different schema. Keep them in a separate directory.
+
+### Capture to files
+
+For a local run, add this section to `sirius.yaml` at the repository root. Replace
+`/absolute/path/to/telemetry_data` with the value of `$PWD/telemetry_data` on your machine.
+
+```yaml
+sirius:
+  telemetry:
+    enable_quent: true
+    output_directory: /absolute/path/to/telemetry_data
+```
+
+Start the gateway with two local workers, one per GPU. Use `1` for one GPU.
+
+```bash
+export SIRIUS_CONFIG_FILE="$PWD/sirius.yaml"
+export SIRIUS_GATEWAY_TELEMETRY_ENABLE_QUENT=true
+export SIRIUS_GATEWAY_TELEMETRY_TARGET="$PWD/telemetry_data"
+pixi run sirius-gateway 2
+```
+
+Run your workload through `pixi run sirius-client` in another terminal. Exit the client
+and then the gateway console with `.quit` so the processes can flush their traces.
+Run `pixi run quent` from the repository root and open [Quent](http://localhost:8080).
+Select `sirius-gateway-<pid>` and the SQL statement. Traces can contain SQL text and
+literals. Restrict access to the files and server.
+
+For [multiple machines](distributed-quickstart.md), set `SIRIUS_CONFIG_FILE` on each GPU
+host before starting `pixi run sirius-node`. Use a shared output directory or copy each
+host's complete context directories (`<uuid>/`) into one directory after capture.
+Run `pixi run quent /path/to/combined` on that directory. Quent joins contexts by engine
+UUID. Synchronize host clocks to compare worker timestamps.
+
+### Gateway settings
+
+Set these environment variables before launching the gateway. Worker
+[telemetry settings](configuration.md#telemetry) come from YAML.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIRIUS_GATEWAY_TELEMETRY_ENABLE_QUENT` | `false` | Enable with `true` or `1`. Disable with `false` or `0`. |
+| `SIRIUS_GATEWAY_TELEMETRY_EXPORTER` | `ndjson` | Write files with `ndjson` or send gateway events to `collector`. |
+| `SIRIUS_GATEWAY_TELEMETRY_TARGET` | `telemetry_data` for files | Output directory or required collector URI, including the scheme. |
+| `SIRIUS_GATEWAY_TELEMETRY_ENGINE_NAME` | `sirius-gateway` | Quent displays the name with the gateway PID appended. |
+
+The gateway warns and emits no events if the enable flag is invalid or other gateway
+telemetry variables are set without it.
+
+The launchers set `SIRIUS_TELEMETRY_ENGINE_BINDING=gateway` on workers. Set it yourself
+if you start a worker without the launchers. The gateway reserves the telemetry SQL
+settings to bind workers and correlate queries. Each worker binds once. Restart a
+manually managed worker if the gateway engine UUID changes or the worker ran a Sirius
+query before binding and created a local engine.
+
+### Use a collector
+
+Start `pixi run quent` first. It also listens for collector traffic on port `7836`.
+In the gateway terminal, replace the file target with the collector URI before startup.
+
+```bash
+export SIRIUS_GATEWAY_TELEMETRY_ENABLE_QUENT=true
+export SIRIUS_GATEWAY_TELEMETRY_EXPORTER=collector
+export SIRIUS_GATEWAY_TELEMETRY_TARGET=http://127.0.0.1:7836
+pixi run sirius-gateway 2
+```
+
+For a remote collector, replace `127.0.0.1` with its host. **Workers still write NDJSON**.
+Keep the worker YAML above and make those context directories available in the collector's
+output directory. Restart Quent after copying completed traces.
+
+### Read a distributed trace
+
+```text
+Engine (gateway)
+├── QueryGroup (connection-<id>)
+│   └── Query (client statement)
+│       └── QueryAttempt (one per execution)
+│           └── WorkerQuery (one per participating Sirius worker)
+│               └── Plan
+└── Worker (name-PID)
+    └── GPU resources
+```
+
+Attempt numbers start at 1 for each query. Each retry gets a new gateway execution
+number [K](#how-a-statement-runs) and may have new worker UUIDs. Recovery replays
+logged statements as separate queries in the `ddl-replay` group. A statement refused
+before execution can have zero attempts.
+
+The query attributes report `success`, `attempt_count`, and, when available, `attempts`
+and `worker_queries`. Failure and cancellation both give `success=false`. The analyzer
+counts complete attempts and skips incomplete attempts and their plans. The UI groups
+multiple plans under an empty virtual root. Query, attempt and worker query phases do
+not yet have dedicated timeline rows.
+
+For example, `1 (K=9) unsuccessful, 2 (K=18) successful` means the query succeeded
+on retry. The eight executions in between can be replayed statements. Check the
+`ddl-replay` group to confirm. A worker that exits before flushing its trace can
+be missing from `worker_queries` even when the gateway recorded the failed attempt.
+
+[Standalone Sirius](quent-telemetry.md) owns its engine and records one attempt per
+query with no gateway execution number.
+
 ## How a statement runs
 
 1. Quack hands every client statement to `sirius_gateway_route`, which rewrites it to

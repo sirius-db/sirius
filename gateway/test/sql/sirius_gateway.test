@@ -293,6 +293,26 @@ SET sirius_exchange_worker = 1;
 set on every worker by the gateway
 
 statement error con2
+SET sirius_telemetry_worker_tag = 'other';
+----
+sirius_telemetry_worker_tag is set on every worker by the gateway
+
+statement error con2
+SET SIRIUS_TELEMETRY_ENGINE_UUID = '';
+----
+sirius_telemetry_engine_uuid is set on every worker by the gateway
+
+statement error con2
+RESET sirius_telemetry_query_uuid;
+----
+sirius_telemetry_query_uuid is set on every worker by the gateway
+
+statement error con2
+RESET sirius_telemetry_query_attempt_uuid;
+----
+sirius_telemetry_query_attempt_uuid is set on every worker by the gateway
+
+statement error con2
 SET gpu_execution = false;
 ----
 set on every worker by the gateway
@@ -612,6 +632,13 @@ SET sirius_gateway_allow_join = false;
 
 statement ok con2
 DISCONNECT;
+
+# Release the loopback connection so the gateway can flush its telemetry on shutdown.
+statement ok
+DETACH gw;
+
+statement ok
+CALL quack_stop('quack:127.0.0.1:19510');
 
 # A start that its arguments refuse changes nothing: the workers, their catalog and the log stay.
 statement error

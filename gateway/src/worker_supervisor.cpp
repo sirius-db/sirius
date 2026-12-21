@@ -88,9 +88,16 @@ void spawn_worker(start_options const& options,
 
   std::vector<std::string> env;
   for (char** e = environ; *e != nullptr; ++e) {
-    if (std::strncmp(*e, "CUDA_VISIBLE_DEVICES=", 21) != 0) { env.emplace_back(*e); }
+    // Workers load the gateway extension too. Only the gateway owns the Engine.
+    std::string_view const entry(*e);
+    if (entry.find(TELEMETRY_ENV_PREFIX) == 0 || entry.find("CUDA_VISIBLE_DEVICES=") == 0 ||
+        entry.find("SIRIUS_TELEMETRY_ENGINE_BINDING=") == 0) {
+      continue;
+    }
+    env.emplace_back(entry);
   }
   env.push_back("CUDA_VISIBLE_DEVICES=" + r.gpu);
+  env.emplace_back("SIRIUS_TELEMETRY_ENGINE_BINDING=gateway");
   std::vector<std::string> args{options.duckdb_binary, "-unsigned", "-init", init};
   auto pointers = [](std::vector<std::string>& strings) {
     std::vector<char*> result;

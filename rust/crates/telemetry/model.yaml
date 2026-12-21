@@ -23,7 +23,7 @@ entities:
       declaration:
         attributes:
           label: string
-          engine_id: { scope-ref: Engine}
+          engine_id: { scope-ref: Engine }
 
   Worker:
     doc: A worker executing queries for an engine.
@@ -39,18 +39,19 @@ entities:
     events:
       declaration:
         attributes:
-          # parent: TODO(dhruv9vats): do we want nested plans?
-          query_id: { scope-ref: Query }
+          # Plan is nested under a WorkerQuery since
+          # each worker has an independent plan.
+          worker_query_id: { scope-ref: WorkerQuery }
           label: string
           edges: { list: Edge }
-          worker_id: { option: { ref: Worker } }
+          # parent: TODO(dhruv9vats): do we want nested plans?
 
   Operator:
     doc: A source, sink, or transformation within a query plan DAG
     events:
       declaration:
         attributes:
-          plan_id : { scope-ref: Plan }
+          plan_id: { scope-ref: Plan }
           # TODO(dhruv9vats): operators in nested plans.
           # parent_operator_ids: { list: { ref: Operator } }
           label: string
@@ -155,19 +156,68 @@ entities:
 
 fsms:
   Query:
-    doc: A query progressing through planning and execution.
+    doc: One logical statement across all execution attempts.
     states:
-      init:
+      received:
         initial: true
         attributes:
           instance_name: string
           query_group_id: { scope-ref: QueryGroup }
+        # Standalone queries can run immediately. Catalog reads can finish without queuing.
+        to: [ bound, queued, running, finished ]
+      bound:
+        to: [ queued, running, finished ]
+      queued:
+        # A catalog change while waiting requires rebinding.
+        to: [ bound, running, finished ]
+      running:
+        # A retry returns the same logical query to the queue.
+        to: [ queued, finished ]
+      finished:
+        attributes:
+          success: bool
+
+  QueryAttempt:
+    doc: One execution attempt of a logical query across its participating workers.
+    states:
+      created:
+        initial: true
+        attributes:
+          query_id: { scope-ref: Query }
+          # Gateway-wide execution number K, absent for standalone execution.
+          execution_number: { option: u64 }
+          # Starts at one for each logical query.
+          attempt_number: u32
+        to: [ describing_plan, sharing_plan, executing, finished ]
+      describing_plan:
+        # Worker 0 can report that the read needs no distributed plan.
+        to: [ sharing_plan, executing, finished ]
+      sharing_plan:
+        to: [ executing, finished ]
+      executing:
+        to: [ streaming, finished ]
+      streaming:
+        to: [ finished ]
+      finished:
+        attributes:
+          success: bool
+
+  WorkerQuery:
+    doc: One worker's participation in a query attempt.
+    states:
+      init:
+        initial: true
+        attributes:
+          query_attempt_id: { scope-ref: QueryAttempt }
+          worker_id: { ref: Worker }
         to: [ planning, finished ]
       planning:
         to: [ executing, finished ]
       executing:
-        to: [finished]
-      finished: {}
+        to: [ finished ]
+      finished:
+        attributes:
+          success: bool
 
   Task:
     doc: Scheduling and execution of one pipeline task.
@@ -243,4 +293,4 @@ fsms:
           dest_memory: { uses: MemorySpace }
           channel: { uses: Channel }
         to: [ stationary, destructed ]
-      destructed: {}
+      destructed: { }

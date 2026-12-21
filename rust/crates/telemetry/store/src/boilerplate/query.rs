@@ -6,15 +6,16 @@ use super::*;
 impl TransitionEvent for QueryEvent {
     fn sequence(&self) -> u16 {
         match self {
-            Self::Init { seq, .. }
-            | Self::Planning { seq }
-            | Self::Executing { seq }
-            | Self::Finished { seq } => *seq,
+            Self::Received { seq, .. }
+            | Self::Bound { seq }
+            | Self::Queued { seq }
+            | Self::Running { seq }
+            | Self::Finished { seq, .. } => *seq,
         }
     }
 
     fn is_initial(&self) -> bool {
-        matches!(self, Self::Init { .. })
+        matches!(self, Self::Received { .. })
     }
 
     fn is_final(&self) -> bool {
@@ -22,19 +23,27 @@ impl TransitionEvent for QueryEvent {
     }
 
     fn is_valid_next(&self, next: &Self) -> bool {
+        use QueryEvent::*;
         match self {
-            Self::Init { .. } => matches!(next, Self::Planning { .. } | Self::Finished { .. }),
-            Self::Planning { .. } => matches!(next, Self::Executing { .. } | Self::Finished { .. }),
-            Self::Executing { .. } => matches!(next, Self::Finished { .. }),
-            Self::Finished { .. } => false,
+            Received { .. } => matches!(
+                next,
+                Bound { .. } | Queued { .. } | Running { .. } | Finished { .. }
+            ),
+            Bound { .. } => matches!(next, Queued { .. } | Running { .. } | Finished { .. }),
+            // A catalog change can force a rebind while waiting.
+            Queued { .. } => matches!(next, Bound { .. } | Running { .. } | Finished { .. }),
+            // A retry queues the same logical query.
+            Running { .. } => matches!(next, Queued { .. } | Finished { .. }),
+            Finished { .. } => false,
         }
     }
 
     fn name(&self) -> &'static str {
         match self {
-            Self::Init { .. } => "init",
-            Self::Planning { .. } => "planning",
-            Self::Executing { .. } => "executing",
+            Self::Received { .. } => "received",
+            Self::Bound { .. } => "bound",
+            Self::Queued { .. } => "queued",
+            Self::Running { .. } => "running",
             Self::Finished { .. } => "finished",
         }
     }
@@ -45,11 +54,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn executing_accepts_finished() {
-        // Completed queries must survive FSM validation to appear in the UI.
-        let executing = QueryEvent::Executing { seq: 2 };
-        let finished = QueryEvent::Finished { seq: 3 };
+    fn query_transitions() {
+        use QueryEvent::*;
+        use quent_events::EntityRef;
 
-        assert!(executing.is_valid_next(&finished));
+        let received = Received {
+            seq: 0,
+            instance_name: "SELECT 1".into(),
+            query_group_id: EntityRef::new(Default::default(), ()),
+        };
+        let bound = Bound { seq: 1 };
+        let queued = Queued { seq: 2 };
+        let running = Running { seq: 3 };
+        let finished = Finished {
+            seq: 4,
+            success: true,
+        };
+
+        assert!(received.is_initial());
+        assert!(received.is_valid_next(&bound));
+        assert!(received.is_valid_next(&queued));
+        assert!(received.is_valid_next(&running));
+        assert!(bound.is_valid_next(&queued));
+        assert!(queued.is_valid_next(&bound));
+        assert!(bound.is_valid_next(&running));
+        assert!(queued.is_valid_next(&running));
+        assert!(running.is_valid_next(&queued));
+        assert!(running.is_valid_next(&finished));
+        assert!(!running.is_valid_next(&running));
+        assert!(finished.is_final());
+        assert!(!finished.is_valid_next(&received));
+
+        // Admission can fail before the query starts running.
+        for event in [received, bound, queued] {
+            assert!(event.is_valid_next(&Finished {
+                seq: event.sequence() + 1,
+                success: false,
+            }));
+        }
     }
 }
