@@ -24,15 +24,18 @@
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
+#include "exchange/local_channel_test_utils.hpp"
 #include "exchange/local_exchange_runtime.hpp"
 #include "exchange/loopback_workers.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
+#include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_top_n_merge.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -465,6 +468,60 @@ TEST_CASE("Exchange seals borrowed projections once and preserves owned self del
   CHECK(channel->try_send(owner) == sirius::exchange::ingress_result::accepted);
   CHECK_FALSE(owner);
   runtime.shutdown();
+}
+
+TEST_CASE("A saturated local exchange defers projection and routing before taking a source lock",
+          "[exchange][exchange_producer][local_channel][operators]")
+{
+  using namespace sirius::exchange;
+  sirius::exchange::testing::saturated_background capacity;
+  local_exchange_runtime runtime(capacity.opts);
+  auto reg    = runtime.register_attempt({295, 2});
+  auto key    = reg.handle.stream(1, 0, 0);
+  auto sender = runtime.open_local(reg.handle, key);
+  auto stream = env().gpu->acquire_stream();
+  workers c(1);
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> refs;
+  auto types = key_value_types();
+  for (unsigned i : {0u, 1u})
+    refs.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{i, types[i]}));
+  sirius::op::sirius_physical_projection project(
+    key_value_types(), std::move(refs), rows_per_batch);
+  exchange_spec spec{.routing = mode::gather};
+  spec.ordered = true;
+  sirius_physical_exchange_sink sink(key_value_types(), rows_per_batch, c.all[0].service, 3, spec);
+  auto source   = key_value_batch(3, 1);
+  auto expected = keys_of(*source);
+  auto calls    = 0;
+  auto produce  = [&] {
+    ++calls;
+    auto projection = project.execute(pipelineable_operator_data{{source}, 42}, stream);
+    REQUIRE(source->get_read_only_count() > 0);
+    auto output = sink.execute(*projection, stream);
+    stream.sync();
+    auto& routed = dynamic_cast<sirius::op::routed_operator_data&>(*output);
+    REQUIRE(routed.get_position() == 42);
+    REQUIRE(routed.get_data_batches().size() == 1);
+    return prepare_local_handoff(routed.get_data_batches().front());
+  };
+  REQUIRE(sender->try_send_from(produce, 42) == ingress_result::would_block);
+  CHECK(calls == 0);
+  CHECK(source->get_read_only_count() == 0);
+  CHECK(runtime.stats().inboxes == 0);
+  capacity.occupied.release();
+  REQUIRE(sender->try_send_from(produce, 42) == ingress_result::accepted);
+  REQUIRE(calls == 1);
+  CHECK(source->get_read_only_count() == 0);
+  std::weak_ptr<cucascade::data_batch> original = source;
+  source.reset();
+  CHECK(original.expired());
+  auto rec     = std::make_shared<sirius::exchange::testing::event_recorder>();
+  auto binding = runtime.attach(reg.handle, key.inbox(), {key.sender}, rec);
+  auto event   = rec->pop_expected(sirius::exchange::testing::event_kind::batch);
+  CHECK(event.sequence == 42);
+  REQUIRE(event.data);
+  CHECK(keys_of(*event.data) == expected);
+  CHECK(runtime.stats().resident_gpu_bytes == 0);
 }
 
 TEST_CASE("a broadcast of a sliced batch sends just its rows to every worker",
