@@ -197,9 +197,11 @@ set_target_properties(
 add_dependencies(sirius_unittest sirius_nvtx_startup)
 
 # DuckDB unity builds emit strong symbols for static constexpr members that
-# conflict with inline definitions from headers included in test files.
-target_link_options(sirius_unittest PRIVATE
-                    "LINKER:--allow-multiple-definition")
+# conflict with inline definitions from headers included in test files. Observe
+# the actual wait point in handoff tests without changing production code.
+target_link_options(
+  sirius_unittest PRIVATE "LINKER:--allow-multiple-definition"
+  "LINKER:--wrap=cudaEventSynchronize" "LINKER:--wrap=cudaStreamSynchronize")
 
 # CUDA fault injection is isolated from the ordinary unit-test executable: an
 # armed fault must never intercept unrelated test teardown synchronization.
@@ -302,6 +304,7 @@ target_compile_definitions(
 # cases carries one of the tags below or it provides shared test coverage.
 # -----------------------------------------------------------------------------
 set(_distributed_test_sources
+    test/cpp/utils/handoff_wait.cpp
     test/cpp/config/test_public_execution_internal.cpp
     test/cpp/unittest.cpp
     test/cpp/utils/pipeline_conversion_test_utils.cpp

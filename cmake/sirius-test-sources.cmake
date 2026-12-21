@@ -69,6 +69,8 @@ set(TEST_SOURCES
     test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
+    test/cpp/data/test_gpu_batch_handoff.cpp
+    test/cpp/utils/handoff_wait.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
     test/cpp/creator/test_task_creator.cpp
     test/cpp/creator/test_admission_clamp.cpp
