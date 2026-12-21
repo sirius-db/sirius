@@ -3,6 +3,7 @@
 
 #include "op/scan/paimon/append_group.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <deque>
 #include <map>
@@ -275,6 +276,20 @@ auto reserve_prefix(group_size& charge, size_t& attempts, Reserve const& reserve
   return reserve(charge);
 }
 
+// The DV projection is exactly two BIGINTs. Estimate the workspace for
+// an indivisible first file from the decoded values and both validity
+// masks. This isn't an encoding bound: still check every physical chunk
+// against this grant. Never change the hard device or serialized footer cap.
+inline group_limits independent_limits(group_limits limits, file const& f, bool dv)
+{
+  if (dv && limits.workspace_bytes && f.row_count > 0 && f.row_count <= INT32_MAX) {
+    auto rows = uint64_t(f.row_count);
+    limits.workspace_bytes =
+      std::max(limits.workspace_bytes, 2 * (rows * sizeof(int64_t) + (rows + 7) / 8));
+  }
+  return limits;
+}
+
 // Split an execution share across the available preparation lanes. Keep
 // enough independent jobs for a slow lane, including as the tail drains.
 inline size_t preparation_width(size_t remaining, group_limits limits, group_capacity free)
@@ -293,13 +308,13 @@ class ready_window {
   explicit ready_window(size_t depth) : depth_(depth) {}
 
   template <class Stamp>
-  void publish(size_t key, std::unique_ptr<T> value, Stamp stamp)
+  void publish(size_t key, std::unique_ptr<T> value, std::atomic_flag const& accounted, Stamp stamp)
   {
     std::lock_guard lock(mutex_);
     if (ready_.size() >= depth_ || ready_.contains(key))
       throw std::logic_error("Invalid Paimon ready window");
     stamp(*value, ready_.size() + 1);
-    ready_.try_emplace(key, std::move(value));
+    ready_.try_emplace(key, std::move(value), accounted);
   }
 
   void discard(size_t key) noexcept
@@ -315,10 +330,11 @@ class ready_window {
     std::vector<std::unique_ptr<T>> batch;
     std::lock_guard lock(mutex_);
     auto it = ready_.find(first);
-    while (it != ready_.end() && it->first == first &&
-           (batch.empty() || fits(*batch.front(), *it->second))) {
-      first += it->second->charge.files;
-      batch.push_back(std::move(it->second));
+    while (
+      it != ready_.end() && it->first == first &&
+      (batch.empty() || (it->second.accounted.test() && fits(*batch.front(), *it->second.value)))) {
+      first += it->second.value->charge.files;
+      batch.push_back(std::move(it->second.value));
       it = ready_.erase(it);
     }
     return batch;
@@ -327,7 +343,16 @@ class ready_window {
  private:
   size_t depth_;
   std::mutex mutex_;
-  std::map<size_t, std::unique_ptr<T>> ready_;
+  struct entry {
+    std::unique_ptr<T> value;
+    // The ticket discards its entry under this same mutex before its
+    // flag dies. No reference escapes drain, including on cancellation.
+    std::atomic_flag const& accounted;
+    entry(std::unique_ptr<T> v, std::atomic_flag const& flag) : value(std::move(v)), accounted(flag)
+    {
+    }
+  };
+  std::map<size_t, entry> ready_;
 };
 
 struct open_pressure {

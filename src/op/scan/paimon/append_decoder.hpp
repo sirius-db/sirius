@@ -45,6 +45,7 @@ struct prepared_group final : group_owner, scan_info {
   group_size charge{};
   // The packed footer may narrow charge, but the original claim stays live.
   uint64_t granted_host{}, granted_device{};
+  uint64_t retained_device{};  // Sum of underlying grants, including unused workspaces.
   group_capacity available{};
   size_t requested_files{}, reserve_attempts{};
   int fd_errno{};

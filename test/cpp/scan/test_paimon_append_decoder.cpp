@@ -755,6 +755,7 @@ struct scheduled_scan {
   std::binary_semaphore pressure{0};
   bool relabel = false;
   std::function<void(std::string_view)> before_open;
+  std::function<void(size_t)> before_settle;
   std::atomic<size_t> starts{}, finishes{};
   uint64_t max_h{}, max_g{}, window_host{};
   std::exception_ptr reserve_error;
@@ -815,12 +816,32 @@ struct scheduled_scan {
                       },
                       [this](auto const&) { ++finishes; },
                       [](uint64_t n) { return std::make_shared<uint64_t>(n); }};
+    std::shared_ptr<read_layout> layout;
+    if (before_settle) {
+      layout          = std::make_shared<read_layout>();
+      layout->ends    = {splits.front()->files.size()};
+      hooks.available = [limits] {
+        return group_capacity{limits.host_bytes, limits.device_bytes, 2};
+      };
+    }
     auto source =
       packed
         ? make_packed_append_source(
-            std::move(splits), 42, 17, limits, reserve, bind, resolve, hooks)
+            std::move(splits), 42, 17, limits, reserve, bind, resolve, hooks, {}, layout)
         : make_append_source(
             std::move(splits), 42, 17, limits, reserve, bind, resolve, std::move(keyed), hooks);
+    if (before_settle) {
+      source.try_claim = [this, claim = std::move(source.try_claim), n = size_t{}]() mutable {
+        auto result = claim();
+        if (auto* job = std::get_if<sm::preparation_job>(&result)) {
+          *job = std::move(*job).map_output([this, i = n++](auto input) {
+            before_settle(i);
+            return input;
+          });
+        }
+        return result;
+      };
+    }
     if (observe_stop) {
       // Observe the first notification before cleanup can upgrade the reason.
       // Frontends may translate cancellation to different exception types.
@@ -973,6 +994,42 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   REQUIRE(run.live.load() == 0);
 }
 
+TEST_CASE("Paimon cannot consume a ready neighbour before coordinator accounting",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  auto cancel = GENERATE(true, false);
+  fixture f;
+  f.write(50);
+  f.write(60);
+  f.limits.preparation_depth = 2;
+  scheduled_scan run;
+  run.capacity      = 2;
+  auto held         = run.runner.make_hold();
+  run.before_settle = [held](size_t i) {
+    if (i == 1)
+      held->wait(10s);
+    else if (!held->await(10s))
+      throw std::runtime_error("Missing second Paimon ticket");
+  };
+  run.start(f.limits, {f.split}, {}, false, {}, true);
+  auto guard = run.runner.shutdown_guard();
+  auto a     = run.next();
+  REQUIRE(append_identity(metadata(*a))->first_file == 0);
+  REQUIRE(append_identity(metadata(*a))->files == 1);
+  a.reset();
+  if (cancel) run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+  held->release();
+  if (!cancel) {
+    auto b = run.next();
+    REQUIRE(append_identity(metadata(*b))->first_file == 1);
+    REQUIRE(append_identity(metadata(*b))->files == 1);
+  }
+  run.runner.finish();
+  REQUIRE(run.runner.completion.has_error() == cancel);
+  REQUIRE(run.live.load() == 0);
+  REQUIRE_FALSE(run.published.try_acquire());
+}
+
 TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files independent",
           "[scan][paimon_append][paimon_append_schedule]")
 {
@@ -1012,8 +1069,7 @@ TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files ind
   auto second = claim().run({});
   auto last   = claim().run({});
   REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
-  SECTION("abandonment releases queued and not yet opened units")
-  {
+  if (GENERATE(true, false)) {
     first.reset();
     second.reset();
     last.reset();
@@ -1024,10 +1080,14 @@ TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files ind
   }
   size_t cursor = 0;
   auto drain    = [&](auto& input) { return source.coalescer->advance(*input, cursor, 1).batch; };
-  auto batch    = drain(first);
+  second->preparation_accounted();
+  last->preparation_accounted();
+  auto batch = drain(first);
   REQUIRE(batch);
   REQUIRE(append_identity(*batch)->first_file == 1);
   REQUIRE(append_identity(*batch)->files == 2);
+  auto together = next_group(std::span{f.split->files}.subspan(1, 2), 2, f.limits);
+  REQUIRE(append_identity(*batch)->granted_device == together.device_bytes);
   REQUIRE_FALSE(drain(second));
   auto tail = drain(last);
   REQUIRE(append_identity(*tail)->first_file == 3);
@@ -2125,6 +2185,71 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     append_split::eligibility::raw_dv,
     append_split::mapping::field_ids,
     2});
+
+  SECTION("ready raw DV tasks retain descriptor offsets, masks and grants in decode order")
+  {
+    limits.preparation_depth = 2;
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {1, 2};
+    std::vector<uint64_t> reserved, returned;
+    group_hooks hooks{};
+    hooks.dv_capacity_bytes = 22;
+    hooks.available         = [&] {
+      return group_capacity{limits.host_bytes, limits.device_bytes, 2, 2, 22};
+    };
+    hooks.notify_prepared = [&](auto const& lease) {
+      returned.push_back(*std::static_pointer_cast<uint64_t const>(lease));
+    };
+    keyed_read keyed{};
+    keyed.scratch = [](size_t i, size_t offset) {
+      REQUIRE(offset == 0);
+      return 21 + i;
+    };
+    keyed.read = [](prepared_group const& g, sm::preparation_stop_token) {
+      REQUIRE(g.charge.files == 1);
+      return std::vector<file_deletions>{
+        {g.positions.domain()->files.at(0),
+         std::vector<uint8_t>{static_cast<uint8_t>(1 << g.first_file)}}};
+    };
+    auto source = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [&](group_size const& g) -> std::shared_ptr<void const> {
+        reserved.push_back(g.dv_bytes);
+        if (reserved.size() == 1) return {};
+        return std::make_shared<uint64_t>(g.dv_bytes);
+      },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      keyed,
+      layout);
+    REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+    auto a     = std::get<sm::preparation_job>(source.try_claim());
+    auto b     = std::get<sm::preparation_job>(source.try_claim()).run({});
+    auto first = a.run({});
+    REQUIRE(reserved == std::vector<uint64_t>{21, 21, 22});
+    REQUIRE(returned == std::vector<uint64_t>{22, 21});
+    b->preparation_accounted();
+    size_t cursor = 0;
+    auto batch    = source.coalescer->advance(*first, cursor, 1).batch;
+    REQUIRE(batch);
+    REQUIRE(append_identity(*batch)->files == 2);
+    REQUIRE_FALSE(source.coalescer->advance(*b, cursor, 1).batch);
+    rmm::cuda_stream stream;
+    auto result = decode_scheduled(
+      *batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {}, split.get());
+    auto const& data = result->source();
+    REQUIRE(data.positions.resolve(4) == std::pair<size_t, int64_t>{1, 0});
+    REQUIRE(data.retained_device > data.granted_device);
+    for (size_t i = 0; i < 2; ++i) {
+      REQUIRE(data.deletions.at(i).source.identity == split->files.at(i).path);
+      REQUIRE(std::get<std::vector<uint8_t>>(data.deletions.at(i).mask).at(0) == (1 << i));
+    }
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  }
 
   SECTION("a packed DV read can shorten inside its first descriptor and resume the tail")
   {

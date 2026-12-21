@@ -27,15 +27,23 @@ TEST_CASE("Paimon ready work drains without waiting for a slow first file",
     group_size charge{1};
     std::shared_ptr<int> lease;
   };
+  std::atomic_flag accounted{};
   ready_window<unit> queue(2);
   auto token   = std::make_shared<int>(0);
   auto publish = [&](size_t i) {
     auto v   = std::make_unique<unit>();
     v->lease = token;
-    queue.publish(i, std::move(v), [&](unit&, size_t depth) { *token = int(depth); });
+    queue.publish(i, std::move(v), accounted, [&](unit&, size_t depth) { *token = int(depth); });
   };
   auto drain = [&](size_t i) { return queue.drain(i, [](auto&, auto&) { return true; }); };
   REQUIRE(drain(0).empty());
+  // A worker can return the second file before its bytes have been
+  // settled. Consuming both now would underflow coordinator work_bytes.
+  publish(0);
+  publish(1);
+  REQUIRE(drain(0).size() == 1);
+  accounted.test_and_set();
+  REQUIRE(drain(1).size() == 1);
   publish(2);
   REQUIRE(*token == 1);
   REQUIRE_THROWS_AS(publish(2), std::logic_error);
@@ -57,6 +65,27 @@ TEST_CASE("Paimon ready work drains without waiting for a slow first file",
   REQUIRE(drain(4).empty());
   publish(1);
   REQUIRE(drain(1).size() == 1);
+}
+
+TEST_CASE("Paimon DV protects a large singleton without inflating later small files",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  constexpr uint64_t mib = 1 << 20;
+  group_limits limits{0, 1024 * mib, 2048 * mib, 12 * 1024 * mib, 2 * mib, 160 * mib};
+  file big{"/big", 500 * mib, 75000001, 0};
+  auto large = independent_limits(limits, big, true);
+  REQUIRE(large.workspace_bytes == 2 * (75000001ULL * 8 + 9375001));
+  REQUIRE(independent_limits(limits, big, false).workspace_bytes == limits.workspace_bytes);
+  file small{"/small", 64437664, 9378754, 0};
+  REQUIRE(independent_limits(limits, small, true).workspace_bytes == limits.workspace_bytes);
+  auto cost         = next_group({&big, 1}, 2, large, true);
+  large.grant_limit = cost.device_bytes;
+  REQUIRE(next_group({&big, 1}, 2, large, true).files == 1);
+  --large.grant_limit;
+  REQUIRE_THROWS_AS(next_group({&big, 1}, 2, large, true), std::length_error);
+  auto left = large.workspace_bytes;
+  REQUIRE(admit_chunk(75000001ULL * 8, left, false));
+  REQUIRE_THROWS_AS(admit_chunk(left + 1, left, false), std::length_error);
 }
 
 TEST_CASE("Paimon preparation units reflect remaining work and parallel capacity",

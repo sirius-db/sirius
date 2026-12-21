@@ -132,17 +132,19 @@ void trace_decode(prepared_group const& g,
       if (!i && limits.handle_share) {
         line << R"(,"attempted_files":)" << g.attempted_files << R"(,"accepted_files":)"
              << g.charge.files << R"(,"granted_host":)" << g.granted_host << R"(,"granted_device":)"
-             << g.granted_device << R"(,"available_host":)" << g.available.host_bytes
-             << R"(,"available_device":)" << g.available.device_bytes << R"(,"open_sources":)"
-             << g.open_sources << R"(,"open_fds":)" << g.open_fds << R"(,"handle_share":)"
-             << limits.handle_share << R"(,"execution_slots":)" << limits.execution_slots
-             << R"(,"available_positions":)" << g.available.positions << R"(,"available_window":)"
-             << g.available.window << R"(,"requested_files":)" << g.requested_files
-             << R"(,"reserve_attempts":)" << g.reserve_attempts << R"(,"fd_errno":)" << g.fd_errno
-             << R"(,"fd_retries":)" << g.fd_retries << R"(,"footer_bytes":)" << g.footer_bytes
-             << R"(,"shrink":")" << g.shrink << R"(","prepare_ns":)" << g.prepare_ns
-             << R"(,"scan_to_join_ns":)" << scan_to_join_ns << R"(,"projected_chunks":)"
-             << g.projected_chunks << R"(,"group_row_groups":)" << g.row_groups;
+             << g.granted_device << R"(,"retained_device":)" << g.retained_device
+             << R"(,"workspace_bytes":)" << g.charge.decode_bytes() - g.buffer_limit
+             << R"(,"available_host":)" << g.available.host_bytes << R"(,"available_device":)"
+             << g.available.device_bytes << R"(,"open_sources":)" << g.open_sources
+             << R"(,"open_fds":)" << g.open_fds << R"(,"handle_share":)" << limits.handle_share
+             << R"(,"execution_slots":)" << limits.execution_slots << R"(,"available_positions":)"
+             << g.available.positions << R"(,"available_window":)" << g.available.window
+             << R"(,"requested_files":)" << g.requested_files << R"(,"reserve_attempts":)"
+             << g.reserve_attempts << R"(,"fd_errno":)" << g.fd_errno << R"(,"fd_retries":)"
+             << g.fd_retries << R"(,"footer_bytes":)" << g.footer_bytes << R"(,"shrink":")"
+             << g.shrink << R"(","prepare_ns":)" << g.prepare_ns << R"(,"scan_to_join_ns":)"
+             << scan_to_join_ns << R"(,"projected_chunks":)" << g.projected_chunks
+             << R"(,"group_row_groups":)" << g.row_groups;
       }
     }
     if (!original.partition.empty()) {

@@ -81,6 +81,10 @@ struct unit_split final : scan::scan_info {
     return input ? input->dependencies() : std::span<scan::split_dependencies const>{};
   }
   scan::scan_contract_id contract_id() const override { return owner->contract; }
+  void preparation_accounted() noexcept override
+  {
+    if (input) input->preparation_accounted();
+  }
   size_t estimated_bytes() const noexcept override { return input ? input->estimated_bytes() : 0; }
   std::optional<int> required_device_id() const noexcept override
   {

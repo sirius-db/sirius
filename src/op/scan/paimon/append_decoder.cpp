@@ -321,6 +321,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   result->first_file       = first_file;
   result->granted_host     = granted_host;
   result->granted_device   = granted_device;
+  result->retained_device  = granted_device;
   result->charge           = charge;
   result->attempted_files  = attempted;
   result->open_sources     = opened;
@@ -437,7 +438,7 @@ std::unique_ptr<prepared_group> combine(std::vector<std::unique_ptr<prepared_gro
 #endif
     out->timings.insert(out->timings.end(), p->timings.begin(), p->timings.end());
     out->granted_host += p->granted_host;
-    out->granted_device += p->granted_device;
+    out->retained_device += p->granted_device;
     out->attempted_files += p->attempted_files;
     out->requested_files += p->requested_files;
     out->reserve_attempts += p->reserve_attempts;
@@ -451,9 +452,12 @@ std::unique_ptr<prepared_group> combine(std::vector<std::unique_ptr<prepared_gro
     out->fd_retries += p->fd_retries;
     if (p->attempted_files != p->charge.files) out->shrink = p->shrink;
   }
-  if (charge.device_bytes > out->granted_device || charge.host_bytes > out->granted_host)
+  if (charge.device_bytes > out->retained_device || charge.host_bytes > out->granted_host)
     throw std::logic_error("Paimon batch exceeds its grants");
-  out->positions = row_lineage{row_position_state::identity, std::move(domain)};
+  // The budget retains every original lease. The actual GPU reservation
+  // needs just the recomputed batch grant, with one decode workspace.
+  out->granted_device = charge.device_bytes;
+  out->positions      = row_lineage{row_position_state::identity, std::move(domain)};
   out->positions.validate(charge.rows);
   return out;
 }
@@ -478,14 +482,16 @@ class ready_ticket final : public scan_info {
       decoded_(g->estimated_bytes())
   {
     set_contract_payload(g->contract_id(), {}, {});
-    reads_->window.publish(first_, std::move(g), [](prepared_group& group, size_t depth) {
-      auto ready = group.timings.empty() ? 0 : now_ns();
-      for (auto& t : group.timings) {
-        t.ready = ready;
-        t.depth = depth;
-      }
-    });
+    reads_->window.publish(
+      first_, std::move(g), accounted_, [](prepared_group& group, size_t depth) {
+        auto ready = group.timings.empty() ? 0 : now_ns();
+        for (auto& t : group.timings) {
+          t.ready = ready;
+          t.depth = depth;
+        }
+      });
   }
+  void preparation_accounted() noexcept override { accounted_.test_and_set(); }
   ~ready_ticket() override { reads_->window.discard(first_); }
   size_t preparation_bytes() const noexcept override { return host_; }
   size_t estimated_bytes() const noexcept override { return decoded_; }
@@ -498,7 +504,8 @@ class ready_ticket final : public scan_info {
       reads_->window.drain(first_, [&](prepared_group const& a, prepared_group const& b) {
         auto count = b.first_file - first_ + b.charge.files;
         if (!chunks) chunks = a.projected_chunks;
-        if (b.projected_chunks > limits.workspace_bytes - chunks ||
+        if (chunks > limits.workspace_bytes ||
+            b.projected_chunks > limits.workspace_bytes - chunks ||
             reads_->layout->partition_prefix(first_, count) != count ||
             a.sources.front().metadata->schema != b.sources.front().metadata->schema)
           return false;
@@ -518,6 +525,7 @@ class ready_ticket final : public scan_info {
   }
 
  private:
+  std::atomic_flag accounted_{};
   std::shared_ptr<ready_reads> reads_;
   size_t first_, host_, decoded_;
 };
@@ -735,8 +743,11 @@ static gpu_ingestible::preparation_source make_source(
       uint64_t sum  = 0;
       for (auto const& f : s.files) {
         total.add(f, route == append_split::eligibility::raw_dv);
-        auto g = next_group(
-          {&f, 1}, s.projection().size(), limits, route == append_split::eligibility::raw_dv);
+        auto g =
+          next_group({&f, 1},
+                     s.projection().size(),
+                     independent_limits(limits, f, route == append_split::eligibility::raw_dv),
+                     route == append_split::eligibility::raw_dv);
         sum += std::min(g.host_bytes, UINT64_MAX - sum);
         host   = std::max(host, g.host_bytes);
         device = std::max(device, g.device_bytes);
@@ -762,14 +773,16 @@ static gpu_ingestible::preparation_source make_source(
         resident);
   }
   auto progress = packed ? std::make_shared<append_progress>(total) : nullptr;
-  auto ready    = layout ? std::make_shared<ready_reads>(limits, layout) : nullptr;
+  auto ready    = layout && limits.preparation_depth > 1
+                    ? std::make_shared<ready_reads>(limits, layout)
+                    : nullptr;
   gpu_ingestible::preparation_source source;
   source.bind_wakeup = std::move(bind_wakeup);
   source.coalescer   = make_append_coalescer(target);
   source.try_claim   = [splits = std::move(splits),
                       contract,
                       generation,
-                      limits,
+                      base_limits = limits,
                       progress,
                       layout,
                       ready,
@@ -801,6 +814,10 @@ static gpu_ingestible::preparation_source make_source(
       return {};
     }
     auto const& split = splits.at(index);
+    auto limits =
+      independent_limits(base_limits,
+                         split->files.at(first),
+                         layout && split->admission == append_split::eligibility::raw_dv);
     group_capacity snapshot{};
     group_size charge{};
     if (progress) {
@@ -890,7 +907,7 @@ static gpu_ingestible::preparation_source make_source(
           {
             if (queue) --queue->active;
           }
-        } worker{ready.get(), ready ? ++ready->active : 0};
+        } worker{ready.get(), ready ? ++ready->active : 1};
         auto begin              = std::chrono::steady_clock::now();
         auto group              = prepare_reserved(std::move(owner),
                                       first,
@@ -951,7 +968,10 @@ static gpu_ingestible::preparation_source make_source(
           t.task   = unit;
           t.active = worker.active;
           t.begin  = began;
-          t.ready  = now_ns();
+          if (!ready) {
+            t.ready = now_ns();
+            t.depth = 1;
+          }
         }
         if (ready) return std::make_unique<ready_ticket>(ready, std::move(group));
         return std::make_unique<scheduled_group>(std::move(group));
