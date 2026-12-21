@@ -23,6 +23,10 @@
 #include "sirius/exception.hpp"
 #include "transparent/read_view_registry.hpp"
 
+#include <rmm/error.hpp>
+
+#include <cuda/memory_resource>
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/uri_parser.hpp>
@@ -695,7 +699,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
   auto const apply_positions = [&](std::span<applied_visibility const> pending) {
     if (base.lineage_record) {
       auto lineage = *base.lineage_record;
-      rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+      ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
       for (auto const& binding : pending) {
         if (!lineage.domain())
           throw std::invalid_argument("visibility file is outside decoder input domain");
@@ -746,7 +750,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
       }
       if (source != base.row_positions->sources.size())
         throw sirius::internal_exception("[iceberg_gpu_ingestible] extra reader position sources");
-      rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+      ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
       try {
         base.table = owning_table_view(apply_positional_visibility(
           base.table.release(stream, mr_ref),
@@ -796,7 +800,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
     // release() on an empty handle would hand back a null table.
     if (expected_rows == 0) { return; }
 
-    rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+    ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
     auto table = base.table.release(stream, mr_ref);
     if (!table) {
       throw sirius::internal_exception("[iceberg_gpu_ingestible] '" + _table_path +
@@ -828,7 +832,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
         throw sirius::internal_exception(
           "[iceberg_gpu_ingestible] '" + _table_path +
           "': the batch was projected before its equality deletes ran; the key columns are gone");
-      rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+      ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
       auto table = base.table.release(stream, mr_ref);
       if (!table)
         throw sirius::internal_exception("[iceberg_gpu_ingestible] '" + _table_path +

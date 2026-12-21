@@ -20,8 +20,8 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cucascade/memory/memory_space.hpp>
@@ -74,6 +74,10 @@ struct match_bits {
   std::size_t rows = 0;
   /// The GPU space `words` was allocated in.
   cucascade::memory::memory_space* space = nullptr;
+  /// A RIGHT join that counts its build matches keeps these instead of `words`: per build row, the
+  /// probe rows that matched it. Each pair task counts into an array of its own and adds it here
+  /// after its last allocation, so a retried pair is counted once.
+  std::unique_ptr<rmm::device_uvector<std::int64_t>> counts;
 };
 
 /**
@@ -106,6 +110,6 @@ void mark_row_bits(cudf::device_span<match_word> bits,
   cudf::device_span<match_word const> bits,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::join

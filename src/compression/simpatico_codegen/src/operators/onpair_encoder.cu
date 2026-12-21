@@ -18,6 +18,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 #include <thrust/scan.h>
 
@@ -510,7 +511,7 @@ struct device_dictionary {
 
   device_dictionary(host_dictionary const& h,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr)
+                    ::cuda::mr::device_resource_ref mr)
   {
     auto upload = [&](void const* p, std::size_t bytes) {
       rmm::device_buffer b(bytes, stream, mr);
@@ -688,7 +689,7 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
   cudf::size_type n_rows,
   onpair_encoder_config const& cfg,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   cudf::column_view string_offsets)
 {
   if (n_chars > 0xffffffffull) {

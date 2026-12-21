@@ -31,8 +31,8 @@
 #include <cudf/utilities/error.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/memory/memory_space.hpp>
@@ -56,7 +56,7 @@ namespace {
 // Unlike flat Sirius types, this retains every nested child without reading a footer.
 std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   using id = duckdb::LogicalTypeId;
   if (type.id() == id::VARCHAR) {
@@ -203,7 +203,7 @@ void stage_null_row(column_staging& s, const sirius::logical_type& type)
 column_data_buffer to_device(const void* host_data,
                              std::size_t bytes,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             ::cuda::mr::device_resource_ref mr)
 {
   auto buf = make_column_data_buffer(bytes, stream, mr);
   if (bytes > 0) {
@@ -217,7 +217,7 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
                                                  const sirius::logical_type& type,
                                                  cudf::size_type num_rows,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   if (s.null_count > 0) {
@@ -256,7 +256,7 @@ std::unique_ptr<cudf::table> staging_to_table(const std::vector<column_staging>&
                                               const duckdb::vector<sirius::logical_type>& types,
                                               cudf::size_type num_rows,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(staging.size());
@@ -274,7 +274,7 @@ std::unique_ptr<cudf::table> staging_to_table(const std::vector<column_staging>&
 /// operators use only num_rows() and never expose the sentinel in their output.
 std::unique_ptr<cudf::table> make_row_count_sentinel_table(cudf::size_type num_rows,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(cudf::make_fixed_width_column(

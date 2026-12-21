@@ -37,6 +37,12 @@ and explicit coordinator user stop raise `sirius::query_interrupted`. Native `Ac
 callers retain that type for this migrated path. Other cancellation producers still raise
 `duckdb::InterruptException`. DuckDB execution translates the Sirius type to a DuckDB interrupt.
 
+`sirius::exec::cancel_token` (`exec/cancel_token.hpp`) supplies such a predicate: pass
+`token.interrupt_predicate()` to `acquire()`, keep a copy of the token, and call `cancel()`
+from any thread. Copies share cancellation state, and the predicate retains it through
+retirement. `StandaloneQueryScope` also accepts an optional token after its admission-kind
+argument; either the token or the connection's interrupt then interrupts the window.
+
 Opening creates the query's completion handler, enqueue gate, repositories and task-creator
 entry. A failed open rolls back the registrations for that
 ID. Finishing consumes the active query, retires work, removes the completion registration,

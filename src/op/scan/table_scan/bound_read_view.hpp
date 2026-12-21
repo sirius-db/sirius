@@ -49,7 +49,8 @@ enum class source_kind : uint8_t {
   parquet_local,
   parquet_s3,
   stream_source,
-  generator
+  generator,
+  lake_scan
 };
 /// Detail available in captured file observations, not a snapshot guarantee.
 enum class evidence_depth : uint8_t { path, path_and_size, path_size_and_tag };

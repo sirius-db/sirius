@@ -139,7 +139,8 @@ for task creation; hints do not select a consumer algorithm. Consumer-specific b
 routing modes, placement, and any concat-all requirement. The decision is serialized once for all
 bound inputs; the routers do not acquire each other's operator locks.
 
-Hash-join bindings normally size from build; right-family joins size from probe. Dense-count
+Hash-join bindings normally size from build; right-family joins size from probe, except
+kept-build RIGHT_SEMI / RIGHT_ANTI joins and, with `stream_right_joins` on, RIGHT joins on equalities. Dense-count
 bindings wait for both producers before measuring the combined input. Grouped-merge bindings may
 use a projected size. A completed empty sizing input preserves the one-partition fallback. After resolution, normal port barriers determine readiness.
 
@@ -222,7 +223,7 @@ Same pattern as MERGE_SORT: drains all batches from one partition per call.
 | HASH_JOIN (BUILD_PROBE) | Build state machine | Build+probe or probe only | Build/probe asymmetry |
 | HASH_JOIN (STANDARD) | Incremental pair readiness | Incremental batch-pair claims | Multi-partition streaming |
 | NESTED_LOOP_JOIN | Incremental pair / pending-slice readiness | Batch pairs, cross-product slices, empty-side tasks | Single-partition streaming with whole-side CONCAT rules |
-| PARTITION | Resolves the bound input policy, then checks port readiness | Resolves once before claiming | Shared exchange layout |
+| PARTITION | Resolves the bound input policy, then checks port readiness | Resolves once before claiming; a hash layout claims the waiting batches up to `concat_batch_bytes` as one task | Shared exchange layout |
 | CONCAT | Byte-threshold check | Accumulate until threshold | Batching + blocking mode |
 | SORT_SAMPLE | Wait for all input or `sort_sample_bytes` | One batch for the boundary task | Two-phase sampling |
 | SORT_SAMPLE (distributed) | Same for the first claim; the hook's `ready()` for the second | Input-free descriptor for each of the two boundary tasks; the hook's error instead of the second | No thread waits for another worker's sample |
@@ -290,7 +291,7 @@ The other device preferences the task creator computes — the operator's own hi
 
 A preference that still names an excluded device, such as the operator's own hint, is clamped back into `_active_gpu_ids` (`admission_clamp`, `src/creator/admission_clamp.hpp`) at the point the preference is written to the task's local state. The clamp applies to stamped preferences too, as a backstop.
 
-A task with no preference at all is confined the same way, but only when the query was admitted onto a strict subset. The scheduler hands an unpreferred task to whichever executor asks first, excluded ones included (a GPU_VALUES task carries no device-bound state and so sets no preference), so on a subset those tasks are pinned round-robin over `_active_gpu_ids`. Pinning costs the scheduler's freedom to place the task on whatever device frees up first, so it is skipped when nothing was narrowed away and there is nothing to confine.
+A task with no preference at all is confined the same way, but only when the query was admitted onto a strict subset. The scheduler can hand an unpreferred task to any ready executor, including an excluded one (a GPU_VALUES task carries no device-bound state and so sets no preference), so on a subset those tasks are pinned round-robin over `_active_gpu_ids`. Pinning costs the scheduler's freedom to choose among ready devices, so it is skipped when nothing was narrowed away and there is nothing to confine.
 
 The pin is reapplied on the OOM-reschedule path (`gpu_pipeline_executor`): when a task is rebuilt with a fresh local state, its per-task `preferred_device_id` is carried forward so a rescheduled probe doesn't lose its pin and scatter.
 

@@ -27,6 +27,8 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
@@ -77,7 +79,7 @@ std::size_t sum_values(detail::window_aggregate_plan_builder& builder,
 // overflow flag is set.
 std::unique_ptr<cudf::column> checked_sum(std::unique_ptr<cudf::column> result,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          ::cuda::mr::device_resource_ref mr)
 {
   if (result->type().id() != cudf::type_id::STRUCT) { return result; }
   auto child = result->child(1).view();
@@ -121,7 +123,7 @@ std::unique_ptr<Base> make_aggregation(plan_type::aggregation kind, cudf::data_t
 std::unique_ptr<cudf::column> reduce_to_column(cudf::column_view values,
                                                plan_type::aggregation kind,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   using aggregation = plan_type::aggregation;
   auto const type   = values.type();
@@ -180,7 +182,7 @@ std::vector<cudf::size_type> logical_type_columns(whole_partition_plan const& pl
 std::unique_ptr<cudf::table> evaluate_whole_partition_window(whole_partition_plan const& plan,
                                                              cudf::table_view input,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr)
+                                                             ::cuda::mr::device_resource_ref mr)
 {
   detail::check_window_input(plan, plan.group_columns, input);
   if (input.num_rows() == 0) {
@@ -269,7 +271,7 @@ std::unique_ptr<cudf::table> evaluate_whole_partition_window(
   std::vector<cudf::size_type> const& partition_columns,
   std::vector<window_aggregate> const& aggregates,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::data_type> types;
   for (auto const& column : input) {

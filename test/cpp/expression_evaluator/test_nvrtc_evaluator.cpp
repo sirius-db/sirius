@@ -51,6 +51,7 @@
 
 #include <rmm/mr/cuda_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 // standard library
@@ -803,7 +804,7 @@ namespace {
  */
 class dirty_memory_resource {
  public:
-  explicit dirty_memory_resource(rmm::device_async_resource_ref upstream) : _upstream(upstream) {}
+  explicit dirty_memory_resource(::cuda::mr::device_resource_ref upstream) : _upstream(upstream) {}
 
   void* allocate(::cuda::stream_ref stream, std::size_t bytes, std::size_t alignment)
   {
@@ -842,7 +843,7 @@ class dirty_memory_resource {
   friend void get_property(dirty_memory_resource const&, ::cuda::mr::device_accessible) noexcept {}
 
  private:
-  rmm::device_async_resource_ref _upstream;
+  ::cuda::mr::device_resource_ref _upstream;
 };
 
 }  // namespace
@@ -1214,7 +1215,7 @@ TEST_CASE("nvrtc_jit - FilterSink keeps the survivors of a batch of many tiles i
   // The predicate kernel adds to the status words and to the group totals of its workspace, which
   // therefore must not rely on the memory it is given being zero.
   dirty_memory_resource dirty{get_resource_ref(*space)};
-  rmm::device_async_resource_ref mr{dirty};
+  ::cuda::mr::device_resource_ref mr{dirty};
 
   auto const int_t     = logical_type::make(type_id::INTEGER);
   auto const varchar_t = logical_type::make(type_id::VARCHAR);
@@ -1294,7 +1295,7 @@ TEST_CASE(
   auto stream = cudf::get_default_stream();
   rmm::mr::cuda_memory_resource device_memory;
   dirty_memory_resource dirty{device_memory};
-  rmm::device_async_resource_ref mr{dirty};
+  ::cuda::mr::device_resource_ref mr{dirty};
 
   // Each thread of a scatter block reads every 256th total of the groups of 256 tiles before the
   // block's group, so only from the 258th group on does a thread read a second total.

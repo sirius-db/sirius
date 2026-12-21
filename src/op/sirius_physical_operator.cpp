@@ -40,21 +40,28 @@ namespace op {
 // operator_data
 //===--------------------------------------------------------------------===//
 
-std::uint64_t pipelineable_operator_data::original_batch_id_at(std::size_t position) const
+std::vector<std::uint64_t> pipelineable_operator_data::original_ids_by_position() const
 {
-  auto const replaced =
-    std::ranges::find(_replaced_batch_ids, position, &std::pair<std::size_t, std::uint64_t>::first);
-  return replaced != _replaced_batch_ids.end() ? replaced->second
-                                               : _data_batches[position]->get_batch_id();
+  // The ID each batch has now, then the recorded replacements over them: one pass each, where a
+  // search of the replacements per position is quadratic for a group that was cloned whole.
+  std::vector<std::uint64_t> ids(_data_batches.size());
+  for (std::size_t position = 0; position < _data_batches.size(); ++position) {
+    if (_data_batches[position]) { ids[position] = _data_batches[position]->get_batch_id(); }
+  }
+  for (auto const& [position, original] : _replaced_batch_ids) {
+    ids[position] = original;
+  }
+  return ids;
 }
 
 std::vector<std::uint64_t> pipelineable_operator_data::original_batch_ids() const
 {
-  std::vector<std::uint64_t> ids;
-  ids.reserve(_data_batches.size());
+  auto ids         = original_ids_by_position();
+  std::size_t kept = 0;
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
-    if (_data_batches[position]) { ids.push_back(original_batch_id_at(position)); }
+    if (_data_batches[position]) { ids[kept++] = ids[position]; }
   }
+  ids.resize(kept);
   return ids;
 }
 
@@ -73,11 +80,11 @@ void pipelineable_operator_data::adopt_row_identity(pipelineable_operator_data c
   // The replacement holds the same rows for the same consumer, so it is read the same way.
   _materialize_on_gpu = source._materialize_on_gpu;
   _replaced_batch_ids.clear();
+  auto const originals = source.original_ids_by_position();
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
     if (!_data_batches[position]) { continue; }
-    auto const original = source.original_batch_id_at(position);
-    if (_data_batches[position]->get_batch_id() != original) {
-      _replaced_batch_ids.emplace_back(position, original);
+    if (_data_batches[position]->get_batch_id() != originals[position]) {
+      _replaced_batch_ids.emplace_back(position, originals[position]);
     }
   }
 }
@@ -169,6 +176,11 @@ void pipelineable_operator_data::prepare_for_processing(
 
   std::vector<cucascade::read_only_data_batch> ro_batches;
   ro_batches.reserve(_data_batches.size());
+  // The positions replaced before this call, as a retry's are: looked up once, not per clone.
+  std::vector<bool> replaced(_data_batches.size());
+  for (auto const& entry : _replaced_batch_ids) {
+    replaced[entry.first] = true;
+  }
 
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
     auto& batch = _data_batches[position];
@@ -188,16 +200,14 @@ void pipelineable_operator_data::prepare_for_processing(
             [&ro_batches](pipeline::lock_to_existing_batch& result) {
               ro_batches.push_back(std::move(result.ro_lock));
             },
-            [this, position, &batch, &ro_batches](pipeline::lock_to_new_batch& result) {
+            [this, position, &batch, &ro_batches, &replaced](pipeline::lock_to_new_batch& result) {
               // result has returned a read_only accessor to a clone (for the case of
               // cross-GPU input/target_mem_space), so the ro_lock accessor here references
               // a different batch than `batch` from `_data_batches`. Update the vector so
               // _data_batches now holds the new updated batch, upholding the invariant
               // that _data_batches[i] is the batch underlying accessor
               // _read_only_data_batches[i]. The first replacement keeps the original ID.
-              if (std::ranges::find(
-                    _replaced_batch_ids, position, &std::pair<std::size_t, std::uint64_t>::first) ==
-                  _replaced_batch_ids.end()) {
+              if (!replaced[position]) {
                 _replaced_batch_ids.emplace_back(position, batch->get_batch_id());
               }
               batch = std::move(result.new_batch);

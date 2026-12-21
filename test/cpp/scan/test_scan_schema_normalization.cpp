@@ -42,8 +42,10 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/error.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
@@ -333,7 +335,7 @@ class declining_filter final : public sirius::op::sirius_dynamic_filter,
     std::uint32_t const*,
     int,
     ::cuda::stream_ref,
-    rmm::device_async_resource_ref) const override
+    ::cuda::mr::device_resource_ref) const override
   {
     return nullptr;
   }
@@ -640,12 +642,12 @@ TEST_CASE("scan execute frees each restored cast source before casting the next"
   constexpr std::size_t kCastRows = std::size_t{1} << 16;
   auto& e                         = env();
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{e.gpu_space->get_default_allocator()}};
+    ::cuda::mr::any_device_resource{e.gpu_space->get_default_allocator()}};
   cucascade::memory::memory_space counted_space(cucascade::memory::gpu_memory_space_config{
     .device_id       = e.gpu_space->get_device_id(),
     .memory_capacity = e.gpu_space->get_max_memory(),
     .mr_factory_fn   = [&](int, std::size_t) {
-      return cuda::mr::any_resource<cuda::mr::device_accessible>{allocations};
+      return ::cuda::mr::any_device_resource{allocations};
     }});
   auto ingestible = std::make_shared<stub_ingestible>([&] {
     std::vector<std::unique_ptr<cudf::column>> columns;
@@ -1526,8 +1528,7 @@ TEST_CASE("resident Parquet split on another device is refused before assembly",
     .device_id       = current == 0 ? 1 : 0,
     .memory_capacity = f.e.gpu_space->get_max_memory(),
     .mr_factory_fn   = [&](int, std::size_t) {
-      return cuda::mr::any_resource<cuda::mr::device_accessible>{
-        f.e.gpu_space->get_default_allocator()};
+      return ::cuda::mr::any_device_resource{f.e.gpu_space->get_default_allocator()};
     }});
   input->gpu_memory_space = &elsewhere;
   // Refuse before entering the optional cached-filter checkpoint.
@@ -1699,12 +1700,12 @@ TEST_CASE("Parquet projection moves unique owned outputs and copies only kept re
   SECTION("a kept repeat is a separate copy") {}
   SECTION("an elided repeat is never copied") { elided = {2}; }
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{e.gpu_space->get_default_allocator()}};
+    ::cuda::mr::any_device_resource{e.gpu_space->get_default_allocator()}};
   cucascade::memory::memory_space counted_space(cucascade::memory::gpu_memory_space_config{
     .device_id       = e.gpu_space->get_device_id(),
     .memory_capacity = e.gpu_space->get_max_memory(),
     .mr_factory_fn   = [&](int, std::size_t) {
-      return cuda::mr::any_resource<cuda::mr::device_accessible>{allocations};
+      return ::cuda::mr::any_device_resource{allocations};
     }});
   auto output = ingestible->post_filter_and_project(
     std::move(input), counted_space, e.stream(), false, nullptr, nullptr, elided);

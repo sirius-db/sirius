@@ -19,6 +19,7 @@
 #include "exec/streaming_fragment.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
 #include "query_id.hpp"
+#include "utils/tpch_queries.hpp"
 
 #include <cucascade/data/data_repository.hpp>
 #include <duckdb/main/connection.hpp>
@@ -139,11 +140,5 @@ void with_initialized_streaming_fragment(
   std::vector<std::shared_ptr<cucascade::shared_data_repository>> output_repos,
   std::optional<op::partition_spec> spec,
   const std::function<void(sirius_engine&, op::sirius_physical_streaming_sink&)>& consume);
-
-//! Path to the canonical TPC-H queries (`test/performance/tpch_queries/orig/`).
-std::filesystem::path tpch_queries_dir();
-
-//! Read canonical TPC-H query `q` (1..22); throws if the file cannot be opened.
-std::string read_tpch_query_file(int q);
 
 }  // namespace sirius::test

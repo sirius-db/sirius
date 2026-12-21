@@ -22,6 +22,8 @@
 
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/data/data_batch.hpp>
 #include <data/sirius_converter_registry.hpp>
 #include <duckdb.hpp>
@@ -43,7 +45,7 @@ std::unique_ptr<cudf::table> create_cudf_table_with_random_data(
   const std::vector<cudf::data_type>& column_types,
   const std::vector<std::optional<std::pair<int, int>>>& ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   bool use_int64_string_offsets = false);
 
 /**

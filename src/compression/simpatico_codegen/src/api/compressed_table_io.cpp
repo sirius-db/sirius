@@ -21,6 +21,7 @@
 
 #include <rmm/aligned.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -283,8 +284,8 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
   leaf_desc const& ld,
   leaf_buffer_fill const& fill,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  rmm::device_async_resource_ref leaf_mr,
+  ::cuda::mr::device_resource_ref mr,
+  ::cuda::mr::device_resource_ref leaf_mr,
   std::string* err)
 {
   auto const& bufs = ld.buffers;
@@ -717,8 +718,8 @@ static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::str
 static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
                                                  payload_fetch_fn const& fetch,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr,
-                                                 rmm::device_async_resource_ref leaf_mr,
+                                                 ::cuda::mr::device_resource_ref mr,
+                                                 ::cuda::mr::device_resource_ref leaf_mr,
                                                  std::string* err)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::fetch_payload"};
@@ -844,7 +845,7 @@ std::string write_compressed_table(compressed_table const& table,
 
 compressed_table read_compressed_table(std::string const& path,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr,
+                                       ::cuda::mr::device_resource_ref mr,
                                        std::string* error_out)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[file]"};
@@ -1064,9 +1065,9 @@ compressed_table read_compressed_table_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out,
-  std::optional<rmm::device_async_resource_ref> leaf_mr)
+  std::optional<::cuda::mr::device_resource_ref> leaf_mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory]"};
   Reader r{header.data(), header.size()};
@@ -1082,7 +1083,7 @@ compressed_table read_compressed_table_subset_from_memory(
   payload_fetch_fn const& fetch,
   std::span<const std::size_t> selected_columns,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::string* error_out)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,subset]"};

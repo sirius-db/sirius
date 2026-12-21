@@ -16,24 +16,28 @@
 
 #include "expression_evaluator/regex/regex_playground.hpp"
 
+#include <cudf/transform_compat.hpp>
+
+#include <cuda/memory_resource>
+
 namespace sirius {
 namespace regex {
 
 std::unique_ptr<cudf::column> regex_playground::jit_transform_clickbench_q28_regex(
-  const cudf::column_view& input, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  const cudf::column_view& input, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   auto udf = R"***(
-__device__ void extract_domain(cuda::std::optional<cudf::string_view>* out, cuda::std::optional<cudf::string_view> const url_opt) {
-    // Skip null
+extern "C" __device__ cudf::errc sirius_transform(cuda::std::optional<cudf::string_view>* out, cuda::std::optional<cudf::string_view> const url_opt) {
     if (!url_opt.has_value()) {
-        return;
+        *out = cuda::std::nullopt;
+        return cudf::errc::SUCCESS;
     }
     cudf::string_view url = url_opt.value();
 
     // For "http"
     if (!(url.length() >= 4 && url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p')) {
         *out = url;
-        return;
+        return cudf::errc::SUCCESS;
     }
     cudf::string_view next = url.substr(4, url.length() - 4);
 
@@ -45,7 +49,7 @@ __device__ void extract_domain(cuda::std::optional<cudf::string_view>* out, cuda
     // For "://"
     if (!(next.length() >= 3 && next[0] == ':' && next[1] == '/' && next[2] == '/')) {
         *out = url;
-        return;
+        return cudf::errc::SUCCESS;
     }
     next = next.substr(3, next.length() - 3);
 
@@ -59,12 +63,12 @@ __device__ void extract_domain(cuda::std::optional<cudf::string_view>* out, cuda
     // For "([^/]+)/"
     if (next.empty() || next[0] == '/') {
         *out = url;
-        return;
+        return cudf::errc::SUCCESS;
     }
     auto pos = next.find('/');
     if (pos == cudf::string_view::npos) {
         *out = url;
-        return;
+        return cudf::errc::SUCCESS;
     }
     *out = next.substr(0, pos);
 
@@ -73,27 +77,17 @@ __device__ void extract_domain(cuda::std::optional<cudf::string_view>* out, cuda
     next = next.substr(pos + 1, next.length() - pos - 1);
     if (next.find('\n') != cudf::string_view::npos) {
         *out = url;
-        return;
+        return cudf::errc::SUCCESS;
     }
-
+    return cudf::errc::SUCCESS;
 }
 )***";
 
   cudf::transform_input ti = input;
   cudf::transform_output const output{cudf::data_type{cudf::type_id::STRING},
                                       cudf::output_nullability::PRESERVE};
-  auto result  = cudf::transform(udf,
-                                cudf::udf_source_type::CUDA,
-                                cudf::null_aware::YES,
-                                std::nullopt,
-                                std::span(&ti, 1),
-                                std::span(&output, 1),
-                                std::vector<std::unique_ptr<cudf::column>>{},
-                                std::nullopt,
-                                stream,
-                                mr);
-  auto columns = result->release();
-  return std::move(columns.front());
+  return cudf_compat::transform(
+    udf, cudf::null_aware::YES, std::span(&ti, 1), output, std::nullopt, stream, mr);
 }
 
 }  // namespace regex

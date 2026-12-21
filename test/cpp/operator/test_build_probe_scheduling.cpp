@@ -383,6 +383,42 @@ TEST_CASE("compute_hash_join_partition_strategy - right-family joins never broad
   REQUIRE_FALSE(build_driven.build_probe);
 }
 
+TEST_CASE(
+  "compute_hash_join_partition_strategy - a RIGHT join left STANDARD keeps its folds inside the "
+  "cuDF row limit",
+  "[hash_join][build_probe][unit]")
+{
+  // Three billion one-byte build rows: over the row limit, so the join stays STANDARD, and under
+  // one 16 GiB partition by bytes. A counting join folds each build partition whole.
+  constexpr uint64_t build_rows = 3'000'000'000;
+  auto const sized              = [&](std::optional<uint64_t> rows, double ratio) {
+    return compute_hash_join_partition_strategy(build_rows,
+                                                rows,
+                                                /*is_build_side=*/true,
+                                                /*build_foldable=*/true,
+                                                gpu_ids(1),
+                                                /*single_partition_rotation=*/0,
+                                                /*hash_partition_bytes=*/16ull << 30,
+                                                kMaxBuildBytes,
+                                                kMaxBuildBytes,
+                                                kMaxBroadcastBytes,
+                                                duckdb::JoinType::RIGHT,
+                                                HASH_JOIN_MODE::STANDARD,
+                                                ratio,
+                                                std::nullopt,
+                                                /*kept_build_streaming=*/false,
+                                                /*correlated_mark=*/false,
+                                                /*right_may_stream=*/true);
+  };
+  auto const by_build_rows = sized(build_rows, 0.0);
+  CHECK_FALSE(by_build_rows.build_probe);
+  CHECK(by_build_rows.num_partitions == 3);
+  // The probe does not fold: its batches pair with the build's, whatever the planned ratio.
+  CHECK(sized(build_rows, 4.0).num_partitions == 3);
+  // Unmeasured rows leave the count to the bytes.
+  CHECK(sized(std::nullopt, 0.0).num_partitions == 1);
+}
+
 TEST_CASE("compute_hash_join_partition_strategy - MARK partitions like SEMI",
           "[hash_join][build_probe][unit][mark]")
 {
@@ -1319,6 +1355,76 @@ TEST_CASE("refresh_cross_schedule rejects a SEMI or MARK build partition that is
   build_repo.add_data_batch(batch());
   REQUIRE_THROWS_WITH(f.hash_join->refresh_cross_schedule(),
                       Catch::Matchers::ContainsSubstring("single concat-folded build batch"));
+}
+
+TEST_CASE("refresh_cross_schedule takes an unfolded RIGHT probe partition that has no build batch",
+          "[hash_join][cross_schedule][build_probe]")
+{
+  auto* space              = sirius::test::operator_utils::get_default_gpu_space();
+  auto f                   = make_join(duckdb::JoinType::RIGHT);
+  f.hash_join->operator_id = 1;
+  f.hash_join->set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  sirius::pipeline::pipeline_build_context ctx{nullptr};
+  for (auto [name, repo] : {std::pair{"build", &build_repo}, std::pair{"default", &probe_repo}}) {
+    auto pipeline      = std::make_shared<finishable_pipeline>(ctx);
+    pipeline->finished = true;
+    auto port          = std::make_unique<sirius::op::sirius_physical_operator::port>();
+    port->repo         = repo;
+    port->src_pipeline = std::move(pipeline);
+    f.hash_join->add_port(name, std::move(port));
+  }
+  auto batch = [&] {
+    return sirius::test::operator_utils::make_numeric_batch<int32_t>(
+      *space, {1}, cudf::type_id::INT32);
+  };
+  // The probe of a join whose build finished empty is not folded: two batches in one partition.
+  probe_repo.add_data_batch(batch());
+  probe_repo.add_data_batch(batch());
+  REQUIRE_NOTHROW(f.hash_join->refresh_cross_schedule());
+
+  SECTION("each probe batch leaves as a task with an empty build")
+  {
+    for (int task = 0; task < 2; ++task) {
+      auto input = f.hash_join->get_next_task_input_data();
+      REQUIRE(input != nullptr);
+      auto const& batches =
+        dynamic_cast<sirius::op::pipelineable_operator_data&>(*input).get_data_batches();
+      REQUIRE(batches.size() == 2);
+      CHECK(sirius::get_cudf_table_view(*batches[1]).num_rows() == 0);
+    }
+    CHECK(f.hash_join->get_next_task_input_data() == nullptr);
+    CHECK(probe_repo.total_size() == 0);
+  }
+  SECTION("with a build batch the probe stays in batches: the join records its build matches")
+  {
+    REQUIRE(f.hash_join->records_matches());
+    build_repo.add_data_batch(batch());
+    REQUIRE_NOTHROW(f.hash_join->refresh_cross_schedule());
+  }
+  SECTION("with a build batch a join that counts its build matches keeps the probe in batches")
+  {
+    f.hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+    REQUIRE(f.hash_join->records_matches());
+    build_repo.add_data_batch(batch());
+    REQUIRE_NOTHROW(f.hash_join->refresh_cross_schedule());
+  }
+  SECTION("a join that counts its build matches needs each partition's build as one batch")
+  {
+    f.hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+    build_repo.add_data_batch(batch());
+    build_repo.add_data_batch(batch());
+    REQUIRE_THROWS_WITH(f.hash_join->refresh_cross_schedule(),
+                        Catch::Matchers::ContainsSubstring("single concat-folded build batch"));
+  }
 }
 
 TEST_CASE("probe bytes are only unweighted in BUILD_PROBE mode",

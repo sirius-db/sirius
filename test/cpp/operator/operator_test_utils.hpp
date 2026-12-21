@@ -36,6 +36,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
@@ -238,7 +239,7 @@ inline cucascade::memory::memory_space* get_default_gpu_space()
   return const_cast<cucascade::memory::memory_space*>(
     manager->get_memory_space(cucascade::memory::Tier::GPU, 0));
 }
-inline rmm::device_async_resource_ref get_resource_ref(cucascade::memory::memory_space& space)
+inline ::cuda::mr::device_resource_ref get_resource_ref(cucascade::memory::memory_space& space)
 {
   return space.get_default_allocator();
 }
@@ -451,8 +452,8 @@ inline std::shared_ptr<cucascade::data_batch> make_numeric_batch_with_nulls(
 inline std::unique_ptr<cudf::column> with_nulls(
   std::unique_ptr<cudf::column> column,
   std::vector<bool> const& valid,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   REQUIRE(static_cast<std::size_t>(column->size()) == valid.size());
   auto valid_column = sirius::test::vector_to_cudf_column<gpu_type_traits<bool>>(valid, stream, mr);
@@ -463,7 +464,7 @@ inline std::unique_ptr<cudf::column> with_nulls(
 
 inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::string>& values,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   auto const strings_count = static_cast<cudf::size_type>(values.size());
 

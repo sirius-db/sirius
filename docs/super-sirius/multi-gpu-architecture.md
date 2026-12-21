@@ -56,7 +56,7 @@ Conceptually:
                     └─────────┘
 ```
 
-A `cucascade::memory::memory_space` is the in-memory representation of one (tier, gpu_id) pair. The engine queries spaces via `manager.get_memory_space(Tier, gpu_id)` and routes allocations through that space's `device_async_resource_ref`. Each space owns its allocator and a `reservation_aware_resource_adaptor` that tracks per-thread byte budgets so OOM is detectable before the driver fails.
+A `cucascade::memory::memory_space` is the in-memory representation of one (tier, gpu_id) pair. The engine queries spaces via `manager.get_memory_space(Tier, gpu_id)` and routes allocations through that space's `cuda::mr::device_resource_ref`. Each space owns its allocator and a `reservation_aware_resource_adaptor` that tracks per-thread byte budgets so OOM is detectable before the driver fails.
 
 ## Component Diagram
 
@@ -158,7 +158,7 @@ For tasks that aren't bound to a specific chunk (e.g., downstream operators cons
 locality(task, gpu_id) = bytes of task input data already on gpu_id
 ```
 
-The task creator records the selected device as `preferred_device_id`, falling back to the task's NUMA-paired GPU if locality is tied or all data is on HOST. The scheduler then matches tasks to GPU executors that have signaled readiness: it first looks for a task preferring that exact GPU, then for a task with no preference. A preference is binding; a preference-less task may be claimed by any ready GPU. There is no round-robin ordering guarantee in the scheduler matcher.
+The task creator records the selected device as `preferred_device_id`, falling back to the task's NUMA-paired GPU if locality is tied or all data is on HOST. The scheduler then matches tasks to GPU executors that have signaled readiness: for a ready GPU it takes the task with the lowest priority value among those preferring that exact GPU and those with no preference (the exact-GPU task on a tie). A preference is binding. When a preference-less task outranks pinned work, the scheduler sends it to a ready GPU with no pinned work if possible so both tasks can run concurrently. There is no round-robin ordering guarantee in the scheduler matcher.
 
 The task creator resolves a task's `preferred_device_id` in priority order:
 

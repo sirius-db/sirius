@@ -42,10 +42,12 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+#include <rmm/detail/error.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -1120,7 +1122,7 @@ class counting_in_list_filter final : public sirius_dynamic_filter,
     std::uint32_t const* prior_mask_words,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override
+    ::cuda::mr::device_resource_ref mr) const override
   {
     ++_mask_calls;
     _probe_rows.push_back(probe.size());
@@ -1133,7 +1135,7 @@ class counting_in_list_filter final : public sirius_dynamic_filter,
     cudf::column_view const& prior_keep,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override
+    ::cuda::mr::device_resource_ref mr) const override
   {
     ++_hinted_calls;
     return sirius_mask_applicable::compute_mask_if(probe, prior_keep, device_id, stream, mr);
@@ -1176,7 +1178,7 @@ class nullable_declining_filter final : public sirius_dynamic_filter,
     std::uint32_t const*,
     int,
     ::cuda::stream_ref,
-    rmm::device_async_resource_ref) const override
+    ::cuda::mr::device_resource_ref) const override
   {
     ++_mask_calls;
     _saw_nulls = probe.has_nulls();
@@ -1221,7 +1223,7 @@ class throwing_mask_filter final : public sirius_dynamic_filter,
     std::uint32_t const*,
     int,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref) const override
+    ::cuda::mr::device_resource_ref) const override
   {
     auto const status = cudaLaunchHostFunc(
       stream.get(),
@@ -3355,7 +3357,7 @@ class any_device_filter final : public sirius_dynamic_filter,
     std::uint32_t const* prior_mask_words,
     int device_id,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override
+    ::cuda::mr::device_resource_ref mr) const override
   {
     requested_devices.push_back(device_id);
     return _inner->compute_mask(probe, prior_mask_words, -1, stream, mr);
@@ -3374,8 +3376,7 @@ std::unique_ptr<cucascade::memory::memory_space> make_space_naming_device(int de
   return std::make_unique<cucascade::memory::memory_space>(
     cucascade::memory::host_memory_space_config{
       .numa_id = device_id, .initial_number_pools = 0, .mr_factory_fn = [](int, std::size_t) {
-        return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-          cucascade::memory::null_device_memory_resource{}};
+        return ::cuda::mr::any_device_resource{cucascade::memory::null_device_memory_resource{}};
       }});
 }
 }  // namespace
@@ -4220,11 +4221,11 @@ TEST_CASE("cached residual checkpoint holds one probe mask beside its conjunctio
     consumer.prepare({.source = input->view(), .bindings = bindings, .cached_layout = &layout});
   REQUIRE(program);
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
   auto result = consumer.apply(std::move(*program),
                                owning_table_view{input, input->view()},
                                stream,
-                               rmm::device_async_resource_ref{allocations});
+                               ::cuda::mr::device_resource_ref{allocations});
   REQUIRE(counts_of(result) == std::vector<cudf::size_type>{kRows / 64, kRows / 128, kRows / 256});
   auto const output = result.take_output();
   REQUIRE(output->num_rows() == kRows / 256);
@@ -4372,7 +4373,7 @@ TEST_CASE("ordinary Parquet residual retirement protects source without a consum
 namespace {
 /// Allocation tally shared by the copies of one counting_resource
 struct allocation_tally {
-  rmm::device_async_resource_ref upstream;
+  ::cuda::mr::device_resource_ref upstream;
   std::size_t calls   = 0;
   std::size_t live    = 0;
   std::size_t fail_at = 0;      ///< The call to refuse with rmm::out_of_memory; zero refuses none
@@ -4433,7 +4434,7 @@ TEST_CASE("ordinary Parquet projection copies each repeat of a borrowed source b
     .device_id       = gpu->get_device_id(),
     .memory_capacity = gpu->get_max_memory(),
     .mr_factory_fn   = [&](int, std::size_t) {
-      return cuda::mr::any_resource<cuda::mr::device_accessible>{counting_resource{tally}};
+      return ::cuda::mr::any_device_resource{counting_resource{tally}};
     }});
   // One materialized column, output three times: the second and third outputs are repeats.
   auto info            = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
@@ -4713,7 +4714,7 @@ class forwarding_mask_filter final : public sirius_mask_applicable {
                                              uint32_t const* prior,
                                              int device,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr) const override
+                                             ::cuda::mr::device_resource_ref mr) const override
   {
     return filter_.compute_mask(probe, prior, device, stream, mr);
   }
@@ -5053,8 +5054,8 @@ cached_pair_result require_cached_pair(
   bool counts,
   std::size_t expected_rounds,
   ::cuda::stream_ref stream,
-  batch_receipt const* prior        = nullptr,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  batch_receipt const* prior         = nullptr,
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   // Unknown decode history suppresses sampling in the counts-off pair without changing selection.
   std::vector<binding> decode =
@@ -5186,7 +5187,7 @@ TEST_CASE("cached fusion pairs a nullable residual and a nullable sliced key wit
                                           count == 5 ? 2 : 1,
                                           stream,
                                           nullptr,
-                                          rmm::device_async_resource_ref{poisoning});
+                                          ::cuda::mr::device_resource_ref{poisoning});
   // The view holds full rows 5..94. The residual keeps rows 5..59 minus the null row 12; a prefix
   // with limit L keeps rows 5..L-1 minus the null residual row 12 and the null key row 20.
   std::vector<cudf::size_type> expected{54};
@@ -5293,11 +5294,11 @@ TEST_CASE("cached fused residual peak excludes the ordinary probe mask",
     consumer.prepare({.source = input->view(), .bindings = bindings, .cached_layout = &layout});
   REQUIRE(program);
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
   auto result = consumer.apply(std::move(*program),
                                owning_table_view{input, input->view()},
                                stream,
-                               rmm::device_async_resource_ref{allocations});
+                               ::cuda::mr::device_resource_ref{allocations});
   stream.sync();
   REQUIRE(consumer_test_access::storage(result).fused_rounds == 1);
   REQUIRE(counts_of(result) == std::vector<cudf::size_type>{rows / 64, rows / 128, rows / 256});
@@ -5323,7 +5324,7 @@ class preflight_allocation_failure final : public sirius_dynamic_filter,
                                              uint32_t const*,
                                              int,
                                              ::cuda::stream_ref,
-                                             rmm::device_async_resource_ref) const override
+                                             ::cuda::mr::device_resource_ref) const override
   {
     FAIL("preflight exception must not restart ordinary membership");
     return nullptr;
@@ -5349,14 +5350,14 @@ TEST_CASE("cached fusion retires submitted residual reads on host preflight fail
     consumer.prepare({.source = input->view(), .bindings = bindings, .cached_layout = &layout});
   REQUIRE(program);
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
   {
     read_retirement_test_hooks faults{std::nullopt, failed_join};
     auto apply = [&] {
       return consumer.apply(std::move(*program),
                             owning_table_view{input, input->view()},
                             stream,
-                            rmm::device_async_resource_ref{allocations});
+                            ::cuda::mr::device_resource_ref{allocations});
     };
     if (failed_join) {
       REQUIRE_THROWS_AS(apply(), sirius::unjoined_gpu_work);

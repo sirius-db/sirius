@@ -104,6 +104,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
@@ -310,7 +311,7 @@ struct bench_input {
 
 auto upload_mask(std::vector<bool> const& valids,
                  ::cuda::stream_ref stream,
-                 rmm::device_async_resource_ref mr,
+                 ::cuda::mr::device_resource_ref mr,
                  cudf::size_type& null_count)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
@@ -338,7 +339,7 @@ std::unique_ptr<cudf::column> upload_fixed(cudf::data_type type,
                                            std::vector<T> const& values,
                                            std::vector<bool> const* valids,
                                            ::cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           ::cuda::mr::device_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(values.size());
   auto data = sirius::copy_column_data_buffer(values.data(), sizeof(T) * values.size(), stream, mr);
@@ -350,7 +351,7 @@ std::unique_ptr<cudf::column> upload_fixed(cudf::data_type type,
 
 std::unique_ptr<cudf::column> upload_strings(std::vector<std::string> const& strs,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(strs.size());
   std::vector<cudf::size_type> offsets(n + 1, 0);
@@ -408,7 +409,7 @@ struct host_column {
 std::unique_ptr<cudf::column> upload_host_column(host_column const& host,
                                                  cudf::size_type rows,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   auto mask                  = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   cudf::size_type null_count = 0;
@@ -884,7 +885,7 @@ cudf::column_view placeholder_view(cudf::data_type type,
 bench_input make_bench_input(cudf::size_type rows,
                              std::vector<bool> const& used,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             ::cuda::mr::device_resource_ref mr)
 {
   std::mt19937_64 rng(0x5EED5EEDULL);
   std::uniform_int_distribution<std::int32_t> d_int(0, 999'999);
@@ -2405,7 +2406,7 @@ measurement run_case(bench_case const& bc,
                      bench_input const& in,
                      strategy_t strategy,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr,
+                     ::cuda::mr::device_resource_ref mr,
                      bench_config const& config)
 {
   auto exprs = bc.build();
@@ -2625,17 +2626,16 @@ TEST_CASE("bench expression evaluator strategies", "[!benchmark][expr_bench]")
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_async_resource_ref mr_ref{mr};
+  ::cuda::mr::device_resource_ref mr_ref{mr};
   // cuDF allocates its internal temporaries from the current device resource. The engine runs on
   // a pool; leaving the default here would time raw cudaMalloc/cudaFree in every cuDF call.
   struct current_resource_guard {
-    explicit current_resource_guard(rmm::device_async_resource_ref resource)
-      : previous(cudf::set_current_device_resource(
-          ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource}))
+    explicit current_resource_guard(::cuda::mr::device_resource_ref resource)
+      : previous(cudf::set_current_device_resource(::cuda::mr::any_device_resource{resource}))
     {
     }
     ~current_resource_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous;
+    ::cuda::mr::any_device_resource previous;
   } const pool_as_current_resource{mr_ref};
 
   std::ofstream csv;

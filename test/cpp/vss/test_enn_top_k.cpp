@@ -41,6 +41,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cmath>
@@ -126,7 +127,7 @@ struct EnnHarness {
   sirius::scan_manager::pinned_entry pin;
   vector_search_request req;
   cucascade::memory::memory_space* space = ou::get_default_gpu_space();
-  rmm::device_async_resource_ref mr      = ou::get_resource_ref(*space);
+  ::cuda::mr::device_resource_ref mr     = ou::get_resource_ref(*space);
   ::cuda::stream_ref stream              = ou::default_stream();
   rmm::device_uvector<float> query_dev{0, ou::default_stream()};
 

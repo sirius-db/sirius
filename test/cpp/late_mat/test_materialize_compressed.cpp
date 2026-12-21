@@ -44,6 +44,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 #include <cuda_runtime.h>
 
@@ -310,7 +311,7 @@ struct device_mask {
 device_mask mask_over(device_row_set const& set,
                       std::int64_t num_rows,
                       ::cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr)
+                      ::cuda::mr::device_resource_ref mr)
 {
   device_mask out;
   auto const chunks = sirius::codegen::selection_mask::ChunksFor(num_rows);

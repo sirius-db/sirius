@@ -38,7 +38,7 @@
 #include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 
@@ -80,7 +80,7 @@ void publish_top_n_boundary(cudf::table_view sorted,
                             size_t offset,
                             duckdb::shared_ptr<duckdb::DynamicFilterData> const& filter,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   // A partial batch can establish a safe bound only after retaining LIMIT + OFFSET rows.
   if (!filter || !limit || offset > std::numeric_limits<size_t>::max() - limit ||
@@ -131,7 +131,7 @@ std::unique_ptr<cudf::table> sorted_order_top_k(cudf::table_view input,
                                                 std::vector<cudf::null_order> const& null_orders,
                                                 cudf::size_type keep_rows,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref memory_resource)
+                                                ::cuda::mr::device_resource_ref memory_resource)
 {
   auto indices = cudf::sorted_order(keys, key_orders, null_orders, stream, memory_resource);
 
@@ -151,7 +151,7 @@ std::unique_ptr<cudf::table> compute_top_n_table(
   std::size_t limit,
   std::size_t offset,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref memory_resource)
+  ::cuda::mr::device_resource_ref memory_resource)
 {
   if (limit == 0 || input.num_rows() == 0) { return cudf::empty_like(input); }
   if (orders.empty()) { throw internal_exception("TopN requires at least one ordering key"); }
@@ -265,7 +265,7 @@ std::vector<std::unique_ptr<cudf::table>> compute_top_n_of_batches(
   std::size_t offset,
   duckdb::shared_ptr<duckdb::DynamicFilterData> const& filter,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const key_columns = order_key_columns(orders, batches.front().num_columns());
   auto const num_keys    = static_cast<cudf::size_type>(key_columns.size());

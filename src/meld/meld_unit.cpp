@@ -34,6 +34,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
+
 #include <api/simpatico_codegen.hpp>
 #include <arrow/api.h>
 #include <cucascade/cudf/gpu_data_representation.hpp>
@@ -154,7 +156,7 @@ std::optional<parsed_plan> parse(session& session, std::string const& plan)
 /// pooled with the rest of what Sirius takes.
 class resource_allocator final : public mlir::meld::DeviceAllocator {
  public:
-  explicit resource_allocator(rmm::device_async_resource_ref const& mr) : _mr(mr) {}
+  explicit resource_allocator(::cuda::mr::device_resource_ref const& mr) : _mr(mr) {}
 
   arrow::Result<void*> allocate(std::int64_t bytes, void* stream) override
   {
@@ -186,7 +188,7 @@ class resource_allocator final : public mlir::meld::DeviceAllocator {
     return ::cuda::stream_ref{static_cast<cudaStream_t>(stream)};
   }
 
-  rmm::device_async_resource_ref _mr;
+  ::cuda::mr::device_resource_ref _mr;
   std::exception_ptr _out_of_memory;
 };
 
@@ -371,7 +373,7 @@ mlir::meld::BoundTable bind_compressed_batch(session& session,
                                              std::vector<std::string> const& column_names,
                                              std::vector<std::unique_ptr<cudf::column>>& decoded,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref const& mr)
+                                             ::cuda::mr::device_resource_ref const& mr)
 {
   mlir::meld::BoundTable bound;
   bound.rows = batch.num_rows();
@@ -410,7 +412,7 @@ mlir::meld::BoundTable bind_compressed_batch(session& session,
 /// Meld's answer, which it left on the GPU, copied there into columns allocated from @p mr.
 std::unique_ptr<cudf::table> to_cudf(mlir::meld::BoundTable const& answer,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref const& mr)
+                                     ::cuda::mr::device_resource_ref const& mr)
 {
   nvtx_scoped_range nvtx_range{"meld_unit::to_cudf"};
   std::vector<std::unique_ptr<cudf::column>> columns;
@@ -596,7 +598,7 @@ std::unique_ptr<cudf::table> run_bound(session& session,
                                        parsed_plan& parsed,
                                        mlir::meld::BoundTable bound,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref const& mr)
+                                       ::cuda::mr::device_resource_ref const& mr)
 {
   resource_allocator memory(mr);
   llvm::StringMap<mlir::meld::BoundTable> tables;
@@ -636,7 +638,7 @@ std::unique_ptr<cudf::table> run_bound(session& session,
 
 std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref const& mr) const
+                                            ::cuda::mr::device_resource_ref const& mr) const
 {
   nvtx_scoped_range nvtx_range{"meld_unit::run"};
   plan_lease lease(*this);
@@ -651,7 +653,7 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
 std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& batch,
                                             std::span<std::size_t const> columns,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref const& mr) const
+                                            ::cuda::mr::device_resource_ref const& mr) const
 {
   return run(batch, nullptr, columns, stream, mr);
 }
@@ -660,7 +662,7 @@ std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& b
                                             compressed_device_blob const* blob,
                                             std::span<std::size_t const> columns,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref const& mr) const
+                                            ::cuda::mr::device_resource_ref const& mr) const
 {
   nvtx_scoped_range nvtx_range{"meld_unit::run"};
   plan_lease lease(*this);
@@ -674,7 +676,7 @@ std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& b
 
 std::unique_ptr<cudf::table> meld_unit::run(cucascade::idata_representation const& batch,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref const& mr) const
+                                            ::cuda::mr::device_resource_ref const& mr) const
 {
   if (auto const* compressed = dynamic_cast<compressed_device_representation const*>(&batch)) {
     auto const& selected = compressed->selected_indices();

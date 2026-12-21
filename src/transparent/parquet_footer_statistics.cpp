@@ -140,15 +140,13 @@ struct cache_entry {
   std::list<std::string const*>::iterator position;
 };
 
-/// Per column of a scan's bind: how many values lie from the smallest to the largest the column
-/// holds across the scan's files, where the footers give an integer range.
-using value_span_list = std::vector<std::optional<std::uint64_t>>;
+using column_bounds = std::vector<std::optional<integer_bounds>>;
 
 /// What the footers of a scan's files say of its columns together.
 struct merged_facts {
   /// The `column_statistics` value, or NULL when the files say nothing the option can carry.
   duckdb::Value statistics;
-  std::shared_ptr<value_span_list const> value_spans;
+  std::shared_ptr<column_bounds const> value_bounds;
 };
 
 /// The merged, verified statistics a scan was last given, with the ids of the per-file records they
@@ -179,9 +177,9 @@ struct row_count_entry {
   std::size_t rows;
   /// Groups copied counts for the test accessor.
   std::uint64_t serial;
-  /// The value spans of the scan's columns, shared with the copies of its plan. Null until the
+  /// The bounds of the scan's columns, shared with the copies of its plan. Null until the
   /// planning that counted the rows has merged the columns.
-  std::shared_ptr<value_span_list const> value_spans;
+  std::shared_ptr<column_bounds const> value_bounds;
   /// The decoded sizes of the scan's string columns, by bound column; empty when no column has
   /// one or GPU admission was not sizing queries at this planning.
   std::vector<string_size> string_sizes;
@@ -231,14 +229,14 @@ void keep_row_count_locked(duckdb::shared_ptr<duckdb::MultiFileList> const& list
                            std::size_t rows,
                            std::uint64_t serial,
                            std::vector<string_size> string_sizes,
-                           std::shared_ptr<value_span_list const> value_spans = nullptr)
+                           std::shared_ptr<column_bounds const> value_bounds = nullptr)
 {
   if (row_counts.size() >= row_count_sweep_at) { sweep_row_counts_locked(); }
   row_counts.insert_or_assign(list.get(),
                               row_count_entry{duckdb::weak_ptr<duckdb::MultiFileList>(list),
                                               rows,
                                               serial,
-                                              std::move(value_spans),
+                                              std::move(value_bounds),
                                               std::move(string_sizes)});
 }
 
@@ -516,9 +514,8 @@ duckdb::unique_ptr<duckdb::BaseStatistics> merged_column(
   return merged;
 }
 
-/// The integer a statistics bound holds, or nullopt for a type that is not stored as an integer
-/// of up to 64 bits. A DECIMAL gives its unscaled value and a DATE its day number, which count
-/// values as well as the values themselves do.
+}  // namespace
+
 std::optional<__int128> integer_of(duckdb::Value const& value)
 {
   if (value.IsNull()) { return std::nullopt; }
@@ -535,37 +532,41 @@ std::optional<__int128> integer_of(duckdb::Value const& value)
   }
 }
 
-/// How many values lie from the smallest to the largest \p merged holds, or nullopt when it gives
-/// no integer range.
-std::optional<std::uint64_t> value_span(duckdb::BaseStatistics const& merged)
+std::optional<integer_bounds> bounds_of(duckdb::BaseStatistics const& merged)
 {
   if (merged.GetStatsType() != duckdb::StatisticsType::NUMERIC_STATS ||
       !duckdb::NumericStats::HasMinMax(merged)) {
     return std::nullopt;
   }
-  auto const low  = integer_of(duckdb::NumericStats::Min(merged));
-  auto const high = integer_of(duckdb::NumericStats::Max(merged));
-  if (!low || !high || *high < *low) { return std::nullopt; }
-  auto const span = *high - *low + 1;
-  if (span > static_cast<__int128>(std::numeric_limits<std::uint64_t>::max())) {
+  auto const min = duckdb::NumericStats::Min(merged);
+  auto const max = duckdb::NumericStats::Max(merged);
+  // Infinite dates are sentinel values, not endpoints of a finite day range.
+  if (merged.GetType().id() == duckdb::LogicalTypeId::DATE &&
+      (!duckdb::Value::IsFinite(duckdb::DateValue::Get(min)) ||
+       !duckdb::Value::IsFinite(duckdb::DateValue::Get(max)))) {
     return std::nullopt;
   }
-  return static_cast<std::uint64_t>(span);
+  auto const low  = integer_of(min);
+  auto const high = integer_of(max);
+  if (!low || !high || *high < *low) { return std::nullopt; }
+  return integer_bounds{*low, *high};
 }
 
+namespace {
+
 /// What the footers of \p files say of \p bind's columns together: the `column_statistics` value
-/// describing them, NULL when they say nothing the option can carry, and each column's value span.
-/// Both come from one merge of each column, so the spans cost a scan no pass of their own.
+/// describing them, NULL when they say nothing the option can carry, and each column's bounds.
+/// Both come from one merge of each column, so the bounds cost a scan no pass of their own.
 merged_facts merged_statistics(duckdb::MultiFileBindData const& bind,
                                std::vector<std::shared_ptr<file_statistics const>> const& files)
 {
   auto const text = duckdb::LogicalType::VARCHAR;
-  value_span_list spans(bind.names.size());
+  column_bounds bounds(bind.names.size());
   std::vector<duckdb::Value> keys, values;
   for (duckdb::idx_t i = 0; i < bind.names.size(); ++i) {
     auto const merged = merged_column(bind, files, i);
     if (!merged) { continue; }
-    spans[i] = value_span(*merged);
+    bounds[i] = bounds_of(*merged);
     std::vector<duckdb::Value> names, given;
     // Without a null count DuckDB keeps the column's NULLs unknown; a zero proves there are none.
     if (!merged->CanHaveNull()) {
@@ -583,11 +584,11 @@ merged_facts merged_statistics(duckdb::MultiFileBindData const& bind,
     keys.emplace_back(quoted(bind.names[i].GetIdentifierName()));
     values.push_back(duckdb::Value::MAP(text, text, std::move(names), std::move(given)));
   }
-  auto value_spans = std::make_shared<value_span_list const>(std::move(spans));
-  if (keys.empty()) { return {duckdb::Value(), std::move(value_spans)}; }
+  auto value_bounds = std::make_shared<column_bounds const>(std::move(bounds));
+  if (keys.empty()) { return {duckdb::Value(), std::move(value_bounds)}; }
   return {duckdb::Value::MAP(
             text, duckdb::LogicalType::MAP(text, text), std::move(keys), std::move(values)),
-          std::move(value_spans)};
+          std::move(value_bounds)};
 }
 
 std::string merge_cache_key(duckdb::LogicalGet const& get)
@@ -685,22 +686,65 @@ void remember_row_count(duckdb::shared_ptr<duckdb::MultiFileList> const& list,
   keep_row_count_locked(list, rows, next_row_count_serial++, std::move(string_sizes));
 }
 
-/// Adds the value spans of its scan's columns to the row count kept for \p list. They belong to
+/// Adds the bounds of its scan's columns to the row count kept for \p list. They belong to
 /// the same planning as the count, and go when it goes.
-void remember_value_spans(duckdb::MultiFileList const* list,
-                          std::shared_ptr<value_span_list const> value_spans)
+void remember_value_bounds(duckdb::MultiFileList const* list,
+                           std::shared_ptr<column_bounds const> value_bounds)
 {
   std::lock_guard guard(cache_mutex);
   auto const found = row_counts.find(list);
   if (found != row_counts.end() && answers(found->second, list)) {
-    found->second.value_spans = std::move(value_spans);
+    found->second.value_bounds = std::move(value_bounds);
   }
+}
+
+/// What a planning concluded for one scan's files and reader options. A planning often scans the
+/// same files several times, as a view referenced more than once does; its other scans take this
+/// instead of checking every file again.
+struct scan_outcome {
+  /// The scan's parameters. Different ones can print the same, as the list `['a', 'b']` and the
+  /// glob `'[a, b]'` do, so a match on the key alone does not make two scans' files the same.
+  decltype(duckdb::LogicalGet::parameters) parameters;
+  decltype(duckdb::MultiFileBindData::names) names;
+  decltype(duckdb::MultiFileBindData::types) types;
+  /// False when the scan was over a read limit, and gets nothing.
+  bool admitted    = false;
+  std::size_t rows = 0;
+  std::vector<string_size> string_sizes;
+  /// Null when the files give no `column_statistics` value.
+  std::shared_ptr<column_bounds const> value_bounds;
+  /// The `column_statistics` value, or NULL for a one-file scan or files that say nothing it can
+  /// carry.
+  duckdb::Value statistics{};
+};
+
+/// Keyed by the reader options' identity and the scan's parameters.
+using planning_outcomes = std::unordered_map<std::string, scan_outcome>;
+
+bool same_parameters(decltype(duckdb::LogicalGet::parameters) const& left,
+                     decltype(duckdb::LogicalGet::parameters) const& right)
+{
+  return std::ranges::equal(left, right, [](duckdb::Value const& l, duckdb::Value const& r) {
+    return l.type() == r.type() && duckdb::Value::NotDistinctFrom(l, r);
+  });
+}
+
+/// Gives the scan bound as \p bind what \p outcome concluded, and whether it gained statistics.
+bool apply(duckdb::MultiFileBindData& bind, scan_outcome const& outcome)
+{
+  if (!outcome.admitted) { return false; }
+  remember_row_count(bind.file_list, outcome.rows, outcome.string_sizes);
+  if (outcome.value_bounds) { remember_value_bounds(bind.file_list.get(), outcome.value_bounds); }
+  if (outcome.statistics.IsNull()) { return false; }
+  bind.file_options.column_statistics = outcome.statistics;
+  return true;
 }
 
 bool add_statistics(duckdb::ClientContext& context,
                     duckdb::LogicalGet& get,
                     footer_read_limits const& limits,
-                    bool admission_sizes)
+                    bool admission_sizes,
+                    planning_outcomes& outcomes)
 {
   if (!is_parquet_scan(get)) { return false; }
   auto* bind = dynamic_cast<duckdb::MultiFileBindData*>(get.bind_data.get());
@@ -723,8 +767,18 @@ bool add_statistics(duckdb::ClientContext& context,
     dynamic_cast<duckdb::TableFunctionFileReader const*>(bind->initial_reader.get());
   if (!reader || !reader->bind_data) { return false; }
   auto const& parquet_options = duckdb::ParquetScanFunction::GetFileOptions(*reader->bind_data);
-  auto const all_files        = bind->file_list->GetAllFiles();
-  auto scan = cached_statistics(context, all_files, parquet_options, limits.local);
+  auto const scan_key         = merge_cache_key(get);
+  auto outcome_key            = op::scan::parquet_options_identity(parquet_options);
+  outcome_key += '\0';
+  outcome_key += scan_key;
+  if (auto const found = outcomes.find(outcome_key);
+      found != outcomes.end() && same_parameters(found->second.parameters, get.parameters) &&
+      found->second.names == bind->names && found->second.types == bind->types) {
+    return apply(*bind, found->second);
+  }
+  scan_outcome outcome{get.parameters, bind->names, bind->types};
+  auto const all_files = bind->file_list->GetAllFiles();
+  auto scan            = cached_statistics(context, all_files, parquet_options, limits.local);
   // All or nothing: the statistics of some files say nothing true about the scan, and the
   // optimizer takes what it is given as fact.
   if (!within(limits.remote, scan.remote_reads) || !within(limits.local, scan.local_reads)) {
@@ -737,51 +791,52 @@ bool add_statistics(duckdb::ClientContext& context,
       scan.inspected,
       limits.remote,
       limits.local);
+    outcomes.insert_or_assign(std::move(outcome_key), std::move(outcome));
     return false;
   }
   read_unresolved(context, all_files, parquet_options, scan);
-  std::size_t total_rows = 0;
+  outcome.admitted = true;
   for (auto const& file : scan.files) {
-    total_rows += file->num_rows;
+    outcome.rows += file->num_rows;
   }
   // Only GPU admission reads the string sizes, and matching them to the scan's columns is a
   // search of every file's list per column.
-  remember_row_count(
-    bind->file_list,
-    total_rows,
-    admission_sizes ? string_sizes_of(*bind, scan.files) : std::vector<string_size>{});
+  if (admission_sizes) { outcome.string_sizes = string_sizes_of(*bind, scan.files); }
+  std::optional<merged_facts> merged;
   if (single_file) {
-    // DuckDB has this file's statistics itself; only its value spans are kept.
-    value_span_list spans(bind->names.size());
-    for (duckdb::idx_t i = 0; i < spans.size(); ++i) {
+    // DuckDB has the statistics on the original reader. A copied bind loses that reader.
+    column_bounds bounds(bind->names.size());
+    for (duckdb::idx_t i = 0; i < bounds.size(); ++i) {
       if (auto const column = merged_column(*bind, scan.files, i)) {
-        spans[i] = value_span(*column);
+        bounds[i] = bounds_of(*column);
       }
     }
-    remember_value_spans(bind->file_list.get(),
-                         std::make_shared<value_span_list const>(std::move(spans)));
-    return false;
-  }
-  auto const scan_key = merge_cache_key(get);
-  if (auto hit = cached_merge(scan_key, scan, *bind)) {
-    remember_value_spans(bind->file_list.get(), std::move(hit->value_spans));
-    options.column_statistics = std::move(hit->statistics);
+    outcome.value_bounds = std::make_shared<column_bounds const>(std::move(bounds));
+  } else if (auto hit = cached_merge(scan_key, scan, *bind)) {
+    outcome.value_bounds = std::move(hit->value_bounds);
+    outcome.statistics   = std::move(hit->statistics);
   } else {
-    auto merged = merged_statistics(*bind, scan.files);
+    merged = merged_statistics(*bind, scan.files);
     // Files that say nothing the option can carry give no range either.
-    if (merged.statistics.IsNull()) { return false; }
-    remember_value_spans(bind->file_list.get(), merged.value_spans);
-    options.column_statistics = merged.statistics;
-    options.VerifyColumnStatistics(bind->names, bind->types);
-    remember_merge(scan_key, scan, *bind, merged);
+    if (!merged->statistics.IsNull()) {
+      outcome.value_bounds = merged->value_bounds;
+      outcome.statistics   = merged->statistics;
+    }
   }
-  return true;
+  bool const added = apply(*bind, outcome);
+  if (added && merged) {
+    options.VerifyColumnStatistics(bind->names, bind->types);
+    remember_merge(scan_key, scan, *bind, *merged);
+  }
+  outcomes.insert_or_assign(std::move(outcome_key), std::move(outcome));
+  return added;
 }
 
 void visit(duckdb::ClientContext& context,
            duckdb::LogicalOperator& op,
            footer_read_limits const& limits,
            bool admission_sizes,
+           planning_outcomes& outcomes,
            std::size_t& added)
 {
   if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
@@ -789,7 +844,7 @@ void visit(duckdb::ClientContext& context,
     auto* bind          = dynamic_cast<duckdb::MultiFileBindData*>(get.bind_data.get());
     bool const supplied = bind && !bind->file_options.column_statistics.IsNull();
     try {
-      if (add_statistics(context, get, limits, admission_sizes)) { ++added; }
+      if (add_statistics(context, get, limits, admission_sizes, outcomes)) { ++added; }
     } catch (std::exception const& e) {
       // Withdraw what this call installed; statistics the caller supplied stay.
       if (bind && !supplied) { bind->file_options.column_statistics = duckdb::Value(); }
@@ -798,7 +853,7 @@ void visit(duckdb::ClientContext& context,
     }
   }
   for (auto& child : op.children) {
-    visit(context, *child, limits, admission_sizes, added);
+    visit(context, *child, limits, admission_sizes, outcomes, added);
   }
 }
 
@@ -809,10 +864,12 @@ std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
                                           bool gpu_candidate)
 {
   std::size_t added = 0;
+  planning_outcomes outcomes;
   visit(context,
         plan,
         footer_read_limits_of(context),
         gpu_candidate && planner::admission_estimate_needed(context),
+        outcomes,
         added);
   return added;
 }
@@ -878,25 +935,36 @@ void copy_parquet_scan_row_count(duckdb::LogicalGet const& from, duckdb::Logical
     auto const rows   = found->second.rows;
     auto const serial = found->second.serial;
     auto sizes        = found->second.string_sizes;
-    auto value_spans  = found->second.value_spans;
-    keep_row_count_locked(*target, rows, serial, std::move(sizes), std::move(value_spans));
+    auto value_bounds = found->second.value_bounds;
+    keep_row_count_locked(*target, rows, serial, std::move(sizes), std::move(value_bounds));
   } catch (std::bad_alloc const&) {
     // The copy plans without the count.
   }
 }
 
-std::optional<std::uint64_t> parquet_scan_value_span(duckdb::LogicalGet const& get,
-                                                     std::size_t column)
+std::optional<integer_bounds> parquet_scan_bounds(duckdb::LogicalGet const& get, std::size_t column)
 {
   auto const* list = file_list_of(get);
   if (!list) { return std::nullopt; }
   std::lock_guard guard(cache_mutex);
   auto const found = row_counts.find(list->get());
   if (found == row_counts.end() || !answers(found->second, list->get()) ||
-      !found->second.value_spans || column >= found->second.value_spans->size()) {
+      !found->second.value_bounds || column >= found->second.value_bounds->size()) {
     return std::nullopt;
   }
-  return (*found->second.value_spans)[column];
+  return (*found->second.value_bounds)[column];
+}
+
+std::optional<std::uint64_t> parquet_scan_value_span(duckdb::LogicalGet const& get,
+                                                     std::size_t column)
+{
+  auto const bounds = parquet_scan_bounds(get, column);
+  if (!bounds) { return std::nullopt; }
+  auto const span = bounds->high - bounds->low + 1;
+  if (span > static_cast<__int128>(std::numeric_limits<std::uint64_t>::max())) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint64_t>(span);
 }
 
 std::size_t read_parquet_footer_statistics(duckdb::ClientContext& context,

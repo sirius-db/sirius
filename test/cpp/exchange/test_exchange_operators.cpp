@@ -38,6 +38,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "utils/test_physical_operator.hpp"
 
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
@@ -614,6 +615,51 @@ TEST_CASE("an unordered gather delivers every row to its target", "[exchange][op
   std::sort(got.begin(), got.end());
   CHECK(got == all_keys(2, 3));
   CHECK(drain(*sources[0]).empty());
+}
+
+TEST_CASE("an exchange sink takes a partial aggregate's batches while its producer still runs",
+          "[exchange][operators]")
+{
+  using sirius::op::MemoryBarrierType;
+  using sirius::op::SiriusPhysicalOperatorType;
+  using sirius::op::TaskCreationHint;
+  struct producer_pipeline : sirius::pipeline::sirius_pipeline {
+    using sirius_pipeline::sirius_pipeline;
+    bool is_pipeline_finished() const override { return false; }
+  };
+  workers c(1);
+  sirius::op::test_physical_operator partial{
+    SiriusPhysicalOperatorType::HASH_GROUP_BY, key_value_types(), 0};
+  sirius::op::test_physical_operator projection{
+    SiriusPhysicalOperatorType::PROJECTION, key_value_types(), 0};
+  stub_operator scan{SiriusPhysicalOperatorType::TABLE_SCAN, key_value_types(), 0};
+  auto producer =
+    std::make_shared<producer_pipeline>(sirius::pipeline::pipeline_build_context{nullptr, true});
+  sirius::pipeline::sirius_pipeline_build_state{}.add_pipeline_operator(*producer, scan);
+  // The hint of a sink behind @p child with one batch waiting and its producer not finished.
+  auto const hint_behind = [&](sirius::op::sirius_physical_operator const& child) {
+    sirius_physical_exchange_sink sink(
+      key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
+    cucascade::shared_data_repository repo;
+    repo.add_data_batch(key_value_batch(0, 0));
+    auto port          = std::make_unique<sirius::op::sirius_physical_operator::port>();
+    port->type         = sink.input_barrier_for(child);
+    port->repo         = &repo;
+    port->src_pipeline = producer;
+    sink.add_port("default", std::move(port));
+    auto const hint = sink.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    return hint->hint;
+  };
+  CHECK(hint_behind(partial) == TaskCreationHint::READY);
+  CHECK(hint_behind(projection) == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+
+  // PIPELINE, not PARTIAL: the spill order ranks a PARTIAL input with its unfinished producer
+  // until its consumer has created a task, and these batches are ready to send.
+  sirius_physical_exchange_sink sink(
+    key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
+  CHECK(sink.input_barrier_for(partial) == MemoryBarrierType::PIPELINE);
+  CHECK(sink.input_barrier_for(projection) == MemoryBarrierType::FULL);
 }
 
 TEST_CASE("an exchange source hints READY with data, waits while open, ends when done",

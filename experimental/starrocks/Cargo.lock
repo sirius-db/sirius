@@ -1862,6 +1862,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "703d5c7ef118737c72f1af64ad2f6f8c5e1921f818cdcb97b8fe6fc69bf66214"
 
 [[package]]
+name = "sirius"
+version = "0.1.0"
+dependencies = [
+ "sirius-plan-builder",
+ "sirius-sys",
+]
+
+[[package]]
 name = "sirius-ffi"
 version = "0.1.0"
 dependencies = [
@@ -1869,6 +1877,13 @@ dependencies = [
  "arrow-schema",
  "cxx",
  "cxx-build",
+ "sirius-sys",
+]
+
+[[package]]
+name = "sirius-plan-builder"
+version = "0.1.0"
+dependencies = [
  "sirius-sys",
 ]
 
@@ -1943,6 +1958,7 @@ name = "starrocks-plan-translator"
 version = "0.1.0"
 dependencies = [
  "prost",
+ "sirius",
  "starrocks-thrift",
  "substrait",
  "thiserror",
