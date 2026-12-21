@@ -3,6 +3,7 @@
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
+#include "op/scan/parquet_metadata.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "scan_manager/preparation_fixture.hpp"
 
@@ -36,6 +37,7 @@
 
 #include <catch.hpp>
 #include <core_functions_extension.hpp>
+#include <cucascade/io/cache/metadata_store.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <duckdb.hpp>
@@ -261,6 +263,78 @@ TEST_CASE("Paimon append bounds projected workspace across files and row groups"
   auto exact               = f.open();
   REQUIRE(exact->charge.files == 2);
   REQUIRE(exact->buffer_limit + projected == exact->charge.decode_bytes());
+}
+
+TEST_CASE(
+  "Paimon uring checks projected chunk bounds even when it drops "
+  "prefetch hints",
+  "[scan][paimon_append][paimon_chunk_bounds]")
+{
+  using sirius::op::scan::parquet_metadata;
+  fixture f;
+  f.write(5000);
+  f.split->projection_count = 1;
+  auto ctx                  = sirius::test::make_test_local_ioctx();
+  auto const bytes          = f.split->files.front().file_size;
+  auto seed                 = f.open(0, ctx);
+  auto const& source        = seed->sources.at(0).datasource;
+  REQUIRE(ctx->type() == cucascade::io::io_context_type::uring);
+  auto proof = std::dynamic_pointer_cast<parquet_metadata>(source->metadata());
+  REQUIRE(proof);
+  auto meta = std::make_shared<cudf::io::parquet::FileMetaData>(*proof->file_metadata());
+  REQUIRE(meta->row_groups.size() >= 2);
+  auto& first = meta->row_groups.front().columns.at(2).meta_data;
+  auto& last  = meta->row_groups.back().columns.at(2).meta_data;
+  REQUIRE(last.path_in_schema.at(0) == "v");
+  auto publish = [&] {
+    REQUIRE(ctx->metadata_store().invalidate(source->get_io_object().object_path()));
+    REQUIRE(
+      source->store_metadata(std::make_shared<parquet_metadata>(meta,
+                                                                proof->footer_byte_len(),
+                                                                proof->encryption_evidence,
+                                                                proof->original_schema,
+                                                                proof->arrow_schema,
+                                                                proof->original_logical_annotations,
+                                                                proof->built_for_identity,
+                                                                proof->original_required_fields)));
+    seed.reset();
+    REQUIRE(f.lease.expired());
+  };
+  SECTION("dictionary starts the range and unused columns are not charged")
+  {
+    last.data_page_offset                                                 = bytes - 1;
+    last.dictionary_page_offset                                           = bytes - 16;
+    last.total_compressed_size                                            = 16;
+    meta->row_groups.back().columns.at(1).meta_data.total_compressed_size = bytes;
+    publish();
+    auto input = f.open(0, ctx);
+    REQUIRE(input->sources.at(0).metadata.get() == meta.get());
+    REQUIRE(input->fadvise_hints().size() == 1);
+    REQUIRE(input->fadvise_hints().front().ranges.empty());
+  }
+  SECTION("missing projection links must not bypass the reader")
+  {
+    meta->schema.front().children_idx.clear();
+    publish();
+    REQUIRE_THROWS_WITH(f.open(0, ctx), Catch::Matchers::ContainsSubstring("No columns selected"));
+  }
+  SECTION("last chunk extends past EOF without a dictionary")
+  {
+    last.dictionary_page_offset = 0;
+    last.data_page_offset       = bytes - 1;
+    last.total_compressed_size  = 2;
+    publish();
+    REQUIRE_THROWS_WITH(f.open(0, ctx), "Paimon byte range outside file");
+  }
+  SECTION("individually valid ranges exceed the file budget together")
+  {
+    first.dictionary_page_offset = last.dictionary_page_offset = 0;
+    first.data_page_offset = last.data_page_offset = 4;
+    first.total_compressed_size = last.total_compressed_size = bytes / 2 + 1;
+    publish();
+    REQUIRE_THROWS_WITH(f.open(0, ctx), "Paimon byte range outside file");
+  }
+  REQUIRE(f.lease.expired());
 }
 
 TEST_CASE("Paimon append measures decode allocations and enforces the output grant",
