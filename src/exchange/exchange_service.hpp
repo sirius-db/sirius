@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "exchange/stream_registry.hpp"
+#include "exchange/static_stream_registry.hpp"
 #include "exchange/transport.hpp"
 
 #include <chrono>
@@ -99,9 +99,8 @@ class exchange_service {
   /// past that point; their later send() and close() throw.
   void shutdown();
 
-  /// Distributed Sirius legacy retirement for @p query (delegates to stream_registry::retire_range
-  /// and transport::forget): drops held/detached/failure state and unattached late arrivals, while
-  /// leaving already-attached receivers routed (unlike stream_registry::forget()'s terminal drop).
+  /// Retires @p query: drops held/detached/failure state and unattached late arrivals while
+  /// leaving already-attached receivers routed.
   /// Callers must finish sending and call close() and wait_sent() for @p query's streams before
   /// calling forget(), because transport::forget() clears sender numbering needed to emit EOS.
   /// Queries are numbered when planned, so one run later (a prepared statement) can retire after
@@ -133,7 +132,7 @@ class exchange_service {
     std::uint64_t received_batches{0};
   };
   std::map<distributed_query_id, traffic> _traffic;
-  stream_registry _registry;
+  static_stream_registry _registry;
   // Last: its engine thread calls back into the members above until it is stopped. Null once
   // shut down. Shared, so that a sender still inside it when shutdown() runs keeps it alive.
   std::shared_ptr<transport> _transport;
