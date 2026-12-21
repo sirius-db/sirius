@@ -12,5 +12,8 @@ struct paimon_read_metadata {
   int64_t schema_id;
   std::optional<int64_t> snapshot_id;
   std::map<std::string, std::string> options;
+  // Conjunctive BIGINT partition equalities keyed by logical field ID.
+  // The caller retains the complete residual predicate.
+  std::map<int32_t, int64_t> partition_equals{};
 };
 }  // namespace sirius::op::scan

@@ -29,6 +29,11 @@ struct file {
   std::string path;
   int64_t file_size, row_count, schema_id;
 };
+struct partition_value {
+  int32_t field_id;
+  std::optional<int64_t> value;
+  bool operator==(partition_value const&) const = default;
+};
 struct append_split {
   enum class eligibility { unknown, independent_append, merge, raw_dv };
   int64_t snapshot_id, schema_id;
@@ -40,6 +45,9 @@ struct append_split {
   // Name binding requires the planner to prove the same schema, with no rename.
   mapping binding{mapping::field_ids};
   std::optional<std::size_t> projection_count{};
+  // In schema partition-key order. The matching suffix of fields describes
+  // optional physical columns, never part of the decode projection.
+  std::vector<partition_value> partition{};
 
   std::span<field const> projection() const
   {

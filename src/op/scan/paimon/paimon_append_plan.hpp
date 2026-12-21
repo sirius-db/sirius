@@ -73,6 +73,7 @@ struct paimon_plan_split {
   int32_t bucket;
   std::vector<paimon_plan_file> files;
   paimon_split_decision admission;
+  std::size_t sdk_split_index{};
 };
 struct paimon_plan_owner;
 struct paimon_append_plan {
@@ -85,6 +86,8 @@ struct paimon_append_plan {
   // Aliases keep the bound SDK plan, descriptors and planning grant alive.
   std::vector<std::shared_ptr<paimon_parquet::append_split const>> raw_splits;
   decision admission;
+  // Only a successfully planned, bound snapshot can prove an empty filter result.
+  bool partition_pruned_empty{};
   // Shared by all descriptors using this plan's SDK pool.
   std::mutex& dv_mutex() const;
   // Borrowed for the lifetime of this plan. Missing or out of range returns null.
