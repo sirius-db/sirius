@@ -128,8 +128,11 @@ its mutable counters.
 
 Create one `paimon_query_budget` per attempt with the total host and device
 limits and a slot for each participating scan. The host total includes all
-planning pools. Each scan keeps room for one maximum-sized group on both
-tiers. The constructor rejects a query that cannot make that much progress.
+planning pools. Charge each layout's construction peak
+while it is being built, then retain its resident bytes. Once all plans
+are registered, reserve enough host space for each scan's largest indivisible
+unit and check the device floors against any strict query limit. No group
+can start before these checks pass.
 Only the remaining capacity is shared.
 
 Use each slot's `host_request` once in the statement's retained envelope.

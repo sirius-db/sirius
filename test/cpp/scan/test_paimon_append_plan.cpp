@@ -1645,6 +1645,66 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   }
 }
 
+TEST_CASE("Paimon layout construction and execution floors fit in either binding order",
+          "[paimon_append_plan]")
+{
+  namespace sm      = sirius::scan_manager;
+  using budget      = paimon_query_budget;
+  bool layout_first = GENERATE(false, true);
+  bool short_grant  = GENERATE(false, true);
+  CAPTURE(layout_first, short_grant);
+  // After pools, execution needs 6 resident bytes plus floors of 6 and 4.
+  // Construction needs 11 bytes while neither scan can execute.
+  constexpr uint64_t pool = 32;
+  auto const host         = 2 * pool + 16 - short_grant;
+  budget query(host, {8, 8, 8, 8, 8}, {{pool, 6, 4}, {pool, 4, 4}});
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  std::array<std::shared_ptr<void>, 2> pools;
+  std::shared_ptr<void const> layout;
+  auto request = [&](size_t i) -> sm::preparation_request {
+    return {{{}, {query.host_request(i)}, true},
+            [&](auto& ledger) { query.prepare(ledger); },
+            [&, i](auto) {
+              pools[i] = query.reserve_pool(i, pool);
+              if (i == 1) layout = query.reserve_resident(i, 11);
+              REQUIRE_THROWS_AS(query.available(i), std::logic_error);
+              if (i == 1)
+                query.register_plan(i, {4, 4, 4, 1, 6});
+              else
+                query.register_plan(i, {6, 4, 6, 1});
+            },
+            [&, i]() noexcept {
+              query.cancel();
+              pools[i].reset();
+            }};
+  };
+  std::array requests{request(0), request(1)};
+  if (layout_first) std::swap(requests[0], requests[1]);
+  auto bind = [&] {
+    return sm::prepare_statement_resources(
+      provider, requests, sm::memory_space_id(cucascade::memory::Tier::HOST, 0));
+  };
+  if (short_grant) {
+    refuses(paimon_refusal::limit, bind, "Cannot protect Paimon scan progress");
+    REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+  } else {
+    REQUIRE(bind().deferred);
+    auto gate = std::make_shared<sm::preparation_gate>();
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto left  = query.reserve_group(0, 6, 4);
+    auto right = query.reserve_group(1, 4, 4);
+    REQUIRE(left);
+    REQUIRE(right);
+    query.cancel();
+    pools = {};
+  }
+  REQUIRE(layout);
+  CHECK(provider.outstanding() == 1);
+  layout.reset();
+  CHECK(provider.outstanding() == 0);
+}
+
 enum class stop_at {
   none,
   start,

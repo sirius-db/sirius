@@ -170,16 +170,10 @@ class paimon_query_budget {
       if (bounds.max_h > scan.limit.host_bytes || bounds.max_g > scan.limit.device_bytes ||
           bounds.max_g > state_->device.hard)
         throw paimon_planning_error(paimon_refusal::limit, "Paimon unit exceeds scan limit");
-      if (bounds.max_h > state_->free_host)
-        throw paimon_planning_error(paimon_refusal::limit,
-                                    "Cannot protect Paimon scan progress: required_host_bytes=" +
-                                      std::to_string(bounds.max_h) +
-                                      " available_host_bytes=" + std::to_string(state_->free_host));
     }
     scan.bounds     = bounds;
     scan.registered = true;
-    state_->free_host -= bounds.max_h;
-    state_->max_g = std::max(state_->max_g, bounds.max_g);
+    state_->max_g   = std::max(state_->max_g, bounds.max_g);
     if (++state_->registered == state_->slots.size()) {
       auto const& d = state_->device;
       auto soft     = std::min({d.limit_share, d.stop, remaining(d.trigger, state_->max_g)});
@@ -188,6 +182,14 @@ class paimon_query_budget {
       auto group_cap = std::max(state_->max_g, remaining(d.trigger, soft));
       auto strict    = d.strict;
       for (auto const& s : state_->slots) {
+        // No groups can start during binding. Charge execution floors only
+        // after every layout has released its construction scratch.
+        if (s.bounds.max_h > state_->free_host)
+          throw paimon_planning_error(paimon_refusal::limit,
+                                      "Cannot protect Paimon scan progress: required_host_bytes=" +
+                                        std::to_string(s.bounds.max_h) + " available_host_bytes=" +
+                                        std::to_string(state_->free_host));
+        state_->free_host -= s.bounds.max_h;
         soft = remaining(soft, s.bounds.max_g);
         if (d.strict != UINT64_MAX) {
           if (s.bounds.max_g > strict)
