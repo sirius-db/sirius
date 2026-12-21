@@ -107,23 +107,57 @@ TEST_CASE("a fragment can gather multiple inputs and send its output", "[exchang
   CHECK_THROWS_WITH(validate_fragment_edges(middle), ContainsSubstring("duplicate input"));
 }
 
-TEST_CASE("sender counts, legal slots and resolved members are distinct",
+TEST_CASE("a fragment sending to its own inbox checks both declarations locally",
           "[exchange][fragment_edges]")
 {
-  auto root         = receiver();
-  auto& input       = root.inputs.front();
-  auto members      = mapping();
-  auto const sender = producer(i2, 0);
+  auto both                         = receiver();
+  both.inputs.front().logical_slots = std::vector<worker_t>{0, 1};
+  both.output                       = producer(i1, 1).output;
+  auto& out                         = std::get<exchange_output>(both.output);
+  SECTION("compatible local sender still needs a trusted mapping")
+  {
+    CHECK_NOTHROW(validate_fragment_edges(both));
+    CHECK_FALSE(match_fragment_edge(both, both));
+    resolved_members const members{inbox, {{0, i2}, {1, i1}}};
+    CHECK(match_fragment_edge(both, both, &members) == stream_key{attempt, 3, i1, i1});
+  }
+  SECTION("schema conflicts even when only the count is known")
+  {
+    both.inputs.front().logical_slots.reset();
+    out.schema.front().type = logical_type::make(type_id::BIGINT);
+    CHECK_THROWS_WITH(validate_fragment_edges(both), ContainsSubstring("column"));
+    CHECK_THROWS_WITH(match_fragment_edge(producer(i2, 0), both), ContainsSubstring("column"));
+  }
+  SECTION("slot outside the declared layout")
+  {
+    out.slot = 9;
+    CHECK_THROWS_WITH(validate_fragment_edges(both), ContainsSubstring("slot 9"));
+  }
+}
+
+TEST_CASE("invalid sender counts and layouts fail before resolution", "[exchange][fragment_edges]")
+{
+  auto root   = receiver();
+  auto& input = root.inputs.front();
   SECTION("zero senders cannot supply a Gather") { input.expected_count = 0; }
   SECTION("empty layout is not an unknown layout") { input.logical_slots.emplace(); }
   SECTION("layout size") { input.logical_slots = std::vector<worker_t>{0}; }
   SECTION("duplicate slot in the layout") { input.logical_slots = std::vector<worker_t>{0, 0}; }
+  CHECK_THROWS_AS(validate_fragment_edges(root), invalid_input_exception);
+  CHECK_THROWS_AS(match_fragment_edge(producer(i2, 0), root), invalid_input_exception);
+}
+
+TEST_CASE("resolved members must cover the declared layout exactly", "[exchange][fragment_edges]")
+{
+  auto root         = receiver();
+  auto members      = mapping();
+  auto const sender = producer(i2, 0);
   SECTION("incomplete mapping") { members.senders.pop_back(); }
   SECTION("two members claim slot zero") { members.senders[1].slot = 0; }
   SECTION("one member fills two slots") { members.senders[1].worker = i2; }
   SECTION("even an unrelated slot must fit the layout")
   {
-    input.logical_slots = std::vector<worker_t>{0, 9};
+    root.inputs.front().logical_slots = std::vector<worker_t>{0, 9};
   }
   SECTION("a member may not claim another slot")
   {
@@ -133,12 +167,19 @@ TEST_CASE("sender counts, legal slots and resolved members are distinct",
   CHECK_THROWS_AS(match_fragment_edge(sender, root, &members), invalid_input_exception);
 }
 
-TEST_CASE("known conflicts are rejected even while membership is unresolved",
+TEST_CASE("both halves of the attempt must match before resolution", "[exchange][fragment_edges]")
+{
+  auto root = receiver();
+  SECTION("different high half") { root.execution.hi ^= 1; }
+  SECTION("different low half") { root.execution.lo ^= 1; }
+  CHECK_THROWS_WITH(match_fragment_edge(producer(i2, 0), root), ContainsSubstring("attempt"));
+}
+
+TEST_CASE("edge and target conflicts are rejected even while membership is unresolved",
           "[exchange][fragment_edges]")
 {
   auto root         = receiver();
   auto const sender = producer(i2, 0);
-  SECTION("attempt") { root.execution.lo ^= 1; }
   SECTION("edge") { root.inputs.front().edge = 4; }
   SECTION("target") { root.worker = 17; }
   CHECK_THROWS_AS(match_fragment_edge(sender, root), invalid_input_exception);
