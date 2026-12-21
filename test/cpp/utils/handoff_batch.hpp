@@ -229,11 +229,14 @@ void with_pending_writer(handoff_space& gpu,
   void* const target = columns.back()->mutable_view().head<void>();
   if (layout == writer_layout::nested) {
     auto const mr = gpu.space.get_default_allocator();
-    auto mask     = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, gpu.stream, mr);
-    auto parent =
-      cudf::make_structs_column(rows, std::move(columns), 0, std::move(mask), gpu.stream, mr);
-    columns.clear();
-    columns.push_back(std::move(parent));
+    // The outer struct must have a non-leaf child to exercise allocating child-view copies.
+    for (int depth = 0; depth < 2; ++depth) {
+      auto mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, gpu.stream, mr);
+      auto parent =
+        cudf::make_structs_column(rows, std::move(columns), 0, std::move(mask), gpu.stream, mr);
+      columns.clear();
+      columns.push_back(std::move(parent));
+    }
   }
   gpu.stream.synchronize();
   cuda_delay_gate gate{writer};
