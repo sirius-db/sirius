@@ -217,8 +217,8 @@ struct leaf_guard {
     if (data->route != decision::raw && data->route != decision::raw_dv &&
         data->route != decision::merge)
       throw NotImplementedException("Paimon missing split eligibility");
-    // B classifies the keyed physical layout. Only the plan at the same
-    // snapshot can prove RAW visibility, including First Row without a DV.
+    // classify_paimon_read selects a physical layout. Only the plan at the
+    // same snapshot can prove RAW visibility, including First Row without a DV.
 #ifndef SIRIUS_PAIMON_DV
     if (data->route == decision::raw_dv) {
       input->refusal = "native DV disabled";

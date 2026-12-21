@@ -26,7 +26,9 @@ files. For keyed tables the supported layout has a BIGINT key and value
 plus any supported BIGINT partition fields. Deduplicate can use deletion
 vectors or merge-on-read. First Row requires a snapshot for which the SDK
 proves independent RAW reads without deletion vectors. It uses the keyed
-decoder. A missing proof never authorizes an append read or a merge.
+decoder and conservatively shares its index descriptor allowance even
+when no index is opened. A missing proof never authorizes an append read
+or a merge.
 
 Sirius can pass a non-null BIGINT equality from a filter directly above
 the scan to partition planning. It maps the optimized column position
