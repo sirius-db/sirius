@@ -114,10 +114,20 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
 
 /** Check that the engine can run a plan and bind its resources.
  *
- * The plan root must be an explicit output terminal. Its input can be a local
- * Parquet scan with optional filters. Preparation resolves relative scan paths against the working
- * directory and binds filter predicates to engine expressions. A filter predicate that expands to
- * more than 100,000 expression nodes after duplicating shared operands is unsupported.
+ * The plan root must be an explicit output terminal. Its input can contain local Parquet scans,
+ * filters, projects, SINGLE aggregates, sorts and top-N nodes. Preparation resolves relative scan
+ * paths against the working directory and binds expressions and operator parameters. Boolean,
+ * Int32, Int64, Float32, Float64, String and Date32 columns are supported. A filter predicate or
+ * the combined expressions of one project may expand to at most 100,000 engine expression nodes
+ * after duplicating shared operands. Larger expressions are unsupported. Top-N limits above
+ * INT32_MAX are unsupported by the engine's row-index representation.
+ *
+ * SINGLE aggregation computes final results using the engine's local and merge operators.
+ * Float32 SUM and AVG accumulate as Float64. Integer SUM accumulates in the engine's wide
+ * integer representation and fails at execution if its final value does not fit Int64. Sort
+ * and top-N include the merge stages needed to order results across input batches.
+ * String results use Arrow UTF-8 with 32-bit offsets; a result batch with more than INT32_MAX
+ * bytes of string data fails at execution. Date32 output contains signed days since 1970-01-01.
  * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
  * the footer of every bound Parquet file and compares it with the plan's schema. A required field
