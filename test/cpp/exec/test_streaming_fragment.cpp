@@ -573,10 +573,10 @@ std::vector<active_query> hold_every_permit(duckdb::SiriusContext& runtime)
   return holders;
 }
 
-void wait_until_queued(duckdb::SiriusContext& runtime)
+void wait_until_queued(duckdb::SiriusContext& runtime, std::size_t count = 1)
 {
   auto const deadline = steady_clock::now() + 30s;
-  while (runtime.admission_counts().queued_queries == 0 && steady_clock::now() < deadline) {
+  while (runtime.admission_counts().queued_queries < count && steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
   }
 }
@@ -867,6 +867,16 @@ fragment_spec values_leaf()
   return spec;
 }
 
+fragment_spec stream_passthrough()
+{
+  fragment_spec spec;
+  spec.plan_source = sirius::test::sql_plan_source("SELECT a FROM sirius_stream_source(0)");
+  spec.inputs[0] =
+    stream_input_spec{{"a"}, {sirius::logical_type::make(sirius::type_id::INTEGER)}, {0}};
+  spec.outputs = {1};
+  return spec;
+}
+
 std::exception_ptr failure_of(auto call)
 {
   try {
@@ -906,14 +916,9 @@ TEST_CASE_METHOD(fragment_fixture,
                  "[integration][streaming_fragment][fragment_async]")
 {
   auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  fragment_spec spec;
-  spec.plan_source = sirius::test::sql_plan_source("SELECT a FROM sirius_stream_source(0)");
-  spec.inputs[0] =
-    stream_input_spec{{"a"}, {sirius::logical_type::make(sirius::type_id::INTEGER)}, {0}};
-  spec.outputs = {1};
   std::atomic<int> notifications{0};
   auto notify = [&](std::exception_ptr) { ++notifications; };
-  streaming_fragment fragment(*con->context, std::move(spec));
+  streaming_fragment fragment(*con->context, stream_passthrough());
   REQUIRE_THROWS_WITH(fragment.start(notify), ContainsSubstring("start() requires build()"));
   con->BeginTransaction();
   fragment.build();
@@ -1042,6 +1047,97 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 TEST_CASE_METHOD(fragment_fixture,
+                 "Fragment destruction and connection interrupts only stop their own execution",
+                 "[integration][streaming_fragment][fragment_async][fragment_stop_isolation]")
+{
+  enum class action { drop_independent, drop_shared, cancel_shared, interrupt_first };
+  auto const mode = GENERATE(
+    action::drop_independent, action::drop_shared, action::cancel_shared, action::interrupt_first);
+  bool const drop        = mode == action::drop_independent || mode == action::drop_shared;
+  bool const cancel_both = mode == action::cancel_shared;
+  CAPTURE(mode);
+  fragment_fixture other;
+  auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime.get() ==
+          other.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state").get());
+  REQUIRE(con->context.get() != other.con->context.get());
+  cancel_token host;
+  auto peer_token = mode == action::drop_independent ? cancel_token{} : host;
+  std::exception_ptr first_notice, second_notice, first_error, second_error;
+  int first_calls = 0, second_calls = 0;
+  auto first = std::make_unique<streaming_fragment>(*con->context, values_leaf());
+  streaming_fragment second(*other.con->context, values_leaf());
+  streaming_fragment next(*con->context, values_leaf());
+  con->context->RunFunctionInTransaction([&] {
+    first->build();
+    next.build();
+  });
+  other.con->context->RunFunctionInTransaction([&] { second.build(); });
+
+  auto& registry    = runtime->get_query_lifecycle_registry();
+  auto const before = registry.completed_count();
+  auto holders      = hold_every_permit(*runtime);
+  auto const held   = holders.size();
+  first->start(
+    [&](std::exception_ptr error) {
+      ++first_calls;
+      first_notice = error;
+    },
+    host);
+  second.start(
+    [&](std::exception_ptr error) {
+      ++second_calls;
+      second_notice = error;
+    },
+    peer_token);
+  wait_until_queued(*runtime, 2);
+  auto const queued = runtime->admission_counts().queued_queries;
+  if (queued != 2) { finish_all(holders); }
+  REQUIRE(queued == 2);
+
+  if (cancel_both) { host.cancel(); }
+  if (mode == action::interrupt_first) { con->Interrupt(); }
+  auto stopped         = std::async(std::launch::async, [&] {
+    if (drop) {
+      first.reset();
+    } else {
+      first_error = failure_of([&] { first->wait(); });
+    }
+    if (cancel_both) {
+      second_error = failure_of([&] { second.wait(); });
+    }
+  });
+  auto const ready     = stopped.wait_for(5s);
+  auto const remaining = runtime->admission_counts().queued_queries;
+  finish_all(holders);
+  stopped.get();
+  if (!cancel_both) {
+    second_error = failure_of([&] { second.wait(); });
+  }
+
+  CHECK(ready == std::future_status::ready);
+  CHECK(remaining == (cancel_both ? 0 : 1));
+  CHECK(host.cancelled() == cancel_both);
+  CHECK(peer_token.cancelled() == cancel_both);
+  CHECK(first_calls == 1);
+  CHECK(second_calls == 1);
+  REQUIRE(first_notice);
+  CHECK_THROWS_AS(std::rethrow_exception(first_notice), duckdb::InterruptException);
+  if (!drop) { CHECK(first_error == first_notice); }
+  CHECK(second_error == second_notice);
+  CHECK(registry.completed_count() == before + held + (cancel_both ? 0 : 1));
+  check_idle(*runtime, *other.con->context);
+  if (cancel_both) {
+    REQUIRE(second_error);
+    CHECK_THROWS_AS(std::rethrow_exception(second_error), duckdb::InterruptException);
+  } else {
+    REQUIRE_FALSE(second_error);
+    CHECK(drain_values(second, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+  }
+  check_reuse(*runtime, *con->context, next);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
                  "Fragment cancellation and failures at the worker transaction boundary",
                  "[integration][streaming_fragment][fragment_async]")
 {
@@ -1143,6 +1239,82 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 TEST_CASE_METHOD(fragment_fixture,
+                 "Fragment clean EOS waits for a successful transaction outcome",
+                 "[integration][streaming_fragment][fragment_async][fragment_eos]")
+{
+  struct commit_gate final : duckdb::ClientContextState {
+    std::promise<void> entered, release;
+    bool fail = false;
+
+    void TransactionCommit(duckdb::MetaTransaction&, duckdb::ClientContext&) override
+    {
+      entered.set_value();
+      if (release.get_future().wait_for(15s) != std::future_status::ready) {
+        throw std::runtime_error("commit gate timed out");
+      }
+      if (fail) { throw std::runtime_error("original commit failure"); }
+    }
+  };
+
+  bool const empty       = GENERATE(false, true);
+  bool const fail_commit = GENERATE(false, true);
+  CAPTURE(empty, fail_commit);
+  auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  auto gate    = duckdb::make_shared_ptr<commit_gate>();
+  gate->fail   = fail_commit;
+  std::atomic<int> notifications{0};
+  std::exception_ptr notified;
+  streaming_fragment fragment(*con->context, empty ? stream_passthrough() : values_leaf());
+  streaming_fragment next(*con->context, values_leaf());
+  stream_id_t const output = empty ? 1 : 0;
+  CHECK_THROWS_WITH(fragment.drained(output), ContainsSubstring("requires build()"));
+  con->context->RunFunctionInTransaction([&] {
+    fragment.build();
+    next.build();
+  });
+  if (empty) { fragment.close_input(0, 0); }
+  CHECK_FALSE(fragment.drained(output));
+  CHECK_THROWS_WITH(fragment.drained(42), ContainsSubstring("no output stream"));
+  con->context->registered_state->Insert("fragment_commit_gate", gate);
+  fragment.start([&](std::exception_ptr error) {
+    notified = error;
+    ++notifications;
+  });
+  // The sink has closed and the window has retired, but the commit hook can still fail.
+  auto const entered      = gate->entered.get_future().wait_for(5s);
+  auto const early_eos    = fragment.drained(output);
+  auto const early_pull   = failure_of([&] { fragment.pull(output); });
+  auto const early_notice = notifications.load();
+  gate->release.set_value();
+  auto error = failure_of([&] { fragment.wait(); });
+  con->context->registered_state->Remove("fragment_commit_gate");
+
+  REQUIRE(entered == std::future_status::ready);
+  CHECK_FALSE(early_eos);
+  REQUIRE(early_pull);
+  CHECK_THROWS_WITH(std::rethrow_exception(early_pull), ContainsSubstring("requires run()"));
+  CHECK(early_notice == 0);
+  CHECK(notifications == 1);
+  CHECK(error == notified);
+  CHECK_THROWS_WITH(fragment.drained(42), ContainsSubstring("no output stream"));
+  if (fail_commit) {
+    REQUIRE(error);
+    CHECK_THROWS_WITH(std::rethrow_exception(error), ContainsSubstring("original commit failure"));
+    CHECK_FALSE(fragment.drained(output));
+    CHECK(error == failure_of([&] { fragment.pull(output); }));
+  } else {
+    REQUIRE_FALSE(error);
+    CHECK(fragment.drained(output) == empty);
+    if (!empty) {
+      CHECK(drain_values(fragment, output) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+    }
+    CHECK_FALSE(fragment.pull(output));
+    CHECK(fragment.drained(output));
+  }
+  check_reuse(*runtime, *con->context, next);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
                  "Fragment wait covers an in-flight Parquet read and owner retirement",
                  "[integration][streaming_fragment][fragment_async]")
 {
@@ -1151,12 +1323,14 @@ TEST_CASE_METHOD(fragment_fixture,
   enum class action {
     proceed,
     cancel_preparation,
+    drop_decode,
     interrupt_decode,
     interrupt_after_commit,
     fail_then_cancel
   };
   auto mode = GENERATE(action::proceed,
                        action::cancel_preparation,
+                       action::drop_decode,
                        action::interrupt_decode,
                        action::interrupt_after_commit,
                        action::fail_then_cancel);
@@ -1182,10 +1356,10 @@ TEST_CASE_METHOD(fragment_fixture,
   spec.plan_source = sirius::test::sql_plan_source("SELECT l_orderkey FROM read_parquet('" +
                                                    lineitem_parquet_path().string() + "')");
   spec.outputs     = {0};
-  streaming_fragment fragment(*con->context, std::move(spec));
+  auto fragment    = std::make_unique<streaming_fragment>(*con->context, std::move(spec));
   streaming_fragment next(*con->context, values_leaf());
   auto build = [&] {
-    fragment.build();
+    fragment->build();
     next.build();
   };
   if (mode == action::interrupt_after_commit) {
@@ -1208,7 +1382,7 @@ TEST_CASE_METHOD(fragment_fixture,
   };
   cancel_token token;
   auto submitted      = std::async(std::launch::async, [&] {
-    fragment.start(
+    fragment->start(
       [&](std::exception_ptr error) {
         notified_on    = std::this_thread::get_id();
         notified_error = error;
@@ -1225,19 +1399,26 @@ TEST_CASE_METHOD(fragment_fixture,
   if (returned != std::future_status::ready || blocked != std::future_status::ready) {
     release.set_value();
     submitted.get();
-    fragment.wait();
+    fragment->wait();
     FAIL("start must return while the Parquet scan is blocked");
   }
   submitted.get();
-  auto waiter = std::async(std::launch::async, [&] { fragment.wait(); });
-  bool cancel = mode != action::proceed;
+  bool const drop = mode == action::drop_decode;
+  auto waiter     = std::async(std::launch::async, [&] {
+    if (drop) {
+      fragment.reset();
+    } else {
+      fragment->wait();
+    }
+  });
+  bool cancel     = mode != action::proceed;
   if (cancel && completion) {
     if (mode == action::fail_then_cancel) {
       completion->report_error(std::make_exception_ptr(std::runtime_error("original scan error")));
     }
     if (mode == action::interrupt_decode || mode == action::interrupt_after_commit) {
       con->Interrupt();
-    } else {
+    } else if (!drop) {
       token.cancel();
     }
     CHECK(completion->wait_for_error_for_testing(5s));
@@ -1247,9 +1428,15 @@ TEST_CASE_METHOD(fragment_fixture,
   release.set_value();
   if (cancel) {
     auto error = failure_of([&] { waiter.get(); });
+    if (drop) {
+      CHECK_FALSE(error);
+      CHECK_FALSE(token.cancelled());
+      error = notified_error;
+    } else {
+      CHECK(error == notified_error);
+      CHECK(error == failure_of([&] { fragment->pull(0); }));
+    }
     REQUIRE(error);
-    CHECK(error == notified_error);
-    CHECK(error == failure_of([&] { fragment.pull(0); }));
     if (mode == action::fail_then_cancel) {
       CHECK_THROWS_WITH(std::rethrow_exception(error), ContainsSubstring("original scan error"));
     } else {
@@ -1263,7 +1450,7 @@ TEST_CASE_METHOD(fragment_fixture,
   } else {
     waiter.get();
     CHECK_FALSE(notified_error);
-    CHECK(drain_row_count(fragment, 0) > 0);
+    CHECK(drain_row_count(*fragment, 0) > 0);
   }
   REQUIRE(completion);
   CHECK(notifications == 1);
