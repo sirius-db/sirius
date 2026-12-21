@@ -18,7 +18,6 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table/table_scan.hpp"
@@ -27,7 +26,6 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
-#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -48,9 +46,11 @@
 #include "io/path_utils.hpp"
 #include "log/logging.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_generator.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/scan_returned_types.hpp"
@@ -66,7 +66,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -301,7 +300,6 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   }
 
   std::string table_path;
-  std::optional<duckdb::QualifiedName> catalog_name;
   bool const catalog_table = op.parameters.empty() || op.parameters.front().IsNull();
   if (catalog_table) {
     // A catalog table's scan has no path argument. Address the table by its quoted qualified
@@ -323,7 +321,6 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
     table_path = quoted(table->ParentCatalog().GetName().GetIdentifierName()) + "." +
                  quoted(table->ParentSchema().name.GetIdentifierName()) + "." +
                  quoted(table->name.GetIdentifierName());
-    catalog_name.emplace(table->ParentCatalog().GetName(), table->ParentSchema().name, table->name);
   } else {
     try {
       // GetValue<string>() calls ToString() even for INTEGER at this DuckDB pin.
@@ -375,29 +372,19 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
     }
   }
 
-  std::optional<int64_t> snapshot_id;
-  auto const sid_it          = op.named_parameters.find("snapshot_from_id");
-  bool const has_explicit_id = sid_it != op.named_parameters.end() && !sid_it->second.IsNull();
   auto const bound = op::scan::capture_iceberg_snapshot(op.function, op.bind_data.get(), context);
-  if (!has_explicit_id) {
-    if (!bound) {
-      // The extension withholds the snapshot of a table that has none and of a scan that also
-      // reads the transaction's own uncommitted changes. A catalog query names neither
-      // iceberg_scan nor snapshot_from_id, so say it in terms of the table.
-      if (catalog_table) {
-        return pre_decline{
-          scan_verdict::unsupported,
-          scan_reason::iceberg_no_snapshot_id,
-          "Iceberg table " + table_path +
-            " has no committed snapshot the GPU scan path can read: the table is empty, or "
-            "this statement also reads changes its transaction has not committed"};
-      }
-      return iceberg_decline(
+  if (!bound) {
+    if (catalog_table) {
+      return pre_decline{
+        scan_verdict::unsupported,
         scan_reason::iceberg_no_snapshot_id,
-        "iceberg_scan was called without 'snapshot_from_id' and the binding did not publish "
-        "a committed snapshot identity for delete discovery");
+        "Iceberg table " + table_path +
+          " has no committed snapshot the GPU scan path can read: the table is empty, or "
+          "this statement also reads changes its transaction has not committed"};
     }
-    snapshot_id = bound->snapshot_id;
+    return iceberg_decline(
+      scan_reason::iceberg_no_snapshot_id,
+      "iceberg_scan did not publish a committed snapshot identity for delete discovery");
   }
 
   if (!iceberg_table_schema_has_field_ids(op.bind_data.get())) {
@@ -407,9 +394,14 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
       "field IDs to prove per-file schema correspondence");
   }
 
-  if (has_explicit_id) {
+  if (auto it = op.named_parameters.find("snapshot_from_id");
+      it != op.named_parameters.end() && !it->second.IsNull()) {
     try {
-      snapshot_id = sid_it->second.GetValue<int64_t>();
+      if (it->second.GetValue<int64_t>() != bound->snapshot_id) {
+        return iceberg_decline(scan_reason::evidence_missing,
+                               "snapshot_from_id disagrees with the bound Iceberg snapshot",
+                               scan_verdict::incomplete);
+      }
     } catch (...) {
       return iceberg_decline(
         scan_reason::iceberg_snapshot_id_not_integer,
@@ -451,49 +443,7 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
       }
       ~probe_timer() { stop(); }
     } timer{delete_time_us};
-    // The catalog resolves the name again on the connection that reads the inventory, and the
-    // first lookup pins the table for that transaction. The table bound there under the same
-    // name is therefore the one the inventory is read from: its UUID must be the bound one.
-    //
-    // This lookup names no snapshot, so it binds the table's current one, and only its UUID is
-    // compared. The statement may read a retained snapshot of a table that has no current
-    // snapshot: the inner binding then publishes a UUID and no snapshot ID. Which snapshot is
-    // read stays the inventory's choice, made from the snapshot ID the statement bound.
-    std::function<std::string(duckdb::ClientContext&)> unconfirmed_table;
-    if (catalog_name && bound) {
-      unconfirmed_table = [&](duckdb::ClientContext& inner) -> std::string {
-        duckdb::EntryLookupInfo lookup(duckdb::CatalogType::TABLE_ENTRY, *catalog_name);
-        auto entry = duckdb::Catalog::GetEntry(inner, lookup, duckdb::OnEntryNotFound::RETURN_NULL);
-        std::optional<std::string> resolved;
-        if (entry && entry->type == duckdb::CatalogType::TABLE_ENTRY) {
-          duckdb::unique_ptr<duckdb::FunctionData> bind;
-          auto const function =
-            entry->Cast<duckdb::TableCatalogEntry>().GetScanFunction(inner, bind, lookup);
-          if (lookup_connector(function, bind.get(), inner)) {
-            resolved = op::scan::capture_iceberg_table_uuid(
-              duckdb::BoundTableFunction(function), bind.get(), inner);
-          }
-        }
-        if (resolved && *resolved == bound->table_uuid) { return {}; }
-        // Another UUID is another table. No table under the name, or one that publishes no
-        // UUID, is not known to be another table: its identity is unknown, and the text says so.
-        if (resolved) {
-          return "Table UUID mismatch: " + table_path + " was bound as table " + bound->table_uuid +
-                 " and now resolves to table " + *resolved +
-                 ", so its delete files would be read from another table";
-        }
-        return table_path + " was bound as table " + bound->table_uuid +
-               ", and the delete lookup could not identify the table that name now resolves "
-               "to, so its delete files cannot be tied to the bound table";
-      };
-    }
-    auto result = op::scan::read_delete_inventory(
-      context,
-      table_path,
-      snapshot_id,
-      injection,
-      bound ? std::string_view(bound->table_uuid) : std::string_view{},
-      unconfirmed_table);
+    auto result = op::scan::read_delete_inventory(context, table_path, *bound, injection);
     auto const n_delete_files = result.equality_count;
     if (n_delete_files > 0) {
       if (!result.inventory) {
@@ -511,24 +461,7 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
 
     return std::nullopt;
   } catch (op::scan::inventory_query_error const& e) {
-    if (e.missing_result) {
-      return iceberg_decline(
-        scan_reason::evidence_missing,
-        "the iceberg delete probe returned no rows, so the table's delete files could not be "
-        "inspected",
-        scan_verdict::incomplete);
-    }
-    if (e.unconfirmed_table) {
-      // The metadata was readable, but not shown to be the bound table's: the lookup reached
-      // another table, or one it could not identify. what() says which.
-      return iceberg_decline(
-        scan_reason::evidence_missing, std::string(e.what()), scan_verdict::incomplete);
-    }
-    return iceberg_decline(scan_reason::evidence_missing,
-                           "the iceberg delete probe could not read this table's metadata (" +
-                             std::string(e.what()) +
-                             "), so its delete files could not be inspected",
-                           scan_verdict::incomplete);
+    return iceberg_decline(scan_reason::evidence_missing, e.what(), scan_verdict::incomplete);
   } catch (std::exception const& e) {
     SIRIUS_LOG_DEBUG("[sirius_plan_get] iceberg plan-time probe threw for '{}': {} — CPU fallback",
                      table_path,
@@ -781,6 +714,32 @@ op::scan::pre_capture_result registered_iceberg_decline_reason(duckdb::LogicalGe
   return result;
 }
 
+sirius::op::scan::scan_contract_id sirius_physical_plan_generator::allocate_stream_contract(
+  duckdb::LogicalGet& op, duckdb::vector<duckdb::ColumnIndex> column_ids, std::string profile)
+{
+  auto view = std::make_shared<sirius::op::scan::bound_read_view const>(
+    sirius::op::scan::capture_bound_read_view(op, context));
+  sirius::op::scan::column_requirements columns;
+  columns.column_ids = std::move(column_ids);
+  sirius::op::scan::materializer_contract_identity materializer{
+    sirius::op::scan::materializer_kind::stream, std::move(profile)};
+  auto const contract_id =
+    sirius::op::scan::allocate_scan_contract(*read_views,
+                                             contract_provenance.window_id,
+                                             contract_provenance.finalize_generation,
+                                             next_scan_node_id++,
+                                             std::move(view),
+                                             std::move(columns),
+                                             {},
+                                             std::move(materializer),
+                                             op.returned_types,
+                                             op.table_index.index);
+  sirius::op::scan::certification_result result;
+  result.verdict = sirius::op::scan::eligibility_verdict::supported;
+  read_views->record_verdict(contract_id, result);
+  return contract_id;
+}
+
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet& op)
 {
@@ -802,26 +761,7 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
       static_cast<unsigned long long>(column_ids.size()));
   }
 
-  auto view = std::make_shared<sirius::op::scan::bound_read_view const>(
-    sirius::op::scan::capture_bound_read_view(op, context));
-  sirius::op::scan::column_requirements columns;
-  columns.column_ids = op.GetColumnIds();
-  sirius::op::scan::materializer_contract_identity materializer{
-    sirius::op::scan::materializer_kind::stream, "sirius.stream.v1"};
-  auto const contract_id =
-    sirius::op::scan::allocate_scan_contract(*read_views,
-                                             contract_provenance.window_id,
-                                             contract_provenance.finalize_generation,
-                                             next_scan_node_id++,
-                                             std::move(view),
-                                             std::move(columns),
-                                             {},
-                                             std::move(materializer),
-                                             op.returned_types,
-                                             op.table_index.index);
-  sirius::op::scan::certification_result stream_result;
-  stream_result.verdict = sirius::op::scan::eligibility_verdict::supported;
-  read_views->record_verdict(contract_id, stream_result);
+  auto const contract_id = allocate_stream_contract(op, op.GetColumnIds(), "sirius.stream.v1");
   auto source =
     duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(binding.types,
                                                                     op.EstimateCardinality(context),
@@ -837,6 +777,62 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
   // Plan owns op; catalog.built back-pointer for session registration.
   catalog->set_built(bind->stream_id, source.get());
   return source;
+}
+
+duckdb::unique_ptr<sirius::op::sirius_physical_operator>
+sirius_physical_plan_generator::create_generator_plan(duckdb::LogicalGet& op)
+{
+  auto const* bind =
+    dynamic_cast<sirius::op::scan::generator::GenerateFunctionData const*>(op.bind_data.get());
+  if (bind == nullptr) {
+    throw duckdb::InternalException("sirius_generate is missing its generator bind data");
+  }
+  auto const& spec = bind->spec;
+
+  if (op.returned_types.size() != spec.columns.size()) {
+    throw duckdb::InternalException("sirius_generate: bound schema disagrees with its spec");
+  }
+  // The binder lists only the columns the query references, even with projection pushdown
+  // off. The source generates exactly those, in that order; each keeps the values it has in the
+  // full spec because it is drawn with its index in the spec.
+  auto column_ids = op.GetColumnIds();
+  if (column_ids.empty()) {
+    // Nothing is referenced and no output type is resolved yet (LogicalGet::ResolveTypes would
+    // name column 0): only the row count matters, so generate the cheapest column.
+    std::size_t narrowest = 0;
+    for (std::size_t column = 1; column < spec.columns.size(); ++column) {
+      if (sirius::op::scan::generator::estimated_row_bytes(spec, {column}) <
+          sirius::op::scan::generator::estimated_row_bytes(spec, {narrowest})) {
+        narrowest = column;
+      }
+    }
+    column_ids.emplace_back(narrowest);
+  }
+  std::vector<std::size_t> output_columns;
+  duckdb::vector<duckdb::LogicalType> output_types;
+  output_columns.reserve(column_ids.size());
+  for (auto const& column_id : column_ids) {
+    if (column_id.IsVirtualColumn()) {
+      throw duckdb::NotImplementedException("sirius_generate has no virtual columns");
+    }
+    auto const column = column_id.GetPrimaryIndex();
+    if (column >= spec.columns.size()) {
+      throw duckdb::InternalException("sirius_generate: column index is outside its spec");
+    }
+    output_columns.push_back(column);
+    output_types.push_back(op.returned_types[column]);
+  }
+
+  // The generator reuses the stream materializer kind; the profile tells the two apart.
+  auto const contract_id = allocate_stream_contract(op, column_ids, "sirius.generate.v1");
+  // Exact: bind rejected a product that overflows.
+  return duckdb::make_uniq<sirius::op::sirius_physical_generator>(
+    sirius::from_duckdb_vec(output_types),
+    spec,
+    std::move(output_columns),
+    spec.num_batches * spec.rows_per_batch,
+    read_views,
+    contract_id);
 }
 
 duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_filters(
@@ -1021,6 +1017,11 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   // STREAMING_SOURCE leaf: fragment-declared repo + senders, not a file scan.
   if (op.function.GetName() == sirius::exec::kStreamSourceFunctionName) {
     return create_streaming_source_plan(op);
+  }
+
+  // GENERATOR leaf: synthetic data produced on the GPU from the bound spec, not a file scan.
+  if (op.function.GetName() == sirius::op::scan::generator::kGenerateFunctionName) {
+    return create_generator_plan(op);
   }
 
   // Plan-time probe for the duckdb-native seq_scan path: strings at/over

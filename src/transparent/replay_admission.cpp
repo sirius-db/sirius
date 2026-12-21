@@ -26,6 +26,7 @@
 #include <duckdb/transaction/transaction_context.hpp>
 
 #include <cstdlib>
+#include <new>
 
 namespace sirius::transparent {
 late_failure_trace::~late_failure_trace() noexcept
@@ -109,12 +110,27 @@ failure_cause classify_failure(std::exception_ptr error, late_failure_cause fall
     return {late_failure_cause::certificate, e.what()};
   } catch (cucascade::io::descriptor_mismatch_error const& e) {
     return {late_failure_cause::reader_io, e.what()};
+  } catch (duckdb::InterruptException const& e) {
+    try {
+      return {late_failure_cause::cancelled, e.what()};
+    } catch (std::bad_alloc const&) {
+      return {late_failure_cause::cancelled, {}};
+    }
   } catch (duckdb::IOException const& e) {
     return {late_failure_cause::reader_io, e.what()};
   } catch (cucascade::io::credential_error const& e) {
     return {late_failure_cause::reader_io, e.what()};
   } catch (cucascade::io::object_changed_error const& e) {
     return {late_failure_cause::object_changed, e.what()};
+  } catch (std::bad_alloc const& e) {
+    const auto cause = fallback == late_failure_cause::oom_exhausted
+                         ? fallback
+                         : late_failure_cause::allocation_failure;
+    try {
+      return {cause, e.what()};
+    } catch (std::bad_alloc const&) {
+      return {cause, {}};
+    }
   } catch (std::exception const& e) {
     return {fallback, e.what()};
   } catch (...) {

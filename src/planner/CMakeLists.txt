@@ -2,6 +2,7 @@ target_sources(
   sirius_objects
   PRIVATE aggregate_binding.cpp
           bound_parquet_scan.cpp
+          lake_scan_source.cpp
           connector_registry.cpp
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
@@ -17,6 +18,8 @@ target_sources(
           join_implied_filters.cpp
           join_key_nullability.cpp
           mark_join_conversion.cpp
+          prepared_expression_lowering.cpp
+          prepared_plan_lowering.cpp
           query.cpp
           query_index.cpp
           scan_column_origin.cpp
@@ -24,6 +27,7 @@ target_sources(
           sirius_physical_plan_generator.cpp
           substrait_scan_ranges.cpp
           sirius_plan_copy.cpp
+          build_side_choice.cpp
           sirius_plan_aggregate.cpp
           sirius_plan_column_data_get.cpp
           sirius_plan_comparison_join.cpp

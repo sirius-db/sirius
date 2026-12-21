@@ -21,6 +21,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <expression_evaluator/nvrtc/poison_mask.hpp>
 #include <sirius/exception.hpp>
 
@@ -51,7 +53,7 @@ poison_mask::poison_mask(bitmask_buffer bits,
 
 void poison_mask::merge(poison_mask other,
                         ::cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr)
+                        ::cuda::mr::device_resource_ref mr)
 {
   if (other.empty()) { return; }
   if (empty()) {
@@ -79,7 +81,7 @@ poison_mask poison_mask::select(cudf::column_view const& selector,
                                 poison_mask passing,
                                 poison_mask failing,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                ::cuda::mr::device_resource_ref mr)
 {
   if (passing.empty() && failing.empty()) { return {}; }
   auto const num_rows = selector.size();
@@ -120,7 +122,7 @@ poison_mask poison_mask::select(cudf::column_view const& selector,
 std::unique_ptr<cudf::column> poison_mask::true_where_poisoned(
   cudf::column_view const& condition,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   if (empty()) { return std::make_unique<cudf::column>(condition, stream, mr); }
   if (_num_rows != condition.size()) {

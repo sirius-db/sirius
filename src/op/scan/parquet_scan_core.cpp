@@ -21,6 +21,7 @@
 #include "io/bulk_read.hpp"
 #include "io/path_utils.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
+#include "op/scan/lake/lake_scan_catalog.hpp"
 #include "op/scan/owning_table_view.hpp"
 #include "transparent/replay_admission.hpp"
 
@@ -46,6 +47,7 @@
 #include <op/scan/scan_utils.hpp>
 #include <op/scan/sirius_gpu_scan_operator_data.hpp>
 #include <op/scan/table_scan/field_mapper.hpp>
+#include <op/scan/table_scan/parquet_physical_profile.hpp>
 #include <scan_manager/sirius_scan_manager.hpp>
 #include <transparent/read_view_registry.hpp>
 
@@ -70,10 +72,12 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/utility>
 
 // rmm
 #include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
 
 // cucascade
 #include <cucascade/cudf/datasource.hpp>
@@ -95,6 +99,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <memory>
@@ -105,6 +110,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -114,6 +120,51 @@
 namespace sirius::op::scan {
 
 namespace {
+
+// Inspect the original reader exception before the task translates it for replay admission.
+// I/O, cancellation and retryable device errors do not establish a failure of the data.
+void note_declared_failure(parquet_ingestible_table_info const& info,
+                           std::exception_ptr error) noexcept
+{
+  if (!info.declared || !info.declared->report) return;
+  auto const note = [&](lake::reason why) {
+    info.declared->report->note(why, lake::phase::execution);
+  };
+  try {
+    std::rethrow_exception(error);
+  } catch (lake::lake_scan_error const& e) {
+    info.declared->report->note(e.reason(), e.phase());
+  } catch (unsupported_physical_input const& e) {
+    note(e.reason == verdict_reason::parquet_encryption_evidence_missing ||
+             e.reason == verdict_reason::evidence_missing
+           ? lake::reason::lake_missing_evidence
+           : lake::reason::lake_physical_encoding);
+  } catch (malformed_parquet_footer const&) {
+    note(lake::reason::lake_data_corrupt);
+  } catch (rmm::bad_alloc const&) {
+    // The executor may retry a device allocation.
+  } catch (std::bad_alloc const&) {
+    note(lake::reason::lake_allocation);
+  } catch (cudf::logic_error const&) {
+    note(lake::reason::lake_data_corrupt);
+  } catch (sirius::internal_exception const&) {
+    note(lake::reason::lake_internal);
+  } catch (std::logic_error const&) {
+    note(lake::reason::lake_internal);
+  } catch (...) {
+  }
+}
+
+[[noreturn]] void refuse_declared_file(lake::reason why, std::size_t index, std::string_view what)
+{
+  std::string detail;
+  try {
+    detail.append("declared file ").append(std::to_string(index)).append(": ").append(what);
+  } catch (...) {
+    detail.clear();
+  }
+  throw lake::lake_scan_error(why, lake::phase::execution, detail);
+}
 
 /// True when @p expr contains an IS NULL / IS NOT NULL predicate anywhere.
 ///
@@ -1003,7 +1054,7 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
   bool const allow_metadata_only = _source_kind == parquet_source_kind::PLAIN_PARQUET &&
                                    bind.has_requested_user_virtual_columns() &&
                                    !bind.sirius_dynamic_filters && !bind.physical_schema &&
-                                   !bind.field_mapping_requirements;
+                                   !bind.field_mapping_requirements && !bind.declared;
   _plan = std::make_shared<scan_plan const>(build_scan_plan(bind.column_ids,
                                                             bind.projection_ids,
                                                             bind.names,
@@ -1288,7 +1339,12 @@ parquet_scan_core::metadata_scan_task_t parquet_scan_core::next_split_provider(
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
     auto io_ctx = resolve(file_path);
     try {
-      return build_file_scan_info(file_path, idx, io_ctx, stop.token());
+      try {
+        return build_file_scan_info(file_path, idx, io_ctx, stop.token());
+      } catch (...) {
+        note_declared_failure(*_info, std::current_exception());
+        throw;
+      }
     } catch (unsupported_physical_input const&) {
       throw;
     } catch (transparent::classified_execution_error const&) {
@@ -1354,15 +1410,27 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   {
     if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    if (_info->declared && _info->declared->observer) {
+      _info->declared->observer->open_attempts.fetch_add(1, std::memory_order_relaxed);
+    }
     sirius_ds =
       sirius::io::open_datasource(io_ctx,
                                   normalized,
                                   footer_cached ? cucascade::io::open_hint::generic
                                                 : cucascade::io::open_hint::parquet_footer_probe);
   }
+  if (_info->declared &&
+      (!sirius_ds || sirius_ds->size() != _info->declared->file_bytes.at(file_index))) {
+    refuse_declared_file(
+      lake::reason::lake_object_size, file_index, "the file does not have its declared size");
+  }
   if (!sirius_ds && has_uri_scheme(file_path)) {
     throw std::runtime_error("[parquet_gpu_ingestible] no backend supports path: " + file_path);
   }
+
+  auto const& counters = _info->profiles->counters;
+  bool const probe_lake_input =
+    _info->declared && counters && counters->track_units && counters->lake_input_for_testing;
 
   // Local copy of the shared options; the per-file filter pushdown decision is
   // applied here, never on _reader_options.
@@ -1378,21 +1446,32 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     // The carrier projection is only known to match after parsing this footer.
     bool cache_hit             = false;
     auto const opened_identity = sirius_ds->get_io_object().identity_cache_key();
-    auto const resolution      = resolve_parquet_metadata_with_identity(
+    auto resolution            = resolve_parquet_metadata_with_identity(
       *sirius_ds,
       _info->contract_id,
       file_path,
       _plan->carrier_batch_index ? *_natural_reader_options : opts,
       &cache_hit,
       stop);
+    if (probe_lake_input && resolution.identity == opened_identity &&
+        counters->lake_input_for_testing(file_path, lake_input_point::resolved_identity)) {
+      resolution.identity.push_back('\0');
+    }
     if (resolution.identity != opened_identity) {
+      if (_info->declared) {
+        refuse_declared_file(lake::reason::lake_opened_identity,
+                             file_index,
+                             "the footer does not belong to the opened file");
+      }
       throw transparent::classified_execution_error(
         transparent::late_failure_cause::physical_input,
         "[scan] footer identity mismatch for " + file_path);
     }
     resolved_metadata = resolution.artifact;
-    if (_info->profiles->counters)
-      _info->profiles->counters->parquet_metadata(file_path, cache_hit);
+    if (_info->declared && _info->declared->observer) {
+      _info->declared->observer->footers.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (counters) counters->parquet_metadata(file_path, cache_hit);
     file_metadata = resolved_metadata->file_metadata();
     encryption    = resolved_metadata->encryption_evidence;
     footer_len    = resolved_metadata->footer_byte_len();
@@ -1414,6 +1493,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     throw;
   } catch (std::logic_error const&) {
     throw;
+  } catch (cucascade::io::descriptor_mismatch_error const&) {
+    // The outer task handler records descriptor mismatches and preserves their I/O category.
+    throw;
   } catch (cucascade::io::object_changed_error const&) {
     // Preserve the typed identity failure for the outer task handler.
     throw;
@@ -1429,6 +1511,11 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         "table's data-file footers (" +
           std::string(error.what()) +
           "), so the files could not be proven to carry the table's current schema");
+    }
+    if (_info->validate_declared_schema && !_info->declared) {
+      throw transparent::classified_execution_error(
+        transparent::late_failure_cause::physical_input,
+        "Parquet scan '" + file_path + "': " + error.what());
     }
     throw;
   }
@@ -1632,6 +1719,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                                     resolved_metadata->original_required_fields);
     if (!declared.approved) {
       if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
+      if (_info->declared) {
+        refuse_declared_file(lake::reason::lake_file_schema, file_index, declared.text);
+      }
       throw unsupported_physical_input(
         _info->contract_id, file_path, declared.reason, declared.text + ": " + file_path);
     }
@@ -1894,30 +1984,61 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   }
 
   auto row_group_indices = reader.all_row_groups(opts);
-  // Distributed byte-range split: keep only the row groups this file's ranges own (start-offset
+  // Byte-range split: keep only the row groups this file's ranges own (start-offset
   // containment, parquet_byte_range.hpp), BEFORE stats pruning. Several ranges of one file
   // take the union. An empty selection is a valid empty split and flows through the
   // all-pruned fallback below — never a whole-file read.
   if (!_info->reads_whole_file(file_index)) {
-    std::vector<cudf::size_type> owned;
-    for (auto const& [start, length] : _info->resolved_file_ranges[file_index]) {
-      auto const in_range = detail::row_groups_in_byte_range(metadata, start, length);
-      // A range past EOF means the producer sized the split against a different file. A
-      // zero-length range owns nothing wherever it sits.
-      if (length != 0 && sirius_ds && start + length > sirius_ds->size()) {
+    if (sirius_ds && !_info->declared) {
+      // A distributed split cut this file's ranges from the size the file had when the query
+      // was planned, the same on every worker. With another size now it is another file, and
+      // its row groups are not where the workers' ranges expect them.
+      if (file_index < _info->resolved_file_bytes.size() &&
+          sirius_ds->size() != _info->resolved_file_bytes[file_index]) {
         throw sirius::invalid_input_exception(
-          "byte range ({}, {}) of '{}' ends past the file's {} bytes",
-          start,
-          length,
+          "'{}' has {} bytes, and had {} when the query's split was cut. Every worker must read "
+          "the same files, and they must not change while a query runs",
           file_path,
-          sirius_ds->size());
+          sirius_ds->size(),
+          _info->resolved_file_bytes[file_index]);
       }
-      owned.insert(owned.end(), in_range.begin(), in_range.end());
+      detail::require_row_groups_in_file(metadata, sirius_ds->size());
     }
-    std::sort(owned.begin(), owned.end());
-    owned.erase(std::unique(owned.begin(), owned.end()), owned.end());
+    std::vector<cudf::size_type> owned;
+    auto const& ranges = _info->resolved_file_ranges[file_index];
+    if (_info->declared) {
+      std::uint64_t comparisons = 0;
+      auto found =
+        detail::row_groups_in_sorted_ranges(metadata, ranges, sirius_ds->size(), comparisons);
+      if (!found) {
+        refuse_declared_file(
+          lake::reason::lake_data_corrupt, file_index, "a row group has no start within the file");
+      }
+      owned = std::move(*found);
+      if (_info->declared->observer) {
+        _info->declared->observer->ownership_comparisons.fetch_add(comparisons,
+                                                                   std::memory_order_relaxed);
+      }
+    } else {
+      for (auto const& [start, length] : ranges) {
+        auto const in_range = detail::row_groups_in_byte_range(metadata, start, length);
+        // A range past EOF means the producer sized the split against a different file. A
+        // zero-length range owns nothing wherever it sits.
+        if (length != 0 && sirius_ds && start + length > sirius_ds->size()) {
+          throw sirius::invalid_input_exception(
+            "byte range ({}, {}) of '{}' ends past the file's {} bytes",
+            start,
+            length,
+            file_path,
+            sirius_ds->size());
+        }
+        owned.insert(owned.end(), in_range.begin(), in_range.end());
+      }
+      std::sort(owned.begin(), owned.end());
+      owned.erase(std::unique(owned.begin(), owned.end()), owned.end());
+    }
     SIRIUS_LOG_DEBUG("[parquet_gpu_ingestible] {} byte range(s) of {} own {} row group(s)",
-                     _info->resolved_file_ranges[file_index].size(),
+                     ranges.size(),
                      file_path,
                      owned.size());
     row_group_indices = std::move(owned);
@@ -2284,9 +2405,15 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       input_identity += "|range=" + std::to_string(start) + "+" + std::to_string(length);
     }
   }
+  auto validation           = profile.validation;
+  constexpr auto schema_bit = static_cast<std::size_t>(later_check::schema_per_file);
+  if (probe_lake_input && validation.test(schema_bit) &&
+      counters->lake_input_for_testing(file_path, lake_input_point::split_schema)) {
+    validation.reset(schema_bit);
+  }
   out->set_contract_payload(
     _info->contract_id,
-    {{_info->contract_id, 0, std::move(input_identity), profile.profile, profile.validation}},
+    {{_info->contract_id, 0, std::move(input_identity), profile.profile, validation}},
     {{file_metadata,
       out->datasource,
       std::nullopt,
@@ -2325,7 +2452,7 @@ namespace {
 column_data_buffer upload_metadata(void const* data,
                                    std::size_t bytes,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   ::cuda::mr::device_resource_ref mr)
 {
   auto buffer = copy_column_data_buffer(data, bytes, stream, mr);
   stream.sync();
@@ -2336,7 +2463,7 @@ template <typename T>
 std::unique_ptr<cudf::column> metadata_column(std::vector<T> const& values,
                                               cudf::type_id type,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   return std::make_unique<cudf::column>(
     cudf::data_type{type},
@@ -2349,7 +2476,7 @@ std::unique_ptr<cudf::column> metadata_column(std::vector<T> const& values,
 std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice const*> const& sources,
                                                 scan_plan::parquet_virtual_column_kind kind,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                ::cuda::mr::device_resource_ref mr)
 {
   if (kind == scan_plan::parquet_virtual_column_kind::FILE_INDEX) {
     std::vector<uint64_t> values;
@@ -2386,7 +2513,7 @@ std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice cons
 std::unique_ptr<cudf::table> synthesize_metadata_rows(scan_plan const& plan,
                                                       parquet_split_info const& split,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      ::cuda::mr::device_resource_ref mr)
 {
   bool const needs_rows =
     std::any_of(plan.virtual_columns.begin(), plan.virtual_columns.end(), [](auto const& column) {
@@ -2508,7 +2635,7 @@ std::unique_ptr<cudf::column> row_lineage_column(
   std::unique_ptr<cudf::column> stored,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   bool const row_id = kind == scan_plan::parquet_virtual_column_kind::ROW_ID;
   std::vector<int64_t> values;
@@ -2567,7 +2694,7 @@ std::unique_ptr<cudf::table> normalize_provenance(
   std::vector<row_group_slice const*> const& sources,
   provenance_columns flags,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   gpu_row_positions* positions                             = nullptr,
   field_id_mapping const* mapping                          = nullptr,
   std::span<std::optional<file_row_lineage> const> lineage = {},
@@ -2743,15 +2870,20 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
     _default_reader  = default_reader{
       [this](auto const& split, auto const& inputs, auto const& target, auto task_stream, auto)
         -> decode_result {
-        if (!split.reader_input) throw std::invalid_argument("default reader input missing");
-        return {decode_metadata_to_table(*split.reader_input,
-                                         target,
-                                         task_stream,
-                                         inputs.like_swar_fastpath,
-                                         inputs.expression_caches,
-                                         inputs.expression_policy,
-                                          {split.attempt, split.logical_input, split.stop}),
-                {}};
+        try {
+          if (!split.reader_input) throw std::invalid_argument("default reader input missing");
+          return {decode_metadata_to_table(*split.reader_input,
+                                           target,
+                                           task_stream,
+                                           inputs.like_swar_fastpath,
+                                           inputs.expression_caches,
+                                           inputs.expression_policy,
+                                            {split.attempt, split.logical_input, split.stop}),
+                  {}};
+        } catch (...) {
+          note_declared_failure(*_info, std::current_exception());
+          throw;
+        }
       }};
   });
   auto mapping = _default_mapping;
@@ -2849,7 +2981,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   inputs.validation          = (_decode_override || physical.requires_row_positions)
                                  ? validation_policy::qualified_lineage
                                  : validation_policy::legacy_iceberg;
-  auto mr                    = rmm::device_async_resource_ref(space.get_default_allocator());
+  auto mr                    = ::cuda::mr::device_resource_ref(space.get_default_allocator());
   auto result                = _decode_override
                                  ? materialize_shared(prepared, inputs, _decode_override, space, stream, mr)
                                  : _default_reader->materialize(prepared, inputs, space, stream, mr);
@@ -2971,7 +3103,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
 
   if (reader_filter_root) { opts.set_filter(*reader_filter_root); }
 
-  rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+  ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
   std::unique_ptr<cudf::table> table;
   std::unique_ptr<gpu_row_positions> positions;
   if (split.read_mode == parquet_read_mode::METADATA_ONLY) {
@@ -3109,6 +3241,10 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     if (!nothing_to_read && _info->profiles->counters)
       for (auto const slice : read.slices)
         _info->profiles->counters->parquet_phase(split.rg_slices[slice].file_path, false);
+  }
+  if (_info->declared && _info->declared->observer && !nothing_to_read &&
+      split.read_mode == parquet_read_mode::READER) {
+    _info->declared->observer->decodes.fetch_add(1, std::memory_order_relaxed);
   }
 
   if (auto const& counters = _info->profiles->counters;
@@ -3364,7 +3500,7 @@ std::unique_ptr<cudf::table> parquet_scan_core::post_filter_and_project(
 {
   // Consume every owner, including delete-set bindings, at the rvalue boundary.
   auto input = std::move(source);
-  rmm::device_async_resource_ref mr(mem_space.get_default_allocator());
+  ::cuda::mr::device_resource_ref mr(mem_space.get_default_allocator());
   auto const progress = execution_progress(input);
   materialization_program program;
   program.contract               = execution_contract();

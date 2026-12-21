@@ -6,9 +6,11 @@
 #pragma once
 
 #include <sirius-c/plan/prepare.h>
+#include <sirius/execution/execution.hpp>
 #include <sirius/plan/plan.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace sirius {
 
@@ -41,6 +43,12 @@ enum class SourceCheck : sirius_source_check {
   at_prepare = SIRIUS_SOURCE_CHECK_AT_PREPARE,
 };
 
+/// Delivery policy for the plan's local output.
+enum class OutputDelivery : sirius_output_delivery {
+  materialized_host_arrow = SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW,
+  discard                 = SIRIUS_OUTPUT_DISCARD
+};
+
 /// Options for one preparation. They change how a plan is checked, never what it computes.
 /// Values may be copied between threads.
 /// @code{.cpp}
@@ -48,7 +56,7 @@ enum class SourceCheck : sirius_source_check {
 /// @endcode
 class PrepareOptions {
  public:
-  /// Return the default options: sources are checked at open.
+  /// Check sources at open and materialize host Arrow output.
   /// @code{.cpp}
   /// auto options = sirius::PrepareOptions::defaults();
   /// @endcode
@@ -60,16 +68,24 @@ class PrepareOptions {
   /// @endcode
   [[nodiscard]] constexpr PrepareOptions with_source_check(SourceCheck check) const noexcept
   {
-    return PrepareOptions{check};
+    auto options   = *this;
+    options.check_ = check;
+    return options;
+  }
+
+  /// Return a copy with the given result delivery policy.
+  [[nodiscard]] constexpr PrepareOptions with_output_delivery(
+    OutputDelivery delivery) const noexcept
+  {
+    auto options      = *this;
+    options.delivery_ = delivery;
+    return options;
   }
 
  private:
-  explicit constexpr PrepareOptions(SourceCheck check = SourceCheck::at_open) noexcept
-    : check_(check)
-  {
-  }
-
-  SourceCheck check_;
+  constexpr PrepareOptions() noexcept = default;
+  SourceCheck check_                  = SourceCheck::at_open;
+  OutputDelivery delivery_            = OutputDelivery::materialized_host_arrow;
   friend class Context;
 };
 
@@ -109,6 +125,24 @@ class PreparedPlan {
   [[nodiscard]] Plan plan() const noexcept
   {
     return Plan(sirius_prepared_plan_plan(handle_.get()));
+  }
+
+  /// Consume the prepared plan, lower it synchronously and dispatch execution.
+  /// Materialized delivery returns one reader across the admitted GPUs. Discard returns none.
+  /// Query failures are returned by BatchReader::next() and Execution::wait().
+  [[nodiscard]] std::expected<StartedExecution, Error> start() && noexcept
+  {
+    auto* prepared              = handle_.release();
+    sirius_execution* execution = nullptr;
+    sirius_batch_reader* reader = nullptr;
+    sirius_error* error         = nullptr;
+    const auto status = sirius_prepared_plan_start(&prepared, &execution, &reader, &error);
+    handle_.reset(prepared);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
+
+    StartedExecution started{Execution(execution), std::nullopt};
+    if (reader) started.output.emplace(BatchReader(reader));
+    return started;
   }
 
  private:

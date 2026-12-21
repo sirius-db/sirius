@@ -51,6 +51,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/stream_compaction.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -721,8 +722,8 @@ struct split_guard_shape {
 
 /** The device resources of a Poison Scope test, and the two outcomes it requires of `NVRTC_JIT`. */
 struct poison_scope_test {
-  ::cuda::stream_ref stream         = cudf::get_default_stream();
-  rmm::device_async_resource_ref mr = get_resource_ref(*get_default_gpu_space());
+  ::cuda::stream_ref stream          = cudf::get_default_stream();
+  ::cuda::mr::device_resource_ref mr = get_resource_ref(*get_default_gpu_space());
 
   /**
    * Returns the table of @p rows: column 0 is `g` (INTEGER, nullable when a row's guard is NULL), 1

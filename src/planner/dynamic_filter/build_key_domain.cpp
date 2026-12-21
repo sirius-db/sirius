@@ -24,7 +24,6 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "helper/type_conversions.hpp"
-#include "parquet_multi_file_info.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/scan_column_origin.hpp"
 #include "planner/scan_source_names.hpp"
@@ -84,20 +83,6 @@ std::vector<duckdb::LogicalGet const*> resolve_build_key_scans(
 }  // namespace detail
 
 namespace {
-
-bool has_default_parquet_reader_options(duckdb::FunctionData const& bind_data)
-{
-  auto const& options = duckdb::ParquetScanFunction::GetFileOptions(bind_data);
-  duckdb::ParquetOptions const defaults;
-  return options.binary_as_string == defaults.binary_as_string &&
-         options.variant_legacy_encoding == defaults.variant_legacy_encoding &&
-         !options.encryption_config &&
-         options.explicit_cardinality == defaults.explicit_cardinality &&
-         options.can_have_nan == defaults.can_have_nan &&
-         options.prefetch_strategy == defaults.prefetch_strategy &&
-         options.utf8_validation_option == defaults.utf8_validation_option &&
-         options.int96_as == defaults.int96_as;
-}
 
 // Pins decode the physical schema with default reader options; transformed readers have no matching
 // evidence.

@@ -23,47 +23,79 @@
 #include "op/window/whole_partition.hpp"
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace sirius::op {
 
+/**
+ * @brief Task input for one primary partition of a full-key framed window: its pre-sliced
+ * active-column ghost batches and its full-width primary batch at `primary_slot()`.
+ */
+class window_framed_task_data final : public pipelineable_operator_data {
+ public:
+  window_framed_task_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
+                          std::size_t primary_slot)
+    : pipelineable_operator_data(std::move(batches)), _primary_slot(primary_slot)
+  {
+  }
+
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
+  {
+    auto replacement = std::make_unique<window_framed_task_data>(std::move(batches), _primary_slot);
+    replacement->adopt_row_identity(*this);
+    return replacement;
+  }
+
+  [[nodiscard]] std::size_t primary_slot() const noexcept { return _primary_slot; }
+
+ private:
+  std::size_t _primary_slot;
+};
+
 /// The input a window needs, and so the exchange the planner puts under it.
 enum class window_exchange : std::uint8_t {
   /// Complete hash buckets from PARTITION → CONCAT, unsorted.
   hash,
-  /// Complete groups from MERGE_SORT, sorted on the partition keys followed by the order keys.
+  /// Complete groups from MERGE_SORT, cut on the partition keys only.
   sorted,
+  /// Sorted ranges cut on the full window key, pre-sliced by WINDOW_GHOST_SLICE across a FULL
+  /// barrier.
+  sorted_full_key,
+};
+
+/// How the sorted exchange under a framed window cuts its ranges.
+enum class framed_cut_mode : std::uint8_t {
+  /// Cut on the partition keys only (split_equal_keys::no); each range holds complete partitions.
+  partition_keys,
+  /// Cut on the full window key (split_equal_keys::yes); partitions and peer runs may span ranges.
+  full_key,
 };
 
 /**
- * @brief Pipelineable adapter that evaluates window functions over complete groups of partitions.
+ * @brief Pipelineable adapter that evaluates window functions over complete buckets or pre-sliced
+ * sorted ranges.
  *
  * A window evaluates one of: aggregates over the whole partition, ranking functions over the
  * window ORDER BY, running aggregates over the window ORDER BY (the frame `ROWS BETWEEN UNBOUNDED
  * PRECEDING AND CURRENT ROW`), or aggregates over other frames of the window ORDER BY (framed
- * mode). The child must publish batches that each hold every row of the partitions they contain.
+ * mode).
  *
  * Whole-partition, ranking and running windows read hash buckets: PARTITION and CONCAT do the
  * routing and apply the FULL barrier, and each batch is one bucket.
  *
- * A framed window reads the ranges of a distributed sort on the partition keys followed by the
- * order keys. Range boundaries are cut on the partition keys only, so a partition is never split
- * between ranges, and each batch is one merged range, already sorted. MERGE_SORT must publish a
- * range as a single batch: a range divided between batches would split a partition. A range can
- * be windowed as soon as MERGE_SORT publishes it, so the input port is a PIPELINE barrier. Range
- * sizing is only as good as the sort's sample and the estimated cardinality, and a range that
- * does not fit fails in MERGE_SORT before the window runs.
- *
- * A task evaluates one batch, a bucket or a merged range, as one cuDF table on one GPU. A batch
- * holds every row of each partition it contains, so a single partition is never split. Limits on
- * a batch:
- * - Its row count must stay below the `cudf::size_type` limit (2^31 - 1). CONCAT rejects a bucket
- *   above it. A merged range is one cuDF table, so it is under the limit when it arrives.
- * - Its input and results must fit in the GPU's memory. `execute` rejects a batch whose known
- *   lower bound exceeds the memory space's maximum.
- *
- * A partition larger than either limit is not handled by this operator.
+ * A framed window reads sorted ranges on `(partition_keys, order_keys)`:
+ * - In `partition_keys` mode, boundaries cut on partition keys only so each merged range is
+ *   evaluated independently across a `PIPELINE` barrier.
+ * - In `full_key` mode, `MERGE_SORT → WINDOW_INDEX` records range bounding boxes and
+ *   `WINDOW_GHOST_SLICE` delivers each primary range alongside its pre-sliced active-column ghost
+ *   intervals into partition `p` across a `FULL` barrier. Each `WINDOW` task concatenates the
+ *   active columns in source order, evaluates `evaluate_framed_window` on the primary cursor slice,
+ *   and pairs the results with the primary's payload columns.
  */
 class sirius_physical_window : public sirius_physical_operator {
  public:
@@ -103,12 +135,16 @@ class sirius_physical_window : public sirius_physical_operator {
                          std::size_t estimated_cardinality);
 
   /// A window of framed aggregates over input sorted on the partition and order keys, evaluated by
-  /// @p plan. The plan's group columns are the partition columns and must not be empty.
+  /// @p plan. Partition-cut mode requires at least one partition column; full-key mode requires at
+  /// least one partition or order column.
   sirius_physical_window(duckdb::vector<logical_type> output_types,
                          duckdb::vector<logical_type> prepared_types,
                          std::size_t input_width,
                          framed_window_plan plan,
-                         std::size_t estimated_cardinality);
+                         std::size_t estimated_cardinality,
+                         framed_cut_mode cut_mode = framed_cut_mode::partition_keys);
+
+  bool is_source() const override { return true; }
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
@@ -119,17 +155,34 @@ class sirius_physical_window : public sirius_physical_operator {
   /// The indices of the partition key columns in the prepared input.
   std::vector<cudf::size_type> const& partition_columns() const { return _partition_columns; }
 
+  /// Prepared input schema expected by this window.
+  [[nodiscard]] duckdb::vector<logical_type> const& prepared_types() const noexcept
+  {
+    return _prepared_types;
+  }
+
   /// The exchange this window's input must come from.
   [[nodiscard]] window_exchange input_exchange() const;
 
   /// The window ORDER BY. Empty for a window of aggregates over the whole partition.
   [[nodiscard]] window_order const& order() const;
 
-  /// A sorted window takes merged ranges as soon as they are published.
+  /// Framed evaluation plan when in framed mode, or nullptr otherwise.
+  [[nodiscard]] framed_window_plan const* framed_plan() const noexcept;
+
+  /// Logical target types for full-key columns that must be widened when indexed (e.g. a RANGE
+  /// offset's order key), aligned with `(partition_columns ++ order.columns)`.
+  [[nodiscard]] std::vector<std::optional<cudf::data_type>> restore_key_types() const;
+
+  /// A partition-cut sorted window takes merged ranges as soon as they are published; a full-key
+  /// sorted window waits for pre-sliced partition inputs across a FULL barrier.
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
  private:
+  std::unique_ptr<operator_data> execute_framed_partition(window_framed_task_data const& task_data,
+                                                          ::cuda::stream_ref stream);
+
   struct ranking_mode {
     window_order order;
     std::vector<ranking_function> functions;
@@ -140,12 +193,19 @@ class sirius_physical_window : public sirius_physical_operator {
     std::vector<window_aggregate> aggregates;
   };
 
+  struct framed_mode {
+    window_order input_order;
+    framed_window_plan plan;
+    framed_cut_mode cut_mode;
+    std::size_t next_partition = 0;
+  };
+
   /// Cold-start estimate of the memory a task needs for a bucket.
   std::size_t workspace_bytes(std::size_t rows, std::size_t input_bytes) const;
   duckdb::vector<logical_type> _prepared_types;
   std::size_t _input_width;
   std::vector<cudf::size_type> _partition_columns;
-  std::variant<whole_partition_plan, ranking_mode, cumulative_mode, framed_window_plan> _mode;
+  std::variant<whole_partition_plan, ranking_mode, cumulative_mode, framed_mode> _mode;
 };
 
 }  // namespace sirius::op

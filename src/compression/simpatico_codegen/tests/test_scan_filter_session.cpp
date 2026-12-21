@@ -13,6 +13,8 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -32,7 +34,7 @@ constexpr cudf::size_type row_count = 1037;  // partial mask word and partial ch
 
 std::unique_ptr<cudf::column> sequence(int base,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::int32_t> values(row_count);
   std::iota(values.begin(), values.end(), base);
@@ -81,7 +83,7 @@ struct probe_failure : std::runtime_error {
 
 void numeric_sources(simpatico::stream_pool& pool,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(sequence(0, stream, mr));
@@ -158,7 +160,7 @@ void numeric_sources(simpatico::stream_pool& pool,
      [limit, &probes, &pool](cudf::column_view keys,
                              std::uint32_t const*,
                              ::cuda::stream_ref lane,
-                             rmm::device_async_resource_ref resource) {
+                             ::cuda::mr::device_resource_ref resource) {
        expect(std::find(pool.streams.begin(), pool.streams.end(), lane.get()) != pool.streams.end(),
               "probe uses a supplied lane");
        ++probes;
@@ -176,7 +178,7 @@ void numeric_sources(simpatico::stream_pool& pool,
      [](cudf::column_view,
         std::uint32_t const*,
         ::cuda::stream_ref,
-        rmm::device_async_resource_ref) { return std::unique_ptr<cudf::column>{}; }});
+        ::cuda::mr::device_resource_ref) { return std::unique_ptr<cudf::column>{}; }});
   std::vector<std::uint32_t> keep((row_count + 31) / 32, 0);
   for (int i = 0; i < row_count; i += 2)
     keep[i / 32] |= std::uint32_t{1} << (i % 32);
@@ -209,7 +211,7 @@ void numeric_sources(simpatico::stream_pool& pool,
     [](cudf::column_view,
        std::uint32_t const*,
        ::cuda::stream_ref,
-       rmm::device_async_resource_ref) -> std::unique_ptr<cudf::column> { throw probe_failure{}; };
+       ::cuda::mr::device_resource_ref) -> std::unique_ptr<cudf::column> { throw probe_failure{}; };
   bool const propagated = throws<probe_failure>([&] {
     (void)simpatico::decompress_scan_filter(
       compressed, selected, request, result, pool, stream, mr);
@@ -220,7 +222,7 @@ void numeric_sources(simpatico::stream_pool& pool,
   request.membership_filters.front().probe = [](cudf::column_view keys,
                                                 std::uint32_t const*,
                                                 ::cuda::stream_ref lane,
-                                                rmm::device_async_resource_ref resource) {
+                                                ::cuda::mr::device_resource_ref resource) {
     return cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                      keys.size(),
                                      cudf::mask_state::UNALLOCATED,
@@ -256,17 +258,18 @@ decltype(sc::membership_filter_directive::probe) traced_probe(
   probe_trace& trace,
   std::optional<std::int32_t> keep_below,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::shared_ptr<cudf::numeric_scalar<std::int32_t>> limit;
   if (keep_below) {
     limit = std::make_shared<cudf::numeric_scalar<std::int32_t>>(*keep_below, true, stream, mr);
     stream.sync();
   }
-  return [&trace, limit](cudf::column_view keys,
-                         std::uint32_t const* prior,
-                         ::cuda::stream_ref lane,
-                         rmm::device_async_resource_ref resource) -> std::unique_ptr<cudf::column> {
+  return [&trace, limit](
+           cudf::column_view keys,
+           std::uint32_t const* prior,
+           ::cuda::stream_ref lane,
+           ::cuda::mr::device_resource_ref resource) -> std::unique_ptr<cudf::column> {
     trace.lanes.push_back(lane.get());
     auto& words = trace.priors.emplace_back();
     if (prior != nullptr) {
@@ -299,7 +302,7 @@ void expect_rows(std::vector<std::uint32_t> const& words, Keep keep, char const*
 // a prior, and a declined probe's all-ones strip must then be an exact AND identity.
 void membership_cascade(simpatico::stream_pool& pool,
                         ::cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr)
+                        ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(sequence(0, stream, mr));
@@ -376,7 +379,7 @@ void membership_cascade(simpatico::stream_pool& pool,
        [limit](cudf::column_view keys,
                std::uint32_t const*,
                ::cuda::stream_ref lane,
-               rmm::device_async_resource_ref resource) -> std::unique_ptr<cudf::column> {
+               ::cuda::mr::device_resource_ref resource) -> std::unique_ptr<cudf::column> {
          (void)cudf::binary_operation(keys,
                                       *limit,
                                       cudf::binary_operator::LESS,
@@ -390,7 +393,7 @@ void membership_cascade(simpatico::stream_pool& pool,
        [](cudf::column_view,
           std::uint32_t const*,
           ::cuda::stream_ref,
-          rmm::device_async_resource_ref) -> std::unique_ptr<cudf::column> {
+          ::cuda::mr::device_resource_ref) -> std::unique_ptr<cudf::column> {
          throw probe_failure{};
        }});
     sc::scan_filter_result result;
@@ -440,7 +443,7 @@ void membership_cascade(simpatico::stream_pool& pool,
 // and keeps the measurement when it gives compaction up.
 void membership_measurement(simpatico::stream_pool& pool,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(sequence(0, stream, mr));
@@ -548,7 +551,7 @@ void membership_measurement(simpatico::stream_pool& pool,
 
 void bool8_delivery(simpatico::stream_pool& pool,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr)
+                    ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::string> strings(row_count, "other");
   std::vector<std::int32_t> matched;
@@ -630,7 +633,7 @@ void bool8_delivery(simpatico::stream_pool& pool,
 std::unique_ptr<cudf::column> int32_column(std::vector<std::int32_t> const& values,
                                            std::vector<bool> const& valid,
                                            ::cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           ::cuda::mr::device_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(values.size());
   auto column  = cudf::make_numeric_column(
@@ -690,7 +693,7 @@ void expect_validity(cudf::column_view column,
 // where the string stored under the null matches.
 void nullable_bool8_applies(simpatico::stream_pool& pool,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::string> strings(row_count, "other");
   std::vector<bool> valid(row_count, true);
@@ -821,7 +824,7 @@ void nullable_bool8_applies(simpatico::stream_pool& pool,
 // compacted to the same survivors.
 void nullable_full_route_applies(simpatico::stream_pool& pool,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   auto compressed = simpatico::compress_with_plan(
     cudf::table_view{{sequence(0, stream, mr)->view()}}, "input -> bitpack\n", stream, mr);
@@ -854,7 +857,7 @@ void nullable_full_route_applies(simpatico::stream_pool& pool,
 // Both enumerations of the compacted bitpack route are exercised.
 void nullable_range_and_carried(simpatico::stream_pool& pool,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::int32_t> filter(row_count), mixed(row_count), clean(row_count);
   std::vector<bool> filter_valid(row_count), mixed_valid(row_count);
@@ -962,7 +965,7 @@ void nullable_range_and_carried(simpatico::stream_pool& pool,
 // delivered with its validity compacted.
 void nullable_membership(simpatico::stream_pool& pool,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::int32_t> keys(row_count);
   std::vector<bool> valid(row_count);
@@ -988,7 +991,7 @@ void nullable_membership(simpatico::stream_pool& pool,
     auto probe                 = [limit, policy, &seen_nulls](cudf::column_view k,
                                               std::uint32_t const*,
                                               ::cuda::stream_ref lane,
-                                              rmm::device_async_resource_ref resource) {
+                                              ::cuda::mr::device_resource_ref resource) {
       seen_nulls      = k.null_count();
       auto const less = cudf::binary_operation(k,
                                                *limit,
@@ -1054,7 +1057,7 @@ void nullable_membership(simpatico::stream_pool& pool,
 // one output type while the declined decode returns the trailing range column too.
 void kept_key_types(simpatico::stream_pool& pool,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr)
+                    ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::int32_t> all(row_count);
   std::iota(all.begin(), all.end(), 0);
@@ -1080,7 +1083,7 @@ void kept_key_types(simpatico::stream_pool& pool,
       auto probe = [limit, &seen](cudf::column_view keys,
                                   std::uint32_t const*,
                                   ::cuda::stream_ref lane,
-                                  rmm::device_async_resource_ref resource) {
+                                  ::cuda::mr::device_resource_ref resource) {
         seen = keys.type();
         return cudf::binary_operation(cudf::bit_cast(keys, cudf::data_type{cudf::type_id::INT32}),
                                       *limit,
@@ -1130,7 +1133,7 @@ void kept_key_types(simpatico::stream_pool& pool,
 // the stream_pool overloads; and the call must leave every lane usable.
 void aliased_borrowed_lanes(simpatico::stream_pool& pool,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(sequence(0, stream, mr));
@@ -1176,7 +1179,7 @@ void aliased_borrowed_lanes(simpatico::stream_pool& pool,
      [&lanes, &lower](cudf::column_view keys,
                       std::uint32_t const*,
                       ::cuda::stream_ref assigned,
-                      rmm::device_async_resource_ref resource) {
+                      ::cuda::mr::device_resource_ref resource) {
        expect(std::find(lanes.begin(), lanes.end(), assigned) != lanes.end(),
               "probe uses a borrowed lane");
        return cudf::binary_operation(keys,
@@ -1244,7 +1247,7 @@ void aliased_borrowed_lanes(simpatico::stream_pool& pool,
 // dictionary rebuilt with an unknown width it measures). Both must yield the filtered strings.
 void dict_codes_gather(simpatico::stream_pool& pool,
                        ::cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr)
+                       ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::string> const keys{"AB", "CD", "EF"};
   std::vector<std::string> strings(row_count);
@@ -1313,7 +1316,7 @@ void dict_codes_gather(simpatico::stream_pool& pool,
 // shares the batch: then the ordinary max_selectivity ceiling applies.
 void dict_codes_lifts_full_route_ceiling(simpatico::stream_pool& pool,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::string> const keys{"MAIL", "SHIP", "AIR"};
   std::vector<std::string> strings(row_count);

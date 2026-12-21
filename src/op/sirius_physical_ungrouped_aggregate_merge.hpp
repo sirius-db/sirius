@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "duckdb/common/enums/tuple_data_layout_enums.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/execution/operator/aggregate/distinct_aggregate_data.hpp"
 #include "duckdb/execution/operator/aggregate/grouped_aggregate_data.hpp"
@@ -56,8 +55,7 @@ class sirius_physical_ungrouped_aggregate_merge : public sirius_physical_operato
   sirius_physical_ungrouped_aggregate_merge(
     duckdb::vector<sirius::logical_type> types,
     duckdb::vector<std::unique_ptr<sirius::ast::node>> select_list,
-    std::size_t estimated_cardinality,
-    duckdb::TupleDataValidityType distinct_validity);
+    std::size_t estimated_cardinality);
 
   //! The aggregates that have to be computed
   duckdb::vector<std::unique_ptr<sirius::ast::node>> aggregates;

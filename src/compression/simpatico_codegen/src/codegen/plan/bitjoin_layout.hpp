@@ -10,6 +10,7 @@
 
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -55,13 +56,13 @@ void bitjoin_warn_on_truncation(
 /// element child (child 1) is copied.
 std::unique_ptr<cudf::column> copy_column_view(cudf::column_view const& view,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr);
+                                               ::cuda::mr::device_resource_ref mr);
 
 /// Copy a column view as raw UINT8 (for dictionary keys_chars when view
 /// type/layout may vary). Copies the full byte size (size() * element_size) so
 /// INT32 or other fixed-width types work.
 std::unique_ptr<cudf::column> copy_column_view_as_uint8(cudf::column_view const& view,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr);
+                                                        ::cuda::mr::device_resource_ref mr);
 
 }  // namespace simpatico

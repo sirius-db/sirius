@@ -15,6 +15,7 @@
  */
 
 #include "cuda/device_copy_batch.hpp"
+#include "memory/held_gpu_memory.hpp"
 #include "memory/pool_peer_access.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
@@ -25,12 +26,12 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuco/bloom_filter.cuh>
 #include <cuco/bloom_filter_policy.cuh>
 #include <cuco/bloom_filter_ref.cuh>
 #include <cuda/dynamic_filter_fused_probe.cuh>
+#include <cuda/memory_resource>
 #include <cuda/sirius_rmm_cuco_allocator.cuh>
 #include <cuda/std/cstddef>
 #include <cuda/stream>
@@ -86,7 +87,7 @@ using bloom_storage = std::variant<bloom_owner<sirius_bloom<std::int32_t>>,
 
 template <class Filter>
 bloom_owner<Filter> make_bloom(std::size_t num_blocks,
-                               rmm::device_async_resource_ref mr,
+                               ::cuda::mr::device_resource_ref mr,
                                ::cuda::stream_ref stream)
 {
   return bloom_owner<Filter>(
@@ -120,7 +121,7 @@ template <class Filter>
 bloom_owner<Filter> build_bloom(membership_key_domain const& domain,
                                 cudf::column_view const& keys,
                                 std::size_t num_blocks,
-                                rmm::device_async_resource_ref mr,
+                                ::cuda::mr::device_resource_ref mr,
                                 ::cuda::stream_ref stream)
 {
   using key_type = typename Filter::key_type;
@@ -170,7 +171,7 @@ std::unique_ptr<bloom_replica> build_bloom_replica(int device_id,
                                                    membership_key_domain const& domain,
                                                    cudf::column_view const& keys,
                                                    std::size_t num_blocks,
-                                                   rmm::device_async_resource_ref mr,
+                                                   ::cuda::mr::device_resource_ref mr,
                                                    ::cuda::stream_ref stream)
 {
   return std::make_unique<bloom_replica>(
@@ -399,7 +400,7 @@ std::size_t sirius_dynamic_bloom_filter::estimated_bytes(std::size_t num_keys) n
 
 sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
   : sirius_dynamic_bloom_filter(keys, 0, stream, mr)
 {
 }
@@ -407,7 +408,7 @@ sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const
 sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                                                          std::size_t capacity_keys,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   // Classifies, checks the DECIMAL128 fit, compacts null build keys out, and names the source
   // device; `build.compacted` stays alive until add_async is queued on `stream`.
@@ -548,13 +549,15 @@ void sirius_dynamic_bloom_filter::replicate_to_devices(
 
           bytes = source_bloom->block_extent() * filter_type::words_per_block *
                   sizeof(typename filter_type::word_type);
-          auto reservation = detail::scoped_replica_reservation::try_acquire(
-            target, detail::tracked_replica_allocation_bytes(bytes), stream);
-          if (!reservation) { return std::unique_ptr<bloom_replica>{}; }
+          auto& destination_space = target.get_gpu_space();
+          auto const lease        = sirius::memory::held_gpu_memory::try_charge_exact(
+            destination_space, detail::tracked_replica_allocation_bytes(bytes), stream);
+          if (!lease) { return std::unique_ptr<bloom_replica>{}; }
 
-          auto destination_bloom = make_bloom<filter_type>(source_bloom->block_extent(),
-                                                           reservation->allocator(),
-                                                           ::cuda::stream_ref{stream.get()});
+          auto destination_bloom =
+            make_bloom<filter_type>(source_bloom->block_extent(),
+                                    destination_space.get_default_allocator(),
+                                    ::cuda::stream_ref{stream.get()});
           auto result = std::make_unique<bloom_replica>(device_id, std::move(destination_bloom));
           auto& destination = *std::get<bloom_owner<filter_type>>(result->bloom);
           copy_filter_storage(*source_bloom,
@@ -624,7 +627,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_bloom_filter::compute_mask(
   std::uint32_t const* prior_mask_words,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(probe, prior_mask_words, nullptr, device_id, stream, mr);
 }
@@ -634,7 +637,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_bloom_filter::compute_mask_if(
   cudf::column_view const& prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(
     probe, nullptr, detail::checked_prior_keep(probe, prior_keep), device_id, stream, mr);
@@ -646,7 +649,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_bloom_filter::compute_mask_impl(
   bool const* prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return detail::compute_membership_mask(_impl.get(),
                                          _domain,
@@ -707,7 +710,18 @@ struct accumulated_bloom_builder::impl {
         }
       }
       init.reset();
-      arrays.clear();
+      if (!arrays.empty()) {
+        // The lease that paid for the arrays has ended, and this thread may be running a task that
+        // never held them: credit their frees to no reservation. A thread with no reservation
+        // attached credits none as it is, and the scope is not taken there: it would add the
+        // thread's tracker entry, a host allocation this destructor could not survive failing.
+        auto const* const allocator = space->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+        auto const release =
+          allocator != nullptr && allocator->is_stream_tracked(stream_ref())
+            ? std::optional{sirius::memory::held_gpu_memory::uncharged(*space, stream_ref())}
+            : std::nullopt;
+        arrays.clear();
+      }
       stream.reset();
     }
 
@@ -1010,13 +1024,14 @@ std::optional<accumulated_bloom_builder> accumulated_bloom_builder::try_create(
     auto owned =
       std::make_unique<impl::partial>(space, target.get_host_staging_space(), state->leak_storage);
     {
-      // Detach the lease before `owned` can be destroyed, so its frees cannot credit that tracker.
-      auto lease = scoped_replica_reservation::try_acquire(space, lease_bytes, owned->stream_ref());
+      // End the lease before `owned` can be destroyed, so its frees cannot be credited to it.
+      auto const lease =
+        sirius::memory::held_gpu_memory::try_charge_exact(space, lease_bytes, owned->stream_ref());
       if (!lease) { return std::nullopt; }
       owned->arrays.reserve(state->keys.size());
       for (std::size_t index = 0; index < state->keys.size(); ++index) {
         owned->arrays.push_back(std::make_unique<rmm::device_buffer>(
-          geometry.raw_bytes, owned->stream_ref(), lease->allocator()));
+          geometry.raw_bytes, owned->stream_ref(), space.get_default_allocator()));
         check_cuda(cudaMemsetAsync(
                      owned->arrays.back()->data(), 0, geometry.raw_bytes, owned->stream->value()),
                    "cudaMemsetAsync(accumulated Bloom)");
@@ -1087,7 +1102,7 @@ bool accumulated_bloom_builder::enqueue_add(cudf::table_view const& input,
 std::optional<accumulated_bloom_builder::publication> accumulated_bloom_builder::finish(
   rmm::cuda_device_id root_device,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref scratch_mr)
+  ::cuda::mr::device_resource_ref scratch_mr)
 {
   return finish_impl(root_device, stream, scratch_mr, false, nullptr);
 }
@@ -1095,7 +1110,7 @@ std::optional<accumulated_bloom_builder::publication> accumulated_bloom_builder:
 std::optional<accumulated_bloom_builder::publication> accumulated_bloom_builder::finish_impl(
   rmm::cuda_device_id root_device,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref scratch_mr,
+  ::cuda::mr::device_resource_ref scratch_mr,
   bool force_host,
   workspace_observation* observation)
 {

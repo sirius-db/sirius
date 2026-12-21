@@ -29,6 +29,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <numeric>
 #include <optional>
@@ -139,7 +141,7 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
   window_order const& order,
   std::vector<window_aggregate> const& requested,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const aggregates = normalize_aggregates(input, partition_columns, order, requested);
   if (input.num_rows() == 0) {

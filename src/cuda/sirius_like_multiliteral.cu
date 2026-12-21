@@ -25,6 +25,7 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 // standard library
@@ -316,7 +317,7 @@ std::unique_ptr<cudf::column> like_multiliteral(cudf::strings_column_view const&
                                                 like_multiliteral_pattern const& pattern,
                                                 bool invert,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                ::cuda::mr::device_resource_ref mr)
 {
   auto const& literals = pattern.literals();
   auto const n         = static_cast<int64_t>(literals.size());

@@ -21,6 +21,7 @@
 #include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -135,6 +136,8 @@ void distributed_session::release_connection(std::uint64_t connection)
 {
   std::lock_guard lock{_mutex};
   if (_connection == connection) { _connection.reset(); }
+  _statements.erase(connection);
+  _setting.erase(connection);
 }
 
 void distributed_session::tie(std::uint64_t window, std::uint64_t query)
@@ -150,10 +153,79 @@ std::uint64_t distributed_session::query_of(std::uint64_t window) const
   return it == _by_window.end() ? 0 : it->second;
 }
 
+std::optional<std::uint64_t> distributed_session::running() const
+{
+  std::lock_guard lock{_mutex};
+  std::optional<std::uint64_t> latest;
+  for (auto const& [window, query] : _by_window) {
+    if (!latest || query > *latest) { latest = query; }
+  }
+  return latest;
+}
+
 void distributed_session::forget_window(std::uint64_t window)
 {
   std::lock_guard lock{_mutex};
   _by_window.erase(window);
+}
+
+void distributed_session::begin_statement(std::uint64_t connection, std::uint64_t query)
+{
+  std::lock_guard lock{_mutex};
+  _statements.erase(connection);
+  _setting.erase(connection);
+  if (query > _spent) { _statements[connection] = query; }
+}
+
+void distributed_session::end_statement(std::uint64_t connection, bool spent)
+{
+  std::lock_guard lock{_mutex};
+  _setting.erase(connection);
+  auto const it = _statements.find(connection);
+  if (it == _statements.end()) { return; }
+  if (spent) { _spent = std::max(_spent, it->second); }
+  _statements.erase(it);
+}
+
+void distributed_session::mark_setting(std::uint64_t connection)
+{
+  std::lock_guard lock{_mutex};
+  _setting.insert(connection);
+}
+
+bool distributed_session::is_setting(std::uint64_t connection) const
+{
+  std::lock_guard lock{_mutex};
+  return _setting.count(connection) != 0;
+}
+
+std::optional<std::uint64_t> distributed_session::held(std::uint64_t connection) const
+{
+  std::lock_guard lock{_mutex};
+  auto const it = _statements.find(connection);
+  if (it == _statements.end()) { return std::nullopt; }
+  return it->second;
+}
+
+bool distributed_session::interrupt(
+  std::uint64_t query,
+  std::function<void(std::uint64_t connection)> const& interrupt_connection) const
+{
+  std::lock_guard lock{_mutex};
+  bool runs = false;
+  for (auto const& [connection, held] : _statements) {
+    if (held != query) { continue; }
+    interrupt_connection(connection);
+    runs = true;
+  }
+  // Only the connection that numbers the distributed queries has windows that run them.
+  if (_connection && std::ranges::any_of(_by_window, [query](auto const& window) {
+        return window.second == query;
+      })) {
+    interrupt_connection(*_connection);
+    runs = true;
+  }
+  return runs;
 }
 
 void distributed_session::abort(std::uint64_t window, std::exception_ptr const& error) noexcept
@@ -216,6 +288,32 @@ void distributed_session::retire(std::uint64_t window)
                     query);
   }
   service->forget(query);
+}
+
+void distributed_session::keep_plan(std::uint64_t query, std::string description)
+{
+  std::lock_guard lock{_mutex};
+  _plan.emplace(query, std::move(description));
+  _given = query;
+}
+
+std::optional<std::string> distributed_session::take_plan(std::uint64_t query)
+{
+  std::lock_guard lock{_mutex};
+  std::optional<std::string> kept;
+  if (_plan && _plan->first <= query) {
+    if (_plan->first == query) { kept = std::move(_plan->second); }
+    _plan.reset();
+  }
+  // With the same decisions made alone the workers' descriptions would compare equal, and
+  // nothing would show that this worker did not follow the one it was given.
+  if (!kept && _given == query) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: the plan description that this worker was given for query {} is "
+      "gone, and it does not plan the query alone",
+      query);
+  }
+  return kept;
 }
 
 void distributed_session::shutdown()

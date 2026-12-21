@@ -24,8 +24,8 @@
 #include <cudf/column/column_view.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -164,7 +164,7 @@ struct membership_filter_directive {
   std::function<std::unique_ptr<cudf::column>(cudf::column_view keys,
                                               uint32_t const* prior_mask_words,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)>
+                                              ::cuda::mr::device_resource_ref mr)>
     probe;
 };
 
@@ -320,7 +320,7 @@ struct counter_readback {
 // allocations) — together with any `counters`. Fills mask.survivor_count and returns it.
 int64_t run_selection_cnt(selection_mask& mask,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr,
+                          ::cuda::mr::device_resource_ref mr,
                           counter_readback counters = {});
 
 // Expand the mask to ascending int32 survivor row ids (TierB gather map).

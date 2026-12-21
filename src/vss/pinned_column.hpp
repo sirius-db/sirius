@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/stream>
 
 #include <cstddef>

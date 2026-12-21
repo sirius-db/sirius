@@ -21,8 +21,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -65,7 +65,7 @@ struct validity_sidecar {
 cudf::column_view strip_validity(cudf::column_view input,
                                  validity_sidecar& out,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr);
+                                 ::cuda::mr::device_resource_ref mr);
 
 /// Reattach @p v to a freshly decoded column. A no-op when @p v is all_valid.
 /// @p v is not consumed: a PlanTree can be decoded more than once, so the mask
@@ -73,6 +73,6 @@ cudf::column_view strip_validity(cudf::column_view input,
 void attach_validity(cudf::column& col,
                      validity_sidecar const& v,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr);
+                     ::cuda::mr::device_resource_ref mr);
 
 }  // namespace simpatico

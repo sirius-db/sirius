@@ -27,8 +27,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/std/utility>
 #include <cuda/stream>
 
@@ -47,7 +46,7 @@ enum : uint8_t {
 //! scan the dictionary byte/decoded offsets, and aggregate the per-segment predecode prefix.
 prepared_dict_fsst prepare_dict_fsst(gpu_string_codec_run const& run,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr);
+                                     ::cuda::mr::device_resource_ref mr);
 
 //! @brief Pass 1: write each row's decoded length (from the per-dict decoded offsets) into
 //! @p d_lengths. A row whose index is past its segment's dictionary gets length 0 and sets

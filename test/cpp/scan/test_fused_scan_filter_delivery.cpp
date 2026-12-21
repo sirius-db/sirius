@@ -38,6 +38,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
@@ -297,7 +298,7 @@ sirius::membership_probe key_set_probe(
   return {[keys = std::move(keys)](cudf::column_view const& column,
                                    std::uint32_t const* prior_mask_words,
                                    ::cuda::stream_ref s,
-                                   rmm::device_async_resource_ref mr) {
+                                   ::cuda::mr::device_resource_ref mr) {
             return keys->compute_mask(column, prior_mask_words, /*device_id=*/0, s, mr);
           },
           selectivity_rank,
@@ -311,7 +312,7 @@ sirius::membership_probe declining_probe()
   return {[](cudf::column_view const&,
              std::uint32_t const*,
              ::cuda::stream_ref,
-             rmm::device_async_resource_ref) { return std::unique_ptr<cudf::column>{}; },
+             ::cuda::mr::device_resource_ref) { return std::unique_ptr<cudf::column>{}; },
           /*selectivity_rank=*/1,
           /*num_keys=*/10};
 }

@@ -55,6 +55,7 @@ class query_admission {
     counts current;
     std::size_t limit{1};
     std::uint64_t next_ticket{1};
+    std::uint64_t maintenance_epoch{};
   };
 
  public:
@@ -146,13 +147,17 @@ class query_admission {
       ++s->current.queued_queries;
       s->current.last_queued = std::chrono::steady_clock::now();
     }
-    if (kind == access::maintenance) ++s->current.maintenance_waiters;
+    // Only transitions between zero and nonzero waiters change admission priority.
+    if (kind == access::maintenance && ++s->current.maintenance_waiters == 1)
+      ++s->maintenance_epoch;
     auto remove = [&] {
       if (kind == access::query) --s->current.queued_queries;
-      if (kind == access::maintenance) --s->current.maintenance_waiters;
+      if (kind == access::maintenance && --s->current.maintenance_waiters == 0)
+        ++s->maintenance_epoch;
       s->waiting.erase(it);
     };
     try {
+      bool checked_when_ready = false;
       for (;;) {
         if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
         auto const& c = s->current;
@@ -177,13 +182,15 @@ class query_admission {
                       });
           }
         }
-        if (ready) break;
-        s->changed.wait_for(lock, std::chrono::milliseconds(20));
+        // Maintenance can revoke and restore eligibility while unlocked, even if it
+        // only lets a writer continuation pass and then cancels without running.
+        if (ready && checked_when_ready) break;
+        if (!ready) s->changed.wait_for(lock, std::chrono::milliseconds(20));
+        auto const epoch = s->maintenance_epoch;
         lock.unlock();
         check_cancel();
         lock.lock();
-        // Recheck closure and eligibility: other callers may have changed either
-        // while the cancellation callback ran.
+        checked_when_ready = ready && epoch == s->maintenance_epoch;
       }
       const auto ticket = it->ticket;
       remove();

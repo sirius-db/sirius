@@ -44,8 +44,8 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -267,8 +267,9 @@ TEST_CASE("cross-GPU compressed decode reports a fatal status from its completio
   rmm::cuda_set_device_raii target_device{rmm::cuda_device_id{f.target->get_device_id()}};
   rmm::cuda_stream target_stream;
   // How many waits on the target stream precede the completion wait depends on the copy route
-  // (a host-staged copy waits for each upload). Fail each wait in turn until a decode reaches
-  // none: the last one failed is the completion wait. The others are not checked here.
+  // (a host-staged copy waits for each upload), not on timing: the fault reports the stream busy
+  // until it fires, so the decode's drain always waits. Fail each wait in turn until a decode
+  // reaches none: the last one failed is the completion wait. The others are not checked here.
   decode_failure last_failure;
   std::size_t waits = 0;
   for (;; ++waits) {
@@ -402,7 +403,7 @@ namespace {
 /// A string column of three two-byte keys, dictionary-encoded with its key offsets stored as they
 /// are. Reading such a table back derives the key width from a host readback of those offsets.
 simpatico::compressed_table compress_string_keys(::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   constexpr std::string_view keys[] = {"AB", "CD", "EF"};
   std::string chars;

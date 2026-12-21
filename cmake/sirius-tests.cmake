@@ -44,7 +44,9 @@ add_dependencies(sirius_unittest sirius_extension_host)
 add_library(
   sirius_public_api_test OBJECT
   test/cpp/config/test_context_config.cpp
+  test/cpp/config/test_public_arrow_includes.cpp
   test/cpp/config/test_public_context.cpp
+  test/cpp/config/public_arrow_reader.c
   test/cpp/object_store_scope/test_cpp_object_store.cpp
   test/cpp/plan/test_cpp_substrait.cpp
   test/cpp/plan/substrait.c)
@@ -60,7 +62,8 @@ set_target_properties(
 target_include_directories(
   sirius_public_api_test BEFORE
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
-          ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+          ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+          ${SIRIUS_DUCKDB_SOURCE_DIR}/src/include)
 target_link_libraries(sirius_public_api_test PRIVATE sirius_core Catch2::Catch2)
 if(VCPKG_BUILD)
   set_target_properties(sirius_public_api_test
@@ -212,6 +215,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
+    test/cpp/utils/test_cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
     test/cpp/utils/sirius_extension_loader.cpp)
   target_include_directories(
@@ -238,6 +242,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--wrap=cudaMemcpyAsync"
     "LINKER:--wrap=cudaMemcpyBatchAsync"
     "LINKER:--wrap=cudaStreamSynchronize"
+    "LINKER:--wrap=cudaStreamQuery"
     "LINKER:--wrap=cuLaunchKernel"
     "LINKER:--wrap=_ZN9cucascade6memory21exclusive_stream_pool14acquire_streamENS1_21stream_acquire_policyE"
     "LINKER:--wrap=cudaMemcpyPeerAsync"
@@ -260,8 +265,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_dependencies(sirius_unittest sirius_cuda_fault_test)
 endif()
 
-# Isolated opt-in host allocation fault tests; the runner supplies exact
-# call-site ranges.
+# Isolated host allocation tests preload this helper in a child process.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_library(sirius_host_allocation_fault SHARED EXCLUDE_FROM_ALL
               test/cpp/utils/dynamic_filter_host_allocation_fault.cpp)
@@ -271,6 +275,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     PROPERTIES CXX_STANDARD 20
                CXX_STANDARD_REQUIRED ON
                CXX_SCAN_FOR_MODULES OFF)
+  add_dependencies(sirius_unittest sirius_host_allocation_fault)
 endif()
 
 set_target_properties(
@@ -292,11 +297,14 @@ target_compile_definitions(
 # sirius_distributed_unittest — the tests a change to distributed execution is
 # checked with, as a binary of their own: a header edit then compiles about 60
 # test objects and not all of sirius_unittest. A test file joins when one of its
-# cases carries one of the tags below; the first five files are what they share.
+# cases carries one of the tags below or it provides shared test coverage.
 # -----------------------------------------------------------------------------
 set(_distributed_test_sources
-    test/cpp/unittest.cpp test/cpp/utils/pipeline_conversion_test_utils.cpp
-    test/cpp/utils/s3_backend.cpp test/cpp/utils/sirius_test_env.cpp
+    test/cpp/config/test_public_execution_internal.cpp
+    test/cpp/unittest.cpp
+    test/cpp/utils/pipeline_conversion_test_utils.cpp
+    test/cpp/utils/s3_backend.cpp
+    test/cpp/utils/sirius_test_env.cpp
     test/cpp/utils/utils.cpp)
 foreach(_source IN LISTS TEST_SOURCES)
   file(

@@ -25,8 +25,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 namespace sirius::cuda::scan {
@@ -48,6 +47,6 @@ void overlay_validity_run(gpu_codec_run const& run,
                           uint32_t total_rows,
                           char const* caller,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr);
+                          ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::cuda::scan

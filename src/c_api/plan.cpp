@@ -2,6 +2,7 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "io/s3/scope_policy.hpp"
+#include "sirius/exception.hpp"
 
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -34,6 +36,8 @@ sirius_status checked(sirius_error** error, F&& operation) noexcept
       return sirius_status{SIRIUS_SUCCESS};
     } catch (const plan_input_error& e) {
       return sirius::c_api::fail(SIRIUS_INVALID_ARGUMENT, e.what(), error);
+    } catch (const sirius::not_implemented_exception& e) {
+      return sirius::c_api::fail(SIRIUS_UNSUPPORTED, e.what(), error);
     }
   });
 }
@@ -136,10 +140,14 @@ std::string describe(const sirius_plan_node& root)
       } show{result};
       std::visit(show, scan->source());
       node = nullptr;
+    } else if (const auto* value = std::get_if<filter>(&node->value)) {
+      result += "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")\n";
+      node = value->input.get();
+    } else if (const auto* collector = std::get_if<output>(&node->value)) {
+      result += "Output(name=" + quoted(collector->name) + ")\n";
+      node = collector->input.get();
     } else {
-      const auto& value = std::get<filter>(node->value);
-      result += "Filter(" + expression_text(*value.predicate, expressions, definitions) + ")\n";
-      node = value.input.get();
+      throw sirius::not_implemented_exception("Plan description does not support this plan node");
     }
     indentation += 2;
   }
@@ -270,12 +278,17 @@ sirius_status sirius_expression_compare(const sirius_expression* left,
             "Comparison operands belong to different input scopes");
     auto depth = 1 + std::max(left->depth, right->depth);
     require(depth <= max_depth, "Expression depth exceeds 256");
-    auto scope = acquire(left->scope ? left->scope.get() : right->scope.get());
+    constexpr auto size_limit = std::numeric_limits<size_t>::max();
+    const auto expanded_nodes = left->expanded_nodes >= size_limit - right->expanded_nodes
+                                  ? size_limit
+                                  : left->expanded_nodes + right->expanded_nodes + 1;
+    auto scope                = acquire(left->scope ? left->scope.get() : right->scope.get());
     return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
                                  left->nullable || right->nullable,
                                  std::move(scope),
                                  comparison{acquire(left), acquire(right), operation},
-                                 depth);
+                                 depth,
+                                 expanded_nodes);
   });
 }
 sirius_status sirius_plan_filter(const sirius_plan_node* input,
@@ -285,12 +298,31 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input && predicate, "Filter input or predicate is NULL");
+    require(!std::holds_alternative<output>(input->value),
+            "Filter input must be a nonterminal node");
     require(predicate->type == SIRIUS_TYPE_BOOLEAN, "Filter predicate is not Boolean");
     require(!predicate->scope || predicate->scope.get() == input,
             "Filter predicate belongs to another input scope");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     return new sirius_plan_node(
       acquire(input->schema.get()), filter{acquire(input), acquire(predicate)}, input->depth + 1);
+  });
+}
+sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                 const char* name,
+                                 size_t name_size,
+                                 sirius_plan_node** out_node,
+                                 sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Output input is NULL");
+    require(!std::holds_alternative<output>(input->value),
+            "Output input must be a nonterminal node");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    auto label = bytes(name, name_size);
+    require(is_valid_utf8(label), "Output name is not UTF-8");
+    return new sirius_plan_node(
+      acquire(input->schema.get()), output{std::move(label), acquire(input)}, input->depth + 1);
   });
 }
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
@@ -303,14 +335,17 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 }
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
-  return node ? (std::holds_alternative<parquet_scan>(node->value) ? SIRIUS_NODE_PARQUET_SCAN
-                                                                   : SIRIUS_NODE_FILTER)
-              : 0;
+  if (!node) { return 0; }
+  if (std::holds_alternative<parquet_scan>(node->value)) { return SIRIUS_NODE_PARQUET_SCAN; }
+  if (std::holds_alternative<filter>(node->value)) { return SIRIUS_NODE_FILTER; }
+  if (std::holds_alternative<output>(node->value)) { return SIRIUS_NODE_OUTPUT; }
+  return 0;
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {
   if (node) {
     if (auto value = std::get_if<filter>(&node->value)) { return value->input.get(); }
+    if (auto collector = std::get_if<output>(&node->value)) { return collector->input.get(); }
   }
   return nullptr;
 }

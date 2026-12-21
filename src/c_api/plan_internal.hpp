@@ -62,7 +62,13 @@ struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
 };
+struct output {
+  std::string name;
+  owner<sirius_plan_node> input;
+};
 inline constexpr size_t max_depth = 256;
+// Each occurrence of a shared operand needs its own node in the execution AST.
+inline constexpr size_t max_expanded_nodes = 100'000;
 }  // namespace sirius::c_api::plan
 
 struct sirius_schema {
@@ -81,17 +87,26 @@ struct sirius_expression {
   const sirius::c_api::plan::owner<sirius_plan_node> scope;
   const value_type value;
   const size_t depth;
+  const size_t expanded_nodes;  // Saturates at SIZE_MAX.
   sirius_expression(sirius_data_type type,
                     bool nullable,
                     sirius::c_api::plan::owner<sirius_plan_node> scope,
                     value_type value,
-                    size_t depth)
-    : type(type), nullable(nullable), scope(std::move(scope)), value(std::move(value)), depth(depth)
+                    size_t depth,
+                    size_t expanded_nodes = 1)
+    : type(type),
+      nullable(nullable),
+      scope(std::move(scope)),
+      value(std::move(value)),
+      depth(depth),
+      expanded_nodes(expanded_nodes)
   {
   }
 };
 struct sirius_plan_node {
-  using value_type = std::variant<sirius::c_api::plan::parquet_scan, sirius::c_api::plan::filter>;
+  using value_type = std::variant<sirius::c_api::plan::parquet_scan,
+                                  sirius::c_api::plan::filter,
+                                  sirius::c_api::plan::output>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

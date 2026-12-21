@@ -20,6 +20,9 @@
 #include "transparent/read_view_registry.hpp"
 
 #include <catch.hpp>
+#include <duckdb/function/table_function.hpp>
+#include <duckdb/main/connection.hpp>
+#include <duckdb/main/database.hpp>
 
 #include <algorithm>
 #include <array>
@@ -560,6 +563,58 @@ TEST_CASE("Correspondence preserves a recorded scan refusal", "[transparent][rea
   CHECK(certificate.later_checks == result.later_checks);
   CHECK(certificate.semantic_columns == result.semantic_columns);
   CHECK(certificate.evidence_scope == certificate_evidence_scope::binding_correspondence);
+}
+
+TEST_CASE("Iceberg requires complete, typed snapshot identity from get_bind_info",
+          "[transparent][read_view][iceberg][iceberg_bind_info]")
+{
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  struct binding : duckdb::TableFunctionData {
+    duckdb::BindInfo info{duckdb::ScanType::EXTERNAL};
+  } data;
+  duckdb::BoundTableFunction function;
+  function.get_bind_info = [](duckdb::TableFunctionGetBindInfoInput& input) {
+    return input.bind_data->Cast<binding>().info;
+  };
+  auto capture           = [&] { return capture_iceberg_snapshot(function, &data, *con.context); };
+  auto& options          = data.info.options;
+  options["table_uuid"]  = duckdb::Value("00000000-0000-4000-8000-000000000001");
+  options["snapshot_id"] = duckdb::Value::BIGINT(0);
+  options["schema_id"]   = duckdb::Value::INTEGER(0);
+  auto const valid       = options;
+  for (auto type : {duckdb::ScanType::EXTERNAL, duckdb::ScanType::TABLE}) {
+    data.info.type = type;
+    CAPTURE(type);
+    auto snapshot = capture();
+    REQUIRE(snapshot);
+    CHECK(snapshot->table_uuid == "00000000-0000-4000-8000-000000000001");
+    CHECK(snapshot->snapshot_id == 0);
+    CHECK(snapshot->schema_id == 0);
+
+    for (auto const& [key, value] : valid) {
+      CAPTURE(key);
+      options.erase(key);
+      CHECK_FALSE(capture());
+      options[key] = duckdb::Value(value.type());
+      CHECK_FALSE(capture());
+      options[key] = value;
+    }
+    auto reject = [&](char const* key, duckdb::Value value) {
+      CAPTURE(key, value);
+      options[key] = std::move(value);
+      CHECK_FALSE(capture());
+      options = valid;
+    };
+    reject("table_uuid", duckdb::Value::INTEGER(1));
+    reject("table_uuid", duckdb::Value(""));
+    reject("snapshot_id", duckdb::Value::INTEGER(1));
+    reject("snapshot_id", duckdb::Value::BIGINT(-1));
+    reject("schema_id", duckdb::Value::BIGINT(1));
+    reject("schema_id", duckdb::Value::INTEGER(-1));
+  }
+  data.info.type = duckdb::ScanType::PARQUET;
+  CHECK_FALSE(capture());
 }
 
 TEST_CASE("Pre-declined scan preserves an available candidate view", "[transparent][read_view]")

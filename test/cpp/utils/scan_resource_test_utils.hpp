@@ -2,8 +2,8 @@
 #pragma once
 
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <algorithm>
@@ -24,7 +24,8 @@ class tracked_scan_resource {
     // Thrown at fail_at when set; rmm::out_of_memory otherwise.
     std::exception_ptr failure;
   };
-  explicit tracked_scan_resource(rmm::device_async_resource_ref upstream, ::cuda::stream_ref stream)
+  explicit tracked_scan_resource(::cuda::mr::device_resource_ref upstream,
+                                 ::cuda::stream_ref stream)
     : state(std::make_shared<counters>()), upstream_(upstream)
   {
     state->expected_stream = stream.get();
@@ -80,6 +81,6 @@ class tracked_scan_resource {
     if (state->failure) { std::rethrow_exception(state->failure); }
     throw rmm::out_of_memory("injected scan allocation failure");
   }
-  rmm::device_async_resource_ref upstream_;
+  ::cuda::mr::device_resource_ref upstream_;
 };
 }  // namespace sirius::test

@@ -32,6 +32,10 @@ This document contains definitions of key terms and concepts used throughout the
 
 **Filter Set** - The filters DuckDB pushed into one scan, which it runs as separate filters, cheapest first, skipping row groups by zone map. Sirius evaluates their AND as the scan's predicate, in which a row that any filter excludes raises no Overflow Poison.
 
+## I
+
+**Island** - A set of GPUs whose memory pools all grant each other direct access, so that data can be copied from any GPU of the set to any other without passing through host memory. Direct pool access between GPUs in different Islands is not guaranteed. A machine whose GPUs all reach each other is one Island; a GPU that reaches no other is an Island by itself. Computed by `sirius::memory::peer_islands`.
+
 ## K
 
 **Kernel** - A CUDA compute kernel.

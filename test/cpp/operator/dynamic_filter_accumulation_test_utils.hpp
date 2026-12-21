@@ -41,6 +41,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
@@ -73,7 +75,7 @@ struct accumulated_bloom_test_access {
   static auto finish(accumulated_bloom_builder& builder,
                      rmm::cuda_device_id root,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr,
+                     ::cuda::mr::device_resource_ref mr,
                      bool force_host,
                      workspace_observation* observation = nullptr)
   {
@@ -127,23 +129,31 @@ inline void enqueue_delay(::cuda::stream_ref stream, std::chrono::milliseconds d
 
 /**
  * @brief Attaches a reservation of @p bytes in @p space to the calling thread (and @p stream) the
- * way `gpu_pipeline_task::execute` does: under cuCascade's default limit policy, which admits an
- * allocation beyond the reservation against the GPU's capacity instead of refusing it. Detaches on
- * destruction.
+ * way `gpu_pipeline_task::execute` does. Detaches on destruction.
  *
- * `sirius::op::detail::scoped_replica_reservation` is the refusing counterpart.
+ * By default an allocation beyond the reservation is admitted against the GPU's capacity, as
+ * cuCascade's default limit policy does for a task. With `beyond::REFUSED` it throws
+ * `rmm::out_of_memory`, for tests that need a task with no room to spare.
  */
 class task_reservation {
  public:
+  enum class beyond { ADMITTED, REFUSED };
+
   task_reservation(cucascade::memory::memory_space& space,
                    std::size_t bytes,
-                   ::cuda::stream_ref stream)
+                   ::cuda::stream_ref stream,
+                   beyond limit = beyond::ADMITTED)
     : _allocator{space.get_memory_resource_of<cucascade::memory::Tier::GPU>()}, _stream{stream}
   {
     REQUIRE(_allocator != nullptr);
     auto reservation = space.make_reservation_or_null(bytes);
     REQUIRE(reservation);
-    REQUIRE(_allocator->attach_reservation_to_tracker(_stream, std::move(reservation)));
+    std::unique_ptr<cucascade::memory::reservation_limit_policy> policy;
+    if (limit == beyond::REFUSED) {
+      policy = std::make_unique<cucascade::memory::fail_reservation_limit_policy>();
+    }
+    REQUIRE(_allocator->attach_reservation_to_tracker(
+      _stream, std::move(reservation), std::move(policy)));
   }
   ~task_reservation() { _allocator->reset_stream_reservation(_stream); }
   task_reservation(task_reservation const&)            = delete;
@@ -245,7 +255,7 @@ void wait_until(Predicate done, std::chrono::milliseconds timeout = std::chrono:
   cudf::column_view const& probe,
   int device,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::uint32_t const* prior_mask_words = nullptr)
 {
   auto const mask = bloom.compute_mask(probe, prior_mask_words, device, stream, mr);
