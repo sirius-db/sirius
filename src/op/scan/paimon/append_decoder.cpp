@@ -258,8 +258,11 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     }
     // uring discards hints to keep prefetch from pinning descriptors. For our flat,
     // case-sensitive projection, check the same ranges while walking the chunks.
-    auto const uring = src.datasource->io_ctx()->type() == cucascade::io::io_context_type::uring;
-    bool direct = uring && CUDF_VERSION_EQ(26, 12, 0) && options.is_enabled_case_sensitive_names();
+    auto const uring   = src.datasource->io_ctx()->type() == cucascade::io::io_context_type::uring;
+    auto const& leaves = src.metadata->schema.front().children_idx;
+    bool direct        = uring && CUDF_VERSION_EQ(26, 12, 0) &&
+                  options.is_enabled_case_sensitive_names() &&
+                  leaves.size() == src.metadata->schema.size() - 1;
     int64_t remaining = f.file_size;
     int64_t offset    = 0;
     for (auto const& rg : src.metadata->row_groups) {
@@ -277,7 +280,10 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
             col.type != field.type || col.num_values != rg.num_rows ||
             col.path_in_schema.size() != 1 || col.path_in_schema.front() != field.name)
           throw std::invalid_argument("Unsupported Paimon column chunk");
-        if (direct && !std::cmp_equal(rg.columns[i].schema_idx, i + 1)) direct = false;
+        // cuDF resolves paths through the root and finds chunks by schema index.
+        if (direct)
+          direct = std::cmp_equal(leaves[i], i + 1) && field.parent_idx == 0 &&
+                   field.children_idx.empty() && rg.columns[i].schema_idx == leaves[i];
         if (std::find(names.begin(), names.end(), field.name) != names.end()) {
           if (direct) {
             // cuDF 26.12 get_input_column_chunk_byte_ranges treats zero as no dictionary.
