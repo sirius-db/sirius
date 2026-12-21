@@ -607,8 +607,14 @@ impl SiriusModel {
                 continue;
             }
             for plan in PlanTree::try_new(plans, query)?.iter() {
-                if let Some(worker) = plan.worker {
-                    self.lookup(worker)?;
+                if let Some(worker) = plan.worker
+                    && self.store.entity(worker)?.is_none()
+                {
+                    return Err(AnalyzerError::Validation(format!(
+                        "Plan {} references missing Worker {}",
+                        plan.id.uuid(),
+                        worker.uuid(),
+                    )));
                 }
                 for edge in self.plan_edges(plan.id)? {
                     self.validate_plan_port(plan.id, edge.source)?;

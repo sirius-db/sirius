@@ -1285,6 +1285,8 @@ fn plan_edges_cannot_reference_another_plans_ports() {
 
 #[test]
 fn missing_plan_worker_is_rejected() {
+    use quent_query_engine_analyzer::AnalyzerError;
+
     let mut events = fixture();
     for event in &mut events {
         if let E::Plan(s::PlanEvent::Declaration { worker_id, .. }) = &mut event.data {
@@ -1294,7 +1296,11 @@ fn missing_plan_worker_is_rejected() {
     let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
         .err()
         .unwrap();
-    assert!(error.to_string().contains(&id(99).to_string()), "{error}");
+    let AnalyzerError::Validation(message) = error else {
+        panic!("expected a validation error, got {error}");
+    };
+    assert!(message.contains(&format!("Plan {}", id(5))), "{message}");
+    assert!(message.contains(&format!("Worker {}", id(99))), "{message}");
 }
 
 #[test]
