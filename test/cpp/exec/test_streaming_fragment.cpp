@@ -231,9 +231,33 @@ TEST_CASE_METHOD(fragment_fixture,
 
   con->BeginTransaction();
   try {
+    auto runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    REQUIRE(runtime);
+    auto& registry = runtime->get_query_lifecycle_registry();
+    auto before    = registry.completed_count();
+    std::shared_ptr<sirius::pipeline::completion_handler> completion;
+    struct reset_hook {
+      duckdb::SiriusContext& runtime;
+      ~reset_hook() { runtime.window_repository_hook_for_testing = {}; }
+    } reset{*runtime};
+    runtime->window_repository_hook_for_testing = [&](auto id) {
+      completion = runtime->window_completion(id);
+    };
+    {
+      streaming_fragment abandoned(*con->context, spec);
+      abandoned.build();
+    }
+    CHECK_FALSE(completion);
+    CHECK(registry.completed_count() == before);
+
     streaming_fragment fragment(*con->context, std::move(spec));
     fragment.build();
     fragment.run();
+    REQUIRE(completion);
+    CHECK(completion->execution_owner == std::this_thread::get_id());
+    CHECK(registry.completed_count() == before + 1);
+    CHECK(registry.size() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
 
     REQUIRE(fragment.output_batch_count(0) > 0);
     REQUIRE(fragment.output_row_count(0) == kLeafRows);

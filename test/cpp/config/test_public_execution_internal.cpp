@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" int sirius_test_read_arrow_batch(sirius_batch_reader** reader);
@@ -239,6 +240,73 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
   CHECK(slot == nullptr);
   CHECK(execution == nullptr);
   CHECK(reader.release == nullptr);
+}
+
+TEST_CASE("public schema is ready before retirement but reading a batch waits for it",
+          "[public_context][isolated_context][start]")
+{
+  using namespace std::chrono_literals;
+  auto context      = make_c_context();
+  auto& runtime     = *context->engine;
+  auto& queries     = runtime.get_query_lifecycle_registry();
+  auto const before = queries.completed_count();
+  prepare_c_scan(*context).reset();
+  CHECK(queries.completed_count() == before);
+  CHECK(runtime.admission_counts().active_queries == 0);
+
+  // Keep a borrower alive past the sink's final batch. The reader must wait for retirement.
+  std::promise<sirius::query_id_t> opened;
+  std::promise<void> resume;
+  auto resumed                               = resume.get_future();
+  auto opening                               = opened.get_future();
+  runtime.window_repository_hook_for_testing = [&](auto id) {
+    opened.set_value(id);
+    if (resumed.wait_for(10s) != std::future_status::ready)
+      throw std::runtime_error("no borrower registered");
+  };
+  auto prepared             = prepare_c_scan(*context, true);
+  auto* slot                = prepared.release();
+  sirius_execution* started = nullptr;
+  ArrowArrayStream reader{};
+  auto status = start_stream(&slot, &started, &reader, nullptr);
+  prepared.reset(slot);
+  auto execution = own<sirius_execution_destroy>(started);
+  auto stream    = own<release_reader>(&reader);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  REQUIRE(opening.wait_for(10s) == std::future_status::ready);
+  auto const id = opening.get();
+  auto lease    = queries.try_acquire_work(id);
+  resume.set_value();
+  REQUIRE(lease);
+  auto const deadline = std::chrono::steady_clock::now() + 10s;
+  while (queries.accepts_work(id) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  REQUIRE(queries.state(id) == sirius::exec::query_lifecycle_state::quiescing);
+
+  std::promise<int> schema_status;
+  auto schema_ready  = schema_status.get_future();
+  auto read          = std::async(std::launch::async, [&] {
+    ArrowSchema schema{};
+    auto result = reader.get_schema(&reader, &schema);
+    if (schema.release) schema.release(&schema);
+    schema_status.set_value(result);
+    ArrowArray batch{};
+    auto code = reader.get_next(&reader, &batch);
+    auto rows = batch.length;
+    if (batch.release) batch.release(&batch);
+    return std::pair{code, rows};
+  });
+  auto const ready   = schema_ready.wait_for(5s);
+  auto const blocked = read.wait_for(20ms);
+  lease.reset();
+  REQUIRE(ready == std::future_status::ready);
+  CHECK(schema_ready.get() == 0);
+  CHECK(blocked == std::future_status::timeout);
+  CHECK(read.get() == std::pair{0, int64_t{2}});
+  CHECK_FALSE(runtime.window_completion(id));
+  CHECK(runtime.admission_counts().active_queries == 0);
+  CHECK(queries.completed_count() == before + 1);
 }
 
 TEST_CASE("public execution can be destroyed while queued for admission",
