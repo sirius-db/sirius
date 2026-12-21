@@ -37,6 +37,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -447,8 +448,10 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
 std::unique_ptr<operator_data> sirius_physical_exchange_source::execute(
   const operator_data& input, ::cuda::stream_ref /*stream*/)
 {
-  return std::make_unique<pipelineable_operator_data>(
-    dynamic_cast<const pipelineable_operator_data&>(input).get_data_batches());
+  // The next inline operator gets no preparation pass. A spill selected before the
+  // repository pop can still run, so keep the readers across replacement of the input.
+  return dynamic_cast<const pipelineable_operator_data&>(input).forward_with_read_only_locks(
+    std::nullopt);
 }
 
 std::size_t sirius_physical_exchange_source::no_history_peak_memory_estimate(

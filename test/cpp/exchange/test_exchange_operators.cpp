@@ -19,6 +19,7 @@
 
 #include "catch.hpp"
 #include "creator/task_creator.hpp"
+#include "data/convertible_data_batch.hpp"
 #include "data/data_repository_manager_registry.hpp"
 #include "downgrade/downgrade_executor.hpp"
 #include "exchange/all_gather.hpp"
@@ -32,8 +33,10 @@
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
+#include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_top_n_merge.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
+#include "op/sort_range_layout.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -46,10 +49,12 @@
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <cucascade/data/data_repository.hpp>
 #include <duckdb.hpp>
+#include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
 #include <algorithm>
@@ -875,6 +880,73 @@ TEST_CASE("an exchange source queues arrivals where they can be spilled, while i
   REQUIRE(source.get_next_task_input_data() != nullptr);
   sink.finalize_operator();
   CHECK(source.all_ports_empty());
+}
+
+TEST_CASE("an exchange group stays on the GPU through inline sort partition",
+          "[exchange][operators][exchange_input_protection]")
+{
+  workers c(1);
+  rmm::cuda_stream stream;
+  auto const query = sirius::make_query_id(42);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(query);
+  cucascade::shared_data_repository repo;
+  sirius_physical_exchange_source source(key_value_types(), 0, c.all[0].service, 9, {0}, false);
+  sirius_physical_exchange_sink sink(
+    key_value_types(), 0, c.all[0].service, 9, exchange_spec{.routing = mode::broadcast});
+  source.group_batches(MiB);
+  source.set_query_lifecycle(lifecycle);
+  source.add_port("default",
+                  std::make_unique<sirius::op::sirius_physical_operator::port>(
+                    sirius::op::MemoryBarrierType::PIPELINE, &repo, nullptr, nullptr));
+  auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, true});
+  pipeline->set_query_id(query);
+  source.set_pipeline(pipeline);
+  sink_batch(sink, key_value_batch(0, 0));
+  sink_batch(sink, key_value_batch(0, 1));
+  sink.finalize_operator();
+
+  // The downgrade executor can select both batches before the source pops them.
+  sirius::convertible_data_batch_provider provider(&repo);
+  auto spills = provider.get_all_convertible(env().gpu, true);
+  REQUIRE(spills.size() == 2);
+  auto input = source.get_next_task_input_data();
+  REQUIRE(input);
+  REQUIRE(repo.total_size() == 0);
+  input->prepare_for_processing(env().gpu, stream);
+  input = source.execute(*input, stream);
+
+  // Resume only the last spill. Losing the readers here leaves the first batch on the
+  // GPU and the second on the host when SORT_PARTITION takes its input.
+  auto late_spill = std::async(std::launch::async, [&] {
+    return spills.back()->convert({env().host}, stream, *env().mgr, false).has_value();
+  });
+  CHECK_FALSE(late_spill.get());
+
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  orders.emplace_back(
+    duckdb::OrderType::ASCENDING,
+    duckdb::OrderByNullType::NULLS_LAST,
+    duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::BIGINT, 0));
+  sirius::op::sirius_physical_sort_partition partition(
+    key_value_types(), std::move(orders), {0, 1}, 0);
+  auto layout = std::make_shared<sirius::op::sort_range_layout>();
+  std::vector<std::unique_ptr<cudf::column>> boundary;
+  boundary.push_back(
+    numeric_column<std::int64_t>(cudf::data_type{cudf::type_id::INT64}, {rows_per_batch}));
+  layout->set_partitions(2, std::make_unique<cudf::table>(std::move(boundary)), {}, {});
+  partition.set_range_layout(layout);
+  input              = partition.execute(*input, stream);
+  auto const& result = dynamic_cast<sirius::op::sort_partition_output&>(*input);
+  REQUIRE(result.partitions == std::vector<std::size_t>{0, 1});
+  REQUIRE(result.get_data_batches().size() == 2);
+  for (int i = 0; i < 2; ++i) {
+    std::vector<std::int64_t> expected(rows_per_batch);
+    std::iota(expected.begin(), expected.end(), i * rows_per_batch);
+    CHECK(keys_of(*result.get_data_batches()[i]) == expected);
+    CHECK(spills[i]->convert({env().host}, stream, *env().mgr, false).has_value());
+  }
 }
 
 TEST_CASE("an ordered gather's batches spill while they wait, and come out in DuckDB's order",
