@@ -719,12 +719,18 @@ TEST_CASE("hash_join streamed RIGHT: a build attempt that runs out of memory kee
   auto const spec =
     GENERATE(std::optional<count_spec>{count_spec{0, 1, 0}}, std::optional<count_spec>{});
 
+  // The join keeps its table in the build space. Track that allocator as well as cuDF temporaries.
+  failing_allocator allocator;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(
+    1, {.gpu_resource_factory = [&](int, std::size_t) {
+      return ::cuda::mr::any_device_resource{allocator.resource};
+    }});
+  auto& space = *manager->get_memory_space(Tier::GPU, 0);
+
   // The device bytes the join still holds after the first attempt of its build task, and whether
   // that attempt ran to its end. The attempt fails its fail_at-th allocation, if it gets that far.
   auto const held_after = [&](std::optional<std::size_t> fail_at) {
-    failing_allocator allocator;
-    auto h      = make_harness(spec);
-    auto& space = *gpu_space();
+    auto h = make_harness(spec);
     size_as_build_probe(*h, 1);
     h->hash_join->push_data_batch_partitioned("build", make_batch({k_build}, space), 0);
     h->hash_join->push_data_batch_partitioned("default", probe_batch(k_probe[0], space), 0);
@@ -734,7 +740,7 @@ TEST_CASE("hash_join streamed RIGHT: a build attempt that runs out of memory kee
     auto tasks = create_tasks(*h);
     REQUIRE(tasks.size() == 1);
     auto const stream = default_stream();
-    tasks[0]->prepare_for_processing(gpu_space(), stream);
+    tasks[0]->prepare_for_processing(&space, stream);
     auto const before = allocator.resource.state->live;
     if (fail_at) { allocator.fail_next(*fail_at); }
     bool ended = true;
