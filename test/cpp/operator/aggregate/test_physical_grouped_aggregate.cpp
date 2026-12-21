@@ -42,7 +42,7 @@ using namespace sirius::test::operator_utils;
 TEMPLATE_TEST_CASE(
   "sirius_physical_grouped_aggregate grouped aggregates data_batch with single partition key, "
   "multiple aggregations on numerics",
-  "[physical_grouped_aggregate]",
+  "[physical_grouped_aggregate][partial_aggregate_readers]",
   int32_t,
   int64_t,
   float,
@@ -80,8 +80,11 @@ TEMPLATE_TEST_CASE(
                                                        std::move(agg_result.groups),
                                                        num_groups);
 
-  auto outputs =
-    grouped_aggregator.execute(pipelineable_operator_data({input_batch}), default_stream());
+  pipelineable_operator_data input({input_batch});
+  const bool prepared = GENERATE(false, true);
+  if (prepared) input.prepare_for_processing(space, stream);
+  auto outputs = grouped_aggregator.execute(input, stream);
+  CHECK(input_batch->get_read_only_count() == (prepared ? 1 : 0));
 
   // Verify we got one output batch
   REQUIRE(dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches().size() == 1);

@@ -19,6 +19,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "op/key_preparation.hpp"
+#include "op/view_reader.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
@@ -33,6 +34,20 @@
 #include <type_traits>
 
 namespace sirius::op {
+namespace {
+struct window_owner {
+  std::shared_ptr<cudf::table> results;
+  view_reader input;
+
+  void record_reader_event(::cuda::stream_ref stream) const
+  {
+    if (auto* ro = std::get_if<cucascade::read_only_data_batch>(&input))
+      ro->record_reader_event(stream);
+    else
+      std::get<1>(input)->record_reader_event(stream);
+  }
+};
+}  // namespace
 
 // A window of aggregates over the whole partition.
 sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> output_types,
@@ -310,8 +325,9 @@ std::size_t sirius_physical_window::no_history_peak_memory_estimate(input_stats 
 std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
   window_framed_task_data const& task_data, ::cuda::stream_ref stream)
 {
-  auto const& framed      = std::get<framed_mode>(_mode);
-  auto ro_batches         = task_data.get_read_only_batches();
+  auto const& framed = std::get<framed_mode>(_mode);
+  pipelineable_operator_data::readers transient;
+  auto const ro_batches   = task_data.read_only_batch_view(transient);
   auto const primary_slot = task_data.primary_slot();
   if (primary_slot >= ro_batches.size()) {
     throw internal_exception(
@@ -400,14 +416,9 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
   std::vector<cudf::size_type> payload(_input_width);
   std::iota(payload.begin(), payload.end(), 0);
   cudf::table_view const visible{{primary_table.select(payload), results->view()}};
-  struct window_owner {
-    std::shared_ptr<cudf::table> results;
-    cucascade::read_only_data_batch input;
-    void record_reader_event(::cuda::stream_ref s) const { input.record_reader_event(s); }
-  };
   auto const primary_bytes = primary_ro.get_data()->get_size_in_bytes();
   auto const out_bytes     = memory::saturating_add(primary_bytes, results->alloc_size());
-  window_owner owner{std::move(results), std::move(primary_ro)};
+  window_owner owner{std::move(results), take_view_reader(task_data, transient, primary_slot)};
   auto out_batch = make_data_batch_from_view(
     visible, std::move(owner), out_bytes, space, stream, batch_telemetry());
   return std::make_unique<pipelineable_operator_data>(
@@ -423,7 +434,8 @@ std::unique_ptr<operator_data> sirius_physical_window::execute(operator_data con
     return execute_framed_partition(*framed_data, stream);
   }
   auto const& data = dynamic_cast<pipelineable_operator_data const&>(input);
-  auto batches     = data.get_read_only_batches();
+  pipelineable_operator_data::readers transient;
+  auto const batches = data.read_only_batch_view(transient);
   std::vector<std::shared_ptr<cucascade::data_batch>> output;
   for (auto& batch : batches) {
     auto table  = get_cudf_table_view(batch);
@@ -496,13 +508,8 @@ std::unique_ptr<operator_data> sirius_physical_window::execute(operator_data con
     std::vector<cudf::size_type> payload(_input_width);
     std::iota(payload.begin(), payload.end(), 0);
     cudf::table_view const visible{{table.select(payload), results->view()}};
-    struct window_owner {
-      std::shared_ptr<cudf::table> results;
-      cucascade::read_only_data_batch input;
-      void record_reader_event(::cuda::stream_ref s) const { input.record_reader_event(s); }
-    };
     auto bytes = memory::saturating_add(input_bytes, results->alloc_size());
-    window_owner owner{std::move(results), std::move(batch)};
+    window_owner owner{std::move(results), take_view_reader(data, transient, output.size())};
     output.push_back(make_data_batch_from_view(
       visible, std::move(owner), bytes, space, stream, batch_telemetry()));
   }
