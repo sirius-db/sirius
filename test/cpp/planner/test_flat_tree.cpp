@@ -54,7 +54,9 @@ namespace {
  * @return Bound column reference expression for `canonical(leaf, col)`.
  */
 unique_ptr<Expression> int_col(std::size_t leaf, idx_t col)
-{ return flat::column(LogicalType::INTEGER, flat::canonical(leaf, col)); }
+{
+  return flat::column(LogicalType::INTEGER, flat::canonical(leaf, col));
+}
 
 /**
  * @brief Build a canonical @c LogicalType::BOOLEAN column reference for a flat-tree leaf.
@@ -64,7 +66,9 @@ unique_ptr<Expression> int_col(std::size_t leaf, idx_t col)
  * @return Bound column reference expression for `canonical(leaf, col)`.
  */
 unique_ptr<Expression> bool_col(std::size_t leaf, idx_t col)
-{ return flat::column(LogicalType::BOOLEAN, flat::canonical(leaf, col)); }
+{
+  return flat::column(LogicalType::BOOLEAN, flat::canonical(leaf, col));
+}
 
 /**
  * @brief Build a bound equality predicate comparing @p lhs against integer literal @p value.
@@ -88,7 +92,9 @@ unique_ptr<Expression> eq_const(unique_ptr<Expression> lhs, int32_t value)
  * @return Bound default cast expression targeting @c LogicalType::TINYINT.
  */
 unique_ptr<Expression> throwing_cast(unique_ptr<Expression> child)
-{ return BoundCastExpression::AddDefaultCastToType(std::move(child), LogicalType::TINYINT); }
+{
+  return BoundCastExpression::AddDefaultCastToType(std::move(child), LogicalType::TINYINT);
+}
 
 /**
  * @brief Build a throwing comparison `CAST(@p col AS TINYINT) > @p value`.
@@ -117,7 +123,9 @@ unique_ptr<Expression> throwing_cmp(unique_ptr<Expression> col, int8_t value)
 unique_ptr<Expression> combine(ExpressionType type,
                                unique_ptr<Expression> a,
                                unique_ptr<Expression> b)
-{ return make_uniq<BoundConjunctionExpression>(type, std::move(a), std::move(b)); }
+{
+  return make_uniq<BoundConjunctionExpression>(type, std::move(a), std::move(b));
+}
 
 /**
  * @brief Combine @p a and @p b into a conjunction in forward or swapped operand order.
@@ -168,7 +176,9 @@ unique_ptr<Expression> throwing_conj(ExpressionType type,
  * @return Bound conjunction expression that satisfies @c flat::can_throw.
  */
 unique_ptr<Expression> throwing_conj(ExpressionType type, bool swapped)
-{ return throwing_conj(type, int_col(0, 0), int_col(0, 1), swapped); }
+{
+  return throwing_conj(type, int_col(0, 0), int_col(0, 1), swapped);
+}
 
 /**
  * @brief Build a non-throwing conjunction pairing two constant equalities on @p a_col and
@@ -199,7 +209,9 @@ unique_ptr<Expression> safe_conj(ExpressionType type,
  * @return Bound non-throwing conjunction expression.
  */
 unique_ptr<Expression> safe_conj(ExpressionType type, bool swapped)
-{ return safe_conj(type, int_col(0, 0), int_col(0, 1), swapped); }
+{
+  return safe_conj(type, int_col(0, 0), int_col(0, 1), swapped);
+}
 
 /**
  * @brief Wrap @p child in a logical negation (@c ExpressionType::OPERATOR_NOT).

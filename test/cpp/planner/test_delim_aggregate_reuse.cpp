@@ -277,7 +277,9 @@ lineitem_scans find_lineitem_scans(LogicalOperator& plan)
 
 /// The optional filter `l_partkey IN (1, 2)`, as DuckDB adds one to prune a scan.
 void add_optional_partkey_filter(LogicalGet& get)
-{ sirius::test::add_optional_in_filter(get, "l_partkey", {Value::BIGINT(1), Value::BIGINT(2)}); }
+{
+  sirius::test::add_optional_in_filter(get, "l_partkey", {Value::BIGINT(1), Value::BIGINT(2)});
+}
 
 void collect_lambdas(LogicalOperator& op, std::vector<BoundLambdaExpression*>& found)
 {
@@ -621,7 +623,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
   std::string const safe_cond =
     "(CASE WHEN l_suppkey > 5 THEN true ELSE l_partkey > 10 END) AND "
     "(CASE WHEN l_suppkey > 3 THEN true ELSE l_partkey > 20 END)";
-  auto const safe_query       = q17_shape(
+  auto const safe_query = q17_shape(
     "AND " + safe_cond, "0.2 * avg(l_quantity)", "l_partkey = p_partkey AND " + safe_cond);
   check_rewrites(safe_query, 1, [&](LogicalOperator& plan) {
     auto* const sub_filter = find_subquery_lineitem_filter(plan);

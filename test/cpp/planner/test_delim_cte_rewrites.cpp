@@ -144,8 +144,8 @@ struct delim_rewrites_fixture {
   {
     auto cfg = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "config" / "data" /
                "minimal.yaml";
-    db       = sirius::test::open_sirius_db(db_dir.file("delim_rewrites.db").c_str(), cfg);
-    con      = std::make_unique<Connection>(*db);
+    db  = sirius::test::open_sirius_db(db_dir.file("delim_rewrites.db").c_str(), cfg);
+    con = std::make_unique<Connection>(*db);
     for (char const* sql :
          {"CREATE TABLE nations (nk INTEGER, region VARCHAR)",
           "INSERT INTO nations SELECT range, 'R' || (range % 5) FROM range(25)",
@@ -182,12 +182,16 @@ std::string const selective_outer = "nations n WHERE n.region = 'R1'";
 
 std::string scalar_query(std::string const& subquery = "(SELECT sum(sa.amount)" + rows() + ")",
                          std::string const& outer    = selective_outer)
-{ return "SELECT n.nk, " + subquery + " AS revenue FROM " + outer; }
+{
+  return "SELECT n.nk, " + subquery + " AS revenue FROM " + outer;
+}
 
 std::string twin_query(std::string const& subquery  = "(SELECT sum(sa.amount)" + rows() + ")",
                        std::string const& predicate = "EXISTS (SELECT 1" + rows() + ")",
                        std::string const& outer     = selective_outer)
-{ return scalar_query(subquery, outer) + " AND " + predicate; }
+{
+  return scalar_query(subquery, outer) + " AND " + predicate;
+}
 
 void collect_sales_scans(LogicalOperator& op, std::vector<LogicalGet*>& found)
 {
@@ -235,7 +239,9 @@ sales_scans find_sales_scans(LogicalOperator& plan)
 
 /// The optional filter `s_sk IN (1, 2)`, as DuckDB adds one to prune a scan.
 void add_optional_supplier_filter(LogicalGet& get)
-{ sirius::test::add_optional_in_filter(get, "s_sk", {Value::INTEGER(1), Value::INTEGER(2)}); }
+{
+  sirius::test::add_optional_in_filter(get, "s_sk", {Value::INTEGER(1), Value::INTEGER(2)});
+}
 
 }  // namespace
 
@@ -278,7 +284,7 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   auto const [label, sql]    = GENERATE_COPY(table<std::string, std::string>({
     // A NULL key matches a NULL key in the EXISTS, and no key in the subquery's `=`.
     {"null-safe EXISTS",
-     twin_query(subquery,
+        twin_query(subquery,
                 "EXISTS (SELECT 1" +
                   rows("sales sa, customers c, suppliers s",
                        "c.c_nk = s.s_nk",
@@ -286,11 +292,11 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
                   ")")},
     // A group the HAVING rejects still has rows for the EXISTS.
     {"HAVING",
-     twin_query("(SELECT sum(sa.amount)" + rows() + " HAVING sum(sa.amount) > 10)", exists)},
+        twin_query("(SELECT sum(sa.amount)" + rows() + " HAVING sum(sa.amount) > 10)", exists)},
     // COUNT has a value, 0, for a key without rows.
     {"COUNT", twin_query("(SELECT count(*)" + rows() + ")", exists)},
     {"a filter only the EXISTS has",
-     twin_query(subquery,
+        twin_query(subquery,
                 "EXISTS (SELECT 1" +
                   rows("sales sa, customers c, suppliers s",
                        "c.c_nk = s.s_nk",
@@ -298,7 +304,7 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
                        " AND sa.amount > 5") +
                   ")")},
     {"a filter only the subquery has",
-     twin_query("(SELECT sum(sa.amount)" +
+        twin_query("(SELECT sum(sa.amount)" +
                   rows("sales sa, customers c, suppliers s",
                        "c.c_nk = s.s_nk",
                        "s.s_nk = n.nk",
@@ -308,19 +314,19 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
     {"NOT EXISTS", twin_query(subquery, "NOT " + exists)},
     {"EXISTS under OR", twin_query(subquery, "(" + exists + " OR n.nk = 3)")},
     {"another key column",
-     twin_query(subquery,
+        twin_query(subquery,
                 "EXISTS (SELECT 1" +
                   rows("sales sa, customers c, suppliers s", "c.c_nk = s.s_nk", "c.ck = n.nk") +
                   ")")},
     // Not provably the same rows: the two sides are compared table by table, in order.
     {"another table order",
-     twin_query(subquery, "EXISTS (SELECT 1" + rows("customers c, sales sa, suppliers s") + ")")},
+        twin_query(subquery, "EXISTS (SELECT 1" + rows("customers c, sales sa, suppliers s") + ")")},
     // Without the EXISTS the delim CTE would hold every outer row.
     {"an outer side with no other selection", twin_query(subquery, exists, "nations n WHERE true")},
     {"a large outer side", twin_query(subquery, exists, "many_nations n WHERE n.region = 'R1'")},
     // Two small scans, 225 rows in total, whose join can produce up to 5000.
     {"an outer side whose join can multiply its rows",
-     twin_query(subquery, exists, "nations n, suppliers x WHERE n.nk < x.sk")},
+        twin_query(subquery, exists, "nations n, suppliers x WHERE n.nk < x.sk")},
   }));
   CAPTURE(label, sql);
   auto const before = bound(*con, sql, {});

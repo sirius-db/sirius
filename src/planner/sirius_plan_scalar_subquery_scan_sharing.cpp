@@ -757,7 +757,9 @@ struct scan_schema_key_hash {
  * @return A @c scan_schema_key holding @p scan's function name, returned types, and column names.
  */
 scan_schema_key schema_of(duckdb::LogicalGet const& scan)
-{ return {scan.function.GetName(), scan.returned_types, scan.names}; }
+{
+  return {scan.function.GetName(), scan.returned_types, scan.names};
+}
 
 /**
  * @brief Hash functor for @c scan_source delegating to @c scan_source::hash.

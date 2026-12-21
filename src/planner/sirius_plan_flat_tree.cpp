@@ -55,16 +55,24 @@ using duckdb::TableIndex;
 using duckdb::unique_ptr;
 
 unique_ptr<Expression> column(LogicalType const& type, ColumnBinding binding)
-{ return duckdb::make_uniq<duckdb::BoundColumnRefExpression>(type, binding); }
+{
+  return duckdb::make_uniq<duckdb::BoundColumnRefExpression>(type, binding);
+}
 
 bool is_column(Expression const& expression)
-{ return expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF; }
+{
+  return expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+}
 
 ColumnBinding binding_of(Expression const& expression)
-{ return expression.Cast<duckdb::BoundColumnRefExpression>().Binding(); }
+{
+  return expression.Cast<duckdb::BoundColumnRefExpression>().Binding();
+}
 
 ColumnBinding canonical(std::size_t leaf, duckdb::idx_t column)
-{ return ColumnBinding(TableIndex(leaf), ProjectionIndex(column)); }
+{
+  return ColumnBinding(TableIndex(leaf), ProjectionIndex(column));
+}
 
 /// @p expression over the tree's leaf columns, or null when it reads a column the tree does not
 /// output or is volatile (it would be compared, not evaluated, but two calls are not equal).
@@ -342,7 +350,9 @@ std::optional<scan_source> capture_scan_source(duckdb::ClientContext& context,
 }
 
 std::size_t scan_source::hash() const noexcept
-{ return identity ? static_cast<std::size_t>(identity->fingerprint.hash) : 0; }
+{
+  return identity ? static_cast<std::size_t>(identity->fingerprint.hash) : 0;
+}
 
 bool scan_source::operator==(scan_source const& other) const
 {
@@ -525,7 +535,9 @@ equality_classes classes_of(std::span<std::pair<ColumnBinding, ColumnBinding> co
  *         @c same_predicate; @c false otherwise.
  */
 bool same_multiset(std::span<Expression const* const> a, std::span<Expression const* const> b)
-{ return a.size() == b.size() && match_predicates(a, b).has_value(); }
+{
+  return a.size() == b.size() && match_predicates(a, b).has_value();
+}
 
 /// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
 /// scans.
