@@ -5,6 +5,7 @@ target_sources(
           batch_io.cpp
           batch_retirement.cpp
           bounded_inbox.cpp
+          local_exchange_runtime.cpp
           distributed_session.cpp
           exchange_background.cpp
           exchange_runtime.cpp
