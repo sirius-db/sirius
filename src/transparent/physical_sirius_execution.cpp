@@ -388,10 +388,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         // Rebuild a fresh Sirius physical plan for this execution. DuckDB may reuse
         // the same prepared physical operator across multiple EXECUTE calls.
         //
-        // Prefer LogicalOperator::Copy when the plan supports it (cheap deep clone
-        // via serialization). When the plan contains a non-serializable LogicalGet,
-        // fall back to re-parsing + re-binding the unbound SQL statement, which
-        // exercises the same bind path the very first run did.
+        // Copy the template when there is one. Otherwise plan the SQL again, through the
+        // optimizer hooks when the first planning went through them.
         duckdb::unique_ptr<duckdb::LogicalOperator> fresh_plan;
         auto rebuild_origin   = candidate_origin::replan;
         bool copied_from_hook = false;
@@ -409,10 +407,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
             logical_plan_.reset();
           }
         }
-        if (!fresh_plan) {
-          // Suppress the optimizer hooks for this nested replan (the guard is a
-          // no-op when Sirius has no per-connection state registered).
-          duckdb::SiriusContext::InternalQueryGuard guard(context.client);
+        auto const plan_from_sql = [&] {
           duckdb::Parser parser(context.client);
           parser.ParseQuery(query_sql_);
           if (parser.statements.size() != 1) {
@@ -422,12 +417,39 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           duckdb::Planner duckdb_planner(context.client);
           duckdb_planner.CreatePlan(std::move(parser.statements[0]));
           duckdb::Optimizer optimizer(*duckdb_planner.binder, context.client);
-          fresh_plan = optimizer.Optimize(std::move(duckdb_planner.plan));
+          return optimizer.Optimize(std::move(duckdb_planner.plan));
+        };
+        // Planned again with the optimizer hooks, the statement gets the plan its first planning
+        // captured: the same rewrites, footer statistics and CTE reader proofs.
+        std::shared_ptr<sirius::planner::delim_cte_proofs const> replanned_proofs;
+        bool replanned_with_hooks = false;
+        auto conn_state           = duckdb::get_sirius_connection_state(context.client);
+        // The copy-failure injection leaves the rebuild only the replan without the hooks.
+        if (!fresh_plan && conn_state && !query_sql_.empty() &&
+            logical_plan_origin_ == candidate_origin::copy &&
+            read_view_injection_stage != "execute_copy_fails") {
+          duckdb::SiriusConnectionState::nested_planning nested(*conn_state);
+          (void)plan_from_sql();
+          fresh_plan = conn_state->take_captured_plan_if_current();
+          if (fresh_plan) {
+            replanned_proofs = conn_state->take_captured_cte_reader_proofs_if_current();
+            // The rebuilt plan is validated against the first planning's views, not its own.
+            (void)conn_state->take_captured_original_views_if_current();
+            rebuild_origin       = candidate_origin::copy;
+            replanned_with_hooks = true;
+          }
+        }
+        if (!fresh_plan) {
+          // Suppress the optimizer hooks for this nested replan (the guard is a
+          // no-op when Sirius has no per-connection state registered).
+          duckdb::SiriusContext::InternalQueryGuard guard(context.client);
+          fresh_plan = plan_from_sql();
         }
         sirius::planner::sirius_physical_plan_generator planner(
           context.client, {{sirius::value_of(window->query_id())}, 0});
         // A copy of the hook-captured plan keeps its CTE_REF indexes, so its proofs still hold.
         if (copied_from_hook) { planner.cte_reader_proofs = cte_reader_proofs_; }
+        if (replanned_with_hooks) { planner.cte_reader_proofs = replanned_proofs; }
         planner.copy_statement_sql = query_sql_;
         sirius_plan                = planner.create_plan(std::move(fresh_plan));
         if (read_view_injection_stage == "execute") {
