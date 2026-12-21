@@ -97,6 +97,10 @@ DATA=<SF10000 dataset> REF=<its expected answers> setsid nohup ~/dsirius-tpch/di
   behind; a job whose run was killed cancels itself within 11 minutes.
 - **Exit status:** 0 the run passed, 1 it failed or `plan`/`preflight` refused it, 2 wrong arguments or
   settings, 75 not started for lack of a healthy node.
+- **Inside a Slurm job that holds the node** (the sirius-ci nightly), `LAUNCHER=local` runs each session
+  on the machine the script runs on: the gateway and `scripts/sirius_node.sh` (one rank per GPU the job
+  sees) instead of a job of its own. The node check is then only written to the log, and the `ss`
+  check refuses a session while an old gateway or rank holds the ports.
 
 ## Results
 

@@ -4,7 +4,8 @@
 # fresh ranks. A query's answer is written as a Parquet file, so its time has no printing of rows in it. Then it
 # removes the spill files the jobs left.
 # Run it on the Slurm head node from a copy of test/performance under $HOME: the head node does not mount
-# /scratch (README.md).
+# /scratch (README.md). With LAUNCHER=local it runs everything on the machine it runs on instead, for a run
+# inside a Slurm job that already holds the node (the sirius-ci nightly).
 #
 # Usage: DATA=<dataset folder> REF=<expected answers> run_tpch.sh <run name> <scale: sf10k | sf30k | sf100k> [queries] [runs per query]
 #   DATA: the TPC-H Parquet dataset of that scale, one subfolder per table, on a file system the node mounts.
@@ -13,7 +14,7 @@
 #            ";", for example "9" (Q9 alone), "1,6,12" or "1-8;9;10-22".
 #   runs per query: default 2 at sf10k and sf30k, 1 at sf100k.
 # Settings: DATA, REF, CHECKOUT, SPILL_ROOT, OUT_ROOT, ANSWERS_ROOT, BRANCH, COMMIT, CACHE_ROOT, PIXI_HOME, PARTITION,
-#   NET_DEVICE, IB_DEVICES in settings.sh.
+#   NET_DEVICE, IB_DEVICES, LAUNCHER in settings.sh.
 # Env: CONFIG (Sirius yaml; default per scale), TIMEOUT (statement timeout in s), TIME_LIMIT (Slurm limit of one
 #   session; default 00:30:00 at sf10k, 01:00:00 above), CAND (candidate nodes, comma separated; default: idle nodes
 #   of PARTITION), CLEAN=0 to keep the spill files, KEEP_ANSWERS=1 to keep the answers that match,
@@ -29,12 +30,13 @@ export PATH=/cm/local/apps/slurm/current/bin:$PATH
 KIT=${KIT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$KIT/settings.sh"
 die() { echo "run_tpch: $*" >&2; exit 2; }
-[ $# -ge 2 ] || { sed -n 2,24p "${BASH_SOURCE[0]}"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,26p "${BASH_SOURCE[0]}"; exit 2; }
 N=$1 SCALE=$2 QUERIES=${3:-all}
 [ -n "$DATA" ] || die "set DATA to the dataset folder of the scale (settings.sh)"
 [ -n "$REF" ] || die "set REF to the folder of the expected answers (settings.sh)"
 [ -n "$CHECKOUT" ] || die "set CHECKOUT (settings.sh)"
 [ -n "$SPILL_ROOT" ] || die "set SPILL_ROOT (settings.sh)"
+case $LAUNCHER in slurm | local) ;; *) die "LAUNCHER: slurm or local" ;; esac
 case $SCALE in
   sf10k)
     SF=10000 DEF_TIMEOUT=300 DEF_RUNS=2
@@ -61,6 +63,11 @@ B="python3 $KIT/bench.py"
 log() { echo "$(date -u +%m-%dT%H:%M) $*" | tee -a "$PROG"; }
 count() { echo "$1" | tr , '\n' | grep -c .; }
 idle_nodes() { sinfo -N -h -p "$PARTITION" -o "%N %T" | sort -u | awk '$2 == "idle" {print $1}'; }
+
+check_here() {  # LAUNCHER=local: this machine is the node; its check goes into the log only
+  NODE=$(hostname -s)
+  { "$KIT/health.sh" "$DATA"; "$KIT/pread.sh" "$DATA"; } > "$H" 2>&1
+}
 
 pick_node() {  # sets NODE to a healthy idle node; waits up to 12 minutes for the load of just-freed nodes to fall
   local try idle cand n
@@ -94,6 +101,13 @@ pick_node() {  # sets NODE to a healthy idle node; waits up to 12 minutes for th
 clean() {  # removes the spill files the jobs left, through a short CPU step on the node once it is idle again
   local dir=$SPILL_ROOT/$N qd i left
   printf -v qd %q "$dir"
+  if [ "$LAUNCHER" = local ]; then
+    left=$(bash -c "[ -d $qd ] || { echo none; exit 0; }
+      find $qd -type f -name 'batch_*.cucascade' | wc -l
+      find $qd -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f" 2>&1 | tail -1)
+    log "$N spill files left by the sessions (now removed): $left"
+    return
+  fi
   for i in $(seq 20); do
     [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] && break
     sleep 30
@@ -106,7 +120,11 @@ clean() {  # removes the spill files the jobs left, through a short CPU step on 
 }
 
 log "$N: TPC-H $SCALE, queries $QUERIES, 1 node, $RUNS run(s) per query, limit $TIME_LIMIT per session, config $(basename "$CONFIG"), checkout $CHECKOUT ${COMMIT:+at $COMMIT}"
-pick_node || { log "$N NOT STARTED: no healthy idle node: ${NODE:-none} (node check: $H)"; exit 75; }
+if [ "$LAUNCHER" = local ]; then
+  check_here
+else
+  pick_node || { log "$N NOT STARTED: no healthy idle node: ${NODE:-none} (node check: $H)"; exit 75; }
+fi
 log "$N node: $NODE ($(grep "^$NODE " "$H" | grep 'GiB in' | awk '{print $(NF-1)}') GB/s)"
 $B plan --branch "$BRANCH" ${COMMIT:+--commit "$COMMIT"} --checkout "$CHECKOUT" \
   --data "$DATA" --expected "$REF" --sf "$SF" --setup-sql "$KIT/setup/footer_statistics.sql" \
@@ -115,7 +133,7 @@ $B plan --branch "$BRANCH" ${COMMIT:+--commit "$COMMIT"} --checkout "$CHECKOUT" 
   --env UCX_NET_DEVICES="$NET_DEVICE" --env UCX_RCACHE_ENABLE=n \
   ${PIXI_HOME:+--env PIXI_HOME="$PIXI_HOME"} \
   ${CACHE_ROOT:+--env PIXI_CACHE_DIR="$CACHE_ROOT/pixi" --env RATTLER_CACHE_DIR="$CACHE_ROOT/pixi"} \
-  --node "$NODE" --partition "$PARTITION" --time-limit "$TIME_LIMIT" --statement-timeout "$TIMEOUT" \
+  --node "$NODE" --launcher "$LAUNCHER" --partition "$PARTITION" --time-limit "$TIME_LIMIT" --statement-timeout "$TIMEOUT" \
   --spill-dir "$SPILL_ROOT/$N" --sessions "$QUERIES" --runs "$RUNS" ${KEEP_ANSWERS:+--keep-answers} \
   --out "$OUT" ${ANSWERS_ROOT:+--answers-dir "$ANSWERS_ROOT/$N"} > "$LOG" 2>&1 || { log "$N plan failed: $(tail -2 "$LOG" | tr '\n' ' ' | cut -c1-300)"; exit 1; }
 $B preflight --out "$OUT" >> "$LOG" 2>&1 || { log "$N preflight failed: $(tail -3 "$LOG" | tr '\n' ' ' | cut -c1-400)"; exit 1; }

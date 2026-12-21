@@ -7,6 +7,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shlex
 import subprocess
 import tempfile
@@ -294,6 +295,66 @@ class SessionScriptTest(unittest.TestCase):
             self.assertEqual(session.wait(timeout=20), 143)
             self.assertTrue((tmp / "cancelled").exists())
             self.assertTrue((run_dir / "heartbeat").exists())
+
+    def test_a_stopped_local_session_stops_its_gateway_and_ranks(self):
+        """--launcher local: SIGTERM while the queries run stops the gateway and the ranks
+        this machine started, and removes the gateway's folder."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
+            checkout = tmp / "checkout"
+            for folder in (run_dir, home, bin_dir, checkout / "scripts"):
+                folder.mkdir(parents=True)
+            gateway = (
+                "import os, socket, time\n"
+                "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()\n"
+                "state = os.path.expanduser('~/.sirius/gateways/' + os.environ['SIRIUS_CLUSTER'])\n"
+                "os.makedirs(state)\n"
+                "open(state + '/gateway.conf', 'w').write('gateway=127.0.0.1:%d\\n' % s.getsockname()[1])\n"
+                f"open('{tmp}/gateway.pid', 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n"
+            )
+            fakes = {
+                checkout
+                / "scripts"
+                / "sirius_gateway.sh": f"exec python3 -c {shlex.quote(gateway)}",
+                checkout
+                / "scripts"
+                / "sirius_node.sh": f"echo $$ > {tmp}/node.pid; exec sleep 60",
+                bin_dir / "pixi": '[ "$1" = shell-hook ] || exec sleep 60',
+            }
+            for path, body in fakes.items():
+                path.write_text(f"#!/bin/sh\n{body}\n")
+                path.chmod(0o755)
+            plan = make_plan(tmp)
+            plan.update(
+                checkout=str(checkout),
+                launcher="local",
+                spill_dir=str(tmp / "spill"),
+                env={},
+                statement_timeout=None,
+            )
+            (run_dir / "session.sh").write_text(bench.session_script(plan, run_dir))
+            env = {"PATH": f"{bin_dir}:/usr/sbin:/usr/bin:/bin", "HOME": str(home)}
+            session = subprocess.Popen(
+                ["bash", str(run_dir / "session.sh")],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(100):
+                if (tmp / "node.pid").is_file():
+                    break
+                subprocess.run(["sleep", "0.1"])
+            subprocess.run(["sleep", "0.5"])
+            session.terminate()
+            self.assertEqual(session.wait(timeout=20), 143)
+            self.assertTrue((tmp / "spill").is_dir())
+            for name in ("gateway.pid", "node.pid"):
+                pid = int((tmp / name).read_text())
+                with self.assertRaises(ProcessLookupError, msg=name):
+                    os.kill(pid, 0)
+            self.assertEqual(list((home / ".sirius" / "gateways").iterdir()), [])
 
 
 class AnswerCheckTest(unittest.TestCase):

@@ -42,3 +42,7 @@ PIXI_HOME=${PIXI_HOME:-}
 PARTITION=${PARTITION:-nvidia-part}
 NET_DEVICE=${NET_DEVICE:-bond0}
 IB_DEVICES=${IB_DEVICES:-mlx5_0 mlx5_1 mlx5_4 mlx5_5}
+
+# slurm: each session is a Slurm job on a healthy idle node of PARTITION. local: the sessions run on
+# this machine, for a run inside a Slurm job that already holds the node.
+LAUNCHER=${LAUNCHER:-slurm}
