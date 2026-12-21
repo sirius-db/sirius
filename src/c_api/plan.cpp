@@ -113,8 +113,9 @@ std::string date_text(int32_t days)
                 day);
   return text;
 }
-/// @p value in the shortest form that reads back as the same double.
-std::string float_text(double value)
+/// @p value in the shortest form that reads back as the same floating-point type.
+template <typename Float>
+std::string float_text(Float value)
 {
   // A comparison takes every NaN for one value; to_chars would print the sign bit of each.
   if (std::isnan(value)) { return "nan"; }
@@ -129,6 +130,7 @@ const char* type_name(sirius_data_type type) noexcept
     case SIRIUS_TYPE_BOOLEAN: return "Boolean";
     case SIRIUS_TYPE_INT32: return "Int32";
     case SIRIUS_TYPE_INT64: return "Int64";
+    case SIRIUS_TYPE_FLOAT32: return "Float32";
     case SIRIUS_TYPE_FLOAT64: return "Float64";
     case SIRIUS_TYPE_STRING: return "String";
     case SIRIUS_TYPE_DATE32: return "Date32";
@@ -176,6 +178,8 @@ std::string describer::label_of(const sirius_expression& expression)
     value = "$" + std::to_string(reference->index);
   } else if (auto literal = std::get_if<double>(&expression.value)) {
     value = "float64 " + float_text(*literal);
+  } else if (auto literal = std::get_if<float>(&expression.value)) {
+    value = "float32 " + float_text(*literal);
   } else if (auto literal = std::get_if<date>(&expression.value)) {
     value = "date32 '" + date_text(literal->days) + "'";
   } else if (auto literal = std::get_if<std::string>(&expression.value)) {
@@ -385,6 +389,14 @@ sirius_status sirius_expression_literal_float64(double value,
     return new sirius_expression(SIRIUS_TYPE_FLOAT64, false, {}, value, 1);
   });
 }
+sirius_status sirius_expression_literal_float32(float value,
+                                                sirius_expression** out_expression,
+                                                sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    return new sirius_expression(SIRIUS_TYPE_FLOAT32, false, {}, value, 1);
+  });
+}
 sirius_status sirius_expression_literal_date32(int32_t days,
                                                sirius_expression** out_expression,
                                                sirius_error** out_error) noexcept
@@ -436,12 +448,11 @@ std::pair<owner<sirius_plan_node>, size_t> combined(
 /// Whether a cast of @p from to @p to is defined.
 bool castable(sirius_data_type from, sirius_data_type to) noexcept
 {
-  switch (from) {
-    case SIRIUS_TYPE_INT32: return to == SIRIUS_TYPE_INT64 || to == SIRIUS_TYPE_FLOAT64;
-    case SIRIUS_TYPE_INT64: return to == SIRIUS_TYPE_FLOAT64;
-    case SIRIUS_TYPE_FLOAT64: return to == SIRIUS_TYPE_INT32 || to == SIRIUS_TYPE_INT64;
-    default: return false;
-  }
+  auto numeric = [](sirius_data_type type) {
+    return type == SIRIUS_TYPE_BOOLEAN || type == SIRIUS_TYPE_INT32 || type == SIRIUS_TYPE_INT64 ||
+           type == SIRIUS_TYPE_FLOAT32 || type == SIRIUS_TYPE_FLOAT64;
+  };
+  return from != to && numeric(from) && numeric(to);
 }
 }  // namespace
 sirius_status sirius_expression_logical(sirius_logical operation,
@@ -577,8 +588,15 @@ sirius_status sirius_expression_cast(const sirius_expression* input,
         absl::StrCat("No cast from ", type_name(input->type), " to ", type_name(type)));
     }
     require(input->depth < max_depth, "Expression depth exceeds 256");
-    return new sirius_expression(
-      type, input->nullable, acquire(input->scope.get()), cast{acquire(input)}, input->depth + 1);
+    const auto size_limit = std::numeric_limits<size_t>::max();
+    const auto expanded =
+      input->expanded_nodes == size_limit ? size_limit : input->expanded_nodes + 1;
+    return new sirius_expression(type,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 cast{acquire(input)},
+                                 input->depth + 1,
+                                 expanded);
   });
 }
 namespace {

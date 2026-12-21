@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 extern "C" int sirius_test_read_arrow_batch(sirius_batch_reader** reader);
@@ -834,4 +835,153 @@ TEST_CASE("host Arrow export preserves sliced column values and validity",
   const auto* data = static_cast<const int64_t*>(result.buffers[1]);
   CHECK(data[1] == 30);
   CHECK(data[2] == 40);
+}
+
+TEST_CASE("Public preparation and Arrow execution support numeric casts and Float32 fields",
+          "[public_context][isolated_context][start][public_numeric_casts]")
+{
+  sirius::test::scoped_temp_directory temporary;
+  const auto path = std::filesystem::path(temporary.directory) / "numeric.parquet";
+  {
+    duckdb::DuckDB db(nullptr);
+    db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+    db.LoadStaticExtension<duckdb::ParquetExtension>();
+    duckdb::Connection connection(db);
+    sirius::test::query(
+      connection,
+      "COPY (SELECT i::INTEGER AS i, i::BIGINT AS l, v::FLOAT AS f, v::DOUBLE AS d, "
+      "(v <> 0)::BOOLEAN AS b FROM (VALUES (0, 0.0), (1, -2.5), (2, 3.5), (3, NULL)) t(i,v)) TO '" +
+        path.native() + "' (FORMAT PARQUET)");
+  }
+  auto context                = make_c_context();
+  const sirius_field fields[] = {{"i", 1, SIRIUS_TYPE_INT32, 1},
+                                 {"l", 1, SIRIUS_TYPE_INT64, 1},
+                                 {"f", 1, SIRIUS_TYPE_FLOAT32, 1},
+                                 {"d", 1, SIRIUS_TYPE_FLOAT64, 1},
+                                 {"b", 1, SIRIUS_TYPE_BOOLEAN, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 5, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  const auto schema          = own<sirius_schema_release>(raw_schema);
+  sirius_plan_node* raw_node = nullptr;
+  REQUIRE(sirius_plan_scan_parquet(
+            path.c_str(), path.native().size(), schema.get(), &raw_node, nullptr) ==
+          SIRIUS_SUCCESS);
+  auto node              = own<sirius_plan_node_release>(raw_node);
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_column(node.get(), 2, &raw, nullptr) == SIRIUS_SUCCESS);
+  auto expression = own<sirius_expression_release>(raw);
+  // Nonzero Float32 -> rounded Int32 -> Int64 -> Float64 -> Float32 -> Boolean,
+  // then exercise Boolean -> numeric as part of the same publicly prepared expression.
+  for (auto target : {SIRIUS_TYPE_INT32,
+                      SIRIUS_TYPE_INT64,
+                      SIRIUS_TYPE_FLOAT64,
+                      SIRIUS_TYPE_FLOAT32,
+                      SIRIUS_TYPE_BOOLEAN,
+                      SIRIUS_TYPE_FLOAT32,
+                      SIRIUS_TYPE_BOOLEAN}) {
+    REQUIRE(sirius_expression_cast(expression.get(), target, &raw, nullptr) == SIRIUS_SUCCESS);
+    expression.reset(raw);
+  }
+  REQUIRE(sirius_plan_filter(node.get(), expression.get(), &raw_node, nullptr) == SIRIUS_SUCCESS);
+  node.reset(raw_node);
+  REQUIRE(sirius_expression_column(node.get(), 2, &raw, nullptr) == SIRIUS_SUCCESS);
+  const auto value = own<sirius_expression_release>(raw);
+  REQUIRE(sirius_expression_literal_float32(0.0f, &raw, nullptr) == SIRIUS_SUCCESS);
+  const auto zero = own<sirius_expression_release>(raw);
+  REQUIRE(sirius_expression_compare(
+            value.get(), SIRIUS_COMPARISON_GREATER, zero.get(), &raw, nullptr) == SIRIUS_SUCCESS);
+  const auto positive = own<sirius_expression_release>(raw);
+  REQUIRE(sirius_plan_filter(node.get(), positive.get(), &raw_node, nullptr) == SIRIUS_SUCCESS);
+  node.reset(raw_node);
+  REQUIRE(sirius_plan_output(node.get(), "numeric", 7, &raw_node, nullptr) == SIRIUS_SUCCESS);
+  node.reset(raw_node);
+  sirius_plan* raw_plan = nullptr;
+  REQUIRE(sirius_plan_from_root(node.get(), &raw_plan, nullptr) == SIRIUS_SUCCESS);
+  const auto plan                    = own<sirius_plan_release>(raw_plan);
+  auto bindings                      = make_local_bindings();
+  sirius_prepared_plan* raw_prepared = nullptr;
+  REQUIRE(sirius_context_prepare(
+            context.get(), plan.get(), bindings.get(), &raw_prepared, nullptr) == SIRIUS_SUCCESS);
+  auto prepared                   = own<sirius_prepared_plan_destroy>(raw_prepared);
+  auto* slot                      = prepared.release();
+  sirius_execution* raw_execution = nullptr;
+  ArrowArrayStream stream{};
+  const auto status = start_stream(&slot, &raw_execution, &stream, nullptr);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(raw_execution);
+  const auto reader = own<release_reader>(&stream);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  ArrowSchema arrow{};
+  REQUIRE(stream.get_schema(&stream, &arrow) == 0);
+  const auto arrow_owner = own<[](ArrowSchema* value) {
+    if (value->release) value->release(value);
+  }>(&arrow);
+  REQUIRE(arrow.n_children == 5);
+  const char* formats[] = {"i", "l", "f", "g", "b"};
+  for (int i = 0; i < 5; ++i)
+    CHECK(std::string_view(arrow.children[i]->format) == formats[i]);
+  int64_t rows = 0;
+  for (;;) {
+    ArrowArray array{};
+    REQUIRE(stream.get_next(&stream, &array) == 0);
+    if (!array.release) break;
+    const auto array_owner = own<[](ArrowArray* value) {
+      if (value->release) value->release(value);
+    }>(&array);
+    for (int64_t row = 0; row < array.length; ++row) {
+      const auto* column = array.children[2];
+      CHECK(static_cast<const float*>(column->buffers[1])[column->offset + row] == 3.5f);
+      ++rows;
+    }
+  }
+  CHECK(rows == 1);
+  auto* running                       = execution.release();
+  sirius_execution_report* raw_report = nullptr;
+  const auto outcome                  = sirius_execution_wait(&running, &raw_report, nullptr);
+  // wait consumes the handle, including on error.
+  const auto report = own<sirius_execution_report_destroy>(raw_report);
+  REQUIRE(outcome == SIRIUS_SUCCESS);
+  CHECK(sirius_execution_report_rows(report.get()) == 1);
+}
+
+TEMPLATE_TEST_CASE("host Arrow numeric export preserves sliced values and validity",
+                   "[public_context][isolated_context][start][public_numeric_casts]",
+                   int32_t,
+                   float,
+                   double)
+{
+  const auto stream = cudf::get_default_stream();
+  const std::array<TestType, 6> values{10, 20, 30, 40, 50, 60};
+  const auto type = [] {
+    if constexpr (std::is_same_v<TestType, int32_t>)
+      return cudf::type_id::INT32;
+    else if constexpr (std::is_same_v<TestType, float>)
+      return cudf::type_id::FLOAT32;
+    else
+      return cudf::type_id::FLOAT64;
+  }();
+  auto column = cudf::make_numeric_column(
+    cudf::data_type{type}, values.size(), cudf::mask_state::ALL_VALID, stream);
+  const cudf::bitmask_type mask = 0b101101;
+  auto view                     = column->mutable_view();
+  REQUIRE(cudaMemcpyAsync(view.template data<TestType>(),
+                          values.data(),
+                          sizeof(values),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  REQUIRE(
+    cudaMemcpyAsync(view.null_mask(), &mask, sizeof(mask), cudaMemcpyHostToDevice, stream.get()) ==
+    cudaSuccess);
+  column->set_null_count(2);
+  auto slice         = cudf::slice(column->view(), {1, 5}, stream).front();
+  auto batch         = sirius::output::export_host_arrow(cudf::table_view{{slice}}, stream, {});
+  const auto& result = *batch->children[0];
+  CHECK(result.offset == 0);
+  CHECK(result.length == 4);
+  CHECK(result.null_count == 2);
+  REQUIRE(result.buffers[0]);
+  CHECK((static_cast<const uint8_t*>(result.buffers[0])[0] & 0b1111) == 0b0110);
+  const auto* data = static_cast<const TestType*>(result.buffers[1]);
+  CHECK(data[1] == TestType{30});
+  CHECK(data[2] == TestType{40});
 }

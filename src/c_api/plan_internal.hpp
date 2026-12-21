@@ -142,7 +142,8 @@ struct sirius_expression {
                                   sirius::c_api::plan::is_null,
                                   sirius::c_api::plan::negation,
                                   sirius::c_api::plan::cast,
-                                  sirius::c_api::plan::substring>;
+                                  sirius::c_api::plan::substring,
+                                  float>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;

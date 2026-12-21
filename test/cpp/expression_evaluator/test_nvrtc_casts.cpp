@@ -22,6 +22,8 @@
 
 // test
 #include "ast_test_support.hpp"
+#include "c_api/plan_internal.hpp"
+#include "planner/prepared_expression_lowering.hpp"
 
 #include <catch.hpp>
 #include <utils/cudf_column_builders.hpp>
@@ -1187,6 +1189,311 @@ TEST_CASE("nvrtc_jit - a timestamp cast to seconds or milliseconds fails where D
     } else {
       auto const strict_out = strict_exec.evaluate(tv);
       CHECK(copy_column_to_host<std::int64_t>(strict_out->view().column(0)) == values);
+    }
+  }
+}
+
+TEST_CASE("Public numeric casts agree across every execution strategy",
+          "[expression_evaluator][cast][public_numeric_casts]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream      = cudf::get_default_stream();
+  auto mr          = get_resource_ref(*space);
+  auto public_cast = [](sirius_data_type from, sirius_data_type to, bool try_cast = false) {
+    namespace plan = sirius::c_api::plan;
+    const sirius_field field{"value", 5, from, 1};
+    sirius_schema* schema_raw = nullptr;
+    REQUIRE(sirius_schema_create(&field, 1, &schema_raw, nullptr) == SIRIUS_SUCCESS);
+    const plan::owner<sirius_schema> schema(schema_raw);
+    sirius_plan_node* node_raw = nullptr;
+    REQUIRE(sirius_plan_scan_parquet("unused.parquet", 14, schema.get(), &node_raw, nullptr) ==
+            SIRIUS_SUCCESS);
+    const plan::owner<sirius_plan_node> input(node_raw);
+    sirius_expression* raw = nullptr;
+    REQUIRE(sirius_expression_column(input.get(), 0, &raw, nullptr) == SIRIUS_SUCCESS);
+    const plan::owner<sirius_expression> column(raw);
+    REQUIRE(sirius_expression_cast(column.get(), to, &raw, nullptr) == SIRIUS_SUCCESS);
+    const plan::owner<sirius_expression> converted(raw);
+    auto result = sirius::planner::lower_prepared_expression(*converted);
+    // TRY_CAST is an engine operation; the public cast constructor remains strict.
+    result->get<sirius::ast::cast>().try_cast = try_cast;
+    return result;
+  };
+  const auto strategy =
+    GENERATE(Catch::Generators::from_range(sirius::all_expression_evaluator_strategies));
+  {
+    CAPTURE(sirius::strategy_to_string(strategy));
+    const sirius::expression_query_policy policy{strategy};
+
+    SECTION("Int64 narrowing checks both limits and preserves NULL")
+    {
+      const auto low  = int64_t{std::numeric_limits<int32_t>::min()};
+      const auto high = int64_t{std::numeric_limits<int32_t>::max()};
+      auto input      = make_bulk_column<int64_t>(cudf::data_type{cudf::type_id::INT64},
+                                                  {low, high, low - 1, high + 1, 0, 0},
+                                                  {true, true, true, true, true, false},
+                                             stream,
+                                             mr);
+      cudf::table_view table{{input->view()}};
+      auto cast = public_cast(SIRIUS_TYPE_INT64, SIRIUS_TYPE_INT32, true);
+      exp_executor exec(*cast, mr, stream, policy);
+      auto out = exec.evaluate(table);
+      CHECK(copy_valids_to_host(out->view().column(0)) ==
+            std::vector<bool>{true, true, false, false, true, false});
+      auto values = copy_column_to_host<int32_t>(out->view().column(0));
+      CHECK(values[0] == low);
+      CHECK(values[1] == high);
+      cast->get<sirius::ast::cast>().try_cast = false;
+      exp_executor strict(*cast, mr, stream, policy);
+      CHECK_THROWS_AS(strict.evaluate(table), sirius::invalid_input_exception);
+    }
+
+    SECTION("Float32 to integers rounds ties to even and rejects nonfinite values")
+    {
+      auto input = make_bulk_column<float>(cudf::data_type{cudf::type_id::FLOAT32},
+                                           {2.5f,
+                                            -2.5f,
+                                            3.5f,
+                                            -3.5f,
+                                            std::numeric_limits<float>::quiet_NaN(),
+                                            std::numeric_limits<float>::infinity(),
+                                            0.0f,
+                                            0.0f},
+                                           {true, true, true, true, true, true, true, false},
+                                           stream,
+                                           mr);
+      cudf::table_view table{{input->view()}};
+      for (auto target : {SIRIUS_TYPE_INT32, SIRIUS_TYPE_INT64}) {
+        auto cast = public_cast(SIRIUS_TYPE_FLOAT32, target, true);
+        exp_executor exec(*cast, mr, stream, policy);
+        auto out = exec.evaluate(table);
+        CHECK(copy_valids_to_host(out->view().column(0)) ==
+              std::vector<bool>{true, true, true, true, false, false, true, false});
+        if (target == SIRIUS_TYPE_INT32) {
+          auto values = copy_column_to_host<int32_t>(out->view().column(0));
+          CHECK(std::vector<int32_t>(values.begin(), values.begin() + 4) ==
+                std::vector<int32_t>{2, -2, 4, -4});
+        } else {
+          auto values = copy_column_to_host<int64_t>(out->view().column(0));
+          CHECK(std::vector<int64_t>(values.begin(), values.begin() + 4) ==
+                std::vector<int64_t>{2, -2, 4, -4});
+        }
+      }
+    }
+
+    SECTION("Float32 integer conversions check the representable values around each limit")
+    {
+      for (auto target : {SIRIUS_TYPE_INT32, SIRIUS_TYPE_INT64}) {
+        const float end = std::ldexp(1.0f, target == SIRIUS_TYPE_INT32 ? 31 : 63);
+        auto input =
+          make_bulk_column<float>(cudf::data_type{cudf::type_id::FLOAT32},
+                                  {end,
+                                   std::nextafter(end, 0.0f),
+                                   -end,
+                                   std::nextafter(-end, -std::numeric_limits<float>::infinity())},
+                                  {},
+                                  stream,
+                                  mr);
+        cudf::table_view table{{input->view()}};
+        auto cast = public_cast(SIRIUS_TYPE_FLOAT32, target, true);
+        exp_executor exec(*cast, mr, stream, policy);
+        auto out = exec.evaluate(table);
+        CHECK(copy_valids_to_host(out->view().column(0)) ==
+              std::vector<bool>{false, true, true, false});
+        if (target == SIRIUS_TYPE_INT32) {
+          CHECK(copy_column_to_host<int32_t>(out->view().column(0))[2] ==
+                std::numeric_limits<int32_t>::min());
+        } else {
+          CHECK(copy_column_to_host<int64_t>(out->view().column(0))[2] ==
+                std::numeric_limits<int64_t>::min());
+        }
+        cast->get<sirius::ast::cast>().try_cast = false;
+        exp_executor strict(*cast, mr, stream, policy);
+        CHECK_THROWS_AS(strict.evaluate(table), sirius::invalid_input_exception);
+      }
+    }
+
+    SECTION("Float64 to Float32 allows rounding and nonfinite inputs but checks overflow")
+    {
+      const double maximum  = std::numeric_limits<float>::max();
+      const double tiny     = std::numeric_limits<float>::denorm_min();
+      const double infinity = std::numeric_limits<double>::infinity();
+      auto input            = make_bulk_column<double>(
+        cudf::data_type{cudf::type_id::FLOAT64},
+        {0.0,
+                    -0.0,
+                    0.1,
+                    maximum,
+                    maximum * 2,
+                    -maximum * 2,
+                    infinity,
+                    -infinity,
+                    std::numeric_limits<double>::quiet_NaN(),
+                    tiny,
+                    tiny / 2,
+                    -tiny / 2,
+                    1.0 + std::ldexp(1.0, -24),
+                    std::nextafter(maximum, infinity),
+                    0.0},
+        {true, true, true, true, true, true, true, true, true, true, true, true, true, true, false},
+        stream,
+        mr);
+      cudf::table_view table{{input->view()}};
+      auto cast = public_cast(SIRIUS_TYPE_FLOAT64, SIRIUS_TYPE_FLOAT32, true);
+      exp_executor exec(*cast, mr, stream, policy);
+      auto out = exec.evaluate(table);
+      CHECK(copy_valids_to_host(out->view().column(0)) == std::vector<bool>{true,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            false,
+                                                                            false,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            true,
+                                                                            false});
+      auto values = copy_column_to_host<float>(out->view().column(0));
+      CHECK(values[2] == 0.1f);
+      CHECK(values[3] == std::numeric_limits<float>::max());
+      CHECK(values[6] == std::numeric_limits<float>::infinity());
+      CHECK(values[7] == -std::numeric_limits<float>::infinity());
+      CHECK(std::isnan(values[8]));
+      CHECK(values[9] == std::numeric_limits<float>::denorm_min());
+      CHECK(std::bit_cast<uint32_t>(values[1]) == std::bit_cast<uint32_t>(-0.0f));
+      CHECK(std::bit_cast<uint32_t>(values[10]) == std::bit_cast<uint32_t>(0.0f));
+      CHECK(std::bit_cast<uint32_t>(values[11]) == std::bit_cast<uint32_t>(-0.0f));
+      CHECK(values[12] == 1.0f);
+      CHECK(values[13] == std::numeric_limits<float>::max());
+      cast->get<sirius::ast::cast>().try_cast = false;
+      exp_executor strict(*cast, mr, stream, policy);
+      CHECK_THROWS_AS(strict.evaluate(table), sirius::invalid_input_exception);
+    }
+
+    SECTION("Numeric to Boolean compares directly to zero before any rounding")
+    {
+      auto check = [&](auto const& values, cudf::data_type carrier, sirius_data_type type) {
+        using T = typename std::decay_t<decltype(values)>::value_type;
+        std::vector<bool> valid(values.size(), true);
+        valid.back() = false;
+        auto input   = make_bulk_column<T>(carrier, values, valid, stream, mr);
+        cudf::table_view table{{input->view()}};
+        auto cast = public_cast(type, SIRIUS_TYPE_BOOLEAN);
+        exp_executor exec(*cast, mr, stream, policy);
+        auto out = exec.evaluate(table);
+        CHECK(copy_valids_to_host(out->view().column(0)) == valid);
+        auto actual = copy_bool_column_to_host(out->view().column(0));
+        for (size_t i = 0; i + 1 < values.size(); ++i)
+          CHECK(actual[i] == (values[i] != T{0}));
+      };
+      check(std::vector<double>{0.0,
+                                -0.0,
+                                0.1,
+                                -0.1,
+                                std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity(),
+                                0.0},
+            cudf::data_type{cudf::type_id::FLOAT64},
+            SIRIUS_TYPE_FLOAT64);
+      check(std::vector<float>{0.0f,
+                               -0.0f,
+                               0.1f,
+                               -0.1f,
+                               std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::infinity(),
+                               0.0f},
+            cudf::data_type{cudf::type_id::FLOAT32},
+            SIRIUS_TYPE_FLOAT32);
+      check(std::vector<int32_t>{0, -1, 1, std::numeric_limits<int32_t>::min(), 0},
+            cudf::data_type{cudf::type_id::INT32},
+            SIRIUS_TYPE_INT32);
+      check(std::vector<int64_t>{0, -1, 1, std::numeric_limits<int64_t>::max(), 0},
+            cudf::data_type{cudf::type_id::INT64},
+            SIRIUS_TYPE_INT64);
+    }
+
+    SECTION("Boolean to every numeric type is exact and preserves NULL")
+    {
+      auto input = make_bulk_column<int8_t>(
+        cudf::data_type{cudf::type_id::BOOL8}, {0, 1, 0}, {true, true, false}, stream, mr);
+      for (auto target :
+           {SIRIUS_TYPE_INT32, SIRIUS_TYPE_INT64, SIRIUS_TYPE_FLOAT32, SIRIUS_TYPE_FLOAT64}) {
+        auto cast = public_cast(SIRIUS_TYPE_BOOLEAN, target);
+        exp_executor exec(*cast, mr, stream, policy);
+        auto out          = exec.evaluate(cudf::table_view{{input->view()}});
+        const auto column = out->view().column(0);
+        CHECK(copy_valids_to_host(column) == std::vector<bool>{true, true, false});
+        switch (target) {
+          case SIRIUS_TYPE_INT32: {
+            auto values = copy_column_to_host<int32_t>(column);
+            CHECK(values[0] == 0);
+            CHECK(values[1] == 1);
+            break;
+          }
+          case SIRIUS_TYPE_INT64: {
+            auto values = copy_column_to_host<int64_t>(column);
+            CHECK(values[0] == 0);
+            CHECK(values[1] == 1);
+            break;
+          }
+          case SIRIUS_TYPE_FLOAT32: {
+            auto values = copy_column_to_host<float>(column);
+            CHECK(values[0] == 0.0f);
+            CHECK(values[1] == 1.0f);
+            break;
+          }
+          case SIRIUS_TYPE_FLOAT64: {
+            auto values = copy_column_to_host<double>(column);
+            CHECK(values[0] == 0.0);
+            CHECK(values[1] == 1.0);
+            break;
+          }
+        }
+      }
+    }
+
+    SECTION("Float32 widening is exact for subnormals and preserves special values")
+    {
+      auto input = make_bulk_column<float>(cudf::data_type{cudf::type_id::FLOAT32},
+                                           {0.1f,
+                                            -0.0f,
+                                            std::numeric_limits<float>::denorm_min(),
+                                            std::numeric_limits<float>::max(),
+                                            std::numeric_limits<float>::infinity(),
+                                            std::numeric_limits<float>::quiet_NaN()},
+                                           {},
+                                           stream,
+                                           mr);
+      auto cast  = public_cast(SIRIUS_TYPE_FLOAT32, SIRIUS_TYPE_FLOAT64);
+      exp_executor exec(*cast, mr, stream, policy);
+      auto out    = exec.evaluate(cudf::table_view{{input->view()}});
+      auto values = copy_column_to_host<double>(out->view().column(0));
+      CHECK(values[0] == static_cast<double>(0.1f));
+      CHECK(std::signbit(values[1]));
+      CHECK(values[2] == static_cast<double>(std::numeric_limits<float>::denorm_min()));
+      CHECK(values[3] == static_cast<double>(std::numeric_limits<float>::max()));
+      CHECK(values[4] == std::numeric_limits<double>::infinity());
+      CHECK(std::isnan(values[5]));
+    }
+
+    SECTION("Integer to Float32 loses precision only by normal rounding")
+    {
+      auto input = make_bulk_column<int64_t>(
+        cudf::data_type{cudf::type_id::INT64},
+        {16777216, 16777217, 16777219, -16777217, std::numeric_limits<int64_t>::max()},
+        {},
+        stream,
+        mr);
+      auto cast = public_cast(SIRIUS_TYPE_INT64, SIRIUS_TYPE_FLOAT32);
+      exp_executor exec(*cast, mr, stream, policy);
+      auto out = exec.evaluate(cudf::table_view{{input->view()}});
+      CHECK(copy_column_to_host<float>(out->view().column(0)) ==
+            std::vector<float>{16777216.0f, 16777216.0f, 16777220.0f, -16777216.0f, 0x1p63f});
     }
   }
 }

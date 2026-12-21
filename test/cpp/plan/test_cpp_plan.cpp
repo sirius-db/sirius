@@ -250,3 +250,17 @@ TEST_CASE("A sole owning C++ schema survives self-assignment", "[cpp_plan]")
   schema             = same;
   CHECK(schema.field(0).value().name == "id");
 }
+
+TEST_CASE("C++ Float32 literals and the additional casts preserve result types", "[cpp_plan]")
+{
+  using namespace sirius;
+  auto value = Expression::literal_float32(0.1f).value();
+  CHECK(value.type() == DataType::float32);
+  CHECK_FALSE(value.nullable());
+  auto wide = value.cast(DataType::float64).value();
+  CHECK(wide.type() == DataType::float64);
+  CHECK(wide.cast(DataType::float32)->type() == DataType::float32);
+  CHECK(Expression::literal_int64(1)->cast(DataType::int32)->type() == DataType::int32);
+  CHECK(Expression::literal_boolean(true)->cast(DataType::float32)->type() == DataType::float32);
+  CHECK(value.cast(DataType::boolean)->type() == DataType::boolean);
+}

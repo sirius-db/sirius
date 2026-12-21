@@ -133,6 +133,19 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a non-null IEEE 754 binary32 literal, including infinity and NaN.
+  /// @code{.cpp}
+  /// auto half = sirius::Expression::literal_float32(0.5f);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_float32(float value) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_float32(value, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
   /// Create a non-null Date32 literal with no input scope: days since 1970-01-01.
   /// @code{.cpp}
   /// auto day = sirius::Expression::literal_date32(8766);  // 1994-01-01
@@ -327,10 +340,12 @@ class Expression {
     return Expression(result);
   }
 
-  /// This expression converted to @p type, nullable as this expression is. An Int32 converts
-  /// to Int64 or Float64 and an Int64 to Float64, to the nearest one where no Float64 holds the
-  /// value. A Float64 converts to Int32 or Int64, rounded to the nearest integer, a half to the
-  /// even one; the result for NaN, an infinity or a value outside @p type is not specified yet.
+  /// Convert between distinct Boolean, Int32, Int64, Float32 and Float64 types, preserving NULL.
+  /// Floating-to-integer casts round ties to even before checking range. Integer narrowing
+  /// and finite Float64-to-Float32 overflow fail at execution, rather than wrapping or
+  /// producing NULL. Floating-point precision loss is allowed. Boolean converts to 0 or 1;
+  /// numeric converts to false only for zero, including either signed floating zero.
+  /// See sirius_expression_cast() for the full rounding, nonfinite and underflow contract.
   /// Any other pair of types returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// auto available = availqty->cast(sirius::DataType::float64);

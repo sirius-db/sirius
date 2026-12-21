@@ -40,7 +40,13 @@ std::unique_ptr<ast::node> lower_expression(const sirius_expression& expression)
         return std::make_unique<ast::node>(ast::comparison{lower_comparison(value.operation),
                                                            lower_expression(*value.left),
                                                            lower_expression(*value.right)});
-      } else if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, bool>) {
+      } else if constexpr (std::is_same_v<T, c_api::plan::cast>) {
+        return std::make_unique<ast::node>(ast::cast{lower_expression(*value.input), type});
+      } else if constexpr (std::is_same_v<T, c_api::plan::null_literal>) {
+        return std::make_unique<ast::node>(ast::constant{null_value{}, type});
+      } else if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, int32_t> ||
+                           std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                           std::is_same_v<T, bool>) {
         return std::make_unique<ast::node>(ast::constant{value, type});
       } else {
         throw not_implemented_exception("Unsupported plan expression");

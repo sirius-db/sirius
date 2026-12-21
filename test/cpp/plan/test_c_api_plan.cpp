@@ -763,10 +763,8 @@ TEST_CASE("C cast converts between the integers and Float64 and refuses any othe
   };
   CHECK(refused(total.get(), SIRIUS_TYPE_FLOAT64) == "No cast from Float64 to Float64");
   CHECK(refused(id.get(), SIRIUS_TYPE_INT64) == "No cast from Int64 to Int64");
-  CHECK(refused(id.get(), SIRIUS_TYPE_INT32) == "No cast from Int64 to Int32");
   CHECK(refused(id.get(), SIRIUS_TYPE_STRING) == "No cast from Int64 to String");
   CHECK(refused(name.get(), SIRIUS_TYPE_INT64) == "No cast from String to Int64");
-  CHECK(refused(total.get(), SIRIUS_TYPE_BOOLEAN) == "No cast from Float64 to Boolean");
   CHECK(refused(id.get(), 2) == "Unsupported cast type");
   CHECK(refused(id.get(), UINT32_MAX) == "Unsupported cast type");
   CHECK(sirius_expression_cast(nullptr, SIRIUS_TYPE_FLOAT64, &out, nullptr) ==
@@ -1534,4 +1532,69 @@ TEST_CASE("C shared handles can lose their final references on worker threads", 
     start.count_down();
   }
   CHECK(failures == 0);
+}
+
+TEST_CASE("Float32 literals preserve their type, precision and special values", "[public_plan]")
+{
+  auto make = [](float value) {
+    sirius_expression* result = nullptr;
+    REQUIRE(sirius_expression_literal_float32(value, &result, nullptr) == SIRIUS_SUCCESS);
+    return expression_handle(result, sirius_expression_release);
+  };
+  auto describe = [&](float value) {
+    auto expression = make(value);
+    auto predicate  = compare(expression.get(), expression.get());
+    auto fields     = schema();
+    auto source     = scan(fields.get());
+    return std::string(
+      sirius_plan_describe(plan(filter(source.get(), predicate.get()).get()).get()));
+  };
+  CHECK(describe(0.1f).starts_with("e1 = float32 0.1\n"));
+  CHECK(describe(-0.0f).starts_with("e1 = float32 -0\n"));
+  CHECK(describe(std::numeric_limits<float>::infinity()).starts_with("e1 = float32 inf\n"));
+  CHECK(describe(std::numeric_limits<float>::quiet_NaN()).starts_with("e1 = float32 nan\n"));
+  auto smallest = make(std::numeric_limits<float>::denorm_min());
+  CHECK(std::get<float>(smallest->value) == std::numeric_limits<float>::denorm_min());
+  CHECK(sirius_expression_type(smallest.get()) == SIRIUS_TYPE_FLOAT32);
+  CHECK(sirius_expression_nullable(smallest.get()) == 0);
+  CHECK(sirius_expression_literal_float32(1.0f, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("Every distinct Boolean and numeric pair casts with its declared type", "[public_plan]")
+{
+  const sirius_field fields[] = {{"b", 1, SIRIUS_TYPE_BOOLEAN, 1},
+                                 {"i", 1, SIRIUS_TYPE_INT32, 1},
+                                 {"l", 1, SIRIUS_TYPE_INT64, 1},
+                                 {"f", 1, SIRIUS_TYPE_FLOAT32, 1},
+                                 {"d", 1, SIRIUS_TYPE_FLOAT64, 1}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 5, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source                          = scan(columns.get());
+  const sirius::type_id engine_types[] = {sirius::type_id::BOOLEAN,
+                                          sirius::type_id::INTEGER,
+                                          sirius::type_id::BIGINT,
+                                          sirius::type_id::FLOAT,
+                                          sirius::type_id::DOUBLE};
+  const char* formats[]                = {"b", "i", "l", "f", "g"};
+  for (size_t from = 0; from < 5; ++from) {
+    auto input = column(source.get(), from);
+    CHECK(sirius::c_api::engine_type(fields[from].type).id() == engine_types[from]);
+    CHECK(std::string_view(sirius::c_api::arrow_format(fields[from].type)) == formats[from]);
+    for (size_t to = 0; to < 5; ++to) {
+      CAPTURE(from, to);
+      sirius_expression* raw_cast = nullptr;
+      const auto status = sirius_expression_cast(input.get(), fields[to].type, &raw_cast, nullptr);
+      if (from == to) {
+        CHECK(status == SIRIUS_INVALID_ARGUMENT);
+        CHECK(raw_cast == nullptr);
+        continue;
+      }
+      REQUIRE(status == SIRIUS_SUCCESS);
+      expression_handle converted(raw_cast, sirius_expression_release);
+      CHECK(converted->type == fields[to].type);
+      CHECK(converted->nullable);
+      CHECK(converted->scope.get() == source.get());
+    }
+  }
 }

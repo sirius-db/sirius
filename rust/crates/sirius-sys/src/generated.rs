@@ -32,6 +32,7 @@ pub type _bindgen_ty_1 = ::core::ffi::c_uint;
 /** Primitive type identifier. The values are the ids that Apache Arrow's `arrow::Type` gives the
  same types, so they are not contiguous, and a type that is added later takes Arrow's id.
  SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
+ SIRIUS_TYPE_FLOAT32 and SIRIUS_TYPE_FLOAT64 are IEEE 754 binary32 and binary64.
  SIRIUS_TYPE_DATE32 is a calendar date, as days since 1970-01-01. It is the only temporal type
  so far: plans filter on dates and group by their year, and a date needs no parameter. A
  timestamp needs a unit and a time zone and a decimal a precision and a scale, which an
@@ -42,6 +43,7 @@ pub type sirius_data_type = u32;
 pub const SIRIUS_TYPE_BOOLEAN: _bindgen_ty_2 = 1;
 pub const SIRIUS_TYPE_INT32: _bindgen_ty_2 = 7;
 pub const SIRIUS_TYPE_INT64: _bindgen_ty_2 = 9;
+pub const SIRIUS_TYPE_FLOAT32: _bindgen_ty_2 = 11;
 pub const SIRIUS_TYPE_FLOAT64: _bindgen_ty_2 = 12;
 pub const SIRIUS_TYPE_STRING: _bindgen_ty_2 = 13;
 pub const SIRIUS_TYPE_DATE32: _bindgen_ty_2 = 16;
@@ -352,6 +354,18 @@ unsafe extern "C" {
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Create a non-null IEEE 754 binary32 literal with no input scope. Every value is accepted,
+ including infinity and NaN. Comparisons follow the Float64 rules. out_expression must not
+ be NULL.
+ ```c
+ sirius_expression *half = NULL;
+ sirius_status status = sirius_expression_literal_float32(0.5f, &half, NULL);
+ ```*/
+    pub fn sirius_expression_literal_float32(
+        value: f32,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Create a non-null Date32 literal with no input scope: days since 1970-01-01. out_expression
  must not be NULL.
  ```c
@@ -427,11 +441,11 @@ unsafe extern "C" {
     ) -> sirius_status;
     /** Compare two expressions with identical types and compatible scopes. An unscoped
  expression is compatible with either scope; otherwise both must reference the same input node.
- Int64, Int32, Float64, Date32 and String support all comparisons, strings by byte order; Boolean
- supports equality and inequality. Float64 values compare as numbers, where -0.0 is equal to
- 0.0; NaN is equal to NaN and greater than every other value, also than positive infinity. The
- result is Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
- left, right, and out_expression must not be NULL.
+ Int64, Int32, Float32, Float64, Date32 and String support all comparisons, strings by byte order;
+ Boolean supports equality and inequality. Floating-point values compare as numbers, where -0.0 is
+ equal to 0.0; NaN is equal to NaN and greater than every other value, also than positive
+ infinity. The result is Boolean, nullable if either operand is nullable. SQL NULL comparisons
+ produce NULL. left, right, and out_expression must not be NULL.
  ```c
  sirius_expression *predicate = NULL;
  sirius_status status = sirius_expression_compare(column, SIRIUS_COMPARISON_GREATER, ten,
@@ -524,12 +538,24 @@ unsafe extern "C" {
     /** Convert an expression to another type. No operation converts an operand by itself, so every
  conversion in a plan is a cast. type is the type of the result. The casts are:
 
- - Int32 to Int64 and Int32 to Float64, which are exact.
- - Int64 to Float64. A value that no Float64 holds, beyond 2^53 in magnitude, becomes the
-   nearest Float64.
- - Float64 to Int32 and Float64 to Int64. The value is rounded to the nearest integer, a half
-   to the even one. These are the casts that can fail at run time: the result for NaN, an
-   infinity or a rounded value outside the type of the result is not specified yet.
+ Every pair of distinct types among Boolean, Int32, Int64, Float32 and Float64 is supported:
+ - Boolean to numeric gives exactly 0 for false and 1 for true. Numeric to Boolean gives
+   false for either signed zero and true otherwise, including NaN and infinities. It does not
+   round or convert to an integer first.
+ - Integer to integer is exact when the value fits. Int64 to Int32 fails at execution if the
+   value is outside [-2147483648, 2147483647]; it never wraps or clamps.
+ - Integer to floating point rounds to the nearest representable value, with ties to even.
+   Int32 to Float64 is exact. Float32 represents every integer through magnitude 2^24, and
+   Float64 through 2^53; larger integers can lose precision.
+ - Floating point to integer rounds to the nearest integer, with ties to even, then checks
+   the target range. NaN, infinities and rounded values outside that range fail at execution.
+ - Float32 to Float64 is exact. Float64 to Float32 rounds to nearest with ties to even and
+   allows precision loss, subnormal results and underflow to signed zero. A finite input
+   whose conversion becomes infinity fails at execution; existing infinities and NaNs convert.
+
+ Conversion failure is an execution error, not NULL or a wrapped value. Construction does
+ not evaluate literal operands or check their values. This function is an ordinary cast,
+ not TRY_CAST. Engine preparation checks support before execution.
 
  Any other pair of types, also a cast to the type of input, is refused. The result has the
  nullability and the scope of input, and is NULL where input is. input and out_expression must

@@ -55,8 +55,17 @@ owned_arrow_array export_column(cudf::column_view column,
   }
 
   switch (column.type().id()) {
+    case cudf::type_id::INT32:
+      owned->data = copy_to_host(column.data<int32_t>(), rows * sizeof(int32_t), stream, allocate);
+      break;
     case cudf::type_id::INT64:
       owned->data = copy_to_host(column.data<int64_t>(), rows * sizeof(int64_t), stream, allocate);
+      break;
+    case cudf::type_id::FLOAT32:
+      owned->data = copy_to_host(column.data<float>(), rows * sizeof(float), stream, allocate);
+      break;
+    case cudf::type_id::FLOAT64:
+      owned->data = copy_to_host(column.data<double>(), rows * sizeof(double), stream, allocate);
       break;
     case cudf::type_id::BOOL8: {
       auto mask   = cudf::bools_to_mask(column, stream).first;
