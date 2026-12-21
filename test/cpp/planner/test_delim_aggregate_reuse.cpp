@@ -511,7 +511,8 @@ TEST_CASE_METHOD(delim_reuse_fixture,
      "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
      "list_transform([l_discount], lambda x: x / '2.0'::DOUBLE)[1] > 0",
      1},
-    // NULL constants of float, interval, nested and VARIANT types are not ambiguous.
+    // NULL constants of scalar float, interval and VARIANT types are not declined; nested
+    // floating-point NULLs outside direct comparisons stay declined.
     {"NULL DOUBLE constant",
      "CASE WHEN l_suppkey > 10 THEN l_discount ELSE CAST(NULL AS DOUBLE) END > 0",
      "CASE WHEN l_suppkey > 10 THEN l_discount ELSE CAST(NULL AS DOUBLE) END > 0",
@@ -525,7 +526,7 @@ TEST_CASE_METHOD(delim_reuse_fixture,
     {"NULL nested DOUBLE[] constant",
      "len(CASE WHEN l_suppkey > 10 THEN [l_discount] ELSE CAST(NULL AS DOUBLE[]) END) > 0",
      "len(CASE WHEN l_suppkey > 10 THEN [l_discount] ELSE CAST(NULL AS DOUBLE[]) END) > 0",
-     1},
+     0},
     {"NULL VARIANT constant",
      "variant_typeof(CASE WHEN l_suppkey > 10 THEN l_discount::VARIANT "
      "ELSE CAST(NULL AS VARIANT) END) = 'DOUBLE'",

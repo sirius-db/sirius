@@ -382,8 +382,8 @@ TEST_CASE_METHOD(
 
 TEST_CASE_METHOD(
   delim_rewrites_fixture,
-  "delim rewrites - non-comparison positive zero does not pair across struct field case or "
-  "reordered throwing OR terms",
+  "delim rewrites - preserved float-zero and nested-float-NULL guards keep EXISTS across "
+  "struct field case and reordered throwing OR terms",
   "[delim_cte_rewrites][plan]")
 {
   auto const with_predicate = [](std::string const& predicate) {
@@ -419,9 +419,38 @@ TEST_CASE_METHOD(
     CHECK(result->RowCount() == 0);
   }
 
+  SECTION("swapped comparison with positive zero and struct_pack field casing")
+  {
+    auto const sql = twin_query(
+      "(SELECT sum(sa.amount)" + with_predicate("strpos({'A':sa.amount}::VARCHAR, 'A') > 0e0") +
+        ")",
+      "EXISTS (SELECT 1" + with_predicate("0e0 < strpos({'a':sa.amount}::VARCHAR, 'A')") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->RowCount() == 0);
+  }
+
   SECTION("reordered OR terms where the cast-first branch throws")
   {
     std::string const guard = "sa.s_ck + 0e0 > 127";
+    std::string const cast  = "CAST(sa.s_ck AS TINYINT) > sa.amount";
+    auto const sql =
+      twin_query("(SELECT sum(sa.amount)" + with_predicate("(" + guard + " OR " + cast + ")") + ")",
+                 "EXISTS (SELECT 1" + with_predicate("(" + cast + " OR " + guard + ")") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE(result->HasError());
+  }
+
+  SECTION("reordered throwing OR terms guarded by a nested floating-point NULL")
+  {
+    auto set_var = con->Query("SET VARIABLE z = NULL::DOUBLE[]");
+    REQUIRE_FALSE(set_var->HasError());
+
+    std::string const guard = "IF(getvariable('z') IS NULL, sa.s_ck, 0) > 127";
     std::string const cast  = "CAST(sa.s_ck AS TINYINT) > sa.amount";
     auto const sql =
       twin_query("(SELECT sum(sa.amount)" + with_predicate("(" + guard + " OR " + cast + ")") + ")",

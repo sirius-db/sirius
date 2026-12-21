@@ -420,19 +420,25 @@ template <std::predicate<Expression const&> Visit>
 }
 
 /// Whether flat-tree equality declines @p value: either DuckDB's expression equality treats it as
-/// equal to a constant that behaves differently, or it is a positive floating-point zero outside a
-/// direct comparison (@p directly_compared is false).
+/// equal to a constant that behaves differently, or it is a positive floating-point zero or nested
+/// floating-point NULL outside a direct comparison (@p directly_compared is false).
 [[nodiscard]] bool is_declined_constant(duckdb::Value const& value, bool directly_compared)
 {
   using duckdb::LogicalTypeId;
-  // Only floats and intervals can be declined, and a VARIANT may hold either.
-  auto const may_be_declined = [](LogicalType const& type) {
+  auto const is_float = [](LogicalType const& type) {
     auto const id = type.id();
-    return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE ||
-           id == LogicalTypeId::INTERVAL || id == LogicalTypeId::VARIANT;
+    return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE;
   };
   auto const& type = value.type();
-  if (value.IsNull() || !duckdb::TypeVisitor::Contains(type, may_be_declined)) { return false; }
+  if (value.IsNull()) {
+    return !directly_compared && type.IsNested() && duckdb::TypeVisitor::Contains(type, is_float);
+  }
+  // Only floats and intervals can be declined, and a VARIANT may hold either.
+  auto const may_be_declined = [&](LogicalType const& type) {
+    auto const id = type.id();
+    return is_float(type) || id == LogicalTypeId::INTERVAL || id == LogicalTypeId::VARIANT;
+  };
+  if (!duckdb::TypeVisitor::Contains(type, may_be_declined)) { return false; }
   auto const declined_float = [directly_compared](auto const x) {
     return std::isnan(x) || (x == 0 && (!directly_compared || std::signbit(x)));
   };
@@ -480,21 +486,20 @@ bool same_expression(Expression const& a, Expression const& b)
   return a.Equals(b) && !holds_declined_constant(a) && !holds_declined_constant(b);
 }
 
-/// Equal, or the same comparison with its operands swapped, and holding no declined constant.
+/// Equal, or the same comparison with its operands swapped.
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
-  bool structurally_same = a.Equals(b);
-  if (!structurally_same && BoundComparisonExpression::IsComparison(a) &&
-      BoundComparisonExpression::IsComparison(b) &&
-      b.GetExpressionType() == duckdb::FlipComparisonExpression(a.GetExpressionType())) {
-    auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
-    auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
-    structurally_same =
-      BoundComparisonExpression::Left(fa).Equals(BoundComparisonExpression::Right(fb)) &&
-      BoundComparisonExpression::Right(fa).Equals(BoundComparisonExpression::Left(fb));
+  if (same_expression(a, b)) { return true; }
+  if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
+      b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType())) {
+    return false;
   }
-  return structurally_same && !holds_declined_constant(a) && !holds_declined_constant(b);
+  auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
+  auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
+  return same_expression(BoundComparisonExpression::Left(fa),
+                         BoundComparisonExpression::Right(fb)) &&
+         same_expression(BoundComparisonExpression::Right(fa), BoundComparisonExpression::Left(fb));
 }
 
 /// `x = y` between two plain columns.
