@@ -76,20 +76,22 @@ std::string columns_of(const sirius::Relation& relation) { return columns_of(rel
 std::string describe_relation(const sirius::Relation& relation)
 {
   auto text = sirius::Plan::from_root(relation.output("result").value()).value().describe().value();
-  const auto start = text.find("Output(name=\"result\")\n");
-  const auto body = start + std::string("Output(name=\"result\")\n").size();
+  const auto start   = text.find("Output(name=\"result\")\n");
+  const auto body    = start + std::string("Output(name=\"result\")\n").size();
   std::string result = text.substr(0, start);
-  std::size_t pos = body;
-  bool first = true;
+  std::size_t pos    = body;
+  bool first         = true;
   while (pos < text.size()) {
     auto end = text.find('\n', pos);
     if (end == std::string::npos) end = text.size();
-    auto line = text.substr(pos, end-pos);
-    if (first && line.starts_with("└─ ")) line.erase(0, std::string("└─ ").size());
-    else if (line.starts_with("   ")) line.erase(0, 3);
+    auto line = text.substr(pos, end - pos);
+    if (first && line.starts_with("└─ "))
+      line.erase(0, std::string("└─ ").size());
+    else if (line.starts_with("   "))
+      line.erase(0, 3);
     result += line + '\n';
     first = false;
-    pos = end + 1;
+    pos   = end + 1;
   }
   return result;
 }
@@ -653,6 +655,7 @@ TEST_CASE("A C++ hash join over file scans states the columns of each join type"
     for (auto build_side : sides) {
       auto joined = orders.hash_join(lines, type, build_side, key, key).value();
       CHECK(joined.node().kind() == PlanNodeKind::hash_join);
+      CHECK(Relation::from_node(joined.node()).has_value());
       CHECK(columns_of(joined) == columns);
       CHECK(columns_of(joined.node().input().value()) == "o_key o_status");
       CHECK(columns_of(joined.node().right_input().value()) == "l_key? l_price");
@@ -671,10 +674,8 @@ TEST_CASE("A C++ hash join over file scans states the columns of each join type"
     "├─ ParquetScan(path=\"orders.parquet\")\n"
     "└─ ParquetScan(path=\"lineitem.parquet\")\n"
     "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
-  CHECK(describe_relation(built_left)
-          .starts_with("HashJoin inner [o_key] = [l_key] build=left\n"));
-  CHECK(describe_relation(unstated).starts_with(
-    "HashJoin inner [o_key] = [l_key] build=auto\n"));
+  CHECK(describe_relation(built_left).starts_with("HashJoin inner [o_key] = [l_key] build=left\n"));
+  CHECK(describe_relation(unstated).starts_with("HashJoin inner [o_key] = [l_key] build=auto\n"));
 
   auto refused = [](const std::expected<Relation, Error>& node, std::string_view message) {
     REQUIRE_FALSE(node.has_value());
@@ -713,6 +714,7 @@ TEST_CASE("A C++ nested-loop join over file scans pairs its inputs", "[cpp_plan]
   // Each input's columns as that input declares them.
   auto pairs = orders.nested_loop_join(lines, JoinBuildSide::right).value();
   CHECK(pairs.node().kind() == PlanNodeKind::nested_loop_join);
+  CHECK(Relation::from_node(pairs.node()).has_value());
   CHECK(columns_of(pairs) == "o_key o_status l_key? l_price");
   CHECK(columns_of(pairs.node().input().value()) == "o_key o_status");
   // The right input is the second whatever the build side, and the join gives the stated side.
