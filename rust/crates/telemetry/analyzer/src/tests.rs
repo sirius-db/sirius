@@ -578,9 +578,26 @@ fn duplicate_numeric_batch_id_on_one_worker_is_left_unresolved() {
     );
 }
 
-#[test]
-fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
+fn other_query() -> [Event<E>; 4] {
+    [
+        ev(
+            20,
+            0,
+            E::Query(s::QueryEvent::Init {
+                seq: 0,
+                instance_name: "other".into(),
+                query_group_id: EntityRef::new(id(3), ()),
+            }),
+        ),
+        ev(20, 1, E::Query(s::QueryEvent::Planning { seq: 1 })),
+        ev(20, 2, E::Query(s::QueryEvent::Executing { seq: 2 })),
+        ev(20, 10, E::Query(s::QueryEvent::Finished { seq: 3 })),
+    ]
+}
+
+fn two_worker_fixture() -> Vec<Event<E>> {
     let mut events = fixture();
+    events.extend(other_query());
     events.extend([
         ev(
             40,
@@ -595,7 +612,7 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
             41,
             0,
             E::Plan(s::PlanEvent::Declaration {
-                query_id: EntityRef::new(id(4), ()),
+                query_id: EntityRef::new(id(20), ()),
                 label: "remote-plan".into(),
                 edges: vec![],
                 worker_id: Some(EntityRef::new(id(40), ())),
@@ -609,6 +626,16 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
                 label: "remote-scan".into(),
                 type_name: "scan".into(),
                 custom_attributes: Default::default(),
+            }),
+        ),
+        ev(
+            44,
+            0,
+            E::MemorySpace(s::MemorySpaceEvent::Declaration {
+                label: HOST_SPACE_LABEL.into(),
+                bounds: s::MemorySpaceBounds { bytes: 1000 },
+                worker_id: EntityRef::new(id(40), ()),
+                gpu_id: None,
             }),
         ),
         // Same engine-native number (77) as batch 13, but produced on worker 40.
@@ -626,7 +653,7 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
             3,
             E::DataBatch(s::DataBatchEvent::Stationary {
                 seq: 1,
-                memory: EntityRef::new(id(8), s::MemorySpaceUsage { bytes: 1 }),
+                memory: EntityRef::new(id(44), s::MemorySpaceUsage { bytes: 1 }),
             }),
         ),
         ev(
@@ -635,9 +662,17 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
             E::DataBatch(s::DataBatchEvent::Destructed { seq: 2 }),
         ),
     ]);
-    let model = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
-        .unwrap()
-        .model;
+    events
+}
+
+#[test]
+fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), two_worker_fixture().into_iter()).unwrap();
+    for (query, memory) in [(4, 8), (20, 44)] {
+        let bundle = analyzer.query_bundle(id(query)).unwrap();
+        assert!(bundle.entities.resources.contains_key(&id(memory)));
+    }
+    let model = &analyzer.model;
     let resolve = |pipeline: Uuid, number| {
         model
             .data_batch_on_worker(model.pipeline_worker_id(pipeline.into()), number)
@@ -757,19 +792,8 @@ fn consumer_view_resolves_foreign_producer_batch() {
             input_batch_ids.push(78);
         }
     }
+    events.extend(other_query());
     events.extend([
-        ev(
-            20,
-            0,
-            E::Query(s::QueryEvent::Init {
-                seq: 0,
-                instance_name: "other".into(),
-                query_group_id: EntityRef::new(id(3), ()),
-            }),
-        ),
-        ev(20, 1, E::Query(s::QueryEvent::Planning { seq: 1 })),
-        ev(20, 2, E::Query(s::QueryEvent::Executing { seq: 2 })),
-        ev(20, 10, E::Query(s::QueryEvent::Finished { seq: 3 })),
         ev(
             21,
             0,
@@ -1104,6 +1128,79 @@ fn chunked_gpu_memory_includes_residency_and_reservations() {
     let states = &timeline.capacities_states_values["bytes"];
     assert_eq!(states.len(), 1);
     assert_eq!(states["stationary"], vec![400.0; 3]);
+}
+
+#[test]
+fn query_finished_before_plan_declaration_is_accepted() {
+    let mut events = fixture();
+    let [init, planning, ..] = other_query();
+    events.extend([
+        init,
+        planning,
+        ev(20, 2, E::Query(s::QueryEvent::Finished { seq: 2 })),
+    ]);
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
+    assert!(analyzer.queries().unwrap().iter().any(|q| q.id == id(20)));
+}
+
+#[test]
+fn multiple_root_plans_are_rejected_at_import() {
+    let mut events = two_worker_fixture();
+    for event in &mut events {
+        if let E::Plan(s::PlanEvent::Declaration { query_id, .. }) = &mut event.data {
+            query_id.target = id(4);
+        }
+    }
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(&id(4).to_string()), "{error}");
+}
+
+#[test]
+fn leaf_plan_without_worker_is_rejected_at_import() {
+    let mut events = fixture();
+    for event in &mut events {
+        if let E::Plan(s::PlanEvent::Declaration { worker_id, .. }) = &mut event.data {
+            *worker_id = None;
+        }
+    }
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(&id(5).to_string()), "{error}");
+}
+
+#[test]
+fn plan_edges_cannot_reference_another_plans_ports() {
+    for (source, target) in [(45, 46), (46, 45)] {
+        let mut events = two_worker_fixture();
+        for (port, operator) in [(45, 6), (46, 42)] {
+            events.push(ev(
+                port,
+                0,
+                E::Port(s::PortEvent::Declaration {
+                    operator_id: EntityRef::new(id(operator), ()),
+                    label: "port".into(),
+                }),
+            ));
+        }
+        for event in &mut events {
+            if event.id == id(5)
+                && let E::Plan(s::PlanEvent::Declaration { edges, .. }) = &mut event.data
+            {
+                edges.push(s::Edge {
+                    source: EntityRef::new(id(source), ()),
+                    target: EntityRef::new(id(target), ()),
+                });
+            }
+        }
+        let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&id(5).to_string()), "{error}");
+        assert!(error.to_string().contains(&id(46).to_string()), "{error}");
+    }
 }
 
 #[test]

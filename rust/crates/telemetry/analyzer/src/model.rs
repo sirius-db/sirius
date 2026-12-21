@@ -9,7 +9,7 @@ use quent_analyzer::{
 };
 use quent_events::{EntityMarker, EventPayload};
 use quent_query_engine_analyzer::{
-    AnalyzerError, Edge, Operator, Plan, Port, QueryEngineModel, Result,
+    AnalyzerError, Edge, Operator, Plan, Port, QueryEngineModel, Result, plan_tree::PlanTree,
 };
 use quent_query_engine_ui::EntityRef;
 use quent_resource::analysis::{CapacityDecl, ResourceMarker};
@@ -557,15 +557,7 @@ impl SiriusModel {
             consumers: HashMap::default(),
             inputs: HashMap::default(),
         };
-        for plan in model.store.entities::<schema::Plan>()? {
-            if let Some(worker) = domain::plan(plan).worker_id {
-                model.lookup(worker)?;
-            }
-            for edge in domain::plan_edges(plan) {
-                model.lookup(edge.source)?;
-                model.lookup(edge.target)?;
-            }
-        }
+        model.validate_plans()?;
         for channel in model.store.entities::<schema::Channel>()? {
             let declaration = channel.declaration();
             model.lookup(Id::<schema::MemorySpace>::from(declaration.source_tier()))?;
@@ -576,6 +568,39 @@ impl SiriusModel {
         model.resource_group_types = derive_resource_scope_types(&model);
         model.index_activity()?;
         Ok(model)
+    }
+
+    fn validate_plans(&self) -> Result<()> {
+        for query in self.queries()? {
+            let mut plans = self.query_plans(query)?.peekable();
+            // A query can finish before Sirius declares its plan.
+            if plans.peek().is_none() {
+                continue;
+            }
+            for plan in PlanTree::try_new(plans, query)?.iter() {
+                if let Some(worker) = plan.worker {
+                    self.lookup(worker)?;
+                }
+                for edge in self.plan_edges(plan.id)? {
+                    self.validate_plan_port(plan.id, edge.source)?;
+                    self.validate_plan_port(plan.id, edge.target)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_plan_port(&self, plan: Id<schema::Plan>, port: Id<schema::Port>) -> Result<()> {
+        if let Some(operator) = self.store.entity(port)?.and_then(|p| p.parent_id())
+            && self.lookup(operator)?.parent_id() == Some(plan)
+        {
+            return Ok(());
+        }
+        Err(AnalyzerError::Validation(format!(
+            "Plan {} references port {} outside the plan",
+            plan.uuid(),
+            port.uuid(),
+        )))
     }
 
     pub(crate) fn pipeline_worker_id(
