@@ -627,12 +627,15 @@ class union_run {
    */
   void wait() const
   {
+    auto const root_device = device_of(_request.root);
     for (auto const& target : _completion_targets) {
-      {
-        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{target.device}};
-        check_cuda(cudaEventRecord(target.completed->get(), target.stream.get()),
-                   "cudaEventRecord(completed)");
-      }
+      scoped_device_noexcept guard{target.device};
+      check_cuda(guard.status(), "cudaSetDevice(completed)");
+      check_cuda(cudaEventRecord(target.completed->get(), target.stream.get()),
+                 "cudaEventRecord(completed)");
+    }
+    check_cuda(cudaSetDevice(root_device), "cudaSetDevice(root)");
+    for (auto const& target : _completion_targets) {
       check_cuda(cudaStreamWaitEvent(_request.root_stream.get(), target.completed->get(), 0),
                  "cudaStreamWaitEvent(completed)");
     }
@@ -1742,6 +1745,12 @@ decltype(auto) join_on_failure_on_devices(std::span<device_stream const> streams
       });
     }
     if (unjoined) { std::throw_with_nested(unjoined_gpu_work{}); }
+    if (!streams.empty()) {
+      int current = -1;
+      if (cudaGetDevice(&current) == cudaSuccess && current != streams.front().device) {
+        (void)cudaSetDevice(streams.front().device);
+      }
+    }
     if (failed_join != cudaSuccess) {
       std::throw_with_nested(accumulation_cuda_error{
         failed_join, false, "cudaStreamSynchronize during accumulation failure cleanup"});

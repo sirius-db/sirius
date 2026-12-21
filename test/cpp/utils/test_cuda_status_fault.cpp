@@ -122,3 +122,26 @@ TEST_CASE("rearm chains a stream-scoped follow-up fault from on_match", "[cuda_s
   REQUIRE(cudaStreamSynchronize(first.value()) == cudaSuccess);
   REQUIRE(cudaEventDestroy(event) == cudaSuccess);
 }
+
+TEST_CASE("set_device fault intercepts cudaSetDevice and supports rearm", "[cuda_status_fault]")
+{
+  int initial_device = 0;
+  REQUIRE(cudaGetDevice(&initial_device) == cudaSuccess);
+  bool chained_fired = false;
+  std::optional<fault> injection;
+  injection.emplace(
+    fault::select_device, cudaErrorInvalidDevice, 1, nullptr, std::chrono::milliseconds{}, [&] {
+      injection->rearm(
+        fault::select_device, cudaErrorInvalidValue, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          chained_fired = true;
+        });
+    });
+  CHECK(cudaSetDevice(initial_device) == cudaSuccess);
+  CHECK_FALSE(injection->consumed());
+  CHECK(cudaSetDevice(initial_device) == cudaErrorInvalidDevice);
+  CHECK_FALSE(chained_fired);
+  CHECK(cudaSetDevice(initial_device) == cudaErrorInvalidValue);
+  CHECK(chained_fired);
+  CHECK(injection->consumed());
+  CHECK(cudaSetDevice(initial_device) == cudaSuccess);
+}

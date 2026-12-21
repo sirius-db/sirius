@@ -351,15 +351,17 @@ class gpu_arrays {
   }
 
   /**
-   * @brief Whether no work is pending on any stream of this object.
+   * @brief Whether no work is pending on any member array stream of this object.
+   *
+   * Excludes `root_stream`, where `unite()` allows asynchronous scratch deallocations to remain
+   * pending after return.
    */
-  [[nodiscard]] bool streams_idle() const
+  [[nodiscard]] bool member_streams_idle() const
   {
     bool idle = true;
     for (std::size_t index = 0; index < _members.size(); ++index) {
       rmm::cuda_set_device_raii guard{rmm::cuda_device_id{static_cast<int>(index)}};
-      idle = idle && cudaStreamQuery(_members[index].stream->value()) == cudaSuccess &&
-             cudaStreamQuery(_members[index].root_stream->value()) == cudaSuccess;
+      idle = idle && cudaStreamQuery(_members[index].stream->value()) == cudaSuccess;
       (void)cudaGetLastError();
     }
     return idle;

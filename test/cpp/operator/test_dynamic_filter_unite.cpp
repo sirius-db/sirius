@@ -121,7 +121,7 @@ TEST_CASE("unite is exact and obeys its workspace invariants for every grouping,
         CHECK(report->host_or_ms == 0);
         CHECK(report->host_wait_ms == 0);
         CHECK(report->device_scratch_bytes.size() == devices);
-        CHECK(data.streams_idle());
+        CHECK(data.member_streams_idle());
         CHECK(host->get_total_allocated_bytes() == host_before);
         CHECK(fixture.allocated_bytes() == baseline);
         CHECK(data.difference(data.expected(mask)) == "");
@@ -161,7 +161,7 @@ TEST_CASE("unite is exact for arrays of no bytes, one word and odd chunk sizes",
         CHECK(report->islands == island_count);
         CHECK((report->host_inputs != 0) == needs_host);
         CHECK((report->host_window_bytes != 0) == needs_host);
-        CHECK(data.streams_idle());
+        CHECK(data.member_streams_idle());
         CHECK(data.difference(data.expected(mask)) == "");
       }
     }
@@ -328,7 +328,7 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
   CHECK(report->window_chunks == expected_window);
   CHECK(report->host_window_bytes == expected_window * expected_host_slots * slot);
   CHECK(report->device_scratch_bytes == scratch_bytes);
-  CHECK(data.streams_idle());
+  CHECK(data.member_streams_idle());
   CHECK(host->get_total_allocated_bytes() == host_before);
   CHECK(fixture.allocated_bytes() == baseline);
   CHECK(data.difference(want) == "");
@@ -372,7 +372,7 @@ TEST_CASE(
       CHECK(report->window_chunks == 1);
       CHECK(report->host_window_bytes == slot);
       CHECK(report->device_scratch_bytes == std::vector<std::size_t>{0, 0});
-      CHECK(data.streams_idle());
+      CHECK(data.member_streams_idle());
       CHECK(data.difference(want) == "");
       return;
     }
@@ -448,7 +448,7 @@ TEST_CASE("unite stays exact when device scratch and pinned memory are refused t
     if ((refuse & 4U) != 0) { CHECK(report->host_window_bytes <= 5 * slot); }
     CHECK(report->host_inputs >= 1);
     CHECK(report->window_chunks >= 1);
-    CHECK(data.streams_idle());
+    CHECK(data.member_streams_idle());
     CHECK(fixture.allocated_bytes() == baseline);
     CHECK(data.difference(data.expected(mask)) == "");
   }
@@ -587,7 +587,7 @@ TEST_CASE("unite sizes scratch and host slots from the largest actual chunk, not
     auto const expected_scratch = tracked_replica_allocation_bytes(piece);
     CHECK(report->device_scratch_bytes ==
           std::vector<std::size_t>{expected_scratch, expected_scratch});
-    CHECK(data.streams_idle());
+    CHECK(data.member_streams_idle());
     CHECK(data.difference(want) == "");
   }
   CHECK(fixture.allocated_bytes() == baseline);
