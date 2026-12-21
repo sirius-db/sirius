@@ -20,6 +20,7 @@
 #include "exec/streaming_fragment.hpp"
 #include "helper/logical_type.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
 #include "op/sirius_physical_streaming_source.hpp"
@@ -853,6 +854,230 @@ TEST_CASE_METHOD(
     CHECK_FALSE(runtime->window_completion(*query_id));
   }
   CHECK(runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Fragment submission rejects open inputs and a caller-owned transaction",
+                 "[integration][streaming_fragment][fragment_async]")
+{
+  fragment_spec spec;
+  spec.plan_source = sirius::test::sql_plan_source("SELECT a FROM sirius_stream_source(0)");
+  spec.inputs[0] =
+    stream_input_spec{{"a"}, {sirius::logical_type::make(sirius::type_id::INTEGER)}, {0}};
+  spec.outputs = {1};
+  std::atomic<int> notifications{0};
+  auto notify = [&](std::exception_ptr) { ++notifications; };
+  streaming_fragment fragment(*con->context, std::move(spec));
+  con->BeginTransaction();
+  fragment.build();
+  REQUIRE_THROWS_WITH(fragment.start(notify), ContainsSubstring("still open"));
+  fragment.close_input(0, 0);
+  REQUIRE_THROWS_WITH(fragment.start(notify), ContainsSubstring("transaction"));
+  con->Commit();
+  REQUIRE_THROWS(fragment.wait());
+  CHECK(notifications == 0);
+  fragment.start(notify);
+  fragment.wait();
+  CHECK(notifications == 1);
+  CHECK(fragment.drained(1));
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Fragment submission returns while queued and notifies once after cleanup",
+                 "[integration][streaming_fragment][fragment_async]")
+{
+  auto runtime   = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  auto& registry = runtime->get_query_lifecycle_registry();
+  auto make_leaf = [&] {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(kLeafQuery);
+    spec.outputs     = {0};
+    auto leaf        = std::make_unique<streaming_fragment>(*con->context, std::move(spec));
+    con->context->RunFunctionInTransaction([&] { leaf->build(); });
+    return leaf;
+  };
+
+  cancel_token token;
+  std::atomic<int> notifications{0};
+  std::exception_ptr notified;
+  bool transaction_open = true;
+  auto notify           = [&](std::exception_ptr error) {
+    notified         = error;
+    transaction_open = con->context->transaction.HasActiveTransaction();
+    ++notifications;
+    throw std::runtime_error("observer failure");
+  };
+  auto leaf   = make_leaf();
+  auto before = registry.completed_count();
+  SECTION("an accepted stale plan poisons its output and preserves the execution error")
+  {
+    runtime->get_scan_manager().bump_pin_registry_epoch_for_testing();
+    leaf->start(notify);
+    REQUIRE_THROWS_WITH(leaf->wait(), ContainsSubstring("pinned or unpinned"));
+    REQUIRE_THROWS_WITH(leaf->pull(0), ContainsSubstring("pinned or unpinned"));
+    REQUIRE(notified);
+    CHECK_THROWS_WITH(std::rethrow_exception(notified), ContainsSubstring("pinned or unpinned"));
+    CHECK(registry.completed_count() == before + 1);
+  }
+  SECTION("admission runs on the worker")
+  {
+    auto holders      = hold_every_permit(*runtime);
+    auto submitted    = std::async(std::launch::async, [&] { leaf->start(notify, token); });
+    auto const status = submitted.wait_for(5s);
+    if (status != std::future_status::ready) { finish_all(holders); }
+    REQUIRE(status == std::future_status::ready);
+    submitted.get();
+    wait_until_queued(*runtime);
+    CHECK(runtime->admission_counts().queued_queries == 1);
+    CHECK(notifications == 0);
+    auto const held = holders.size();
+    SECTION("normal release")
+    {
+      finish_all(holders);
+      leaf->wait();
+      token.cancel();
+      CHECK_FALSE(notified);
+      CHECK(drain_values(*leaf, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+      CHECK(registry.completed_count() == before + held + 1);
+    }
+    SECTION("stopped before opening a window")
+    {
+      bool drop = false;
+      SECTION("token") { token.cancel(); }
+      SECTION("interrupt") { con->context->Interrupt(); }
+      SECTION("destructor") { drop = true; }
+      auto waiter        = std::async(std::launch::async, [&] {
+        if (drop) {
+          leaf.reset();
+        } else {
+          leaf->wait();
+        }
+      });
+      auto const stopped = waiter.wait_for(5s);
+      finish_all(holders);
+      CHECK(stopped == std::future_status::ready);
+      if (drop) {
+        waiter.get();
+      } else {
+        CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
+      }
+      con->context->ClearInterrupt();
+      REQUIRE(notified);
+      CHECK_THROWS_AS(std::rethrow_exception(notified), duckdb::InterruptException);
+      CHECK(registry.completed_count() == before + held);
+    }
+  }
+  CHECK(notifications == 1);
+  CHECK_FALSE(transaction_open);
+  CHECK(registry.size() == 0);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(runtime->admission_counts().queued_queries == 0);
+  auto next = make_leaf();
+  next->start();
+  next->wait();
+  CHECK(drain_values(*next, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Fragment wait covers an in-flight Parquet read and owner retirement",
+                 "[integration][streaming_fragment][fragment_async]")
+{
+  auto runtime  = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  auto counters = runtime->physical_counters();
+  enum class action { proceed, cancel_preparation, interrupt_decode, fail_then_cancel };
+  auto mode        = GENERATE(action::proceed,
+                       action::cancel_preparation,
+                       action::interrupt_decode,
+                       action::fail_then_cancel);
+  bool hold_footer = mode == action::cancel_preparation;
+  std::promise<void> entered, release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> first{true};
+  std::atomic<int> notifications{0};
+  std::shared_ptr<sirius::pipeline::completion_handler> completion;
+  std::thread::id notified_on;
+  bool retired = false;
+  bool failed  = false;
+  struct reset_hooks {
+    duckdb::SiriusContext& runtime;
+    ~reset_hooks()
+    {
+      runtime.window_repository_hook_for_testing             = {};
+      runtime.physical_counters()->parquet_phase_for_testing = {};
+    }
+  } reset{*runtime};
+  fragment_spec spec;
+  spec.plan_source = sirius::test::sql_plan_source("SELECT l_orderkey FROM read_parquet('" +
+                                                   lineitem_parquet_path().string() + "')");
+  spec.outputs     = {0};
+  streaming_fragment fragment(*con->context, std::move(spec));
+  con->context->RunFunctionInTransaction([&] { fragment.build(); });
+  runtime->window_repository_hook_for_testing = [&](auto id) {
+    completion = runtime->window_completion(id);
+  };
+  counters->parquet_phase_for_testing = [&](auto const&, bool footer) {
+    if (footer == hold_footer && first.exchange(false)) {
+      entered.set_value();
+      if (gate.wait_for(15s) != std::future_status::ready) {
+        throw std::runtime_error("Parquet gate timed out");
+      }
+    }
+  };
+  cancel_token token;
+  auto submitted      = std::async(std::launch::async, [&] {
+    fragment.start(
+      [&](std::exception_ptr error) {
+        notified_on = std::this_thread::get_id();
+        failed      = bool(error);
+        retired     = runtime->get_query_lifecycle_registry().size() == 0 &&
+                  runtime->admission_counts().active_queries == 0 &&
+                  runtime->get_scan_manager().num_active_queries() == 0;
+        ++notifications;
+      },
+      token);
+  });
+  auto const returned = submitted.wait_for(5s);
+  auto const blocked  = entered.get_future().wait_for(5s);
+  if (returned != std::future_status::ready || blocked != std::future_status::ready) {
+    release.set_value();
+    submitted.get();
+    fragment.wait();
+    FAIL("start must return while the Parquet scan is blocked");
+  }
+  submitted.get();
+  auto waiter = std::async(std::launch::async, [&] { fragment.wait(); });
+  bool cancel = mode != action::proceed;
+  if (cancel && completion) {
+    if (mode == action::fail_then_cancel) {
+      completion->report_error(std::make_exception_ptr(std::runtime_error("original scan error")));
+    }
+    if (mode == action::interrupt_decode) {
+      con->context->Interrupt();
+    } else {
+      token.cancel();
+    }
+    CHECK(completion->wait_for_error_for_testing(5s));
+  }
+  CHECK(notifications == 0);
+  CHECK(waiter.wait_for(20ms) == std::future_status::timeout);
+  release.set_value();
+  if (mode == action::fail_then_cancel) {
+    CHECK_THROWS_WITH(waiter.get(), ContainsSubstring("original scan error"));
+    CHECK_THROWS_WITH(fragment.pull(0), ContainsSubstring("original scan error"));
+  } else if (cancel) {
+    CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
+    con->context->ClearInterrupt();
+    CHECK_THROWS_AS(fragment.pull(0), duckdb::InterruptException);
+  } else {
+    waiter.get();
+    CHECK(drain_row_count(fragment, 0) > 0);
+  }
+  REQUIRE(completion);
+  CHECK(notifications == 1);
+  CHECK(failed == cancel);
+  CHECK(retired);
+  CHECK(notified_on == completion->execution_owner);
+  CHECK(notified_on != std::this_thread::get_id());
 }
 
 // ============================================================================
