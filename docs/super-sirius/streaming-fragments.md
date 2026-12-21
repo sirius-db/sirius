@@ -292,6 +292,30 @@ establish a concurrent streaming producer/consumer contract.
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in
 `test/cpp/unittest.cpp` pauses the shared test environments around them.
 
+The opt-in `[fragment_plan_adoption]` test fails the allocation of the plan's shared
+control block on both the caller and worker threads. It first checks ownership without
+dereferencing a potentially destroyed sink. Run it separately on an unstripped Linux
+x86-64 GCC Release build with the default single query slot. The helper matches the
+return address of the one direct `operator new` call in `sirius_engine::initialize`.
+Recompute the address after each link. If the compiler emits a different sequence,
+the address check stops the command.
+
+```bash
+pixi run bash <<'SH'
+set -euo pipefail
+ut=build/release/test/cpp/sirius_unittest
+read -r start size < <(nm -SC --defined-only "$ut" |
+  awk '/ [Tt] sirius::sirius_engine::initialize\(/ && !/clone/ {print $1, $2}')
+pc=$(objdump -Cd --no-show-raw-insn --start-address="0x$start" \
+  --stop-address="$((16#$start + 16#$size))" "$ut" |
+  awk '/call.*operator new\(unsigned long\)/ {getline; sub(/:$/, "", $1); print $1}')
+[[ $pc =~ ^[[:xdigit:]]+$ ]]
+SIRIUS_HOST_FAULT_SHELL_RANGE="$pc:1" \
+  LD_PRELOAD="$PWD/build/release/libsirius_host_allocation_fault.so" \
+  "$ut" '[fragment_plan_adoption]'
+SH
+```
+
 ## Not yet ported
 
 `Fragment::run()` blocks until `sirius_engine::execute()` finishes, so fragments run

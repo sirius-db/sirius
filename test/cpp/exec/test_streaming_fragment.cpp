@@ -35,6 +35,7 @@
 
 #include <cudf/unary.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
 #include <data/data_batch_utils.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
@@ -47,6 +48,7 @@
 #include <duckdb/planner/operator/logical_set_operation.hpp>
 #include <duckdb/planner/planner.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/host_allocation_fault.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
@@ -56,11 +58,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
@@ -910,6 +914,99 @@ void check_reuse(duckdb::SiriusContext& runtime,
 }
 
 }  // namespace
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "Fragment outputs survive failure to allocate the plan control block",
+                 "[.][integration][fragment_plan_adoption]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  // The helper matches the return address of operator new in sirius_engine::initialize.
+  // See streaming-fragments.md for the isolated invocation.
+  REQUIRE(fault::available());
+  REQUIRE(std::getenv("SIRIUS_HOST_FAULT_SHELL_RANGE") != nullptr);
+  auto& ctx    = *con->context;
+  auto runtime = ctx.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime->get_config().max_concurrent_queries() == 1);
+  auto& registry = runtime->get_query_lifecycle_registry();
+
+  // Check ownership before exercising the fragment's error path. If adoption discarded
+  // the plan, even trying to poison the session's borrowed sink would be unsafe.
+  ctx.RunFunctionInTransaction([&] {
+    auto plan = closed_stream_plan();
+    query_window window(*runtime, ctx, "plan adoption");
+    sirius::sirius_engine engine(ctx, window.query_id());
+    fault inject(fault::filter_shell_scope, 1);
+    auto error = failure_of([&] { engine.initialize(std::move(plan)); });
+    static_cast<void>(inject.stop());
+    REQUIRE(inject.fired());
+    REQUIRE(error);
+    REQUIRE_THROWS_AS(std::rethrow_exception(error), std::bad_alloc);
+    REQUIRE(plan);
+    CHECK_FALSE(engine.sirius_owned_plan);
+  });
+  check_idle(*runtime, ctx);
+
+  for (bool async : {false, true}) {
+    CAPTURE(async);
+    std::optional<fault> inject;
+    bool fired  = false;
+    auto disarm = [&] {
+      fired = inject && inject->fired();
+      inject.reset();
+    };
+    int callbacks = 0;
+    std::exception_ptr notified;
+    bool cleaned_up = false;
+    streaming_fragment fragment(ctx, stream_passthrough());
+    streaming_fragment next(ctx, values_leaf());
+    con->BeginTransaction();
+    fragment.build();
+    fragment.close_input(0, 0);
+    next.build();
+    if (async) { con->Commit(); }
+
+    auto const before = registry.completed_count();
+    std::exception_ptr error;
+    {
+      // Fault injection is thread-local. Arm and disarm it on the execution owner.
+      absl::Cleanup reset = [&] { runtime->window_repository_hook_for_testing = {}; };
+      runtime->window_repository_hook_for_testing = [&](auto) {
+        inject.emplace(fault::filter_shell_scope, 1);
+      };
+      if (async) {
+        fragment.start([&](std::exception_ptr cause) {
+          disarm();
+          ++callbacks;
+          notified   = cause;
+          cleaned_up = !ctx.transaction.HasActiveTransaction() &&
+                       registry.completed_count() == before + 1 && registry.size() == 0 &&
+                       runtime->admission_counts().active_queries == 0;
+        });
+        error = failure_of([&] { fragment.wait(); });
+        CHECK(callbacks == 1);
+        CHECK(cleaned_up);
+        CHECK(notified == error);
+      } else {
+        auto& caller_transaction = ctx.transaction.ActiveTransaction();
+        error                    = failure_of([&] { fragment.run(); });
+        disarm();
+        REQUIRE(ctx.transaction.HasActiveTransaction());
+        CHECK(&ctx.transaction.ActiveTransaction() == &caller_transaction);
+        con->Rollback();
+      }
+    }
+    REQUIRE(fired);
+    REQUIRE(error);
+    CHECK_THROWS_AS(std::rethrow_exception(error), std::bad_alloc);
+    CHECK(registry.completed_count() == before + 1);
+    CHECK_FALSE(fragment.drained(1));
+    CHECK(failure_of([&] { fragment.pull(1); }) == error);
+    CHECK(runtime->get_runtime_health() == duckdb::SiriusContext::runtime_health::OK);
+    check_reuse(*runtime, ctx, next);
+    CHECK(registry.completed_count() == before + 2);
+    CHECK(next.drained(0));
+  }
+}
 
 TEST_CASE_METHOD(fragment_fixture,
                  "Fragment submission rejects open inputs and a caller-owned transaction",
