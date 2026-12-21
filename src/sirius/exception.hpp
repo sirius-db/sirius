@@ -16,15 +16,14 @@
 
 #pragma once
 
+#include "sirius/message_exception.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <array>
 #include <cstdio>
 #include <exception>
-#include <format>
 #include <stdexcept>
-#include <string>
-#include <utility>
 
 namespace sirius {
 
@@ -52,47 +51,6 @@ inline char const* completion_point_name(gpu_completion_point point) noexcept
     default: return "unknown";
   }
 }
-
-/// Common base for Sirius exceptions with caller-supplied messages.
-class exception : public std::runtime_error {
- public:
-  explicit exception(const std::string& msg) : std::runtime_error(msg) {}
-
-  template <typename... Args>
-  explicit exception(std::format_string<Args...> fmt, Args&&... args)
-    : std::runtime_error(std::format(fmt, std::forward<Args>(args)...))
-  {
-  }
-};
-
-/// Reports cancellation observed by the engine. Frontends translate it to their interrupt type.
-class query_interrupted : public exception {
- public:
-  query_interrupted() : exception("Query interrupted") {}
-};
-
-class internal_exception : public exception {
- public:
-  using exception::exception;
-};
-
-class not_implemented_exception : public exception {
- public:
-  using exception::exception;
-};
-
-/**
- * @brief Reports a SQL error that GPU execution detected, such as an overflow or a conversion out
- * of range.
- *
- * Transparent execution answers it, like any other GPU execution error, with CPU Replay, and
- * DuckDB's result or error is final (see "SQL errors" in
- * `docs/super-sirius/expression-executor.md`). The exception class never selects that policy.
- */
-class invalid_input_exception : public exception {
- public:
-  using exception::exception;
-};
 
 /**
  * @brief Reports that submitted GPU work could not be confirmed complete.

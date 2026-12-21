@@ -2,7 +2,7 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "io/s3/scope_policy.hpp"
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
