@@ -34,6 +34,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalLimit& op)
       op.limit_val.Type() == LimitNodeType::EXPRESSION_PERCENTAGE) {
     throw duckdb::NotImplementedException("Percentage limit not supported in GPU");
   }
+  if (op.limit_val.Type() == LimitNodeType::UNSET) {
+    throw duckdb::NotImplementedException("OFFSET without LIMIT is not supported on the GPU");
+  }
   if (op.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
       (op.offset_val.Type() != LimitNodeType::CONSTANT_VALUE &&
        op.offset_val.Type() != LimitNodeType::UNSET)) {

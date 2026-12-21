@@ -2575,6 +2575,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     if (!logical_plan) { return leave_to_duckdb(); }
   }
 
+  // In DuckDB v2, both SQL PREPARE and C++ Connection::Prepare use a PREPARE wrapper.
   // DuckDB can fold a parameter out of a LIMIT expression but leave it tagged as an
   // expression. OnRebindPreparedStatement requests a plan with bound values at EXECUTE.
   if (statement.statement_type == StatementType::PREPARE_STATEMENT && !prepared.value_map.empty() &&

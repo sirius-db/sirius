@@ -825,7 +825,7 @@ TEST_CASE_METHOD(GPUExecutionDuckDBFixture,
   constexpr auto percentage = "Percentage limit not supported in GPU";
   check_bounds("LIMIT (3 + 0 * random())", constant, 0);
   check_bounds("LIMIT 3 OFFSET (1 + 0 * random())", constant, 1);
-  check_bounds("OFFSET 22", constant, 22);
+  check_bounds("OFFSET 22", "OFFSET without LIMIT is not supported on the GPU", 22);
   check_bounds("LIMIT 12%", percentage, 0);
   check_bounds("LIMIT (12 + 0 * random())%", percentage, 0);
 }
