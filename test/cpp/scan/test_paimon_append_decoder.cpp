@@ -933,15 +933,18 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   REQUIRE(run.live.load() == 0);
 }
 
-TEST_CASE("Paimon adaptive source retries the minimum before waiting and never skips a file",
+TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or waiting",
           "[scan][paimon_append][paimon_append_schedule]")
 {
-  const bool park = GENERATE(false, true);
-  CAPTURE(park);
+  enum class race { narrower, minimum, pending };
+  auto mode            = GENERATE(race::narrower, race::minimum, race::pending);
+  const bool park      = mode == race::pending;
+  const size_t denials = park ? 3 : (mode == race::minimum ? 2 : 1);
+  CAPTURE(denials);
   fixture f;
   for (int i = 0; i < 24; ++i)
     f.write(100);
-  f.limits.handle_share = 48;
+  f.limits.handle_share = 32;
   auto layout           = std::make_shared<read_layout>();
   for (size_t i = 1; i <= 24; ++i)
     layout->ends.push_back(i);
@@ -961,15 +964,20 @@ TEST_CASE("Paimon adaptive source retries the minimum before waiting and never s
     registered = true;
   };
   hooks.start_group = hooks.finish_group = [](auto const&) {};
-  hooks.available = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 1}; };
-  auto source     = make_packed_append_source(
+  auto four =
+    next_group(std::span{f.split->files}.first(4), f.split->projection().size(), f.limits);
+  hooks.available = [&] {
+    return group_capacity{
+      attempts.size() == 1 ? four.host_bytes : f.limits.host_bytes, f.limits.device_bytes, 1};
+  };
+  auto source = make_packed_append_source(
     {f.split},
     42,
     17,
     f.limits,
     [&](group_size const& g) -> std::shared_ptr<void const> {
       attempts.push_back(g.files);
-      if (attempts.size() <= (park ? 2u : 1u) || !live.expired()) return {};
+      if (attempts.size() <= denials || !live.expired()) return {};
       auto token = std::make_shared<int>(1);
       live       = token;
       return token;
@@ -986,10 +994,11 @@ TEST_CASE("Paimon adaptive source retries the minimum before waiting and never s
   do {
     auto claim = source.try_claim();
     if (!first) {
-      REQUIRE(attempts.size() == (park ? 3 : 2));
-      REQUIRE(attempts.front() > 8);
-      REQUIRE(attempts[1] == 1);
-      REQUIRE(attempts.back() == (park ? attempts.front() : 1));
+      REQUIRE(attempts.size() == denials + 1);
+      REQUIRE(attempts.front() == 16);
+      REQUIRE(attempts[1] == 4);
+      if (denials >= 2) REQUIRE(attempts[2] == 1);
+      if (park) REQUIRE(attempts.back() == attempts.front());
     }
     auto prepared = std::get<sm::preparation_job>(claim).run({});
     size_t cursor = 0;

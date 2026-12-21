@@ -39,6 +39,9 @@ struct prepared_group final : group_owner, scan_info {
   // The packed footer may narrow charge, but the original claim stays live.
   uint64_t granted_host{}, granted_device{};
   group_capacity available{};
+  size_t requested_files{}, reserve_attempts{};
+  int fd_errno{};
+  unsigned fd_retries{};
   size_t attempted_files{}, open_sources{}, open_fds{};
   uint64_t projected_chunks{}, row_groups{}, footer_bytes{}, prepare_ns{};
   char const* shrink{"none"};

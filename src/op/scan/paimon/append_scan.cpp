@@ -71,7 +71,7 @@ void trace_path(std::ostringstream& line, std::string const& path)
 void trace_decode(prepared_group const& g,
                   uint64_t scan_id,
                   read_layout const* layout,
-                  uint64_t handle_share,
+                  group_limits const& limits,
                   uint64_t scan_to_join_ns)
 {
   auto path = std::getenv("SIRIUS_PAIMON_TRACE");
@@ -106,16 +106,20 @@ void trace_decode(prepared_group const& g,
       auto segment = layout->segment(file);
       line << R"(,"source_split_index":)" << segment << R"(,"source_file_index":)"
            << file - layout->start(segment);
-      if (!i && handle_share) {
+      if (!i && limits.handle_share) {
         line << R"(,"attempted_files":)" << g.attempted_files << R"(,"accepted_files":)"
              << g.charge.files << R"(,"granted_host":)" << g.granted_host << R"(,"granted_device":)"
              << g.granted_device << R"(,"available_host":)" << g.available.host_bytes
              << R"(,"available_device":)" << g.available.device_bytes << R"(,"open_sources":)"
              << g.open_sources << R"(,"open_fds":)" << g.open_fds << R"(,"handle_share":)"
-             << handle_share << R"(,"footer_bytes":)" << g.footer_bytes << R"(,"shrink":")"
-             << g.shrink << R"(","prepare_ns":)" << g.prepare_ns << R"(,"scan_to_join_ns":)"
-             << scan_to_join_ns << R"(,"projected_chunks":)" << g.projected_chunks
-             << R"(,"group_row_groups":)" << g.row_groups;
+             << limits.handle_share << R"(,"execution_slots":)" << limits.execution_slots
+             << R"(,"available_positions":)" << g.available.positions << R"(,"available_window":)"
+             << g.available.window << R"(,"requested_files":)" << g.requested_files
+             << R"(,"reserve_attempts":)" << g.reserve_attempts << R"(,"fd_errno":)" << g.fd_errno
+             << R"(,"fd_retries":)" << g.fd_retries << R"(,"footer_bytes":)" << g.footer_bytes
+             << R"(,"shrink":")" << g.shrink << R"(","prepare_ns":)" << g.prepare_ns
+             << R"(,"scan_to_join_ns":)" << scan_to_join_ns << R"(,"projected_chunks":)"
+             << g.projected_chunks << R"(,"group_row_groups":)" << g.row_groups;
       }
     }
     line << R"(,"path":")";
@@ -418,7 +422,7 @@ class append_source final : public gpu_ingestible {
       result->source(),
       scan_id_,
       layout_.get(),
-      limits_.handle_share,
+      limits_,
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
         .count());
     filtered_table out;

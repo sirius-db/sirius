@@ -3,8 +3,10 @@
 
 #include "op/scan/paimon/append_group.hpp"
 
+#include <cerrno>
 #include <deque>
 #include <mutex>
+#include <system_error>
 #include <utility>
 
 namespace sirius::op::scan::paimon_parquet {
@@ -204,14 +206,17 @@ inline group_size choose_group(append_split const& split,
   if (!capacity.positions || !capacity.window || capacity.host_bytes < minimum.host_bytes ||
       capacity.device_bytes < minimum.device_bytes)
     return minimum;
-  // Single-group headroom caps this prefix only. The ledger separately
-  // accounts for occupied and retiring groups when reporting positions.
-  auto total  = progress.remaining();
-  auto slots  = limits.execution_slots;
-  auto places = slots + std::min<uint64_t>(limits.preparation_depth, UINT64_MAX - slots);
-  auto shares =
-    std::max<uint64_t>(1, std::min<uint64_t>({total.files, capacity.positions, places}));
-  auto share = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
+  // A transient free position is not the execution parallelism. Guide
+  // successive claims by remaining work per executor. Near the tail,
+  // amortize the fixed workspace over up to half an initial share. This
+  // is a sizing hint only: physical boundaries and hard grants win.
+  auto total    = progress.remaining();
+  auto slots    = limits.execution_slots;
+  auto variable = minimum.device_bytes - limits.workspace_bytes;
+  auto floor    = std::max<uint64_t>(
+    1, std::min<uint64_t>(split.files.size() / slots / 2, limits.workspace_bytes / variable));
+  auto shares = std::min<uint64_t>(slots, 1 + (total.files - 1) / floor);
+  auto share  = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
   auto count =
     std::min(files.size(), progress.forecast(limits.workspace_bytes, share(total.files)));
   limits.host_bytes  = std::min(limits.host_bytes, capacity.host_bytes);
@@ -233,6 +238,56 @@ inline group_size choose_group(append_split const& split,
   width = std::max<size_t>(1, width);
   if (dv) width = layout.prefix(first, width);
   return width == group.files ? group : next_group(files.first(width), columns, limits, dv);
+}
+
+// A failed reservation registers a waiter, but competing claims and
+// retirement may already have changed the balance. Try one strictly
+// narrower multi-file prefix, then atomically claim the progress unit.
+// In particular a running join can be waiting for this very input.
+template <class Reserve, class Recheck>
+auto reserve_prefix(group_size& charge, size_t& attempts, Reserve const& reserve, Recheck recheck)
+{
+  attempts   = 1;
+  auto lease = reserve(charge);
+  if (lease || charge.files == 1) return lease;
+  if (charge.files > 2) {
+    auto smaller = recheck(charge.files - 1);
+    if (smaller.files > 1) {
+      charge = smaller;
+      ++attempts;
+      lease = reserve(charge);
+      if (lease) return lease;
+    }
+  }
+  charge = recheck(1);
+  ++attempts;
+  return reserve(charge);
+}
+
+struct open_pressure {
+  int error{};
+  unsigned retries{};
+};
+
+// cuCascade reports a failed buffered open as generic_category(errno).
+// Never infer exhaustion from an empty return, stale errno or message text.
+template <class Open>
+bool open_with_pressure(Open open, bool can_cut, open_pressure& pressure)
+{
+  for (;;) {
+    try {
+      open();
+      return true;
+    } catch (std::system_error const& e) {
+      if (e.code() != std::make_error_code(std::errc::too_many_files_open) &&
+          e.code() != std::make_error_code(std::errc::too_many_files_open_in_system))
+        throw;
+      if (pressure.error != EMFILE) pressure.error = e.code().value();
+      if (can_cut) return false;
+      if (pressure.retries) throw;
+      ++pressure.retries;
+    }
+  }
 }
 
 // Return false only at a legal boundary between independent files.

@@ -470,13 +470,13 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     return pick(progress, first);
   };
   auto before = choose();
-  REQUIRE(before.files == 20);
-  REQUIRE(before.host_bytes == 20 * (1024 + 1012));
+  REQUIRE(before.files == 30);
+  REQUIRE(before.host_bytes == 30 * (1024 + 1012));
   SECTION("large first unit uses one claim; later small files can still combine")
   {
     split.files[0].row_count = 200000;
     REQUIRE(choose().files == 1);
-    REQUIRE(choose(1).files == 19);  // 59 files leave 1967 rows per position.
+    REQUIRE(choose(1).files == 29);  // 59 files leave 2950 rows per execution slot.
   }
   SECTION("two local descriptors can coexist, an odd spare cannot open another pair")
   {
@@ -511,27 +511,121 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     REQUIRE(layout.prefix(1, 3) == 1);
     REQUIRE_THROWS_AS(layout.segment(60), std::out_of_range);
   }
-  SECTION("one-group headroom cannot collapse the remaining work into a single group")
+  SECTION("a single free position still balances work across execution slots")
   {
-    free.device_bytes = before.device_bytes;
-    free.positions    = 3;
-    REQUIRE(choose(42).files == 6);
-    free.positions = 2;
-    REQUIRE(choose(42).files == 9);
     free.positions = 1;
-    REQUIRE(choose(42).files == 18);
+    REQUIRE(choose(42).files == 9);
+    limits.preparation_depth = 8;
+    REQUIRE(choose(42).files == 9);
+    limits.execution_slots = 3;
+    REQUIRE(choose(30).files == 10);
     free.positions = 0;
     REQUIRE(choose(42).files == 1);
+  }
+  SECTION("the fixed workspace keeps the last wave from splitting into singletons")
+  {
+    append_progress progress({60 * 1024, 6000, 0, 60});
+    size_t first = 0;
+    for (size_t width : {30, 15, 15}) {
+      auto group = pick(progress, first);
+      REQUIRE(group.files == width);
+      progress.claimed({0, first, 60}, workload::of(group));
+      progress.publish({0, first, first + width}, {}, 128 * width, width);
+      first += width;
+    }
+    REQUIRE(progress.finished(1));
+    REQUIRE(choose(48).files == 12);
+    limits.workspace_bytes = 256;
+    REQUIRE(choose(48).files == 6);
   }
   SECTION("completion changes only unclaimed widths")
   {
     append_progress progress({60 * 1024, 6000, 0, 60});
     progress.claimed({0, 0, 60}, workload::of(before));
     free.positions = 2;
-    REQUIRE(pick(progress, 20).files == 20);
-    progress.publish({0, 0, 20}, {14 * 1024, 1400, 0, 14}, limits.workspace_bytes, 12);
+    REQUIRE(pick(progress, 30).files == 15);
+    progress.publish({0, 0, 30}, {24 * 1024, 2400, 0, 24}, limits.workspace_bytes, 12);
     REQUIRE(progress.remaining().files == 54);
-    REQUIRE(pick(progress, 20).files == 5);
-    REQUIRE(before.files == 20);
+    REQUIRE(pick(progress, 30).files == 5);
+    REQUIRE(before.files == 30);
+  }
+}
+
+TEST_CASE("Paimon contention rechecks a smaller prefix then atomically tries the minimum",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto split = example();
+  group_limits limits{0, 1 << 20, 64 << 20, 64 << 20, 2 << 20, 1 << 20};
+  auto prefix = [&](size_t n) { return next_group(std::span{split.files}.first(n), 2, limits); };
+  size_t attempts = 0;
+  std::vector<size_t> seen;
+  auto charge = prefix(3);
+  SECTION("a release between refusal and resampling cannot strand the minimum")
+  {
+    auto reserve = [&](group_size g) {
+      seen.push_back(g.files);
+      return g.files == 1;
+    };
+    REQUIRE(reserve_prefix(charge, attempts, reserve, prefix));
+    REQUIRE(seen == std::vector<size_t>{3, 2, 1});
+    REQUIRE(attempts == 3);
+    REQUIRE(charge.files == 1);
+  }
+  SECTION("zero balance still registers the final refusal on the minimum")
+  {
+    auto reserve = [&](group_size g) {
+      seen.push_back(g.files);
+      return false;
+    };
+    REQUIRE_FALSE(reserve_prefix(charge, attempts, reserve, [&](size_t) { return prefix(1); }));
+    REQUIRE(seen == std::vector<size_t>{3, 1});
+    REQUIRE(attempts == 2);
+    REQUIRE_FALSE(reserve_prefix(charge, attempts, reserve, prefix));
+    REQUIRE(attempts == 1);
+    REQUIRE(seen.back() == 1);
+  }
+}
+
+TEST_CASE("Paimon retries only typed open exhaustion and cuts only at an accepted prefix",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  open_pressure pressure;
+  int calls = 0;
+  auto fail = [&](std::error_code ec) {
+    ++calls;
+    throw std::system_error(ec);
+  };
+  auto busy = [&] { fail({EMFILE, std::generic_category()}); };
+  SECTION("the first file gets only one retry")
+  {
+    REQUIRE_THROWS_AS(open_with_pressure(busy, false, pressure), std::system_error);
+    REQUIRE(calls == 2);
+    REQUIRE(pressure.retries == 1);
+  }
+  SECTION("a later cut retains both the retry and process exhaustion")
+  {
+    auto first = [&] {
+      if (!calls) fail({ENFILE, std::generic_category()});
+      ++calls;
+    };
+    REQUIRE(open_with_pressure(first, false, pressure));
+    REQUIRE(pressure.error == ENFILE);
+    REQUIRE_FALSE(open_with_pressure(busy, true, pressure));
+    REQUIRE(calls == 3);
+    REQUIRE(pressure.retries == 1);
+    REQUIRE(pressure.error == EMFILE);
+  }
+  SECTION("other errors never yield a successful prefix")
+  {
+    for (auto ec : {std::error_code{EMFILE, std::system_category()},
+                    std::make_error_code(std::errc::permission_denied),
+                    std::make_error_code(std::errc::operation_canceled)}) {
+      REQUIRE_THROWS_AS(open_with_pressure([&] { fail(ec); }, true, pressure), std::system_error);
+    }
+    REQUIRE_THROWS_AS(
+      open_with_pressure([] { throw std::runtime_error("EMFILE"); }, true, pressure),
+      std::runtime_error);
+    REQUIRE(calls == 3);
+    REQUIRE(pressure.error == 0);
   }
 }

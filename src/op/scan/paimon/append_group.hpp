@@ -167,6 +167,8 @@ inline uint64_t decoded_column_bytes(uint64_t rows, uint64_t width = 8)
 // The trailer excludes both magic words and the four-byte length. Keep the
 // existing per-object parser guard until cuDF exposes bounded host parsing.
 // This charge covers serialized bytes, not a bound on shared metadata RSS.
+// Adding it to the full compressed input can nearly double the host claim
+// for small files. Keep that upper bound through retirement, even on a cut.
 inline uint64_t footer_allowance(file const& f, group_limits limits)
 {
   if (f.file_size < 12) throw std::invalid_argument("Invalid Parquet envelope");
