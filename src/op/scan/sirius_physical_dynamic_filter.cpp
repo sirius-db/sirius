@@ -64,7 +64,8 @@ std::unique_ptr<operator_data> sirius_physical_dynamic_filter::execute(
     D_ASSERT(input.original_batch_ids() == std::vector<std::uint64_t>{prior->original_batch_id});
   }
 
-  auto const ro_batches = input.get_read_only_batches();
+  pipelineable_operator_data::readers transient;
+  auto const ro_batches = input.read_only_batch_view(transient);
   // The read-only leases skip null batches, so pair them with the non-null idle batches.
   auto idle_batches = input.get_data_batches() |
                       std::views::filter([](auto const& batch) { return batch != nullptr; });

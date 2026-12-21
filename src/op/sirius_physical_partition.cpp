@@ -133,8 +133,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
                                                                   ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_partition::execute"};
-  auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
-  const auto& input_batches = input.get_read_only_batches();
+  auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
+  pipelineable_operator_data::readers transient;
+  auto const input_batches = input.read_only_batch_view(transient);
   if (input_batches.empty()) {
     throw std::runtime_error("No input batch for partition operator " +
                              std::to_string(this->get_operator_id()));

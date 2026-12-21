@@ -19,6 +19,7 @@
 #include "data/data_batch_utils.hpp"
 #include "expression/ast/reference.hpp"
 #include "expression_evaluator/expression_evaluator.hpp"
+#include "op/view_reader.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -28,6 +29,7 @@
 
 #include <cucascade/data/data_batch.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -37,6 +39,8 @@ namespace sirius {
 namespace op {
 
 namespace {
+
+bool is_reference(sirius::ast::node const& expr) { return expr.holds<sirius::ast::reference>(); }
 
 /// Where an output column of the projection comes from.
 enum class projection_source { passthrough, evaluated };
@@ -63,13 +67,16 @@ sirius_physical_projection::sirius_physical_projection(
   }
 }
 
+bool sirius_physical_projection::is_reference_only() const
+{
+  return std::ranges::all_of(select_list, [](auto const& expr) { return is_reference(*expr); });
+}
+
 std::unique_ptr<operator_data> sirius_physical_projection::execute(const operator_data& input_data,
                                                                    ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_projection::execute"};
   auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
-  // Mutable local: we move each read-only lock out of this vector into an output batch's owner.
-  auto input_batches = input.get_read_only_batches();
 
   // Classify select_list once (batch-independent): pure BOUND_REF entries (sirius::ast::reference)
   // are passthroughs we can expose as zero-copy column_views of the input; everything else must be
@@ -79,7 +86,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
   column_plan.reserve(select_list.size());
   std::vector<const sirius::ast::node*> evaluated_exprs;
   for (auto const& expr : select_list) {
-    if (expr->holds<sirius::ast::reference>()) {
+    if (is_reference(*expr)) {
       column_plan.push_back(
         {projection_source::passthrough, expr->get<sirius::ast::reference>().column_index});
     } else {
@@ -107,9 +114,13 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
   }
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
+  // Prepared input keeps its lock. Views share that lock on the producer
+  // thread. For idle input transfer the individual transient lock as before.
+  pipelineable_operator_data::readers transient;
+  auto input_batches = input.read_only_batch_view(transient);
   output_batches.reserve(input_batches.size());
 
-  for (auto& input_ro : input_batches) {
+  for (auto const& input_ro : input_batches) {
     auto input_view = sirius::get_cudf_table_view(input_ro);
     auto& mem = *input_ro.get_memory_space();  // owned by the memory manager (outlives input_ro)
 
@@ -120,6 +131,8 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
         sirius::make_data_batch(std::move(projected_table), mem, stream, batch_telemetry()));
       continue;
     }
+
+    auto take_lock = [&] { return take_view_reader(input, transient, output_batches.size()); };
 
     // ---- Path 2: every output column is a pure passthrough — zero device copies. ----
     if (all_passthrough) {
@@ -137,7 +150,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
       // Owner = the input read-only lock: keeps the source columns alive AND pinned read-only for
       // the output batch's lifetime, so the view can never be freed/downgraded out from under us.
       output_batches.push_back(sirius::make_data_batch_from_view(
-        out_view, std::move(input_ro), referenced_bytes, mem, stream, batch_telemetry()));
+        out_view, take_lock(), referenced_bytes, mem, stream, batch_telemetry()));
       continue;
     }
 
@@ -174,9 +187,9 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
     // owns the columns after the move.
     struct projection_owner {
       std::shared_ptr<cudf::table> evaluated;
-      cucascade::read_only_data_batch input_lock;
+      view_reader input_lock;
     };
-    projection_owner owner{std::move(evaluated), std::move(input_ro)};
+    projection_owner owner{std::move(evaluated), take_lock()};
     output_batches.push_back(sirius::make_data_batch_from_view(
       out_view, std::move(owner), referenced_bytes, mem, stream, batch_telemetry()));
   }

@@ -18,9 +18,11 @@
 
 #include "data/batch_positions.hpp"
 #include "data/data_batch_utils.hpp"
+#include "data/gpu_batch_handoff.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
 #include "log/logging.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sort_equal_key_cut.hpp"
 #include "sirius/exception.hpp"
@@ -142,7 +144,12 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
 {
   auto const& input   = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto const& handles = input.get_data_batches();
-  auto const batches  = input.get_read_only_batches();
+  // Idle reader construction skips nulls. Require the same dense input as
+  // prepare_for_processing before pairing readers with their original owners.
+  if (std::ranges::find(handles, nullptr) != handles.end())
+    throw sirius::internal_exception("exchange sink: null input batch");
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = input.read_only_batch_view(transient);
   std::vector<std::shared_ptr<cucascade::data_batch>> slices;
   std::vector<std::size_t> workers;
   bool row_to_every_worker = false;
@@ -188,14 +195,11 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
       }
     }
     for (exchange::worker_t r = 0; r < routed.size(); ++r) {
-      if (!routed[r] || get_cudf_table_view(*routed[r]).num_rows() == 0) { continue; }
+      if (!routed[r]) { continue; }
       slices.push_back(std::move(routed[r]));
       workers.push_back(r);
     }
   }
-  // Only now: a task rescheduled after an OOM above must send its row again. Two tasks racing
-  // may both send one, which is harmless.
-  if (row_to_every_worker) { _every_worker_has_a_row.store(true, std::memory_order_release); }
   // An ordered gather sends a batch under its position, which names one batch: MERGE_SORT emits
   // one per position, and what follows it in the pipeline keeps that.
   auto const position = _spec.ordered ? input.get_position() : std::nullopt;
@@ -218,27 +222,26 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
   using mode         = exchange_spec::mode;
   auto const workers = _service->world_size();
   std::vector<std::shared_ptr<cucascade::data_batch>> slices(workers);
-  // The transport sends whole buffers: a sliced batch going to a peer is copied here, once,
-  // under the task's reservation, rather than by the transport once per peer.
-  auto const whole = [&]() -> std::shared_ptr<cucascade::data_batch> {
-    auto const view = get_cudf_table_view(batch);
-    if (!exchange::is_sliced(view)) { return handle; }
-    auto* space = batch.get_memory_space();
-    auto owned  = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
-    return make_data_batch(std::move(owned), *space, stream, batch_telemetry());
+  auto* space = batch.get_memory_space();
+  if (!space) throw sirius::internal_exception("exchange sink: the input batch is not resident");
+  // Route once, before publishing to any destination. An unsliced projection
+  // can still own the source's thread-bound read lock. Even self delivery and
+  // the one-worker shortcut must not export that owner.
+  auto const whole = [&]() {
+    auto const& gpu = batch.get_data()->cast<cucascade::gpu_table_representation>();
+    if (gpu.owns_table() && !exchange::is_sliced(gpu.get_table_view())) return handle;
+    // execute() accepts CUDA's implicit default stream. Name that stream
+    // explicitly at the producer boundary, where null means no stream.
+    auto writer = stream.get() ? stream : ::cuda::stream_ref{cudaStreamLegacy};
+    return gpu_handoff::copy_for_exchange(batch, *space, writer, batch_telemetry());
   };
   if (_spec.routing == mode::gather) {
-    slices[_spec.target] = _spec.target == _service->worker() ? handle : whole();
+    slices[_spec.target] = whole();
     return slices;
   }
   if (_spec.routing == mode::broadcast || workers == 1) {
-    // Each worker's transport copies what it sends; this worker keeps the batch itself.
-    std::fill(slices.begin(), slices.end(), workers == 1 ? handle : whole());
+    std::fill(slices.begin(), slices.end(), whole());
     return slices;
-  }
-  auto* space = batch.get_memory_space();
-  if (space == nullptr) {
-    throw sirius::internal_exception("exchange sink: the input batch is not resident");
   }
   if (_spec.routing == mode::hash) {
     auto parts = gpu_partition_impl::hash_partition(batch,
@@ -250,7 +253,9 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
                                                     batch_telemetry(),
                                                     _spec.hash_seed);
     for (std::size_t r = 0; r < parts.size(); ++r) {
-      slices[r] = std::move(parts[r]);
+      // Hash produces fresh tables, including empty partitions. Only these
+      // need a row check. Whole-table routing may alias the locked input.
+      if (get_cudf_table_view(*parts[r]).num_rows() != 0) slices[r] = std::move(parts[r]);
     }
     return slices;
   }
@@ -352,17 +357,22 @@ void sirius_physical_exchange_sink::sink(const operator_data& input_data,
     auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
     if (to == self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
   }
+  // A routed result can still be discarded before publication. Mark the
+  // build nonempty only after sending. Concurrent extra markers are harmless.
+  if (_spec.null_keys_to_every_worker && !batches.empty()) {
+    _every_worker_has_a_row.store(true, std::memory_order_release);
+  }
 }
 
 std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
   const input_stats& stats) const
 {
-  // Hash and range hold a partitioned copy beside their input, and a NULL-key split one more
-  // before it; broadcast and gather send the input itself.
-  using mode        = exchange_spec::mode;
-  bool const splits = _spec.routing == mode::hash || _spec.routing == mode::range;
-  if (!splits) { return 0; }
-  return stats.bytes * (_spec.null_keys_to_every_worker ? 3 : 2);
+  // First-run estimate only. A gather/broadcast may duplicate projected
+  // columns, so allow a full output copy even for self delivery. The task
+  // records the actual peak and raises its reservation floor on retry.
+  using mode = exchange_spec::mode;
+  if (_spec.routing == mode::gather || _spec.routing == mode::broadcast) return stats.bytes;
+  return memory::saturating_mul(stats.bytes, _spec.null_keys_to_every_worker ? 3 : 2);
 }
 
 void sirius_physical_exchange_sink::on_finalize_operator()

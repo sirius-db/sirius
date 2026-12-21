@@ -40,11 +40,13 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace sirius {
@@ -309,7 +311,8 @@ class operator_data {
  * Holds batch pointers and, once prepared, read-only accessors for the same batches.
  *
  * prepare_for_processing() locks idle batches and stores the result in
- * _read_only_data_batches. remove_read_only_lock() releases all shared locks.
+ * _prepared. A projected view can keep the readers alive
+ * on this thread after remove_read_only_lock() drops the input's reference.
  */
 class pipelineable_operator_data : public operator_data {
  public:
@@ -381,32 +384,67 @@ class pipelineable_operator_data : public operator_data {
   [[nodiscard]] const std::vector<std::shared_ptr<::cucascade::data_batch>>& get_data_batches()
     const;
 
+  using readers = std::vector<::cucascade::read_only_data_batch>;
+
   /**
    * @brief Get owning read handles. Copying a prepared handle takes another shared lock.
    * Use read_only_batch_view() to inspect batches already locked by this thread.
    */
-  [[nodiscard]] std::vector<::cucascade::read_only_data_batch> get_read_only_batches() const;
+  [[nodiscard]] readers get_read_only_batches() const;
 
-  /**
-   * @brief Borrow the prepared handles, or keep temporary locks in @p transient for idle input.
-   *
-   * The view expires when the input releases its locks or the temporary handles are destroyed.
-   * Pass an empty vector and keep it alive for the duration of the read.
-   */
-  [[nodiscard]] std::span<const ::cucascade::read_only_data_batch> read_only_batch_view(
-    std::vector<::cucascade::read_only_data_batch>& transient) const
+  /// An escaping projection shares only this prepared reader on its producer
+  /// thread. An idle input instead transfers its transient lock to the view.
+  [[nodiscard]] std::shared_ptr<readers::value_type const> share_prepared_reader(
+    std::size_t index) const;
+
+  /// Read a non-null output slot. Prefer its own lock, then an alias in the
+  /// input. The caller retains any newly acquired readers through GPU completion.
+  [[nodiscard]] readers::value_type const& read_output_batch(
+    std::size_t index, pipelineable_operator_data const* input, readers& transient) const;
+
+  /// Borrow a prepared reader, or take a temporary lock just for this visit.
+  /// Keep original indices for sparse inputs and stop at the first false result.
+  template <typename Visit>
+  void visit_readers(Visit visit) const
   {
-    if (_read_only_data_batches) { return *_read_only_data_batches; }
-    transient = get_read_only_batches();
-    return transient;
+    for (std::size_t i = 0; i < _data_batches.size(); ++i) {
+      if (!_data_batches[i]) continue;
+      if (!_prepared.empty()) {
+        if (!visit(i, prepared_reader(i))) return;
+      } else if (!visit(i, _data_batches[i]->to_read_only())) {
+        return;
+      }
+    }
+  }
+
+  template <typename Visit>
+  void for_each_reader(Visit visit) const
+  {
+    visit_readers([&](std::size_t, auto const& ro) {
+      visit(ro);
+      return true;
+    });
+  }
+
+  /// The returned range borrows the prepared readers or the caller's transient
+  /// storage. Do not retain an element reference across promotion of that slot.
+  [[nodiscard]] auto read_only_batch_view(readers& transient) const
+  {
+    if (_prepared.empty()) transient = get_read_only_batches();
+    auto const count = _prepared.empty() ? transient.size() : _prepared.size();
+    return std::views::iota(std::size_t{0}, count) |
+           std::views::transform([this, &transient](std::size_t i) -> readers::value_type const& {
+             return _prepared.empty() ? transient[i] : prepared_reader(i);
+           });
   }
 
   /**
    * @brief Forward the same batches in a plain payload, retaining their read locks.
    *
-   * Copies prepared read handles, or acquires read handles if this payload is unprepared, before
+   * Shares prepared read handles, or acquires read handles if this payload is unprepared, before
    * returning. Replacing the input with this output therefore leaves no gap in protection against
    * conversion. The output owns its locks until remove_read_only_lock() or destruction.
+   * Both forwarding overloads require dense input and output, like preparation.
    * @param position Logical output position; nullopt discards input ordering.
    */
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> forward_with_read_only_locks(
@@ -423,20 +461,14 @@ class pipelineable_operator_data : public operator_data {
     std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
     std::optional<std::size_t> position) const;
 
-  /**
-   * @brief Release all read-only locks by resetting _read_only_data_batches.
-   */
-  void remove_read_only_lock()
-  {
-    // Releasing the lock means getting rid of any _read_only_data_batches that we may have cached.
-    _read_only_data_batches = std::nullopt;
-  }
+  /// Drop this input's reference to the prepared readers.
+  void remove_read_only_lock() { _prepared.clear(); }
 
   /**
    * @brief Lock all data batches for processing in the requested memory space.
    *
    * Iterates over all idle batches and locks (or converts then locks) each one,
-   * storing the results in _read_only_data_batches. Throws sirius::internal_exception
+   * storing the results in _prepared. Throws sirius::internal_exception
    * if any batch pointer is null or any batch fails to lock. Propagates rmm::out_of_memory.
    */
   void prepare_for_processing(const ::cucascade::memory::memory_space* requested_memory_space,
@@ -445,23 +477,21 @@ class pipelineable_operator_data : public operator_data {
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
   {
     std::size_t total = 0;
-    std::vector<::cucascade::read_only_data_batch> transient;
-    for (auto const& ro : read_only_batch_view(transient)) {
-      if (!ro.get_data()) { continue; }
+    for_each_reader([&](auto const& ro) {
+      if (!ro.get_data()) { return; }
       total = memory::saturating_add(total, ro.get_data()->get_uncompressed_data_size_in_bytes());
-    }
+    });
     return total;
   }
 
   [[nodiscard]] std::string get_origin_tiers() const override
   {
     std::array<bool, static_cast<std::size_t>(::cucascade::memory::Tier::SIZE)> present{};
-    std::vector<::cucascade::read_only_data_batch> transient;
-    for (auto const& ro : read_only_batch_view(transient)) {
-      if (!ro.get_data()) { continue; }
+    for_each_reader([&](auto const& ro) {
+      if (!ro.get_data()) { return; }
       auto tier = static_cast<std::size_t>(ro.get_current_tier());
       if (tier < present.size()) { present[tier] = true; }
-    }
+    });
     std::string result;
     for (std::size_t i = 0; i < present.size(); ++i) {
       if (!present[i]) { continue; }
@@ -500,7 +530,18 @@ class pipelineable_operator_data : public operator_data {
   /// (position, original ID) of each batch that a row-preserving replacement swapped for a batch
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
-  std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  // Empty for idle input. Otherwise all batches are non-null, with one
+  // slot at its original index. Only a reader that escapes needs a control block.
+  using shared_reader = std::shared_ptr<readers::value_type const>;
+  using reader_slot   = std::variant<readers::value_type, shared_reader>;
+  mutable std::vector<reader_slot> _prepared;
+  [[nodiscard]] readers::value_type const& prepared_reader(std::size_t i) const
+  {
+    auto const& slot = _prepared[i];
+    if (auto* ro = std::get_if<readers::value_type>(&slot)) return *ro;
+    return *std::get<shared_reader>(slot);
+  }
+  [[nodiscard]] std::size_t find_batch(cucascade::data_batch const* batch, std::size_t hint) const;
   bool _whole_row_groups{false};
   /// See set_materialize_on_gpu().
   bool _materialize_on_gpu{true};

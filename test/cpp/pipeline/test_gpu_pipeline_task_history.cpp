@@ -18,6 +18,8 @@
 #include "cuda/gpu_completion.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "exchange/exchange_service.hpp"
+#include "exchange/loopback_workers.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
@@ -29,7 +31,11 @@
 #include "op/scan/scan_output_operator_data.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "op/sirius_physical_exchange_sink.hpp"
+#include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_projection.hpp"
+#include "operator/operator_test_utils.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -38,10 +44,12 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/sirius_pipeline_task_states.hpp"
 #include "sirius/exception.hpp"
+#include "utils/handoff_batch.hpp"
 #include "utils/telemetry_utils.hpp"
 #include "utils/utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/hashing.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -75,10 +83,12 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -385,25 +395,30 @@ struct two_operator_pipeline_context {
   std::unique_ptr<stub_operator> second_op;
 };
 
+auto two_operator_pipeline(stub_operator& source,
+                           sirius::op::sirius_physical_operator& first,
+                           sirius::op::sirius_physical_operator& second)
+{
+  using namespace sirius::pipeline;
+  auto pipeline = std::make_shared<sirius_pipeline>(pipeline_build_context{nullptr});
+  pipeline->set_pipeline_id(44);
+  sirius_pipeline_build_state build;
+  build.set_pipeline_source(*pipeline, source);
+  build.add_pipeline_operator(*pipeline, first);
+  build.add_pipeline_operator(*pipeline, second);
+  build.set_pipeline_sink(*pipeline, second, 1);
+  std::vector<std::shared_ptr<sirius_pipeline>> pipelines{pipeline};
+  assign_operator_ids(pipelines);
+  return pipeline;
+}
+
 two_operator_pipeline_context create_two_operator_pipeline_context()
 {
   two_operator_pipeline_context ctx;
-  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
-  ctx.pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(build_ctx);
-  ctx.pipeline->set_pipeline_id(44);
   ctx.stub_source = std::make_unique<stub_operator>();
   ctx.first_op    = std::make_unique<stub_operator>();
   ctx.second_op   = std::make_unique<stub_operator>();
-
-  sirius::pipeline::sirius_pipeline_build_state build_state;
-  build_state.set_pipeline_source(*ctx.pipeline, *ctx.stub_source);
-  build_state.add_pipeline_operator(*ctx.pipeline, *ctx.first_op);
-  build_state.add_pipeline_operator(*ctx.pipeline, *ctx.second_op);
-  build_state.set_pipeline_sink(*ctx.pipeline, *ctx.second_op, 1);
-
-  // Number the stubs as the converter does in production; task execution reads operator ids.
-  std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>> pipelines{ctx.pipeline};
-  sirius::pipeline::assign_operator_ids(pipelines);
+  ctx.pipeline    = two_operator_pipeline(*ctx.stub_source, *ctx.first_op, *ctx.second_op);
   return ctx;
 }
 
@@ -1212,13 +1227,432 @@ TEST_CASE("gpu_pipeline_task runs an operator over a host batch left in its tier
   }
 }
 
-// ---------------------------------------------------------------------------
-// Test: a prepare OOM resumes at the attempt's current start index.
-//
-// prepare_for_processing runs before any operator in this attempt, so the input
-// is still the input for local_state._start_operator_index. A resumed task must
-// keep that index; a first attempt (index 0) still resumes at 0.
-// ---------------------------------------------------------------------------
+namespace {
+void reserve_exchange_task(pipeline_task_history_fixture& f, auto& task)
+{
+  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto reservation = f.manager->request_reservation(
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, 1ULL << 20);
+  REQUIRE(reservation != nullptr);
+  auto* local =
+    dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(task->local_state());
+  REQUIRE(local != nullptr);
+  local->set_reservation(std::move(reservation), info);
+  advance_to_reserving(*task);
+}
+
+struct seal_pressure {
+  // Consume the rest of the task reservation and hold all unreserved
+  // capacity after the producer has returned a valid borrowed output.
+  std::optional<rmm::device_buffer> used;
+  std::unique_ptr<cucascade::memory::reservation> pressure;
+  void exhaust(pipeline_task_history_fixture& f, ::cuda::stream_ref s)
+  {
+    auto* mr =
+      f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    auto remaining = mr->get_available_memory(s) - mr->get_available_memory();
+    if (remaining) used.emplace(remaining, s, f.gpu_space->get_default_allocator());
+    pressure = f.gpu_space->make_reservation_or_null(mr->get_available_memory());
+    REQUIRE(pressure);
+    REQUIRE(mr->get_available_memory(s) == 0);
+  }
+  void release()
+  {
+    pressure.reset();
+    used.reset();
+  }
+};
+
+template <class Producer>
+struct observed_producer : Producer {
+  using Producer::Producer;
+  int completed{};
+  std::function<void(::cuda::stream_ref)> after;
+  std::unique_ptr<sirius::op::operator_data> execute(sirius::op::operator_data const& input,
+                                                     ::cuda::stream_ref s) override
+  {
+    auto result = Producer::execute(input, s);
+    if (++completed == 1 && after) {
+      // At the failure boundary both payloads exist. A prepared source
+      // and its borrowed view must still share exactly one reader.
+      using data         = sirius::op::pipelineable_operator_data;
+      auto const& source = dynamic_cast<data const&>(input).get_data_batches().at(0);
+      CHECK(source->get_read_only_count() == 1);
+      dynamic_cast<data const&>(*result).for_each_reader([](auto const& ro) {
+        CHECK_FALSE(
+          ro.get_data()->template cast<cucascade::gpu_table_representation>().owns_table());
+      });
+      after(s);
+    }
+    return result;
+  }
+};
+
+enum class projection { opaque_view, duplicate, mixed, evaluated };
+
+auto make_projection_expressions(projection shape, sirius::logical_type const& type)
+{
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> exprs;
+  for (int i = 0; i < 2; ++i) {
+    if (shape == projection::evaluated || (shape == projection::mixed && i == 1))
+      exprs.push_back(std::make_unique<sirius::ast::node>(
+        sirius::ast::constant{sirius::value{std::int64_t{42}}, type}));
+    else
+      exprs.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{0, type}));
+  }
+  return exprs;
+}
+
+// Fail after real device routing, while the input is still alive and
+// before any worker can see a batch. Retry publishes via the real sink.
+struct retry_sink final : sirius::op::sirius_physical_exchange_sink {
+  using sirius_physical_exchange_sink::sirius_physical_exchange_sink;
+  unsigned routes{}, publications{}, finalizations{};
+  sirius::exchange::worker_t targets{};
+  bool borrowed{}, fail_route{};
+  std::unique_ptr<sirius::op::operator_data> execute(sirius::op::operator_data const& input,
+                                                     ::cuda::stream_ref s) override
+  {
+    auto const& data = dynamic_cast<sirius::op::pipelineable_operator_data const&>(input);
+    if (data.get_position() != 17) throw std::logic_error("retry lost position");
+    data.for_each_reader([&](cucascade::read_only_data_batch const& reader) {
+      if (reader.get_data()->cast<cucascade::gpu_table_representation>().owns_table() == borrowed)
+        throw std::logic_error("unexpected projection ownership");
+    });
+    auto routed = sirius_physical_exchange_sink::execute(input, s);
+    if (dynamic_cast<sirius::op::routed_operator_data const&>(*routed).destinations().size() !=
+        targets)
+      throw std::logic_error("missing destination before publication");
+    if (++routes == 1 && fail_route) throw rmm::out_of_memory("injected after routing");
+    return routed;
+  }
+  void sink(sirius::op::operator_data const& output, ::cuda::stream_ref s) override
+  {
+    auto pos = dynamic_cast<sirius::op::routed_operator_data const&>(output).get_position();
+    if (pos != (spec().ordered ? std::optional<std::size_t>{17} : std::nullopt))
+      throw std::logic_error("unexpected routed position");
+    ++publications;
+    sirius_physical_exchange_sink::sink(output, s);
+  }
+  void on_finalize_operator() override
+  {
+    ++finalizations;
+    sirius_physical_exchange_sink::on_finalize_operator();
+  }
+};
+
+using worker_rows = std::vector<std::vector<std::int64_t>>;
+
+worker_rows expected_partitions(pipeline_task_history_fixture& f,
+                                cucascade::data_batch const& batch,
+                                std::vector<std::int64_t> const& rows,
+                                sirius::op::exchange_spec const& spec,
+                                sirius::exchange::worker_t world,
+                                ::cuda::stream_ref stream)
+{
+  // Compute membership independently of the sink's partition and gather.
+  worker_rows expected(world);
+  if (world > 1 && spec.routing == sirius::op::exchange_spec::mode::hash) {
+    auto ro     = batch.to_read_only();
+    auto hashes = cudf::hashing::murmurhash3_x86_32(sirius::get_cudf_table_view(ro),
+                                                    spec.hash_seed,
+                                                    stream,
+                                                    f.gpu_space->get_default_allocator());
+    auto hash =
+      sirius::test::operator_utils::copy_column_to_host<std::uint32_t>(hashes->view(), stream);
+    REQUIRE(hash.size() == rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      expected[hash[i] % world].push_back(rows[i]);
+    for (auto& partition : expected) {
+      REQUIRE_FALSE(partition.empty());
+      std::sort(partition.begin(), partition.end());
+    }
+  } else
+    expected.assign(world, rows);
+  return expected;
+}
+
+void verify_worker_delivery(
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_source>> const& receivers,
+  worker_rows const& expected,
+  projection shape,
+  sirius::op::exchange_spec::mode routing,
+  ::cuda::stream_ref stream)
+{
+  auto const world = receivers.size();
+  REQUIRE(expected.size() == world);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (std::size_t rank = 0; rank < world; ++rank) {
+    CAPTURE(rank);
+    auto& receiver      = *receivers[rank];
+    unsigned deliveries = 0;
+    // all_ports_empty requires EOS from sender 0 as well as an empty inbox.
+    while (!receiver.all_ports_empty()) {
+      auto received = receiver.get_next_task_input_data();
+      if (!received) {
+        if (world == 1) FAIL("local delivery and EOS must be synchronous");
+        if (std::chrono::steady_clock::now() >= deadline) FAIL("missing delivery or EOS");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      ++deliveries;
+      REQUIRE(deliveries == 1);
+      auto const& delivered =
+        dynamic_cast<sirius::op::pipelineable_operator_data const&>(*received).get_data_batches();
+      REQUIRE(delivered.size() == 1);
+      auto ro = delivered.front()->to_read_only();
+      REQUIRE(ro.get_data()->cast<cucascade::gpu_table_representation>().owns_table());
+      if (auto writer = ro.get_writer_event()) REQUIRE(cudaEventSynchronize(writer) == cudaSuccess);
+      auto table = sirius::get_cudf_table_view(ro);
+      REQUIRE(table.num_columns() == 2);
+      auto const& keys = expected[rank];
+      REQUIRE(table.num_rows() == keys.size());
+      for (int i = 0; i < 2; ++i) {
+        bool const evaluated =
+          shape == projection::evaluated || (shape == projection::mixed && i == 1);
+        auto values =
+          sirius::test::operator_utils::copy_column_to_host<std::int64_t>(table.column(i), stream);
+        if (world > 1 && routing == sirius::op::exchange_spec::mode::hash)
+          std::sort(values.begin(), values.end());
+        CHECK(values == (evaluated ? std::vector<std::int64_t>(keys.size(), 42) : keys));
+      }
+    }
+    CHECK(deliveries == 1);
+  }
+}
+
+void check_projection_retry(projection shape,
+                            sirius::op::exchange_spec::mode routing,
+                            sirius::exchange::worker_t world,
+                            bool seal_oom = false)
+{
+  using namespace sirius::op;
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup(1.0));
+  // prepare_for_processing can rebind an input to the retry stream. Like
+  // the executor pool, both streams must outlive every alias of that input.
+  rmm::cuda_stream stream, other;
+  using namespace sirius::test::exchange_utils;
+  using mode = exchange_spec::mode;
+  CAPTURE(world, shape, routing, seal_oom);
+  bool const replay = shape == projection::duplicate;
+  std::vector<std::int64_t> const rows{7, 3, 9, 1};
+  auto batch   = sirius::test::make_handoff_batch(*f.gpu_space, rows, stream);
+  auto backing = sirius::test::make_handoff_batch(*f.gpu_space, rows, stream);
+  stream.synchronize();
+  auto type = sirius::logical_type::make(sirius::type_id::BIGINT);
+  duckdb::vector<sirius::logical_type> types{type, type};
+  auto exprs = make_projection_expressions(shape, type);
+  seal_pressure pressure;
+  auto exhaust = [&](::cuda::stream_ref s) { pressure.exhaust(f, s); };
+  observed_producer<sirius_physical_projection> project(types, std::move(exprs), rows.size());
+  if (seal_oom) project.after = exhaust;
+  if (shape != projection::opaque_view) CHECK(project.is_reference_only() == replay);
+  // Keep a type-erased owner sentinel for the case where replay is unsafe.
+  stub_operator source, opaque;
+  std::atomic<bool> illegal{};
+  int opaque_calls  = 0;
+  opaque.on_execute = [&](auto const&, ::cuda::stream_ref current) {
+    ++opaque_calls;
+    auto view =
+      sirius::test::make_thread_bound_view_batch(backing, *f.gpu_space, current, illegal, true);
+    if (seal_oom && opaque_calls == 1) exhaust(current);
+    return std::make_unique<pipelineable_operator_data>(
+      std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(view)}, 17);
+  };
+  exchange_spec spec{.routing = routing};
+  spec.ordered = routing == mode::gather;
+  if (routing == mode::hash) spec.key_columns = {0};
+  auto expected = expected_partitions(f, *batch, rows, spec, world, stream);
+  loopback_workers cluster(world, *f.gpu_space, f.host_space);
+  std::vector<std::unique_ptr<sirius_physical_exchange_source>> receivers;
+  for (auto& worker : cluster.all) {
+    receivers.push_back(std::make_unique<sirius_physical_exchange_source>(
+      types, 0, worker.service, 32, std::set<worker_t>{0}, spec.ordered));
+  }
+  retry_sink sink(types, rows.size(), cluster.all.front().service, 32, spec);
+  sink.targets    = world;
+  sink.borrowed   = replay;
+  sink.fail_route = !seal_oom;
+  sirius_physical_operator& first =
+    shape == projection::opaque_view ? static_cast<sirius_physical_operator&>(opaque) : project;
+  auto pipeline = two_operator_pipeline(source, first, sink);
+  auto global   = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    pipeline, sirius::test::make_test_telemetry_context());
+  using task_state = sirius::pipeline::gpu_pipeline_task_local_state;
+  auto initial     = std::make_unique<pipelineable_operator_data>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{batch}, 17);
+  initial->set_whole_row_groups(shape != projection::opaque_view);
+  auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    1,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::make_unique<task_state>(std::move(initial), 0),
+    global);
+  reserve_exchange_task(f, task);
+  if (!seal_oom && shape == projection::opaque_view && routing == mode::gather &&
+      GENERATE(false, true)) {
+    // Intermediate output bypasses prepare_for_processing. Telemetry must
+    // let the real sink report an invalid handle before it routes anything.
+    opaque.on_execute = [&](auto const&, ::cuda::stream_ref) {
+      return std::make_unique<pipelineable_operator_data>(
+        std::vector<std::shared_ptr<cucascade::data_batch>>{backing, nullptr}, 17);
+    };
+    REQUIRE_THROWS_AS(task->execute(stream), sirius::internal_exception);
+    CHECK(sink.routes == 0);
+    CHECK(sink.publications == 0);
+    return;
+  }
+  if (seal_oom && shape == projection::opaque_view) {
+    // This producer has already committed its state. Its borrowed output
+    // cannot be made into a checkpoint, so rescheduling would repeat the claim.
+    REQUIRE_THROWS_WITH(
+      task->execute(stream),
+      Catch::Matchers::ContainsSubstring("Cannot retry Exchange materialization"));
+    CHECK(opaque_calls == 1);
+    CHECK(sink.routes == 0);
+    CHECK(sink.publications == 0);
+    CHECK_FALSE(receivers.front()->get_next_task_input_data());
+    CHECK(backing->get_read_only_count() == 0);
+    CHECK_FALSE(illegal.load());
+    return;
+  }
+  std::unique_ptr<operator_data> saved;
+  std::size_t resume = 99;
+  try {
+    task->execute(stream);
+  } catch (sirius::pipeline::oom_reschedule_exception& error) {
+    resume = error.get_resume_operator_index();
+    saved  = error.release_intermediate_data();
+  }
+  REQUIRE(saved);
+  pressure.release();
+  REQUIRE(resume == (replay || seal_oom ? 0 : 1));
+  REQUIRE(sink.routes == (seal_oom ? 0 : 1));
+  REQUIRE(project.completed + opaque_calls == 1);
+  auto& input = dynamic_cast<pipelineable_operator_data&>(*saved);
+  CHECK(input.get_position() == 17);
+  CHECK(input.whole_row_groups() == (shape != projection::opaque_view));
+  REQUIRE(input.get_data_batches().size() == 1);
+  CHECK((input.get_data_batches().front() == batch) == (replay || seal_oom));
+  input.remove_read_only_lock();
+  CHECK(input.get_data_batches()
+          .front()
+          ->to_read_only()
+          .get_data()
+          ->cast<cucascade::gpu_table_representation>()
+          .owns_table());
+  REQUIRE(backing->get_read_only_count() == 0);
+  REQUIRE_FALSE(illegal.load());
+  REQUIRE(sink.publications == 0);
+  REQUIRE(batch->get_read_only_count() == 0);
+  REQUIRE(sink.finalizations == 0);
+  for (auto& receiver : receivers) {
+    REQUIRE_FALSE(receiver->get_next_task_input_data());
+    REQUIRE_FALSE(receiver->all_ports_empty());
+  }
+  // Match gpu_pipeline_executor: register the retry before retiring the
+  // original task, otherwise the last task closes the sink prematurely.
+  auto retry_state              = std::make_unique<task_state>(std::move(saved), resume);
+  retry_state->retry_count      = 1;
+  retry_state->original_task_id = task->get_task_id();
+  auto retry                    = task->create_rescheduled_task(2, std::move(retry_state));
+  task.reset();
+  REQUIRE_FALSE(sink.finalized.load());
+  reserve_exchange_task(f, retry);
+  std::async(std::launch::async, [&] {
+    rmm::cuda_set_device_raii device{rmm::cuda_device_id{f.gpu_space->get_device_id()}};
+    retry->execute(other);
+  }).get();
+  CHECK(project.completed + opaque_calls == (replay || seal_oom ? 2 : 1));
+  CHECK(sink.routes == (seal_oom ? 1 : 2));
+  CHECK(sink.publications == 1);
+  CHECK(batch->get_read_only_count() == 0);
+  retry.reset();
+  REQUIRE_FALSE(pipeline->finalize_error());
+  REQUIRE(sink.finalized.load());
+  REQUIRE(sink.finalizations == 1);
+  verify_worker_delivery(receivers, expected, shape, routing, stream);
+  CHECK(backing->get_read_only_count() == 0);
+  CHECK_FALSE(illegal.load());
+}
+
+}  // namespace
+
+TEST_CASE("Exchange keeps copy destinations and view readers on unconfirmed GPU completion",
+          "[gpu_pipeline_task][unsafe_completion][exchange_producer][exchange]")
+{
+  using namespace sirius::op;
+  auto const fail_second_copy = GENERATE(false, true);
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup(1.0));
+  rmm::cuda_stream stream;
+  auto ctx            = create_two_operator_pipeline_context();
+  ctx.second_op->type = SiriusPhysicalOperatorType::EXCHANGE_SINK;
+  auto global         = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto first  = f.create_gpu_data_batch(8, stream);
+  auto second = f.create_gpu_data_batch(1U << 18, stream);
+  auto task   = create_pipeline_task(f, global, f.create_gpu_data_batch(8, stream), 1U << 20, 1);
+  auto* mr =
+    f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  std::unique_ptr<cucascade::memory::reservation> pressure;
+  std::atomic<bool> illegal{};
+  std::weak_ptr<cucascade::data_batch> view;
+  ctx.first_op->on_execute = [&](auto const&, ::cuda::stream_ref s) {
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+    for (auto const& batch : {first, second}) {
+      batches.push_back(
+        sirius::test::make_thread_bound_view_batch(batch, *f.gpu_space, s, illegal));
+    }
+    view = batches.front();
+    if (fail_second_copy) {
+      // The 1 MiB task reservation fits the first copy but not the 2 MiB second copy.
+      pressure = f.gpu_space->make_reservation_or_null(mr->get_available_memory());
+      REQUIRE(pressure);
+    }
+    return std::make_unique<pipelineable_operator_data>(std::move(batches));
+  };
+  using enum sirius::gpu_completion_point;
+  sirius::gpu_completion_test_hooks hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> owners;
+  hooks.retain = [&](void* owner, void (*destroy)(void*)) { owners.emplace_back(owner, destroy); };
+  hooks.fail   = [&](auto point) { return point == (fail_second_copy ? failure : execute); };
+  REQUIRE_THROWS_AS(task->execute(stream), sirius::unjoined_gpu_work);
+  REQUIRE(hooks.joined);
+  REQUIRE_FALSE(view.expired());
+  CHECK(view.lock()->get_read_only_count() == 1);
+  CHECK(mr->get_allocated_bytes(stream) > 0);
+  CHECK(first->get_read_only_count() == 1);
+  CHECK(second->get_read_only_count() == 1);
+  // The real wait succeeded before injection. Reclaim on the original reader thread.
+  owners.clear();
+  CHECK(view.expired());
+  CHECK_FALSE(illegal.load());
+  CHECK(first->get_read_only_count() == 0);
+  CHECK(second->get_read_only_count() == 0);
+  mr->reset_stream_reservation(stream);
+}
+
+TEST_CASE("Exchange retries never transfer a projection backing lock to a new CPU thread",
+          "[exchange][exchange_producer][gpu_pipeline_task]")
+{
+  using mode       = sirius::op::exchange_spec::mode;
+  auto const shape = GENERATE(
+    projection::opaque_view, projection::duplicate, projection::mixed, projection::evaluated);
+  auto const routing  = GENERATE(mode::gather, mode::broadcast, mode::hash);
+  bool const seal_oom = routing == mode::gather &&
+                        (shape == projection::mixed || shape == projection::opaque_view) &&
+                        GENERATE(false, true);
+  check_projection_retry(shape, routing, 1, seal_oom);
+}
+
+TEST_CASE("Mixed Projection retries Hash and Broadcast before publishing to every worker",
+          "[exchange][exchange_producer][gpu_pipeline_task]")
+{
+  using mode         = sirius::op::exchange_spec::mode;
+  auto const routing = GENERATE(mode::hash, mode::broadcast);
+  check_projection_retry(projection::mixed, routing, routing == mode::hash ? 2 : 3);
+}
 
 TEST_CASE("gpu_pipeline_task hands a scan receipt through operator OOM and retry",
           "[gpu_pipeline_task][consumer_integration][scan_receipt][consumer_commit]")
@@ -2432,6 +2866,7 @@ TEST_CASE(
   "[gpu_pipeline_task][consumer_retirement][reservation][retry]")
 {
   using namespace sirius::op::scan;
+  namespace detail      = sirius::op::scan::detail;
   using consumer_access = detail::consumer_test_access;
   pipeline_task_history_fixture fixture;
   REQUIRE(fixture.setup(1.0));
