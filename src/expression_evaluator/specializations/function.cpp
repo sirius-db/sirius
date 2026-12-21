@@ -62,7 +62,7 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
-#include <cudf/transform.hpp>
+#include <cudf/transform_compat.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -385,7 +385,7 @@ std::unique_ptr<cudf::column> checked_wide_arithmetic(
                          : op == cudf::binary_operator::SUB ? "sub_overflow"
                                                             : "mul_overflow";
   auto const udf       = std::string{"#include <cuda/numeric>\nusing T = "} + cpp_type + R"(;
-__device__ cudf::errc checked_arithmetic(T* out, T left, T right)
+extern "C" __device__ cudf::errc sirius_transform(T* out, T left, T right)
 {
   auto const result = cuda::)" +
                    operation + R"((left, right);
@@ -396,17 +396,7 @@ __device__ cudf::errc checked_arithmetic(T* out, T left, T right)
 )";
   cudf::transform_output const output{type, cudf::output_nullability::PRESERVE};
   try {
-    auto result = cudf::transform(udf,
-                                  cudf::udf_source_type::CUDA,
-                                  cudf::null_aware::NO,
-                                  std::nullopt,
-                                  inputs,
-                                  std::span(&output, 1),
-                                  {},
-                                  rows,
-                                  stream,
-                                  mr);
-    return std::move(result->release().front());
+    return cudf_compat::transform(udf, cudf::null_aware::NO, inputs, output, rows, stream, mr);
   } catch (cudf::evaluation_error const& error) {
     if (error.error_code() != cudf::errc::ARITHMETIC_OVERFLOW) { throw; }
     throw invalid_input_exception("Overflow in {} of {}", arithmetic_name(op), name);
