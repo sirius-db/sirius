@@ -33,8 +33,9 @@ TEST_CASE("Paimon binds MERGE partitions before comparing the trimmed key", "[pa
   }
   SECTION("schema order is independent of field id and primary key order")
   {
-    actual.insert(actual.begin(), {3, Literal(int64_t{0})});
-    planned.insert(planned.begin(), {3, 0});
+    // Equal values make a swapped field ID the only mismatch.
+    actual.insert(actual.begin(), {3, Literal(int64_t{10})});
+    planned.insert(planned.begin(), {3, 10});
     partitions = {"q", "p"};
     primary    = {"p", "k", "q"};
     REQUIRE_NOTHROW(check());
