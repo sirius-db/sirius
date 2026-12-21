@@ -81,6 +81,24 @@ TEST_CASE("inbox validation checks identity, completeness and layout before proj
   CHECK_THROWS_AS(validate_members({attempt, 7, in}, members), invalid_input_exception);
 }
 
+TEST_CASE("a roster rejects identical assignments without a slot layout",
+          "[exchange][exchange_contract]")
+{
+  auto in        = input();
+  auto const out = output();
+  in.logical_slots.reset();
+  input_port const receiver{attempt, 7, in};
+  output_port const sender{attempt, 42, out};
+  resolved_members members{inbox, {{0, 42}, {1, 13}}};
+  REQUIRE(validate_members(receiver, members) == std::set<worker_t>{13, 42});
+  REQUIRE(match_exchange(sender, receiver, &members) == stream_key{attempt, 3, 42, 7});
+
+  // Keep the count and the producer's assignment valid so only the duplicate can fail.
+  members.senders[1] = members.senders[0];
+  CHECK_THROWS_AS(validate_members(receiver, members), invalid_input_exception);
+  CHECK_THROWS_AS(match_exchange(sender, receiver, &members), invalid_input_exception);
+}
+
 TEST_CASE("an inbox checks every known claim independently of producer plans",
           "[exchange][exchange_contract]")
 {
