@@ -184,14 +184,29 @@ pub struct Plan(native::Plan);
 pub enum DataType {
     /// A SQL Boolean value.
     Boolean = ffi::SIRIUS_TYPE_BOOLEAN,
+    /// A signed 32-bit integer.
+    Int32 = ffi::SIRIUS_TYPE_INT32,
     /// A signed 64-bit integer.
     Int64 = ffi::SIRIUS_TYPE_INT64,
+    /// An IEEE 754 binary32 value.
+    Float32 = ffi::SIRIUS_TYPE_FLOAT32,
+    /// An IEEE 754 binary64 value.
+    Float64 = ffi::SIRIUS_TYPE_FLOAT64,
+    /// A UTF-8 string.
+    String = ffi::SIRIUS_TYPE_STRING,
+    /// Days since 1970-01-01.
+    Date32 = ffi::SIRIUS_TYPE_DATE32,
 }
 impl DataType {
     fn from_native(value: u32) -> Self {
         match value {
             ffi::SIRIUS_TYPE_BOOLEAN => Self::Boolean,
+            ffi::SIRIUS_TYPE_INT32 => Self::Int32,
             ffi::SIRIUS_TYPE_INT64 => Self::Int64,
+            ffi::SIRIUS_TYPE_FLOAT32 => Self::Float32,
+            ffi::SIRIUS_TYPE_FLOAT64 => Self::Float64,
+            ffi::SIRIUS_TYPE_STRING => Self::String,
+            ffi::SIRIUS_TYPE_DATE32 => Self::Date32,
             _ => unreachable!("unexpected type in a plan constructed by these bindings"),
         }
     }
@@ -592,6 +607,62 @@ impl Expression {
             .map(Self)
             .map_err(PlanError::from)
     }
+    /// Construct a non-null signed 32-bit literal.
+    ///
+    /// # Errors
+    /// Returns [`PlanError`] if the native library cannot construct the expression.
+    ///
+    /// # Panics
+    /// Panics if the native library reports success with a null handle.
+    pub fn literal_int32(value: i32) -> Result<Self, PlanError> {
+        native::Expression::literal_int32(value)
+            .map(Self)
+            .map_err(PlanError::from)
+    }
+
+    /// Construct a non-null IEEE 754 binary32 literal.
+    ///
+    /// # Errors
+    /// Returns [`PlanError`] if the native library cannot construct the expression.
+    ///
+    /// # Panics
+    /// Panics if the native library reports success with a null handle.
+    pub fn literal_float32(value: f32) -> Result<Self, PlanError> {
+        native::Expression::literal_float32(value)
+            .map(Self)
+            .map_err(PlanError::from)
+    }
+
+    /// Construct a non-null IEEE 754 binary64 literal.
+    ///
+    /// # Errors
+    /// Returns [`PlanError`] if the native library cannot construct the expression.
+    ///
+    /// # Panics
+    /// Panics if the native library reports success with a null handle.
+    pub fn literal_float64(value: f64) -> Result<Self, PlanError> {
+        native::Expression::literal_float64(value)
+            .map(Self)
+            .map_err(PlanError::from)
+    }
+
+    /// Convert between distinct Boolean, Int32, Int64, Float32 and Float64 types.
+    /// NULL propagates. Floating-to-integer casts round ties to even. Range errors
+    /// fail at execution; floating-point precision loss is allowed. Numeric to
+    /// Boolean is false only for zero, including signed zero.
+    ///
+    /// # Errors
+    /// Returns [`PlanError`] for an unsupported or same-type conversion.
+    ///
+    /// # Panics
+    /// Panics if the native library reports success with a null handle.
+    pub fn cast(&self, target: DataType) -> Result<Self, PlanError> {
+        self.0
+            .cast(target as u32)
+            .map(Self)
+            .map_err(PlanError::from)
+    }
+
     /// Construct a non-null Boolean literal that can be used with any input.
     ///
     /// # Errors
@@ -795,5 +866,46 @@ impl Plan {
     /// ```
     pub fn describe(&self) -> &str {
         self.0.describe()
+    }
+}
+
+#[cfg(test)]
+mod numeric_cast_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_literals_casts_and_schema_types_round_trip() {
+        let values = [
+            Expression::literal_boolean(true).unwrap(),
+            Expression::literal_int32(3).unwrap(),
+            Expression::literal_int64(4).unwrap(),
+            Expression::literal_float32(0.1).unwrap(),
+            Expression::literal_float64(0.2).unwrap(),
+        ];
+        let types = [
+            DataType::Boolean,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+        ];
+        for (index, value) in values.iter().enumerate() {
+            assert_eq!(value.data_type(), types[index]);
+            assert!(!value.nullable());
+            for target in types {
+                if target == types[index] {
+                    assert!(value.cast(target).is_err());
+                } else {
+                    assert_eq!(value.cast(target).unwrap().data_type(), target);
+                }
+            }
+        }
+        let fields = [Field {
+            name: "single",
+            data_type: DataType::Float32,
+            nullable: true,
+        }];
+        let schema = Schema::new(&fields).unwrap();
+        assert_eq!(schema.field(0).unwrap(), fields[0]);
     }
 }

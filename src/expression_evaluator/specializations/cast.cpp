@@ -240,6 +240,55 @@ std::unique_ptr<cudf::column> cast_to_integer(cudf::column_view const& input,
   return cudf::cast(input, type, stream, mr);
 }
 
+// A finite DOUBLE may round to a finite FLOAT with precision loss, but must not silently
+// become infinity. Existing infinities and NaNs are valid floating-point values. Keep this
+// check in agreement with NVRTC's eval_cast_float_to_float.
+std::unique_ptr<cudf::column> cast_to_float32(cudf::column_view const& input,
+                                              bool try_cast,
+                                              ::cuda::stream_ref stream,
+                                              rmm::device_async_resource_ref mr)
+{
+  const auto type = cudf::data_type{cudf::type_id::FLOAT32};
+  auto result     = cudf::cast(input, type, stream, mr);
+  if (input.is_empty()) return result;
+  const auto boolean  = cudf::data_type{cudf::type_id::BOOL8};
+  auto absolute_input = cudf::unary_operation(input, cudf::unary_operator::ABS, stream, mr);
+  auto absolute_result =
+    cudf::unary_operation(result->view(), cudf::unary_operator::ABS, stream, mr);
+  auto was_not_infinity = cudf::binary_operation(
+    absolute_input->view(),
+    cudf::numeric_scalar<double>(std::numeric_limits<double>::infinity(), true, stream, mr),
+    cudf::binary_operator::NOT_EQUAL,
+    boolean,
+    stream,
+    mr);
+  auto became_infinity = cudf::binary_operation(
+    absolute_result->view(),
+    cudf::numeric_scalar<float>(std::numeric_limits<float>::infinity(), true, stream, mr),
+    cudf::binary_operator::EQUAL,
+    boolean,
+    stream,
+    mr);
+  auto overflow = cudf::binary_operation(was_not_infinity->view(),
+                                         became_infinity->view(),
+                                         cudf::binary_operator::LOGICAL_AND,
+                                         boolean,
+                                         stream,
+                                         mr);
+  if (try_cast) {
+    auto valid = cudf::unary_operation(overflow->view(), cudf::unary_operator::NOT, stream, mr);
+    auto null  = cudf::make_default_constructed_scalar(type, stream, mr);
+    return cudf::copy_if_else(result->view(), *null, valid->view(), stream, mr);
+  }
+  auto any = cudf::reduce(
+    overflow->view(), *cudf::make_any_aggregation<cudf::reduce_aggregation>(), boolean, stream, mr);
+  const auto& failed = static_cast<const cudf::numeric_scalar<bool>&>(*any);
+  if (failed.is_valid(stream) && failed.value(stream)) {
+    throw invalid_input_exception("Value out of range for a cast to FLOAT");
+  }
+  return result;
+}
+
 }  // namespace
 
 evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, evaluation_mode mode)
@@ -299,6 +348,9 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
   } else if (temporal::has_checked_timestamp_cast(input.type(), return_type)) {
     // Carrier restores were handled above; only semantic casts reach this branch.
     result_column = temporal::cast_timestamp_checked(input, return_type, _stream, _mr);
+  } else if (input.type().id() == cudf::type_id::FLOAT64 &&
+             return_type.id() == cudf::type_id::FLOAT32) {
+    result_column = cast_to_float32(input, alt.try_cast, _stream, _mr);
   } else if (cudf::is_floating_point(input.type()) && cudf::is_integral(return_type) &&
              !cudf::is_boolean(return_type)) {
     // DuckDB rounds FLOAT/DOUBLE to the nearest integer (ties to even) before the range check;

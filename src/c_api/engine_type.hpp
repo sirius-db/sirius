@@ -18,6 +18,9 @@ inline plan_type_mapping plan_type(sirius_data_type type)
   switch (type) {
     case SIRIUS_TYPE_BOOLEAN: return {type_id::BOOLEAN, "b"};
     case SIRIUS_TYPE_INT64: return {type_id::BIGINT, "l"};
+    case SIRIUS_TYPE_INT32: return {type_id::INTEGER, "i"};
+    case SIRIUS_TYPE_FLOAT32: return {type_id::FLOAT, "f"};
+    case SIRIUS_TYPE_FLOAT64: return {type_id::DOUBLE, "g"};
     default: throw not_implemented_exception("Unsupported plan type id {}", type);
   }
 }

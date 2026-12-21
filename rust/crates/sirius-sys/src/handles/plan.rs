@@ -181,6 +181,36 @@ impl Expression {
             .map(Self)
     }
 
+    /// Create a signed 32-bit literal.
+    pub fn literal_int32(value: i32) -> Result<Self, Error> {
+        // SAFETY: factory supplies exclusive writable outputs.
+        factory(|out, err| unsafe { c_api::sirius_expression_literal_int32(value, out, err) })
+            .map(Self)
+    }
+
+    /// Create a binary32 floating-point literal.
+    pub fn literal_float32(value: f32) -> Result<Self, Error> {
+        // SAFETY: factory supplies exclusive writable outputs.
+        factory(|out, err| unsafe { c_api::sirius_expression_literal_float32(value, out, err) })
+            .map(Self)
+    }
+
+    /// Create a binary64 floating-point literal.
+    pub fn literal_float64(value: f64) -> Result<Self, Error> {
+        // SAFETY: factory supplies exclusive writable outputs.
+        factory(|out, err| unsafe { c_api::sirius_expression_literal_float64(value, out, err) })
+            .map(Self)
+    }
+
+    /// Construct an explicit strict cast to a native type identifier.
+    pub fn cast(&self, target: u32) -> Result<Self, Error> {
+        // SAFETY: self remains live and factory supplies exclusive writable outputs.
+        factory(|out, err| unsafe {
+            c_api::sirius_expression_cast(self.0.as_ptr(), target, out, err)
+        })
+        .map(Self)
+    }
+
     /// Create a Boolean literal.
     pub fn literal_boolean(value: bool) -> Result<Self, Error> {
         // SAFETY: create supplies exclusive writable outputs.
