@@ -1026,15 +1026,17 @@ fn unknown_entity_type_only_fails_the_requested_timeline() {
     };
     let single = analyzer.single_resource_timeline(SingleTimelineRequest {
         app_params: QueryFilter { query_id: id(4) },
-        entry: memory_timeline(Some("Taks"), config),
+        entry: memory_timeline(Some("UnknownEntity"), config),
     });
-    assert!(matches!(single, Err(AnalyzerError::UnknownEntityType(name)) if name == "Taks"));
+    assert!(
+        matches!(single, Err(AnalyzerError::UnknownEntityType(name)) if name == "UnknownEntity")
+    );
 
     let response = analyzer
         .bulk_resource_timeline(BulkTimelineRequest {
             app_params: QueryFilter { query_id: id(4) },
             entries: [
-                ("bad".into(), memory_timeline(Some("Taks"), config)),
+                ("bad".into(), memory_timeline(Some("UnknownEntity"), config)),
                 ("batch".into(), memory_timeline(Some("DataBatch"), config)),
             ]
             .into(),
@@ -1042,7 +1044,7 @@ fn unknown_entity_type_only_fails_the_requested_timeline() {
         .unwrap();
     assert!(matches!(
         &response.entries["bad"],
-        BulkTimelinesResponseEntry::Error { message } if message.contains("Taks")
+        BulkTimelinesResponseEntry::Error { message } if message.contains("UnknownEntity")
     ));
     let BulkTimelinesResponseEntry::Ok {
         data: ResourceTimeline::BinnedByState(timeline),
@@ -1144,7 +1146,7 @@ fn chunked_gpu_memory_includes_residency_and_reservations() {
                 ("total".into(), entry(None)),
                 ("batch".into(), entry(Some("DataBatch"))),
                 ("task".into(), entry(Some("Task"))),
-                ("bad".into(), entry(Some("Taks"))),
+                ("bad".into(), entry(Some("UnknownEntity"))),
             ]
             .into(),
             configs: vec![first, second],
@@ -1164,7 +1166,7 @@ fn chunked_gpu_memory_includes_residency_and_reservations() {
     for slot in &response.entries["bad"] {
         assert!(matches!(
             slot,
-            BulkTimelinesResponseEntry::Error { message } if message.contains("Taks")
+            BulkTimelinesResponseEntry::Error { message } if message.contains("UnknownEntity")
         ));
     }
     let totals = response.entries["total"]
