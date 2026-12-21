@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -196,6 +197,22 @@ TEST_CASE("an output for a different inbox imposes no sender claim on this input
   SECTION("different receiver") { out.targets = {9}; }
   CHECK_FALSE(match_fragment_edge(right, root));
   CHECK(match_fragment_edge(right, root, &members) == stream_key{attempt, 3, i3, i1});
+}
+
+TEST_CASE("a receiver can check its own assignment without a producer plan",
+          "[exchange][fragment_edges][inbox_members]")
+{
+  auto root          = receiver();
+  auto const members = mapping();
+  CHECK(validate_fragment_members(root, members) == std::set<worker_t>{i2, i3});
+  root.output = producer(i1, 1).output;
+  CHECK_THROWS_AS(validate_fragment_members(root, members), invalid_input_exception);
+  resolved_members const with_self{inbox, {{0, i2}, {1, i1}}};
+  CHECK(validate_fragment_members(root, with_self) == std::set<worker_t>{i1, i2});
+  std::get<exchange_output>(root.output).targets = {9};
+  CHECK(validate_fragment_members(root, members) == std::set<worker_t>{i2, i3});
+  root.inputs.front().edge = 4;
+  CHECK_THROWS_AS(validate_fragment_members(root, members), invalid_input_exception);
 }
 
 TEST_CASE("invalid sender counts and layouts fail before resolution", "[exchange][fragment_edges]")
