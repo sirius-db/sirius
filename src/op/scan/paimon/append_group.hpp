@@ -36,6 +36,11 @@ struct file {
   std::string path;
   int64_t file_size, row_count, schema_id;
 };
+struct partition_value {
+  int32_t field_id;
+  std::optional<int64_t> value;
+  bool operator==(partition_value const&) const = default;
+};
 struct append_split {
   enum class eligibility { unknown, independent_append, merge, raw_dv };
   int64_t snapshot_id, schema_id;
@@ -47,6 +52,7 @@ struct append_split {
   // Name binding requires the planner to prove the same schema, with no rename.
   mapping binding{mapping::field_ids};
   std::optional<std::size_t> projection_count{};
+  std::vector<partition_value> partition{};
 
   std::span<field const> projection() const
   {
@@ -69,6 +75,8 @@ struct group_limits {
   // Separate from the legacy Append decoder cap. Zero adds no further limit.
   uint64_t grant_limit{};
   uint64_t execution_slots{1}, preparation_depth{1}, handle_share{};
+  // Only requested partition constants, computed from the bound projection.
+  size_t partition_columns{};
 };
 
 struct group_capacity {
@@ -80,15 +88,16 @@ struct group_capacity {
 struct group_size {
   std::size_t files{};
   uint64_t rows{}, compressed_bytes{}, host_bytes{}, device_bytes{}, bitmap_bytes{},
-    delivery_bytes{}, reduction_bytes{};
+    delivery_bytes{}, reduction_bytes{}, partition_bytes{};
 
   // device_bytes is the full grant. Neither the reduction nor the final
   // pipeline copy may lend space to the decoder.
   uint64_t decode_bytes() const
   {
-    if (delivery_bytes >= device_bytes || reduction_bytes >= device_bytes - delivery_bytes)
+    if (delivery_bytes >= device_bytes || reduction_bytes >= device_bytes - delivery_bytes ||
+        partition_bytes >= device_bytes - delivery_bytes - reduction_bytes)
       throw std::length_error("Invalid Paimon group grant");
-    return device_bytes - delivery_bytes - reduction_bytes;
+    return device_bytes - delivery_bytes - reduction_bytes - partition_bytes;
   }
 };
 
@@ -96,8 +105,18 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
 {
   bool const dv    = split.admission == append_split::eligibility::raw_dv;
   bool const merge = split.admission == append_split::eligibility::merge;
+  if (split.partition.size() > split.fields.size() - split.projection().size())
+    throw std::invalid_argument("Paimon partition in physical projection");
+  auto data_fields = split.fields.size() - split.partition.size();
+  for (size_t i = 0; i < split.partition.size(); ++i) {
+    auto const& key    = split.partition[i];
+    auto const& column = split.fields[data_fields + i];
+    if (key.field_id != column.id || column.precision || column.signed_byte ||
+        (!key.value && !column.nullable))
+      throw std::invalid_argument("Invalid BIGINT Paimon partition");
+  }
   if (dv || merge) {
-    if (split.fields.size() != 5) throw std::invalid_argument("Incomplete keyed schema");
+    if (data_fields != 5) throw std::invalid_argument("Incomplete keyed schema");
     auto const& key      = split.fields[0];
     auto const& value    = split.fields[merge ? 3 : 1];
     auto const& sequence = split.fields[merge ? 1 : 2];
@@ -107,7 +126,7 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
         value != field{1, value.name, 0, 0, true} ||
         sequence != field{2147483646, "_SEQUENCE_NUMBER", 0, 0, false} ||
         kind != field{2147483645, "_VALUE_KIND", 0, 0, false, true} ||
-        split.fields.back() != field{1073741823, "_KEY_" + key.name, 0, 0, false})
+        split.fields[4] != field{1073741823, "_KEY_" + key.name, 0, 0, false})
       throw std::invalid_argument("Invalid Paimon keyed physical schema");
   }
   if ((!dv && !merge && split.admission != append_split::eligibility::independent_append) ||
@@ -115,7 +134,6 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
       (split.binding != append_split::mapping::field_ids &&
        split.binding != append_split::mapping::same_schema_names))
     throw std::invalid_argument("Incomplete Paimon append split");
-  (void)split.projection();
   std::unordered_set<int32_t> ids;
   std::unordered_set<std::string_view> names;
   for (auto const& f : split.fields) {
@@ -151,7 +169,8 @@ inline void validate_input(std::span<std::shared_ptr<append_split const> const> 
     if (!split || !indices.insert(split->split_index).second ||
         split->snapshot_id != first.snapshot_id || split->schema_id != first.schema_id ||
         split->admission != first.admission || split->binding != first.binding ||
-        split->fields != first.fields || split->projection().size() != first.projection().size())
+        split->fields != first.fields || split->partition.size() != first.partition.size() ||
+        split->projection().size() != first.projection().size())
       throw std::invalid_argument("Inconsistent Paimon append input");
     validate(*split, paths);
   }
@@ -162,6 +181,11 @@ inline uint64_t rounded_device_bytes(uint64_t n) { return ((n + 255) / 256) * 25
 inline uint64_t decoded_column_bytes(uint64_t rows, uint64_t width = 8)
 {
   return rounded_device_bytes(rows * width) + rounded_device_bytes((rows + 7) / 8);
+}
+
+inline uint64_t partition_column_bytes(uint64_t rows)
+{
+  return 2 * decoded_column_bytes(rows) + 2 * rounded_device_bytes(1);
 }
 
 // The trailer excludes both magic words and the four-byte length. Keep the
@@ -232,14 +256,31 @@ inline group_size next_group(std::span<file const> files,
     }
     if (delivery > UINT64_MAX - decode_bytes - reduction)
       throw std::overflow_error("Paimon delivery grant overflow");
-    auto const total = decode_bytes + reduction + delivery;
+    // One scalar (value + validity), its broadcast column and the pipeline
+    // copy. Keep this separate from both the decoder and DV/MOR workspace.
+    auto base          = decode_bytes + reduction + delivery;
+    auto per_partition = partition_column_bytes(rows);
+    if (limits.partition_columns &&
+        (base > limits.device_bytes ||
+         limits.partition_columns > (limits.device_bytes - base) / per_partition))
+      break;
+    auto partition   = limits.partition_columns * per_partition;
+    auto const total = base + partition;
     if (limits.grant_limit && total > limits.grant_limit) {
       if (g.files) break;
       throw std::length_error("Paimon group needs " + std::to_string(total) +
                               " device bytes, available " + std::to_string(limits.grant_limit));
     }
     metadata += footer;
-    g = {g.files + 1, rows, bytes, bytes + bitmap + metadata, total, bitmap, delivery, reduction};
+    g = {g.files + 1,
+         rows,
+         bytes,
+         bytes + bitmap + metadata,
+         total,
+         bitmap,
+         delivery,
+         reduction,
+         partition};
   }
   if (!g.files && !files.empty()) {
     if (!merge) {

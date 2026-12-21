@@ -2,6 +2,7 @@
 #include "op/scan/paimon/append_scan.hpp"
 
 #include "log/logging.hpp"
+#include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
 #ifdef SIRIUS_PAIMON_DV
@@ -11,6 +12,9 @@
 #include "op/scan/paimon/sdk_merge_decode.hpp"
 #include "op/scan/paimon/sdk_merge_plan.hpp"
 #endif
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/scalar/scalar.hpp>
 
 #include <rmm/cuda_device.hpp>
 
@@ -31,7 +35,7 @@ struct scan_binding final : ingestible_table_info {
   bool allows_cached_rows() const override { return false; }
   std::span<std::string const> column_names() const override { return names; }
   std::span<std::string const> file_paths() const override { return paths; }
-  std::string display_name() const override { return paths.front(); }
+  std::string display_name() const override { return paths.empty() ? "Paimon" : paths.front(); }
 };
 
 struct validator final : split_validator {
@@ -72,13 +76,14 @@ void trace_decode(prepared_group const& g,
                   uint64_t scan_id,
                   read_layout const* layout,
                   group_limits const& limits,
+                  append_split const& original,
                   uint64_t scan_to_join_ns)
 {
   auto path = std::getenv("SIRIUS_PAIMON_TRACE");
   if (!path || !*path) return;
   auto const& split = *g.split;
   SIRIUS_LOG_DEBUG(
-    "Paimon scan {} unit {} granted host {} device {} accepted host {} d {} r {} p {}",
+    "Paimon scan {} unit {} granted host {} device {} accepted host {} d {} r {} p {} partition {}",
     scan_id,
     g.unit,
     g.granted_host,
@@ -86,7 +91,8 @@ void trace_decode(prepared_group const& g,
     g.charge.host_bytes,
     g.charge.decode_bytes(),
     g.charge.reduction_bytes,
-    g.charge.delivery_bytes);
+    g.charge.delivery_bytes,
+    g.charge.partition_bytes);
   for (size_t i = 0; i < g.charge.files; ++i) {
     auto const& f = split.files.at(g.first_file + i);
     std::ostringstream line;
@@ -121,6 +127,15 @@ void trace_decode(prepared_group const& g,
              << R"(,"scan_to_join_ns":)" << scan_to_join_ns << R"(,"projected_chunks":)"
              << g.projected_chunks << R"(,"group_row_groups":)" << g.row_groups;
       }
+    }
+    if (!original.partition.empty()) {
+      line << R"(,"partition":[)";
+      for (size_t j = 0; j < original.partition.size(); ++j) {
+        auto const& part = original.partition[j];
+        line << (j ? "," : "") << R"({"field_id":)" << part.field_id << R"(,"value":)"
+             << (part.value ? std::to_string(*part.value) : "null") << "}";
+      }
+      line << "]";
     }
     line << R"(,"path":")";
     trace_path(line, f.path);
@@ -218,9 +233,66 @@ void trace_merge(append_group_identity const& g, merge_stats stats, cudf::size_t
 }
 
 #endif
+// Keep the allocator at a stable address and retain the input lease through
+// both the broadcast and the final pipeline copy.
+struct partition_output {
+  owning_table_view data;
+  rmm::mr::limiting_resource_adaptor device;
+  std::vector<cudf::numeric_scalar<int64_t>> scalars;
+  std::vector<std::unique_ptr<cudf::column>> columns;
+
+  partition_output(owning_table_view input, ::cuda::mr::device_resource_ref mr, size_t bytes)
+    : data(std::move(input)), device(cuda::mr::any_resource<cuda::mr::device_accessible>{mr}, bytes)
+  {
+  }
+};
+
+owning_table_view restore_partition(owning_table_view data,
+                                    append_split const& split,
+                                    std::span<size_t const> slots,
+                                    size_t count,
+                                    size_t bytes,
+                                    ::cuda::stream_ref stream,
+                                    ::cuda::mr::device_resource_ref mr,
+                                    std::stop_token stop)
+{
+  auto state = std::make_unique<partition_output>(std::move(data), mr, bytes);
+  auto input = state->data.view();
+  auto width = size_t(input.num_columns());
+  state->scalars.reserve(count);
+  state->columns.reserve(count);
+  std::vector<cudf::column_view> views;
+  views.reserve(slots.size());
+  auto resource = ::cuda::mr::device_resource_ref{state->device};
+  auto unjoined = detail::prepare_unjoined_failure();
+  try {
+    for (auto slot : slots) {
+      if (stop.stop_requested())
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+      if (slot < width) {
+        views.push_back(input.column(slot));
+        continue;
+      }
+      auto const& value = split.partition.at(slot - width).value;
+      auto& scalar =
+        state->scalars.emplace_back(value.value_or(0), value.has_value(), stream, resource);
+      auto& column = state->columns.emplace_back(
+        cudf::make_column_from_scalar(scalar, input.num_rows(), stream, resource));
+      views.push_back(column->view());
+    }
+  } catch (...) {
+    detail::retire_reads(state, stream, unjoined);
+    throw;
+  }
+  detail::retire_reads(state, stream, unjoined);
+  return owning_table_view{std::move(state), cudf::table_view{views}};
+}
+
 class append_source final : public gpu_ingestible {
   scan_binding info_;
   std::vector<size_t> order_;
+  // Output slots index the visible data followed by the ordered partition tuple.
+  std::vector<size_t> slots_;
   plan_ptr plan_;
   physical_inputs reads_;
   std::shared_ptr<read_layout const> layout_;
@@ -248,40 +320,80 @@ class append_source final : public gpu_ingestible {
 #ifndef SIRIUS_PAIMON_MOR
     if (merge) throw std::invalid_argument("Native Paimon MOR disabled");
 #endif
+    bool const empty = plan_ && plan_->admission == paimon_append_plan::decision::empty;
     if (!scan_id_ || !contract || !reserve || !bind_wakeup || !hooks.register_bounds || !plan_ ||
-        !plan_->owner || (!dv && !merge && plan_->admission != paimon_append_plan::decision::raw) ||
-        !plan_->snapshot_id || plan_->fields.empty() || plan_->schema_id != 0)
+        !plan_->owner ||
+        (!empty && !dv && !merge && plan_->admission != paimon_append_plan::decision::raw) ||
+        !plan_->snapshot_id || *plan_->snapshot_id <= 0 || plan_->fields.empty() ||
+        plan_->schema_id != 0 || empty != plan_->partition_pruned_empty)
       throw std::invalid_argument("Expected a bound Paimon scan plan");
+    info_.contract_id  = contract;
     auto const& inputs = plan_->raw_splits;
+    if (empty) {
+      if (!inputs.empty() || !plan_->splits.empty())
+        throw std::invalid_argument("Nonempty pruned Paimon plan");
+      for (auto const& f : plan_->fields) {
+        if (f.id < 0 || f.name.empty())
+          throw std::invalid_argument("Invalid empty Paimon projection");
+        if (size_t(f.id) >= info_.names.size()) info_.names.resize(size_t(f.id) + 1);
+        if (!info_.names[f.id].empty()) throw std::invalid_argument("Duplicate Paimon field");
+        info_.names[f.id] = f.name;
+        order_.push_back(f.id);
+      }
+      // The caller already registered the empty plan. No reservation or I/O.
+      target_             = limits_.host_bytes;
+      source_.coalescer   = make_append_coalescer(target_);
+      source_.bind_wakeup = std::move(bind_wakeup);
+      source_.try_claim = []() -> metadata_claim { return scan_manager::preparation_exhausted{}; };
+      return;
+    }
     validate_input(inputs);
     auto const& first  = *inputs.front();
     auto const decoded = first.projection();
     if ((first.admission == append_split::eligibility::merge) != merge ||
         (first.admission == append_split::eligibility::raw_dv) != dv ||
-        first.snapshot_id != *plan_->snapshot_id || first.schema_id != plan_->schema_id ||
-        (merge ? 2 : decoded.size()) != plan_->fields.size())
+        first.snapshot_id != *plan_->snapshot_id || first.schema_id != plan_->schema_id)
       throw std::invalid_argument("Paimon input does not match plan");
-    info_.contract_id = contract;
-    // MERGE consumes sequence and kind internally. Publish only key and value.
-    info_.names.resize(dv || merge ? 2 : first.fields.size());
-    if (!dv && !merge) {
-      for (auto const& f : first.fields)
-        info_.names.at(f.id) = f.name;
-    }
-    for (size_t i = 0; i < plan_->fields.size(); ++i) {
-      auto const& f = decoded[merge && i == 1 ? 3 : i];
-      if (dv || merge) info_.names.at(f.id) = f.name;
-      auto const& requested = plan_->fields[i];
+    auto width = merge ? 2 : decoded.size();
+    auto parts = std::span{first.fields}.last(first.partition.size());
+    info_.names.resize(dv || merge ? 2 + parts.size() : first.fields.size());
+    for (auto const& f : first.fields)
+      if ((!dv && !merge) || size_t(f.id) < info_.names.size()) info_.names.at(f.id) = f.name;
+    for (auto const& f : parts)
+      if (size_t(f.id) >= info_.names.size())
+        throw std::invalid_argument("Invalid Paimon partition ID");
+
+    size_t consumed           = 0;
+    limits_.partition_columns = 0;
+    for (auto const& requested : plan_->fields) {
+      auto part = std::find_if(
+        parts.begin(), parts.end(), [&](auto const& f) { return f.id == requested.id; });
+      size_t slot;
+      if (part != parts.end()) {
+        slot = width + size_t(part - parts.begin());
+        if (std::find(slots_.begin(), slots_.end(), slot) != slots_.end())
+          throw std::invalid_argument("Duplicate Paimon partition field");
+        ++limits_.partition_columns;
+      } else {
+        if (consumed >= width) throw std::invalid_argument("Missing Paimon data field");
+        slot = consumed++;
+      }
+      auto const& f = part != parts.end() ? *part : decoded[merge && slot == 1 ? 3 : slot];
       if (requested.id != f.id || requested.name != f.name || requested.nullable != f.nullable ||
           !((requested.type == "BIGINT" && f.precision == 0 && f.scale == 0) ||
             (requested.type == "DECIMAL(12, 2)" && f.precision == 12 && f.scale == 2) ||
             (requested.type == "DECIMAL(15, 2)" && f.precision == 15 && f.scale == 2)))
         throw std::invalid_argument("Wrong Paimon projection");
       order_.push_back(f.id);
+      slots_.push_back(slot);
     }
+    // A partition-only append read decodes one anchor for its row count.
+    if (width != std::max<size_t>(1, consumed) ||
+        ((dv || merge) && limits_.partition_columns != parts.size()))
+      throw std::invalid_argument("Paimon input does not match projection");
     for (size_t i = 0; i < inputs.size(); ++i) {
       auto const& split = *inputs[i];
-      if (split.split_index != i || ((dv || merge) && !plan_->descriptor(i)) ||
+      if (split.split_index != i || ((dv || merge || !parts.empty()) && !plan_->descriptor(i)) ||
           inputs[i].owner_before(plan_->owner) || plan_->owner.owner_before(inputs[i]))
         throw std::invalid_argument("Unbound Paimon split");
       for (auto const& f : split.files)
@@ -365,7 +477,7 @@ class append_source final : public gpu_ingestible {
 #ifdef SIRIUS_PAIMON_MOR
     if (plan_->admission == paimon_append_plan::decision::merge) {
       keyed.merge = [plan = plan_, max_runs = limits_.files](size_t i) {
-        return make_merge_layout(*plan->descriptor(i), max_runs);
+        return make_merge_layout(*plan->descriptor(i), max_runs, *plan->raw_splits.at(i));
       };
     }
 #endif
@@ -408,6 +520,12 @@ class append_source final : public gpu_ingestible {
       if (group->split_index != 0) throw std::invalid_argument("Wrong Paimon physical read");
       expected = reads_.front().get();
     }
+    // A packed split holds all files and only the first tuple. Recover the
+    // original descriptor for this accepted range, including retried tails.
+    if (layout_ && layout_->partition_prefix(group->first_file, group->files) != group->files)
+      throw std::invalid_argument("Paimon group spans partitions");
+    auto const& original =
+      *plan_->raw_splits.at(layout_ ? layout_->segment(group->first_file) : group->split_index);
     running_group running;
     auto begin  = std::chrono::steady_clock::now();
     auto result = decode_scheduled(input,
@@ -423,8 +541,10 @@ class append_source final : public gpu_ingestible {
       scan_id_,
       layout_.get(),
       limits_,
+      original,
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
         .count());
+    auto const partition_bytes = result->source().charge.partition_bytes;
     filtered_table out;
     out.state = filter_state::ROW_FILTERED_AND_PROJECTED;
 #ifdef SIRIUS_PAIMON_MOR
@@ -451,6 +571,21 @@ class append_source final : public gpu_ingestible {
       auto view          = result->view();
       out.lineage_record = std::make_shared<row_lineage const>(result->source().positions);
       out.table          = owning_table_view{std::move(result), view};
+    }
+    if (limits_.partition_columns) {
+      auto width = group->merge ? 2 : original.projection().size();
+      auto copy  = limits_.partition_columns * decoded_column_bytes(group->rows);
+      if (partition_bytes <= copy || out.table.n_columns() != width ||
+          uint64_t(out.table.num_rows()) > group->rows)
+        throw std::length_error("Invalid Paimon partition grant or shape");
+      out.table = restore_partition(std::move(out.table),
+                                    original,
+                                    slots_,
+                                    limits_.partition_columns,
+                                    partition_bytes - copy,
+                                    stream,
+                                    space.get_default_allocator(),
+                                    execution.stop);
     }
     // The release copy uses the pipeline allocator, which outlives this
     // call. Every projected field is fixed-width and at most eight bytes.

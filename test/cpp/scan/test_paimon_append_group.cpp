@@ -264,6 +264,21 @@ TEST_CASE("Paimon MERGE reads metadata and payload before resolving versions",
       REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
     }
   };
+  SECTION("key shadow precedes the partition tuple")
+  {
+    split.fields.push_back({2, "p", 0, 0, false});
+    split.partition = {{2, 10}};
+    REQUIRE_NOTHROW(validate(split));
+    std::rotate(split.fields.begin() + 1, split.fields.begin() + 3, split.fields.begin() + 4);
+    split.projection_count = 2;
+    split.admission        = append_split::eligibility::raw_dv;
+    REQUIRE_NOTHROW(validate(split));
+    split.partition.front().value.reset();
+    REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
+    split.partition.clear();
+    REQUIRE_THROWS_AS(validate(split), std::invalid_argument);
+    return;
+  }
   reject("missing kind", [&] { split.projection_count = 2; });
   reject("wrong width", [&] { split.fields[2].signed_byte = false; });
   reject("key shadow", [&] { split.fields.pop_back(); });
@@ -299,6 +314,17 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
     REQUIRE_THROWS_AS(charge(), std::length_error);
     ++limits.device_bytes;
     REQUIRE(charge().reduction_bytes == workspace);
+  }
+  SECTION("partition delivery cannot borrow MOR workspace")
+  {
+    limits.partition_columns = 1;
+    limits.device_bytes += copy + 512;
+    auto partitioned = charge();
+    REQUIRE(partitioned.partition_bytes == copy + 512);
+    REQUIRE(partitioned.decode_bytes() == q.decode_bytes());
+    REQUIRE(partitioned.reduction_bytes == q.reduction_bytes);
+    --limits.device_bytes;
+    REQUIRE_THROWS_AS(charge(), std::length_error);
   }
   SECTION("only one compressed input fits")
   {
@@ -645,5 +671,63 @@ TEST_CASE("Paimon retries only typed open exhaustion and cuts only at an accepte
       std::runtime_error);
     REQUIRE(calls == 3);
     REQUIRE(pressure.error == 0);
+  }
+}
+
+TEST_CASE("Packed Paimon reads stop at partition changes including null versus zero",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto owner = std::make_shared<std::vector<append_split>>(5, example());
+  physical_inputs inputs;
+  for (size_t i = 0; i < owner->size(); ++i) {
+    auto& split            = owner->at(i);
+    split.split_index      = i;
+    split.files            = {{"/p/" + std::to_string(i), 90, 17, 4}};
+    split.projection_count = 2;
+    split.fields.push_back({2, "p", 0, 0, false});
+    split.fields.push_back({3, "q", 0, 0, true});
+    split.partition = {{2, i < 2 ? 10 : 20}, {3, std::nullopt}};
+    inputs.emplace_back(owner, &split);
+  }
+  owner->back().partition.back().value = 0;
+  validate_input(inputs);
+  read_layout layout;
+  auto packed = pack_append_reads(inputs, layout);
+  REQUIRE(packed.size() == 1);
+  group_limits limits{0, 1024, 2048, 1 << 20, 32, 512};
+  auto pick = [&](size_t first) {
+    auto files = std::span{packed.front()->files}.subspan(first);
+    append_progress progress({90 * files.size(), 17 * files.size(), 0, files.size()});
+    return choose_group(*packed.front(), files, first, limits, {2048, 1 << 20, 1}, layout, progress)
+      .files;
+  };
+  REQUIRE(pick(0) == 2);
+  REQUIRE(pick(1) == 1);
+  REQUIRE(pick(2) == 2);
+  REQUIRE(pick(4) == 1);
+  std::swap(owner->back().partition[0], owner->back().partition[1]);
+  REQUIRE_THROWS_AS(validate_input(inputs), std::invalid_argument);
+  owner->back().partition = {{2, 10}, {2, 20}};
+  REQUIRE_THROWS_AS(validate(*inputs.back()), std::invalid_argument);
+}
+
+TEST_CASE("Paimon reserves BIGINT partition broadcasts separately from masks and delivery",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto split = example();
+  auto files = std::span{split.files}.first(1);
+  group_limits limits{0, 1024, 2048, 1 << 20, 32, 512};
+  for (bool dv : {false, true}) {
+    limits.partition_columns = 0;
+    limits.grant_limit       = 0;
+    auto base                = next_group(files, 2, limits, dv);
+    limits.partition_columns = 2;
+    limits.grant_limit       = base.device_bytes + 2 * (2 * decoded_column_bytes(17) + 512);
+    auto group               = next_group(files, 2, limits, dv);
+    REQUIRE(group.device_bytes == limits.grant_limit);
+    REQUIRE(group.decode_bytes() == base.decode_bytes());
+    REQUIRE(group.reduction_bytes == base.reduction_bytes);
+    --limits.grant_limit;
+    REQUIRE_THROWS_AS(next_group(files, 2, limits, dv), std::length_error);
   }
 }

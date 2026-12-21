@@ -16,6 +16,13 @@ using physical_inputs = std::vector<std::shared_ptr<append_split const>>;
 // descriptors. Offsets recover their exact coordinates, including on retry.
 struct read_layout {
   std::vector<size_t> ends;
+  // Exclusive file offsets at changes in the ordered typed partition tuple.
+  std::vector<size_t> partition_breaks{};
+  size_t partition_prefix(size_t first, size_t width) const
+  {
+    auto it = std::upper_bound(partition_breaks.begin(), partition_breaks.end(), first);
+    return it == partition_breaks.end() ? width : std::min(width, *it - first);
+  }
   size_t segment(size_t file) const
   {
     auto it = std::upper_bound(ends.begin(), ends.end(), file);
@@ -63,6 +70,8 @@ inline physical_inputs pack_append_reads(physical_inputs const& inputs, read_lay
   auto group = std::make_shared<read_group>(read_group{*first, first});
   layout.ends.push_back(group->files.size());
   for (size_t i = 1; i < inputs.size(); ++i) {
+    if (inputs[i]->partition != inputs[i - 1]->partition)
+      layout.partition_breaks.push_back(group->files.size());
     auto const& files = inputs[i]->files;
     group->files.insert(group->files.end(), files.begin(), files.end());
     layout.ends.push_back(group->files.size());
@@ -219,6 +228,7 @@ inline group_size choose_group(append_split const& split,
   auto share  = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
   auto count =
     std::min(files.size(), progress.forecast(limits.workspace_bytes, share(total.files)));
+  count              = layout.partition_prefix(first, count);
   limits.host_bytes  = std::min(limits.host_bytes, capacity.host_bytes);
   limits.grant_limit = limits.grant_limit ? std::min(limits.grant_limit, capacity.device_bytes)
                                           : capacity.device_bytes;

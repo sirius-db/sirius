@@ -73,9 +73,14 @@ void check_schema(parquet_metadata const& proof, append_split const& split)
   if (!crypto.complete || crypto.footer_encrypted || crypto.columns_encrypted ||
       schema.size() < 2 || schema[0].num_children != static_cast<int>(schema.size() - 1))
     throw std::invalid_argument("Expected flat plaintext Paimon Parquet");
-  if ((split.binding == append_split::mapping::same_schema_names ||
+  // Writers may retain all partition columns or omit them. Validate any
+  // retained columns too, but never read them as part of the data projection.
+  auto columns = split.fields.size();
+  if (!split.partition.empty() && schema.size() - 1 == columns - split.partition.size())
+    columns -= split.partition.size();
+  if ((!split.partition.empty() || split.binding == append_split::mapping::same_schema_names ||
        split.admission != append_split::eligibility::independent_append) &&
-      split.fields.size() != schema.size() - 1)
+      columns != schema.size() - 1)
     throw std::invalid_argument("Expected the complete Paimon schema");
   // A complete same-schema match can be unnumbered. If IDs are present,
   // require them on every column and check each against its name in check_field.
@@ -91,7 +96,7 @@ void check_schema(parquet_metadata const& proof, append_split const& split)
         column.repetition_type == pq::FieldRepetitionType::REPEATED)
       throw std::invalid_argument("Ambiguous or nested Paimon Parquet schema");
   }
-  for (auto const& f : split.fields) {
+  for (auto const& f : std::span{split.fields}.first(columns)) {
     auto it = std::find_if(
       schema.begin() + 1, schema.end(), [&](auto const& c) { return c.name == f.name; });
     if (it == schema.end()) throw std::invalid_argument("Missing Paimon column");
@@ -123,9 +128,10 @@ prepared_group::prepared_group(group_owner owner, std::vector<fadvise_entry> hin
 }
 std::size_t prepared_group::estimated_bytes() const noexcept
 {
-  auto const columns = split->projection_count.value_or(split->fields.size());
-  return charge.rows *
-         (8 * columns - (split->admission == append_split::eligibility::merge ? 7 : 0));
+  auto const columns    = split->projection_count.value_or(split->fields.size());
+  auto const partitions = charge.partition_bytes / partition_column_bytes(charge.rows);
+  return charge.rows * (8 * (columns + partitions) -
+                        (split->admission == append_split::eligibility::merge ? 7 : 0));
 }
 
 namespace {

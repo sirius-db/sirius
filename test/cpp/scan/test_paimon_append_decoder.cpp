@@ -25,6 +25,7 @@
 #include <paimon/fs/file_system_factory.h>
 
 #include <fstream>
+#include <map>
 #include <sstream>
 #endif
 
@@ -657,6 +658,40 @@ TEST_CASE("Paimon append checks all field IDs against the complete same-schema m
   reject("swapped IDs", "{id:1, amount:0}");
   reject("missing unselected ID", "{amount:1}");
   reject("missing selected ID", "{id:0}");
+}
+
+TEST_CASE("Partition columns may be stored or omitted but never decoded as data",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  f.write(4);
+  auto& split            = *f.split;
+  split.projection_count = 2;
+  split.fields.push_back({5, "unused", 0, 0, true});
+  SECTION("stored") { split.partition = {{5, 10}}; }
+  SECTION("omitted")
+  {
+    split.fields.push_back({6, "p", 0, 0, true});
+    split.partition = {{6, std::nullopt}};
+  }
+  SECTION("stored with wrong ID")
+  {
+    split.fields.back().id = 6;
+    split.partition        = {{6, 10}};
+    REQUIRE_THROWS_AS(f.open(0), std::invalid_argument);
+    return;
+  }
+  SECTION("physical projection includes a partition")
+  {
+    split.partition        = {{5, 10}};
+    split.projection_count = 3;
+    REQUIRE_THROWS_AS(f.open(0), std::invalid_argument);
+    return;
+  }
+  auto group          = f.open(0);
+  auto const& columns = group->sources.at(0).metadata->row_groups.at(0).columns;
+  REQUIRE(group->projected_chunks == uint64_t(columns.at(0).meta_data.total_compressed_size +
+                                              columns.at(2).meta_data.total_compressed_size));
 }
 
 TEST_CASE("Paimon append verifies every unnumbered column before decoding a projection",
@@ -1448,6 +1483,162 @@ TEST_CASE("Native Append delivers multiple row groups from an SDK plan",
   REQUIRE(fs::path(root).is_absolute());
   check_native_append_snapshot(root, true);
 }
+
+// External Paimon 1.3.1 fixture. Both partitions use bucket zero and key 7.
+// Compare all visible values after the real preparation and release paths.
+#if defined(SIRIUS_PAIMON_DV) && defined(SIRIUS_PAIMON_MOR)
+TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
+          "[.][paimon_native_partitions]")
+{
+  namespace scan   = sirius::op::scan;
+  using decision   = scan::paimon_append_plan::decision;
+  using row        = std::vector<std::optional<int64_t>>;
+  auto const* root = std::getenv("SIRIUS_TEST_PAIMON_PARTITION_ROOT");
+  REQUIRE(root != nullptr);
+  REQUIRE(fs::path(root).is_absolute());
+  sirius::test::load_paimon_modules();
+  std::string name = "append_multi";
+  std::vector<int32_t> ids{3, 1, 2, 0};
+  std::map<int32_t, int64_t> filters;
+  auto route       = decision::raw;
+  int64_t snapshot = 2;
+  std::vector<row> expected;
+  SECTION("two constants, reordered, NULL distinct from zero")
+  {
+    expected = {{10, 101, {}, 7},
+                {10, 108, {}, 8},
+                {10, 102, {}, 7},
+                {10, 111, {}, 11},
+                {20, 201, 0, 7},
+                {20, 209, 0, 9},
+                {20, 202, 0, 7},
+                {20, 212, 0, 12}};
+  }
+  SECTION("partition only")
+  {
+    ids      = {3};
+    expected = {{10}, {10}, {10}, {10}, {20}, {20}, {20}, {20}};
+  }
+  SECTION("filter with no projected partition")
+  {
+    name     = "append";
+    ids      = {1, 0};
+    filters  = {{2, 10}};
+    expected = {{101, 7}, {102, 7}, {108, 8}, {111, 11}};
+  }
+  SECTION("empty SDK filter")
+  {
+    name    = "append";
+    ids     = {2};
+    filters = {{2, 999}};
+    route   = decision::empty;
+  }
+  SECTION("First Row, DV and MOR have different winners")
+  {
+    name     = GENERATE("first", "dv", "mor");
+    ids      = {0, 1, 2};
+    route    = name == "mor" ? decision::merge : decision::raw_dv;
+    snapshot = name == "mor" ? 2 : 4;
+    expected = {{7, name == "first" ? 101 : 102, 10},
+                {8, 108, 10},
+                {11, 111, 10},
+                {7, name == "first" ? 201 : 202, 20},
+                {9, 209, 20},
+                {12, 212, 20}};
+  }
+  auto path = fs::path(root) / name;
+  std::ifstream schema(path / "schema/schema-0");
+  REQUIRE(schema.good());
+  std::ostringstream json;
+  json << schema.rdbuf();
+  scan::paimon_read_metadata binding{path.string(), "main", json.str(), 0, snapshot, {}, filters};
+  auto local = paimon::FileSystemFactory::Get("local", binding.path, {});
+  REQUIRE(local.ok());
+  auto plan =
+    scan::plan_paimon_append(binding,
+                             ids,
+                             {std::make_shared<int>(1),
+                              std::move(local).value(),
+                              {256, 256, 4 << 20, 1 << 20, 1 << 20, 1 << 20, 32 << 20},
+                              [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); }},
+                             {});
+  REQUIRE(plan->admission == route);
+  REQUIRE(plan->snapshot_id == snapshot);
+  size_t grants = 0, registrations = 0, opens = 0;
+  auto reader = make_append_scan(
+    plan,
+    42,
+    {16, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
+    [&](group_size const& g) {
+      ++grants;
+      return std::make_shared<group_size>(g);
+    },
+    17,
+    [](auto) {},
+    2,
+    [&](auto...) { ++registrations; },
+    [](auto const&) {},
+    [](auto const&) {},
+    [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); },
+    [] { return group_capacity{4 << 20, 128 << 20, 1}; });
+  REQUIRE(reader->materialized_column_order() == std::vector<size_t>(ids.begin(), ids.end()));
+  auto ctx    = sirius::test::make_test_local_ioctx();
+  auto source = reader->make_preparation_source([&](std::string_view) {
+    ++opens;
+    return ctx;
+  });
+  if (route == decision::empty) {
+    REQUIRE(plan->partition_pruned_empty);
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+    REQUIRE(registrations == 0);
+    REQUIRE(grants == 0);
+    REQUIRE(opens == 0);
+    return;
+  }
+  REQUIRE(registrations == 1);
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(2ULL << 30)
+    .set_reservation_fraction_per_gpu(0.75)
+    .set_per_numa_region_capacity(256ULL << 20)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(1.0);
+  cucascade::memory::memory_reservation_manager memory(builder.build());
+  auto const* space = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  rmm::cuda_stream stream;
+  std::vector<row> rows;
+  for (;;) {
+    auto claim = source.try_claim();
+    if (std::holds_alternative<sm::preparation_exhausted>(claim)) break;
+    REQUIRE(grants <= 4);
+    auto input    = std::get<sm::preparation_job>(claim).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*input, cursor, 1);
+    REQUIRE(step.batch);
+    auto output = reader->materialize_metadata_to_table(*step.batch, *space, stream);
+    auto table  = reader->post_filter_and_project(std::move(output), *space, stream);
+    stream.synchronize();
+    auto view = table->view();
+    REQUIRE(size_t(view.num_columns()) == ids.size());
+    REQUIRE(view.num_rows() > 0);
+    auto base = rows.size();
+    rows.resize(base + view.num_rows(), row(ids.size()));
+    for (size_t i = 0; i < ids.size(); ++i) {
+      auto column = view.column(i);
+      REQUIRE(column.type().id() == cudf::type_id::INT64);
+      if (column.null_count() == column.size()) continue;
+      REQUIRE(column.null_count() == 0);
+      auto values = download<int64_t>(column.head(), column.size());
+      for (size_t j = 0; j < values.size(); ++j)
+        rows[base + j][i] = values[j];
+    }
+  }
+  std::sort(rows.begin(), rows.end());
+  std::sort(expected.begin(), expected.end());
+  REQUIRE(rows == expected);
+}
+#endif
 
 // Exercise compute_task itself. Before take the executor must get the very
 // same input back. After take it must get the original error instead.
