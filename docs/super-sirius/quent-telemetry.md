@@ -102,7 +102,12 @@ workflow.
 Wait for the recording to finish before opening it. The native server and browser viewer
 validate each query, task, and data batch. If a sequence of state transitions is invalid or
 incomplete, the analyzer rejects the recording for that engine and reports the entity type
-and UUID. Recordings from older Quent versions may be incompatible.
+and UUID.
+
+Recordings from older Quent versions may be incompatible. A single incompatible recording
+can prevent the analyzer server from discovering any engines in the same directory. Keep
+recordings with different schemas in separate directories by configuring
+`sirius.telemetry.output_directory` accordingly.
 
 Start the Quent analyzer server over the telemetry directory. The `quent` Pixi task runs the
 telemetry server with the UI enabled and defaults to `./telemetry_data` as the telemetry data directory:
