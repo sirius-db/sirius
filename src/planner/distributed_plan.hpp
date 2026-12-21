@@ -232,6 +232,9 @@ struct complete_group_guards {
   /// rows it serves can differ from what the current footers describe; such a worker proves
   /// nothing, and so no worker does.
   std::function<bool(std::span<std::string const> files)> pinned;
+  /// Whether the query was cancelled. The proof then schedules no more footer reads: on a slow
+  /// store the rest could outlast the gateway's cancellation grace period.
+  std::function<bool()> interrupted;
 };
 
 /**

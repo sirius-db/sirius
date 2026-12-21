@@ -1014,6 +1014,10 @@ struct complete_group_pass {
           {
             std::lock_guard lock{work};
             if (failed || next == files.size()) { return; }
+            if (guards.interrupted && guards.interrupted()) {
+              failed = true;
+              return;
+            }
             i = next++;
           }
           auto const planned = local.scan->s3_configs.find(files[i]);

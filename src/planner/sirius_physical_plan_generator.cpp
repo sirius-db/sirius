@@ -2750,9 +2750,11 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       swapped_joins,
       planner::complete_group_footer_limits,
       planner::complete_group_guards{
-        .pinned = [&scans = sirius_ctx->get_scan_manager()](std::span<std::string const> files) {
-          return !scans.find_pinned_entries_within_parquet_files(files).empty();
-        }});
+        .pinned =
+          [&scans = sirius_ctx->get_scan_manager()](std::span<std::string const> files) {
+            return !scans.find_pinned_entries_within_parquet_files(files).empty();
+          },
+        .interrupted = [&ctx = context] { return ctx.IsInterrupted(); }});
   }
 }
 

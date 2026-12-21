@@ -1631,6 +1631,52 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     }
   }
 
+  SECTION("a cancelled query schedules no more footer reads")
+  {
+    // 64 files with disjoint keys, so only the cancellation stops the reads. The fixture does not
+    // shard, so each worker reads all 64, with 16 readers. The query is cancelled once three
+    // footers were opened anywhere.
+    std::string paths;
+    for (int i = 0; i < 64; ++i) {
+      auto const name = "cancel" + std::to_string(i);
+      f.add_table(name, "SELECT range + " + std::to_string(i * 100) + " AS k FROM range(100)", 50);
+      paths += (i == 0 ? "[" : ", ") + f.shared.path(name);
+    }
+    paths += "]";
+    auto const real = f.footers();
+    std::atomic<int> opened{0};
+    auto const read = [&](auto const& file, auto const* planned) {
+      ++opened;
+      return real(file, planned);
+    };
+    bool const cancel = GENERATE(true, false);
+    CAPTURE(cancel);
+    sirius::planner::complete_group_guards const guards{
+      .interrupted = [&] { return cancel && opened.load() >= 3; }};
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("read_parquet(" + paths + ")"), 2);
+    REQUIRE(distribute(plans,
+                       c,
+                       f,
+                       7,
+                       0,
+                       nullptr,
+                       nullptr,
+                       read,
+                       {},
+                       sirius::planner::complete_group_footer_limits,
+                       guards) == std::vector<std::string>(2));
+    // Cancelled, at most one read per reader of the two workers: those already scheduled.
+    if (cancel) {
+      CHECK(opened.load() <= 32);
+    } else {
+      CHECK(opened.load() == 128);
+    }
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == !cancel);
+    }
+  }
+
   SECTION("a failed proof stops scheduling footers on both workers")
   {
     std::string const reason = GENERATE("missing", "row groups overlap", "files overlap");
