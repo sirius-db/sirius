@@ -560,7 +560,7 @@ TEST_CASE("Paimon contention rechecks a smaller prefix then atomically tries the
   size_t attempts = 0;
   std::vector<size_t> seen;
   auto charge = prefix(3);
-  SECTION("a release between refusal and resampling cannot strand the minimum")
+  SECTION("the minimum can still win after the narrower request loses a race")
   {
     auto reserve = [&](group_size g) {
       seen.push_back(g.files);
@@ -569,6 +569,22 @@ TEST_CASE("Paimon contention rechecks a smaller prefix then atomically tries the
     REQUIRE(reserve_prefix(charge, attempts, reserve, prefix));
     REQUIRE(seen == std::vector<size_t>{3, 2, 1});
     REQUIRE(attempts == 3);
+    REQUIRE(charge.files == 1);
+  }
+  SECTION("a release after an empty snapshot needs no further wakeup")
+  {
+    bool available = false;
+    auto reserve   = [&](group_size g) {
+      seen.push_back(g.files);
+      return available;
+    };
+    auto recheck = [&](size_t) {
+      auto stale = prefix(1);
+      available  = true;
+      return stale;
+    };
+    REQUIRE(reserve_prefix(charge, attempts, reserve, recheck));
+    REQUIRE(seen == std::vector<size_t>{3, 1});
     REQUIRE(charge.files == 1);
   }
   SECTION("zero balance still registers the final refusal on the minimum")
@@ -604,13 +620,15 @@ TEST_CASE("Paimon retries only typed open exhaustion and cuts only at an accepte
   }
   SECTION("a later cut retains both the retry and process exhaustion")
   {
-    auto first = [&] {
-      if (!calls) fail({ENFILE, std::generic_category()});
+    auto initial = GENERATE(ENFILE, EMFILE);
+    auto first   = [&] {
+      if (!calls) fail({initial, std::generic_category()});
       ++calls;
     };
     REQUIRE(open_with_pressure(first, false, pressure));
-    REQUIRE(pressure.error == ENFILE);
-    REQUIRE_FALSE(open_with_pressure(busy, true, pressure));
+    REQUIRE(pressure.error == initial);
+    auto suffix = [&] { fail({initial == EMFILE ? ENFILE : EMFILE, std::generic_category()}); };
+    REQUIRE_FALSE(open_with_pressure(suffix, true, pressure));
     REQUIRE(calls == 3);
     REQUIRE(pressure.retries == 1);
     REQUIRE(pressure.error == EMFILE);

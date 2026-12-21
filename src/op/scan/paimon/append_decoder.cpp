@@ -180,15 +180,16 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       accepted_chunks = limits.workspace_bytes - workspace_left;
     }
     check_stop(stop);
-    auto ctx = resolve(f.path);
-    check_stop(stop);
+    auto ctx  = resolve(f.path);
     auto& src = sources.emplace_back();
     auto open = [&] {
       check_stop(stop);
       src.datasource =
         io::open_datasource(ctx, f.path, cucascade::io::open_hint::parquet_footer_probe);
     };
-    if (!open_with_pressure(open, packed && keep != 0, pressure)) {
+    if (!layout) {
+      open();
+    } else if (!open_with_pressure(open, keep != 0, pressure)) {
       check_stop(stop);
       shorten("fd");
       break;
