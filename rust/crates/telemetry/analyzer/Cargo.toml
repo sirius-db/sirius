@@ -14,6 +14,7 @@ filesystem = [
 
 [dependencies]
 indexmap = "2"
+petgraph = "0.8"
 quent-analyzer = { workspace = true, features = ["serde"] }
 quent-dynamic-attributes = { workspace = true }
 quent-events = { workspace = true, features = ["serde"] }

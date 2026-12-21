@@ -3068,6 +3068,7 @@ version = "0.1.0"
 dependencies = [
  "indexmap",
  "instrumentation-model",
+ "petgraph",
  "quent-analyzer",
  "quent-analyzer-build",
  "quent-build-info",

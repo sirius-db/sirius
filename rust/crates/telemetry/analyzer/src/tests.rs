@@ -1269,35 +1269,69 @@ fn leaf_plan_without_worker_is_rejected_at_import() {
     assert!(error.to_string().contains(&id(5).to_string()), "{error}");
 }
 
+fn add_plan_edges(events: &mut Vec<Event<E>>, ports: &[(u128, u128)], links: &[(u128, u128)]) {
+    for &(port, operator) in ports {
+        events.push(ev(
+            port,
+            0,
+            E::Port(s::PortEvent::Declaration {
+                operator_id: EntityRef::new(id(operator), ()),
+                label: "port".into(),
+            }),
+        ));
+    }
+    for event in events {
+        if event.id == id(5)
+            && let E::Plan(s::PlanEvent::Declaration { edges, .. }) = &mut event.data
+        {
+            edges.extend(links.iter().map(|&(source, target)| s::Edge {
+                source: EntityRef::new(id(source), ()),
+                target: EntityRef::new(id(target), ()),
+            }));
+        }
+    }
+}
+
 #[test]
 fn plan_edges_cannot_reference_another_plans_ports() {
     for (source, target) in [(45, 46), (46, 45)] {
         let mut events = two_worker_fixture();
-        for (port, operator) in [(45, 6), (46, 42)] {
-            events.push(ev(
-                port,
-                0,
-                E::Port(s::PortEvent::Declaration {
-                    operator_id: EntityRef::new(id(operator), ()),
-                    label: "port".into(),
-                }),
-            ));
-        }
-        for event in &mut events {
-            if event.id == id(5)
-                && let E::Plan(s::PlanEvent::Declaration { edges, .. }) = &mut event.data
-            {
-                edges.push(s::Edge {
-                    source: EntityRef::new(id(source), ()),
-                    target: EntityRef::new(id(target), ()),
-                });
-            }
-        }
+        add_plan_edges(&mut events, &[(45, 6), (46, 42)], &[(source, target)]);
         let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
             .err()
             .unwrap();
         assert!(error.to_string().contains(&id(5).to_string()), "{error}");
         assert!(error.to_string().contains(&id(46).to_string()), "{error}");
+    }
+}
+
+#[test]
+fn plan_edges_cannot_form_operator_cycles() {
+    let analyze = |links: &[(u128, u128)]| {
+        let mut events = fixture();
+        events.push(ev(
+            15,
+            0,
+            E::Operator(s::OperatorEvent::Declaration {
+                plan_id: EntityRef::new(id(5), ()),
+                label: "filter".into(),
+                type_name: "filter".into(),
+                custom_attributes: Default::default(),
+            }),
+        ));
+        // Use distinct input and output ports so only the operator graph has a cycle.
+        let ports = [(16, 6), (17, 6), (18, 15), (19, 15)];
+        add_plan_edges(&mut events, &ports, links);
+        SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+    };
+    analyze(&[(16, 18)]).unwrap();
+    for links in [&[(16, 17)][..], &[(16, 18), (19, 17)]] {
+        let error = analyze(links)
+            .err()
+            .expect("operator cycle was accepted")
+            .to_string();
+        assert!(error.contains(&format!("Plan {}", id(5))), "{error}");
+        assert!(error.contains("cycle"), "{error}");
     }
 }
 

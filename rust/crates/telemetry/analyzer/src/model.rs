@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use indexmap::IndexMap;
+use petgraph::{algo::toposort, graphmap::DiGraphMap};
 use quent_analyzer::{
     entity::{EntityHandle, EntityStore, Id},
     fsm::FsmHandle,
@@ -616,20 +617,33 @@ impl SiriusModel {
                         worker.uuid(),
                     )));
                 }
+                let mut operators = DiGraphMap::<Uuid, ()>::new();
                 for edge in self.plan_edges(plan.id)? {
-                    self.validate_plan_port(plan.id, edge.source)?;
-                    self.validate_plan_port(plan.id, edge.target)?;
+                    let source = self.plan_port_owner(plan.id, edge.source)?;
+                    let target = self.plan_port_owner(plan.id, edge.target)?;
+                    operators.add_edge(source.uuid(), target.uuid(), ());
+                }
+                if let Err(cycle) = toposort(&operators, None) {
+                    return Err(AnalyzerError::Validation(format!(
+                        "Plan {} contains a cycle involving Operator {}",
+                        plan.id.uuid(),
+                        cycle.node_id(),
+                    )));
                 }
             }
         }
         Ok(())
     }
 
-    fn validate_plan_port(&self, plan: Id<schema::Plan>, port: Id<schema::Port>) -> Result<()> {
+    fn plan_port_owner(
+        &self,
+        plan: Id<schema::Plan>,
+        port: Id<schema::Port>,
+    ) -> Result<Id<schema::Operator>> {
         if let Some(operator) = self.store.entity(port)?.and_then(|p| p.parent_id())
             && self.lookup(operator)?.parent_id() == Some(plan)
         {
-            return Ok(());
+            return Ok(operator);
         }
         Err(AnalyzerError::Validation(format!(
             "Plan {} references port {} outside the plan",
