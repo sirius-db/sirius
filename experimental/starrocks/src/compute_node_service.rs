@@ -797,17 +797,21 @@ mod tests {
             .unwrap();
     }
 
-    fn fetch_row(service: &SiriusComputeNodeService, hi: i64) -> Vec<u8> {
-        let response = route(service, methods::FETCH_DATA, fetch_request(hi, 7), vec![]);
-        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+    fn decode_single_row(body: &[u8], attachment: &[u8]) -> Vec<u8> {
+        let result = PFetchDataResult::decode(body).unwrap();
         assert_eq!(result.status.status_code, TStatusCode::OK.0);
         assert_eq!((result.packet_seq, result.eos), (Some(0), Some(false)));
         let batch =
-            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&response.attachment)
-                .unwrap();
+            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(attachment).unwrap();
         assert_eq!(batch.rows.len(), 1);
-        write_reply(response);
         batch.rows.into_iter().next().unwrap()
+    }
+
+    fn fetch_row(service: &SiriusComputeNodeService, hi: i64) -> Vec<u8> {
+        let response = route(service, methods::FETCH_DATA, fetch_request(hi, 7), vec![]);
+        let row = decode_single_row(&response.body, &response.attachment);
+        write_reply(response);
+        row
     }
 
     fn fetch_frame(service: &SiriusComputeNodeService) -> prpc::Frame {
@@ -886,24 +890,54 @@ mod tests {
         assert_fetch_error(&service, "delivery failed");
     }
 
-    struct FailAfter(usize);
+    #[derive(Clone, Copy, Debug)]
+    enum WriteMode {
+        FailAfter(usize),
+        FailFlush,
+        Chunked(usize),
+    }
 
-    impl AsyncWrite for FailAfter {
+    struct TestWriter {
+        mode: WriteMode,
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl TestWriter {
+        fn new(mode: WriteMode) -> Self {
+            Self {
+                mode,
+                bytes: Vec::new(),
+                flushes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for TestWriter {
         fn poll_write(
             mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
-            if self.0 == 0 {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            let n = self.0.min(bytes.len());
-            self.0 -= n;
+            let limit = match self.mode {
+                WriteMode::FailAfter(n) if self.bytes.len() == n => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                WriteMode::FailAfter(n) => n - self.bytes.len(),
+                WriteMode::FailFlush => usize::MAX,
+                WriteMode::Chunked(n) => n,
+            };
+            let n = limit.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..n]);
             Poll::Ready(Ok(n))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            if matches!(self.mode, WriteMode::FailFlush) {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Poll::Ready(Ok(()))
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -916,17 +950,37 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        for limit in [0, 1, usize::MAX] {
+        for mode in [
+            WriteMode::FailAfter(0),
+            WriteMode::FailAfter(1),
+            WriteMode::FailFlush,
+            WriteMode::Chunked(0),
+        ] {
             let service = SiriusComputeNodeService::new();
             assert_eq!(
                 dispatch(&service, &root_params()).status_code,
                 TStatusCode::OK.0
             );
             let frame = fetch_frame(&service);
-            assert!(
-                runtime
-                    .block_on(frame.write_async(&mut FailAfter(limit)))
-                    .is_err()
+            let frame_len = frame.encode().unwrap().len();
+            let mut writer = TestWriter::new(mode);
+            let err = runtime
+                .block_on(frame.write_async(&mut writer))
+                .unwrap_err();
+            let (written, flushes, kind) = match mode {
+                WriteMode::FailAfter(n) => (n, 0, io::ErrorKind::BrokenPipe),
+                WriteMode::FailFlush => (frame_len, 1, io::ErrorKind::BrokenPipe),
+                WriteMode::Chunked(_) => (0, 0, io::ErrorKind::WriteZero),
+            };
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                kind,
+                "{mode:?}"
+            );
+            assert_eq!(
+                (writer.bytes.len(), writer.flushes),
+                (written, flushes),
+                "{mode:?}"
             );
             assert_fetch_error(&service, "delivery failed");
             assert_ne!(
@@ -951,13 +1005,19 @@ mod tests {
         assert_eq!(fetch_row(&service, 1), [1, b'2']);
         assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
 
-        let mut bytes = Vec::new();
+        // Force write_all to finish the frame through repeated short writes.
+        let mut writer = TestWriter::new(WriteMode::Chunked(1));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        runtime.block_on(frame.write_async(&mut bytes)).unwrap();
-        let written = prpc::Frame::read(&mut bytes.as_slice()).unwrap().unwrap();
+        runtime.block_on(frame.write_async(&mut writer)).unwrap();
+        assert_eq!(writer.flushes, 1);
+        let mut bytes = writer.bytes.as_slice();
+        let written = prpc::Frame::read(&mut bytes).unwrap().unwrap();
+        assert!(bytes.is_empty());
         assert_eq!(written.correlation_id(), Some(42));
+        let (body, attachment) = written.response_payload();
+        assert_eq!(decode_single_row(body, attachment), [1, b'1']);
         let response = route(&service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
         let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
         assert_eq!(result.status.status_code, TStatusCode::OK.0);

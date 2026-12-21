@@ -270,6 +270,11 @@ impl Frame {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn response_payload(&self) -> (&[u8], &[u8]) {
+        (&self.body, &self.attachment)
+    }
+
     /// Reads one PRPC frame from a stream, returning `None` on normal connection close.
     #[cfg(test)]
     pub(crate) fn read(stream: &mut impl Read) -> Result<Option<Self>> {
