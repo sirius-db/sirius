@@ -63,6 +63,9 @@ struct local_runtime_options {
   /// Supply the same service to all runtimes of a host. Standalone runtimes
   /// get a private service. The clock and deadline lookups must be non-blocking.
   std::shared_ptr<exchange_background> background;
+  /// Bound unadopted outputs and production across all streams of one generation.
+  /// Each callback produces at most one output under its pipeline reservation.
+  std::size_t max_pending_producers_per_attempt{4};
 };
 
 }  // namespace sirius::exchange

@@ -259,6 +259,8 @@ struct attempt_state {
   std::mutex mutex;
   std::map<inbox_key, std::shared_ptr<bounded_inbox>> inboxes;
   std::set<stream_key> opened_local_channels;
+  // Protected by mutex. These producers have no inbox payload to charge yet.
+  std::size_t active_producers{};
   // Publish a successful lookup even if the expiry worker must skip a busy
   // attempt. Later host lookups, including concurrent ones, can only tighten it.
   using time_point = host_callbacks::time_point;
