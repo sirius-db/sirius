@@ -1,0 +1,12 @@
+/* Mermaid diagrams; centered, with source shown as preformatted text if loading fails. */
+.mermaid {
+  margin: 1em 0;
+  text-align: center;
+}
+
+.mermaid.mermaid-source {
+  font-family: var(--mono-font);
+  text-align: left;
+  white-space: pre;
+  overflow-x: auto;
+}

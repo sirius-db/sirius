@@ -22,10 +22,17 @@ jobs:
           run-install: false
       - name: Build the Sirius Book
         run: pixi exec --spec mdbook==0.5.4 -- mdbook build docs/book
+      - name: Build the Distributed Sirius Guide
+        run: pixi exec --spec mdbook==0.5.4 -- mdbook build docs/distributed-book
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: book
           path: build/docs/book
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributed-book
+          path: build/docs/distributed-book
           if-no-files-found: error
 
   build:
@@ -45,6 +52,10 @@ jobs:
         with:
           name: book
           path: build/docs/site/book
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributed-book
+          path: build/docs/site/distributed
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: build/docs/site

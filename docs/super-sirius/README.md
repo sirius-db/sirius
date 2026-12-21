@@ -35,7 +35,7 @@ defaults, call order) can lag the source, so check those against the code.
 | Data batches, repositories, ports | `src/data/` | [Data Management](data-management.md) |
 | Compression | `src/compression/` | [Compressed Pinning](compressed-pinning.md), [Compressed Materialization](compressed-materialization.md) |
 | Multiple GPUs on one node | cross-cutting | [Multi-GPU Architecture](multi-gpu-architecture.md) |
-| Distributed execution | `src/exchange/`, `gateway/` | [Distributed Quick Start](distributed-quickstart.md), [Distributed Execution](distributed-sirius.md), [Distributed Gateway](distributed-gateway.md); for a first read, the [onboarding guide](distributed-onboarding.html) and its [slides](distributed-onboarding-slides.html) (HTML: open them in a browser) |
+| Distributed execution | `src/exchange/`, `gateway/` | [Distributed Quick Start](distributed-quickstart.md), [Distributed Execution](distributed-sirius.md), [Distributed Gateway](distributed-gateway.md); for a first read, [The Distributed Sirius Guide](../distributed-book/src/introduction.md) |
 | Fragments, streaming, embedder API | `src/exec/`, `src/sirius_ffi.cpp` | [Streaming Sessions](streaming-sessions.md), [Streaming Fragments](streaming-fragments.md) |
 | Parquet `COPY` output | `src/output/` | [Parquet Output](parquet-output.md) |
 | Configuration and settings | `src/config/`, `src/sirius_config.*` | [Configuration](configuration.md) |
