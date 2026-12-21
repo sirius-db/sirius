@@ -76,7 +76,8 @@ inline paimon_resources resolve_paimon_resources(
   int metadata_workers,
   scan_manager::preparation_config const& preparation,
   uint64_t host_block,
-  size_t downgrade_workers_per_gpu)
+  size_t downgrade_workers_per_gpu,
+  auto const& block_for_node)
 {
   if (queries <= 0 || pipeline_workers <= 0 || !host_block)
     throw std::invalid_argument("Invalid Paimon engine limits");
@@ -96,7 +97,8 @@ inline paimon_resources resolve_paimon_resources(
       stop    = std::min<uint64_t>(stop, gpu->downgrade_stop_threshold());
       trigger = std::min<uint64_t>(trigger, gpu->downgrade_trigger_threshold());
     } else if (auto cpu = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
-      auto chunks = memory::saturating_mul(workers, cpu->block_size);
+      // Configured bytes may be rounded up by the actual allocator.
+      auto chunks = memory::saturating_mul(workers, block_for_node(cpu->numa_id));
       auto limit  = cpu->reservation_limit();
       host        = std::min<uint64_t>({host,
                                         limit - std::min(limit, chunks),
@@ -129,6 +131,7 @@ struct paimon_host_request {
   size_t floors{}, largest{}, pools{}, extra{};
   void add_scan(size_t pool, size_t group, size_t live = SIZE_MAX)
   {
+    if (!live) throw std::invalid_argument("Missing Paimon group capacity");
     extra   = memory::saturating_add(extra, live - 1);
     pools   = memory::saturating_add(pools, pool);
     floors  = memory::saturating_add(floors, memory::saturating_add(pool, group));

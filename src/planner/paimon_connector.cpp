@@ -567,8 +567,8 @@ plan_ptr copy_paimon_query(plan_ptr& root,
   auto hosts           = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
   if (hosts.empty()) throw duckdb::InvalidInputException("Missing Paimon HOST space");
   // Match prepare_statement_resources' provider and target, without reserving twice.
-  auto block =
-    sm::host_reservation_provider(memory_manager).allocation_granularity(hosts.front()->get_id());
+  sm::host_reservation_provider provider(memory_manager);
+  auto block = provider.allocation_granularity(hosts.front()->get_id());
   auto const resources =
     resolve_paimon_resources(config.get_memory_space_configs(),
                              config.max_concurrent_queries(),
@@ -576,7 +576,11 @@ plan_ptr copy_paimon_query(plan_ptr& root,
                              manager.thread_pool.num_threads,
                              manager.preparation,
                              block,
-                             config.get_downgrade_executor_config().thread_pool.num_threads);
+                             config.get_downgrade_executor_config().thread_pool.num_threads,
+                             [&](int node) {
+                               return provider.allocation_granularity(
+                                 sm::memory_space_id{cucascade::memory::Tier::HOST, node});
+                             });
   paimon_host_request host;
   size_t dv = 0, merges = 0;
   for (auto& item : guard.scans) {
@@ -608,10 +612,15 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     limits.grant_limit    = resources.hard;
     limits.execution_slots   = resources.execution_slots;
     limits.preparation_depth = resources.window;
-    auto const estimate      = scan->route == paimon_split_decision::merge
-                                 ? limits.host_bytes
-                                 : resources.input_target(limits.workspace_bytes, files.live_groups);
-    host.add_scan(pool_bytes, estimate, files.live_groups);
+    if (scan->route == paimon_split_decision::merge) {
+      // Retain the original merge envelope. Layout construction and
+      // resident bytes need space even with just one group of open files.
+      host.add_scan(pool_bytes, limits.host_bytes);
+    } else {
+      host.add_scan(pool_bytes,
+                    resources.input_target(limits.workspace_bytes, files.live_groups),
+                    files.live_groups);
+    }
   }
   auto const requested = host.bytes(resources);
   auto const net       = host.group_limit(requested);

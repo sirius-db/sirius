@@ -1393,7 +1393,8 @@ TEST_CASE("Paimon shares effective space limits once and keeps physical group ca
   prep.lookahead_batches          = 8;
   prep.max_inflight_metadata_jobs = 0;
   auto resolve                    = [&](int q, int workers, int pipeline = 16) {
-    return sirius::planner::resolve_paimon_resources(spaces, q, pipeline, workers, prep, 64, 0);
+    return sirius::planner::resolve_paimon_resources(
+      spaces, q, pipeline, workers, prep, 64, 0, [](int) { return 64; });
   };
   auto limits = resolve(1, 18);
   CHECK(limits.window == 8);
@@ -1460,7 +1461,9 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
   host.downgrade_trigger_fraction = 0.875;
   auto resolve                    = [&](size_t workers, int queries) {
     std::vector<memory_space_config> spaces{gpu, gpu, host};
-    return sirius::planner::resolve_paimon_resources(spaces, queries, 4, 2, {}, 64, workers).host;
+    return sirius::planner::resolve_paimon_resources(
+             spaces, queries, 4, 2, {}, 64, workers, [](int) { return 64; })
+      .host;
   };
   CHECK(resolve(0, 1) == 768);
   CHECK(resolve(1, 1) == 768);
@@ -1470,6 +1473,15 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
   CHECK(resolve(3, 3) == 192);
   CHECK_THROWS_AS(resolve(8, 1), std::invalid_argument);
   CHECK_THROWS_AS(resolve(SIZE_MAX, 1), std::invalid_argument);
+  constexpr uint64_t mib          = 1ULL << 20;
+  host.block_size                 = mib - 1;
+  host.memory_capacity            = 401 * mib - 1;
+  host.downgrade_stop_fraction    = 1;
+  host.downgrade_trigger_fraction = 1;
+  std::vector<memory_space_config> spaces{gpu, host};
+  auto actual =
+    sirius::planner::resolve_paimon_resources(spaces, 1, 4, 2, {}, mib, 1, [](int) { return mib; });
+  CHECK(actual.host == 399 * mib);
 }
 
 TEST_CASE("Paimon dynamic admission shares the statement across Append and DV scans",
@@ -1533,6 +1545,12 @@ TEST_CASE("Paimon dynamic admission shares the statement across Append and DV sc
   CHECK(mixed.merge.handles == 16);
   CHECK(mixed.independent.handles == 2);
   CHECK(r.source_handles(17, 1, 2, 0, 1, 8).merge.handles == 15);
+  auto merge_only = r.source_handles(16, 1, 1, 0, 1, 8);
+  CHECK(merge_only.merge.live_groups == 1);
+  paimon_host_request merge;
+  merge.add_scan(pool, 80 * mib);
+  CHECK(merge.group_limit(merge.bytes(r)) > 80 * mib);
+  CHECK_THROWS_AS(merge.add_scan(pool, 80 * mib, 0), std::invalid_argument);
   r.window = SIZE_MAX;
   CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == 1024);
   CHECK(join.bytes(r) == r.host);
