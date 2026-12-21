@@ -1582,7 +1582,8 @@ TEST_CASE("Paimon dynamic admission rechecks overlapping plans and protects DISK
     [&](sm::preparation_ledger&) { guard.check(0, host.memory_capacity - 2 * grant); },
     [&](auto) { bound = true; },
     [&]() noexcept { rolled_back = true; }};
-  CHECK_THROWS_AS(sm::prepare_statement_resources(provider, std::span{&plan, 1}, {Tier::HOST, 0}),
+  CHECK_THROWS_AS(sm::prepare_statement_resources(
+                    provider, std::span{&plan, 1}, sm::memory_space_id{Tier::HOST, 0}),
                   sm::preparation_resource_error);
   CHECK(rolled_back);
   CHECK_FALSE(bound);
