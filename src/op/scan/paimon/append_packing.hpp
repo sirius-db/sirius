@@ -22,6 +22,12 @@ struct read_layout {
   }
   size_t start(size_t i) const { return i ? ends.at(i - 1) : 0; }
 
+  bool can_cut(size_t first, size_t position) const
+  {
+    return position <= ends[segment(first)] ||
+           std::binary_search(ends.begin(), ends.end(), position);
+  }
+
   // An isolated descriptor may use its existing partial-file-range reader.
   // Never attach another descriptor to a fragment.
   size_t prefix(size_t first, size_t width) const
@@ -62,10 +68,47 @@ inline physical_inputs pack_append_reads(physical_inputs const& inputs, read_lay
   return {std::move(group)};
 }
 
+struct workload {
+  uint64_t bytes{}, rows{}, bitmap{};
+  size_t files{};
+  void add(file const& f, bool dv)
+  {
+    if (uint64_t(f.file_size) > UINT64_MAX - bytes || uint64_t(f.row_count) > UINT64_MAX - rows)
+      throw std::overflow_error("Paimon work overflow");
+    if (dv) bitmap += (uint64_t(f.row_count) + 7) / 8;
+    bytes += f.file_size;
+    rows += f.row_count;
+    ++files;
+  }
+
+  static workload of(group_size const& g)
+  {
+    return {g.compressed_bytes, g.rows, g.bitmap_bytes, g.files};
+  }
+
+  void subtract(workload w)
+  {
+    if (bytes < w.bytes || rows < w.rows || bitmap < w.bitmap || files < w.files)
+      throw std::logic_error("Invalid remaining Paimon work");
+    bytes -= w.bytes;
+    rows -= w.rows;
+    bitmap -= w.bitmap;
+    files -= w.files;
+  }
+};
+
 // The coordinator alone claims fresh intervals. Only coalesced prefixes may
 // return shortened suffixes. A later job can finish before the first job.
 class append_progress {
  public:
+  explicit append_progress(workload total) : remaining_(total) {}
+
+  workload remaining()
+  {
+    std::lock_guard lock(mutex_);
+    return remaining_;
+  }
+
   struct cursor {
     size_t index, first, end;
   };
@@ -77,8 +120,9 @@ class append_progress {
     return cursor{next_, first_, inputs[next_]->files.size()};
   }
 
-  void claimed(cursor selected, size_t count)
+  void claimed(cursor selected, workload grant)
   {
+    auto count = grant.files;
     std::lock_guard lock(mutex_);
     if (!count || selected.first >= selected.end || count > selected.end - selected.first)
       throw std::logic_error("Invalid Paimon claim");
@@ -96,16 +140,24 @@ class append_progress {
       tails_.front().first = end;
       if (end == selected.end) tails_.pop_front();
     }
+    remaining_.subtract(grant);
     ++pending_;
   }
 
-  void publish(cursor from, size_t accepted, uint64_t chunks, uint64_t row_groups)
+  void publish(cursor from, workload tail, uint64_t chunks, uint64_t row_groups)
   {
+    auto accepted = from.end - from.first - tail.files;
     std::lock_guard lock(mutex_);
     if (!pending_ || !accepted || from.first >= from.end || accepted > from.end - from.first)
       throw std::logic_error("Invalid Paimon pack progress");
     from.first += accepted;
-    if (from.first < from.end) tails_.push_back(from);
+    if (tail.files) {
+      tails_.push_back(from);
+      remaining_.bytes += tail.bytes;
+      remaining_.rows += tail.rows;
+      remaining_.bitmap += tail.bitmap;
+      remaining_.files += tail.files;
+    }
     --pending_;
     // Observed projected bytes and row-group fanout only affect future choices.
     chunks_     = std::max<uint64_t>(1, chunks / accepted + (chunks % accepted != 0));
@@ -128,24 +180,11 @@ class append_progress {
 
  private:
   std::mutex mutex_;
+  workload remaining_;
   std::deque<cursor> tails_;
   size_t next_{}, first_{}, pending_{};
   size_t shortened_{SIZE_MAX};
   uint64_t chunks_{1}, row_groups_{1};
-};
-
-struct workload {
-  uint64_t bytes{}, rows{}, bitmap{};
-  size_t files{};
-  void add(file const& f)
-  {
-    if (uint64_t(f.file_size) > UINT64_MAX - bytes || uint64_t(f.row_count) > UINT64_MAX - rows)
-      throw std::overflow_error("Paimon work overflow");
-    bitmap += (uint64_t(f.row_count) + 7) / 8;
-    bytes += f.file_size;
-    rows += f.row_count;
-    ++files;
-  }
 };
 
 // Equal shares of projected fixed-width rows (including the DV pass),
@@ -157,22 +196,21 @@ inline group_size choose_group(append_split const& split,
                                group_limits limits,
                                group_capacity capacity,
                                read_layout const& layout,
-                               workload total,
                                append_progress& progress)
 {
   bool dv      = split.admission == append_split::eligibility::raw_dv;
   auto columns = split.projection().size();
   auto minimum = next_group(files.first(1), columns, limits, dv);
-  if (!capacity.window || capacity.host_bytes < minimum.host_bytes ||
+  if (!capacity.positions || !capacity.window || capacity.host_bytes < minimum.host_bytes ||
       capacity.device_bytes < minimum.device_bytes)
     return minimum;
-  auto slots = std::max<uint64_t>(1,
-                                  std::min({limits.execution_slots,
-                                            capacity.device_bytes / minimum.device_bytes,
-                                            capacity.host_bytes / minimum.host_bytes}));
-  auto depth = std::min<uint64_t>(capacity.window, limits.preparation_depth);
+  // Single-group headroom caps this prefix only. The ledger separately
+  // accounts for occupied and retiring groups when reporting positions.
+  auto total  = progress.remaining();
+  auto slots  = limits.execution_slots;
+  auto places = slots + std::min<uint64_t>(limits.preparation_depth, UINT64_MAX - slots);
   auto shares =
-    std::min<uint64_t>(total.files, slots + std::min<uint64_t>(depth, UINT64_MAX - slots));
+    std::max<uint64_t>(1, std::min<uint64_t>({total.files, capacity.positions, places}));
   auto share = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
   auto count =
     std::min(files.size(), progress.forecast(limits.workspace_bytes, share(total.files)));

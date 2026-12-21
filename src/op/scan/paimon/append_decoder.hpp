@@ -40,7 +40,7 @@ struct prepared_group final : group_owner, scan_info {
   uint64_t granted_host{}, granted_device{};
   group_capacity available{};
   size_t attempted_files{}, open_sources{}, open_fds{};
-  uint64_t projected_chunks{}, row_groups{}, footer_bytes{};
+  uint64_t projected_chunks{}, row_groups{}, footer_bytes{}, prepare_ns{};
   char const* shrink{"none"};
   std::function<void(std::shared_ptr<void const> const&)> start_group, finish_group;
 #ifdef SIRIUS_PAIMON_MOR

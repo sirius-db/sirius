@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <system_error>
@@ -157,16 +158,13 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   auto const attempted = charge.files;
   auto const dv        = split->admission == append_split::eligibility::raw_dv;
   auto const merge     = split->admission == append_split::eligibility::merge;
-  auto const multi =
-    dv && layout && layout->segment(first_file) != layout->segment(first_file + attempted - 1);
   size_t keep = 0, runs_before = 0, opened = 0, fds = 0;
   uint64_t footers = 0, accepted_chunks = 0;
   char const* shrink = "none";
   for (auto const& f : files.first(charge.files)) {
-    // Roll back the whole tentative descriptor if any of its files fails
-    // the common-schema or projected workspace check.
-    if (!multi || first_file + sources.size() ==
-                    layout->start(layout->segment(first_file + sources.size()))) {
+    // A partial first descriptor can stand alone. Later descriptors
+    // must roll back in full so the packed DV reader sees whole inputs.
+    if (!dv || !layout || layout->can_cut(first_file, first_file + sources.size())) {
       keep            = sources.size();
       runs_before     = domain->file_runs.size();
       accepted_chunks = limits.workspace_bytes - workspace_left;
@@ -180,7 +178,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     if (!src.datasource) throw std::runtime_error("Cannot open Paimon file");
     check_stop(stop);
     ++opened;
-    if (!merge && limits.handle_share) {
+    if (limits.handle_share) {
       // Both local cuFile and uring use uring_reactor::create_io_object:
       // retained buffered descriptor plus a possible direct descriptor.
       auto local = dynamic_cast<cucascade::io::uring::local_io_object const*>(
@@ -518,7 +516,8 @@ static gpu_ingestible::preparation_source make_source(
 #endif
   workload total;
   if (layout) {
-    if (!packed || splits.size() != 1 || layout->ends.empty() ||
+    if (!packed || !hooks.available || !limits.execution_slots || !limits.preparation_depth ||
+        splits.size() != 1 || layout->ends.empty() ||
         layout->ends.back() != splits.front()->files.size() ||
         route == append_split::eligibility::merge)
       throw std::invalid_argument("Invalid Paimon read layout");
@@ -527,45 +526,58 @@ static gpu_ingestible::preparation_source make_source(
       if (end <= previous) throw std::invalid_argument("Invalid Paimon segment");
       previous = end;
     }
-    for (auto const& f : splits.front()->files)
-      total.add(f);
   } else if (packed && (route != append_split::eligibility::independent_append ||
                         planned.size() != splits.size()))
     throw std::invalid_argument("Expected a complete group per Paimon pack");
-  if (hooks.register_bounds) {
-    if (!hooks.window || !hooks.start_group || !hooks.finish_group)
+  // The coordinator window counts retained host grants. Base its target
+  // on balanced host work with a floor for the largest indivisible file.
+  auto target = limits.host_bytes;
+  if (packed && !layout)
+    for (auto const& split : splits)
+      for (auto const& f : split->files)
+        total.add(f, route == append_split::eligibility::raw_dv);
+  if (hooks.register_bounds || layout) {
+    if (hooks.register_bounds && (!hooks.window || !hooks.start_group || !hooks.finish_group))
       throw std::invalid_argument("Missing Paimon startup window");
     uint64_t host = 0, device = 0;
     if (layout) {
       auto const& s = *splits.front();
+      uint64_t sum  = 0;
       for (auto const& f : s.files) {
+        total.add(f, route == append_split::eligibility::raw_dv);
         auto g = next_group(
           {&f, 1}, s.projection().size(), limits, route == append_split::eligibility::raw_dv);
+        sum += std::min(g.host_bytes, UINT64_MAX - sum);
         host   = std::max(host, g.host_bytes);
         device = std::max(device, g.device_bytes);
       }
+      auto places =
+        limits.execution_slots +
+        std::min<uint64_t>(limits.preparation_depth, UINT64_MAX - limits.execution_slots);
+      target = std::clamp(sum / places + (sum % places != 0), host, limits.host_bytes);
     } else
       for (auto const& g : planned) {
         host   = std::max(host, g.host_bytes);
         device = std::max(device, g.device_bytes);
       }
     auto waiting = layout ? limits.host_bytes : host;
-    hooks.register_bounds(host,
-                          device,
-                          waiting > UINT64_MAX / hooks.window ? UINT64_MAX : waiting * hooks.window,
-                          resident);
+    if (hooks.register_bounds)
+      hooks.register_bounds(
+        host,
+        device,
+        waiting > UINT64_MAX / hooks.window ? UINT64_MAX : waiting * hooks.window,
+        resident);
   }
-  auto progress = packed ? std::make_shared<append_progress>() : nullptr;
+  auto progress = packed ? std::make_shared<append_progress>(total) : nullptr;
   gpu_ingestible::preparation_source source;
   source.bind_wakeup = std::move(bind_wakeup);
-  source.coalescer   = make_append_coalescer(limits.host_bytes);
+  source.coalescer   = make_append_coalescer(target);
   source.try_claim   = [splits = std::move(splits),
                       contract,
                       generation,
                       limits,
                       progress,
                       layout,
-                      total,
                       available = std::move(hooks.available),
                       pending   = std::optional<append_progress::cursor>{},
                       start     = std::move(hooks.start_group),
@@ -597,12 +609,8 @@ static gpu_ingestible::preparation_source make_source(
     if (progress) {
       auto files = std::span<file const>{split->files}.subspan(first, pending->end - first);
       if (layout) {
-        snapshot = available
-                     ? available()
-                     : group_capacity{limits.host_bytes,
-                                      limits.grant_limit ? limits.grant_limit : limits.device_bytes,
-                                      1};
-        charge   = choose_group(*split, files, first, limits, snapshot, *layout, total, *progress);
+        snapshot = available();
+        charge   = choose_group(*split, files, first, limits, snapshot, *layout, *progress);
       } else
         charge = next_group(files, split->projection().size(), limits);
     } else
@@ -636,6 +644,7 @@ static gpu_ingestible::preparation_source make_source(
        progress,
        index,
        unit](scan_manager::preparation_stop_token stop) mutable {
+        auto begin       = std::chrono::steady_clock::now();
         auto group       = prepare_reserved(std::move(owner),
                                       first,
                                       contract,
@@ -666,27 +675,32 @@ static gpu_ingestible::preparation_source make_source(
 #else
         (void)keyed;
 #endif
+        group->prepare_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
         group->start_group  = start;
         group->finish_group = finish;
         group->generation   = generation;
         group->unit         = unit;
         if (progress) {
           check_stop(stop);
+          auto tail = workload::of(charge);
+          tail.subtract(workload::of(group->charge));
           group->confirm_pack = [progress,
                                  index,
                                  first,
-                                 end    = first + charge.files,
-                                 width  = group->charge.files,
+                                 end = first + charge.files,
+                                 tail,
                                  chunks = group->projected_chunks,
                                  runs   = group->row_groups] {
-            progress->publish({index, first, end}, width, chunks, runs);
+            progress->publish({index, first, end}, tail, chunks, runs);
           };
         }
         return std::make_unique<scheduled_group>(std::move(group));
       }};
     ++unit;
     if (progress) {
-      progress->claimed(*pending, charge.files);
+      progress->claimed(*pending, workload::of(charge));
       pending.reset();
       return job;
     }

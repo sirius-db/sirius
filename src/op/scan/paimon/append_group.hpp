@@ -74,6 +74,7 @@ struct group_limits {
 struct group_capacity {
   uint64_t host_bytes, device_bytes;
   size_t window;
+  size_t positions{SIZE_MAX};  // Free execution + waiting positions, including this claim.
 };
 
 struct group_size {
@@ -238,7 +239,18 @@ inline group_size next_group(std::span<file const> files,
     metadata += footer;
     g = {g.files + 1, rows, bytes, bytes + bitmap + metadata, total, bitmap, delivery, reduction};
   }
-  if (!g.files && !files.empty()) throw std::length_error("Paimon file exceeds decode budget");
+  if (!g.files && !files.empty()) {
+    if (!merge) {
+      auto const& f = files.front();
+      auto bytes    = uint64_t(f.file_size) + footer_allowance(f, limits);
+      auto mask     = dv ? (uint64_t(f.row_count) + 7) / 8 : 0;
+      if (mask > UINT64_MAX - bytes) throw std::overflow_error("Paimon host grant overflow");
+      if (bytes + mask > limits.host_bytes)
+        throw std::length_error("Paimon file needs " + std::to_string(bytes + mask) +
+                                " host bytes, available " + std::to_string(limits.host_bytes));
+    }
+    throw std::length_error("Paimon file exceeds decode budget");
+  }
   return g;
 }
 

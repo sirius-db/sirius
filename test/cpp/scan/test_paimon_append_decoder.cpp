@@ -10,8 +10,8 @@
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
 #endif
-#include "op/scan/paimon/append_scan.hpp"
 #include "memory/device_transfer.hpp"
+#include "op/scan/paimon/append_scan.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/repository_wiring.hpp"
@@ -269,14 +269,14 @@ TEST_CASE("Paimon append measures decode allocations and enforces the output gra
   f.write(5000);
   f.write(5017);
   rmm::cuda_stream stream;
-  using clock       = std::chrono::steady_clock;
-  auto const start  = clock::now();
-  auto group        = f.open();
-  auto const ready  = clock::now();
-  auto const grant  = group->buffer_limit;
+  using clock           = std::chrono::steady_clock;
+  auto const start      = clock::now();
+  auto group            = f.open();
+  auto const ready      = clock::now();
+  auto const grant      = group->buffer_limit;
   auto const budget     = group->charge.decode_bytes();
   auto const full_grant = group->granted_device;
-  uint64_t chunks   = 0;
+  uint64_t chunks       = 0;
   for (auto const& src : group->sources)
     for (auto const& rg : src.metadata->row_groups)
       for (auto const i : {0, 2})
@@ -315,9 +315,9 @@ TEST_CASE("Paimon append measures decode allocations and enforces the output gra
       ~restore_device() { cudf::set_current_device_resource(std::move(previous)); }
     } restore{cudf::set_current_device_resource(::cuda::mr::device_resource_ref{total})};
     auto const begin = clock::now();
-    auto batch       = decode(std::move(group), stream, ::cuda::mr::device_resource_ref{handed}, {});
-    auto const end   = clock::now();
-    auto const peak  = total.get_bytes_counter().peak;
+    auto batch      = decode(std::move(group), stream, ::cuda::mr::device_resource_ref{handed}, {});
+    auto const end  = clock::now();
+    auto const peak = total.get_bytes_counter().peak;
     auto const supplied = handed.get_bytes_counter().peak;
     std::cout << "paimon_append prepare_ns="
               << std::chrono::duration_cast<std::chrono::nanoseconds>(ready - start).count()
@@ -405,7 +405,7 @@ TEST_CASE("Paimon append rejects mismatched footer evidence and returns its gran
     f.write(2111);
     f.write(2150);
     f.limits.handle_share = 6;
-    f.stop_on      = 2;
+    f.stop_on             = 2;
     REQUIRE_THROWS_AS(f.open(), std::system_error);
     REQUIRE(f.opened == 2);
   }
@@ -470,7 +470,7 @@ TEST_CASE("Paimon append waits for the previous output and reopens after a later
   f.write(5000);
   f.write(2111);
   f.limits.handle_share = 2;
-  auto ctx       = sirius::test::make_test_local_ioctx();
+  auto ctx              = sirius::test::make_test_local_ioctx();
   rmm::cuda_stream stream;
   auto read = [&](size_t first) {
     return decode(f.open(first, ctx), stream, cudf::get_current_device_resource_ref(), {});
@@ -754,7 +754,7 @@ struct scheduled_scan {
       }
       return std::make_shared<grant>(*this);
     };
-    auto bind    = [this](auto w) { wake = std::move(w); };
+    auto bind = [this](auto w) { wake = std::move(w); };
     auto resolve =
       [this, ctx = sirius::test::make_test_local_ioctx(), on_open](std::string_view path) {
         if (before_open) before_open(path);
@@ -946,6 +946,19 @@ TEST_CASE("Paimon adaptive source retries the minimum before waiting and never s
   std::vector<size_t> attempts;
   std::weak_ptr<int> live;
   group_hooks hooks{};
+  hooks.window   = 1;
+  uint64_t floor = 0, sum = 0;
+  for (auto const& file : f.split->files) {
+    auto cost = file.file_size + footer_allowance(file, f.limits);
+    floor     = std::max(floor, cost);
+    sum += cost;
+  }
+  bool registered       = false;
+  hooks.register_bounds = [&](uint64_t h, uint64_t, uint64_t, uint64_t) {
+    REQUIRE(h == floor);
+    registered = true;
+  };
+  hooks.start_group = hooks.finish_group = [](auto const&) {};
   hooks.available = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 1}; };
   auto source     = make_packed_append_source(
     {f.split},
@@ -964,6 +977,8 @@ TEST_CASE("Paimon adaptive source retries the minimum before waiting and never s
     hooks,
     {},
     layout);
+  REQUIRE(registered);
+  REQUIRE(source.coalescer->target_batch_bytes() == (sum + 1) / 2);
   REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
   REQUIRE(attempts.size() == 2);
   REQUIRE(attempts.front() > 8);
@@ -1200,9 +1215,9 @@ TEST_CASE("Paimon append retires a stopped job and late device failure before re
     {
       f.write(279);
       f.limits.handle_share = 2;
-      auto held      = run.runner.make_hold();
-      run.capacity   = 2;
-      run.before_open = [held, second = f.split->files.back().path](std::string_view path) {
+      auto held             = run.runner.make_hold();
+      run.capacity          = 2;
+      run.before_open       = [held, second = f.split->files.back().path](std::string_view path) {
         if (path == second) {
           held->wait(10s);
           throw std::runtime_error("second Paimon footer");
@@ -1469,7 +1484,7 @@ void check_retry(bool launch,
   rmm::cuda_stream stream;
   failing_append_reader reader(split.get(), launch);
   reader.staging = staging;
-  auto pipeline = std::make_shared<pipe::sirius_pipeline>(pipe::pipeline_build_context{nullptr});
+  auto pipeline  = std::make_shared<pipe::sirius_pipeline>(pipe::pipeline_build_context{nullptr});
   pipeline->set_pipeline_id(1);
   pipe::sirius_pipeline_build_state build;
   build.set_pipeline_source(*pipeline, reader);
@@ -1507,7 +1522,7 @@ void check_retry(bool launch,
   auto* original = input.get();
   std::unique_ptr<pipe::gpu_pipeline_task> retry_task;
   {
-    auto local = std::make_unique<pipe::gpu_pipeline_task_local_state>(std::move(input));
+    auto local  = std::make_unique<pipe::gpu_pipeline_task_local_state>(std::move(input));
     auto* prior = local.get();
     pipe::gpu_pipeline_task first(1, {}, std::move(local), global);
     auto cold = first.get_estimated_reservation_size_info(nullptr);
@@ -1620,9 +1635,13 @@ TEST_CASE("Paimon retries only before the scheduled append take",
   bool const launch = mode == fault::launch;
   fixture f;
   f.write(4097);
-  check_retry(launch, f.limits, f.split, {},
-              [&](decoded_group const& result) { check_output(result, *f.split, 0); },
-              mode == fault::staging);
+  check_retry(
+    launch,
+    f.limits,
+    f.split,
+    {},
+    [&](decoded_group const& result) { check_output(result, *f.split, 0); },
+    mode == fault::staging);
 }
 
 #ifdef SIRIUS_PAIMON_MOR
@@ -1809,6 +1828,67 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     append_split::mapping::field_ids,
     2});
 
+  SECTION("a packed DV read can shorten inside its first descriptor and resume the tail")
+  {
+    fixture tmp;
+    auto seed = split->files.front();
+    split->files.resize(1);
+    for (int i = 1; i <= 2; ++i) {
+      auto copy = seed;
+      copy.path = (fs::path(tmp.dir) / std::to_string(i)).string();
+      fs::copy_file(seed.path, copy.path);
+      split->files.push_back(copy);
+    }
+    auto layout     = std::make_shared<read_layout>();
+    layout->ends    = {2, 3};
+    uint64_t chunks = 0;
+    std::vector<size_t> seen;
+    auto build = [&] {
+      return make_packed_append_source(
+        {split},
+        42,
+        17,
+        limits,
+        [](auto const&) { return std::make_shared<int>(1); },
+        [](auto) {},
+        [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+        {.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1}; }},
+        {.read =
+           [&](prepared_group const& g, sm::preparation_stop_token) {
+             REQUIRE(g.charge.files == 1);
+             if (limits.handle_share == 6 && !g.first_file) {
+               REQUIRE(g.attempted_files == 3);
+               REQUIRE(std::string_view{g.shrink} == "workspace");
+             }
+             seen.push_back(g.first_file);
+             chunks = g.projected_chunks;
+             return std::vector<file_deletions>{
+               {g.positions.domain()->files.at(0), no_deletions{}}};
+           }},
+        layout);
+    };
+    auto advance = [](auto& source) {
+      auto claim    = source.try_claim();
+      auto prepared = std::get<sm::preparation_job>(claim).run({});
+      size_t cursor = 0;
+      auto step     = source.coalescer->advance(*prepared, cursor, 1);
+      REQUIRE(step.batch);
+    };
+    limits.handle_share = 2;
+    {
+      auto single = build();
+      advance(single);
+    }
+    REQUIRE(chunks > 0);
+    seen.clear();
+    limits.workspace_bytes = chunks;
+    limits.handle_share    = 6;
+    auto source            = build();
+    for (int i = 0; i < 3; ++i)
+      advance(source);
+    REQUIRE(seen == std::vector<size_t>{0, 1, 2});
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  }
   SECTION("fixed DV files have independent jobs and physical coordinates")
   {
     limits.handle_share = 2;

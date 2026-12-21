@@ -65,6 +65,13 @@ TEST_CASE("Paimon append groups include staging, masks and workspace at exact li
   REQUIRE(g.delivery_bytes == 1024);
   REQUIRE(g.reduction_bytes == 0);
   REQUIRE(g.device_bytes == 2760);
+  SECTION("the singleton host diagnostic includes the DV bitmap")
+  {
+    auto capped       = limits;
+    capped.host_bytes = 124;
+    REQUIRE_THROWS_WITH(next_group(f, 2, capped, true),
+                        "Paimon file needs 125 host bytes, available 124");
+  }
   SECTION("full grant has its own limit")
   {
     auto capped        = limits;
@@ -396,31 +403,35 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
   REQUIRE(admit_chunk(512, remaining, false));
   REQUIRE_FALSE(admit_chunk(1, remaining, true));
   REQUIRE_THROWS_AS(admit_chunk(1, remaining, false), std::length_error);
-  append_progress progress;
+  auto work = [](size_t n) { return workload{90 * n, 17 * n, 0, n}; };
+  append_progress progress(work(9));
   auto a = progress.next(reads).value();
   REQUIRE(progress.next(reads)->first == a.first);
-  progress.claimed(a, 4);
+  progress.claimed(a, work(4));
   auto b = progress.next(reads).value();
   REQUIRE(b.first == 4);
-  progress.claimed(b, 4);
+  progress.claimed(b, work(4));
   auto last = progress.next(reads).value();
   REQUIRE(last.first == 8);
   b.end = 8;
   a.end = 4;
-  progress.publish(b, 4, 512, 4);
-  progress.publish(a, 2, 256, 2);
-  progress.claimed(last, 1);
+  progress.publish(b, work(0), 512, 4);
+  progress.publish(a, work(2), 256, 2);
+  REQUIRE(progress.remaining().files == 3);
+  REQUIRE(progress.remaining().bytes == 270);
+  progress.claimed(last, work(1));
   auto tail = progress.next(reads).value();
   REQUIRE(tail.end == 4);
   REQUIRE(tail.first == 2);
   REQUIRE(reads[tail.index]->files[tail.first].path == "/p/2");
-  progress.claimed(tail, 2);
+  progress.claimed(tail, work(2));
   REQUIRE_FALSE(progress.next(reads));
-  progress.publish(last, 1, 128, 1);
+  progress.publish(last, work(0), 128, 1);
   REQUIRE_FALSE(progress.finished(1));
-  REQUIRE_THROWS_AS(progress.publish(tail, 3, 0, 0), std::logic_error);
-  progress.publish(tail, 2, 256, 2);
+  REQUIRE_THROWS_AS(progress.publish(tail, work(2), 0, 0), std::logic_error);
+  progress.publish(tail, work(0), 256, 2);
   REQUIRE(progress.finished(1));
+  REQUIRE(progress.remaining().rows == 0);
   for (auto route : {append_split::eligibility::merge, append_split::eligibility::raw_dv}) {
     owner->front().admission = route;
     read_layout rejected;
@@ -447,13 +458,16 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
   read_layout layout;
   for (size_t i = 2; i <= 60; i += 2)
     layout.ends.push_back(i);
-  append_progress progress;
+  auto pick = [&](append_progress& progress, size_t first) {
+    return choose_group(
+      split, std::span{split.files}.subspan(first), first, limits, free, layout, progress);
+  };
   auto choose = [&](size_t first = 0) {
     workload total;
-    for (auto const& f : split.files)
-      total.add(f);
-    return choose_group(
-      split, std::span{split.files}.subspan(first), first, limits, free, layout, total, progress);
+    for (auto const& f : std::span{split.files}.subspan(first))
+      total.add(f, split.admission == append_split::eligibility::raw_dv);
+    append_progress progress(total);
+    return pick(progress, first);
   };
   auto before = choose();
   REQUIRE(before.files == 20);
@@ -462,7 +476,7 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
   {
     split.files[0].row_count = 200000;
     REQUIRE(choose().files == 1);
-    REQUIRE(choose(1).files == 20);
+    REQUIRE(choose(1).files == 19);  // 59 files leave 1967 rows per position.
   }
   SECTION("two local descriptors can coexist, an odd spare cannot open another pair")
   {
@@ -487,15 +501,37 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     REQUIRE(choose().files == 10);
     REQUIRE(choose(1).files == 1);
     REQUIRE(choose(2).files == 10);
+    // Roll back a partial second descriptor, but allow the first to
+    // degrade to an isolated range when its own second file won't fit.
+    REQUIRE(layout.can_cut(0, 1));
+    REQUIRE(layout.can_cut(0, 2));
+    REQUIRE_FALSE(layout.can_cut(0, 3));
+    REQUIRE(layout.can_cut(0, 4));
     REQUIRE(layout.prefix(0, 3) == 2);
     REQUIRE(layout.prefix(1, 3) == 1);
     REQUIRE_THROWS_AS(layout.segment(60), std::out_of_range);
   }
+  SECTION("one-group headroom cannot collapse the remaining work into a single group")
+  {
+    free.device_bytes = before.device_bytes;
+    free.positions    = 3;
+    REQUIRE(choose(42).files == 6);
+    free.positions = 2;
+    REQUIRE(choose(42).files == 9);
+    free.positions = 1;
+    REQUIRE(choose(42).files == 18);
+    free.positions = 0;
+    REQUIRE(choose(42).files == 1);
+  }
   SECTION("completion changes only unclaimed widths")
   {
-    progress.claimed({0, 0, 60}, 20);
-    progress.publish({0, 0, 20}, 6, limits.workspace_bytes, 12);
-    REQUIRE(choose(20).files == 5);
+    append_progress progress({60 * 1024, 6000, 0, 60});
+    progress.claimed({0, 0, 60}, workload::of(before));
+    free.positions = 2;
+    REQUIRE(pick(progress, 20).files == 20);
+    progress.publish({0, 0, 20}, {14 * 1024, 1400, 0, 14}, limits.workspace_bytes, 12);
+    REQUIRE(progress.remaining().files == 54);
+    REQUIRE(pick(progress, 20).files == 5);
     REQUIRE(before.files == 20);
   }
 }

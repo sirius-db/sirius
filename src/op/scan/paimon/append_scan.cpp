@@ -71,7 +71,8 @@ void trace_path(std::ostringstream& line, std::string const& path)
 void trace_decode(prepared_group const& g,
                   uint64_t scan_id,
                   read_layout const* layout,
-                  uint64_t handle_share)
+                  uint64_t handle_share,
+                  uint64_t scan_to_join_ns)
 {
   auto path = std::getenv("SIRIUS_PAIMON_TRACE");
   if (!path || !*path) return;
@@ -112,7 +113,9 @@ void trace_decode(prepared_group const& g,
              << R"(,"available_device":)" << g.available.device_bytes << R"(,"open_sources":)"
              << g.open_sources << R"(,"open_fds":)" << g.open_fds << R"(,"handle_share":)"
              << handle_share << R"(,"footer_bytes":)" << g.footer_bytes << R"(,"shrink":")"
-             << g.shrink << '"';
+             << g.shrink << R"(","prepare_ns":)" << g.prepare_ns << R"(,"scan_to_join_ns":)"
+             << scan_to_join_ns << R"(,"projected_chunks":)" << g.projected_chunks
+             << R"(,"group_row_groups":)" << g.row_groups;
       }
     }
     line << R"(,"path":")";
@@ -220,6 +223,7 @@ class append_source final : public gpu_ingestible {
   group_limits limits_;
   uint64_t scan_id_;
   preparation_source source_;
+  size_t target_;
   std::shared_ptr<io::ioctx_resolver> resolver_ = std::make_shared<io::ioctx_resolver>();
 
  public:
@@ -283,7 +287,7 @@ class append_source final : public gpu_ingestible {
       bool bound = true;
       for (size_t i = 0; i < inputs.size(); ++i)
         if (!plan_->descriptor(i)) bound = false;
-      if (bound && (hooks.available || inputs.size() > 1)) {
+      if (bound && hooks.available) {
         auto layout = std::make_shared<read_layout>();
         reads_      = pack_append_reads(inputs, *layout);
         if (!reads_.empty()) layout_ = std::move(layout);
@@ -292,6 +296,7 @@ class append_source final : public gpu_ingestible {
     // Register all bounds before lowering. Only the IO context arrives later,
     // on the query thread before the coordinator can publish the first job.
     source_ = build_source(std::move(reserve), std::move(bind_wakeup), std::move(hooks));
+    target_ = source_.coalescer->target_batch_bytes();
   }
   std::pair<uint64_t, int64_t> identity() const noexcept { return {scan_id_, *plan_->snapshot_id}; }
   ingestible_table_info const& table_info() const noexcept override { return info_; }
@@ -303,7 +308,7 @@ class append_source final : public gpu_ingestible {
   }
   std::unique_ptr<batch_coalescer> create_batch_coalescer() const override
   {
-    return make_append_coalescer(limits_.host_bytes);
+    return make_append_coalescer(target_);
   }
   preparation_source make_preparation_source(io::ioctx_resolver resolve) override
   {
@@ -400,6 +405,7 @@ class append_source final : public gpu_ingestible {
       expected = reads_.front().get();
     }
     running_group running;
+    auto begin  = std::chrono::steady_clock::now();
     auto result = decode_scheduled(input,
                                    info_.contract_id,
                                    scan_id_,
@@ -408,7 +414,13 @@ class append_source final : public gpu_ingestible {
                                    scan_manager::preparation_stop_token{execution.stop},
                                    expected,
                                    &running);
-    trace_decode(result->source(), scan_id_, layout_.get(), limits_.handle_share);
+    trace_decode(
+      result->source(),
+      scan_id_,
+      layout_.get(),
+      limits_.handle_share,
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin)
+        .count());
     filtered_table out;
     out.state = filter_state::ROW_FILTERED_AND_PROJECTED;
 #ifdef SIRIUS_PAIMON_MOR
