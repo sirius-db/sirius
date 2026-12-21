@@ -119,6 +119,8 @@ class streaming_fragment {
   /// Lend an idle connection exclusively from start() through the join in wait() or
   /// destruction. Submission resets the previous query's interrupt state. After acceptance
   /// only Interrupt() may use the connection concurrently. Use the token for earlier stops.
+  /// The host may share the token across executions. Destroying this fragment stops only
+  /// its own execution and leaves the host token unchanged.
   /// Synchronous rejection leaves the phase unchanged and skips on_complete.
   /// Once accepted, the execution owner calls on_complete once after transaction cleanup,
   /// possibly before start() returns. The callback may signal other threads, but must not

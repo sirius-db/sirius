@@ -345,14 +345,17 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
     _context.interrupt_state.exchange(duckdb::ClientInterruptState::NOT_INTERRUPTED);
   try {
     _worker = submit_execution(
-      [this, &runtime, token = std::move(token)](
+      [this, &runtime, host = token.get_token(), local = cancel_token{}](
         std::stop_token stop) mutable -> std::exception_ptr {
-        std::stop_callback cancel(stop, [&token] { token.cancel(); });
+        // Both signals stop this execution. Only the host may cancel its other listeners.
+        auto cancel = [&local]() noexcept { local.cancel(); };
+        std::stop_callback on_host_cancel(host, cancel);
+        std::stop_callback on_drop(stop, cancel);
         // Unlike RunFunctionInTransaction, BeginTransaction preserves pending interrupts.
         auto& transaction = _context.transaction;
         try {
           transaction.BeginTransaction();
-          execute(runtime, token);
+          execute(runtime, local);
           transaction.Commit();
         } catch (...) {
           if (transaction.HasActiveTransaction()) {

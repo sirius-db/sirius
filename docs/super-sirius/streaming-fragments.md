@@ -210,8 +210,11 @@ and fragment phase, with no notification.
 Successful thread creation accepts the execution. Only `Connection::Interrupt()` may use the
 connection concurrently after acceptance. Use the token for cancellation before submission.
 The worker starts its own transaction without resetting interrupts, waits for admission,
-runs the plan and retires the window. Both stop signals work during admission and execution.
-Neither signal proves that retirement has finished.
+runs the plan and retires the window. The host can share a token across fragments on
+separate connections. Cancelling that token stops all listeners. Destroying one fragment
+requests a stop only for its own worker and leaves the host token unchanged. A connection
+interrupt also applies only to the execution on that connection. These signals work during
+admission and execution. Use the join to establish that retirement has finished.
 
 The execution thread invokes the optional callback once after transaction cleanup, with a null
 exception pointer on success or the final exception on failure. It can run before `start()`
