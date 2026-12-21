@@ -1,0 +1,243 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "catch.hpp"
+#include "exchange/fragment_edges.hpp"
+#include "sirius/exception.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace {
+
+using namespace sirius::exchange;
+using Catch::Matchers::ContainsSubstring;
+using sirius::invalid_input_exception;
+using sirius::logical_type;
+using sirius::type_id;
+
+// One recorded Q6 shape, with synthetic logical workers. i1 and i3 shared a process.
+// The translated FP64 column says nothing about the accuracy of the partial SUM.
+constexpr execution_id attempt{0x8123456789abcdefULL, 0xfedcba9876543210ULL};
+constexpr worker_t i1 = 7, i2 = 42, i3 = 13;
+constexpr inbox_key inbox{attempt, 3, i1};
+
+exchange_schema partial_sum() { return {{18, logical_type::make(type_id::DOUBLE), true}}; }
+
+fragment_edges receiver()
+{
+  return {attempt, i1, {{.edge = 3, .schema = partial_sum(), .expected_count = 2}}, final_result{}};
+}
+
+fragment_edges producer(worker_t worker, worker_t slot)
+{
+  return {attempt,
+          worker,
+          {},
+          exchange_output{.edge = 3, .slot = slot, .schema = partial_sum(), .targets = {i1}}};
+}
+
+resolved_members mapping() { return {inbox, {{0, i2}, {1, i3}}}; }
+
+TEST_CASE("Q6 Gather resolves two independent senders to one inbox", "[exchange][fragment_edges]")
+{
+  auto root = receiver();
+  REQUIRE_NOTHROW(validate_fragment_edges(root));
+  auto const first  = producer(i2, 0);
+  auto const second = producer(i3, 1);
+  CHECK_NOTHROW(validate_fragment_edges(first));
+  CHECK_NOTHROW(validate_fragment_edges(second));
+
+  // The receiver's first request only gave a count. Even two plausible arrivals prove nothing.
+  CHECK_FALSE(match_fragment_edge(first, root));
+  CHECK_FALSE(match_fragment_edge(second, root));
+  CHECK_FALSE(match_fragment_edge(producer(0, 0), root));
+  CHECK_FALSE(match_fragment_edge(producer(1, 1), root));
+
+  root.inputs.front().logical_slots = std::vector<worker_t>{0, 1};
+  CHECK_FALSE(match_fragment_edge(first, root));
+  CHECK_FALSE(match_fragment_edge(second, root));
+  CHECK_THROWS_WITH(match_fragment_edge(producer(i3, 2), root), ContainsSubstring("slot 2"));
+
+  auto const members = mapping();
+  auto const b       = match_fragment_edge(second, root, &members);
+  auto const a       = match_fragment_edge(first, root, &members);
+  REQUIRE(a);
+  REQUIRE(b);
+  CHECK(*a == stream_key{attempt, 3, i2, i1});
+  CHECK(*b == stream_key{attempt, 3, i3, i1});
+  CHECK(a->inbox() == inbox);
+  CHECK(b->inbox() == inbox);
+}
+
+TEST_CASE("a fragment can gather multiple inputs and send its output", "[exchange][fragment_edges]")
+{
+  auto middle                         = receiver();
+  middle.inputs.front().logical_slots = std::vector<worker_t>{91, 12};
+  middle.inputs.insert(middle.inputs.begin(),
+                       exchange_input{.edge = 4, .schema = partial_sum(), .expected_count = 1});
+  middle.output = exchange_output{.edge = 5, .slot = 6, .schema = partial_sum(), .targets = {9}};
+  resolved_members const upstream{inbox, {{12, i3}, {91, i2}}};
+  CHECK(match_fragment_edge(producer(i2, 91), middle, &upstream) == stream_key{attempt, 3, i2, i1});
+
+  auto last                          = receiver();
+  last.worker                        = 9;
+  last.inputs.front().edge           = 5;
+  last.inputs.front().expected_count = 1;
+  resolved_members const downstream{{attempt, 5, 9}, {{6, i1}}};
+  CHECK(match_fragment_edge(middle, last, &downstream) == stream_key{attempt, 5, i1, 9});
+
+  middle.inputs.push_back(middle.inputs.back());
+  CHECK_THROWS_WITH(validate_fragment_edges(middle), ContainsSubstring("duplicate input"));
+}
+
+TEST_CASE("sender counts, legal slots and resolved members are distinct",
+          "[exchange][fragment_edges]")
+{
+  auto root         = receiver();
+  auto& input       = root.inputs.front();
+  auto members      = mapping();
+  auto const sender = producer(i2, 0);
+  SECTION("zero senders cannot supply a Gather") { input.expected_count = 0; }
+  SECTION("empty layout is not an unknown layout") { input.logical_slots.emplace(); }
+  SECTION("layout size") { input.logical_slots = std::vector<worker_t>{0}; }
+  SECTION("duplicate slot in the layout") { input.logical_slots = std::vector<worker_t>{0, 0}; }
+  SECTION("incomplete mapping") { members.senders.pop_back(); }
+  SECTION("two members claim slot zero") { members.senders[1].slot = 0; }
+  SECTION("one member fills two slots") { members.senders[1].worker = i2; }
+  SECTION("even an unrelated slot must fit the layout")
+  {
+    input.logical_slots = std::vector<worker_t>{0, 9};
+  }
+  SECTION("a member may not claim another slot")
+  {
+    std::swap(members.senders[0].worker, members.senders[1].worker);
+  }
+  SECTION("unlisted member") { members.senders[0].worker = 99; }
+  CHECK_THROWS_AS(match_fragment_edge(sender, root, &members), invalid_input_exception);
+}
+
+TEST_CASE("a Gather checks both ends and the scope of its mapping", "[exchange][fragment_edges]")
+{
+  auto sender  = producer(i2, 0);
+  auto root    = receiver();
+  auto members = mapping();
+  SECTION("reserved attempt") { sender.execution = root.execution = members.inbox.execution = {}; }
+  SECTION("different high half") { sender.execution.hi ^= 1; }
+  SECTION("different low half") { sender.execution.lo ^= 1; }
+  SECTION("undeclared edge") { root.inputs.front().edge = 4; }
+  SECTION("wrong receiver") { root.worker = 17; }
+  SECTION("mapping from another attempt") { members.inbox.execution.lo ^= 1; }
+  SECTION("mapping from another edge") { members.inbox.edge = 4; }
+  SECTION("mapping for another receiver") { members.inbox.receiver = 17; }
+  CHECK_THROWS_AS(match_fragment_edge(sender, root, &members), invalid_input_exception);
+}
+
+TEST_CASE("schema checks use ordered column identities, exact logical types and nullability",
+          "[exchange][fragment_edges]")
+{
+  auto sender                = producer(i2, 0);
+  auto root                  = receiver();
+  auto& columns              = std::get<exchange_output>(sender.output).schema;
+  columns                    = {{8, logical_type::make_decimal(38, 4), true},
+                                {9, logical_type::make_decimal(38, 4), true}};
+  root.inputs.front().schema = columns;
+  auto const members         = mapping();
+  REQUIRE(match_fragment_edge(sender, root, &members));
+  SECTION("column order with identical types") { std::swap(columns[0], columns[1]); }
+  SECTION("column count") { columns.pop_back(); }
+  SECTION("type") { columns[0].type = logical_type::make(type_id::BIGINT); }
+  SECTION("nullable") { columns[0].nullable = false; }
+  SECTION("precision") { columns[0].type = logical_type::make_decimal(37, 4); }
+  SECTION("scale") { columns[0].type = logical_type::make_decimal(38, 3); }
+  CHECK_THROWS_WITH(match_fragment_edge(sender, root), ContainsSubstring("column"));
+}
+
+TEST_CASE("a nullable FP64 partial sum cannot satisfy DECIMAL(38,4)", "[exchange][fragment_edges]")
+{
+  auto root                               = receiver();
+  root.inputs.front().schema.front().type = logical_type::make_decimal(38, 4);
+  auto const members                      = mapping();
+  CHECK_THROWS_WITH(match_fragment_edge(producer(i2, 0), root, &members),
+                    ContainsSubstring("DECIMAL(38,4)"));
+}
+
+TEST_CASE("invalid or underspecified columns fail at declaration", "[exchange][fragment_edges]")
+{
+  auto root     = receiver();
+  auto& columns = root.inputs.front().schema;
+  SECTION("empty schema") { columns.clear(); }
+  SECTION("duplicate column") { columns.push_back(columns.front()); }
+  SECTION("placeholder") { columns.front().type = {}; }
+  SECTION("nested type") { columns.front().type = logical_type::make(type_id::STRUCT); }
+  SECTION("missing precision") { columns.front().type = logical_type::make_decimal(0, 0); }
+  SECTION("too wide") { columns.front().type = logical_type::make_decimal(39, 0); }
+  SECTION("scale exceeds precision") { columns.front().type = logical_type::make_decimal(4, 5); }
+  CHECK_THROWS_AS(validate_fragment_edges(root), invalid_input_exception);
+}
+
+TEST_CASE("an open input preserves unknown, zero and positive row estimates",
+          "[exchange][fragment_edges]")
+{
+  auto root          = receiver();
+  auto const members = mapping();
+  for (auto rows : std::vector<std::optional<std::uint64_t>>{std::nullopt, 0, 123}) {
+    root.inputs.front().estimated_rows = rows;
+    auto const copy                    = root;
+    CHECK(match_fragment_edge(producer(i2, 0), copy, &members));
+    CHECK(copy.inputs.front().estimated_rows == rows);
+  }
+}
+
+TEST_CASE("only an Exchange output can serve as a producer", "[exchange][fragment_edges]")
+{
+  auto sender = producer(i2, 0);
+  REQUIRE(std::holds_alternative<exchange_output>(sender.output));
+  SECTION("ordinary stream") { sender.output = ordinary_output{}; }
+  SECTION("final result") { sender.output = final_result{}; }
+  CHECK_NOTHROW(validate_fragment_edges(sender));
+  CHECK_THROWS_WITH(match_fragment_edge(sender, receiver()), ContainsSubstring("Exchange output"));
+}
+
+TEST_CASE("unsupported routing, ordering and targets never default to Gather",
+          "[exchange][fragment_edges]")
+{
+  auto sender = producer(i2, 0);
+  auto& out   = std::get<exchange_output>(sender.output);
+  SECTION("empty targets") { out.targets.clear(); }
+  SECTION("repeated target")
+  {
+    out.targets = {9, 4, 9};
+    CHECK_THROWS_WITH(validate_fragment_edges(sender), ContainsSubstring("duplicate target 9"));
+  }
+  SECTION("multiple Gather targets") { out.targets = {9, 4}; }
+  SECTION("broadcast") { out.routing = exchange_routing::broadcast; }
+  SECTION("range") { out.routing = exchange_routing::range; }
+  SECTION("hash") { out.routing = exchange_routing::hash; }
+  SECTION("ordered output") { out.ordered = true; }
+  SECTION("ordered input")
+  {
+    sender.inputs = {{.edge = 1, .schema = partial_sum(), .expected_count = 2, .ordered = true}};
+  }
+  auto const original = out.targets;
+  CHECK_THROWS_AS(validate_fragment_edges(sender), invalid_input_exception);
+  CHECK(out.targets == original);
+}
+
+}  // namespace
