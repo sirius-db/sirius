@@ -113,7 +113,6 @@ It sets aside one allocator block and divides the remaining HOST bytes
 among SDK users, scan inputs (scans plus execution and lookahead slots),
 downstream execution slots and downgrade workers. Each plan gets one SDK
 share. Parallel index reads draw from the same pool after planning.
-An eight-job window can still contain just one large file.
 The pool stays fixed through execution. From the bytes outside the pools, Sirius
 budgets equal shares for live scan positions, downstream pipeline slots and
 downgrade workers. Scan positions include one per scan and the shared
@@ -131,8 +130,8 @@ downgrade worker across both GPU and HOST pools for buffered and direct
 writes. Under pressure it preserves at least one
 spare descriptor and reduces the number of live groups. A local file can
 need both buffered and direct descriptors. When a query includes deletion
-vectors, each live independent group also has room for an index open. Other processes or threads can still
-cause a later open to fail.
+vectors, each live independent group also has room for an index open.
+Other processes or threads can still cause a later open to fail.
 
 Merge-on-read keeps its existing limits of 8 runs and 8 files, 64 MiB
 compressed input, 80 MiB HOST, 1440 MiB device decode budget, 2 MiB per
@@ -141,11 +140,11 @@ reads retain the 2 MiB serialized footer check. The per-file allowance
 is capped by the file's possible footer extent and does not measure parser
 memory.
 
-Independent preparation shares the metadata pool’s NUMA-local CPUs, SQL threads and workers
-among concurrent queries and scans. The configured lookahead, metadata job
-limit, execution slots and file handles also bound the window. A nonempty
-scan can queue at least one job. After planning, the window shrinks to
-the available files. The query enforces `max_inflight_dv_jobs` across
+Independent preparation shares the metadata pool's permitted CPUs, SQL
+threads and workers among concurrent queries and scans. The configured
+lookahead, metadata job limit, execution slots and file handles also bound
+the window. Each nonempty scan has at least one queue position. After
+planning, the window shrinks to the available files. The query enforces `max_inflight_dv_jobs` across
 scans with nonzero DV scratch requests (zero means unlimited). A job
 claims scratch with its HOST and device bytes before reading. On contention
 it waits without a partial grant. Releasing the SDK result returns scratch
@@ -158,14 +157,17 @@ the directory probe in the open count), `fd_reserved`, `fd_query_limit`,
 the HOST allocator snapshot (`host_available`), usable query share
 (`host_share`), logical request (`host_retained`), rounded request
 (`host_requested`) and grant (`host_granted`). The bind event also records
-`configured_scan_cpus`, `scan_cpus` (manager-wide), `sql_threads`, `window_limit`, `sdk_pool_bytes`, the current
-and peak SDK charges after planning, and `dv_capacity_bytes`. The complete
+`configured_scan_cpus`, `scan_cpus` (manager-wide), `sql_threads`,
+`window_limit`, `sdk_pool_bytes`, the current and peak SDK charges after
+planning, and `dv_capacity_bytes`. The complete
 event's `budgets` array joins by `scan_id`. It separates SDK allocations
 (`sdk_current_bytes`, `sdk_peak_bytes`) from logical HOST, device and DV
 reservations. `peak_live` counts held groups. `peak_query_dv_jobs` counts
 concurrent DV reservations across the query. `wake_count` counts requests
-to notify pending work, including cancellation. Notifications may coalesce. `wait_ns` sums elapsed time
-from denied claims to retry or cancellation, including immediate retries.
+to notify pending work, including cancellation. Notifications may coalesce.
+`wait_ns` sums completed intervals from denial to retry or budget
+cancellation, including immediate retries. A pending interval still open
+at early end of input is excluded.
 These counters do not measure overlapping IO. A failed execution without
 a complete event has no final counters.
 
