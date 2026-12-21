@@ -19,7 +19,10 @@
 #include "log/sink.hpp"
 #include "op/scan/generator/generate_function.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
+#include "op/scan/table_scan/scan_contract.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/paimon_resources.hpp"
+#include "scan_manager/preparation_ledger.hpp"
 #include "sirius_context.hpp"
 #include "sirius_extension.hpp"  // IWYU pragma: keep
 #include "sirius_sql_rewrite.hpp"
@@ -55,6 +58,7 @@
 #include <parquet_extension.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -1371,6 +1375,76 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
 }
 #endif
 
+TEST_CASE("Paimon shares effective space limits once and keeps physical group capacity",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace cucascade::memory;
+  gpu_memory_space_config gpu;
+  gpu.memory_capacity            = 12800;
+  gpu.reservation_limit_fraction = 1;
+  gpu.downgrade_trigger_fraction = 0.8;
+  gpu.downgrade_stop_fraction    = 0.6;
+  host_memory_space_config host;
+  host.memory_capacity         = 8192;
+  host.downgrade_stop_fraction = 0.5;
+  std::vector<memory_space_config> spaces{gpu, host};
+  sirius::scan_manager::preparation_config prep;
+  prep.lookahead_batches          = 8;
+  prep.max_inflight_metadata_jobs = 0;
+  auto resolve                    = [&](int q, int workers, int pipeline = 16) {
+    return sirius::planner::resolve_paimon_resources(spaces, q, pipeline, workers, prep, 64);
+  };
+  auto limits = resolve(1, 18);
+  CHECK(limits.window == 8);
+  prep.lookahead_batches = 32;
+  CHECK(resolve(1, 18).window == 8);
+  CHECK(resolve(1, 18, 5).window == 3);
+  CHECK(resolve(1, 18, 1).window == 1);
+  prep.lookahead_batches = 2;
+  CHECK(resolve(1, 18).window == 2);
+  prep.lookahead_batches = 8;
+  CHECK(limits.execution_slots == 16);
+  CHECK(limits.stop == 7680);
+  CHECK(limits.trigger == 10240);
+  sirius::planner::paimon_host_request request;
+  request.add_scan(16, 64);  // Append can also have more than two independent packs.
+  CHECK(request.bytes(limits) == 16 + (8 + 16) * 64);
+  request.add_scan(16, 80);
+  CHECK(request.bytes(limits) == 2 * 16 + 64 + 80 + (7 + 16) * 80);
+
+  gpu.device_id        = 1;
+  gpu.memory_capacity  = 2560;
+  host.numa_id         = 1;
+  host.memory_capacity = 4100;
+  spaces.emplace_back(gpu);
+  spaces.emplace_back(host);
+  prep.max_inflight_metadata_jobs = 1;  // Global dispatcher limit, not a per-source window.
+  limits                          = resolve(2, 3);
+  CHECK(limits.window == 3);
+  CHECK(limits.execution_slots == 32);
+  CHECK(limits.hard == 2560);
+  CHECK(limits.limit_share == 1280);
+  CHECK(limits.stop == 768);
+  CHECK(limits.trigger == 1024);
+  CHECK(limits.host == 1024);
+  CHECK(request.bytes(limits) == 1024);
+  // Both the position count and the byte conversion must saturate.
+  limits.window          = SIZE_MAX;
+  limits.execution_slots = 2;
+  CHECK(request.bytes(limits) == 1024);
+  limits.window          = SIZE_MAX / 16 + 1;
+  limits.execution_slots = 1;
+  CHECK(request.bytes(limits) == 1024);
+  CHECK_THROWS_AS(resolve(1, 3, 0), std::invalid_argument);
+  CHECK_THROWS_AS(resolve(0, 3), std::invalid_argument);
+  CHECK_THROWS_AS(resolve(1, 0), std::invalid_argument);
+  CHECK_THROWS_AS(resolve(64, 3), std::invalid_argument);
+  spaces = {gpu};
+  CHECK_THROWS_AS(resolve(1, 3), std::invalid_argument);
+  spaces = {host};
+  CHECK_THROWS_AS(resolve(1, 3), std::invalid_argument);
+}
+
 TEST_CASE("A Paimon name can only veto acceleration and cannot override sibling policies",
           "[transparent][policy][paimon_sql_policy]")
 {
@@ -1563,6 +1637,32 @@ void check_bound_snapshot(duckdb::Connection& con, std::filesystem::path const& 
   CHECK(expired->RowCount() == 0);
   check(source + filter, {1, 1, 3});
 }
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+struct paimon_envelopes {
+  std::shared_ptr<sirius::op::scan::physical_check_counters> counters;
+  bool tracking, drop_backing = false;
+  size_t calls{};
+  std::vector<uint64_t> requests;
+
+  explicit paimon_envelopes(duckdb::SiriusContext& context) : counters(context.physical_counters())
+  {
+    REQUIRE(counters);
+    REQUIRE_FALSE(counters->preparation_envelope_for_testing);
+    counters->preparation_envelope_for_testing = [this](auto& envelope) {
+      ++calls;
+      requests.insert(requests.end(), envelope.retained.begin(), envelope.retained.end());
+      if (drop_backing) envelope.retained.clear();
+    };
+    tracking = counters->track_units.exchange(true);
+  }
+  ~paimon_envelopes()
+  {
+    counters->preparation_envelope_for_testing = {};
+    counters->track_units                      = tracking;
+  }
+};
+#endif
 }  // namespace
 
 // The integration tag borrows a DB that permits unsigned extensions. Keep this
@@ -1757,12 +1857,30 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   auto const prior = context->get_transparent_execution_stats();
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
   rows(scan(2), {{"1"}, {"1"}, {"3"}});
-  rows(join, expected);
+  {
+    paimon_envelopes probe(*context);
+    rows(join, expected);
+    REQUIRE(probe.calls == 2);
+    REQUIRE(probe.requests.size() == 2);
+    CHECK((probe.requests[0] == 0) != (probe.requests[1] == 0));
+  }
   auto after = context->get_transparent_execution_stats();
   CHECK(after.executions == prior.executions + 2);
   CHECK(after.fallbacks == prior.fallbacks);
   CHECK(after.fallback_replans == prior.fallback_replans);
   CHECK(after.runtime_fallbacks == prior.runtime_fallbacks);
+  {
+    // Remove the actual statement backing. Neither branch may publish a scan.
+    paimon_envelopes probe(*context);
+    probe.drop_backing = true;
+    auto failed        = con.Query(join);
+    REQUIRE(failed);
+    REQUIRE(probe.calls == 2);
+    REQUIRE(failed->HasError());
+    CHECK(failed->GetError().find("undersized Paimon statement reservation") != std::string::npos);
+    CHECK(failed->RowCount() == 0);
+  }
+  rows(join, expected);  // A new attempt must not inherit cancellation.
   fixture.run_ok("SET enable_duckdb_fallback=true");
 #else
   auto denied      = con.Query(join);
@@ -1810,6 +1928,79 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   rows(join, expected);
   CHECK(context->get_transparent_execution_stats().executions == forced.executions);
 }
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+TEST_CASE("Paimon native SQL requires the selected keyed reader before admission",
+          "[.][paimon_signed_capabilities]")
+{
+  auto const* root = std::getenv("SIRIUS_PAIMON_KEYED_DB");
+  REQUIRE(root);
+  REQUIRE(std::filesystem::path(root).is_absolute());
+  sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::test::GpuExecutionFixture fixture;
+  REQUIRE(fixture.db);
+  auto& con = *fixture.con;
+  REQUIRE_FALSE(duckdb::Settings::Get<duckdb::AllowUnsignedExtensionsSetting>(*con.context->db));
+  REQUIRE_FALSE(
+    duckdb::Settings::Get<duckdb::AllowExtensionsMetadataMismatchSetting>(*con.context->db));
+  fixture.run_ok("SET autoinstall_known_extensions=false");
+  fixture.run_ok("SET autoload_known_extensions=false");
+  fixture.run_ok("LOAD paimon");
+  fixture.run_ok("SET gpu_execution=true");
+  fixture.run_ok("SET enable_paimon_gpu=true");
+  auto ctx = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto check = [&](char const* table,
+                   int snapshot,
+                   char const* disabled,
+                   std::vector<std::vector<std::string>> const& expected) {
+    auto path = (std::filesystem::path(root) / table).string();
+    auto sql = "SELECT o_orderkey,o_custkey FROM paimon_scan(" + duckdb::Value(path).ToSQLString() +
+               ",snapshot_from_id=" + std::to_string(snapshot) +
+               ") WHERE o_custkey % 100 = 7 ORDER BY o_orderkey";
+    CAPTURE(sql);
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+    paimon_envelopes probe(*ctx);
+    auto const before = ctx->get_transparent_execution_stats();
+    if (disabled) {
+      auto denied = con.Query(sql);
+      REQUIRE(denied);
+      REQUIRE(denied->HasError());
+      CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+      CHECK(denied->GetError().find(
+              std::string("Paimon scan declined before execution [input 0: ") + disabled + "]") !=
+            std::string::npos);
+      CHECK(denied->RowCount() == 0);
+      CHECK(ctx->get_transparent_execution_stats().executions == before.executions);
+      fixture.run_ok("SET enable_duckdb_fallback=true");
+    }
+    auto result = con.Query(sql);
+    REQUIRE(result);
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->ColumnCount() == 2);
+    for (auto const& type : result->GetTypes())
+      CHECK(type == duckdb::LogicalType::BIGINT);
+    CHECK(fixture.collect_rows(*result, false) == expected);
+    auto const after = ctx->get_transparent_execution_stats();
+    CHECK(probe.calls == (disabled ? 0 : 1));
+    CHECK(after.executions == before.executions + (disabled ? 0 : 1));
+    CHECK(after.fallbacks == before.fallbacks + (disabled ? 1 : 0));
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  };
+  // Independent row oracles dv04_history4_filter and mor02_q15_mor_0_1_filtered.
+  char const* dv  = nullptr;
+  char const* mor = nullptr;
+#ifndef SIRIUS_PAIMON_DV
+  dv = "native DV disabled";
+#endif
+#ifndef SIRIUS_PAIMON_MOR
+  mor = "native MOR disabled";
+#endif
+  check("history", 4, dv, {{"3552389", "93107"}});
+  check("mor", 1, mor, {{"1", "107"}, {"2", "207"}, {"3", "307"}});
+}
+#endif
 
 namespace {
 struct snapshot_probe : duckdb::TableFunctionInfo, duckdb::OptimizerExtensionInfo {

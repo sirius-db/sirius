@@ -15,7 +15,7 @@ connector const* lookup_paimon(duckdb::BoundTableFunction const&,
                                duckdb::ClientContext&);
 duckdb::unique_ptr<duckdb::LogicalOperator> copy_paimon_query(
   duckdb::unique_ptr<duckdb::LogicalOperator>&,
-  paimon_sql_request const&,
+  paimon_sql_request&,
   duckdb::ClientContext&,
   duckdb::Binder&);
 }  // namespace sirius::planner

@@ -12,7 +12,9 @@
 #include "op/scan/paimon/paimon_query_budget.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/paimon_resources.hpp"
 #include "planner/paimon_sql.hpp"
+#include "scan_manager/preparation_ledger.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "transparent/paimon_trace.hpp"
@@ -36,6 +38,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <future>
+#include <stdexcept>
 #include <thread>
 
 namespace sirius::planner {
@@ -53,6 +56,7 @@ struct retained_scan final : duckdb::FunctionData {
   paimon_split_decision route;
   std::vector<int32_t> optimized_ids;
   size_t slot;
+  size_t window{}, pipeline_slots{};
   pq::group_limits group_limits = default_limits;
   std::optional<paimon_query_budget> budget;
   uintptr_t identity;
@@ -134,7 +138,7 @@ struct leaf_guard {
     for (auto& scan : scans)
       if (scan.original) *scan.position = std::move(scan.original);
   }
-  void mask(plan_ptr& node, paimon_sql_request const& request)
+  void mask(plan_ptr& node, paimon_sql_request& request)
   {
     using namespace duckdb;
     if (node->type == LogicalOperatorType::LOGICAL_EXECUTE ||
@@ -174,6 +178,20 @@ struct leaf_guard {
     if (data->route != decision::raw && data->route != decision::raw_dv &&
         data->route != decision::merge)
       throw NotImplementedException("Paimon missing split eligibility");
+    // A keyed plan must never reach the independent Append reader. Decline
+    // before admission so the original whole-plan fallback policy still applies.
+#ifndef SIRIUS_PAIMON_DV
+    if (data->route == decision::raw_dv) {
+      input->refusal = "native DV disabled";
+      throw NotImplementedException(input->refusal);
+    }
+#endif
+#ifndef SIRIUS_PAIMON_MOR
+    if (data->route == decision::merge) {
+      input->refusal = "native MOR disabled";
+      throw NotImplementedException(input->refusal);
+    }
+#endif
     data->request  = *input;
     data->slot     = static_cast<size_t>(input - request.inputs.begin());
     data->identity = reinterpret_cast<uintptr_t>(get.bind_data.get());
@@ -235,7 +253,10 @@ struct leaf_guard {
       fill(root, child, binder);
   }
 };
-void trace_binding(retained_scan const& scan, uint64_t query)
+void trace_binding(retained_scan const& scan,
+                   uint64_t query,
+                   sirius_config const& config,
+                   sm::admission_decision const& admission)
 {
   using namespace duckdb_yyjson;
   auto path        = std::getenv("SIRIUS_PAIMON_TRACE");
@@ -243,13 +264,31 @@ void trace_binding(retained_scan const& scan, uint64_t query)
   if (!path || !*path || !meta.snapshot_id) return;
   std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(yyjson_mut_doc_new(nullptr),
                                                                       yyjson_mut_doc_free);
-  auto* d   = doc.get();
-  auto root = yyjson_mut_obj(d);
+  auto* d             = doc.get();
+  auto root           = yyjson_mut_obj(d);
+  auto const& manager = config.get_scan_manager_config();
+  auto const workers  = manager.thread_pool.num_threads;
+  auto const options  = manager.preparation.resolve(workers);
   yyjson_mut_doc_set_root(d, root);
   if (!yyjson_mut_obj_add_str(d, root, "event", "bind") ||
       !yyjson_mut_obj_add_uint(d, root, "pid", static_cast<uint64_t>(::getpid())) ||
       !yyjson_mut_obj_add_uint(d, root, "query_id", query) ||
       !yyjson_mut_obj_add_uint(d, root, "scan_id", scan.scan_id) ||
+      !yyjson_mut_obj_add_uint(d, root, "host_requested", admission.c_requested) ||
+      !yyjson_mut_obj_add_uint(d, root, "host_granted", admission.c_obtained) ||
+      !yyjson_mut_obj_add_uint(d, root, "device_hard", scan.group_limits.grant_limit) ||
+      !yyjson_mut_obj_add_uint(
+        d, root, "max_concurrent_queries", config.max_concurrent_queries()) ||
+      !yyjson_mut_obj_add_uint(d,
+                               root,
+                               "pipeline_workers_per_gpu",
+                               config.get_gpu_pipeline_executor_config().num_threads) ||
+      !yyjson_mut_obj_add_uint(d, root, "pipeline_slots", scan.pipeline_slots) ||
+      !yyjson_mut_obj_add_uint(d, root, "metadata_workers", workers) ||
+      !yyjson_mut_obj_add_uint(d, root, "lookahead_batches", options.lookahead_batches) ||
+      !yyjson_mut_obj_add_uint(
+        d, root, "max_inflight_metadata_jobs", options.max_inflight_metadata_jobs) ||
+      !yyjson_mut_obj_add_uint(d, root, "window_limit", scan.window) ||
       !yyjson_mut_obj_add_str(d, root, "table", meta.path.c_str()) ||
       !yyjson_mut_obj_add_str(d, root, "branch", meta.branch.c_str()) ||
       !yyjson_mut_obj_add_sint(d, root, "schema_id", meta.schema_id) ||
@@ -328,8 +367,10 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
           (expected->type == kind::decimal15 && actual.type == "DECIMAL(15, 2)")))
       throw duckdb::InvalidInputException("Paimon planned field changed");
   }
-  if (result->admission == decision::empty)
+  if (result->admission == decision::empty) {
+    scan.budget->register_plan(scan.slot, {});
     throw duckdb::NotImplementedException("Paimon empty plan has no RAW scan");
+  }
   if (result->admission != expected_route || result->raw_splits.empty())
     throw duckdb::NotImplementedException("Paimon missing_split_eligibility");
   return result;
@@ -370,14 +411,17 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     {{}, {budget.host_request(data.slot)}, true},
     [&data](sm::preparation_ledger& ledger) { data.budget->prepare(ledger); },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
-      std::shared_ptr<sm::preparation_admission>) {
+      std::shared_ptr<sm::preparation_admission> admission) {
       if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
         if (!views->paimon_events) {
           static std::atomic<uint64_t> sequence{1};
           views->paimon_events        = std::make_shared<transparent::paimon_trace>();
           views->paimon_events->query = sequence.fetch_add(1);
         }
-        trace_binding(data, views->paimon_events->query);
+        auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+        if (!runtime || !admission) throw duckdb::InvalidInputException("Missing Paimon admission");
+        trace_binding(
+          data, views->paimon_events->query, runtime->get_config(), admission->decision);
       }
       auto plan = plan_bound(data, context);
       // Exact DuckDB output types are in physical projection order, including filter-only fields.
@@ -390,7 +434,11 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
               (type == "DECIMAL(15, 2)" && types[i] == duckdb::LogicalType::DECIMAL(15, 2))))
           throw duckdb::InvalidInputException("Paimon physical type changed");
       }
-      data.prepared = pq::make_append_scan(
+      // The source checks remaining work before claiming. Keep its byte
+      // estimate and the budget's unstarted count on the same window.
+      auto const window = data.window;
+      auto const merge  = data.route == paimon_split_decision::merge;
+      data.prepared     = pq::make_append_scan(
         std::move(plan),
         contract,
         data.group_limits,
@@ -400,10 +448,26 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         data.scan_id,
         [budget = *data.budget](sm::preparation_wakeup wake) {
           budget.bind_wakeup(std::move(wake));
+        },
+        window,
+        [budget = *data.budget, slot = data.slot, window, merge](
+          uint64_t host, uint64_t device, uint64_t waiting, uint64_t resident) {
+          if (merge != (resident != 0))
+            throw std::logic_error("Paimon resident layout charge does not match scan route");
+          budget.register_plan(slot, {host, device, waiting, window, resident});
+        },
+        paimon_query_budget::notify_started,
+        paimon_query_budget::notify_finished,
+        // The layout owner retains this backing. Group leases cover only transient work.
+        [budget = *data.budget, slot = data.slot](uint64_t peak) {
+          return budget.reserve_resident(slot, peak);
         });
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
     },
-    [&data]() noexcept { data.prepared.reset(); }};
+    [&data]() noexcept {
+      data.budget->cancel();
+      data.prepared.reset();
+    }};
 }
 duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table_scan& scan,
                                                        operator_params const& params,
@@ -411,6 +475,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table
                                                        dynamic_filter_apply_mode mode)
 {
   auto& data = dynamic_cast<retained_scan&>(*scan.bind_data);
+  // All preparation_request::bind callbacks must have registered their plans.
+  data.budget->require_ready();
   return lower_prepared_scan(std::move(data.prepared), scan, params, context, mode);
 }
 }  // namespace
@@ -442,18 +508,35 @@ connector const* lookup_paimon(duckdb::BoundTableFunction const& function,
   return &entry;
 }
 plan_ptr copy_paimon_query(plan_ptr& root,
-                           paimon_sql_request const& request,
+                           paimon_sql_request& request,
                            duckdb::ClientContext& context,
                            duckdb::Binder& binder)
 {
   leaf_guard guard;
   guard.mask(root, request);
   auto n = guard.scans.size();
-  if (!n || n != request.inputs.size() || n > UINT64_MAX / (2048 * mib))
+  if (!n || n != request.inputs.size())
     throw duckdb::NotImplementedException("Paimon requires all original scans");
   std::vector<paimon_query_budget::scan_limit> slots(n);
   std::vector<retained_scan*> scans(n);
-  uint64_t host = 0, device = 0;
+  auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  if (!runtime) throw duckdb::InvalidInputException("Missing Paimon runtime");
+  auto const& config   = runtime->get_config();
+  auto const& manager  = config.get_scan_manager_config();
+  auto& memory_manager = runtime->get_memory_manager();
+  auto hosts           = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  if (hosts.empty()) throw duckdb::InvalidInputException("Missing Paimon HOST space");
+  // Match prepare_statement_resources' provider and target, without reserving twice.
+  auto block =
+    sm::host_reservation_provider(memory_manager).allocation_granularity(hosts.front()->get_id());
+  auto const resources =
+    resolve_paimon_resources(config.get_memory_space_configs(),
+                             config.max_concurrent_queries(),
+                             config.get_gpu_pipeline_executor_config().num_threads,
+                             manager.thread_pool.num_threads,
+                             manager.preparation,
+                             block);
+  paimon_host_request host;
   for (auto& item : guard.scans) {
     auto& get  = item.candidate->Cast<duckdb::LogicalGet>();
     auto& scan = dynamic_cast<retained_scan&>(*get.bind_data);
@@ -468,13 +551,17 @@ plan_ptr copy_paimon_query(plan_ptr& root,
       limits.device_bytes =
         (merge ? 1280 : 640) * mib + (limits.workspace_bytes - default_limits.workspace_bytes);
     }
-    // Only a sole append scan may retain two concurrent groups.
-    bool concurrent = n == 1 && scan.route == paimon_split_decision::raw;
-    host += pool_bytes + limits.host_bytes * (concurrent ? 2 : 1);
-    device += limits.device_bytes * (concurrent ? 2 : 1);
-    slots[scan.slot] = {pool_bytes, limits.host_bytes, limits.device_bytes};
+    // Keep the decoder's grouping limits separate from the full execution grant.
+    limits.grant_limit  = resources.hard;
+    scan.window         = resources.window;
+    scan.pipeline_slots = resources.execution_slots;
+    host.add_scan(pool_bytes, limits.host_bytes);
+    slots[scan.slot] = {pool_bytes, limits.host_bytes, resources.hard};
   }
-  paimon_query_budget budget(host, device, slots);
+  paimon_query_budget budget(
+    host.bytes(resources),
+    {resources.hard, resources.stop, resources.trigger, UINT64_MAX, resources.limit_share},
+    slots);
   for (auto* scan : scans)
     scan->budget = budget;
   auto copy = root->Copy(context);
