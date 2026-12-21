@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
 #include <set>
 
 namespace sirius::exchange {
@@ -83,7 +84,8 @@ void check_edge_contract(exchange_input const& input, exchange_output const& out
 void check_members(exchange_input const& input,
                    resolved_members const& members,
                    stream_key key,
-                   worker_t slot)
+                   worker_t slot,
+                   std::optional<worker_t> self_slot)
 {
   if (members.inbox != key.inbox()) {
     throw invalid_input_exception(
@@ -95,31 +97,34 @@ void check_members(exchange_input const& input,
                                   input.expected_count,
                                   members.senders.size());
   }
-  std::set<worker_t> slots;
+  std::map<worker_t, worker_t> worker_by_slot;
   std::set<worker_t> workers;
-  bool matched = false;
   for (auto const& member : members.senders) {
-    if (!slots.insert(member.slot).second) {
+    if (!worker_by_slot.emplace(member.slot, member.worker).second) {
       throw invalid_input_exception("edge {} has duplicate sender slot {}", key.edge, member.slot);
     }
     if (!workers.insert(member.worker).second) {
       throw invalid_input_exception(
         "edge {} has duplicate sender worker {}", key.edge, member.worker);
     }
-    if (member.worker == key.sender && member.slot == slot) { matched = true; }
   }
   // Both lists have exactly expected_count distinct positions.
   if (input.logical_slots) {
     for (auto expected : *input.logical_slots) {
-      if (!slots.contains(expected)) {
+      if (!worker_by_slot.contains(expected)) {
         throw invalid_input_exception("edge {} has no member for slot {}", key.edge, expected);
       }
     }
   }
-  if (!matched) {
-    throw invalid_input_exception(
-      "edge {} sender {} is not assigned to slot {}", key.edge, key.sender, slot);
-  }
+  auto check_assignment = [&](worker_t worker, worker_t position) {
+    auto const it = worker_by_slot.find(position);
+    if (it == worker_by_slot.end() || it->second != worker) {
+      throw invalid_input_exception(
+        "edge {} sender {} is not assigned to slot {}", key.edge, worker, position);
+    }
+  };
+  check_assignment(key.sender, slot);
+  if (self_slot) { check_assignment(key.receiver, *self_slot); }
 }
 
 }  // namespace
@@ -198,9 +203,31 @@ std::optional<stream_key> match_fragment_edge(fragment_edges const& producer,
     throw invalid_input_exception("worker {} has no input for edge {}", consumer.worker, out->edge);
   }
   check_edge_contract(*input, *out);
+  std::optional<worker_t> self_slot;
+  auto const* self = std::get_if<exchange_output>(&consumer.output);
+  if (self && self->edge == out->edge && self->targets.front() == consumer.worker) {
+    // Two claims for this inbox must agree on both worker and slot or on neither.
+    bool const same_worker = producer.worker == consumer.worker;
+    bool const same_slot   = out->slot == self->slot;
+    if (same_worker != same_slot) {
+      throw invalid_input_exception(
+        "edge {} sender {} at slot {} conflicts with sender {} at slot {}",
+        out->edge,
+        producer.worker,
+        out->slot,
+        consumer.worker,
+        self->slot);
+    }
+    if (!same_worker) {
+      if (input->expected_count < 2) {
+        throw invalid_input_exception("edge {} expects one sender but has two", out->edge);
+      }
+      self_slot = self->slot;
+    }
+  }
   if (!members) { return std::nullopt; }
   stream_key const key{producer.execution, out->edge, producer.worker, consumer.worker};
-  check_members(*input, *members, key, out->slot);
+  check_members(*input, *members, key, out->slot, self_slot);
   return key;
 }
 

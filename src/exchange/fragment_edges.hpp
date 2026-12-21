@@ -93,9 +93,10 @@ struct resolved_members {
 /// @throws invalid_input_exception for malformed or unsupported declarations.
 void validate_fragment_edges(fragment_edges const& fragment);
 
-/// Check both declarations and the output against the corresponding input. Without a trusted
-/// mapping, return nullopt after checking all known facts. A key confirms logical compatibility
-/// for this pair only. No endpoint is bound and no data is admitted here.
+/// Check the producer and any sender the consumer declares for this same inbox. The mapping
+/// must agree with both claims. Without one, return nullopt after checking all known facts.
+/// A key confirms logical compatibility for this pair only. No endpoint is bound and no data
+/// is admitted here.
 /// @throws invalid_input_exception for any known conflict, including an incomplete mapping.
 [[nodiscard]] std::optional<stream_key> match_fragment_edge(
   fragment_edges const& producer,
