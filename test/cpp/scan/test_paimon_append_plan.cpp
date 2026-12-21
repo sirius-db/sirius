@@ -1443,11 +1443,12 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     REQUIRE(other);
     budget::notify_started(first);
     budget::notify_started(other);
-    CHECK(&probe->dv_mutex() != &build->dv_mutex());
-    {
-      auto copy = *probe;
-      CHECK(&copy.dv_mutex() == &probe->dv_mutex());
-    }
+    auto used = probe->pool_usage();
+    CHECK(used.peak_bytes >= used.current_bytes);
+    CHECK(used.peak_bytes <= pool);
+    CHECK(probe->dv_capacity_bytes() + used.current_bytes == pool);
+    auto observe = probe->pool_observer();
+    CHECK(observe().current_bytes == used.current_bytes);
     // Failure on either axis must not debit the other one.
     REQUIRE_FALSE(query.reserve_group(0, 5, 4));
     REQUIRE_FALSE(query.reserve_group(0, 4, 5));

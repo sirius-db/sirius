@@ -5,6 +5,7 @@
 #include "scan_manager/preparation_ledger.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -34,6 +35,11 @@ class paimon_query_budget {
     // Sizing estimate across execution and preparation, including this group.
     // Zero still requires a minimum claim to register a waiter.
     size_t positions;
+    uint64_t dv_bytes{};
+  };
+  struct scan_statistics {
+    uint64_t pending_count{}, retry_count{}, wait_ns{};
+    uint64_t peak_live{}, peak_host_bytes{}, peak_device_bytes{}, peak_dv_bytes{};
   };
   struct plan_limit {
     // Protect one largest indivisible unit per scan, not one maximum packed
@@ -42,6 +48,10 @@ class paimon_query_budget {
     size_t window{};
     // Immutable layouts for the entire scan, excluded from h and the window.
     uint64_t resident_bytes{};
+    // Already paid for inside the scan pool. Independent preparation can
+    // use the window before the first GPU task starts.
+    uint64_t dv_capacity_bytes{};
+    bool parallel_preparation{}, trace{};
   };
 
   paimon_query_budget(uint64_t host, device_limits device, std::vector<scan_limit> const& scans)
@@ -141,6 +151,8 @@ class paimon_query_budget {
     // Construction temporaries are gone. Only this scan's unneeded peak
     // allowance returns to the shared balance. No physical grant is released.
     state_->free_host += scan.layout_peak - bounds.resident_bytes;
+    if (bounds.dv_capacity_bytes > scan.limit.pool_bytes)
+      throw paimon_planning_error(paimon_refusal::limit, "DV capacity exceeds Paimon pool");
     if (bounds.max_h || bounds.max_g || bounds.window_host_bytes || bounds.window ||
         bounds.resident_bytes) {
       if (!bounds.max_h || !bounds.max_g || !bounds.window ||
@@ -199,7 +211,9 @@ class paimon_query_budget {
     {
       std::lock_guard lock(state_->mutex);
       state_->cancelled = true;
-      wake              = state_->take_wake();
+      for (auto& scan : state_->slots)
+        scan.end_wait(false);
+      wake = state_->take_wake();
     }
     wake();
   }
@@ -215,11 +229,20 @@ class paimon_query_budget {
     return state_->capacity(scan);
   }
 
+  // Count from a refused claim until the next attempt (including immediate
+  // shrink retries) or cancellation. This is elapsed time per source.
+  scan_statistics statistics(size_t index) const
+  {
+    std::lock_guard lock(state_->mutex);
+    return state_->slots.at(index).stats;
+  }
+
   // A pending claim leaves both balances and the caller's cursor untouched.
   std::shared_ptr<void const> reserve_group(size_t index,
                                             uint64_t host,
                                             uint64_t device,
-                                            scan_manager::preparation_stop_token stop = {}) const
+                                            scan_manager::preparation_stop_token stop = {},
+                                            uint64_t dv_bytes                         = 0) const
   {
     std::shared_ptr<pool_claim> pool;
     std::lock_guard lock(state_->mutex);
@@ -227,12 +250,18 @@ class paimon_query_budget {
     state_->check_ready();
     auto& scan    = state_->slots.at(index);
     auto const& b = scan.bounds;
-    if (!host || !device || host > scan.limit.host_bytes || device > scan.limit.device_bytes)
+    scan.end_wait(true);
+    if (!host || !device || host > scan.limit.host_bytes || device > scan.limit.device_bytes ||
+        dv_bytes > b.dv_capacity_bytes)
       throw paimon_planning_error(paimon_refusal::limit, "Paimon group exceeds plan bounds");
     pool = scan.pool.lock();
     if (!pool || !state_->wake) throw std::logic_error("Inactive Paimon scan");
     auto room = state_->capacity(scan);
-    if (host > room.host_bytes || device > room.device_bytes) {
+    if (host > room.host_bytes || device > room.device_bytes || dv_bytes > room.dv_bytes) {
+      if (b.trace) {
+        ++scan.stats.pending_count;
+        scan.wait_start = std::chrono::steady_clock::now();
+      }
       scan.pending = true;
       return {};
     }
@@ -240,7 +269,7 @@ class paimon_query_budget {
     auto g = shared_bytes(scan.device, device, b.max_g);
     // The private deleter identifies the original erased lease. If control
     // block allocation fails it deletes an uncharged claim without relocking.
-    auto* claim = new group_claim{state_, pool, index, host, device};
+    auto* claim = new group_claim{state_, pool, index, host, device, dv_bytes};
     std::shared_ptr<void const> result(claim, release_group{claim});
     state_->free_host -= h;
     state_->free_device -= g;
@@ -249,8 +278,33 @@ class paimon_query_budget {
     ++scan.live;
     ++scan.queued;
     scan.queued_host += host;
+    scan.dv += dv_bytes;
+    if (b.trace) {
+      auto& stats             = scan.stats;
+      stats.peak_live         = std::max<uint64_t>(stats.peak_live, scan.live);
+      stats.peak_host_bytes   = std::max(stats.peak_host_bytes, scan.host);
+      stats.peak_device_bytes = std::max(stats.peak_device_bytes, scan.device);
+      stats.peak_dv_bytes     = std::max(stats.peak_dv_bytes, scan.dv);
+    }
     claim->charged = true;
     return result;
+  }
+
+  // After the last SDK mask has been destroyed. This does not retire the
+  // host bitmap, GPU bytes, or preparation slot. Duplicate calls are harmless.
+  static void notify_prepared(std::shared_ptr<void const> const& lease)
+  {
+    auto* claim = get_claim(lease);
+    if (!claim) throw std::logic_error("Invalid Paimon group lease");
+    scan_manager::preparation_wakeup wake;
+    {
+      std::lock_guard lock(claim->owner->mutex);
+      if (!claim->dv) return;
+      auto& scan = claim->owner->slots[claim->index];
+      scan.dv -= std::exchange(claim->dv, 0);
+      wake = claim->owner->take_wake(scan);
+    }
+    wake();
   }
 
   // Only the first full execution grant frees a preparation slot. The bytes
@@ -266,6 +320,7 @@ class paimon_query_budget {
       if (claim.owner->cancelled || claim.stage != execution::queued) return;
       claim.stage = execution::running;
       auto& scan  = claim.owner->slots[claim.index];
+      scan.dv -= std::exchange(claim.dv, 0);
       --scan.queued;
       scan.queued_host -= claim.host;
       ++scan.running;
@@ -297,7 +352,17 @@ class paimon_query_budget {
     bool planned = false, registered = false, pending = false;
     plan_limit bounds{};
     size_t queued{}, running{}, live{};
-    uint64_t layout_peak{}, queued_host{}, host{}, device{};
+    uint64_t layout_peak{}, queued_host{}, host{}, device{}, dv{};
+    scan_statistics stats{};
+    std::optional<std::chrono::steady_clock::time_point> wait_start{};
+    void end_wait(bool retry)
+    {
+      if (!wait_start) return;
+      using namespace std::chrono;
+      stats.wait_ns += duration_cast<nanoseconds>(steady_clock::now() - *wait_start).count();
+      if (retry) ++stats.retry_count;
+      wait_start.reset();
+    }
   };
   struct state {
     std::mutex mutex;
@@ -315,10 +380,12 @@ class paimon_query_budget {
       auto slots_left = scan.limit.max_live_groups - scan.live;
       auto window     = std::min(b.window - scan.queued, slots_left);
       if (!window) return {};
-      // A queued or retiring group alone cannot authorize borrowing.
-      if (!scan.running) {
+      // Protect an idle scan's first unit. A retiring group alone does
+      // not authorize borrowing. A parallel source can fill its queue.
+      auto dv = b.dv_capacity_bytes - scan.dv;
+      if (!scan.running && !(b.parallel_preparation && scan.queued)) {
         if (scan.host) return {};
-        return {b.max_h, b.max_g, 1, 1};
+        return {b.max_h, b.max_g, 1, 1, dv};
       }
       auto host = remaining(b.max_h, scan.host) + free_host;
       auto gpu  = remaining(b.max_g, scan.device) + free_device;
@@ -331,7 +398,7 @@ class paimon_query_budget {
         auto units = std::min(host / b.max_h, gpu / b.max_g);
         positions  = std::min<uint64_t>(slots_left, std::max<uint64_t>(1, units));
       }
-      return {h, g, window, positions};
+      return {h, g, window, positions, dv};
     }
     void check_live() const
     {
@@ -369,7 +436,7 @@ class paimon_query_budget {
     std::shared_ptr<state> owner;
     std::shared_ptr<pool_claim> pool;
     size_t index;
-    uint64_t host, device;
+    uint64_t host, device, dv;
     bool charged    = false;
     execution stage = execution::queued;
 
@@ -385,6 +452,7 @@ class paimon_query_budget {
           --scan.queued;
           scan.queued_host -= host;
         }
+        scan.dv -= dv;
         --scan.live;
         scan.host -= host;
         scan.device -= device;

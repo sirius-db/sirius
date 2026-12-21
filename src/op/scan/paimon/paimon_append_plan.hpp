@@ -8,7 +8,6 @@
 
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -88,8 +87,14 @@ struct paimon_append_plan {
   decision admission;
   // Only a successfully planned, bound snapshot can prove an empty filter result.
   bool partition_pruned_empty{};
-  // Shared by all descriptors using this plan's SDK pool.
-  std::mutex& dv_mutex() const;
+  struct pool_reading {
+    uint64_t current_bytes{}, peak_bytes{};
+  };
+  // Only SDK pool requests. The observer retains no reservation or plan.
+  pool_reading pool_usage() const;
+  std::function<pool_reading()> pool_observer() const;
+  // Fixed at publication, before any concurrent deletion-vector reads.
+  uint64_t dv_capacity_bytes() const;
   // Borrowed for the lifetime of this plan. Missing or out of range returns null.
   paimon::SplitReadDescriptor const* descriptor(std::size_t split_index) const;
 };

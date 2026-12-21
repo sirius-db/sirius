@@ -328,12 +328,12 @@ class planning_pool final : public paimon::MemoryPool {
   }
   void* Malloc(uint64_t bytes, uint64_t alignment) override
   {
-    std::lock_guard lock(mutex_);
-    if (bytes > limit_ - inner_->CurrentUsage()) {
+    std::lock_guard lock(counters_->mutex);
+    if (bytes > limit_ - counters_->inner->CurrentUsage()) {
       refused = true;
       throw paimon_pool_exhausted{};
     }
-    return inner_->Malloc(bytes, alignment);
+    return counters_->inner->Malloc(bytes, alignment);
   }
   void* Realloc(void* p, size_t old, size_t size, uint64_t alignment) override
   {
@@ -346,17 +346,34 @@ class planning_pool final : public paimon::MemoryPool {
   }
   void Free(void* p, uint64_t size) override
   {
-    if (p) inner_->Free(p, size);
+    if (!p) return;
+    std::lock_guard lock(counters_->mutex);
+    counters_->inner->Free(p, size);
   }
-  uint64_t CurrentUsage() const override { return inner_->CurrentUsage(); }
-  uint64_t MaxMemoryUsage() const override { return inner_->MaxMemoryUsage(); }
+  // SDK08 updates its peak with a load followed by a store. Serialize
+  // accounting, never the stream, decode or bitmap iteration.
+  struct counters {
+    std::mutex mutex;
+    std::unique_ptr<paimon::MemoryPool> inner = paimon::GetMemoryPool();
+    paimon_append_plan::pool_reading usage()
+    {
+      std::lock_guard lock(mutex);
+      return {inner->CurrentUsage(), inner->MaxMemoryUsage()};
+    }
+  };
+  uint64_t CurrentUsage() const override { return counters_->usage().current_bytes; }
+  uint64_t MaxMemoryUsage() const override { return counters_->usage().peak_bytes; }
+  auto usage() const { return counters_->usage(); }
+  auto observer() const
+  {
+    return [c = counters_] { return c->usage(); };
+  }
   std::atomic<bool> refused{false};
 
  private:
   uint64_t limit_;
   std::shared_ptr<void> claim_;
-  std::unique_ptr<paimon::MemoryPool> inner_ = paimon::GetMemoryPool();
-  std::mutex mutex_;
+  std::shared_ptr<counters> counters_ = std::make_shared<counters>();
 };
 class inline_executor final : public paimon::Executor {
  public:
@@ -694,9 +711,9 @@ T checked(paimon::Result<T> result, planning_filesystem const& fs)
 }  // namespace
 
 struct paimon_plan_owner {
-  mutable std::mutex dv_mutex;
+  uint64_t dv_capacity{};
   std::shared_ptr<void> modules;
-  std::shared_ptr<paimon::MemoryPool> pool;
+  std::shared_ptr<planning_pool> pool;
   std::unique_ptr<paimon::TableScan> scan;
   std::shared_ptr<paimon::Plan> plan;
 #ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
@@ -705,11 +722,18 @@ struct paimon_plan_owner {
 #endif
 };
 
-std::mutex& paimon_append_plan::dv_mutex() const
+paimon_append_plan::pool_reading paimon_append_plan::pool_usage() const
 {
-  if (!owner) throw std::logic_error("Missing Paimon plan owner");
-  return owner->dv_mutex;
+  return owner ? owner->pool->usage() : pool_reading{};
 }
+
+std::function<paimon_append_plan::pool_reading()> paimon_append_plan::pool_observer() const
+{
+  if (!owner) return [] { return pool_reading{}; };
+  return owner->pool->observer();
+}
+
+uint64_t paimon_append_plan::dv_capacity_bytes() const { return owner ? owner->dv_capacity : 0; }
 
 paimon::SplitReadDescriptor const* paimon_append_plan::descriptor(std::size_t i) const
 {
@@ -1108,6 +1132,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
 #endif
   }
   out->partition_pruned_empty = !m.partition_equals.empty() && out->splits.empty();
+  owner->dv_capacity          = env.limits.max_pool_bytes - pool->CurrentUsage();
   out->owner                  = std::move(owner);
   check_paimon_stop(stop);
   return out;
