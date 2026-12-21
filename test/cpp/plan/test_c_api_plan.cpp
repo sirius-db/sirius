@@ -258,6 +258,7 @@ std::string type_text(sirius_data_type type)
     case SIRIUS_TYPE_BOOLEAN: return "Boolean";
     case SIRIUS_TYPE_INT32: return "Int32";
     case SIRIUS_TYPE_INT64: return "Int64";
+    case SIRIUS_TYPE_FLOAT32: return "Float32";
     case SIRIUS_TYPE_FLOAT64: return "Float64";
     case SIRIUS_TYPE_STRING: return "String";
     case SIRIUS_TYPE_DATE32: return "Date32";
@@ -1783,9 +1784,10 @@ TEST_CASE("C measures state their type over every input type and refuse an undef
                                  {"l", 1, SIRIUS_TYPE_INT64, 0},
                                  {"d", 1, SIRIUS_TYPE_FLOAT64, 0},
                                  {"s", 1, SIRIUS_TYPE_STRING, 0},
-                                 {"t", 1, SIRIUS_TYPE_DATE32, 0}};
+                                 {"t", 1, SIRIUS_TYPE_DATE32, 0},
+                                 {"f", 1, SIRIUS_TYPE_FLOAT32, 0}};
   sirius_schema* raw_schema   = nullptr;
-  REQUIRE(sirius_schema_create(fields, 6, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_schema_create(fields, 7, &raw_schema, nullptr) == SIRIUS_SUCCESS);
   schema_handle columns(raw_schema, sirius_schema_release);
   auto leaf = scan(columns.get());
   // The type of a measure over the input column, a `?` after a nullable one, or why the
@@ -1804,29 +1806,33 @@ TEST_CASE("C measures state their type over every input type and refuse an undef
     sirius_error_destroy(error);
     return message;
   };
-  // Over a Boolean, an Int32, an Int64, a Float64, a String and a Date32, in that order.
+  // Over a Boolean, an Int32, an Int64, a Float64, a String, a Date32 and a Float32, in that
+  // order.
   auto over_each_type = [&](sirius_aggregate_function function) {
     std::string text;
-    for (size_t column = 0; column < 6; ++column) {
+    for (size_t column = 0; column < 7; ++column) {
       text += (column ? ", " : "") + measured(function, column);
     }
     return text;
   };
-  CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT) == "Int64, Int64, Int64, Int64, Int64, Int64");
+  CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT) ==
+        "Int64, Int64, Int64, Int64, Int64, Int64, Int64");
   CHECK(over_each_type(SIRIUS_AGGREGATE_MIN) ==
-        "Boolean?, Int32?, Int64?, Float64?, String?, Date32?");
+        "Boolean?, Int32?, Int64?, Float64?, String?, Date32?, Float32?");
   CHECK(over_each_type(SIRIUS_AGGREGATE_MAX) ==
-        "Boolean?, Int32?, Int64?, Float64?, String?, Date32?");
+        "Boolean?, Int32?, Int64?, Float64?, String?, Date32?, Float32?");
   CHECK(over_each_type(SIRIUS_AGGREGATE_SUM) ==
         "Sum column is not a number, Int64?, Int64?, Float64?, Sum column is not a number, "
-        "Sum column is not a number");
+        "Sum column is not a number, Sum column is not a number");
   CHECK(over_each_type(SIRIUS_AGGREGATE_AVG) ==
         "Average column is not a number, Float64?, Float64?, Float64?, "
-        "Average column is not a number, Average column is not a number");
+        "Average column is not a number, Average column is not a number, Average column is not a "
+        "number");
   // A count of rows reads no column, so its column is not checked.
-  CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT_STAR) == "Int64, Int64, Int64, Int64, Int64, Int64");
-  CHECK(measured(SIRIUS_AGGREGATE_COUNT_STAR, 6) == "Int64");
-  CHECK(measured(SIRIUS_AGGREGATE_COUNT, 6) == "Measure column is out of range");
+  CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT_STAR) ==
+        "Int64, Int64, Int64, Int64, Int64, Int64, Int64");
+  CHECK(measured(SIRIUS_AGGREGATE_COUNT_STAR, 7) == "Int64");
+  CHECK(measured(SIRIUS_AGGREGATE_COUNT, 7) == "Measure column is out of range");
 }
 
 TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",

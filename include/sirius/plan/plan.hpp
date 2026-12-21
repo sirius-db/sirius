@@ -40,10 +40,10 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
   filter       = SIRIUS_NODE_FILTER,
   output       = SIRIUS_NODE_OUTPUT,
-  aggregate = SIRIUS_NODE_AGGREGATE,
-  project = SIRIUS_NODE_PROJECT,
-  sort = SIRIUS_NODE_SORT,
-  top_n = SIRIUS_NODE_TOP_N
+  aggregate    = SIRIUS_NODE_AGGREGATE,
+  project      = SIRIUS_NODE_PROJECT,
+  sort         = SIRIUS_NODE_SORT,
+  top_n        = SIRIUS_NODE_TOP_N
 };
 
 /// Aggregate function of a Measure. Values may be copied between threads.
@@ -109,7 +109,6 @@ struct SortKey {
   SortDirection direction{SortDirection::ascending};  ///< Least or greatest value first.
   NullOrder nulls{NullOrder::last};                   ///< NULLs after or before every value.
 };
-
 
 struct CaseBranch;
 /** @brief A typed expression retaining its input scope and children.
@@ -831,11 +830,11 @@ class Relation {
       std::vector<sirius_named_expression> descriptors;
       descriptors.reserve(columns.size());
       for (const auto& column : columns)
-        descriptors.push_back({column.expression.node_.handle_, column.name.data(), column.name.size()});
+        descriptors.push_back({column.expression.handle_, column.name.data(), column.name.size()});
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
-      const auto status =
-        sirius_plan_project(node_.handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      const auto status        = sirius_plan_project(
+        node_.handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
       if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
       return Relation(PlanNode(result));
     } catch (const std::bad_alloc&) {
@@ -909,8 +908,8 @@ class Relation {
                                static_cast<sirius_null_order>(key.nulls)});
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
-      const auto status =
-        sirius_plan_sort(node_.handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      const auto status        = sirius_plan_sort(
+        node_.handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
       if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
       return Relation(PlanNode(result));
     } catch (const std::bad_alloc&) {

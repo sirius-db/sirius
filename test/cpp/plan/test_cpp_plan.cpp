@@ -59,9 +59,9 @@ std::string c_plan_description()
 }
 
 // The output columns of a node, a `?` after one that admits nulls.
-std::string columns_of(const sirius::PlanNode& node)
+std::string columns_of(const sirius::Relation& node)
 {
-  auto schema = node.schema();
+  auto schema = node.node().schema();
   std::string text;
   for (std::size_t i = 0; i < schema.size(); ++i) {
     auto field = schema.field(i).value();
@@ -400,25 +400,26 @@ TEST_CASE("A C++ project node over a file scan names the columns its expressions
 {
   using namespace sirius;
   Field fields[] = {{"id", DataType::int64, true}, {"price", DataType::float64, false}};
-  auto scan  = PlanNode::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  auto scan  = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
   auto price = scan.column(1).value();
   NamedExpression columns[] = {{"id", scan.column(0).value()},
                                {"doubled", price.add(price).value()},
                                {"one", Expression::literal_int32(1).value()}};
   auto projected            = scan.project(columns).value();
-  CHECK(projected.kind() == PlanNodeKind::project);
-  CHECK(projected.input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(projected.node().kind() == PlanNodeKind::project);
+  CHECK(projected.node().input().value().kind() == PlanNodeKind::parquet_scan);
   // A column has its expression's type and nullability.
   CHECK(columns_of(projected) == "id? doubled one");
-  CHECK(projected.schema().field(1).value().type == DataType::float64);
-  CHECK(projected.schema().field(2).value().type == DataType::int32);
-  CHECK(Plan::from_root(projected).value().describe().value() ==
+  CHECK(projected.node().schema().field(1).value().type == DataType::float64);
+  CHECK(projected.node().schema().field(2).value().type == DataType::int32);
+  CHECK(Plan::from_root(projected.output("result").value()).value().describe().value() ==
         "e0 = $0\n"
         "e2 = $1\n"
         "e1 = e2 + e2\n"
         "e3 = int32 1\n"
-        "Project [id := e0, doubled := e1, one := e3]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output(name=\"result\")\n"
+        "└─ Project [id := e0, doubled := e1, one := e3]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
         "Output: \"id\": Int64?, \"doubled\": Float64, \"one\": Int32\n");
 
   // The expressions belong to the projected node, and a name is in the output one time.
@@ -440,7 +441,7 @@ TEST_CASE("A C++ aggregate over a file scan states its keys and measures as colu
   Field fields[] = {{"flag", DataType::string, false},
                     {"price", DataType::float64, false},
                     {"units", DataType::int64, true}};
-  auto scan = PlanNode::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  auto scan = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
   std::size_t keys[] = {0};
   Measure measures[] = {{AggregateFunction::sum, 1, "total"},
                         {AggregateFunction::avg, 1, "mean"},
@@ -449,20 +450,21 @@ TEST_CASE("A C++ aggregate over a file scan states its keys and measures as colu
   // The key as the scan declares it, a sum and an average that a group without a value leaves
   // NULL, and a count that is never NULL.
   auto grouped = scan.aggregate(AggregatePhase::single, keys, measures).value();
-  CHECK(grouped.kind() == PlanNodeKind::aggregate);
-  CHECK(grouped.input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(grouped.node().kind() == PlanNodeKind::aggregate);
+  CHECK(grouped.node().input().value().kind() == PlanNodeKind::parquet_scan);
   CHECK(columns_of(grouped) == "flag total? mean? sold");
-  CHECK(grouped.schema().field(2).value().type == DataType::float64);
-  CHECK(grouped.schema().field(3).value().type == DataType::int64);
-  CHECK(Plan::from_root(grouped).value().describe().value() ==
-        "Aggregate single keys=[flag] measures=[total := sum(price), mean := avg(price), "
+  CHECK(grouped.node().schema().field(2).value().type == DataType::float64);
+  CHECK(grouped.node().schema().field(3).value().type == DataType::int64);
+  CHECK(Plan::from_root(grouped.output("result").value()).value().describe().value() ==
+        "Output(name=\"result\")\n"
+        "└─ Aggregate single keys=[flag] measures=[total := sum(price), mean := avg(price), "
         "sold := count(units)]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
         "Output: \"flag\": String, \"total\": Float64?, \"mean\": Float64?, \"sold\": Int64\n");
   CHECK(columns_of(scan.aggregate(AggregatePhase::single, {}, measures).value()) ==
         "total? mean? sold");
 
-  auto refused = [](const std::expected<PlanNode, Error>& node, std::string_view message) {
+  auto refused = [](const std::expected<Relation, Error>& node, std::string_view message) {
     REQUIRE_FALSE(node.has_value());
     CHECK(node.error().code == ErrorCode::invalid_argument);
     CHECK(node.error().message == message);
@@ -474,9 +476,13 @@ TEST_CASE("A C++ aggregate over a file scan states its keys and measures as colu
   std::size_t outside[] = {3};
   refused(scan.aggregate(AggregatePhase::single, keys, of_string), "Sum column is not a number");
   // An average of an Int64 is a Float64.
-  CHECK(
-    scan.aggregate(AggregatePhase::single, keys, of_int64).value().schema().field(1).value().type ==
-    DataType::float64);
+  CHECK(scan.aggregate(AggregatePhase::single, keys, of_int64)
+          .value()
+          .node()
+          .schema()
+          .field(1)
+          .value()
+          .type == DataType::float64);
   refused(scan.aggregate(AggregatePhase::single, keys, like_a_key), "Duplicate output column name");
   refused(scan.aggregate(AggregatePhase::single, twice, measures), "Duplicate key column");
   refused(scan.aggregate(AggregatePhase::single, outside, measures), "Key column is out of range");
@@ -490,24 +496,25 @@ TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state the
 {
   using namespace sirius;
   Field fields[] = {{"id", DataType::int64, true}, {"price", DataType::float64, false}};
-  auto scan = PlanNode::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  auto scan = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
   SortKey order[] = {{1, SortDirection::descending},
                      {0, SortDirection::ascending, NullOrder::first}};
   auto sorted     = scan.sort(order).value();
-  CHECK(sorted.kind() == PlanNodeKind::sort);
-  CHECK(sorted.input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(sorted.node().kind() == PlanNodeKind::sort);
+  CHECK(sorted.node().input().value().kind() == PlanNodeKind::parquet_scan);
   CHECK(columns_of(sorted) == "id? price");
   auto first = sorted.top_n(10, order).value();
-  CHECK(first.kind() == PlanNodeKind::top_n);
-  CHECK(first.input().value().kind() == PlanNodeKind::sort);
+  CHECK(first.node().kind() == PlanNodeKind::top_n);
+  CHECK(first.node().input().value().kind() == PlanNodeKind::sort);
   CHECK(columns_of(first) == "id? price");
-  CHECK(Plan::from_root(first).value().describe().value() ==
-        "TopN 10 [price desc, id asc nulls first]\n"
-        "└─ Sort [price desc, id asc nulls first]\n"
-        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+  CHECK(Plan::from_root(first.output("result").value()).value().describe().value() ==
+        "Output(name=\"result\")\n"
+        "└─ TopN 10 [price desc, id asc nulls first]\n"
+        "   └─ Sort [price desc, id asc nulls first]\n"
+        "      └─ ParquetScan(path=\"missing.parquet\")\n"
         "Output: \"id\": Int64?, \"price\": Float64\n");
 
-  auto refused = [](const std::expected<PlanNode, Error>& node, std::string_view message) {
+  auto refused = [](const std::expected<Relation, Error>& node, std::string_view message) {
     REQUIRE_FALSE(node.has_value());
     CHECK(node.error().code == ErrorCode::invalid_argument);
     CHECK(node.error().message == message);

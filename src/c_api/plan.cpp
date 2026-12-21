@@ -375,11 +375,13 @@ std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
 std::string describer::text(const sirius_plan_node& root)
 {
   std::string result;
-  // A file scan under filters keeps the chain form; anything else is a tree, root first.
+  // Scan/filter chains, optionally ending in output, keep their existing description form.
+  // Plans containing the new relational nodes use the tree form, root first.
   bool tree = false;
   for (auto* node = &root; node; node = input_of(*node)) {
     tree = tree || !(std::holds_alternative<parquet_scan>(node->value) ||
-                     std::holds_alternative<filter>(node->value));
+                     std::holds_alternative<filter>(node->value) ||
+                     std::holds_alternative<output>(node->value));
   }
   if (tree) {
     result = tree_text(root, "", "");
@@ -986,7 +988,7 @@ sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) no
   if (!node) { return 0; }
   constexpr std::array<sirius_plan_node_kind, 7> kinds{SIRIUS_NODE_PARQUET_SCAN,
                                                        SIRIUS_NODE_FILTER,
- SIRIUS_NODE_OUTPUT,
+                                                       SIRIUS_NODE_OUTPUT,
                                                        SIRIUS_NODE_AGGREGATE,
                                                        SIRIUS_NODE_PROJECT,
                                                        SIRIUS_NODE_SORT,
