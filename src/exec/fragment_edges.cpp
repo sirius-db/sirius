@@ -46,6 +46,39 @@ std::vector<exchange::sender_claim> local_claims(fragment_edges const& consumer,
   return {};
 }
 
+// A self-send can expose two views of one inbox. Neither view can relax the other's layout.
+void check_shared_inbox(fragment_edges const& producer,
+                        exchange::input_port port,
+                        exchange::resolved_members const* members)
+{
+  if (producer.execution != port.execution || producer.worker != port.receiver) { return; }
+  auto const& input = port.contract;
+  auto const local =
+    std::ranges::find(producer.inputs, input.edge, &exchange::exchange_input::edge);
+  if (local == producer.inputs.end()) { return; }
+
+  if (local->expected_count != input.expected_count) {
+    throw invalid_input_exception("edge {} has conflicting sender counts {} and {}",
+                                  input.edge,
+                                  local->expected_count,
+                                  input.expected_count);
+  }
+  if (!local->logical_slots) { return; }
+  if (input.logical_slots) {
+    // Both validated layouts have the same number of distinct slots.
+    std::set<exchange::worker_t> slots(local->logical_slots->begin(), local->logical_slots->end());
+    for (auto slot : *input.logical_slots) {
+      if (!slots.contains(slot)) {
+        throw invalid_input_exception(
+          "edge {} has conflicting sender layouts at slot {}", input.edge, slot);
+      }
+    }
+  } else if (members) {
+    // Only the producer knows which slots the roster must cover.
+    (void)exchange::validate_members({producer.execution, producer.worker, *local}, *members);
+  }
+}
+
 }  // namespace
 
 void validate_fragment_edges(fragment_edges const& fragment)
@@ -88,6 +121,7 @@ std::optional<exchange::stream_key> match_fragment_edge(fragment_edges const& pr
   auto const* out = std::get_if<exchange::exchange_output>(&producer.output);
   if (!out) { throw invalid_input_exception("worker {} has no Exchange output", producer.worker); }
   auto const port = input_for(consumer, out->edge);
+  check_shared_inbox(producer, port, members);
   return exchange::match_exchange(
     {producer.execution, producer.worker, *out}, port, members, local_claims(consumer, port));
 }
