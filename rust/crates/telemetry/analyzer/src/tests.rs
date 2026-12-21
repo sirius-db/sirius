@@ -356,8 +356,7 @@ fn duplicate_ids_in_one_compute_stage_count_once() {
     assert_eq!(response.decl.default_measure.as_deref(), Some("count"));
 }
 
-#[test]
-fn transit_does_not_double_count_batch_bytes() {
+fn transit_fixture(channel_source: u128, channel_destination: u128) -> Vec<Event<E>> {
     let mut events = fixture();
     events.retain(|event| {
         event.id != id(13)
@@ -381,8 +380,8 @@ fn transit_does_not_double_count_batch_bytes() {
             17,
             0,
             E::Channel(s::ChannelEvent::Declaration {
-                source_tier: EntityRef::new(id(8), ()),
-                destination_tier: EntityRef::new(id(16), ()),
+                source_tier: EntityRef::new(id(channel_source), ()),
+                destination_tier: EntityRef::new(id(channel_destination), ()),
                 worker_id: EntityRef::new(id(2), ()),
                 gpu_id: Some(EntityRef::new(id(7), ())),
                 label: "copy".into(),
@@ -412,6 +411,23 @@ fn transit_does_not_double_count_batch_bytes() {
             E::DataBatch(s::DataBatchEvent::Destructed { seq: 4 }),
         ),
     ]);
+    events
+}
+
+#[test]
+fn transit_rejects_a_channel_in_the_opposite_direction() {
+    let events = transit_fixture(16, 8);
+    let error = SiriusUiAnalyzer::try_new(id(1), events.into_iter())
+        .err()
+        .expect("reversed channel was accepted")
+        .to_string();
+    assert!(error.contains(&format!("DataBatch {}", id(13))), "{error}");
+    assert!(error.contains(&format!("Channel {}", id(17))), "{error}");
+}
+
+#[test]
+fn transit_does_not_double_count_batch_bytes() {
+    let events = transit_fixture(8, 16);
     let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
     let response = analyzer
         .data_flow_timeline(CategoricalTimelineRequest {

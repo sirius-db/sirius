@@ -737,6 +737,23 @@ impl SiriusModel {
                     SiriusEntityId::DataBatch(batch.id()),
                 )?;
             }
+            for transfer in batch.in_transit() {
+                let channel = self.lookup::<schema::Channel>(transfer.channel().into())?;
+                let declaration = channel.declaration();
+                let source = transfer.source_memory().target;
+                let destination = transfer.dest_memory().target;
+                if source != declaration.source_tier().target
+                    || destination != declaration.destination_tier().target
+                {
+                    return Err(AnalyzerError::Validation(format!(
+                        "DataBatch {} transfers from {source} to {destination}, but Channel {} goes from {} to {}",
+                        batch.id().uuid(),
+                        channel.id().uuid(),
+                        declaration.source_tier().target,
+                        declaration.destination_tier().target,
+                    )));
+                }
+            }
             let number = *batch
                 .constructed()
                 .expect("validated batch")
