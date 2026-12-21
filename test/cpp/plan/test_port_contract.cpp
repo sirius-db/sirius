@@ -127,7 +127,7 @@ TEST_CASE("a sink and a source differ in the hash function of their edge", "[pla
   auto const sink   = sink_of(rows_of({flag, mode, price}), hashed());
   auto const source = source_of({flag, mode, price}, hashed());
   // The plan builder knows one hash function, so the second is stated here.
-  auto const& made = *source.c_plan()->root;
+  auto const& made = *std::get<ir::output>(source.c_plan()->root->value).input;
   auto reads       = std::get<ir::exchange_source>(made.value);
   reads.port.hash  = SIRIUS_HASH_MURMUR3 + 1;
   const sirius_plan_node other(ir::acquire(made.schema.get()), std::move(reads), made.depth);
