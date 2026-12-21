@@ -211,6 +211,46 @@ Keep one frozen copy for both readers. File UUIDs and timestamps change on
 regeneration. These fixtures cover deletion vectors only. Merge-on-read
 requires separate inputs and an independent primary-key oracle.
 
+### Partition and first-row inputs
+
+Use the same Paimon 1.3.1 classpath as the deletion-vector generator. From the
+repository root, write a fresh warehouse and check its Java batch reads against
+independent answers before using any SQL cases.
+
+```bash
+corpus=test/cpp/integration/data/paimon_conformance
+out="$(mktemp -d)"
+java -Xmx512m -XX:ActiveProcessorCount=2 -cp "$JARS/*" "$corpus/GeneratePartitioned.java" "$out/warehouse"
+python3 "$corpus/partition_cases.py" "$out/warehouse" > "$out/cases.json"
+```
+
+Each output case supplies a snapshot-pinned SQL statement, ordered column
+names and types, and an unordered multiset of rows. Run the second command
+on the machine that will resolve the table paths. Preserve the generated
+warehouse with its per-table JSON and pin the complete inventory before
+sharing it. The Java reader captures every snapshot after both commits.
+Regeneration changes file names. The Python check compares the captured
+answers and layout with the fixture contract. It does not re-read Parquet
+or run the emitted SQL.
+
+Both partitions have bucket 0 and key 7. The two writes supply 101 then
+102 in partition 10 and 201 then 202 in partition 20. Append retains both,
+first-row keeps the original, and deduplicate keeps the replacement. The
+DV example masks row zero of each older file. The merge-on-read example
+retains overlapping runs. The two-key append table partitions by q,p in
+that order and distinguishes a null p from zero. Paimon 1.3.1 writes the
+partition columns to these files. These fixtures do not establish support
+for omitted physical columns.
+
+For [first-row](https://github.com/sirius-db/sirius/issues/3074), snapshot
+3 precedes lookup compaction. New keys become visible at snapshot 4.
+First-row uses no deletion vectors. Verify direct-read eligibility on the
+actual native SDK plan before expecting GPU execution. A Java split flag
+alone cannot establish that guarantee. For an empty partition match, require
+a successful filtered plan with no files. A residual predicate can return
+zero rows after reading nonempty input. Neither an empty result nor the
+generated case list qualifies a GPU route.
+
 ### Direct SQL and forced-CPU pair
 
 The stock SDK job discovers both hidden groups and reports their execution
