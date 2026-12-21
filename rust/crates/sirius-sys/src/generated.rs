@@ -217,15 +217,12 @@ pub type _bindgen_ty_8 = ::core::ffi::c_uint;
  other function reads the input column at column:
  - COUNT counts the values that are not NULL, of a column of any type. It is Int64 and not
    nullable.
- - MIN and MAX give the least and the greatest value of a column of any type, where false is
-   less than true. They have the column's type and are nullable. What they give over a Float32 or Float64
-   column that holds NaN is not specified yet.
- - SUM adds the values of an Int32, Int64, Float32 or Float64 column. The sum of an Int32 or of an Int64
-   column is Int64, the sum of a Float32 or Float64 column is Float64, and both are nullable. In a SINGLE
-   aggregate a sum of integers that does not fit in Int64 fails the query. What a PARTIAL and
-   a FINAL aggregate do with such a sum is not specified yet. A selector of the overflow
-   behaviour, an error or wrapping to begin with, is a later addition, as for
-   sirius_expression_binary().
+ - MIN and MAX give the least and greatest value, with the column's type and a nullable
+   result. Boolean false is less than true. Results for Float32 or Float64 NaN are unspecified.
+ - SUM adds Int32, Int64, Float32 or Float64 values. Integer inputs produce nullable Int64;
+   floating inputs produce nullable Float64. In SINGLE, an integer sum outside Int64 fails
+   the query. Overflow in PARTIAL and FINAL is unspecified. Selecting error or wrapping
+   behavior is future work, as for sirius_expression_binary().
  - AVG gives the mean of an Int32, Int64, Float32 or Float64 column. It is Float64 and nullable.
 
  A SUM or an AVG of a column of another type is refused. In a FINAL aggregate column is the
