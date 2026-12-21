@@ -36,6 +36,10 @@ TPCH_TABLES = "customer lineitem nation orders part partsupp region supplier".sp
 PIXI_PATH = 'export PATH="${PIXI_HOME:-$HOME/.pixi}/bin:$PATH"'
 # Seconds without a heartbeat from session.sh after which its Slurm job cancels itself.
 HEARTBEAT_STALE = 600
+# Seconds between two heartbeats, and between two checks that the runner still runs.
+HEARTBEAT_EVERY = 30
+# A session stops itself when this process is gone: the runner that started `full`.
+RUNNER_ENV = "SIRIUS_BENCH_RUNNER"
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 ENGINE = "d-sirius"
 q = shlex.quote
@@ -64,16 +68,25 @@ def save(plan):
 # ---------------------------------------------------------------------------- inputs
 
 
+def positive(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value}: give 1 or more")
+    return value
+
+
 def tpch_ids(text):
     """'1-22' or '1,6,12' -> ['Q1', 'Q6', 'Q12']."""
     numbers = []
     for part in str(text).split(","):
         lo, _, hi = part.strip().partition("-")
-        numbers += range(int(lo), int(hi or lo) + 1)
-    if not numbers or min(numbers) < 1 or max(numbers) > 22:
-        raise ValueError(
-            "TPC-H queries are numbers from 1 to 22, such as 1-22 or 1,6,12"
-        )
+        lo, hi = int(lo), int(hi or lo)
+        if not 1 <= lo <= hi <= 22:
+            raise ValueError(
+                "TPC-H queries are numbers from 1 to 22, and a range goes up, "
+                "such as 1-22 or 1,6,12"
+            )
+        numbers += range(lo, hi + 1)
     return [f"Q{n}" for n in numbers]
 
 
@@ -508,10 +521,11 @@ def local_session_script(plan, run_dir):
             *[f"export {key}={q(value)}" for key, value in sorted(env.items())],
             'export SIRIUS_CLUSTER="dsirius-$$"    # the client finds the gateway by this name',
             'state="$HOME/.sirius/gateways/$SIRIUS_CLUSTER"',
-            "gateway_pid= node_pid= step=",
+            "gateway_pid= node_pid= step= watch=",
             "cleanup()",
             "{",
             "  local pids",
+            "  kill $watch 2> /dev/null",
             '  pids="$step $node_pid $gateway_pid"',
             "  kill $pids 2> /dev/null",
             "  for _ in $(seq 30); do kill -0 $pids 2> /dev/null || break; sleep 2; done",
@@ -520,6 +534,11 @@ def local_session_script(plan, run_dir):
             "}",
             "trap cleanup EXIT",
             "trap 'exit 143' TERM INT HUP",
+            f'runner="${{{RUNNER_ENV}:-$PPID}}"',
+            "# A runner that is gone stops the session.",
+            f'while kill -0 $$ && kill -0 "$runner"; do sleep {HEARTBEAT_EVERY}; done 2> /dev/null &&',
+            "  kill -0 $$ 2> /dev/null && echo 'the runner is gone: stopping' && kill -TERM $$ &",
+            "watch=$!",
             "if ss -ltn | grep -E ':(9494|950[0-9]|2700[0-9]) '; then",
             "  echo 'ports in use: an old gateway or rank still runs'; exit 1",
             "fi",
@@ -576,8 +595,10 @@ def slurm_session_script(plan, run_dir):
         f"-lt {HEARTBEAT_STALE} ] || {{ echo 'the session that started this job is gone: "
         'cancelling it\'; scancel "$SLURM_JOB_ID"; }; done; } & '
     )
+    # Only the watchdog goes to the background: `a && b && { ...; } &` would background the
+    # whole list, cd included.
     inner = (
-        f"{spill}cd {c} && {watchdog}"
+        f"{spill}cd {c} || exit 1; {watchdog}"
         f"SLURM_SUBMIT_DIR={c} exec bash scripts/sirius_slurm.sbatch"
     )
     steps = client_steps(plan, run_dir)
@@ -601,7 +622,10 @@ def slurm_session_script(plan, run_dir):
             "trap cleanup EXIT",
             "trap 'exit 143' TERM INT HUP",
             f"touch {r}/heartbeat",
-            f"while kill -0 $$ 2> /dev/null; do touch {r}/heartbeat; sleep 30; done &",
+            f'runner="${{{RUNNER_ENV}:-$PPID}}"',
+            "# The beat stops with the session; a runner that is gone stops the session.",
+            f'while kill -0 $$ && kill -0 "$runner"; do touch {r}/heartbeat; sleep {HEARTBEAT_EVERY}; done 2> /dev/null &&',
+            "  kill -0 $$ 2> /dev/null && echo 'the runner is gone: stopping' && kill -TERM $$ &",
             "beat=$!",
             f"job=$({' '.join(sbatch)} --wrap {q(inner)}) || {{ echo 'sbatch failed'; exit 1; }}",
             "job=${job%%;*}",
@@ -659,6 +683,8 @@ def cmd_full(args):
         say(f"dry run: scripts and SQL written under {run_dir}, nothing started")
         return
     rc, stopped = 0, []
+    # run_tpch.sh, or whoever started `full`: SIGKILL there leaves this process running.
+    env = dict(os.environ, **{RUNNER_ENV: str(os.getppid())})
 
     def stop(signum, _frame):
         # session.sh cancels its Slurm job on SIGTERM; SIGKILL would leave the job running.
@@ -667,7 +693,9 @@ def cmd_full(args):
 
     for name, group in parts:
         say(f"session {name}: {', '.join(group)}")
-        session = subprocess.Popen(["bash", str(run_dir / name / "session.sh")])
+        session = subprocess.Popen(
+            ["bash", str(run_dir / name / "session.sh")], env=env
+        )
         handlers = {s: signal.signal(s, stop) for s in STOP_SIGNALS}
         try:
             rc = session.wait()
@@ -1079,7 +1107,9 @@ def main():
         default="1-22",
         help="groups of queries separated by ';', each one job with new ranks, such as '1-8;9;10-22'",
     )
-    plan.add_argument("--runs", type=int, default=2, help="runs of each query")
+    plan.add_argument(
+        "--runs", type=positive, default=2, help="runs of each query, 1 or more"
+    )
     plan.add_argument(
         "--answers-dir",
         help="folder for the Parquet answers, which the node creates (default: the run folder)",

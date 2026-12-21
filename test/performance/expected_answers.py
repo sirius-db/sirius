@@ -99,9 +99,9 @@ def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
     Columns pair by position, so the names may differ. Rows pair after a sort on every compared
     column, the exact ones first; the order of the files does not count. Float values match
     within rel_tol of the larger one (GPU sums differ in the last digits), when either file has a
-    float in that column. DECIMAL values match exactly, at the larger of the two scales; the
-    others as text. ties is the ORDER BY of a query with a LIMIT, as [(column, "ASC" or "DESC"),
-    ...] on the expected answer's columns: correct answers can hold different rows among those tied with
+    float in that column; infinity and NaN only match themselves. DECIMAL values match exactly,
+    at the larger of the two scales; the others as text. ties is the ORDER BY of a query with a
+    LIMIT, as [(column, "ASC" or "DESC"), ...] on the expected answer's columns: correct answers can hold different rows among those tied with
     the last row on these keys, so those rows are compared on the keys only, the others in full.
     It runs in DuckDB, so an answer of 100 million rows does not go through Python.
     """
@@ -134,9 +134,11 @@ def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
 
     def same(a, b, i):
         if i in floats:
+            # Infinity and NaN pass the tolerance against anything, so they only match themselves.
             return (
-                f"(({a}.c{i} IS NULL AND {b}.c{i} IS NULL) OR abs({a}.c{i} - {b}.c{i}) <= "
-                f"{rel_tol} * greatest(abs({a}.c{i}), abs({b}.c{i})) + {abs_tol})"
+                f"({a}.c{i} IS NOT DISTINCT FROM {b}.c{i} OR (isfinite({a}.c{i}) AND isfinite({b}.c{i}) "
+                f"AND abs({a}.c{i} - {b}.c{i}) <= "
+                f"{rel_tol} * greatest(abs({a}.c{i}), abs({b}.c{i})) + {abs_tol}))"
             )
         return f"{a}.c{i} IS NOT DISTINCT FROM {b}.c{i}"
 

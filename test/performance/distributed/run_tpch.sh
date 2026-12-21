@@ -20,17 +20,18 @@
 #   of PARTITION), CLEAN=0 to keep the spill files, KEEP_ANSWERS=1 to keep the answers that match,
 #   SIRIUS_PRE_SQL (engine settings, as performance_test.py takes it).
 # Result: $OUT_ROOT/<run name>/full/summary.md, csv/runtimes.csv, metadata.json and validation.csv. Progress: $OUT_ROOT/progress.txt.
-# Exit: 0 the run passed; 1 it failed, or plan or preflight refused it; 2 wrong arguments or settings;
-#   75 not started, no healthy idle node (try again later); 128 + n stopped by signal n.
+# Exit: 0 the run passed; 1 it failed, plan or preflight refused it, or its spill files were not removed; 2 wrong
+#   arguments or settings; 75 not started, no healthy idle node (try again later); 128 + n stopped by signal n.
 # To stop a run, send SIGTERM (or SIGINT): the running Slurm job is cancelled and the spill files are removed,
-#   which can take minutes. After SIGKILL the job cancels itself within 11 minutes.
+#   which can take minutes. After SIGKILL of this script the session cancels its job within a minute; when its
+#   session is killed too, the job cancels itself within 11 minutes.
 export PATH=/cm/local/apps/slurm/current/bin:$PATH
 [ -z "${SLURM_CONF:-}" ] && [ -f /cm/shared/apps/slurm/etc/slurm/slurm.conf ] &&
   export SLURM_CONF=/cm/shared/apps/slurm/etc/slurm/slurm.conf
 KIT=${KIT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 . "$KIT/settings.sh"
 die() { echo "run_tpch: $*" >&2; exit 2; }
-[ $# -ge 2 ] || { sed -n 2,26p "${BASH_SOURCE[0]}"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,27p "${BASH_SOURCE[0]}"; exit 2; }
 N=$1 SCALE=$2 QUERIES=${3:-all}
 [ -n "$DATA" ] || die "set DATA to the dataset folder of the scale (settings.sh)"
 [ -n "$REF" ] || die "set REF to the folder of the expected answers (settings.sh)"
@@ -98,25 +99,27 @@ pick_node() {  # sets NODE to a healthy idle node; waits up to 12 minutes for th
   return 1
 }
 
-clean() {  # removes the spill files the jobs left, through a short CPU step on the node once it is idle again
-  local dir=$SPILL_ROOT/$N qd i left
+clean() {  # removes the spill files the jobs left, through a short CPU step on the node once it is idle again; 1 if any are left
+  local dir=$SPILL_ROOT/$N qd i out remove
   printf -v qd %q "$dir"
-  if [ "$LAUNCHER" = local ]; then
-    left=$(bash -c "[ -d $qd ] || { echo none; exit 0; }
-      find $qd -type f -name 'batch_*.cucascade' | wc -l
-      find $qd -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f" 2>&1 | tail -1)
-    log "$N spill files left by the sessions (now removed): $left"
-    return
+  remove="[ -d $qd ] || { echo none; exit 0; }
+    n=\$(find $qd -type f -name 'batch_*.cucascade' | wc -l)
+    find $qd -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f || exit 1
+    [ -z \"\$(find $qd -type f -name 'batch_*.cucascade' -print -quit)\" ] || exit 1
+    echo \$n"
+  if [ "$LAUNCHER" != local ]; then
+    for i in $(seq 20); do
+      [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] && break
+      sleep 30
+    done
+    [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] || { log "$N spill files NOT removed ($NODE is not idle): remove the files under $dir yourself"; return 1; }
   fi
-  for i in $(seq 20); do
-    [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] && break
-    sleep 30
-  done
-  [ "$(sinfo -h -n "$NODE" -o %t)" = idle ] || { log "$N spill files NOT removed ($NODE is not idle): remove the files under $dir yourself"; return; }
-  left=$(srun -I300 -p "$PARTITION" -w "$NODE" -N1 -n1 --time=120 bash -c "[ -d $qd ] || { echo none; exit 0; }
-    find $qd -type f -name 'batch_*.cucascade' | wc -l
-    find $qd -type f -name 'batch_*.cucascade' -print0 | xargs -0 -r -P 16 -n 2000 rm -f" 2>&1 | tail -1)
-  log "$N spill files left by the jobs (now removed): $left"
+  if [ "$LAUNCHER" = local ]; then
+    out=$(bash -c "$remove" 2>&1)
+  else
+    out=$(srun -I300 -p "$PARTITION" -w "$NODE" -N1 -n1 --time=120 bash -c "$remove" 2>&1)
+  fi || { log "$N spill files NOT removed ($(echo "$out" | tail -1 | cut -c1-200)): remove the files under $dir yourself"; return 1; }
+  log "$N spill files left by the sessions (now removed): $(echo "$out" | tail -1)"
 }
 
 log "$N: TPC-H $SCALE, queries $QUERIES, 1 node, $RUNS run(s) per query, limit $TIME_LIMIT per session, config $(basename "$CONFIG"), checkout $CHECKOUT ${COMMIT:+at $COMMIT}"
@@ -134,7 +137,7 @@ $B plan --branch "$BRANCH" ${COMMIT:+--commit "$COMMIT"} --checkout "$CHECKOUT" 
   ${PIXI_HOME:+--env PIXI_HOME="$PIXI_HOME"} \
   ${CACHE_ROOT:+--env PIXI_CACHE_DIR="$CACHE_ROOT/pixi" --env RATTLER_CACHE_DIR="$CACHE_ROOT/pixi"} \
   --node "$NODE" --launcher "$LAUNCHER" --partition "$PARTITION" --time-limit "$TIME_LIMIT" --statement-timeout "$TIMEOUT" \
-  --spill-dir "$SPILL_ROOT/$N" --sessions "$QUERIES" --runs "$RUNS" ${KEEP_ANSWERS:+--keep-answers} \
+  --spill-dir "$SPILL_ROOT/$N" --sessions "$QUERIES" --runs "$RUNS" $([ "${KEEP_ANSWERS:-0}" = 1 ] && echo --keep-answers) \
   --out "$OUT" ${ANSWERS_ROOT:+--answers-dir "$ANSWERS_ROOT/$N"} > "$LOG" 2>&1 || { log "$N plan failed: $(tail -2 "$LOG" | tr '\n' ' ' | cut -c1-300)"; exit 1; }
 $B preflight --out "$OUT" >> "$LOG" 2>&1 || { log "$N preflight failed: $(tail -3 "$LOG" | tr '\n' ' ' | cut -c1-400)"; exit 1; }
 [ -n "$PIXI_HOME" ] && export PIXI_HOME
@@ -156,6 +159,8 @@ wait "$full"
 rc=$?
 trap - TERM INT HUP
 log "$N rc=$rc: $(grep -E '^\| (Q[0-9]+|\*\*Total\*\*) ' "$OUT/full/summary.md" 2> /dev/null | awk -F'|' '{gsub(/[ *]/, "", $2); gsub(/ /, "", $3); printf "%s=%s ", $2, $3}') $(grep -A6 '^## Problems' "$OUT/full/summary.md" 2> /dev/null | sed -n 2,6p | tr '\n' ' ' | cut -c1-500)"
-[ "${CLEAN:-1}" = 1 ] && clean
+if [ "${CLEAN:-1}" = 1 ] && ! clean && [ $rc -eq 0 ]; then
+  rc=1 # the run passed, but the spill files it left would fill the disk of the next one
+fi
 log "$N DONE: $OUT/full/summary.md"
 exit $rc

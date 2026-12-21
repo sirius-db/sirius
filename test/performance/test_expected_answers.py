@@ -104,6 +104,20 @@ class CompareParquetTest(unittest.TestCase):
         close = self.parquet("c.parquet", "(1, 1000000.0001::DOUBLE, 'a')")
         self.assertIsNone(self.compare(close, want))
 
+    def test_infinity_and_nan_match_only_themselves(self):
+        values = ("'inf'::DOUBLE", "'-inf'::DOUBLE", "'nan'::DOUBLE", "1.0::DOUBLE")
+        files = {
+            v: self.parquet(f"{n}.parquet", f"(1, {v}, 'a')")
+            for n, v in enumerate(values)
+        }
+        for got in values:
+            for want in values:
+                result = self.compare(files[got], files[want])
+                if got == want:
+                    self.assertIsNone(result, f"{got} against {want}")
+                else:
+                    self.assertIsNotNone(result, f"{got} against {want}")
+
     def test_a_different_exact_value_or_row_count_differs(self):
         want = self.parquet("e.parquet", "(1, 2.5, 'a'), (2, 4.0, 'b')")
         other = self.parquet("o.parquet", "(1, 2.5, 'a'), (3, 4.0, 'b')")

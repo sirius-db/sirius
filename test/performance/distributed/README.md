@@ -92,11 +92,13 @@ DATA=<SF10000 dataset> REF=<its expected answers> setsid nohup ~/dsirius-tpch/di
   of rows in it. It includes the fetch and the write of the file.
 - Use a new run name each time; the script refuses a name that exists.
 - After the jobs the script deletes the spill files under `SPILL_ROOT/<run name>`; `CLEAN=0` keeps them.
+  When it cannot, it logs where they are, and a run that passed exits with 1.
 - **Stop** a run with SIGTERM or SIGINT: the running job is cancelled, the spill files are removed, and
   the script exits with 143 or 130. Allow a few minutes before SIGKILL, which leaves the spill files
-  behind; a job whose run was killed cancels itself within 11 minutes.
-- **Exit status:** 0 the run passed, 1 it failed or `plan`/`preflight` refused it, 2 wrong arguments or
-  settings, 75 not started for lack of a healthy node.
+  behind. After SIGKILL of the script alone, its session sees that it is gone and cancels the job
+  within a minute; a job whose session was killed too cancels itself within 11 minutes.
+- **Exit status:** 0 the run passed, 1 it failed, `plan`/`preflight` refused it or the spill files were
+  not removed, 2 wrong arguments or settings, 75 not started for lack of a healthy node.
 - **Inside a Slurm job that holds the node** (the sirius-ci nightly), `LAUNCHER=local` runs each session
   on the machine the script runs on: the gateway and `scripts/sirius_node.sh` (one rank per GPU the job
   sees) instead of a job of its own. The node check is then only written to the log, and the `ss`

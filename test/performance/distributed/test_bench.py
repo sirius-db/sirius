@@ -9,9 +9,11 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import bench
@@ -59,6 +61,16 @@ class InputTest(unittest.TestCase):
     def test_tpch_ids_refuse_a_query_outside_1_to_22(self):
         with self.assertRaises(ValueError):
             bench.tpch_ids("0-2")
+
+    def test_tpch_ids_refuse_a_range_that_goes_down(self):
+        with self.assertRaises(ValueError):
+            bench.tpch_ids("1,22-2")
+
+    def test_runs_take_1_or_more(self):
+        self.assertEqual(bench.positive("1"), 1)
+        for text in ("0", "-1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                bench.positive(text)
 
     def test_the_query_texts_end_as_duckdb_writes_them(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,108 +265,163 @@ class SessionScriptTest(unittest.TestCase):
             )
             self.assertEqual(check.returncode, 0, check.stderr)
 
+    @staticmethod
+    def kill_runner(session, runner):
+        runner.kill()
+        runner.wait()  # a zombie still answers kill -0
+
+    def start_session(self, tmp, plan, run_dir, home, bin_dir, started):
+        """Runs session.sh under a stand-in runner; returns both once `started` exists."""
+        (run_dir / "session.sh").write_text(bench.session_script(plan, run_dir))
+        runner = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (runner.kill(), runner.wait()))
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            HOME=str(home),
+            **{bench.RUNNER_ENV: str(runner.pid)},
+        )
+        session = subprocess.Popen(
+            ["bash", str(run_dir / "session.sh")],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,  # the heartbeat's last sleep outlives the session
+        )
+        self.addCleanup(lambda: (session.kill(), session.wait()))
+        for _ in range(100):
+            if started.is_file():
+                break
+            subprocess.run(["sleep", "0.1"])
+        subprocess.run(["sleep", "0.5"])
+        return session, runner
+
+    def slurm_session(self, tmp, stop):
+        run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
+        for folder in (run_dir, home / ".sirius" / "gateways" / "42", bin_dir):
+            folder.mkdir(parents=True)
+        (home / ".sirius" / "gateways" / "42" / "gateway.conf").write_text("x\n")
+        fakes = {
+            "sbatch": "echo 42",
+            "squeue": f"[ -e {tmp}/cancelled ] || echo RUNNING",
+            "scancel": f"touch {tmp}/cancelled",
+            "srun": "exec sleep 60",
+        }
+        for name, body in fakes.items():
+            (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+            (bin_dir / name).chmod(0o755)
+        plan = make_plan(tmp)
+        plan.update(
+            spill_dir=None,
+            env={},
+            partition=None,
+            time_limit=None,
+            statement_timeout=None,
+        )
+        session, runner = self.start_session(
+            tmp, plan, run_dir, home, bin_dir, run_dir / "job.id"
+        )
+        stop(session, runner)
+        self.assertEqual(session.wait(timeout=20), 143)
+        self.assertTrue((tmp / "cancelled").exists())
+        self.assertTrue((run_dir / "heartbeat").exists())
+
     def test_a_stopped_session_cancels_its_job(self):
         """SIGTERM while the queries run: the session cancels the job and stops at once."""
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
-            for folder in (run_dir, home / ".sirius" / "gateways" / "42", bin_dir):
-                folder.mkdir(parents=True)
-            (home / ".sirius" / "gateways" / "42" / "gateway.conf").write_text("x\n")
-            fakes = {
-                "sbatch": "echo 42",
-                "squeue": f"[ -e {tmp}/cancelled ] || echo RUNNING",
-                "scancel": f"touch {tmp}/cancelled",
-                "srun": "exec sleep 60",
-            }
-            for name, body in fakes.items():
-                (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
-                (bin_dir / name).chmod(0o755)
-            plan = make_plan(tmp)
-            plan.update(
-                spill_dir=None,
-                env={},
-                partition=None,
-                time_limit=None,
-                statement_timeout=None,
-            )
-            (run_dir / "session.sh").write_text(bench.session_script(plan, run_dir))
-            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home)}
-            session = subprocess.Popen(
-                ["bash", str(run_dir / "session.sh")],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,  # the heartbeat's last sleep outlives the session
-            )
-            for _ in range(100):
-                if (run_dir / "job.id").is_file():
-                    break
-                subprocess.run(["sleep", "0.1"])
-            subprocess.run(["sleep", "0.5"])
-            session.terminate()
-            self.assertEqual(session.wait(timeout=20), 143)
-            self.assertTrue((tmp / "cancelled").exists())
-            self.assertTrue((run_dir / "heartbeat").exists())
+            self.slurm_session(Path(tmp), lambda session, runner: session.terminate())
+
+    def test_a_session_whose_runner_is_gone_cancels_its_job(self):
+        """SIGKILL of the runner alone: the session sees it at its next heartbeat."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bench, "HEARTBEAT_EVERY", 1
+        ):
+            self.slurm_session(Path(tmp), self.kill_runner)
+
+    def local_session(self, tmp, stop):
+        run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
+        checkout = tmp / "checkout"
+        for folder in (run_dir, home, bin_dir, checkout / "scripts"):
+            folder.mkdir(parents=True)
+        gateway = (
+            "import os, socket, time\n"
+            "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()\n"
+            "state = os.path.expanduser('~/.sirius/gateways/' + os.environ['SIRIUS_CLUSTER'])\n"
+            "os.makedirs(state)\n"
+            "open(state + '/gateway.conf', 'w').write('gateway=127.0.0.1:%d\\n' % s.getsockname()[1])\n"
+            f"open('{tmp}/gateway.pid', 'w').write(str(os.getpid()))\n"
+            "time.sleep(60)\n"
+        )
+        scripts = checkout / "scripts"
+        fakes = {
+            scripts / "sirius_gateway.sh": f"exec python3 -c {shlex.quote(gateway)}",
+            scripts / "sirius_node.sh": f"echo $$ > {tmp}/node.pid; exec sleep 60",
+            bin_dir / "pixi": '[ "$1" = shell-hook ] || exec sleep 60',
+        }
+        for path, body in fakes.items():
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        plan = make_plan(tmp)
+        plan.update(
+            checkout=str(checkout),
+            launcher="local",
+            spill_dir=str(tmp / "spill"),
+            env={},
+            statement_timeout=None,
+        )
+        session, runner = self.start_session(
+            tmp, plan, run_dir, home, bin_dir, tmp / "node.pid"
+        )
+        stop(session, runner)
+        self.assertEqual(session.wait(timeout=20), 143)
+        self.assertTrue((tmp / "spill").is_dir())
+        for name in ("gateway.pid", "node.pid"):
+            pid = int((tmp / name).read_text())
+            with self.assertRaises(ProcessLookupError, msg=name):
+                os.kill(pid, 0)
+        self.assertEqual(list((home / ".sirius" / "gateways").iterdir()), [])
 
     def test_a_stopped_local_session_stops_its_gateway_and_ranks(self):
         """--launcher local: SIGTERM while the queries run stops the gateway and the ranks
         this machine started, and removes the gateway's folder."""
         with tempfile.TemporaryDirectory() as tmp:
+            self.local_session(Path(tmp), lambda session, runner: session.terminate())
+
+    def test_a_local_session_whose_runner_is_gone_stops(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            bench, "HEARTBEAT_EVERY", 1
+        ):
+            self.local_session(Path(tmp), self.kill_runner)
+
+    def test_the_job_starts_the_ranks_in_the_checkout(self):
+        """Only the watchdog runs in the background; mkdir and cd come first, in the job's shell."""
+        with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
-            checkout = tmp / "checkout"
-            for folder in (run_dir, home, bin_dir, checkout / "scripts"):
-                folder.mkdir(parents=True)
-            gateway = (
-                "import os, socket, time\n"
-                "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()\n"
-                "state = os.path.expanduser('~/.sirius/gateways/' + os.environ['SIRIUS_CLUSTER'])\n"
-                "os.makedirs(state)\n"
-                "open(state + '/gateway.conf', 'w').write('gateway=127.0.0.1:%d\\n' % s.getsockname()[1])\n"
-                f"open('{tmp}/gateway.pid', 'w').write(str(os.getpid()))\n"
-                "time.sleep(60)\n"
+            checkout, run_dir = tmp / "check out", tmp / "s1"
+            (checkout / "scripts").mkdir(parents=True)
+            run_dir.mkdir()
+            (checkout / "scripts" / "sirius_slurm.sbatch").write_text(
+                f"pwd > {shlex.quote(str(tmp / 'where'))}\n"
             )
-            fakes = {
-                checkout
-                / "scripts"
-                / "sirius_gateway.sh": f"exec python3 -c {shlex.quote(gateway)}",
-                checkout
-                / "scripts"
-                / "sirius_node.sh": f"echo $$ > {tmp}/node.pid; exec sleep 60",
-                bin_dir / "pixi": '[ "$1" = shell-hook ] || exec sleep 60',
-            }
-            for path, body in fakes.items():
-                path.write_text(f"#!/bin/sh\n{body}\n")
-                path.chmod(0o755)
             plan = make_plan(tmp)
             plan.update(
                 checkout=str(checkout),
-                launcher="local",
                 spill_dir=str(tmp / "spill"),
                 env={},
+                partition=None,
+                time_limit=None,
                 statement_timeout=None,
             )
-            (run_dir / "session.sh").write_text(bench.session_script(plan, run_dir))
-            env = {"PATH": f"{bin_dir}:/usr/sbin:/usr/bin:/bin", "HOME": str(home)}
-            session = subprocess.Popen(
-                ["bash", str(run_dir / "session.sh")],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            script = bench.session_script(plan, run_dir)
+            sbatch = next(
+                line for line in script.splitlines() if line.startswith("job=$(sbatch")
             )
-            for _ in range(100):
-                if (tmp / "node.pid").is_file():
-                    break
-                subprocess.run(["sleep", "0.1"])
-            subprocess.run(["sleep", "0.5"])
-            session.terminate()
-            self.assertEqual(session.wait(timeout=20), 143)
+            words = shlex.split(sbatch[len("job=$(") : sbatch.index(") ||")])
+            inner = words[words.index("--wrap") + 1]
+            job = subprocess.Popen(["sh", "-c", inner], cwd=tmp, start_new_session=True)
+            self.addCleanup(os.killpg, job.pid, signal.SIGKILL)
+            self.assertEqual(job.wait(timeout=10), 0)
+            self.assertEqual((tmp / "where").read_text().strip(), str(checkout))
             self.assertTrue((tmp / "spill").is_dir())
-            for name in ("gateway.pid", "node.pid"):
-                pid = int((tmp / name).read_text())
-                with self.assertRaises(ProcessLookupError, msg=name):
-                    os.kill(pid, 0)
-            self.assertEqual(list((home / ".sirius" / "gateways").iterdir()), [])
 
 
 class AnswerCheckTest(unittest.TestCase):
