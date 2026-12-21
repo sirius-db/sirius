@@ -133,6 +133,17 @@ TEST_CASE("sender counts, legal slots and resolved members are distinct",
   CHECK_THROWS_AS(match_fragment_edge(sender, root, &members), invalid_input_exception);
 }
 
+TEST_CASE("known conflicts are rejected even while membership is unresolved",
+          "[exchange][fragment_edges]")
+{
+  auto root         = receiver();
+  auto const sender = producer(i2, 0);
+  SECTION("attempt") { root.execution.lo ^= 1; }
+  SECTION("edge") { root.inputs.front().edge = 4; }
+  SECTION("target") { root.worker = 17; }
+  CHECK_THROWS_AS(match_fragment_edge(sender, root), invalid_input_exception);
+}
+
 TEST_CASE("a Gather checks both ends and the scope of its mapping", "[exchange][fragment_edges]")
 {
   auto sender  = producer(i2, 0);
@@ -185,6 +196,10 @@ TEST_CASE("invalid or underspecified columns fail at declaration", "[exchange][f
   SECTION("empty schema") { columns.clear(); }
   SECTION("duplicate column") { columns.push_back(columns.front()); }
   SECTION("placeholder") { columns.front().type = {}; }
+  SECTION("unrecognized type")
+  {
+    columns.front().type = logical_type::make(static_cast<type_id>(255));
+  }
   SECTION("nested type") { columns.front().type = logical_type::make(type_id::STRUCT); }
   SECTION("missing precision") { columns.front().type = logical_type::make_decimal(0, 0); }
   SECTION("too wide") { columns.front().type = logical_type::make_decimal(39, 0); }

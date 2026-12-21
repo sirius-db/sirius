@@ -8,6 +8,7 @@ target_sources(
           exchange_service_channel.cpp
           fabric.cpp
           fabric_memory.cpp
+          fragment_edges.cpp
           messages.cpp
           nixl_fabric.cpp
           path_choice.cpp
