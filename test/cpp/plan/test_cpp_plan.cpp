@@ -529,3 +529,35 @@ TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state the
   refused(scan.top_n(10, twice), "Duplicate sort key column");
   refused(scan.top_n(10, outside), "Sort key column is out of range");
 }
+
+TEST_CASE("C++ Float32 aggregates widen sums and means and preserve extrema types",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  for (bool nullable : {false, true}) {
+    const Field fields[] = {{"sample", DataType::float32, nullable}};
+    auto scan = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+    const Measure measures[] = {{AggregateFunction::sum, 0, "total"},
+                                {AggregateFunction::avg, 0, "mean"},
+                                {AggregateFunction::min, 0, "least"},
+                                {AggregateFunction::max, 0, "greatest"},
+                                {AggregateFunction::count, 0, "count"}};
+    auto grouped             = scan.aggregate(AggregatePhase::single, {}, measures);
+    REQUIRE(grouped.has_value());
+    auto schema = grouped->node().schema();
+    CHECK(schema.field(0)->type == DataType::float64);
+    CHECK(schema.field(1)->type == DataType::float64);
+    CHECK(schema.field(2)->type == DataType::float32);
+    CHECK(schema.field(3)->type == DataType::float32);
+    CHECK(schema.field(4)->type == DataType::int64);
+    for (std::size_t i = 0; i < 4; ++i) {
+      CHECK(schema.field(i)->nullable);
+    }
+    CHECK_FALSE(schema.field(4)->nullable);
+    auto plan = Plan::from_root(grouped->output("result").value());
+    REQUIRE(plan.has_value());
+    CHECK(plan->describe()->ends_with(
+      "Output: \"total\": Float64?, \"mean\": Float64?, \"least\": Float32?, "
+      "\"greatest\": Float32?, \"count\": Int64\n"));
+  }
+}

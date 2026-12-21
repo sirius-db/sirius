@@ -334,8 +334,8 @@ std::string describer::tree_text(const sirius_plan_node& node,
 std::optional<sirius_data_type> measure_type(sirius_aggregate_function function,
                                              sirius_data_type input) noexcept
 {
-  bool const number =
-    input == SIRIUS_TYPE_INT32 || input == SIRIUS_TYPE_INT64 || input == SIRIUS_TYPE_FLOAT64;
+  bool const number = input == SIRIUS_TYPE_INT32 || input == SIRIUS_TYPE_INT64 ||
+                      input == SIRIUS_TYPE_FLOAT32 || input == SIRIUS_TYPE_FLOAT64;
   switch (function) {
     case SIRIUS_AGGREGATE_COUNT_STAR:
     case SIRIUS_AGGREGATE_COUNT: return SIRIUS_TYPE_INT64;
@@ -343,7 +343,8 @@ std::optional<sirius_data_type> measure_type(sirius_aggregate_function function,
     case SIRIUS_AGGREGATE_MAX: return input;
     case SIRIUS_AGGREGATE_SUM:
       if (!number) { return std::nullopt; }
-      return input == SIRIUS_TYPE_FLOAT64 ? SIRIUS_TYPE_FLOAT64 : SIRIUS_TYPE_INT64;
+      return input == SIRIUS_TYPE_INT32 || input == SIRIUS_TYPE_INT64 ? SIRIUS_TYPE_INT64
+                                                                      : SIRIUS_TYPE_FLOAT64;
     case SIRIUS_AGGREGATE_AVG:
       if (!number) { return std::nullopt; }
       return SIRIUS_TYPE_FLOAT64;

@@ -179,13 +179,13 @@ pub type _bindgen_ty_8 = ::core::ffi::c_uint;
  - COUNT counts the values that are not NULL, of a column of any type. It is Int64 and not
    nullable.
  - MIN and MAX give the least and the greatest value of a column of any type, where false is
-   less than true. They have the column's type and are nullable. What they give over a Float64
-   column that holds NaN is not specified yet.
- - SUM adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an Int64
-   column is Int64, the sum of a Float64 column is Float64, and both are nullable. A sum of
+   less than true. They have the column's type and are nullable. What they give over a Float32
+   or Float64 column that holds NaN is not specified yet.
+ - SUM adds the values of an Int32, Int64, Float32 or Float64 column. Integer inputs produce
+   Int64; floating-point inputs produce Float64. Both results are nullable. A sum of
    integers that does not fit in Int64 fails the query. A selector of the overflow behaviour,
    an error or wrapping to begin with, is a later addition, as for sirius_expression_binary().
- - AVG gives the mean of an Int32, Int64 or Float64 column. It is Float64 and nullable.
+ - AVG gives the mean of an Int32, Int64, Float32 or Float64 column. It is Float64 and nullable.
 
  A SUM or an AVG of a column of another type is refused.*/
 #[repr(C)]

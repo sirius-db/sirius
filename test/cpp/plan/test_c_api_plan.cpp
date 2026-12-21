@@ -1823,11 +1823,10 @@ TEST_CASE("C measures state their type over every input type and refuse an undef
         "Boolean?, Int32?, Int64?, Float64?, String?, Date32?, Float32?");
   CHECK(over_each_type(SIRIUS_AGGREGATE_SUM) ==
         "Sum column is not a number, Int64?, Int64?, Float64?, Sum column is not a number, "
-        "Sum column is not a number, Sum column is not a number");
+        "Sum column is not a number, Float64?");
   CHECK(over_each_type(SIRIUS_AGGREGATE_AVG) ==
         "Average column is not a number, Float64?, Float64?, Float64?, "
-        "Average column is not a number, Average column is not a number, Average column is not a "
-        "number");
+        "Average column is not a number, Average column is not a number, Float64?");
   // A count of rows reads no column, so its column is not checked.
   CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT_STAR) ==
         "Int64, Int64, Int64, Int64, Int64, Int64, Int64");
