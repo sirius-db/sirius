@@ -3,12 +3,12 @@ target_sources(
   PRIVATE all_gather.cpp
           batch_io.cpp
           distributed_session.cpp
+          exchange_contract.cpp
           exchange_runtime.cpp
           exchange_service.cpp
           exchange_service_channel.cpp
           fabric.cpp
           fabric_memory.cpp
-          fragment_edges.cpp
           messages.cpp
           nixl_fabric.cpp
           path_choice.cpp

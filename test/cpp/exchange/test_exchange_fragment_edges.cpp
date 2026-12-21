@@ -15,7 +15,7 @@
  */
 
 #include "catch.hpp"
-#include "exchange/fragment_edges.hpp"
+#include "exec/fragment_edges.hpp"
 #include "sirius/exception.hpp"
 
 #include <cstdint>
@@ -32,6 +32,9 @@ using Catch::Matchers::ContainsSubstring;
 using sirius::invalid_input_exception;
 using sirius::logical_type;
 using sirius::type_id;
+using sirius::exec::final_result;
+using sirius::exec::fragment_edges;
+using sirius::exec::ordinary_output;
 
 // One recorded Q6 shape, with synthetic logical workers. i1 and i3 shared a process.
 // The translated FP64 column says nothing about the accuracy of the partial SUM.

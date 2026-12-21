@@ -21,7 +21,8 @@
 
 #include <cstdint>
 #include <optional>
-#include <variant>
+#include <set>
+#include <span>
 #include <vector>
 
 namespace sirius::exchange {
@@ -37,7 +38,7 @@ struct exchange_column {
 };
 using exchange_schema = std::vector<exchange_column>;
 
-/// One inbox, keyed by the fragment's execution, this edge and the fragment's worker.
+/// Input contract for one logical inbox. Its receiving worker is supplied by the input port.
 struct exchange_input {
   edge_id edge{};
   exchange_schema schema;
@@ -62,45 +63,54 @@ struct exchange_output {
   bool ordered             = false;
 };
 
-/// A stream output handled by the caller's ordinary stream path.
-struct ordinary_output {};
-/// A result returned to the host.
-struct final_result {};
-
-/// Independent declaration for one host-supplied attempt and logical worker. Only the root
-/// chooses an output role. An internal sink in the same plan leaves that role unchanged.
-struct fragment_edges {
+/// Borrow a contract for validation without copying its schema or its host's identity into it.
+/// The contract must outlive the port view.
+struct input_port {
   execution_id execution;
-  worker_t worker{};  ///< Logical worker of this fragment, independent of placement.
-  std::vector<exchange_input> inputs;
-  std::variant<ordinary_output, final_result, exchange_output> output;
+  worker_t receiver;
+  exchange_input const& contract;
+
+  [[nodiscard]] inbox_key inbox() const noexcept { return {execution, contract.edge, receiver}; }
 };
 
-/// The host attests the complete slot-to-worker mapping for one inbox. It can supply the layout
-/// directly or confirm previously declared slots. The host checks actual instance identities.
-/// Keep entries separate until validation so two assignments cannot overwrite each other.
+struct output_port {
+  execution_id execution;
+  worker_t sender;
+  exchange_output const& contract;
+};
+
+/// A position and logical worker in one inbox's layout. The caller scopes claims to that inbox.
+struct sender_claim {
+  worker_t slot{};
+  worker_t worker{};
+};
+
+/// The host verifies instance identities and supplies a complete assignment for this inbox.
+/// Preserve individual entries so validation can detect duplicate assignments.
 struct resolved_members {
-  struct sender {
-    worker_t slot{};
-    worker_t worker{};
-  };
   inbox_key inbox;
-  std::vector<sender> senders;
+  std::vector<sender_claim> senders;
 };
 
-/// Check a single declaration without waiting for its peers or resolving any senders.
-/// An output targeting the fragment's own inbox must match its schema and any known slots.
-/// @throws invalid_input_exception for malformed or unsupported declarations.
-void validate_fragment_edges(fragment_edges const& fragment);
+/// Each port can be checked independently. Invalid or unsupported contracts throw
+/// invalid_input_exception in all validation and matching functions below.
+void validate_input(input_port input);
+void validate_output(output_port output);
 
-/// Check the producer and any sender the consumer declares for this same inbox. The mapping
-/// must agree with both claims. Without one, return nullopt after checking all known facts.
-/// A key confirms logical compatibility for this pair only. No endpoint is bound and no data
-/// is admitted here.
-/// @throws invalid_input_exception for any known conflict, including an incomplete mapping.
-[[nodiscard]] std::optional<stream_key> match_fragment_edge(
-  fragment_edges const& producer,
-  fragment_edges const& consumer,
-  resolved_members const* members = nullptr);
+/// Check a trusted roster against this input and all known claims for its inbox. Only after
+/// validating the slot assignments, return the logical workers. No producer plan is required.
+/// This does not verify peer schemas or bind a consumer.
+[[nodiscard]] std::set<worker_t> validate_members(input_port input,
+                                                  resolved_members const& members,
+                                                  std::span<sender_claim const> known_claims = {});
+
+/// Additional claims must belong to this inbox. Identical claims count once. Reject known
+/// conflicts even without a roster. Otherwise return nullopt until a complete mapping is
+/// supplied. A stream key confirms only this pair's logical compatibility.
+[[nodiscard]] std::optional<stream_key> match_exchange(
+  output_port output,
+  input_port input,
+  resolved_members const* members            = nullptr,
+  std::span<sender_claim const> known_claims = {});
 
 }  // namespace sirius::exchange
