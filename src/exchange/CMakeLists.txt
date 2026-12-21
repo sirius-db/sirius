@@ -3,8 +3,10 @@ target_sources(
   PRIVATE all_gather.cpp
           attempt_directory.cpp
           batch_io.cpp
+          batch_retirement.cpp
           bounded_inbox.cpp
           distributed_session.cpp
+          exchange_background.cpp
           exchange_runtime.cpp
           exchange_service.cpp
           exchange_service_channel.cpp
@@ -13,6 +15,7 @@ target_sources(
           messages.cpp
           nixl_fabric.cpp
           path_choice.cpp
+          runtime_maintenance.cpp
           static_stream_registry.cpp
           stream_key.cpp
           worker_control.cpp
