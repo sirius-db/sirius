@@ -139,6 +139,72 @@ TEST_CASE("a fragment sending to its own inbox checks both declarations locally"
   }
 }
 
+TEST_CASE("a self-send respects either view's inbox layout in both directions",
+          "[exchange][fragment_edges][shared_inbox]")
+{
+  auto count_only                     = receiver();
+  count_only.output                   = producer(i1, 0).output;
+  auto layout                         = count_only;
+  layout.inputs.front().logical_slots = std::vector<worker_t>{0, 9};
+
+  CHECK_FALSE(match_fragment_edge(layout, count_only));
+  CHECK_FALSE(match_fragment_edge(count_only, layout));
+  resolved_members members{inbox, {{0, i1}, {1, i2}}};
+  CHECK_THROWS_AS(validate_fragment_members(layout, members), invalid_input_exception);
+  CHECK_THROWS_AS(match_fragment_edge(layout, count_only, &members), invalid_input_exception);
+  CHECK_THROWS_AS(match_fragment_edge(count_only, layout, &members), invalid_input_exception);
+
+  members.senders.back().slot = 9;
+  stream_key const key{attempt, 3, i1, i1};
+  CHECK(match_fragment_edge(layout, count_only, &members) == key);
+  CHECK(match_fragment_edge(count_only, layout, &members) == key);
+
+  // The more detailed layout cannot replace the other view's schema check.
+  count_only.output                                 = final_result{};
+  count_only.inputs.front().schema.front().nullable = false;
+  CHECK_THROWS_AS(match_fragment_edge(layout, count_only, &members), invalid_input_exception);
+}
+
+TEST_CASE("two declarations of one inbox must agree before a roster arrives",
+          "[exchange][fragment_edges][shared_inbox]")
+{
+  auto a   = receiver();
+  a.output = producer(i1, 0).output;
+  auto b   = a;
+  SECTION("different counts")
+  {
+    b.inputs.front().expected_count = 3;
+    CHECK_THROWS_AS(match_fragment_edge(a, b), invalid_input_exception);
+    CHECK_THROWS_AS(match_fragment_edge(b, a), invalid_input_exception);
+  }
+  SECTION("only the set of slots matters")
+  {
+    a.inputs.front().logical_slots = std::vector<worker_t>{0, 9};
+    b.inputs.front().logical_slots = std::vector<worker_t>{0, 1};
+    CHECK_THROWS_AS(match_fragment_edge(a, b), invalid_input_exception);
+    CHECK_THROWS_AS(match_fragment_edge(b, a), invalid_input_exception);
+
+    b.inputs.front().logical_slots = std::vector<worker_t>{9, 0};
+    CHECK_FALSE(match_fragment_edge(a, b));
+    CHECK_FALSE(match_fragment_edge(b, a));
+    resolved_members const members{inbox, {{0, i1}, {9, i2}}};
+    CHECK(match_fragment_edge(a, b, &members) == stream_key{attempt, 3, i1, i1});
+    CHECK(match_fragment_edge(b, a, &members) == stream_key{attempt, 3, i1, i1});
+  }
+}
+
+TEST_CASE("a producer's other inboxes do not constrain the receiver",
+          "[exchange][fragment_edges][shared_inbox]")
+{
+  auto sender   = producer(i1, 0);
+  sender.inputs = {{.edge = 3, .schema = partial_sum(), .expected_count = 1}};
+  SECTION("same edge on another worker") { sender.worker = i2; }
+  SECTION("different edge on the same worker") { sender.inputs.front().edge = 4; }
+  resolved_members const members{inbox, {{0, sender.worker}, {1, i3}}};
+  CHECK(match_fragment_edge(sender, receiver(), &members) ==
+        stream_key{attempt, 3, sender.worker, i1});
+}
+
 TEST_CASE("known senders to one inbox must agree before and after resolution",
           "[exchange][fragment_edges][sender_claims]")
 {
