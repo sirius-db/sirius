@@ -37,14 +37,14 @@ enum class Comparison : sirius_comparison {
 /// bool is_scan = scan->kind() == sirius::PlanNodeKind::parquet_scan;
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
-  parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
-  filter       = SIRIUS_NODE_FILTER,
-  output       = SIRIUS_NODE_OUTPUT,
-  aggregate    = SIRIUS_NODE_AGGREGATE,
-  project      = SIRIUS_NODE_PROJECT,
-  sort         = SIRIUS_NODE_SORT,
-  top_n        = SIRIUS_NODE_TOP_N,
-  hash_join = SIRIUS_NODE_HASH_JOIN,
+  parquet_scan     = SIRIUS_NODE_PARQUET_SCAN,
+  filter           = SIRIUS_NODE_FILTER,
+  output           = SIRIUS_NODE_OUTPUT,
+  aggregate        = SIRIUS_NODE_AGGREGATE,
+  project          = SIRIUS_NODE_PROJECT,
+  sort             = SIRIUS_NODE_SORT,
+  top_n            = SIRIUS_NODE_TOP_N,
+  hash_join        = SIRIUS_NODE_HASH_JOIN,
   nested_loop_join = SIRIUS_NODE_NESTED_LOOP_JOIN
 };
 
@@ -813,7 +813,9 @@ class Relation {
       case PlanNodeKind::aggregate:
       case PlanNodeKind::project:
       case PlanNodeKind::sort:
-      case PlanNodeKind::top_n: return Relation(node);
+      case PlanNodeKind::top_n:
+      case PlanNodeKind::hash_join:
+      case PlanNodeKind::nested_loop_join: return Relation(node);
       case PlanNodeKind::output: return std::nullopt;
     }
     return std::nullopt;
