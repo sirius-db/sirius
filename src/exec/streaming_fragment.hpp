@@ -81,6 +81,8 @@ struct fragment_spec {
 
 /// The execution window ends before run() or wait() returns. The fragment owns the
 /// repositories and the engine (including the plan), keeping queued output pullable.
+/// Keep the owning Connection, its ClientContext and the registered SiriusContext alive
+/// through fragment destruction. The engine still borrows the runtime in its destructor.
 class streaming_fragment {
  public:
   /// Validates the spec and creates one repository per output stream.
@@ -114,16 +116,18 @@ class streaming_fragment {
   /// @throws whatever the engine's execution raises.
   void run();
 
-  /// Submit one execution on an exclusively borrowed, idle connection. The caller must
-  /// keep the connection alive and otherwise unused (except Interrupt()) until wait() or
-  /// destruction. Synchronous rejection leaves the phase unchanged and skips on_complete.
+  /// Lend an idle connection exclusively from start() through the join in wait() or
+  /// destruction. Submission resets the previous query's interrupt state. After acceptance
+  /// only Interrupt() may use the connection concurrently. Use the token for earlier stops.
+  /// Synchronous rejection leaves the phase unchanged and skips on_complete.
   /// Once accepted, the execution owner calls on_complete once after transaction cleanup,
   /// possibly before start() returns. The callback may signal other threads, but must not
   /// wait on, destroy or otherwise access this fragment. Its exceptions are contained.
   void start(std::function<void(std::exception_ptr)> on_complete = {}, cancel_token token = {});
 
-  /// Join once, rethrowing the final error. Read outputs as after run(). Dropping an
-  /// outstanding fragment requests stop and joins, including the completion callback.
+  /// Join once, including the callback, then rethrow any final error. The connection may
+  /// be reused after joining. The fragment retains its engine and outputs as after run().
+  /// Dropping an outstanding fragment requests stop and joins before destroying either.
   void wait();
 
   /// Move every parked batch on `source`'s output `source_stream_id` into this fragment's
@@ -190,7 +194,7 @@ class streaming_fragment {
   // Declaration order is the lifetime contract (destroyed in reverse): repositories and
   // `_result_plan` (referenced by a RESULT_COLLECTOR) outlive the plan, and `_session` dies
   // before the operators it borrows. `_plan_root` holds the plan from build() until run() moves
-  // it into `_engine`.
+  // it into `_engine`. Joining releases the connection loan but leaves these members intact.
   std::map<stream_id_t, std::shared_ptr<cucascade::shared_data_repository>> _output_repos;
   duckdb::shared_ptr<sirius::sirius_prepared_statement_data> _result_plan;
   duckdb::unique_ptr<duckdb::QueryResult> _result;

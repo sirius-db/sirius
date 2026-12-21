@@ -200,19 +200,32 @@ use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` referen
 
 ### Internal asynchronous execution
 
-After the build transaction ends, internal callers can lend the fragment an idle connection
-exclusively and call `start(on_complete, token)` followed by `wait()`. Keep the connection alive
-and unused except for `Interrupt()` until the join. Inputs must already be closed. Validation
-and thread creation can throw synchronously, leaving the built fragment runnable without a
-notification. Once the thread starts, it owns the execution transaction, waits for admission,
-runs the plan and retires the window. A cancellation token or a connection interrupt can stop
-the work. Neither signal proves that retirement has finished.
+After the build transaction ends and all inputs are closed, lend the fragment an idle
+connection exclusively from `start(on_complete, token)` through the join in `wait()` or
+destruction. On the calling thread, `start()` resets the previous query's interrupt state
+before creating the worker. This clears a stale interrupt and re-enables interrupts after
+an explicit `COMMIT`. Validation or thread creation failure preserves the connection state
+and fragment phase, with no notification.
+
+Successful thread creation accepts the execution. Only `Connection::Interrupt()` may use the
+connection concurrently after acceptance. Use the token for cancellation before submission.
+The worker starts its own transaction without resetting interrupts, waits for admission,
+runs the plan and retires the window. Both stop signals work during admission and execution.
+Neither signal proves that retirement has finished.
 
 The execution thread invokes the optional callback once after transaction cleanup, with a null
 exception pointer on success or the final exception on failure. It can run before `start()`
 returns. Use the callback for notification only. It must never access, wait on or destroy the
 fragment. A callback exception cannot change the outcome. Call `wait()` once to join and
 rethrow any failure, then use `take_result()` or `pull()` as after a successful `run()`.
+
+After the join, the host can reuse the connection and the retired window's admission slot,
+including for another fragment built in the same transaction. Keep the owning connection,
+its DuckDB `ClientContext` and its registered `SiriusContext` alive through fragment destruction.
+The fragment keeps its output repositories and the engine that owns the plan. Its stream
+session is destroyed before the engine, whose destructor still accesses the runtime. The
+repositories outlive the engine. If a caller takes a result or pulls a batch, it must keep
+any backing resources that output borrows alive until it releases the output.
 
 Both modes use `exec::execute_once` in `src/exec/execution_driver.hpp`. The Native Plan API
 also uses this function and shares `submit_execution` with `start()`. The native engine is local

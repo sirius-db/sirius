@@ -332,17 +332,23 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
                                cancel_token token)
 {
   auto& runtime = claim_execution("start()");
+  if (_context.transaction.HasActiveTransaction() || !_context.transaction.IsAutoCommit()) {
+    _phase = phase::built;
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: start() needs an idle connection without a transaction");
+  }
+
+  // Start a fresh query while the caller still owns the idle connection. DuckDB can
+  // leave interrupts suppressed after COMMIT or set after a previous cancellation.
+  // Resetting on the worker could erase an interrupt sent just after submission.
+  auto const previous_interrupt =
+    _context.interrupt_state.exchange(duckdb::ClientInterruptState::NOT_INTERRUPTED);
   try {
-    if (_context.transaction.HasActiveTransaction() || !_context.transaction.IsAutoCommit()) {
-      throw sirius::invalid_input_exception(
-        "streaming_fragment: start() needs an idle connection without a transaction");
-    }
     _worker = submit_execution(
       [this, &runtime, token = std::move(token)](
         std::stop_token stop) mutable -> std::exception_ptr {
         std::stop_callback cancel(stop, [&token] { token.cancel(); });
-        // The client is exclusively borrowed. Begin on this thread without clearing an
-        // interrupt that may already have arrived between submission and admission.
+        // Unlike RunFunctionInTransaction, BeginTransaction preserves pending interrupts.
         auto& transaction = _context.transaction;
         try {
           transaction.BeginTransaction();
@@ -377,8 +383,9 @@ void streaming_fragment::start(std::function<void(std::exception_ptr)> on_comple
         }
       });
   } catch (...) {
-    // Thread creation did not commit. The plan still belongs to this fragment.
-    _phase = phase::built;
+    // No worker took ownership. Restore the caller's state before allowing a retry.
+    _context.interrupt_state = previous_interrupt;
+    _phase                   = phase::built;
     throw;
   }
 }
