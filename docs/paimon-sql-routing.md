@@ -75,6 +75,49 @@ requested snapshot has expired, the query must fail. A new unqualified
 query may see a more recent snapshot. Distributed planning is outside
 this check.
 
+## Host memory and open files
+
+Sirius requests one HOST reservation before the SDK returns the file plan.
+It limits each HOST space by its stop and trigger thresholds and leaves at
+least one allocator block per GPU downgrade worker below the reservation
+limit. The statement uses the smaller of its configured query share and the
+remaining room on the selected NUMA node, rounded down to whole blocks.
+The allocator already counts outstanding reservations in usage.
+
+Each scan needs a 16 MiB planning pool. From the remaining bytes, Sirius
+budgets equal shares for live scan positions, downstream pipeline slots and
+downgrade workers. Scan positions include one per scan and the shared
+execution and lookahead slots. Independent reads also respect the number
+of groups that can hold open files. The request leaves at least one block
+outside the scan even after rounding. A large file may use more than one
+position's estimated share if the other scans can still make progress.
+The reservation stays in force until its last owner releases it. Smaller
+groups reduce live charges but do not return unused credit to the allocator.
+
+On Linux, the soft open-file limit and the descriptors already in use can
+change batch width. Sirius aims to leave one future open per pipeline,
+metadata and downgrade worker. Under pressure it preserves at least one
+spare descriptor and reduces the number of live groups. A local file can
+need both buffered and direct descriptors. Each deletion-vector scan also
+needs an independent index open. Other processes or threads can still
+cause a later open to fail.
+
+Merge-on-read keeps its existing limits of 8 runs and 8 files, 64 MiB
+compressed input, 80 MiB HOST, 1440 MiB device decode budget, 2 MiB per
+footer and 224 MiB workspace. A merge group must fit whole. Independent
+reads retain the 2 MiB serialized footer check. The per-file allowance
+is capped by the file's possible footer extent and does not measure parser
+memory.
+
+With `SIRIUS_PAIMON_TRACE`, compare `fd_limit`, `fd_headroom` (including
+the directory probe in the open count), `fd_reserved`, `fd_query_limit`,
+`handle_share` and `max_live_groups` between runs. The bind event separates
+the HOST allocator snapshot (`host_available`), usable query share
+(`host_share`), logical request (`host_retained`), rounded request
+(`host_requested`) and grant (`host_granted`). These fields do not report
+peak usage. Compare the same configuration and file limit when measuring
+the effect of batching.
+
 ## Run the routing checks
 
 The standalone routing checks require a GPU test environment and no

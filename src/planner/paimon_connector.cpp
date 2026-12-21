@@ -56,7 +56,10 @@ constexpr uint64_t pool_bytes = 16 * mib;
 // workspace and per-run bounds independent of raw file batching.
 constexpr pq::group_limits merge_limits{8, 64 * mib, 80 * mib, 1440 * mib, 2 * mib, 224 * mib};
 
-uint64_t file_headroom()
+struct fd_snapshot {
+  uint64_t limit, free;
+};
+fd_snapshot file_headroom()
 {
   struct rlimit limit{};
   if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
@@ -71,7 +74,7 @@ uint64_t file_headroom()
     if (entry->d_name[0] != '.' && remaining) --remaining;
   }
   if (errno) throw std::runtime_error("Cannot count Paimon open file descriptors");
-  return remaining;
+  return {limit.rlim_cur, remaining};
 }
 using plan_ptr = duckdb::unique_ptr<duckdb::LogicalOperator>;
 struct retained_scan final : duckdb::FunctionData {
@@ -79,7 +82,9 @@ struct retained_scan final : duckdb::FunctionData {
   paimon_split_decision route;
   std::vector<int32_t> optimized_ids;
   size_t slot;
-  uint64_t fd_headroom{}, max_live_groups{};
+  fd_snapshot descriptors{};
+  uint64_t fd_reserved{}, fd_query_limit{}, max_live_groups{};
+  uint64_t host_available{}, host_share{}, host_retained{}, host_block{}, downgrade_workers{};
   pq::group_limits group_limits{};
   std::optional<paimon_query_budget> budget;
   uintptr_t identity;
@@ -299,7 +304,15 @@ void trace_binding(retained_scan const& scan,
       !yyjson_mut_obj_add_uint(d, root, "scan_id", scan.scan_id) ||
       !yyjson_mut_obj_add_uint(d, root, "host_requested", admission.c_requested) ||
       !yyjson_mut_obj_add_uint(d, root, "host_granted", admission.c_obtained) ||
-      !yyjson_mut_obj_add_uint(d, root, "fd_headroom", scan.fd_headroom) ||
+      !yyjson_mut_obj_add_uint(d, root, "host_available", scan.host_available) ||
+      !yyjson_mut_obj_add_uint(d, root, "host_share", scan.host_share) ||
+      !yyjson_mut_obj_add_uint(d, root, "host_retained", scan.host_retained) ||
+      !yyjson_mut_obj_add_uint(d, root, "host_block", scan.host_block) ||
+      !yyjson_mut_obj_add_uint(d, root, "downgrade_workers", scan.downgrade_workers) ||
+      !yyjson_mut_obj_add_uint(d, root, "fd_limit", scan.descriptors.limit) ||
+      !yyjson_mut_obj_add_uint(d, root, "fd_headroom", scan.descriptors.free) ||
+      !yyjson_mut_obj_add_uint(d, root, "fd_reserved", scan.fd_reserved) ||
+      !yyjson_mut_obj_add_uint(d, root, "fd_query_limit", scan.fd_query_limit) ||
       !yyjson_mut_obj_add_uint(d, root, "max_live_groups", scan.max_live_groups) ||
       !yyjson_mut_obj_add_uint(d, root, "handle_share", scan.group_limits.handle_share) ||
       !yyjson_mut_obj_add_uint(d, root, "group_host_limit", scan.group_limits.host_bytes) ||
@@ -568,7 +581,9 @@ plan_ptr copy_paimon_query(plan_ptr& root,
   if (hosts.empty()) throw duckdb::InvalidInputException("Missing Paimon HOST space");
   // Match prepare_statement_resources' provider and target, without reserving twice.
   sm::host_reservation_provider provider(memory_manager);
-  auto block = provider.allocation_granularity(hosts.front()->get_id());
+  auto const target    = hosts.front()->get_id();
+  auto block           = provider.allocation_granularity(target);
+  auto const available = hosts.front()->get_available_memory();
   auto const resources =
     resolve_paimon_resources(config.get_memory_space_configs(),
                              config.max_concurrent_queries(),
@@ -580,8 +595,8 @@ plan_ptr copy_paimon_query(plan_ptr& root,
                              [&](int node) {
                                return provider.allocation_granularity(
                                  sm::memory_space_id{cucascade::memory::Tier::HOST, node});
-                             });
-  paimon_host_request host;
+                             },
+                             {target.device_id, available});
   size_t dv = 0, merges = 0;
   for (auto& item : guard.scans) {
     auto& get  = item.candidate->Cast<duckdb::LogicalGet>();
@@ -593,14 +608,23 @@ plan_ptr copy_paimon_query(plan_ptr& root,
   }
   auto const headroom = file_headroom();
   auto const fd       = resources.source_handles(
-    headroom, config.max_concurrent_queries(), n, dv, merges, merge_limits.files);
+    headroom.free, config.max_concurrent_queries(), n, dv, merges, merge_limits.files);
+  auto const requested =
+    resources.host_request(n,
+                           merges,
+                           merges == n ? fd.merge.live_groups : fd.independent.live_groups,
+                           pool_bytes,
+                           merge_limits.host_bytes);
+  auto const net = requested - n * pool_bytes;
   for (auto* scan : scans) {
     auto& limits = scan->group_limits;
     if (scan->route == paimon_split_decision::merge) {
       limits = merge_limits;
     } else {
-      limits.device_bytes    = resources.hard;
-      limits.workspace_bytes = (scan->route == paimon_split_decision::raw ? 64 : 160) * mib;
+      limits.host_bytes       = net;
+      limits.compressed_bytes = net;
+      limits.device_bytes     = resources.hard;
+      limits.workspace_bytes  = (scan->route == paimon_split_decision::raw ? 64 : 160) * mib;
       // Temporary serialized-footer guard only. The reader bounds serialized
       // lengths per input. This is not a bound on parsed metadata.
       limits.footer_bytes_per_file = 2 * mib;
@@ -608,30 +632,17 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     auto const& files     = scan->route == paimon_split_decision::merge ? fd.merge : fd.independent;
     limits.handle_share   = files.handles;
     scan->max_live_groups = files.live_groups;
-    scan->fd_headroom     = headroom;
-    limits.grant_limit    = resources.hard;
+    scan->descriptors     = headroom;
+    scan->fd_reserved     = fd.reserved;
+    scan->fd_query_limit  = fd.query_limit;
+    scan->host_available  = available;
+    scan->host_share      = resources.host;
+    scan->host_retained   = requested;
+    scan->host_block      = resources.block;
+    scan->downgrade_workers  = resources.downgrade_workers;
+    limits.grant_limit       = resources.hard;
     limits.execution_slots   = resources.execution_slots;
     limits.preparation_depth = resources.window;
-    if (scan->route == paimon_split_decision::merge) {
-      // Retain the original merge envelope. Layout construction and
-      // resident bytes need space even with just one group of open files.
-      host.add_scan(pool_bytes, limits.host_bytes);
-    } else {
-      host.add_scan(pool_bytes,
-                    resources.input_target(limits.workspace_bytes, files.live_groups),
-                    files.live_groups);
-    }
-  }
-  auto const requested = host.bytes(resources);
-  auto const net       = host.group_limit(requested);
-  for (auto* scan : scans) {
-    auto& limits = scan->group_limits;
-    // The budget deducts resident layouts, other protected floors and live
-    // groups. A single input can use more than its estimated position.
-    if (scan->route != paimon_split_decision::merge) {
-      limits.host_bytes       = net;
-      limits.compressed_bytes = net;
-    }
     slots[scan->slot] = {pool_bytes, limits.host_bytes, resources.hard, scan->max_live_groups};
   }
   paimon_query_budget budget(

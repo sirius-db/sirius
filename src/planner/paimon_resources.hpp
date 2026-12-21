@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <variant>
@@ -19,13 +20,8 @@ struct paimon_resources {
   uint64_t host, hard, stop, trigger, limit_share;
   size_t execution_slots, window;
 
-  // Whole compressed inputs also occupy device space. Estimate one parallel
-  // position at the query's soft share. This is NOT a per-group refusal line.
-  uint64_t input_target(uint64_t workspace, size_t live) const
-  {
-    auto soft = std::min({stop, trigger, limit_share});
-    return std::min(workspace, std::max<uint64_t>(1, soft / std::min(execution_slots, live)));
-  }
+  size_t downgrade_workers, metadata_workers;
+  uint64_t block;
 
   struct file_budget {
     size_t live_groups;
@@ -34,6 +30,7 @@ struct paimon_resources {
 
   struct statement_files {
     file_budget independent, merge;
+    uint64_t reserved, query_limit;
   };
 
   // SDK index reads serialize per DV plan. Protect one index open per
@@ -43,17 +40,28 @@ struct paimon_resources {
   {
     if (!queries || !scans || merges > scans || dv > scans - merges || !merge_files)
       throw std::invalid_argument("Invalid Paimon file handle consumers");
-    auto total = free / queries;
-    if (total < dv || (total - dv) / scans < 2)
-      throw std::invalid_argument("Insufficient Paimon file handle headroom");
-    total -= dv;
-    auto raw       = scans - merges;
-    auto peak      = memory::saturating_mul(2, merge_files);
-    auto positions = memory::saturating_add(execution_slots, window);
+    // Budget one future open per other worker across the process. Under
+    // pressure, keep at least one spare and one local data open per scan.
+    // The current snapshot already excludes all currently open descriptors.
+    auto others = memory::saturating_add(
+      execution_slots, memory::saturating_add(metadata_workers, downgrade_workers));
+    auto floor =
+      memory::saturating_mul(queries, memory::saturating_add(dv, memory::saturating_mul(scans, 2)));
+    if (free <= floor) throw std::invalid_argument("Insufficient Paimon file handle headroom");
+    statement_files result{};
+    // A merge group cannot shed files to make room for more readers.
+    // Protect its full envelope when possible, then check the actual split.
+    auto peak         = memory::saturating_mul(2, merge_files);
+    auto protected_fd = memory::saturating_add(
+      floor, memory::saturating_mul(queries, memory::saturating_mul(merges, peak - 2)));
+    result.reserved    = std::min<uint64_t>(others, free - std::min(free - 1, protected_fd));
+    result.query_limit = (free - result.reserved) / queries;
+    auto total         = result.query_limit - dv;
+    auto raw           = scans - merges;
+    auto positions     = memory::saturating_add(execution_slots, window);
     // Do not let a smaller concurrent prefix split a single merge group.
     // Give each merge scan up to its worst single open before sharing spare
     // capacity, always leaving one data open for each independent scan.
-    statement_files result{};
     if (merges) {
       auto each    = std::max(total / scans, std::min<uint64_t>(peak, (total - 2 * raw) / merges));
       auto live    = std::min(positions, std::max<size_t>(1, each / peak));
@@ -67,6 +75,33 @@ struct paimon_resources {
     }
     return result;
   }
+
+  // One statement reservation, before SDK planning. Budget a share for
+  // downstream execution and spills alongside the scan positions. Only the
+  // ledger rounds the request up. Keep at least one block outside it.
+  uint64_t host_request(
+    size_t scans, size_t merges, size_t live, uint64_t pool, uint64_t merge_group) const
+  {
+    auto pools = memory::saturating_mul(scans, pool);
+    if (!scans || merges > scans || !live || pools >= host || host - pools <= block)
+      throw std::invalid_argument("Paimon HOST share cannot fund pools, input and spill headroom");
+    auto extra = memory::saturating_add(execution_slots, window - 1);
+    // Merge layouts remain resident independently of open file leases.
+    if (!merges) extra = std::min(extra, memory::saturating_mul(scans, live - 1));
+    auto positions = memory::saturating_add(scans, extra);
+    auto other     = memory::saturating_add(execution_slots, downgrade_workers);
+    auto remaining = host - pools;
+    auto share     = remaining / memory::saturating_add(positions, other);
+    auto inputs    = std::min(remaining - block, memory::saturating_mul(share, positions));
+    if (scans == merges) inputs = std::min(inputs, memory::saturating_mul(positions, merge_group));
+    if (!inputs) throw std::invalid_argument("Insufficient Paimon HOST input share");
+    return pools + inputs;
+  }
+};
+
+struct paimon_host_snapshot {
+  int node;
+  uint64_t available;
 };
 
 inline paimon_resources resolve_paimon_resources(
@@ -77,7 +112,8 @@ inline paimon_resources resolve_paimon_resources(
   scan_manager::preparation_config const& preparation,
   uint64_t host_block,
   size_t downgrade_workers_per_gpu,
-  auto const& block_for_node)
+  auto const& block_for_node,
+  paimon_host_snapshot target)
 {
   if (queries <= 0 || pipeline_workers <= 0 || !host_block)
     throw std::invalid_argument("Invalid Paimon engine limits");
@@ -91,6 +127,7 @@ inline paimon_resources resolve_paimon_resources(
     return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(s);
   }));
   auto workers = memory::saturating_mul(devices, downgrade_workers_per_gpu);
+  std::optional<uint64_t> available;
   for (auto const& space : spaces) {
     if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
       hard    = std::min<uint64_t>(hard, gpu->reservation_limit());
@@ -100,17 +137,24 @@ inline paimon_resources resolve_paimon_resources(
       // Configured bytes may be rounded up by the actual allocator.
       auto chunks = memory::saturating_mul(workers, block_for_node(cpu->numa_id));
       auto limit  = cpu->reservation_limit();
-      host        = std::min<uint64_t>({host,
-                                        limit - std::min(limit, chunks),
+      auto room   = std::min<uint64_t>({limit - std::min(limit, chunks),
                                         cpu->downgrade_stop_threshold(),
                                         cpu->downgrade_trigger_threshold()});
+      host        = std::min(host, room);
+      if (cpu->numa_id == target.node) {
+        // The allocator includes outstanding reservations in usage. Do not
+        // subtract them again or divide the observed remainder by Q.
+        auto capacity = cpu->memory_capacity;
+        auto used     = capacity - std::min<uint64_t>(capacity, target.available);
+        available     = room - std::min(room, used);
+      }
     }
   }
-  if (!devices || !hard || host == unlimited)
+  if (!devices || !hard || !available || host == unlimited)
     throw std::invalid_argument("Paimon requires configured GPU and HOST resources");
   // The ledger rounds each retained request up. Bound the single statement request
   // by the last whole block fitting in the selected HOST space's query share.
-  host /= queries;
+  host = std::min(host / queries, *available);
   host -= host % host_block;
   if (!host) throw std::invalid_argument("Paimon HOST share cannot fund one block");
   auto const slots = memory::saturating_mul(devices, pipeline_workers);
@@ -122,33 +166,10 @@ inline paimon_resources resolve_paimon_resources(
     hard / queries,
     slots,
     std::min(
-      {options.lookahead_batches, static_cast<size_t>(metadata_workers), slots / 2 + slots % 2})};
+      {options.lookahead_batches, static_cast<size_t>(metadata_workers), slots / 2 + slots % 2}),
+    workers,
+    static_cast<size_t>(metadata_workers),
+    host_block};
 }
 
-// One initial preparation per scan. The other K-1 waiting positions and
-// the P running positions are shared across the statement.
-struct paimon_host_request {
-  size_t floors{}, largest{}, pools{}, extra{};
-  void add_scan(size_t pool, size_t group, size_t live = SIZE_MAX)
-  {
-    if (!live) throw std::invalid_argument("Missing Paimon group capacity");
-    extra   = memory::saturating_add(extra, live - 1);
-    pools   = memory::saturating_add(pools, pool);
-    floors  = memory::saturating_add(floors, memory::saturating_add(pool, group));
-    largest = std::max(largest, group);
-  }
-  uint64_t group_limit(uint64_t requested) const
-  {
-    if (requested <= pools)
-      throw std::invalid_argument("Paimon HOST share cannot fund scan pools and input");
-    return requested - pools;
-  }
-  uint64_t bytes(paimon_resources const& resources) const
-  {
-    auto shared =
-      std::min(extra, memory::saturating_add(resources.execution_slots, resources.window - 1));
-    return std::min<uint64_t>(
-      resources.host, memory::saturating_add(floors, memory::saturating_mul(largest, shared)));
-  }
-};
 }  // namespace sirius::planner

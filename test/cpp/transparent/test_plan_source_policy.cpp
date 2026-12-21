@@ -1393,8 +1393,15 @@ TEST_CASE("Paimon shares effective space limits once and keeps physical group ca
   prep.lookahead_batches          = 8;
   prep.max_inflight_metadata_jobs = 0;
   auto resolve                    = [&](int q, int workers, int pipeline = 16) {
-    return sirius::planner::resolve_paimon_resources(
-      spaces, q, pipeline, workers, prep, 64, 0, [](int) { return 64; });
+    return sirius::planner::resolve_paimon_resources(spaces,
+                                                     q,
+                                                     pipeline,
+                                                     workers,
+                                                     prep,
+                                                     64,
+                                                     0,
+                                                     [](int) { return 64; },
+                                                                        {host.numa_id, host.memory_capacity});
   };
   auto limits = resolve(1, 18);
   CHECK(limits.window == 8);
@@ -1408,12 +1415,6 @@ TEST_CASE("Paimon shares effective space limits once and keeps physical group ca
   CHECK(limits.execution_slots == 16);
   CHECK(limits.stop == 7680);
   CHECK(limits.trigger == 10240);
-  sirius::planner::paimon_host_request request;
-  request.add_scan(16, 64);  // Append can also have more than two independent packs.
-  CHECK(request.bytes(limits) == 16 + (8 + 16) * 64);
-  request.add_scan(16, 80);
-  CHECK(request.bytes(limits) == 2 * 16 + 64 + 80 + (7 + 16) * 80);
-
   gpu.device_id        = 1;
   gpu.memory_capacity  = 2560;
   host.numa_id         = 1;
@@ -1429,14 +1430,6 @@ TEST_CASE("Paimon shares effective space limits once and keeps physical group ca
   CHECK(limits.stop == 768);
   CHECK(limits.trigger == 1024);
   CHECK(limits.host == 1024);
-  CHECK(request.bytes(limits) == 1024);
-  // Both the position count and the byte conversion must saturate.
-  limits.window          = SIZE_MAX;
-  limits.execution_slots = 2;
-  CHECK(request.bytes(limits) == 1024);
-  limits.window          = SIZE_MAX / 16 + 1;
-  limits.execution_slots = 1;
-  CHECK(request.bytes(limits) == 1024);
   CHECK_THROWS_AS(resolve(1, 3, 0), std::invalid_argument);
   CHECK_THROWS_AS(resolve(0, 3), std::invalid_argument);
   CHECK_THROWS_AS(resolve(1, 0), std::invalid_argument);
@@ -1461,8 +1454,15 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
   host.downgrade_trigger_fraction = 0.875;
   auto resolve                    = [&](size_t workers, int queries) {
     std::vector<memory_space_config> spaces{gpu, gpu, host};
-    return sirius::planner::resolve_paimon_resources(
-             spaces, queries, 4, 2, {}, 64, workers, [](int) { return 64; })
+    return sirius::planner::resolve_paimon_resources(spaces,
+                                                     queries,
+                                                     4,
+                                                     2,
+                                                                        {},
+                                                     64,
+                                                     workers,
+                                                     [](int) { return 64; },
+                                                                        {host.numa_id, host.memory_capacity})
       .host;
   };
   CHECK(resolve(0, 1) == 768);
@@ -1479,81 +1479,94 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
   host.downgrade_stop_fraction    = 1;
   host.downgrade_trigger_fraction = 1;
   std::vector<memory_space_config> spaces{gpu, host};
-  auto actual =
-    sirius::planner::resolve_paimon_resources(spaces, 1, 4, 2, {}, mib, 1, [](int) { return mib; });
+  auto actual = sirius::planner::resolve_paimon_resources(
+    spaces, 1, 4, 2, {}, mib, 1, [](int) { return mib; }, {host.numa_id, host.memory_capacity});
   CHECK(actual.host == 399 * mib);
 }
 
-TEST_CASE("Paimon dynamic admission shares the statement across Append and DV scans",
+TEST_CASE("Paimon dynamic HOST admission leaves space for concurrent consumers",
           "[transparent][policy][paimon_sql_policy]")
 {
   using namespace sirius::planner;
+  using namespace cucascade::memory;
   constexpr uint64_t mib = 1ULL << 20;
   constexpr auto pool    = 16 * mib;
-  // Q10 shape: P=4, K=2. The mock provider must round the final
-  // statement request, never a per-scan or per-position amount.
-  paimon_resources r{8192 * mib, 3200 * mib, 1920 * mib, 2560 * mib, 3200 * mib, 4, 2};
-  paimon_host_request host;
-  for (size_t scans = 1; scans <= 3; ++scans) {
-    auto estimate = r.input_target((scans == 1 ? 64 : 160) * mib, 6);
-    host.add_scan(pool, estimate, 6);
-    auto const request = host.bytes(r);
-    auto expected      = (64 + (scans - 1) * 160) * mib + 5 * estimate;
-    CHECK(request == scans * pool + expected);
-    CHECK(host.group_limit(request) == expected);
-    CHECK(host.group_limit(request) > estimate);
-    CHECK(host.group_limit(request) > 102 * mib);
-    CHECK(r.source_handles(1200, 2, scans, 0, 0, 8).independent.handles == 600 / scans / 6);
+  gpu_memory_space_config gpu;
+  gpu.memory_capacity = 12800 * mib;
+  host_memory_space_config host;
+  host.numa_id                    = 0;
+  host.reservation_limit_fraction = 1;
+  host.downgrade_stop_fraction    = 0.8;
+  host.downgrade_trigger_fraction = 0.9;
+  sirius::scan_manager::preparation_config prep;
+  prep.lookahead_batches = 8;
+  auto resolve           = [&](size_t q, uint64_t used) {
+    std::vector<memory_space_config> spaces{gpu, host};
+    return resolve_paimon_resources(
+      spaces, q, 16, 18, prep, mib, 1, [](int) { return mib; }, {0, host.memory_capacity - used});
+  };
+  for (auto capacity : {3072 * mib, 5120 * mib}) {
+    host.memory_capacity = capacity;
+    auto r               = resolve(1, 0);
+    auto h               = (capacity * 4 / 5) / mib * mib;
+    CHECK(r.host == h);
+    auto request = r.host_request(1, 0, 24, pool, 80 * mib);
+    CHECK(request == pool + (h - pool) / 41 * 24);
+    auto rounded = (request + mib - 1) / mib * mib;
+    CHECK(rounded < h);
+    if (capacity == 5120 * mib) CHECK(capacity - rounded >= 2048 * mib);
+    CHECK(request - pool > 102 * mib);
+    CHECK(r.host_request(1, 0, 1, pool, 80 * mib) == pool + (h - pool) / 18);
+    CHECK(r.host_request(2, 1, 1, pool, 80 * mib) == 2 * pool + (h - 2 * pool) / 42 * 25);
+    CHECK(r.host_request(1, 1, 1, pool, 80 * mib) > pool + 80 * mib);
+    // Changing GPU memory alone cannot change HOST admission.
+    gpu.memory_capacity /= 2;
+    CHECK(resolve(1, 0).host_request(1, 0, 24, pool, 80 * mib) == request);
+    CHECK(resolve(2, h / 2).host == h / 2 / mib * mib);
+    CHECK(resolve(2, h - 96 * mib).host == 96 * mib);
+    CHECK_THROWS_AS(resolve(1, h).host, std::invalid_argument);
+    r.host = pool + mib;
+    CHECK_THROWS_AS(r.host_request(1, 0, 1, pool, 80 * mib), std::invalid_argument);
+    r.host += mib;
+    CHECK(r.host_request(1, 0, 24, pool, 80 * mib) == pool + mib);
+    CHECK_THROWS_AS(r.host_request(1, 0, 0, pool, 80 * mib), std::invalid_argument);
+    CHECK_THROWS_AS(r.host_request(SIZE_MAX, 0, 1, pool, 80 * mib), std::invalid_argument);
   }
-  // Small HOST share: positions may shrink, but never duplicate the grant.
-  r.host = 96 * mib;
-  CHECK(host.bytes(r) == r.host);
-  CHECK(host.group_limit(host.bytes(r)) == 48 * mib);
-  r.host = 3 * pool;
-  CHECK_THROWS_AS(host.group_limit(host.bytes(r)), std::invalid_argument);
-  r.host++;
-  CHECK(host.group_limit(host.bytes(r)) == 1);
-  // Mixed Join: keep a separate immutable merge bound and fund the largest shared position.
-  paimon_host_request join;
-  r.host        = 2048 * mib;
-  r.limit_share = 128 * mib;
-  join.add_scan(pool, r.input_target(64 * mib, 6), 6);
-  join.add_scan(pool, 80 * mib);
-  CHECK(join.bytes(r) == (32 + 32 + 80 + 5 * 80) * mib);
-  CHECK(join.group_limit(join.bytes(r)) == (32 + 6 * 80) * mib);
-  r.execution_slots = 16;
-  r.window          = 8;
-  auto tight        = r.source_handles(32, 1, 1, 0, 0, 8).independent;
-  paimon_host_request serial;
-  serial.add_scan(pool, r.input_target(64 * mib, 1), 1);
-  CHECK(serial.bytes(r) == pool + 64 * mib);
-  CHECK(tight.live_groups == 16);
-  CHECK(tight.handles == 2);
-  auto pairs = r.source_handles(96, 1, 1, 0, 0, 8).independent;
-  CHECK(pairs.live_groups == 24);
-  CHECK(pairs.handles == 4);
-  CHECK(r.source_handles(8, 2, 2, 0, 0, 8).independent.live_groups == 1);
-  CHECK_THROWS_AS(r.source_handles(7, 2, 2, 0, 0, 8).independent, std::invalid_argument);
-  CHECK_THROWS_AS(r.source_handles(1, 1, 1, 0, 0, 8).independent, std::invalid_argument);
-  // Separate DV plans can hold two SDK index readers at the same time.
-  CHECK_THROWS_AS(r.source_handles(5, 1, 2, 2, 0, 8), std::invalid_argument);
-  auto dv = r.source_handles(6, 1, 2, 2, 0, 8);
-  CHECK(dv.independent.live_groups == 1);
+}
+
+TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and merge groups",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64};
+  for (uint64_t limit : {256, 512, 1024}) {
+    auto free = limit - 48;
+    auto fd   = r.source_handles(free, 2, 2, 2, 0, 8);
+    CHECK(fd.reserved == 35);
+    CHECK(fd.query_limit == (free - 35) / 2);
+    CHECK(fd.independent.live_groups > 0);
+    CHECK(fd.independent.handles >= 2);
+    CHECK(2 * (2 + 2 * fd.independent.live_groups * fd.independent.handles) + fd.reserved <= free);
+    CHECK(r.source_handles(free - 1, 2, 2, 2, 0, 8).query_limit <= fd.query_limit);
+  }
+  auto tight = r.source_handles(32, 1, 1, 0, 0, 8);
+  CHECK(tight.reserved == 30);
+  CHECK(tight.independent.live_groups == 1);
+  CHECK(tight.independent.handles == 2);
+  CHECK(r.source_handles(131, 1, 1, 0, 0, 8).independent.handles == 4);
+  CHECK_THROWS_AS(r.source_handles(6, 1, 2, 2, 0, 8), std::invalid_argument);
+  auto dv = r.source_handles(7, 1, 2, 2, 0, 8);
+  CHECK(dv.reserved == 1);
   CHECK(dv.independent.handles == 2);
-  auto mixed = r.source_handles(18, 1, 2, 0, 1, 8);
+  auto mixed = r.source_handles(19, 1, 2, 0, 1, 8);
   CHECK(mixed.merge.live_groups == 1);
   CHECK(mixed.merge.handles == 16);
   CHECK(mixed.independent.handles == 2);
-  CHECK(r.source_handles(17, 1, 2, 0, 1, 8).merge.handles == 15);
-  auto merge_only = r.source_handles(16, 1, 1, 0, 1, 8);
-  CHECK(merge_only.merge.live_groups == 1);
-  paimon_host_request merge;
-  merge.add_scan(pool, 80 * mib);
-  CHECK(merge.group_limit(merge.bytes(r)) > 80 * mib);
-  CHECK_THROWS_AS(merge.add_scan(pool, 80 * mib, 0), std::invalid_argument);
+  CHECK(r.source_handles(18, 1, 2, 0, 1, 8).merge.handles == 15);
+  CHECK_THROWS_AS(r.source_handles(8, 2, 2, 0, 0, 8), std::invalid_argument);
+  CHECK_THROWS_AS(r.source_handles(4096, SIZE_MAX, 2, 0, 0, 8), std::invalid_argument);
   r.window = SIZE_MAX;
-  CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == 1024);
-  CHECK(join.bytes(r) == r.host);
+  CHECK(r.source_handles(4096, 1, 2, 0, 0, 8).independent.live_groups == (4096 - 35) / 2 / 2);
 }
 
 TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
@@ -1561,13 +1574,12 @@ TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
 {
   using namespace sirius::planner;
   namespace sm = sirius::scan_manager;
-  paimon_resources r{4096, 2400, 1001, 2000, 2400, 4, 2};
-  paimon_host_request host;
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 4, 2, 1, 18, 64};
   for (size_t n = 1; n <= 3; ++n) {
-    host.add_scan(16, r.input_target(1024, 6));
-    auto const expected = (16 * n + 250 * (n + 5) + 63) / 64 * 64;
+    auto const unrounded = 16 * n + (4096 - 16 * n) / (n + 10) * (n + 5);
+    auto const expected  = (unrounded + 63) / 64 * 64;
     std::vector<sm::scan_envelope> inputs(n, sm::scan_envelope{{}, {0}, true});
-    inputs.front().retained.front() = host.bytes(r);
+    inputs.front().retained.front() = r.host_request(n, 0, 6, 16, 80);
     for (auto grant : {expected - 1, expected, expected + 1}) {
       sm::test::test_reservation_provider provider;
       provider.quantum     = 64;
