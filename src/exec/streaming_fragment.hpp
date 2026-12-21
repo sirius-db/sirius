@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exec/cancel_token.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
@@ -26,16 +27,19 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace duckdb {
 class QueryResult;
+class SiriusContext;
 }  // namespace duckdb
 
 namespace sirius {
@@ -75,9 +79,8 @@ struct fragment_spec {
   std::optional<op::partition_spec> partitioning;
 };
 
-/// Owns repositories, plan, engine, and session for one fragment. The query window exists only
-/// inside run(). Repositories outlive data_repository_manager_ cleanup, so queued batches
-/// survive run(). The engine owns the plan after run(), so the sink stays pullable.
+/// The execution window ends before run() or wait() returns. The fragment owns the
+/// repositories and the engine (including the plan), keeping queued output pullable.
 class streaming_fragment {
  public:
   /// Validates the spec and creates one repository per output stream.
@@ -110,6 +113,18 @@ class streaming_fragment {
   /// @throws the result's error for a result fragment whose query failed.
   /// @throws whatever the engine's execution raises.
   void run();
+
+  /// Submit one execution on an exclusively borrowed, idle connection. The caller must
+  /// keep the connection alive and otherwise unused (except Interrupt()) until wait() or
+  /// destruction. Synchronous rejection leaves the phase unchanged and skips on_complete.
+  /// Once accepted, the execution owner calls on_complete once after transaction cleanup,
+  /// possibly before start() returns. The callback may signal other threads, but must not
+  /// wait on, destroy or otherwise access this fragment. Its exceptions are contained.
+  void start(std::function<void(std::exception_ptr)> on_complete = {}, cancel_token token = {});
+
+  /// Join once, rethrowing the final error. Read outputs as after run(). Dropping an
+  /// outstanding fragment requests stop and joins, including the completion callback.
+  void wait();
 
   /// Move every parked batch on `source`'s output `source_stream_id` into this fragment's
   /// input `input_stream_id`, then close `sender_id` on it. Checks schema, shared context,
@@ -157,6 +172,9 @@ class streaming_fragment {
  private:
   enum class phase : std::uint8_t { declared, build_failed, built, running, ran, run_failed };
 
+  duckdb::SiriusContext& claim_execution(const char* operation);
+  void execute(duckdb::SiriusContext& runtime, std::optional<cancel_token> token);
+  void fail(std::exception_ptr error) noexcept;
   void require_built(const char* what) const;
   duckdb::unique_ptr<op::sirius_physical_operator> make_streaming_sink(
     duckdb::unique_ptr<op::sirius_physical_operator> subtree);
@@ -185,6 +203,8 @@ class streaming_fragment {
   // Pinned-table registry epoch the plan was generated against; run() rejects a changed one.
   std::uint64_t _planned_pin_epoch{0};
   duckdb::vector<sirius::logical_type> _sink_types;
+  std::exception_ptr _error;
+  std::jthread _worker;  // Last so destruction stops and joins before any borrowed state dies.
 };
 
 }  // namespace sirius::exec

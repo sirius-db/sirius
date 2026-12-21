@@ -868,6 +868,7 @@ TEST_CASE_METHOD(fragment_fixture,
   std::atomic<int> notifications{0};
   auto notify = [&](std::exception_ptr) { ++notifications; };
   streaming_fragment fragment(*con->context, std::move(spec));
+  REQUIRE_THROWS_WITH(fragment.start(notify), ContainsSubstring("start() requires build()"));
   con->BeginTransaction();
   fragment.build();
   REQUIRE_THROWS_WITH(fragment.start(notify), ContainsSubstring("still open"));
@@ -878,6 +879,8 @@ TEST_CASE_METHOD(fragment_fixture,
   CHECK(notifications == 0);
   fragment.start(notify);
   fragment.wait();
+  CHECK_THROWS(fragment.wait());
+  CHECK_THROWS(fragment.start(notify));
   CHECK(notifications == 1);
   CHECK(fragment.drained(1));
 }
@@ -905,6 +908,7 @@ TEST_CASE_METHOD(fragment_fixture,
     notified         = error;
     transaction_open = con->context->transaction.HasActiveTransaction();
     ++notifications;
+    if (!error) { token.cancel(); }  // Late stop before wait() returns must preserve success.
     throw std::runtime_error("observer failure");
   };
   auto leaf   = make_leaf();
@@ -935,7 +939,7 @@ TEST_CASE_METHOD(fragment_fixture,
     {
       finish_all(holders);
       leaf->wait();
-      token.cancel();
+      CHECK(token.cancelled());
       CHECK_FALSE(notified);
       CHECK(drain_values(*leaf, 0) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
       CHECK(registry.completed_count() == before + held + 1);
@@ -997,7 +1001,7 @@ TEST_CASE_METHOD(fragment_fixture,
   std::shared_ptr<sirius::pipeline::completion_handler> completion;
   std::thread::id notified_on;
   bool retired = false;
-  bool failed  = false;
+  std::exception_ptr notified_error;
   struct reset_hooks {
     duckdb::SiriusContext& runtime;
     ~reset_hooks()
@@ -1027,9 +1031,9 @@ TEST_CASE_METHOD(fragment_fixture,
   auto submitted      = std::async(std::launch::async, [&] {
     fragment.start(
       [&](std::exception_ptr error) {
-        notified_on = std::this_thread::get_id();
-        failed      = bool(error);
-        retired     = runtime->get_query_lifecycle_registry().size() == 0 &&
+        notified_on    = std::this_thread::get_id();
+        notified_error = error;
+        retired        = runtime->get_query_lifecycle_registry().size() == 0 &&
                   runtime->admission_counts().active_queries == 0 &&
                   runtime->get_scan_manager().num_active_queries() == 0;
         ++notifications;
@@ -1061,20 +1065,37 @@ TEST_CASE_METHOD(fragment_fixture,
   CHECK(notifications == 0);
   CHECK(waiter.wait_for(20ms) == std::future_status::timeout);
   release.set_value();
-  if (mode == action::fail_then_cancel) {
-    CHECK_THROWS_WITH(waiter.get(), ContainsSubstring("original scan error"));
-    CHECK_THROWS_WITH(fragment.pull(0), ContainsSubstring("original scan error"));
-  } else if (cancel) {
-    CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
+  if (cancel) {
+    auto failure = [](auto call) -> std::exception_ptr {
+      try {
+        call();
+      } catch (...) {
+        return std::current_exception();
+      }
+      return {};
+    };
+    auto error = failure([&] { waiter.get(); });
     con->context->ClearInterrupt();
-    CHECK_THROWS_AS(fragment.pull(0), duckdb::InterruptException);
+    REQUIRE(error);
+    CHECK(error == notified_error);
+    CHECK(error == failure([&] { fragment.pull(0); }));
+    if (mode == action::fail_then_cancel) {
+      CHECK_THROWS_WITH(std::rethrow_exception(error), ContainsSubstring("original scan error"));
+    } else {
+      // The preparation gate and the execution owner can each observe the interrupt first.
+      try {
+        std::rethrow_exception(error);
+      } catch (sirius::query_interrupted const&) {
+      } catch (duckdb::InterruptException const&) {
+      }
+    }
   } else {
     waiter.get();
+    CHECK_FALSE(notified_error);
     CHECK(drain_row_count(fragment, 0) > 0);
   }
   REQUIRE(completion);
   CHECK(notifications == 1);
-  CHECK(failed == cancel);
   CHECK(retired);
   CHECK(notified_on == completion->execution_owner);
   CHECK(notified_on != std::this_thread::get_id());

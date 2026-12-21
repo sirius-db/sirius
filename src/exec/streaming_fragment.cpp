@@ -17,7 +17,9 @@
 #include "exec/streaming_fragment.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "exec/execution_driver.hpp"
 #include "helper/type_conversions.hpp"
+#include "log/logging.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -289,9 +291,9 @@ void streaming_fragment::build()
   _phase = phase::built;
 }
 
-void streaming_fragment::run()
+duckdb::SiriusContext& streaming_fragment::claim_execution(const char* operation)
 {
-  require_built("run()");
+  require_built(operation);
   switch (_phase.load()) {
     case phase::built: break;
     case phase::run_failed:
@@ -305,9 +307,9 @@ void streaming_fragment::run()
   // engine, until another thread closed it.
   for (auto id : _session.input_streams()) {
     if (!_session.input_closed(id)) {
-      throw sirius::invalid_input_exception(
-        "streaming_fragment: run() needs every input closed first; input stream " +
-        std::to_string(id) + " is still open");
+      throw sirius::invalid_input_exception(std::string("streaming_fragment: ") + operation +
+                                            " needs every input closed first; input stream " +
+                                            std::to_string(id) + " is still open");
     }
   }
 
@@ -317,34 +319,117 @@ void streaming_fragment::run()
   if (!_phase.compare_exchange_strong(expected, phase::running)) {
     throw sirius::invalid_input_exception("streaming_fragment: already running");
   }
-  std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
+  return sirius_ctx;
+}
+
+void streaming_fragment::run()
+{
+  execute(claim_execution("run()"), std::nullopt);
+  _phase = phase::ran;
+}
+
+void streaming_fragment::start(std::function<void(std::exception_ptr)> on_complete,
+                               cancel_token token)
+{
+  auto& runtime = claim_execution("start()");
   try {
-    window.emplace(sirius_ctx, _context, kFragmentQueryLabel);
-    if (sirius_ctx.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
+    if (_context.transaction.HasActiveTransaction() || !_context.transaction.IsAutoCommit()) {
       throw sirius::invalid_input_exception(
-        "streaming_fragment: a table was pinned or unpinned between build() and run(); "
-        "create a new fragment");
+        "streaming_fragment: start() needs an idle connection without a transaction");
     }
-    _engine =
-      std::make_unique<sirius::sirius_engine>(_context, window->query_id(), kFragmentQueryLabel);
-    _engine->initialize(std::move(_plan_root));
-    _engine->execute();
-    if (is_result()) { _result = _engine->get_result(); }
-    std::move(*window).finish();
+    _worker = submit_execution(
+      [this, &runtime, token = std::move(token)](
+        std::stop_token stop) mutable -> std::exception_ptr {
+        std::stop_callback cancel(stop, [&token] { token.cancel(); });
+        // The client is exclusively borrowed. Begin on this thread without clearing an
+        // interrupt that may already have arrived between submission and admission.
+        auto& transaction = _context.transaction;
+        try {
+          transaction.BeginTransaction();
+          execute(runtime, token);
+          transaction.Commit();
+        } catch (...) {
+          if (transaction.HasActiveTransaction()) {
+            try {
+              transaction.Rollback(nullptr);
+            } catch (...) {
+              log::log_noexcept([] { SIRIUS_LOG_WARN("Fragment rollback failed"); });
+            }
+          }
+          throw;
+        }
+        return {};
+      },
+      [this, notify = std::move(on_complete)](std::exception_ptr error) noexcept {
+        _error = error;
+        if (!error) {
+          _phase = phase::ran;
+        } else if (_phase != phase::run_failed) {
+          // A transaction boundary failed outside the execution window.
+          fail(error);
+        }
+        if (notify) {
+          try {
+            notify(error);
+          } catch (...) {
+            log::log_noexcept([] { SIRIUS_LOG_WARN("Fragment completion callback failed"); });
+          }
+        }
+      });
   } catch (...) {
-    // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
-    poison_outputs(std::current_exception());
-    _result.reset();
-    _phase = phase::run_failed;
-    window.reset();
+    // Thread creation did not commit. The plan still belongs to this fragment.
+    _phase = phase::built;
     throw;
   }
-  if (_result && _result->HasError()) {
-    _phase      = phase::run_failed;
-    auto failed = std::move(_result);
-    failed->ThrowError();
+}
+
+void streaming_fragment::wait()
+{
+  if (!_worker.joinable()) {
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: wait() needs an outstanding start()");
   }
-  _phase = phase::ran;
+  _worker.join();
+  if (_error) { std::rethrow_exception(_error); }
+}
+
+void streaming_fragment::fail(std::exception_ptr error) noexcept
+{
+  poison_outputs(error);
+  _result.reset();
+  _phase = phase::run_failed;
+}
+
+void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<cancel_token> token)
+{
+  // Keep the window alive through the catch so outputs are poisoned before RAII retirement.
+  std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
+  try {
+    execute_once(
+      _plan_root,
+      [&]() -> auto& {
+        return window.emplace(
+          runtime, _context, kFragmentQueryLabel, query_admission::access::query, token);
+      },
+      [&](auto& active) -> sirius::sirius_engine& {
+        if (runtime.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
+          throw sirius::invalid_input_exception(
+            "streaming_fragment: a table was pinned or unpinned between build() and run(); "
+            "create a new fragment");
+        }
+        _engine =
+          std::make_unique<sirius::sirius_engine>(_context, active.query_id(), kFragmentQueryLabel);
+        return *_engine;
+      },
+      [&](auto& engine) {
+        if (is_result()) { _result = engine.get_result(); }
+      },
+      [](auto&, std::exception_ptr) { throw; });
+    if (_result && _result->HasError()) { _result->ThrowError(); }
+  } catch (...) {
+    fail(std::current_exception());
+    throw;
+  }
 }
 
 std::size_t streaming_fragment::relay_from(streaming_fragment& source,

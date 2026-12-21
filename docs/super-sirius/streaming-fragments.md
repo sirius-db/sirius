@@ -196,7 +196,29 @@ after a batch moves: if the input already ended, the first push is refused and t
 **Member declaration order is the lifetime contract** (C++ destroys in reverse; reordering is a
 use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` references it), then
 `_plan_root` and the engine (one owns the plan, whose operators the session points at), then
-`_session`, which is destroyed first.
+`_session`. The last member, `_worker`, stops and joins before any of these are destroyed.
+
+### Internal asynchronous execution
+
+After the build transaction ends, internal callers can lend the fragment an idle connection
+exclusively and call `start(on_complete, token)` followed by `wait()`. Keep the connection alive
+and unused except for `Interrupt()` until the join. Inputs must already be closed. Validation
+and thread creation can throw synchronously, leaving the built fragment runnable without a
+notification. Once the thread starts, it owns the execution transaction, waits for admission,
+runs the plan and retires the window. A cancellation token or a connection interrupt can stop
+the work. Neither signal proves that retirement has finished.
+
+The execution thread invokes the optional callback once after transaction cleanup, with a null
+exception pointer on success or the final exception on failure. It can run before `start()`
+returns. Use the callback for notification only. It must never access, wait on or destroy the
+fragment. A callback exception cannot change the outcome. Call `wait()` once to join and
+rethrow any failure, then use `take_result()` or `pull()` as after a successful `run()`.
+
+Both modes use `exec::execute_once` in `src/exec/execution_driver.hpp`. The Native Plan API
+also uses this function and shares `submit_execution` with `start()`. The native engine is local
+to the execution scope and dies before retirement. Its Arrow reader waits for the materialized
+outcome. A fragment retains its engine and chooses its own output sink. Synchronous `run()`
+still executes inline in the caller's transaction, including calls from the embedder API.
 
 ## Embedder API: `sirius::ffi::Context` plus `Fragment`
 

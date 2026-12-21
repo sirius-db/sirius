@@ -270,12 +270,17 @@ TEST_CASE("Native and both Fragment entry points agree on a local Parquet scan a
       return sirius::exec::bound_plan{std::move(logical), nullptr};
     };
     sirius::exec::streaming_fragment fragment(client, std::move(spec));
-    client.RunFunctionInTransaction([&] { fragment.build(); });
+    // Relation binding takes the client lock itself. Match the embedder's transaction boundary.
+    con.BeginTransaction();
+    fragment.build();
+    con.Commit();
     if (async) {
       fragment.start();
       fragment.wait();
     } else {
-      client.RunFunctionInTransaction([&] { fragment.run(); });
+      con.BeginTransaction();
+      fragment.run();
+      con.Commit();
     }
     auto result = fragment.take_result();
     REQUIRE_FALSE(result->HasError());
