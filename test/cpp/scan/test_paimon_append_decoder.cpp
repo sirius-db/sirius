@@ -789,10 +789,30 @@ TEST_CASE("Paimon append verifies every unnumbered column before decoding a proj
                  "integration/data/paimon_conformance/warehouse/reference.db/append_basic/bucket-0/"
                  "data-d4e61164-1465-4a7e-9d93-a24709c43615-0.parquet");
   s.files.push_back({path.string(), static_cast<int64_t>(fs::file_size(path)), 3, s.schema_id});
-  SECTION("omitted metadata") { s.fields.pop_back(); }
-  SECTION("unselected required column") { s.fields.back().nullable = true; }
-  SECTION("selected optional column") { s.fields.front().nullable = false; }
-  SECTION("unselected spelling") { s.fields.back().name = "ID"; }
+  auto require_rejection = [&] {
+    REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+    REQUIRE(f.lease.expired());
+  };
+  SECTION("omitted metadata")
+  {
+    s.fields.pop_back();
+    require_rejection();
+  }
+  SECTION("unselected required column")
+  {
+    s.fields.back().nullable = true;
+    require_rejection();
+  }
+  SECTION("selected optional column")
+  {
+    s.fields.front().nullable = false;
+    require_rejection();
+  }
+  SECTION("unselected spelling")
+  {
+    s.fields.back().name = "ID";
+    require_rejection();
+  }
   SECTION("only amount reaches the output")
   {
     rmm::cuda_stream stream;
@@ -810,10 +830,7 @@ TEST_CASE("Paimon append verifies every unnumbered column before decoding a proj
     auto cents = download<int64_t>(c.head(), 3);
     REQUIRE(cents[0] == 1000);
     REQUIRE(cents[1] == 1000);
-    return;
   }
-  REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
-  REQUIRE(f.lease.expired());
 }
 
 namespace {
