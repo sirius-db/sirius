@@ -105,7 +105,7 @@ TEST_CASE("Paimon plans bound and historical append snapshots without authorizin
   }
 }
 template <class F>
-void refuses(paimon_refusal expected, F call)
+void refuses(paimon_refusal expected, F call, char const* detail = nullptr)
 {
   try {
     call();
@@ -113,6 +113,7 @@ void refuses(paimon_refusal expected, F call)
   } catch (paimon_planning_error const& error) {
     INFO(error.what());
     REQUIRE(error.reason == expected);
+    if (detail) CHECK_THAT(error.what(), Catch::Matchers::ContainsSubstring(detail));
   }
 }
 
@@ -579,7 +580,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   SECTION("Actual floors must fit the grant and strict limits before publication")
   {
     uint64_t room      = 12;
-    auto check_refusal = [&] {
+    auto check_refusal = [&](char const* detail = nullptr) {
       provider.grant_bytes          = 2 * pool + room;
       query                         = budget(provider.grant_bytes, device, limits);
       requests[0].envelope.retained = {query.host_request(0)};
@@ -587,7 +588,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
       if (bounds[1].window_host_bytes < 6) {
         REQUIRE_THROWS_AS(bind(), std::logic_error);
       } else {
-        refuses(paimon_refusal::limit, bind);
+        refuses(paimon_refusal::limit, bind, detail);
       }
       REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
       CHECK(provider.outstanding() == 0);
@@ -595,12 +596,12 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     SECTION("Retained host floors")
     {
       room = 11;
-      check_refusal();
+      check_refusal("required_host_bytes=6 available_host_bytes=5");
     }
     SECTION("Single physical group")
     {
       device.hard = 7;
-      check_refusal();
+      check_refusal("unit exceeds scan limit");
     }
     SECTION("Strict statement cap")
     {
@@ -760,6 +761,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   {
     limits[0].max_live_groups = 0;
     refuses(paimon_refusal::limit, [&] { budget(provider.grant_bytes, device, limits); });
+    bounds.fill({3, 4, 16, 2});
+    device.trigger            = 32;
     limits[0].max_live_groups = 2;
     query                     = budget(provider.grant_bytes, device, limits);
     REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
@@ -768,20 +771,24 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     REQUIRE(first);
     budget::notify_started(first);
     CHECK(query.available(0).window == 1);
+    CHECK(query.available(0).positions == 1);
     auto next = query.reserve_group(0, 1, 1);
     REQUIRE(next);
     CHECK(query.available(0).window == 0);
+    CHECK(query.available(0).positions == 0);
     budget::notify_started(next);
     CHECK_FALSE(query.reserve_group(0, 1, 1));
     budget::notify_finished(first);
     auto last = first;
     first.reset();
     CHECK(query.available(0).window == 0);
+    CHECK(query.available(0).positions == 0);
     CHECK(gate->wake_generation == 0);
-    CHECK(query.reserve_group(1, 6, 8));
+    CHECK(query.reserve_group(1, 3, 4));
     last.reset();
     CHECK(gate->wake_generation == 1);
     CHECK(query.available(0).window == 1);
+    CHECK(query.available(0).positions == 1);
     REQUIRE(query.reserve_group(0, 1, 1));
   }
   SECTION("Packing borrows only live surplus and rechecks stale hints at reservation")
@@ -792,47 +799,48 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     query          = budget(provider.grant_bytes, device, limits);
     REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
     query.bind_wakeup(sm::preparation_wakeup{gate});
-    auto room = [&](size_t index, uint64_t h, uint64_t g, size_t window) {
+    auto room = [&](size_t index, uint64_t h, uint64_t g, size_t window, size_t positions) {
       auto actual = query.available(index);
       CHECK(actual.host_bytes == h);
       CHECK(actual.device_bytes == g);
       CHECK(actual.window == window);
+      CHECK(actual.positions == positions);
     };
-    room(0, 3, 4, 1);
+    room(0, 3, 4, 1, 1);
     auto left = query.reserve_group(0, 3, 4);
     REQUIRE(left);
-    room(0, 0, 0, 0);
+    room(0, 0, 0, 0, 0);
     budget::notify_started(left);
-    room(0, 10, 12, 2);
+    room(0, 10, 12, 2, 3);
     auto hint  = query.available(0);
     auto right = query.reserve_group(1, 3, 4);
     REQUIRE(right);
     budget::notify_started(right);
     auto packed = query.reserve_group(1, 4, 5);
     REQUIRE(packed);
-    room(0, 6, 7, 2);
+    room(0, 6, 7, 2, 1);
     CHECK_FALSE(query.reserve_group(0, hint.host_bytes, hint.device_bytes));
-    room(0, 6, 7, 2);
+    room(0, 6, 7, 2, 1);
     auto smaller = query.reserve_group(0, 6, 7);
     REQUIRE(smaller);
-    room(1, 0, 0, 1);
+    room(1, 0, 0, 1, 0);
     CHECK_FALSE(query.reserve_group(1, 3, 4));
     budget::notify_started(smaller);
     auto generation = gate->wake_generation;
     budget::notify_finished(smaller);
     auto delayed = smaller;
     smaller.reset();
-    room(1, 0, 0, 1);
+    room(1, 0, 0, 1, 0);
     CHECK(gate->wake_generation == generation);
     std::thread([held = std::move(delayed)]() mutable { held.reset(); }).join();
     CHECK(gate->wake_generation == generation + 1);
-    room(1, 6, 7, 1);
+    room(1, 6, 7, 1, 1);
     packed.reset();
-    room(0, 10, 12, 2);
+    room(0, 10, 12, 2, 3);
     budget::notify_finished(left);
     CHECK_FALSE(query.reserve_group(0, 10, 12));
     left.reset();
-    room(0, 3, 4, 1);
+    room(0, 3, 4, 1, 1);
     CHECK_FALSE(query.reserve_group(0, 10, 12));
     REQUIRE(query.reserve_group(0, 3, 4));
     query.cancel();
@@ -852,11 +860,13 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     budget::notify_started(first);
     CHECK(query.available(0).host_bytes == 7);
     CHECK(query.available(0).device_bytes == 6);
+    CHECK(query.available(0).positions == 3);  // Balances 12/14, single group only 7/6.
     refuses(paimon_refusal::limit, [&] { query.reserve_group(0, 8, 1); });
     refuses(paimon_refusal::limit, [&] { query.reserve_group(0, 1, 7); });
     auto second = query.reserve_group(0, 5, 6);
     REQUIRE(second);
     CHECK(query.available(0).host_bytes == 2);
+    CHECK(query.available(0).positions == 2);
     CHECK_FALSE(query.reserve_group(0, 3, 1));
     auto third = query.reserve_group(0, 2, 1);
     REQUIRE(third);
@@ -876,6 +886,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     auto first = query.reserve_group(1, 3, 4);
     REQUIRE(first);
     budget::notify_started(first);
+    CHECK(query.available(1).positions == 1);  // Partial floor, one small unit fits.
     CHECK_FALSE(query.reserve_group(1, 1, 2));
     auto last = query.reserve_group(1, 1, 1);
     REQUIRE(last);

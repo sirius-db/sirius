@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -30,6 +31,9 @@ class paimon_query_budget {
   struct availability {
     uint64_t host_bytes, device_bytes;
     size_t window;
+    // Sizing estimate across execution and preparation, including this group.
+    // Zero still requires a minimum claim to register a waiter.
+    size_t positions;
   };
   struct plan_limit {
     // Protect one largest indivisible unit per scan, not one maximum packed
@@ -143,8 +147,13 @@ class paimon_query_budget {
           bounds.window_host_bytes < bounds.max_h || scan.pool.expired())
         throw std::logic_error("Incomplete Paimon plan bounds");
       if (bounds.max_h > scan.limit.host_bytes || bounds.max_g > scan.limit.device_bytes ||
-          bounds.max_g > state_->device.hard || bounds.max_h > state_->free_host)
-        throw paimon_planning_error(paimon_refusal::limit, "Cannot protect Paimon scan progress");
+          bounds.max_g > state_->device.hard)
+        throw paimon_planning_error(paimon_refusal::limit, "Paimon unit exceeds scan limit");
+      if (bounds.max_h > state_->free_host)
+        throw paimon_planning_error(paimon_refusal::limit,
+                                    "Cannot protect Paimon scan progress: required_host_bytes=" +
+                                      std::to_string(bounds.max_h) +
+                                      " available_host_bytes=" + std::to_string(state_->free_host));
     }
     scan.bounds     = bounds;
     scan.registered = true;
@@ -302,19 +311,27 @@ class paimon_query_budget {
 
     availability capacity(slot const& scan) const
     {
-      auto const& b = scan.bounds;
-      auto window   = std::min(b.window - scan.queued, scan.limit.max_live_groups - scan.live);
+      auto const& b   = scan.bounds;
+      auto slots_left = scan.limit.max_live_groups - scan.live;
+      auto window     = std::min(b.window - scan.queued, slots_left);
       if (!window) return {};
       // A queued or retiring group alone cannot authorize borrowing.
       if (!scan.running) {
         if (scan.host) return {};
-        return {b.max_h, b.max_g, 1};
+        return {b.max_h, b.max_g, 1, 1};
       }
-      return {std::min({scan.limit.host_bytes,
-                        b.window_host_bytes - scan.queued_host,
-                        remaining(b.max_h, scan.host) + free_host}),
-              std::min(scan.limit.device_bytes, remaining(b.max_g, scan.device) + free_device),
-              window};
+      auto host = remaining(b.max_h, scan.host) + free_host;
+      auto gpu  = remaining(b.max_g, scan.device) + free_device;
+      auto h    = std::min({scan.limit.host_bytes, b.window_host_bytes - scan.queued_host, host});
+      auto g    = std::min(scan.limit.device_bytes, gpu);
+      // Divide the entire usable balance, before per-group caps. A smaller
+      // unit may still fit when less than one full floor remains.
+      size_t positions = 0;
+      if (h && g) {
+        auto units = std::min(host / b.max_h, gpu / b.max_g);
+        positions  = std::min<uint64_t>(slots_left, std::max<uint64_t>(1, units));
+      }
+      return {h, g, window, positions};
     }
     void check_live() const
     {
