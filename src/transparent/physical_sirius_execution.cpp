@@ -422,7 +422,6 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         // Planned again with the optimizer hooks, the statement gets the plan its first planning
         // captured: the same rewrites, footer statistics and CTE reader proofs.
         std::shared_ptr<sirius::planner::delim_cte_proofs const> replanned_proofs;
-        std::optional<sirius::op::scan::logical_bound_read_view_capture> replanned_views;
         bool replanned_with_hooks = false;
         auto conn_state           = duckdb::get_sirius_connection_state(context.client);
         // The copy-failure injection leaves the rebuild only the replan without the hooks.
@@ -433,8 +432,9 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           (void)plan_from_sql();
           fresh_plan = conn_state->take_captured_plan_if_current();
           if (fresh_plan) {
-            replanned_proofs     = conn_state->take_captured_cte_reader_proofs_if_current();
-            replanned_views      = conn_state->take_captured_original_views_if_current();
+            replanned_proofs = conn_state->take_captured_cte_reader_proofs_if_current();
+            // The rebuilt plan is validated against the first planning's views, not its own.
+            (void)conn_state->take_captured_original_views_if_current();
             rebuild_origin       = candidate_origin::copy;
             replanned_with_hooks = true;
           }
@@ -449,10 +449,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           context.client, {{sirius::value_of(window->query_id())}, 0});
         // A copy of the hook-captured plan keeps its CTE_REF indexes, so its proofs still hold.
         if (copied_from_hook) { planner.cte_reader_proofs = cte_reader_proofs_; }
-        if (replanned_with_hooks) {
-          planner.cte_reader_proofs = replanned_proofs;
-          logical_original_views_   = std::move(replanned_views);
-        }
+        if (replanned_with_hooks) { planner.cte_reader_proofs = replanned_proofs; }
         planner.copy_statement_sql = query_sql_;
         sirius_plan                = planner.create_plan(std::move(fresh_plan));
         if (read_view_injection_stage == "execute") {
