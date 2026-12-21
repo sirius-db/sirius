@@ -14,10 +14,11 @@ head node that has no duckdb. compare_parquet() takes the caller's connection.
 import hashlib
 import json
 import os
+import re
 
 FORMAT = 1
 MANIFEST = "manifest.json"
-FLOAT_TYPES = ("DOUBLE", "FLOAT", "REAL", "DECIMAL")
+FLOAT_TYPES = ("DOUBLE", "FLOAT", "REAL")
 
 
 def sha256_file(path):
@@ -86,31 +87,50 @@ def _identifier(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def _decimal_scale(type_name):
+    """The scale of DECIMAL(p,s); 0 for an integer or any other type."""
+    found = re.fullmatch(r"DECIMAL\(\d+,\s*(\d+)\)", type_name)
+    return int(found.group(1)) if found else 0
+
+
 def compare_parquet(con, got, expected, ties=None, rel_tol=1e-6, abs_tol=1e-9):
     """None when the rows of two Parquet answers match, else what differs.
 
     Columns pair by position, so the names may differ. Rows pair after a sort on every compared
-    column, the exact ones first; the order of the files does not count. Float and decimal values
-    match within rel_tol of the larger one (GPU sums differ in the last digits), the others as
-    text. ties is the ORDER BY of a query with a LIMIT, as [(column, "ASC" or "DESC"), ...] on
-    the expected answer's columns: correct answers can hold different rows among those tied with
+    column, the exact ones first; the order of the files does not count. Float values match
+    within rel_tol of the larger one (GPU sums differ in the last digits), when either file has a
+    float in that column. DECIMAL values match exactly, at the larger of the two scales; the
+    others as text. ties is the ORDER BY of a query with a LIMIT, as [(column, "ASC" or "DESC"),
+    ...] on the expected answer's columns: correct answers can hold different rows among those tied with
     the last row on these keys, so those rows are compared on the keys only, the others in full.
     It runs in DuckDB, so an answer of 100 million rows does not go through Python.
     """
     columns = con.execute(
         f"DESCRIBE SELECT * FROM read_parquet({_literal(expected)})"
     ).fetchall()
-    width = len(
-        con.execute(f"DESCRIBE SELECT * FROM read_parquet({_literal(got)})").fetchall()
-    )
-    if width != len(columns):
-        return f"{width} columns, expected {len(columns)}"
+    other = con.execute(
+        f"DESCRIBE SELECT * FROM read_parquet({_literal(got)})"
+    ).fetchall()
+    if len(other) != len(columns):
+        return f"{len(other)} columns, expected {len(columns)}"
     names = [c[0] for c in columns]
     every = list(range(1, len(names) + 1))
-    floats = {i for i in every if columns[i - 1][1].startswith(FLOAT_TYPES)}
-    cast = ", ".join(
-        f"CAST(#{i} AS {'DOUBLE' if i in floats else 'VARCHAR'}) AS c{i}" for i in every
-    )
+    types = {i: (columns[i - 1][1], other[i - 1][1]) for i in every}
+    floats = {i for i in every if any(t.startswith(FLOAT_TYPES) for t in types[i])}
+    scales = {
+        i: max(_decimal_scale(t) for t in types[i])
+        for i in every
+        if i not in floats and any(t.startswith("DECIMAL") for t in types[i])
+    }
+
+    def target(i):
+        if i in floats:
+            return "DOUBLE"
+        if i in scales:
+            return f"DECIMAL(38, {scales[i]})"
+        return "VARCHAR"
+
+    cast = ", ".join(f"CAST(#{i} AS {target(i)}) AS c{i}" for i in every)
 
     def same(a, b, i):
         if i in floats:

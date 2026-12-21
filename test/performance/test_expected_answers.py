@@ -81,13 +81,28 @@ class CompareParquetTest(unittest.TestCase):
         self.assertIsNone(self.compare(got, want))
 
     def test_floats_match_within_the_relative_tolerance_only(self):
-        want = self.parquet("e.parquet", "(1, 1000000.0, 'a')")
-        close = self.parquet("c.parquet", "(1, 1000000.0001, 'a')")
-        far = self.parquet("f.parquet", "(1, 1000002.0, 'a')")
+        # A literal such as 1000000.0 is a DECIMAL in DuckDB.
+        want = self.parquet("e.parquet", "(1, 1000000.0::DOUBLE, 'a')")
+        close = self.parquet("c.parquet", "(1, 1000000.0001::DOUBLE, 'a')")
+        far = self.parquet("f.parquet", "(1, 1000002.0::DOUBLE, 'a')")
         self.assertIsNone(self.compare(close, want))
         self.assertEqual(
             self.compare(far, want), "1 of 1 rows differ, the first at sorted row 1"
         )
+
+    def test_decimals_match_exactly_at_any_scale(self):
+        want = self.parquet("e.parquet", "(1, 1000000.00::DECIMAL(18,2), 'a')")
+        wider = self.parquet("w.parquet", "(1, 1000000.0000::DECIMAL(38,4), 'a')")
+        cent = self.parquet("c.parquet", "(1, 1000000.01::DECIMAL(18,2), 'a')")
+        self.assertIsNone(self.compare(wider, want))
+        self.assertEqual(
+            self.compare(cent, want), "1 of 1 rows differ, the first at sorted row 1"
+        )
+
+    def test_a_decimal_against_a_float_keeps_the_tolerance(self):
+        want = self.parquet("e.parquet", "(1, 1000000.00::DECIMAL(18,2), 'a')")
+        close = self.parquet("c.parquet", "(1, 1000000.0001::DOUBLE, 'a')")
+        self.assertIsNone(self.compare(close, want))
 
     def test_a_different_exact_value_or_row_count_differs(self):
         want = self.parquet("e.parquet", "(1, 2.5, 'a'), (2, 4.0, 'b')")
