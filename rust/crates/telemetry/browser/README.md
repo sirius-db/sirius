@@ -42,6 +42,10 @@ This runs `cargo run --release -p sirius-telemetry-browser --features generate
 --bin sirius-quent-browser-bundle -- <input> --output <output>` in the `browser`
 pixi environment.
 
+The converter refuses to overwrite an existing file unless you pass `--force`.
+With Pixi, append `-- --force` to the command above. Conversion checks engine
+identity. The analyzer validates the recorded execution when the viewer opens the bundle.
+
 It prints the model name, schema digest, format version, Quent revision, engine
 ID, and the number of contexts and events. Every context directory under the
 input is included. `analyzer_revision` in the bundle metadata is the Sirius commit

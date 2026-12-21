@@ -128,6 +128,9 @@ pixi run -e browser quent-browser-bundle /path/to/telemetry_data out.quent-brows
 The input directory should have data from exactly one engine. If you have telemetry from
 multiple runs, move each into its own directory before converting.
 
+The converter refuses to overwrite an existing bundle. To replace it, append `-- --force`
+to the Pixi command. The viewer validates the recorded state transitions when it opens the bundle.
+
 See the [browser crate README](../../rust/crates/telemetry/browser/README.md#hosting-guidance)
 for the analyzer build and hosting contract.
 
