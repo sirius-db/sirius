@@ -641,9 +641,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     REQUIRE(build);
     CHECK(provider.outstanding() == 1);
   };
-  SECTION("One query DV permit is shared across scans until preparation ends")
-  {
-    query = budget(provider.grant_bytes, device, limits, 1);
+  constexpr uint64_t scratch = 64;
+  auto bind_parallel         = [&] {
     sm::preparation_ledger ledger(provider);
     std::array envelope{sm::scan_envelope{{}, {query.host_request(0)}, true}};
     REQUIRE(ledger.admit(envelope, host).deferred);
@@ -652,7 +651,39 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     auto right = query.reserve_pool(1, pool);
     query.bind_wakeup(sm::preparation_wakeup{gate});
     for (size_t i : {0, 1})
-      query.register_plan(i, {6, 8, 12, 2, 0, 64, true, true});
+      query.register_plan(i, {6, 8, 12, 2, 0, scratch, true, i == 0});
+    // Release the ledger itself, not just admission. Only the leases
+    // should extend the statement reservation from this point.
+    return std::pair{left, right};
+  };
+  SECTION("Simultaneous scans compete for a single query permit before GPU execution")
+  {
+    query      = budget(provider.grant_bytes, device, limits, 1);
+    auto pools = bind_parallel();
+    std::array<std::shared_ptr<void const>, 2> leases;
+    std::barrier start(2);
+    auto compete = [&](size_t i) {
+      start.arrive_and_wait();
+      leases[i] = query.reserve_group(i, 1, 1, {}, 1);
+    };
+    {
+      std::jthread worker(compete, 0);
+      compete(1);
+    }
+    REQUIRE(bool(leases[0]) != bool(leases[1]));
+    auto winner = leases[0] ? 0u : 1u;
+    CHECK(query.available(1 - winner).window == 1);
+    CHECK(query.available(1 - winner).dv_bytes == 0);
+    query.cancel();
+    CHECK(gate->wake_generation == 1);
+    budget::notify_prepared(leases[winner]);
+    CHECK(gate->wake_generation == 1);
+    CHECK_THROWS_AS(query.reserve_group(1 - winner, 1, 1, {}, 1), std::system_error);
+  }
+  SECTION("One query DV permit is shared across scans until preparation ends")
+  {
+    query      = budget(provider.grant_bytes, device, limits, 1);
+    auto pools = bind_parallel();
     auto claim = [&](size_t i) { return query.reserve_group(i, 1, 1, {}, 1); };
     auto first = claim(0);
     REQUIRE(first);
@@ -679,17 +710,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   SECTION("Parallel preparation reserves all axes or waits for the same gate")
   {
     // Two scans share the surplus, but each pool can fit just one full DV.
-    sm::preparation_ledger ledger(provider);
-    std::array envelope{sm::scan_envelope{{}, {query.host_request(0)}, true}};
-    REQUIRE(ledger.admit(envelope, host).deferred);
-    query.prepare(ledger);
-    auto left  = query.reserve_pool(0, pool);
-    auto right = query.reserve_pool(1, pool);
-    query.bind_wakeup(sm::preparation_wakeup{gate});
-    constexpr uint64_t scratch = 64;
-    for (size_t i : {0, 1})
-      query.register_plan(i, {6, 8, 12, 2, 0, scratch, true, true});
-    auto claim = [&](size_t i) { return query.reserve_group(i, 4, 6, {}, scratch); };
+    auto [left, right] = bind_parallel();
+    auto claim         = [&](size_t i) { return query.reserve_group(i, 4, 6, {}, scratch); };
     refuses(paimon_refusal::limit, [&] { query.reserve_group(0, 1, 1, {}, scratch + 1); });
     CHECK(query.statistics(0).pending_count == 0);
     auto first = claim(0);
@@ -704,6 +726,9 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     CHECK(query.available(0).device_bytes == room.device_bytes);
     auto peer = query.reserve_group(1, 6, 8, {}, scratch);
     REQUIRE(peer);
+    // Scan 1 does not trace. The query peak must still include its grant.
+    CHECK(query.statistics(0).peak_query_dv_jobs == 2);
+    CHECK(query.statistics(1).peak_live == 0);
     CHECK(gate->wake_generation == 0);
     budget::notify_prepared(first);
     CHECK(gate->wake_generation == 1);
@@ -742,13 +767,13 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     auto stats = query.statistics(0);
     CHECK(stats.pending_count == 3);
     CHECK(stats.retry_count == 2);
+    CHECK(stats.wake_count == 3);
     CHECK(stats.peak_live == 2);
     CHECK(stats.peak_host_bytes == 8);
     CHECK(stats.peak_device_bytes == 12);
     CHECK(stats.peak_dv_bytes == scratch);
-    CHECK(stats.peak_query_dv_jobs == 2);
     CHECK(query.statistics(1).pending_count == 0);
-    ledger.close();
+    CHECK(query.statistics(1).wait_ns == 0);
     left.reset();
     right.reset();
     peer.reset();
@@ -1602,6 +1627,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     budget::notify_finished(spare);
     spare.reset();
     probe.reset();
+    CHECK(observe().current_bytes == 0);
+    CHECK(observe().peak_bytes == used.peak_bytes);
     REQUIRE_THROWS_WITH(a.run(), "Paimon scan slot planned twice");
 
     build.reset();

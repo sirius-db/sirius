@@ -41,6 +41,8 @@ class paimon_query_budget {
     size_t peak_query_dv_jobs{};
     uint64_t pending_count{}, retry_count{}, wait_ns{};
     uint64_t peak_live{}, peak_host_bytes{}, peak_device_bytes{}, peak_dv_bytes{};
+    // Pending registrations consumed by a gate notification, including cancellation.
+    uint64_t wake_count{};
   };
   struct plan_limit {
     // Protect one largest indivisible unit per scan, not one maximum packed
@@ -290,7 +292,7 @@ class paimon_query_budget {
     if (dv_bytes) {
       scan.dv += dv_bytes;
       ++state_->dv_jobs;
-      if (b.trace) state_->peak_dv_jobs = std::max(state_->peak_dv_jobs, state_->dv_jobs);
+      state_->peak_dv_jobs = std::max(state_->peak_dv_jobs, state_->dv_jobs);
     }
     if (b.trace) {
       auto& stats             = scan.stats;
@@ -367,6 +369,12 @@ class paimon_query_budget {
     uint64_t layout_peak{}, queued_host{}, host{}, device{}, dv{};
     scan_statistics stats{};
     std::optional<std::chrono::steady_clock::time_point> wait_start{};
+    bool take_pending()
+    {
+      if (!std::exchange(pending, false)) return false;
+      if (bounds.trace) ++stats.wake_count;
+      return true;
+    }
     void end_wait(bool retry)
     {
       if (!wait_start) return;
@@ -427,13 +435,13 @@ class paimon_query_budget {
     // coordinator, whose generation covers notifications before it parks.
     scan_manager::preparation_wakeup take_wake(slot& scan)
     {
-      return std::exchange(scan.pending, false) ? *wake : scan_manager::preparation_wakeup{};
+      return scan.take_pending() ? *wake : scan_manager::preparation_wakeup{};
     }
     scan_manager::preparation_wakeup take_wake()
     {
       bool waiting = false;
       for (auto& scan : slots)
-        waiting |= std::exchange(scan.pending, false);
+        waiting |= scan.take_pending();
       return waiting ? *wake : scan_manager::preparation_wakeup{};
     }
   };
