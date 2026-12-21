@@ -18,19 +18,43 @@
 #include "memory/peer_islands.hpp"
 #include "op/dynamic_filter/detail/union_plan.hpp"
 #include "op/dynamic_filter/dynamic_filter_replica_reservation.hpp"
+#include "sirius/exception.hpp"
+#include "utils/child_process_environment.hpp"
 #include "utils/cuda_status_fault.hpp"
+#include "utils/stream_gate.hpp"
+
+#include <cuda/memory_resource>
 
 #include <cucascade/error.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -436,7 +460,7 @@ TEST_CASE("a fault in any stage of a publication over several islands is joined 
     try {
       (void)builder.finish(rmm::cuda_device_id{0},
                            stream,
-                           refusing_task ? rmm::device_async_resource_ref{fixture.allocator(0)}
+                           refusing_task ? ::cuda::mr::device_resource_ref{fixture.allocator(0)}
                                          : fixture.gpu(0).get_default_allocator());
       FAIL("the publication CUDA failure must escape");
     } catch (sirius::op::detail::accumulation_cuda_error const& error) {
@@ -493,4 +517,538 @@ TEST_CASE("a publication that moves nothing submits no copy and allocates nothin
   REQUIRE(host->get_total_allocated_bytes() == host_before);
   REQUIRE(fixture.allocated_bytes() == before);
   acc::require_exact_union(published->filters, expected, devices);
+}
+
+namespace {
+constexpr char const* k_accum_unjoined_child_env = "SIRIUS_ACCUM_UNJOINED_CHILD";
+
+std::string_view accum_unjoined_child_mode()
+{
+  auto const* value = std::getenv(k_accum_unjoined_child_env);
+  return value != nullptr ? std::string_view{value} : std::string_view{};
+}
+
+struct isolated_accum_child_result {
+  bool timed_out = false;
+  int exit_code  = -1;
+  int signal     = -1;
+  std::string output;
+};
+
+isolated_accum_child_result run_isolated_accum_child(std::string const& test_name,
+                                                     std::string const& mode)
+{
+  namespace fs = std::filesystem;
+  static std::atomic<unsigned> next_id{0};
+  auto const output_path =
+    fs::temp_directory_path() / ("sirius_accum_unjoined_child_" + std::to_string(::getpid()) + "_" +
+                                 std::to_string(next_id.fetch_add(1)) + ".log");
+  auto const fd = ::open(output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  REQUIRE(fd >= 0);
+
+  std::vector<std::string> arguments{"sirius_cuda_fault_test", test_name, "--reporter", "compact"};
+  std::vector<char*> argv;
+  argv.reserve(arguments.size() + 1);
+  for (auto& argument : arguments) {
+    argv.push_back(argument.data());
+  }
+  argv.push_back(nullptr);
+
+  sirius::test::child_process_environment environment({{k_accum_unjoined_child_env, mode}});
+
+  posix_spawn_file_actions_t actions;
+  REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+  REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0);
+  REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0);
+  REQUIRE(::posix_spawn_file_actions_addclose(&actions, fd) == 0);
+
+  pid_t pid{};
+  auto const spawn_result =
+    ::posix_spawn(&pid, "/proc/self/exe", &actions, nullptr, argv.data(), environment.data());
+  (void)::posix_spawn_file_actions_destroy(&actions);
+  (void)::close(fd);
+  REQUIRE(spawn_result == 0);
+
+  int status      = 0;
+  bool timed_out  = true;
+  bool wait_error = false;
+  auto const stop = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+  while (std::chrono::steady_clock::now() < stop) {
+    auto const waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited == pid) {
+      timed_out = false;
+      break;
+    }
+    if (waited < 0 && errno != EINTR) {
+      timed_out  = false;
+      wait_error = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+  }
+  if (timed_out) {
+    (void)::kill(pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  }
+
+  std::ifstream input(output_path);
+  std::ostringstream output;
+  output << input.rdbuf();
+  std::error_code remove_error;
+  fs::remove(output_path, remove_error);
+  return {timed_out,
+          !timed_out && !wait_error && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+          !timed_out && !wait_error && WIFSIGNALED(status) ? WTERMSIG(status) : -1,
+          output.str()};
+}
+
+void run_builder_quarantine_child()
+{
+  std::optional<sirius::test::stream_gate> gate;
+  bool ok           = true;
+  auto const expect = [&](bool condition, char const* what) {
+    if (!condition) {
+      std::cerr << "FAIL: " << what << '\n';
+      ok = false;
+    }
+  };
+  try {
+    acc::fixture fixture({.devices = 2});
+    auto const separate = std::span{acc::separate_gpus}.first(2);
+    auto const geometry = acc::bloom_geometry(8000);
+    auto const first    = fixture.make_batch(0, 0, 100);
+    auto const second   = fixture.make_batch(1, 1000, 100);
+
+    // Warm up CUDA kernels before enqueuing transfers behind a stream_gate.
+    {
+      auto warmup = acc::make_builder(fixture, geometry, 2, separate);
+      acc::add_to_builder(warmup, fixture, first);
+      acc::add_to_builder(warmup, fixture, second);
+      auto const warmed = warmup.finish(rmm::cuda_device_id{0},
+                                        fixture.publication_stream(0),
+                                        fixture.gpu(0).get_default_allocator());
+      expect(warmed.has_value(), "warmup builder finish succeeded");
+    }
+
+    auto* const host = fixture.spaces[0]
+                         .get_host_staging_space()
+                         .get_memory_resource_of<cucascade::memory::Tier::HOST>();
+    expect(host != nullptr, "host staging resource present");
+    auto const baseline    = fixture.allocated_bytes();
+    auto const host_before = host->get_total_allocated_bytes();
+
+    auto control = std::make_optional(acc::make_builder(fixture, geometry, 2, separate));
+    acc::add_to_builder(*control, fixture, first);
+    acc::add_to_builder(*control, fixture, second);
+    auto const after_control = fixture.allocated_bytes();
+
+    auto victim = std::make_optional(acc::make_builder(fixture, geometry, 2, separate));
+    acc::add_to_builder(*victim, fixture, first);
+    acc::add_to_builder(*victim, fixture, second);
+    auto const before_finish = fixture.allocated_bytes();
+
+    for (std::size_t dev = 0; dev < 2; ++dev) {
+      expect(after_control[dev] - baseline[dev] == geometry.arrays_bytes,
+             "control builder partial charge matches geometry.arrays_bytes");
+      expect(before_finish[dev] - after_control[dev] == geometry.arrays_bytes,
+             "victim builder partial charge matches geometry.arrays_bytes");
+    }
+
+    cudaStream_t blocked_download = nullptr;
+    int blocked_device            = -1;
+    bool second_enqueue_failed    = false;
+    bool cleanup_fault_fired      = false;
+    bool observed_busy_at_cleanup = false;
+    bool threw_unjoined           = false;
+    bool nested_cuda_error        = false;
+    std::string unexpected_error;
+
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::enqueue_copy_batch, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          blocked_download = injection->matched_stream();
+          (void)cudaGetDevice(&blocked_device);
+          try {
+            gate.emplace(::cuda::stream_ref{blocked_download});
+          } catch (...) {
+          }
+          injection->rearm(fault::enqueue_copy_batch,
+                           cudaErrorInvalidValue,
+                           0,
+                           nullptr,
+                           std::chrono::milliseconds{},
+                           [&] {
+                             second_enqueue_failed = true;
+                             injection->rearm(fault::synchronize_stream_unjoined,
+                                              cudaErrorInvalidValue,
+                                              0,
+                                              blocked_download,
+                                              std::chrono::milliseconds{},
+                                              [&] {
+                                                cleanup_fault_fired = true;
+                                                observed_busy_at_cleanup =
+                                                  cudaStreamQuery(blocked_download) ==
+                                                  cudaErrorNotReady;
+                                                (void)cudaGetLastError();
+                                              });
+                           });
+        });
+
+      try {
+        (void)victim->finish(rmm::cuda_device_id{0},
+                             fixture.publication_stream(0),
+                             fixture.gpu(0).get_default_allocator());
+      } catch (sirius::unjoined_gpu_work const& error) {
+        threw_unjoined = true;
+        try {
+          std::rethrow_if_nested(error);
+        } catch (sirius::op::detail::accumulation_cuda_error const& nested) {
+          nested_cuda_error = nested.code() == cudaErrorInvalidValue;
+        } catch (...) {
+        }
+      } catch (std::exception const& other) {
+        unexpected_error = other.what();
+      }
+      expect(injection->consumed(), "cleanup unjoined fault consumed");
+    }
+
+    auto const after_throw = fixture.allocated_bytes();
+    auto const host_after  = host->get_total_allocated_bytes();
+
+    // Destroy the victim builder BEFORE opening the gate: its partials must remain retained so
+    // the pending transfer stream never reads freed memory.
+    victim.reset();
+    auto const after_victim_destroyed = fixture.allocated_bytes();
+
+    // Destroy the unrelated control builder BEFORE opening the gate: its partials must be freed.
+    control.reset();
+    auto const after_control_destroyed = fixture.allocated_bytes();
+
+    bool const gate_created    = gate.has_value();
+    bool const gate_still_held = gate_created && !gate->passed();
+    cudaError_t post_query     = cudaSuccess;
+    if (blocked_download != nullptr && blocked_device >= 0) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{blocked_device}};
+      post_query = cudaStreamQuery(blocked_download);
+      (void)cudaGetLastError();
+    }
+
+    if (gate) { gate->open(); }
+    cudaError_t drain_status = cudaErrorInvalidValue;
+    if (blocked_download != nullptr && blocked_device >= 0) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{blocked_device}};
+      drain_status = cudaStreamSynchronize(blocked_download);
+    }
+    bool const gate_healthy = gate_created && !gate->timed_out();
+
+    if (!unexpected_error.empty()) {
+      std::cerr << "FAIL: unexpected exception: " << unexpected_error << '\n';
+      ok = false;
+    }
+    expect(gate_created, "stream_gate installed on first download stream");
+    expect(second_enqueue_failed, "second enqueue failure fired");
+    expect(cleanup_fault_fired, "cleanup synchronize_stream_unjoined fired on blocked stream");
+    expect(observed_busy_at_cleanup,
+           "cudaStreamQuery observed cudaErrorNotReady during failed cleanup");
+    expect(threw_unjoined, "builder finish threw sirius::unjoined_gpu_work");
+    expect(nested_cuda_error,
+           "unjoined_gpu_work nested original accumulation_cuda_error(cudaErrorInvalidValue)");
+    expect(gate_still_held, "blocked download remained pending after builder destruction");
+    expect(post_query == cudaErrorNotReady,
+           "blocked download stream still reported cudaErrorNotReady after builder destruction");
+    expect(after_throw[0] > before_finish[0] && after_throw[1] > before_finish[1],
+           "unite retained device scratch on both GPUs");
+    expect(host_after > host_before, "unite retained pinned host window bytes");
+    expect(after_victim_destroyed == after_throw,
+           "destroying victim builder released zero partial bytes while transfer was pending");
+    for (std::size_t dev = 0; dev < 2; ++dev) {
+      expect(after_victim_destroyed[dev] - after_control_destroyed[dev] == geometry.arrays_bytes,
+             "destroying unrelated control builder released its exact partial charge");
+      expect(after_control_destroyed[dev] - baseline[dev] ==
+               geometry.arrays_bytes + (after_throw[dev] - before_finish[dev]),
+             "retained bytes equal exact victim partial charge plus quarantined unite scratch");
+    }
+    expect(gate_healthy, "stream_gate did not time out");
+    expect(drain_status == cudaSuccess, "blocked download drained cleanly after opening gate");
+  } catch (std::exception const& error) {
+    if (gate) { gate->open(); }
+    std::cerr << "FAIL: builder child threw: " << error.what() << '\n';
+    ok = false;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  std::_Exit(ok ? 0 : 1);
+}
+
+void run_session_quarantine_child()
+{
+  std::optional<sirius::test::stream_gate> gate;
+  bool ok           = true;
+  auto const expect = [&](bool condition, char const* what) {
+    if (!condition) {
+      std::cerr << "FAIL: " << what << '\n';
+      ok = false;
+    }
+  };
+  try {
+    acc::load_accumulation_kernels(2);
+    acc::fixture fixture({.devices = 2});
+    bool const peer_island  = acc::has_pool_access(fixture.spaces);
+    auto const transfer_op  = peer_island ? fault::copy_peer : fault::enqueue_copy_batch;
+    auto const follow_up_op = peer_island ? fault::record_event : fault::enqueue_copy_batch;
+
+    std::vector<acc::batch_ptr> batches{fixture.make_batch(0, 0, 100),
+                                        fixture.make_batch(1, 1000, 100)};
+    auto const expected_geometry = acc::bloom_geometry(200, 2);
+    auto const before_begin      = fixture.allocated_bytes();
+    expect(fixture.begin(batches), "session began accumulation");
+    auto const after_begin = fixture.allocated_bytes();
+    for (std::size_t dev = 0; dev < 2; ++dev) {
+      expect(after_begin[dev] - before_begin[dev] == expected_geometry.arrays_bytes,
+             "session builder partial charge matches geometry.arrays_bytes");
+    }
+    for (auto const& batch : batches) {
+      fixture.contribute(batch);
+    }
+
+    cudaStream_t blocked_stream   = nullptr;
+    int blocked_device            = -1;
+    bool second_transfer_failed   = false;
+    bool cleanup_fault_fired      = false;
+    bool observed_busy_at_cleanup = false;
+    bool threw_unjoined           = false;
+    std::string unexpected_error;
+
+    {
+      std::optional<fault> injection;
+      injection.emplace(transfer_op, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+        blocked_stream = injection->matched_stream();
+        (void)cudaGetDevice(&blocked_device);
+        try {
+          gate.emplace(::cuda::stream_ref{blocked_stream});
+        } catch (...) {
+        }
+        injection->rearm(
+          follow_up_op, cudaErrorInvalidValue, 0, nullptr, std::chrono::milliseconds{}, [&] {
+            second_transfer_failed = true;
+            injection->rearm(fault::synchronize_stream_unjoined,
+                             cudaErrorInvalidValue,
+                             0,
+                             blocked_stream,
+                             std::chrono::milliseconds{},
+                             [&] {
+                               cleanup_fault_fired = true;
+                               observed_busy_at_cleanup =
+                                 cudaStreamQuery(blocked_stream) == cudaErrorNotReady;
+                               (void)cudaGetLastError();
+                             });
+          });
+      });
+
+      try {
+        fixture.publish(0, batches.back()->get_batch_id());
+      } catch (sirius::unjoined_gpu_work const&) {
+        threw_unjoined = true;
+      } catch (std::exception const& other) {
+        unexpected_error = other.what();
+      }
+      expect(injection->consumed(), "session cleanup unjoined fault consumed");
+    }
+
+    auto const after_throw = fixture.allocated_bytes();
+    // Destroy the session (and its builder) BEFORE opening the gate.
+    fixture.session.reset();
+    auto const after_session_destroyed = fixture.allocated_bytes();
+
+    auto const snapshot = fixture.channel->snapshot();
+    auto const stats    = fixture.stats.snapshot();
+
+    bool const gate_created    = gate.has_value();
+    bool const gate_still_held = gate_created && !gate->passed();
+    if (gate) { gate->open(); }
+    cudaError_t drain_status = cudaErrorInvalidValue;
+    if (blocked_stream != nullptr && blocked_device >= 0) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{blocked_device}};
+      drain_status = cudaStreamSynchronize(blocked_stream);
+    }
+    bool const gate_healthy = gate_created && !gate->timed_out();
+
+    if (!unexpected_error.empty()) {
+      std::cerr << "FAIL: unexpected exception: " << unexpected_error << '\n';
+      ok = false;
+    }
+    expect(gate_created, "stream_gate installed on first transfer stream");
+    expect(second_transfer_failed, "second transfer failure fired");
+    expect(cleanup_fault_fired, "cleanup synchronize_stream_unjoined fired on blocked stream");
+    expect(observed_busy_at_cleanup,
+           "cudaStreamQuery observed cudaErrorNotReady during session failed cleanup");
+    expect(threw_unjoined, "session publish threw sirius::unjoined_gpu_work");
+    expect(gate_still_held, "blocked transfer remained pending after session destruction");
+    expect(after_session_destroyed == after_throw,
+           "destroying session released zero partial bytes while transfer was pending");
+    for (std::size_t dev = 0; dev < 2; ++dev) {
+      expect(after_session_destroyed[dev] >= after_begin[dev],
+             "session partial bytes remained charged on each GPU");
+    }
+    expect(snapshot.terminal(), "channel settled to terminal state");
+    expect(snapshot.empty(), "no dynamic filters pushed on failed cleanup");
+    expect(stats.filters_pushed == 0, "stats recorded zero filters pushed");
+    expect(stats.accumulation_publications_finished == 0,
+           "stats recorded zero finished publications");
+    expect(stats.accumulation_storage_leaks == 1, "stats recorded one storage leak");
+    expect(stats.accumulations_skipped_error == 1, "stats recorded one error outcome");
+    expect(stats.publications_failed == 1, "stats recorded one failed publication");
+    expect(gate_healthy, "stream_gate did not time out");
+    expect(drain_status == cudaSuccess, "blocked stream drained cleanly after opening gate");
+  } catch (std::exception const& error) {
+    if (gate) { gate->open(); }
+    std::cerr << "FAIL: session child threw: " << error.what() << '\n';
+    ok = false;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  std::_Exit(ok ? 0 : 1);
+}
+}  // namespace
+
+TEST_CASE("failed cleanup of a pending publication retains builder partials and records a leak",
+          "[dynamic_filter][accumulation_fault][multi_gpu][cuda_status_fault]")
+{
+  auto const mode = accum_unjoined_child_mode();
+  if (!mode.empty()) {
+    if (acc::visible_gpus() < 2) {
+      std::cerr << "FAIL: isolated child expected at least 2 visible GPUs\n";
+      std::fflush(stderr);
+      std::_Exit(1);
+    }
+    if (mode == "builder") { run_builder_quarantine_child(); }
+    if (mode == "session") { run_session_quarantine_child(); }
+    std::cerr << "FAIL: unknown child mode: " << mode << '\n';
+    std::fflush(stderr);
+    std::_Exit(1);
+  }
+
+  if (!has_two_gpus()) { return; }
+
+  // Controls in the parent process: full release after success and after a joined transfer error.
+  {
+    acc::fixture fixture({.devices = 2});
+    auto const separate = std::span{acc::separate_gpus}.first(2);
+    auto const geometry = acc::bloom_geometry(8000);
+    auto const first    = fixture.make_batch(0, 0, 100);
+    auto const second   = fixture.make_batch(1, 1000, 100);
+    auto* const host    = fixture.spaces[0]
+                         .get_host_staging_space()
+                         .get_memory_resource_of<cucascade::memory::Tier::HOST>();
+    REQUIRE(host != nullptr);
+    auto const baseline    = fixture.allocated_bytes();
+    auto const host_before = host->get_total_allocated_bytes();
+
+    // Success control: warmup + release all partial and published storage.
+    {
+      auto builder = acc::make_builder(fixture, geometry, 2, separate);
+      acc::add_to_builder(builder, fixture, first);
+      acc::add_to_builder(builder, fixture, second);
+      auto const published = builder.finish(rmm::cuda_device_id{0},
+                                            fixture.publication_stream(0),
+                                            fixture.gpu(0).get_default_allocator());
+      REQUIRE(published);
+    }
+    REQUIRE(host->get_total_allocated_bytes() == host_before);
+    REQUIRE(fixture.allocated_bytes() == baseline);
+
+    // Joined-error control: gate the first download and fail the second enqueue without failing
+    // cleanup synchronization. Cleanup joins the gated stream and destroying the builder returns
+    // all partial and workspace storage to baseline.
+    {
+      auto builder = acc::make_builder(fixture, geometry, 2, separate);
+      acc::add_to_builder(builder, fixture, first);
+      acc::add_to_builder(builder, fixture, second);
+      std::optional<sirius::test::stream_gate> gate;
+      std::atomic<bool> gate_ready{false};
+      std::atomic<bool> second_enqueue_failed{false};
+      std::atomic<bool> finish_done{false};
+
+      auto releaser = std::async(std::launch::async, [&] {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!second_enqueue_failed.load(std::memory_order_acquire) &&
+               !finish_done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        if (finish_done.load(std::memory_order_acquire)) { return false; }
+        std::this_thread::sleep_for(std::chrono::milliseconds{40});
+        bool const waited_on_gate = !finish_done.load(std::memory_order_acquire);
+        if (gate_ready.load(std::memory_order_acquire)) { gate->open(); }
+        return waited_on_gate;
+      });
+
+      struct releaser_unblocker {
+        std::atomic<bool>& done;
+        std::atomic<bool>& ready;
+        std::optional<sirius::test::stream_gate>& gate;
+        ~releaser_unblocker() noexcept
+        {
+          done.store(true, std::memory_order_release);
+          if (ready.load(std::memory_order_acquire)) { gate->open(); }
+        }
+      };
+
+      bool threw_cuda_error = false;
+      cudaError_t cuda_code = cudaSuccess;
+      bool consumed         = false;
+      bool joined           = false;
+      {
+        releaser_unblocker const unblock{finish_done, gate_ready, gate};
+        std::optional<fault> injection;
+        injection.emplace(
+          fault::enqueue_copy_batch, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+            auto const blocked_stream = injection->matched_stream();
+            try {
+              gate.emplace(::cuda::stream_ref{blocked_stream});
+              gate_ready.store(true, std::memory_order_release);
+            } catch (...) {
+            }
+            injection->rearm(fault::enqueue_copy_batch,
+                             cudaErrorInvalidValue,
+                             0,
+                             nullptr,
+                             std::chrono::milliseconds{},
+                             [&] { second_enqueue_failed.store(true, std::memory_order_release); });
+          });
+        try {
+          (void)builder.finish(rmm::cuda_device_id{0},
+                               fixture.publication_stream(0),
+                               fixture.gpu(0).get_default_allocator());
+        } catch (sirius::op::detail::accumulation_cuda_error const& error) {
+          threw_cuda_error = true;
+          cuda_code        = error.code();
+        }
+        consumed = injection->consumed();
+        joined   = injection->all_submitted_streams_joined() && !injection->invalid_join();
+      }
+      CHECK(gate_ready.load(std::memory_order_acquire));
+      CHECK(releaser.get());
+      CHECK(consumed);
+      CHECK(joined);
+      CHECK(threw_cuda_error);
+      CHECK(cuda_code == cudaErrorInvalidValue);
+      REQUIRE(gate);
+      CHECK_FALSE(gate->timed_out());
+      CHECK(gate->passed());
+    }
+    REQUIRE(host->get_total_allocated_bytes() == host_before);
+    REQUIRE(fixture.allocated_bytes() == baseline);
+  }
+
+  auto const test_name = Catch::getResultCapture().getCurrentTestName();
+  for (std::string const mode_name : {"builder", "session"}) {
+    CAPTURE(mode_name);
+    auto const child = run_isolated_accum_child(test_name, mode_name);
+    INFO(child.output);
+    REQUIRE_FALSE(child.timed_out);
+    REQUIRE(child.signal == -1);
+    REQUIRE(child.exit_code == 0);
+  }
 }

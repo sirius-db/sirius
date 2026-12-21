@@ -24,6 +24,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 
@@ -115,13 +117,14 @@ std::span<std::uint8_t const> grouping(bool separate, std::size_t devices)
 /// Adds one batch of distinct rows on every GPU whose bit is set in `mask`.
 std::vector<acc::batch_ptr> contribute(builder_type& builder,
                                        acc::fixture const& fixture,
-                                       unsigned mask)
+                                       unsigned mask,
+                                       std::int64_t key_offset = 0)
 {
   std::vector<acc::batch_ptr> batches;
   for (std::size_t device = 0; device < fixture.spaces.size(); ++device) {
     if ((mask >> device & 1U) == 0) { continue; }
-    batches.push_back(
-      fixture.make_batch(static_cast<int>(device), static_cast<std::int64_t>(1000 * device), 100));
+    batches.push_back(fixture.make_batch(
+      static_cast<int>(device), key_offset + static_cast<std::int64_t>(1000 * device), 100));
     acc::add_to_builder(builder, fixture, batches.back());
   }
   return batches;
@@ -241,7 +244,7 @@ TEST_CASE("refused root merge scratch publishes the exact union through the host
   REQUIRE(host);
   auto const host_before = host->get_total_allocated_bytes();
   auto const published   = builder.finish(
-    rmm::cuda_device_id{0}, stream, rmm::device_async_resource_ref{fixture.allocator(0)});
+    rmm::cuda_device_id{0}, stream, ::cuda::mr::device_resource_ref{fixture.allocator(0)});
   refusing_task.reset();
   REQUIRE(published);
   // The root's island split into single-GPU islands that exchange through the host.
@@ -423,11 +426,23 @@ TEST_CASE("concurrent publications from several roots stay exact",
     std::vector<std::vector<std::vector<std::byte>>> expected;
     for (std::size_t index = 0; index < publications; ++index) {
       // Half of them with every GPU in its own island, so that all islands exchange through
-      // pinned HOST memory concurrently.
+      // pinned HOST memory concurrently. Give each publication a disjoint key range so swapped
+      // outputs cannot pass undetected.
       builders.push_back(
         acc::make_builder(fixture, geometry, 2, grouping(index % 2 == 0, devices)));
-      inputs.push_back(contribute(builders.back(), fixture, (1U << devices) - 1));
+      inputs.push_back(contribute(
+        builders.back(), fixture, (1U << devices) - 1, static_cast<std::int64_t>(index) * 100'000));
       expected.push_back(acc::partial_union(builders.back(), 2, devices));
+    }
+    for (std::size_t left = 0; left < publications; ++left) {
+      for (std::size_t right = left + 1; right < publications; ++right) {
+        CAPTURE(left, right);
+        REQUIRE(expected[left].size() == expected[right].size());
+        for (std::size_t key = 0; key < expected[left].size(); ++key) {
+          CAPTURE(key);
+          REQUIRE(expected[left][key] != expected[right][key]);
+        }
+      }
     }
     std::vector<std::optional<builder_type::publication>> published(publications);
     std::vector<std::string> failures(publications);
