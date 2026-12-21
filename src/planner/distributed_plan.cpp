@@ -884,7 +884,7 @@ struct complete_group_pass {
     // GPU pins and its own share of the files can make it judge a key unlike the others, and a
     // worker that skipped the gather would leave the others waiting in it.
     auto const local  = candidate_of(having, merge);
-    auto const bounds = row_group_bounds(local ? &*local : nullptr);
+    auto const bounds = row_group_bounds(local ? &*local : nullptr, having.expression->to_string());
     if (!bounds) { return; }
     auto filter              = std::make_shared<op::complete_group_having>();
     filter->predicate        = sirius::ast::clone(*having.expression);
@@ -1064,9 +1064,19 @@ struct complete_group_pass {
   /// worker chose the same key and on every worker the row groups of every file of the scan meet
   /// at most at the ends of their key ranges. Every worker calls it once per HAVING, @p local null
   /// on a worker that found no key alone.
-  std::optional<std::vector<std::int64_t>> row_group_bounds(candidate const* local)
+  std::optional<std::vector<std::int64_t>> row_group_bounds(candidate const* local,
+                                                            std::string const& having)
   {
     auto const began = std::chrono::steady_clock::now();
+    // The plan descriptions leave out expressions, so the key a worker sends carries its bound
+    // HAVING too: workers whose HAVINGs differ, as a constant folded per worker can make them,
+    // send different keys and prove nothing.
+    std::int64_t const chosen =
+      local == nullptr
+        ? -1
+        : static_cast<std::int64_t>(
+            (std::hash<std::string>{}(having) << 16 | static_cast<std::size_t>(local->key)) &
+            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()));
     // A row: the key the worker chose (-1 for none), a file's position in the agreed file list,
     // and that file's lowest and highest key. {key, 0, 1, 0} says a file proved nothing.
     std::vector<std::array<std::int64_t, 4>> mine;
@@ -1081,7 +1091,7 @@ struct complete_group_pass {
       for (std::size_t i = 0; i < ranges->size(); ++i) {
         auto const& keys = (*ranges)[i];
         if (keys.empty()) { continue; }
-        mine.push_back({local->key,
+        mine.push_back({chosen,
                         static_cast<std::int64_t>(indices.empty() ? i : indices[i]),
                         keys.front().first,
                         keys.back().second});
@@ -1091,7 +1101,7 @@ struct complete_group_pass {
         }
       }
     } else {
-      mine = {{local->key, 0, 1, 0}};
+      mine = {{chosen, 0, 1, 0}};
     }
     auto files_ranges = gather_rows(mine);
     bool proven       = std::ranges::none_of(files_ranges, [&](auto const& row) {

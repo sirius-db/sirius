@@ -1677,6 +1677,23 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     }
   }
 
+  SECTION("workers whose bound HAVINGs differ prove nothing")
+  {
+    // The descriptions match: they leave out expressions, such as a constant folded per worker.
+    bool const differ = GENERATE(true, false);
+    CAPTURE(differ);
+    workers c(2, f.gpu());
+    std::vector<plan> plans;
+    plans.push_back(f.lowered(having("sorted")));
+    plans.push_back(f.lowered(
+      differ ? "SELECT k, count(*) FROM sorted GROUP BY k HAVING count(*) > 2" : having("sorted")));
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == !differ);
+    }
+  }
+
   SECTION("a failed proof stops scheduling footers on both workers")
   {
     std::string const reason = GENERATE("missing", "row groups overlap", "files overlap");
