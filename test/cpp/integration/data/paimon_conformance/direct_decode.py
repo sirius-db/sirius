@@ -55,7 +55,7 @@ def check_positions(positions):
 
 
 def check_execution(
-    events, table, snapshot, latest, pid, device, execution, count, collected
+    events, table, snapshot, latest, pid, device, execution, count, collected, plan=None
 ):
     """One raw scan. Match each scheduled file group exactly once, before consumption."""
     require(len(events) >= 4, "incomplete execution")
@@ -148,6 +148,29 @@ def check_execution(
     check_positions(physical)
     check_positions(origins[pos][0] for pos in physical)
     require([origins[pos][1] for pos in physical] == inventory, "wrong source files")
+    if plan is not None:
+        require(explicit, "missing explicit source coordinates")
+        for row, pos in zip(plan, physical, strict=True):
+            (split, index), (path, rows) = origins[pos]
+            check(
+                row,
+                pid=pid,
+                scan=scan,
+                snapshot=snapshot,
+                route="raw",
+                dv=None,
+                split=split,
+                file=index,
+                path=path,
+                rows=rows,
+            )
+        require(bool(plan), "missing original plan")
+        for row in plan:
+            check(
+                row,
+                splits=plan[-1]["split"] + 1,
+                files=sum(other["split"] == row["split"] for other in plan),
+            )
     require(
         not pending and batches,
         "incomplete snapshot or unconsumed decode",
@@ -173,7 +196,10 @@ def check_execution(
     )
 
 
-def check_run(trace, sdk, receipts, warehouse, pid):
+def check_run(trace, sdk, receipts, warehouse, pid, *, plans=None):
+    """Without pre-packing plans, validate file coverage only, not SDK boundaries."""
+    if plans is not None:
+        require(plans.keys() == receipts.keys() - {"forced-cpu"}, "plan coverage")
     require(
         set(receipts) in ({"gpu", "forced-cpu"}, {"history", "history-latest-control"}),
         "missing or unexpected statement receipt",
@@ -234,6 +260,8 @@ def check_run(trace, sdk, receipts, warehouse, pid):
                 "missing forced CPU rejection",
             )
         else:
+            if plans is not None:
+                require(isinstance(plans[name], list) and plans[name], "missing plan")
             ((device, execution),) = re.findall(
                 r"^gpu_device=(\d+) execution_id=([1-9]\d*)$", receipt, re.M
             )
@@ -251,6 +279,7 @@ def check_run(trace, sdk, receipts, warehouse, pid):
                 int(execution),
                 len(expected),
                 collected,
+                plans[name] if plans is not None else None,
             )
     cursor = 0
     for start, stop in sorted(windows):

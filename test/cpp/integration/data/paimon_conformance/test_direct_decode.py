@@ -223,6 +223,46 @@ class DecodeTests(unittest.TestCase):
                 check_run(*fixture(root, 1, mutate=mutate), root, 1)
         check_run(*fixture(root, 1, mutate=single_descriptor), root, 1)
 
+    def test_same_plan_boundaries_cannot_be_inferred_from_paths(self):
+        root = Path("/warehouse")
+        table = root / "reference.db/append_basic/bucket-0"
+
+        def run(width, emitted):
+            plan = [
+                dict(
+                    pid=1,
+                    scan=1,
+                    snapshot=2,
+                    split=i // width,
+                    file=i % width,
+                    files=width,
+                    splits=2 // width,
+                    route="raw",
+                    dv=None,
+                    path=str(table / name),
+                    rows=rows,
+                )
+                for i, (name, rows) in enumerate(FILES)
+            ]
+
+            def mutate(events):
+                if emitted:
+                    for i, event in enumerate(events[1:3]):
+                        event.update(
+                            source_split_index=i // emitted,
+                            source_file_index=i % emitted,
+                        )
+
+            check_run(*fixture(root, 1, mutate=mutate), root, 1, plans={"gpu": plan})
+
+        for width in (1, 2):
+            run(width, width)
+            for emitted in (None, 3 - width):
+                with self.subTest(width=width, emitted=emitted), self.assertRaises(
+                    ValueError
+                ):
+                    run(width, emitted)
+
     def test_one_output_per_scan_task(self):
         root = Path("/warehouse")
 

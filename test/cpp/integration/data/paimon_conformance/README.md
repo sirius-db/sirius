@@ -81,7 +81,10 @@ consumption and completion against the committed append writes. Every trace
 byte must belong to a measured window. The SDK must emit a separate ready/end
 pair for the child PID with zero reader attempts, batches and rows. The
 signed CPU control uses its own extension. A passing Catch2 report alone
-cannot qualify a route.
+cannot qualify a route. The standalone launcher checks file coverage and
+order. It has no independent snapshot of the SDK plan before packing, so
+it reports `original_plan` as `NOT RUN`. Checking descriptor boundaries
+requires the file positions from the same planning call.
 
 The CPU replay compiles the same C++ window checker against DuckDB's yyjson.
 It uses normalized telemetry and rejects legacy reader and import records.

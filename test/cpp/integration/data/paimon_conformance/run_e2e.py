@@ -651,6 +651,7 @@ def main(argv=None):
             else f"direct decode: selected C++ {args.group} cases"
         ),
         "direct_decode": "NOT RUN",
+        "original_plan": "NOT RUN",
         "expected_cases": sorted(expected_cases),
         "process": {"termination": "not_started", "exit_status": None},
     }
