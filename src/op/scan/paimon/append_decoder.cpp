@@ -828,10 +828,12 @@ static gpu_ingestible::preparation_source make_source(
     if (progress) {
       auto files = std::span<file const>{split->files}.subspan(first, pending->end - first);
       if (layout) {
-        snapshot   = available();
-        auto width = preparation_width(progress->remaining().files, limits, snapshot);
-        files      = files.first(std::min(width, files.size()));
-        charge     = choose_group(*split, files, first, limits, snapshot, *layout, *progress);
+        snapshot = available();
+        if (split->admission == append_split::eligibility::raw_dv) {
+          auto width = dv_preparation_width(progress->remaining().files, limits, snapshot);
+          files      = files.first(std::min(width, files.size()));
+        }
+        charge = choose_group(*split, files, first, limits, snapshot, *layout, *progress);
       } else
         charge = next_group(files, split->projection().size(), limits);
     } else

@@ -1134,16 +1134,20 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
   const size_t denials = park ? 3 : (mode == race::minimum ? 2 : 1);
   CAPTURE(denials);
   fixture f;
-  for (int i = 0; i < 24; ++i)
+  for (int i = 0; i < 36; ++i)
     f.write(100);
-  f.limits.handle_share = 32;
-  auto layout           = std::make_shared<read_layout>();
-  for (size_t i = 1; i <= 24; ++i)
+  // Two preparation lanes feed two executors. The first share can
+  // fill the 16-file descriptor budget, not just a quarter of the files.
+  f.limits.execution_slots   = 2;
+  f.limits.preparation_depth = 2;
+  f.limits.handle_share      = 32;
+  auto layout                = std::make_shared<read_layout>();
+  for (size_t i = 1; i <= f.split->files.size(); ++i)
     layout->ends.push_back(i);
   std::vector<size_t> attempts;
   std::weak_ptr<int> live;
   group_hooks hooks{};
-  hooks.window   = 1;
+  hooks.window   = 2;
   uint64_t floor = 0, sum = 0;
   for (auto const& file : f.split->files) {
     auto cost = file.file_size + footer_allowance(file, f.limits);
@@ -1159,8 +1163,9 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
   auto four =
     next_group(std::span{f.split->files}.first(4), f.split->projection().size(), f.limits);
   hooks.available = [&] {
-    return group_capacity{
-      attempts.size() == 1 ? four.host_bytes : f.limits.host_bytes, f.limits.device_bytes, 1};
+    return group_capacity{attempts.size() == 1 ? four.host_bytes : f.limits.host_bytes,
+                          f.limits.device_bytes,
+                          hooks.window};
   };
   auto source = make_packed_append_source(
     {f.split},
@@ -1180,7 +1185,7 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
     {},
     layout);
   REQUIRE(registered);
-  REQUIRE(source.coalescer->target_batch_bytes() == (sum + 1) / 2);
+  REQUIRE(source.coalescer->target_batch_bytes() == (sum + 3) / 4);
   if (park) REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
   size_t first = 0, unit = 0;
   do {

@@ -175,17 +175,17 @@ TEST_CASE("Paimon combined grants respect the single-execution ceiling",
   REQUIRE(bound.fits(both));
 }
 
-TEST_CASE("Paimon preparation units reflect remaining work and parallel capacity",
+TEST_CASE("Paimon DV preparation units reflect remaining work and parallel capacity",
           "[scan][paimon_append][paimon_append_host]")
 {
   group_limits limits{};
   limits.execution_slots   = 4;
   limits.preparation_depth = 8;
-  REQUIRE(preparation_width(320, limits, {0, 0, 8}) == 10);
-  REQUIRE(preparation_width(320, limits, {0, 0, 2}) == 40);
+  REQUIRE(dv_preparation_width(320, limits, {0, 0, 8}) == 10);
+  REQUIRE(dv_preparation_width(320, limits, {0, 0, 2}) == 40);
   limits.execution_slots = 8;
-  REQUIRE(preparation_width(320, limits, {0, 0, 2}) == 20);
-  REQUIRE(preparation_width(3, limits, {0, 0, 2}) == 1);
+  REQUIRE(dv_preparation_width(320, limits, {0, 0, 2}) == 20);
+  REQUIRE(dv_preparation_width(3, limits, {0, 0, 2}) == 1);
 }
 
 TEST_CASE("Paimon append validates independent reads and unambiguous mappings",
@@ -746,6 +746,17 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     free.positions = 0;
     REQUIRE(choose(42).files == 1);
   }
+  SECTION("raw preparation and execution share one work distribution")
+  {
+    limits.preparation_depth = 4;
+    free.window              = 2;
+    REQUIRE(choose().files == 30);
+    REQUIRE(choose(45).files == 15);
+    free.window = 8;
+    REQUIRE(choose().files == 15);
+    limits.execution_slots = 6;
+    REQUIRE(choose().files == 10);
+  }
   SECTION("the fixed workspace keeps the last wave from splitting into singletons")
   {
     append_progress progress({60 * 1024, 6000, 0, 60});
@@ -761,6 +772,16 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     REQUIRE(choose(48).files == 12);
     limits.workspace_bytes = 256;
     REQUIRE(choose(48).files == 6);
+  }
+  SECTION("concurrent raw claims use projected values until the first footer observation")
+  {
+    append_progress progress({60 * 1024, 6000, 0, 60});
+    auto one = next_group(std::span{split.files}.first(1), 2, limits);
+    progress.claimed({0, 0, 60}, workload::of(one));
+    limits.workspace_bytes = 4 * one.delivery_bytes;
+    REQUIRE(pick(progress, 1).files == 4);
+    progress.publish({0, 0, 1}, {}, 128, 1);
+    REQUIRE(pick(progress, 1).files == 29);
   }
   SECTION("completion changes only unclaimed widths")
   {

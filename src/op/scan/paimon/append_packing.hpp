@@ -217,11 +217,14 @@ class append_progress {
     return next_ == count && !pending_ && tails_.empty();
   }
 
-  size_t forecast(uint64_t workspace, size_t files)
+  size_t forecast(uint64_t workspace, size_t files, uint64_t projected)
   {
     std::lock_guard lock(mutex_);
+    // Let the first claim probe the encoding. Until it publishes, avoid
+    // reserving many speculative raw prefixes at one byte per file.
+    auto chunks = chunks_ ? chunks_ : (pending_ ? projected : 1);
     return std::max<uint64_t>(
-      1, std::min({workspace / chunks_, files / row_groups_, uint64_t(shortened_)}));
+      1, std::min({workspace / chunks, files / row_groups_, uint64_t(shortened_)}));
   }
 
  private:
@@ -230,7 +233,7 @@ class append_progress {
   std::deque<cursor> tails_;
   size_t next_{}, first_{}, pending_{};
   size_t shortened_{SIZE_MAX};
-  uint64_t chunks_{1}, row_groups_{1};
+  uint64_t chunks_{}, row_groups_{1};
 };
 
 // Equal shares of projected fixed-width rows (including the DV pass),
@@ -254,15 +257,19 @@ inline group_size choose_group(append_split const& split,
   // successive claims by remaining work per executor. Near the tail,
   // amortize the fixed workspace over up to half an initial share. This
   // is a sizing hint only: physical boundaries and hard grants win.
+  // A raw claim can feed an executor directly. Balance it once across
+  // the wider stage, without subdividing every executor's share again.
   auto total    = progress.remaining();
-  auto slots    = limits.execution_slots;
+  auto lanes    = std::min<uint64_t>(limits.preparation_depth, capacity.window);
+  auto slots    = dv ? limits.execution_slots : std::max(limits.execution_slots, lanes);
   auto variable = minimum.device_bytes - limits.workspace_bytes;
   auto floor    = std::max<uint64_t>(
     1, std::min<uint64_t>(split.files.size() / slots / 2, limits.workspace_bytes / variable));
   auto shares = std::min<uint64_t>(slots, 1 + (total.files - 1) / floor);
   auto share  = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
-  auto count =
-    std::min(files.size(), progress.forecast(limits.workspace_bytes, share(total.files)));
+  auto count  = std::min(
+    files.size(),
+    progress.forecast(limits.workspace_bytes, share(total.files), dv ? 1 : minimum.delivery_bytes));
   count              = layout.partition_prefix(first, count);
   limits.host_bytes  = std::min(limits.host_bytes, capacity.host_bytes);
   limits.grant_limit = limits.grant_limit ? std::min(limits.grant_limit, capacity.device_bytes)
@@ -331,9 +338,9 @@ inline group_limits independent_limits(group_limits limits, file const& f, bool 
   return limits;
 }
 
-// Split an execution share across the available preparation lanes. Keep
-// enough independent jobs for a slow lane, including as the tail drains.
-inline size_t preparation_width(size_t remaining, group_limits limits, group_capacity free)
+// DV mask reads are serial within a claim. Split each execution share
+// across preparation lanes so a slow descriptor need not stall the rest.
+inline size_t dv_preparation_width(size_t remaining, group_limits limits, group_capacity free)
 {
   auto lanes = std::min<uint64_t>(limits.preparation_depth, std::max<size_t>(1, free.window));
   auto share = 1 + (remaining - 1) / limits.execution_slots;
