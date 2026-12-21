@@ -550,12 +550,16 @@ TEST_CASE_METHOD(scan_sharing_fixture,
             "(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))"),
      false,
      1},
-    // A non-zero float constant is never declined, so matching conditions over it pair (`> 0`
-    // binds a directly compared 0.0).
+    // Identical floating-point constants (including +0.0) pair under lockstep bit-exact comparison.
     {shared("c_acctbal::DOUBLE / '2.0'::DOUBLE > 0",
             "avg(c_acctbal)",
             "c_acctbal::DOUBLE / '2.0'::DOUBLE > 0 AND c_nationkey = 3"),
      true,
+     std::nullopt},
+    {shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+            "avg(c_acctbal)",
+            "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0"),
+     false,
      std::nullopt},
     // Top-level intervals compare exactly (unlike intervals inside a nested list), so they pair.
     {shared("CASE WHEN c_nationkey = 1 THEN INTERVAL 1 MONTH ELSE INTERVAL 2 MONTH END > "
@@ -692,19 +696,12 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                 "                    c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > 0 AS w "
                 "             FROM customer WHERE c_custkey % 2 = 1) t1) t2) "
                 "FROM customer WHERE c_custkey % 2 = 1"},
-    // Conditions that hold an ambiguous constant never pair. DuckDB's expression equality treats
-    // 0.0 and -0.0 as equal, alone, inside a list or inside a lambda body, and any two NaNs, yet
-    // dividing by 0.0 and by -0.0 gives infinities of opposite sign, and two NaNs may differ in
-    // their bits. Inside a list it also treats an interval of 1 month as equal to one of 30 days,
-    // though adding them to a date gives different dates. DuckDB drops a comparison with NaN it
-    // can prove true, so the NaN sits in arithmetic.
+    // Conditions holding differing ambiguous constants (0.0 vs -0.0, 1 MONTH vs 30 DAY) or NaN
+    // never pair under lockstep exact comparison. DuckDB drops a comparison with NaN it can prove
+    // true, so the NaN sits in arithmetic.
     shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
            "avg(c_acctbal)",
            "c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0"),
-    // Positive 0.0 outside a direct comparison is declined too.
-    shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
-           "avg(c_acctbal)",
-           "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0"),
     shared("c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey",
            "avg(c_acctbal)",
            "c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey"),

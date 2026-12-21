@@ -144,8 +144,8 @@ struct delim_rewrites_fixture {
   {
     auto cfg = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "config" / "data" /
                "minimal.yaml";
-    db  = sirius::test::open_sirius_db(db_dir.file("delim_rewrites.db").c_str(), cfg);
-    con = std::make_unique<Connection>(*db);
+    db       = sirius::test::open_sirius_db(db_dir.file("delim_rewrites.db").c_str(), cfg);
+    con      = std::make_unique<Connection>(*db);
     for (char const* sql :
          {"CREATE TABLE nations (nk INTEGER, region VARCHAR)",
           "INSERT INTO nations SELECT range, 'R' || (range % 5) FROM range(25)",
@@ -182,16 +182,12 @@ std::string const selective_outer = "nations n WHERE n.region = 'R1'";
 
 std::string scalar_query(std::string const& subquery = "(SELECT sum(sa.amount)" + rows() + ")",
                          std::string const& outer    = selective_outer)
-{
-  return "SELECT n.nk, " + subquery + " AS revenue FROM " + outer;
-}
+{ return "SELECT n.nk, " + subquery + " AS revenue FROM " + outer; }
 
 std::string twin_query(std::string const& subquery  = "(SELECT sum(sa.amount)" + rows() + ")",
                        std::string const& predicate = "EXISTS (SELECT 1" + rows() + ")",
                        std::string const& outer     = selective_outer)
-{
-  return scalar_query(subquery, outer) + " AND " + predicate;
-}
+{ return scalar_query(subquery, outer) + " AND " + predicate; }
 
 void collect_sales_scans(LogicalOperator& op, std::vector<LogicalGet*>& found)
 {
@@ -239,9 +235,7 @@ sales_scans find_sales_scans(LogicalOperator& plan)
 
 /// The optional filter `s_sk IN (1, 2)`, as DuckDB adds one to prune a scan.
 void add_optional_supplier_filter(LogicalGet& get)
-{
-  sirius::test::add_optional_in_filter(get, "s_sk", {Value::INTEGER(1), Value::INTEGER(2)});
-}
+{ sirius::test::add_optional_in_filter(get, "s_sk", {Value::INTEGER(1), Value::INTEGER(2)}); }
 
 }  // namespace
 
@@ -284,7 +278,7 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   auto const [label, sql]    = GENERATE_COPY(table<std::string, std::string>({
     // A NULL key matches a NULL key in the EXISTS, and no key in the subquery's `=`.
     {"null-safe EXISTS",
-        twin_query(subquery,
+     twin_query(subquery,
                 "EXISTS (SELECT 1" +
                   rows("sales sa, customers c, suppliers s",
                        "c.c_nk = s.s_nk",
@@ -292,11 +286,11 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
                   ")")},
     // A group the HAVING rejects still has rows for the EXISTS.
     {"HAVING",
-        twin_query("(SELECT sum(sa.amount)" + rows() + " HAVING sum(sa.amount) > 10)", exists)},
+     twin_query("(SELECT sum(sa.amount)" + rows() + " HAVING sum(sa.amount) > 10)", exists)},
     // COUNT has a value, 0, for a key without rows.
     {"COUNT", twin_query("(SELECT count(*)" + rows() + ")", exists)},
     {"a filter only the EXISTS has",
-        twin_query(subquery,
+     twin_query(subquery,
                 "EXISTS (SELECT 1" +
                   rows("sales sa, customers c, suppliers s",
                        "c.c_nk = s.s_nk",
@@ -304,7 +298,7 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
                        " AND sa.amount > 5") +
                   ")")},
     {"a filter only the subquery has",
-        twin_query("(SELECT sum(sa.amount)" +
+     twin_query("(SELECT sum(sa.amount)" +
                   rows("sales sa, customers c, suppliers s",
                        "c.c_nk = s.s_nk",
                        "s.s_nk = n.nk",
@@ -314,19 +308,19 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
     {"NOT EXISTS", twin_query(subquery, "NOT " + exists)},
     {"EXISTS under OR", twin_query(subquery, "(" + exists + " OR n.nk = 3)")},
     {"another key column",
-        twin_query(subquery,
+     twin_query(subquery,
                 "EXISTS (SELECT 1" +
                   rows("sales sa, customers c, suppliers s", "c.c_nk = s.s_nk", "c.ck = n.nk") +
                   ")")},
     // Not provably the same rows: the two sides are compared table by table, in order.
     {"another table order",
-        twin_query(subquery, "EXISTS (SELECT 1" + rows("customers c, sales sa, suppliers s") + ")")},
+     twin_query(subquery, "EXISTS (SELECT 1" + rows("customers c, sales sa, suppliers s") + ")")},
     // Without the EXISTS the delim CTE would hold every outer row.
     {"an outer side with no other selection", twin_query(subquery, exists, "nations n WHERE true")},
     {"a large outer side", twin_query(subquery, exists, "many_nations n WHERE n.region = 'R1'")},
     // Two small scans, 225 rows in total, whose join can produce up to 5000.
     {"an outer side whose join can multiply its rows",
-        twin_query(subquery, exists, "nations n, suppliers x WHERE n.nk < x.sk")},
+     twin_query(subquery, exists, "nations n, suppliers x WHERE n.nk < x.sk")},
   }));
   CAPTURE(label, sql);
   auto const before = bound(*con, sql, {});
@@ -372,19 +366,73 @@ TEST_CASE_METHOD(
   INFO(same.text);
   CHECK(same.exists_answered == 1);
 
-  // Positive 0.0 outside a direct comparison is declined too.
-  check_kept("0e0", "0e0");
+  // Control: identical 0.0 on both sides pairs under lockstep bit-exact comparison.
+  auto const same_zero = bound(*con, twin("0e0", "0e0"), {.exists = true});
+  INFO(same_zero.text);
+  CHECK(same_zero.exists_answered == 1);
 
   // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
   // infinities of opposite sign.
   check_kept("0e0", "-0e0");
+
+  // Nested constants bind to `BoundConstantExpression` directly through user variables before the
+  // optimizer runs: identical `[1.0, 2.0]::DOUBLE[]`, `[INTERVAL 1 MONTH]`, and `NULL::DOUBLE[]`
+  // pair in lockstep, while `0.0` vs `-0.0` and `1 MONTH` vs `30 DAY` inside lists stay declined.
+  auto const twin_with_predicates = [&](std::string const& sub_pred,
+                                        std::string const& exists_pred) {
+    return twin_query("(SELECT sum(sa.amount)" +
+                        rows("sales sa, customers c, suppliers s",
+                             "c.c_nk = s.s_nk",
+                             "s.s_nk = n.nk",
+                             " AND " + sub_pred) +
+                        ")",
+                      "EXISTS (SELECT 1" +
+                        rows("sales sa, customers c, suppliers s",
+                             "c.c_nk = s.s_nk",
+                             "s.s_nk = n.nk",
+                             " AND " + exists_pred) +
+                        ")");
+  };
+  auto const check_nested = [&](std::string const& set_a,
+                                std::string const& set_b,
+                                std::string const& sub_pred,
+                                std::string const& exists_pred,
+                                std::size_t expected_answered) {
+    REQUIRE_FALSE(con->Query("SET VARIABLE a = " + set_a)->HasError());
+    REQUIRE_FALSE(con->Query("SET VARIABLE b = " + set_b)->HasError());
+    auto const after = bound(*con, twin_with_predicates(sub_pred, exists_pred), {.exists = true});
+    INFO(set_a << " vs " << set_b << "\n" << after.text);
+    CHECK(after.exists_answered == expected_answered);
+  };
+
+  check_nested("[1.0, 2.0]::DOUBLE[]",
+               "[1.0, 2.0]::DOUBLE[]",
+               "list_extract(getvariable('a'), 1) + sa.amount > 0",
+               "list_extract(getvariable('b'), 1) + sa.amount > 0",
+               1);
+  check_nested("[1.0, 0.0]::DOUBLE[]",
+               "[1.0, '-0.0'::DOUBLE]::DOUBLE[]",
+               "sa.amount / list_extract(getvariable('a'), 2) > 0",
+               "sa.amount / list_extract(getvariable('b'), 2) > 0",
+               0);
+  check_nested("[INTERVAL 1 MONTH]",
+               "[INTERVAL 1 MONTH]",
+               "list_extract(getvariable('a'), 1) IS NOT NULL",
+               "list_extract(getvariable('b'), 1) IS NOT NULL",
+               1);
+  check_nested("[INTERVAL 1 MONTH]",
+               "[INTERVAL 30 DAY]",
+               "list_extract(getvariable('a'), 1) IS NOT NULL",
+               "list_extract(getvariable('b'), 1) IS NOT NULL",
+               0);
+  check_nested(
+    "NULL::DOUBLE[]", "NULL::DOUBLE[]", "getvariable('a') IS NULL", "getvariable('b') IS NULL", 1);
 }
 
-TEST_CASE_METHOD(
-  delim_rewrites_fixture,
-  "delim rewrites - preserved float-zero and nested-float-NULL guards keep EXISTS across "
-  "struct field case and reordered throwing OR terms",
-  "[delim_cte_rewrites][plan]")
+TEST_CASE_METHOD(delim_rewrites_fixture,
+                 "delim rewrites - lockstep equality keeps EXISTS across struct field case "
+                 "and reordered throwing OR terms",
+                 "[delim_cte_rewrites][plan]")
 {
   auto const with_predicate = [](std::string const& predicate) {
     return rows("sales sa, customers c, suppliers s",
@@ -403,6 +451,38 @@ TEST_CASE_METHOD(
     INFO(opt.text);
     CHECK(opt.mark_joins == 1);
   };
+
+  SECTION("constant struct field casing without float-zero crutch")
+  {
+    auto const sql =
+      twin_query("(SELECT sum(sa.amount)" + with_predicate("contains({'A':1}::VARCHAR, 'A')") + ")",
+                 "EXISTS (SELECT 1" + with_predicate("contains({'a':1}::VARCHAR, 'A')") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->RowCount() == 0);
+  }
+
+  SECTION("struct_pack field casing without float-zero crutch")
+  {
+    auto const sql = twin_query(
+      "(SELECT sum(sa.amount)" + with_predicate("contains({'A':sa.amount}::VARCHAR, 'A')") + ")",
+      "EXISTS (SELECT 1" + with_predicate("contains({'a':sa.amount}::VARCHAR, 'A')") + ")");
+    check_exists_kept(sql);
+
+    auto result = con->Query(sql);
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->RowCount() == 0);
+
+    // Control: matching field casing answers EXISTS from the aggregate.
+    auto const same_case_sql = twin_query(
+      "(SELECT sum(sa.amount)" + with_predicate("contains({'A':sa.amount}::VARCHAR, 'A')") + ")",
+      "EXISTS (SELECT 1" + with_predicate("contains({'A':sa.amount}::VARCHAR, 'A')") + ")");
+    auto const same = bound(*con, same_case_sql, {.exists = true});
+    INFO(same.text);
+    CHECK(same.exists_answered == 1);
+  }
 
   SECTION("struct_pack field casing preserved by cast to VARCHAR")
   {
@@ -501,6 +581,23 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
                           {.exists = true});
   INFO(safe.text);
   CHECK(safe.exists_answered == 1);
+
+  // Separate filter predicates whose relative order around a throwing cast differs decline so
+  // the aggregate's earlier guard cannot suppress the EXISTS side's conversion error.
+  std::string const guard_first = "sa.s_ck % 1000 <= 100 AND CAST(sa.s_ck AS TINYINT) > sa.amount";
+  std::string const cast_first  = "CAST(sa.s_ck AS TINYINT) > sa.amount AND sa.s_ck % 1000 <= 100";
+  auto const same_filter_order  = bound(*con, twin(guard_first, guard_first), {.exists = true});
+  INFO(same_filter_order.text);
+  CHECK(same_filter_order.exists_answered == 1);
+
+  auto const swapped_filter_sql = twin(guard_first, cast_first);
+  auto const swapped_filter     = bound(*con, swapped_filter_sql, {.exists = true});
+  INFO(swapped_filter.text);
+  CHECK(swapped_filter.exists_answered == 0);
+  auto result = con->Query(swapped_filter_sql);
+  REQUIRE(result->HasError());
+  INFO(result->GetError());
+  REQUIRE(result->GetErrorType() == ExceptionType::CONVERSION);
 }
 
 TEST_CASE_METHOD(delim_rewrites_fixture,

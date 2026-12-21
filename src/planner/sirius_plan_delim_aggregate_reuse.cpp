@@ -92,22 +92,38 @@ struct reuse {
   std::vector<std::vector<unique_ptr<Expression>>> arguments;  ///< Per aggregate
 };
 
-/// Whether @p aggregate's input can be replaced by the outer rows @p outer themselves, read
-/// through a CTE scan with table index @p scan_index. @p sub is that input flattened, and
-/// @p keys the leaf and column through which it reads the outer rows' distinct keys.
-///
-/// The input is S, the subquery's own rows, restricted by `S.a = keys.k`. The
-/// outer rows must flatten into S' x P with
-///  - every leaf of S matching exactly one scan of the same source (a view, or a CTE) in S', and
-///    no others in S',
-///  - no leaf of S' carrying an optional filter its leaf of S lacks (`optional_filters_covered`),
-///  - the predicates over S' alone equal to S's (so S' and S hold the same rows),
-///  - every predicate across S' and P reading S' only through a' (the image of a),
-///  - the key column a', or a column of P that a predicate equates with a'.
-/// Then an S' row with a' = k pairs with the same rows of P as any other, so the outer rows with
-/// key k are S's rows with a = k, each repeated the same number of times, and grouping them by the
-/// key gives the subquery's groups, each repeated uniformly; `reusable_aggregate` is unchanged by
-/// that. Keys without outer rows have no subquery rows to group either.
+/**
+ * @brief Decide whether @p aggregate can read the delim CTE's outer rows @p outer instead of
+ *        rescanning its own subquery input @p sub.
+ *
+ * The subquery input @p sub is `S`, the subquery's own rows restricted by `S.a = keys.k`. The
+ * outer rows @p outer must flatten into `S' x P` such that:
+ *  - every leaf of `S` matches exactly one scan of the same source (a table view or CTE) in `S'`,
+ *    with no extra leaves in `S'`,
+ *  - no leaf of `S'` carries an optional filter that its paired leaf in `S` lacks
+ *    (@c optional_filters_covered),
+ *  - the predicates over `S'` alone pair one to one with `S`'s predicates under
+ *    @c match_predicates while keeping the same relative evaluation order around throwing
+ *    predicates (@c same_throwing_predicate_order), so `S'` and `S` hold the same rows and raise
+ *    the same errors,
+ *  - every predicate across `S'` and `P` reads `S'` only through `a'` (the image of `a`), and
+ *  - the key column is `a'` or a column of `P` equated with `a'`.
+ *
+ * Under those conditions every row of `S'` with `a' = k` pairs with the same rows of `P` as any
+ * other, so grouping the outer rows by the key reproduces each subquery group uniformly repeated,
+ * leaving every @c reusable_aggregate unchanged. Keys without outer rows have no subquery rows to
+ * group either.
+ *
+ * @param context    DuckDB client context used to compare scan sources.
+ * @param aggregate  Subquery aggregate candidate whose input may be replaced.
+ * @param outer      Delim CTE definition subtree producing the outer rows.
+ * @param sub        Flattened input subtree of @p aggregate.
+ * @param keys       Key source identifying the leaf and column through which @p sub reads the
+ *                   outer rows' distinct keys.
+ * @param scan_index Table index assigned to the new CTE scan replacing @p aggregate's input.
+ * @return A @c reuse edit describing the rewritten group key, arguments, and NULL-key filter, or
+ *         @c std::nullopt when @p outer cannot safely stand in for @p sub.
+ */
 std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
                                      duckdb::LogicalAggregate& aggregate,
                                      LogicalOperator& outer,
@@ -201,7 +217,10 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
     subquery_leaf_predicates.push_back(std::move(predicate));
   }
   auto const matched = match_predicates(subquery_leaf_predicates, sub_predicates);
-  if (!matched || !std::ranges::all_of(*matched, std::identity{})) { return std::nullopt; }
+  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); }) ||
+      !same_throwing_predicate_order(subquery_leaf_predicates, sub_predicates, *matched)) {
+    return std::nullopt;
+  }
 
   // The outer rows' key column is a', or a column of P equated with it.
   auto const outputs = outer.GetColumnBindings();

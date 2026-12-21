@@ -356,9 +356,9 @@ unique_ptr<Expression> resolve_with_budget(Expression const& expr,
  * @c ExpressionType::COMPARE_NOT_IN, unary @c ExpressionType::OPERATOR_NOT /
  * @c ExpressionType::OPERATOR_IS_NULL / @c ExpressionType::OPERATOR_IS_NOT_NULL, plain
  * @c duckdb::BoundAggregateExpression arguments, and non-lambda
- * @c duckdb::BoundFunctionExpression arguments. Anything else — including
+ * @c duckdb::BoundFunctionExpression arguments. Anything else -- including
  * @c ExpressionType::OPERATOR_TRY, later short-circuit operands, @c CASE @c THEN / @c ELSE
- * branches, and @c ExpressionClass::BOUND_LAMBDA nodes — is skipped.
+ * branches, and @c ExpressionClass::BOUND_LAMBDA nodes -- is skipped.
  *
  * Bindings read while @p in_condition is @c true (the first @c CASE @c WHEN clause and any
  * @c AND / @c OR chain directly beneath it) are inserted into @p condition_out rather than
@@ -539,7 +539,11 @@ std::optional<flattened_scan> flatten_scan(
   for (auto const& predicate : result.tree.predicates) {
     auto const read = columns_read(*predicate);
     std::optional<duckdb::idx_t> scan_column;
-    if (!read.empty()) { scan_column = read[0].column_index; }
+    if (!read.empty() && std::ranges::all_of(read, [&](ColumnBinding const& binding) {
+          return binding.column_index == read[0].column_index;
+        })) {
+      scan_column = read[0].column_index;
+    }
     result.predicate_origins.push_back(
       predicate_origin{.from_scan = true, .scan_column = scan_column});
   }
@@ -621,7 +625,7 @@ predicate_order relative_order(flattened_scan const& scan, std::size_t other, st
 
 /**
  * @brief Pair each predicate of @p outer with a distinct matching predicate of @p sub under
- *        @c flat::same_predicate while preserving the relative evaluation order of every throwing
+ *        @c flat::match_predicates while preserving the relative evaluation order of every throwing
  *        predicate and its guards.
  *
  * Replacing the subquery's filter chain with @p outer's filter chain in @c share_rows is sound
@@ -632,25 +636,19 @@ predicate_order relative_order(flattened_scan const& scan, std::size_t other, st
  *
  * @param outer Flattened outer query scan chain.
  * @param sub   Flattened scalar subquery scan chain.
- * @return A per-predicate bitmap over @p sub's @c flat_tree::predicates marking which predicates
- *         were paired (unpaired entries become added conditions), or @c std::nullopt if any
- *         predicate of @p outer has no match or any throwing predicate changes relative order.
+ * @return Per predicate of @p sub, the index in @p outer paired with it (@c std::nullopt entries
+ *         become added conditions), or @c std::nullopt if any predicate of @p outer has no match or
+ *         any throwing predicate changes relative order.
  */
-std::optional<std::vector<bool>> pair_predicates(flattened_scan const& outer,
-                                                 flattened_scan const& sub)
+std::optional<std::vector<std::optional<std::size_t>>> pair_predicates(flattened_scan const& outer,
+                                                                       flattened_scan const& sub)
 {
-  std::vector<bool> paired_sub(sub.tree.predicates.size(), false);
+  auto paired = match_predicates(outer.tree.predicates, sub.tree.predicates);
+  if (!paired) { return std::nullopt; }
+
   std::vector<std::size_t> sub_index(outer.tree.predicates.size(), 0);
-  for (std::size_t i = 0; i < outer.tree.predicates.size(); ++i) {
-    bool found = false;
-    for (std::size_t j = 0; j < sub.tree.predicates.size(); ++j) {
-      if (!paired_sub[j] && same_predicate(*outer.tree.predicates[i], *sub.tree.predicates[j])) {
-        paired_sub[j] = found = true;
-        sub_index[i]          = j;
-        break;
-      }
-    }
-    if (!found) { return std::nullopt; }
+  for (std::size_t j = 0; j < paired->size(); ++j) {
+    if ((*paired)[j].has_value()) { sub_index[*(*paired)[j]] = j; }
   }
 
   for (std::size_t i = 0; i < outer.tree.predicates.size(); ++i) {
@@ -664,7 +662,7 @@ std::optional<std::vector<bool>> pair_predicates(flattened_scan const& outer,
       }
     }
   }
-  return paired_sub;
+  return paired;
 }
 
 /**
@@ -759,9 +757,7 @@ struct scan_schema_key_hash {
  * @return A @c scan_schema_key holding @p scan's function name, returned types, and column names.
  */
 scan_schema_key schema_of(duckdb::LogicalGet const& scan)
-{
-  return {scan.function.GetName(), scan.returned_types, scan.names};
-}
+{ return {scan.function.GetName(), scan.returned_types, scan.names}; }
 
 /**
  * @brief Hash functor for @c scan_source delegating to @c scan_source::hash.
@@ -1241,21 +1237,25 @@ struct rewriter {
 
   /**
    * @brief Decide whether the subquery joined by @p join can read its rows from the outer scan
-   *        joined beside it
+   *        joined beside it.
    *
-   * Let T be the scan on the outer side of the join, with conditions P, and let the subquery's
-   * ungrouped aggregate read a scan of the same view of the same table with conditions Q. When
-   * every condition of P is also one of Q, the subquery's rows are T's rows that satisfy P (the
-   * outer side's rows, R), narrowed by the conditions of Q that are not in P (the added
-   * conditions). Aggregating R with the added conditions as `FILTER` clauses then gives the
-   * subquery's result. Both sides must be a scan under filters and projections only: an outer side
-   * that joins further tables, or reads T twice, does not hold R. The rest of the plan must not
-   * read T's view either. That is not needed for a correct result: it keeps this rewrite from
-   * stacking with subquery aggregate reuse (`reuse_subquery_aggregates`) on the same table.
+   * Let `T` be the scan on the outer side of the join with conditions `P`, and let the subquery's
+   * ungrouped aggregate read a scan of the same view of `T` with conditions `Q`. When every
+   * condition of `P` pairs with a distinct condition of `Q` via @c pair_predicates (preserving
+   * relative evaluation order around throwing predicates), the subquery's rows are `T`'s rows that
+   * satisfy `P` (the outer side's rows, `R`), narrowed by the unpaired conditions of `Q` (the
+   * added conditions). Aggregating `R` with those added conditions as `FILTER` clauses gives the
+   * subquery's result, provided no added condition or (when added conditions exist) aggregate
+   * argument satisfies @c flat::can_throw and no added condition reads a runtime filter. Both
+   * sides must be a scan under filters and projections only: an outer side that joins further
+   * tables, or reads `T` twice, does not hold `R`. The rest of the plan must not read `T`'s view
+   * either, keeping scalar subquery scan sharing from stacking with subquery aggregate reuse
+   * (@c reuse_subquery_aggregates) on the same table.
    *
-   * @param join Inner join or cross product of the outer scan and the subquery
-   * @return The subquery and what its aggregate reads, or `std::nullopt` when the subquery cannot
-   *         read the outer scan's rows
+   * @param join Inner join or cross product of the outer scan and the scalar aggregate subquery.
+   * @return The matched @c shareable_subquery describing the outer child, aggregate, resolved
+   *         arguments, and added conditions, or @c std::nullopt when the subquery cannot safely
+   *         share the outer scan's rows.
    */
   std::optional<shareable_subquery> match_shareable_subquery(LogicalOperator& join)
   {
@@ -1307,7 +1307,7 @@ struct rewriter {
       if (!paired) { continue; }
 
       for (std::size_t i = 0; i < sub->tree.predicates.size(); ++i) {
-        if (!(*paired)[i]) {
+        if (!(*paired)[i].has_value()) {
           result.added_conditions.push_back(std::move(sub->tree.predicates[i]));
         }
       }
