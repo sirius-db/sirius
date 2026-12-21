@@ -4557,13 +4557,13 @@ TPCH_TEST_CASES(compare_gpu_vs_cpu_with_and_without_scan_sharing,
                 GPUExecutionDuckDBFixture,
                 "gpu_execution - TPC-H Query 22 with and without scan sharing",
                 "[integration][gpu_execution][TPC-H][Q22][scan_sharing]",
-                sirius::test::kTpchQ22)
+                sirius::test::read_tpch_query_file(22))
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_with_and_without_scan_sharing,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 22 parquet with and without scan sharing",
                 "[integration][gpu_execution][parquet][TPC-H][Q22][scan_sharing]",
-                sirius::test::kTpchQ22)
+                sirius::test::read_tpch_query_file(22))
 
 // The 22 queries again under nvrtc_jit, on one GPU over the native scan. Each process compiles a
 // kernel once per expression shape; CI keeps the on-disk kernel cache (SIMPATICO_JIT_CACHE_DIR)

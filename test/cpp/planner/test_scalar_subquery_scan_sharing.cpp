@@ -264,7 +264,9 @@ std::size_t count_operators(sirius::op::sirius_physical_operator const* op,
 std::string parquet_q22()
 {
   return StringUtil::Replace(
-    StringUtil::Replace(sirius::test::kTpchQ22, "customer", "pq_customer"), "orders", "pq_orders");
+    StringUtil::Replace(sirius::test::read_tpch_query_file(22), "customer", "pq_customer"),
+    "orders",
+    "pq_orders");
 }
 
 /// A column of `customer`, of its copy and of its Parquet view, naming their scans.
@@ -461,7 +463,7 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   };
   auto const tc = GENERATE(values<positive_case>({
     // TPC-H q22 over native tables and Parquet views: one scan of customer, plus orders.
-    {std::string{sirius::test::kTpchQ22}, true, 2},
+    {sirius::test::read_tpch_query_file(22), true, 2},
     {parquet_q22(), true, 2},
     // Each supported aggregate kind, and a compound aggregate expression.
     {shared(country, "avg(c_acctbal)", std::string{country} + " AND c_acctbal > 0"), true, 1},
@@ -728,7 +730,7 @@ TEST_CASE_METHOD(scan_sharing_fixture,
 
 TEST_CASE_METHOD(scan_sharing_fixture, "scan sharing follows its flag", "[scan_sharing][plan]")
 {
-  std::string const query{sirius::test::kTpchQ22};
+  std::string const query = sirius::test::read_tpch_query_file(22);
   // Both passes can convert Q22's MARK join to ANTI even when scan sharing is off.
   sirius::test::scoped_sirius_setting no_equal_joins{*con, "enable_equal_join_sharing", false};
   sirius::test::scoped_sirius_setting no_aggregate_reuse{
