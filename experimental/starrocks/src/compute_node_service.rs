@@ -876,6 +876,16 @@ mod tests {
             let response = route(&service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
             let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
             assert_ne!(result.status.status_code, TStatusCode::OK.0);
+
+            // Check the shared table before the root retry can repopulate it.
+            let mut sibling = fragment_params(
+                Some(scan_plan(0, 0)),
+                Some(TDescriptorTable::new(None, vec![], None, Some(true))),
+            );
+            sibling.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 8)));
+            assert_eq!(dispatch(&service, &sibling).status_code, TStatusCode::OK.0);
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
             assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
             assert_eq!(fetch_row(&service, 0), [1, b'2']);
             assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
