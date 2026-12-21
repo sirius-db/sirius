@@ -225,6 +225,29 @@ TEST_CASE("Paimon covers all winners and their masks before delivery", "[paimon_
   REQUIRE(deduplicate_workspace(plan, 2) == bytes);
 }
 
+TEST_CASE("Paimon charges packing only while interleaved runs compete", "[paimon_merge_group]")
+{
+  merge_layout p{{{"a", 256, 1, 256},
+                  {"b", 256, 257, 512},
+                  {"c", 256, 1, 256},
+                  {"d", 256, 257, 512},
+                  {"e", 256, 1, 256}},
+                 {{{{0, 1}, {2, 3}, {4}}}}};
+  auto const borrowed = deduplicate_workspace(p, 3);
+  std::swap(p.files[1], p.files[2]);
+  p.groups[0].runs = {{0, 2}, {1, 3}, {4}};
+  // 1024 packed rows, 1280 merged rows. Each mask fits in 256 bytes.
+  constexpr uint64_t packed  = 1024 * 25 + 4 * 256;
+  constexpr uint64_t winners = 1280 * 17 + 3 * 256;
+  REQUIRE(deduplicate_workspace(p, 3) == borrowed - winners + packed + 16 * 1280);
+  p.files.pop_back();
+  p.groups[0].runs.pop_back();
+  auto const two = deduplicate_workspace(p, 2);
+  std::swap(p.files[1], p.files[2]);
+  p.groups[0].runs = {{0, 1}, {2, 3}};
+  REQUIRE(deduplicate_workspace(p, 2) == two);
+}
+
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")
 {
   // Two runs, three files. Each decoded run may have several batches.

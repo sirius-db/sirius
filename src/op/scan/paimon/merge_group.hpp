@@ -182,10 +182,20 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_
   auto round     = [](uint64_t n) { return (n + 255) / 256 * 256; };
   uint64_t bytes = 8 * 256;  // Scalar data and validity buffers.
   for (auto const& group : plan.groups) {
-    uint64_t n = 0;
-    for (auto const& run : group.runs)
-      for (auto i : run)
-        n += plan.files[i].row_count;
+    uint64_t n = 0, packed = 0;
+    for (auto const& run : group.runs) {
+      // The decoder supplies one table in physical file order. Adjacent
+      // file ordinals share a view. Interleaved runs need a packed copy.
+      auto next       = run.front();
+      bool contiguous = true;
+      uint64_t rows   = 0;
+      for (auto i : run) {
+        if (i != next++) contiguous = false;
+        rows += plan.files[i].row_count;
+      }
+      n += rows;
+      if (!contiguous) packed += rows;
+    }
     auto mask = round((n + 7) / 8);
     auto wide = round(8 * n) + mask;
     auto kind = round(n) + mask;
@@ -196,12 +206,18 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan, std::size_t max_
     auto visible = wide_fields * wide + dates * (round(4 * n) + mask);
     auto winners = visible + kind;
     auto full    = winners + wide;
-    // A fragmented run may need two full tables and a pair of indices
-    // per row. This also covers the earlier two endpoints per chunk.
-    // After unique, the merged table is freed before filtering. Even if
-    // every row survives, winners + visible + three BOOL8 predicates fit
-    // in the same envelope (wide >= kind, visible >= 2 * kind).
-    bytes += 2 * full + std::max(winners, 2 * round(8 * n));
+    // For two inputs the packed table and merge result fit in two full
+    // tables. A wider merge may also hold intermediate results while
+    // reading the packed rows. Only charge that overlap during merge.
+    auto merge_scratch = 2 * round(8 * n);
+    if (group.runs.size() > 2 && packed) {
+      auto validity = round((packed + 7) / 8);
+      merge_scratch += (wide_fields + 1) * (round(8 * packed) + validity) +
+                       dates * (round(4 * packed) + validity) + round(packed) + validity;
+    }
+    // The packed copy is gone before unique. A single run skips unique
+    // and retains at most one full table alongside predicates and output.
+    bytes += 2 * full + std::max(winners, merge_scratch);
   }
   return bytes;
 }

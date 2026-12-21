@@ -33,6 +33,9 @@ std::vector<decoded_merge_file> split_merge_input(merge_layout const& layout,
 
 struct merge_stats {
   uint64_t runs{}, groups{}, input_rows{}, output_rows{};
+  // Actual cuDF merge fan-in summed across calls (zero for a single run)
+  // and input rows materialized to make fragmented runs contiguous.
+  uint64_t merge_inputs{}, packed_rows{};
 };
 
 // The scheduler supplies the admitted reduction bytes with the input. The

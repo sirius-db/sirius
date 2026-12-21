@@ -6,6 +6,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/merge.hpp>
 #include <cudf/reduction.hpp>
@@ -18,6 +19,8 @@
 
 #include <cuda/memory_resource>
 
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <system_error>
 
@@ -34,6 +37,30 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
 void require(bool ok, char const* reason)
 {
   if (!ok) throw std::runtime_error(reason);
+}
+
+// Only fixed-width columns reach here. Adjacent slices can borrow the same
+// storage only if every column (including its validity mask) is contiguous.
+std::optional<cudf::table_view> borrow_run(std::span<cudf::table_view const> parts)
+{
+  auto const& first = parts.front();
+  if (parts.size() == 1) return first;
+  std::vector<cudf::column_view> columns;
+  columns.reserve(first.num_columns());
+  for (cudf::size_type i = 0; i < first.num_columns(); ++i) {
+    auto const base      = first.column(i);
+    cudf::size_type rows = 0, nulls = 0;
+    for (auto const& part : parts) {
+      auto const col = part.column(i);
+      if (col.head() != base.head() || col.null_mask() != base.null_mask() ||
+          col.offset() != int64_t{base.offset()} + rows)
+        return std::nullopt;
+      rows += col.size();
+      nulls += col.null_count();
+    }
+    columns.emplace_back(base.type(), rows, base.head(), base.null_mask(), nulls, base.offset());
+  }
+  return cudf::table_view{columns};
 }
 
 // Pack the endpoints on the submitting stream. Read them back together
@@ -229,6 +256,8 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
   std::vector<std::unique_ptr<cudf::table>> outputs;
   for (auto const& group : plan.groups) {
     std::vector<tv> chunks;
+    std::vector<std::size_t> run_ends;
+    run_ends.reserve(group.runs.size());
     int64_t rows = 0;
     for (auto const& run : group.runs) {
       for (auto index : run) {
@@ -256,19 +285,50 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
         }
         require(remaining == 0, "Paimon MERGE incomplete file");
       }
+      run_ends.push_back(chunks.size());
     }
     check();
     check_endpoints(plan, group, files, chunks, stream, mr);
     check();
-    // Each chunk is strictly increasing in key, including across boundaries
-    // of the same run. Feed views directly to merge without joining runs.
-    std::unique_ptr<cudf::table> merged;
-    if (chunks.size() > 1) {
+    // Pack only fragmented runs. One allocation per column across all
+    // such runs avoids paying alignment and mask padding per small run.
+    // Borrowed runs can come first: sequence, never run order, breaks ties.
+    std::vector<tv> inputs, fragments;
+    inputs.reserve(run_ends.size());
+    std::vector<cudf::size_type> splits;
+    cudf::size_type packed_rows = 0;
+    std::size_t begin           = 0;
+    for (auto end : run_ends) {
+      check();
+      auto parts = std::span{chunks}.subspan(begin, end - begin);
+      if (auto view = borrow_run(parts)) {
+        inputs.push_back(std::move(*view));
+      } else {
+        if (packed_rows) splits.push_back(packed_rows);
+        for (auto const& part : parts)
+          packed_rows += part.num_rows();
+        fragments.insert(fragments.end(), parts.begin(), parts.end());
+      }
+      begin = end;
+    }
+    std::unique_ptr<cudf::table> packed, merged;
+    if (!fragments.empty()) {
+      packed = cudf::concatenate(fragments, stream, resources);
+      check();
+      auto runs = cudf::split(packed->view(), splits, stream);
+      inputs.insert(inputs.end(), runs.begin(), runs.end());
+      completed.packed_rows += packed->num_rows();
+    }
+    require(inputs.size() == group.runs.size(), "Paimon MERGE run count");
+    check();
+    if (inputs.size() > 1) {
       merged = cudf::merge(
-        chunks, {0, 1}, {cudf::order::ASCENDING, cudf::order::DESCENDING}, {}, stream, resources);
+        inputs, {0, 1}, {cudf::order::ASCENDING, cudf::order::DESCENDING}, {}, stream, resources);
+      completed.merge_inputs += inputs.size();
+      packed.reset();
     }
     check();
-    auto t = merged ? merged->view() : chunks.front();
+    auto t = merged ? merged->view() : inputs.front();
     require(t.num_rows() == rows, "Paimon MERGE lost versions");
     // Check losing versions as well. One reduction covers every chunk.
     {
@@ -277,7 +337,7 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
       require(!any(pred(low->view(), high->view(), op::LOGICAL_OR)->view()),
               "Paimon MERGE unknown kind");
     }
-    if (group.runs.size() > 1) {
+    if (merged) {
       auto keys     = adjacent(t.column(0), op::EQUAL);
       auto versions = adjacent(t.column(1), op::EQUAL);
       require(!any(pred(keys->view(), versions->view(), op::LOGICAL_AND)->view()),
@@ -288,15 +348,19 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
     // winning retraction only after the other versions have been discarded.
     std::vector<cv> selected{t.column(0)};
     selected.insert(selected.end(), t.begin() + 2, t.end());
-    auto winners = cudf::unique(tv{selected},
-                                {0},
-                                cudf::duplicate_keep_option::KEEP_FIRST,
-                                cudf::null_equality::EQUAL,
-                                stream,
-                                resources);
-    merged.reset();
-    check();
-    auto w = winners->view();
+    // A single validated run already has one version per key.
+    std::unique_ptr<cudf::table> winners;
+    if (merged) {
+      winners = cudf::unique(tv{selected},
+                             {0},
+                             cudf::duplicate_keep_option::KEEP_FIRST,
+                             cudf::null_equality::EQUAL,
+                             stream,
+                             resources);
+      merged.reset();
+      check();
+    }
+    auto w = winners ? winners->view() : tv{selected};
 
     auto inserted = pred(w.column(1), insert_kind, op::EQUAL);
     auto updated  = pred(w.column(1), update_after_kind, op::EQUAL);
@@ -308,7 +372,7 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
     values.insert(values.end(), w.begin() + 2, w.end());
     outputs.push_back(cudf::apply_retention_mask(tv{values}, visible->view(), stream, resources));
     check();
-    completed.runs += group.runs.size();
+    completed.runs += inputs.size();
     ++completed.groups;
     completed.input_rows += rows;
     completed.output_rows += outputs.back()->num_rows();

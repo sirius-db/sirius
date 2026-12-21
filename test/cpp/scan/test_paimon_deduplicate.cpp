@@ -188,6 +188,8 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     REQUIRE(stats.groups == 0);
     REQUIRE(stats.input_rows == 0);
     REQUIRE(stats.output_rows == 0);
+    REQUIRE(stats.merge_inputs == 0);
+    REQUIRE(stats.packed_rows == 0);
     REQUIRE(tracker.get_bytes_counter().value == 0);
     REQUIRE(download(run()) == visible);
     REQUIRE(stats.runs == 4);
@@ -198,6 +200,9 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
     REQUIRE(stats.runs == 4);
     REQUIRE(stats.groups == 2);
     REQUIRE(stats.input_rows == 8);
+    // Only b+d are nonadjacent. The second group has no merge.
+    REQUIRE(stats.merge_inputs == 3);
+    REQUIRE(stats.packed_rows == 3);
     REQUIRE(stats.output_rows == 3);
     REQUIRE(result == visible);
     std::erase_if(result, [](auto row) { return row.second % 100 != 7; });
@@ -435,10 +440,18 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   }
   for (int i = 1; i < n; i += 2)
     expected.emplace_back(i, 108);
+  // Place the first delta row between the two base batches to force
+  // both runs through packing under the same grant as adjacent slices.
+  bool const interleaved = GENERATE(false, true);
+  CAPTURE(interleaved);
+  if (interleaved) std::rotate(data.begin() + n / 2, data.begin() + n, data.begin() + n + 1);
   auto input          = upload(data, -1, mr);
   auto const retained = tracker.get_bytes_counter().value;
   REQUIRE(retained >= 2 * n * 25);
-  auto batches = cudf::slice(input->view(), {0, n / 2, n / 2, n, n, n + 1, n + 1, 2 * n}, stream);
+  auto const middle = interleaved ? n / 2 + 1 : n;
+  auto batches =
+    cudf::slice(input->view(), {0, n / 2, n / 2, middle, middle, n + 1, n + 1, 2 * n}, stream);
+  if (interleaved) std::swap(batches[1], batches[2]);
   std::vector<decoded_merge_file> files{{"base", {batches[0], batches[1]}},
                                         {"delta", {batches[2], batches[3]}}};
   merge_stats stats{99};
@@ -476,7 +489,7 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
 
   auto const large = static_cast<int64_t>(workspace);
   rmm::mr::limiting_resource_adaptor retry{resource{mr}, workspace};
-  // Wait for an allocation as large as a full merged BIGINT column. The
+  // Wait for an allocation as large as a packed or merged BIGINT column. The
   // earlier scalar and per-chunk validation buffers are much smaller.
   interrupt_state state{rmm::device_async_resource_ref{retry}, stop, 2 * n * sizeof(int64_t)};
   auto interrupt = interrupt_resource(state);
@@ -491,6 +504,8 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   REQUIRE(tracker.get_bytes_counter().peak > failed_peak);
   REQUIRE(tracker.get_bytes_counter().peak - retained <= large);
   REQUIRE(download(result->view()) == expected);
+  REQUIRE(stats.merge_inputs == 2);
+  REQUIRE(stats.packed_rows == (interleaved ? 2 * n : 0));
   REQUIRE(retry.get_allocated_bytes() >= expected.size() * 2 * sizeof(int64_t));
   result.reset();
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
@@ -542,8 +557,9 @@ TEST_CASE("Paimon keeps every winning column and its own validity across sorted 
       files.push_back({std::to_string(index), cudf::slice(owner->view(), {0, 2, 2, n}, stream)});
     }
   }
+  merge_stats stats{};
   auto resolve = [&] {
-    return deduplicate(plan, files, 4, deduplicate_workspace(plan, 4), stream, mr, {});
+    return deduplicate(plan, files, 4, deduplicate_workspace(plan, 4), stream, mr, {}, &stats);
   };
   SECTION("incompatible decimal scale")
   {
@@ -559,6 +575,9 @@ TEST_CASE("Paimon keeps every winning column and its own validity across sorted 
   {
     auto result = resolve();
     REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+    REQUIRE(stats.merge_inputs == 4);
+    REQUIRE(stats.packed_rows == stats.input_rows);
+    REQUIRE(stats.input_rows > 0);
     auto t = result->view();
     REQUIRE(t.num_columns() == 4);
     REQUIRE(t.column(0).type().id() == cudf::type_id::INT64);
@@ -956,6 +975,48 @@ TEST_CASE("Paimon single-row merge keeps an insert in its own group", "[paimon_d
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
 }
 
+TEST_CASE("Paimon merges touching endpoints across interleaved multi-file runs",
+          "[paimon_deduplicate]")
+{
+  // Physical order a,b,c,d. Only a+c and b+d are strictly ordered.
+  // Both file boundaries and batch boundaries compete across runs.
+  merge_layout plan{{{"a", 2, 1, 2}, {"b", 2, 2, 3}, {"c", 2, 3, 4}, {"d", 2, 4, 5}},
+                    {{{{0, 2}, {1, 3}}}}};
+  auto stream = cudf::get_default_stream();
+  std::vector<version> data{{1, 1, 0, 10},
+                            {2, -1, 2, 20},
+                            {2, -2, 3, 21},
+                            {3, 9, 3, 31},
+                            {3, 8, 0, 30},
+                            {4, 4, 1, 40},
+                            {4, 5, 0, 41},
+                            {5, 1, 0, 50}};
+  bool const reverse = GENERATE(false, true);
+  CAPTURE(reverse);
+  if (reverse) std::reverse(plan.groups.front().runs.begin(), plan.groups.front().runs.end());
+  auto input = upload(data);
+  std::vector<decoded_merge_file> files;
+  cudf::size_type i = 0;
+  for (auto const& f : plan.files) {
+    files.push_back({f.path, cudf::slice(input->view(), {i, i + 1, i + 1, i + 2}, stream)});
+    i += 2;
+  }
+  merge_stats stats{};
+  auto result = deduplicate(plan,
+                            files,
+                            2,
+                            deduplicate_workspace(plan, 2),
+                            stream,
+                            cudf::get_current_device_resource_ref(),
+                            {},
+                            &stats);
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  rows expected{{1, 10}, {2, 20}, {4, 41}, {5, 50}};
+  REQUIRE(download(result->view()) == expected);
+  REQUIRE(stats.merge_inputs == 2);
+  REQUIRE(stats.packed_rows == 8);
+}
+
 TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_deduplicate]")
 {
   auto stream = cudf::get_default_stream();
@@ -963,6 +1024,7 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
   auto table = upload({{1, 0, 0, 11}, {2, 0, 0, 22}, {3, 0, 2, 33}, {4, 0, 3, 44}});
   auto v     = cudf::slice(table->view(), {0, 2, 2, 3, 3, 4}, stream);
   std::vector<decoded_merge_file> files{{"a", {v[0]}}, {"b", {v[1], v[2]}}};
+  merge_stats stats{};
   auto run = [&] {
     return deduplicate(plan,
                        files,
@@ -970,7 +1032,8 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
                        deduplicate_workspace(plan, 1),
                        stream,
                        cudf::get_current_device_resource_ref(),
-                       {});
+                       {},
+                       &stats);
   };
   auto empty = cudf::slice(table->view(), {0, 0}, stream);
   files[0].batches.push_back(empty.front());
@@ -983,6 +1046,18 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
   files[0].batches[0] = original;
   rows expected{{1, 11}, {2, 22}, {3, 33}};
   REQUIRE(download(run()->view()) == expected);
+  REQUIRE(stats.merge_inputs == 0);
+  REQUIRE(stats.packed_rows == 0);
+  // Key storage alone cannot prove that payloads can be borrowed.
+  auto other = upload({{3, 0, 2, 303}});
+  auto c     = v[1];
+  files[1].batches[0] =
+    cudf::table_view{{c.column(0), c.column(1), c.column(2), other->view().column(3)}};
+  expected.back().second = 303;
+  REQUIRE(download(run()->view()) == expected);
+  REQUIRE(stats.merge_inputs == 0);
+  REQUIRE(stats.packed_rows == 4);
+  files[1].batches[0] = c;
   std::swap(files[1].batches[0], files[1].batches[1]);
   REQUIRE_THROWS_WITH(run(), "Paimon MERGE key bounds");
   std::swap(files[1].batches[0], files[1].batches[1]);
