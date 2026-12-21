@@ -135,6 +135,69 @@ TEST_CASE("a fragment sending to its own inbox checks both declarations locally"
   }
 }
 
+TEST_CASE("known senders to one inbox must agree before and after resolution",
+          "[exchange][fragment_edges][sender_claims]")
+{
+  auto both                         = receiver();
+  both.inputs.front().logical_slots = std::vector<worker_t>{0, 1};
+  both.output                       = producer(i1, 1).output;
+  auto const left                   = producer(i2, 0);
+  auto const right                  = producer(i3, 1);
+  auto const normal                 = mapping();
+  resolved_members const with_self{inbox, {{0, i2}, {1, i1}}};
+  resolved_members const swapped{inbox, {{0, i1}, {1, i2}}};
+
+  CHECK_FALSE(match_fragment_edge(left, both));
+  CHECK(match_fragment_edge(left, both, &with_self) == stream_key{attempt, 3, i2, i1});
+  CHECK(match_fragment_edge(both, both, &with_self) == stream_key{attempt, 3, i1, i1});
+  CHECK_THROWS_AS(match_fragment_edge(right, both), invalid_input_exception);
+  CHECK_THROWS_AS(match_fragment_edge(right, both, &normal), invalid_input_exception);
+  CHECK_THROWS_AS(match_fragment_edge(producer(i2, 1), both, &swapped), invalid_input_exception);
+  CHECK_THROWS_AS(match_fragment_edge(producer(i1, 0), both), invalid_input_exception);
+
+  // The peer matches slot 0. Only the receiver's own sender is missing from this mapping.
+  CHECK_THROWS_AS(match_fragment_edge(left, both, &normal), invalid_input_exception);
+  both.inputs.front().logical_slots.reset();
+  CHECK_THROWS_AS(match_fragment_edge(right, both), invalid_input_exception);
+  CHECK_FALSE(match_fragment_edge(left, both));
+  both.inputs.front().expected_count = 1;
+  CHECK_THROWS_AS(match_fragment_edge(left, both), invalid_input_exception);
+
+  // Two copies of the same claim still name just one sender.
+  resolved_members const alone{inbox, {{1, i1}}};
+  CHECK_FALSE(match_fragment_edge(producer(i1, 1), both));
+  CHECK(match_fragment_edge(producer(i1, 1), both, &alone) == stream_key{attempt, 3, i1, i1});
+}
+
+TEST_CASE("a mapping must assign the receiver's sender to its declared slot",
+          "[exchange][fragment_edges][sender_claims]")
+{
+  auto both                          = receiver();
+  both.inputs.front().expected_count = 3;
+  both.inputs.front().logical_slots  = std::vector<worker_t>{0, 1, 2};
+  both.output                        = producer(i1, 1).output;
+  auto const left                    = producer(i2, 0);
+  resolved_members members{inbox, {{0, i2}, {1, i1}, {2, i3}}};
+  REQUIRE(match_fragment_edge(left, both, &members) == stream_key{attempt, 3, i2, i1});
+  // Keep the peer, legal slots and worker set unchanged. Only the other assignments move.
+  std::swap(members.senders[1].worker, members.senders[2].worker);
+  CHECK_THROWS_WITH(match_fragment_edge(left, both, &members), ContainsSubstring("sender 7"));
+}
+
+TEST_CASE("an output for a different inbox imposes no sender claim on this input",
+          "[exchange][fragment_edges][sender_claims]")
+{
+  auto root          = receiver();
+  auto const right   = producer(i3, 1);
+  auto const members = mapping();
+  root.output        = producer(i1, 1).output;
+  auto& out          = std::get<exchange_output>(root.output);
+  SECTION("different edge") { out.edge = 4; }
+  SECTION("different receiver") { out.targets = {9}; }
+  CHECK_FALSE(match_fragment_edge(right, root));
+  CHECK(match_fragment_edge(right, root, &members) == stream_key{attempt, 3, i3, i1});
+}
+
 TEST_CASE("invalid sender counts and layouts fail before resolution", "[exchange][fragment_edges]")
 {
   auto root   = receiver();
