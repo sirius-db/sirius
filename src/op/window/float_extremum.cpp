@@ -24,13 +24,15 @@
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 
+#include <cuda/memory_resource>
+
 #include <limits>
 
 namespace sirius::op {
 
 nan_free_argument make_nan_free_argument(cudf::column_view values,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   // is_nan gives false for NULL rows and has no NULLs itself.
   auto flags     = cudf::is_nan(values, stream, mr);
@@ -50,7 +52,7 @@ std::unique_ptr<cudf::column> restore_nan(std::unique_ptr<cudf::column> result,
                                           cudf::column_view any_nan,
                                           aggregate_id function,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          ::cuda::mr::device_resource_ref mr)
 {
   cudf::column_view replace = any_nan;
   std::unique_ptr<cudf::column> min_replace;

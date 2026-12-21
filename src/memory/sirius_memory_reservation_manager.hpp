@@ -73,7 +73,7 @@ class sirius_memory_reservation_manager : public cucascade::memory::memory_reser
 
   struct device_resource_registration {
     int device_id;
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous;
+    ::cuda::mr::any_device_resource previous;
   };
   // Keep owning resources: references into RMM's default-resource map are
   // invalidated when its entries are replaced.

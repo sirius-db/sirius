@@ -4,6 +4,8 @@
 #include "expression/ast/node.hpp"
 #include "planner/bound_parquet_scan.hpp"
 
+#include <sirius-c/plan/prepare.h>
+
 #include <memory>
 #include <variant>
 
@@ -16,6 +18,12 @@ struct prepared_node;
 struct prepared_filter {
   std::unique_ptr<const prepared_node> input;
   std::unique_ptr<const ast::node> predicate;
+};
+
+struct prepared_output {
+  sirius_output_delivery delivery;
+  const sirius_plan_node& plan_node;
+  std::unique_ptr<const prepared_node> input;
 };
 
 struct prepared_node {

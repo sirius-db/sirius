@@ -20,6 +20,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/copy.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -49,7 +50,7 @@ void mark_row_bits(cudf::device_span<match_word> bits,
 rmm::device_uvector<cudf::size_type> unset_row_indices(cudf::device_span<match_word const> bits,
                                                        cudf::size_type rows,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+                                                       ::cuda::mr::device_resource_ref mr)
 {
   // cudf::null_count counts the unset bits of a range.
   auto const unset = cudf::null_count(bits.data(), 0, rows, stream);

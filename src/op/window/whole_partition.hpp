@@ -23,8 +23,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <memory>
@@ -123,7 +122,7 @@ whole_partition_plan plan_whole_partition_window(
 std::unique_ptr<cudf::table> evaluate_whole_partition_window(whole_partition_plan const& plan,
                                                              cudf::table_view input,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr);
+                                                             ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Plan and evaluate aggregates over the whole partition of @p input in one call.
@@ -136,6 +135,6 @@ std::unique_ptr<cudf::table> evaluate_whole_partition_window(
   std::vector<cudf::size_type> const& partition_columns,
   std::vector<window_aggregate> const& aggregates,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

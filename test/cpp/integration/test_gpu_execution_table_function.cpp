@@ -182,6 +182,32 @@ TEST_CASE_METHOD(GpuExecutionTableFunctionFixture,
 }
 
 TEST_CASE_METHOD(GpuExecutionTableFunctionFixture,
+                 "gpu_execution keeps projected columns in order across a build side swap",
+                 "[integration][gpu_execution][table_function][build_side_choice]")
+{
+  sirius::test::scratch_dir dir{"build_side_choice"};
+  auto const lhs = dir.file_literal("lhs.parquet");
+  auto const rhs = dir.file_literal("rhs.parquet");
+  run_ok("COPY (SELECT 1::BIGINT k, 10::BIGINT v) TO " + lhs + " (FORMAT parquet)");
+  run_ok("COPY (SELECT 1::BIGINT k, 20::BIGINT v) TO " + rhs + " (FORMAT parquet)");
+  sirius::test::scoped_sirius_setting no_fallback{*con, "enable_duckdb_fallback", false};
+
+  // Keep the written join order until Sirius plans the build. Only the second estimate
+  // triggers a swap. Both payloads are BIGINT, so a stale position silently reads the other one.
+  for (auto const estimate : {"1", "100000000000"}) {
+    CAPTURE(estimate);
+    auto const sql =
+      "SELECT l.v AS left_payload, r.v AS right_payload FROM (SELECT k, v FROM read_parquet(" +
+      lhs + ") WHERE v > 0) l JOIN read_parquet(" + rhs + ", explicit_cardinality=" + estimate +
+      ") r ON l.k = r.k";
+    auto const expected = query_rows(sql);
+    REQUIRE(expected == rows{{"10", "20"}});
+    CHECK(query_rows(gpu_execution(sql, ", enable_optimizer = false")) == expected);
+    CHECK(query_rows(gpu_execution(sql, ", enable_optimizer = true")) == expected);
+  }
+}
+
+TEST_CASE_METHOD(GpuExecutionTableFunctionFixture,
                  "gpu_execution enable_optimizer leaves the session optimizer setting unchanged",
                  "[integration][gpu_execution][table_function]")
 {

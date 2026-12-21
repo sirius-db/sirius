@@ -24,6 +24,8 @@
 
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
+
 #include <duckdb.hpp>
 #include <duckdb/function/scalar_function.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
@@ -189,7 +191,7 @@ std::pair<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>>
 make_test_data_for_grouped_aggregate(std::size_t num_groups,
                                      std::size_t num_group_key_columns,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   std::vector<int32_t> group_sizes(num_groups);
   std::iota(group_sizes.begin(), group_sizes.end(), 1);
@@ -306,7 +308,7 @@ std::pair<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>>
 make_test_data_for_grouped_aggregate_with_avg(std::size_t num_groups,
                                               std::size_t num_group_key_columns,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   std::vector<int32_t> group_sizes(num_groups);
   std::iota(group_sizes.begin(), group_sizes.end(), 1);

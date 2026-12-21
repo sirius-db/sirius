@@ -473,8 +473,8 @@ class pipelineable_operator_data : public operator_data {
   void adopt_row_identity(pipelineable_operator_data const& source);
 
  private:
-  /// The original ID of the batch at @p position, which must hold a non-null batch.
-  [[nodiscard]] std::uint64_t original_batch_id_at(std::size_t position) const;
+  /// The original ID of the batch at each position; unspecified where the batch is null.
+  [[nodiscard]] std::vector<std::uint64_t> original_ids_by_position() const;
 
   std::vector<std::shared_ptr<::cucascade::data_batch>> _data_batches;
   std::optional<std::size_t> _position;

@@ -27,8 +27,8 @@
 #pragma once
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -68,7 +68,7 @@ struct sorted_unique_ids {
 sorted_unique_ids sort_unique_global_ids(std::uint64_t const* ids,
                                          std::int64_t count,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr);
+                                         ::cuda::mr::device_resource_ref mr);
 
 /// Where each batch's slice of a SORTED global id list begins.
 ///
@@ -91,7 +91,7 @@ std::vector<std::int64_t> split_sorted_ids_by_batch(
   std::vector<std::int64_t> const& batch_row_start,
   std::int64_t* count_out,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /// One batch's slice of global ids to batch-local ids: ``out[i] = ids[i] -
 /// batch_row_start``. Asynchronous.

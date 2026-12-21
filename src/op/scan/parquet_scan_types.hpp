@@ -54,6 +54,10 @@
 #include <utility>
 #include <vector>
 
+namespace sirius::op::scan::lake {
+struct scan_observer;
+class statement_report;
+}  // namespace sirius::op::scan::lake
 namespace sirius::scan_manager {
 class sirius_scan_manager;
 }  // namespace sirius::scan_manager
@@ -71,6 +75,12 @@ namespace sirius::op::scan {
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
+struct declared_read {
+  std::vector<std::uint64_t> file_bytes;          ///< In resolved_file_paths order.
+  std::shared_ptr<lake::scan_observer> observer;  ///< May be null.
+  std::shared_ptr<lake::statement_report> report;
+};
+
 /**
  * @brief Parquet scan description; factory for @c parquet_gpu_ingestible.
  */
@@ -153,6 +163,8 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// A pinned table is matched by file set and column names; it knows neither the scan's byte
   /// ranges nor a declared type.
   bool cached_rows_allowed = true;
+  /// Only Lake scans carry a declaration here. A bound Parquet scan also checks its schema.
+  std::shared_ptr<declared_read const> declared;
 
   parquet_ingestible_table_info() = default;
 
@@ -166,6 +178,19 @@ class parquet_ingestible_table_info : public ingestible_table_info {
     return ranges.empty() || std::any_of(ranges.begin(), ranges.end(), [](auto const& range) {
              return range.first == 0 && range.second == 0;
            });
+  }
+
+  /// True when the scan reads every row group of file @p index: the file is read whole, or one
+  /// of its ranges starts at 0 and spans the size the split was cut from.
+  [[nodiscard]] bool covers_whole_file(std::size_t index) const
+  {
+    if (reads_whole_file(index)) { return true; }
+    if (index >= resolved_file_bytes.size()) { return false; }
+    return std::any_of(resolved_file_ranges[index].begin(),
+                       resolved_file_ranges[index].end(),
+                       [&](auto const& range) {
+                         return range.first == 0 && range.second >= resolved_file_bytes[index];
+                       });
   }
 
   /// True when any file is read through byte ranges rather than whole.

@@ -18,6 +18,7 @@
 
 #include "duckdb/common/optionally_owned_ptr.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <atomic>
@@ -64,6 +65,20 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   // Source interface
   // -----------------------------
   bool is_source() const override { return true; }
+
+  /// An empty assignment still represents a scan in the plan, even without a split.
+  void set_scan_occurrence(std::shared_ptr<sirius::transparent::read_view_registry> const& registry,
+                           scan::scan_contract_id id) noexcept
+  {
+    _read_views  = registry;
+    _contract_id = id;
+  }
+  [[nodiscard]] scan::scan_contract_id contract_id() const noexcept { return _contract_id; }
+  [[nodiscard]] std::shared_ptr<sirius::transparent::read_view_registry> const& read_views()
+    const noexcept
+  {
+    return _read_views;
+  }
 
   std::optional<task_creation_hint> get_next_task_hint() override;
   [[nodiscard]] bool all_ports_empty() override;
@@ -128,6 +143,8 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection> _collection;
   //! Whether to produce a single all-null row (DUMMY_SCAN behavior)
   bool _produce_single_row{false};
+  std::shared_ptr<sirius::transparent::read_view_registry> _read_views;
+  scan::scan_contract_id _contract_id = 0;
   //! Latched by the first successful get_next_task_hint. The source is
   //! single-shot: one task converts everything, so concurrent scheduling
   //! requests from the task creator must not both see READY.

@@ -24,6 +24,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 // standard library
@@ -103,7 +104,7 @@ void launch_round(cudf::column_view const& input,
 std::unique_ptr<cudf::column> round_floating_point(cudf::column_view const& input,
                                                    int32_t precision,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   auto const type_id = input.type().id();
   if (type_id != cudf::type_id::FLOAT32 && type_id != cudf::type_id::FLOAT64) {

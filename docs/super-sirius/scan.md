@@ -15,6 +15,12 @@ The physical plan generator rewrites a supported `TABLE_SCAN` into a `GPU_SCAN` 
 
 A caller without a DuckDB binding builds the same Parquet source from an owned description: `planner::make_bound_parquet_scan` takes the files, their byte ranges, the declared columns and the output order, and returns the `GPU_SCAN` leaf. See [Bound Parquet scan](#bound-parquet-scan).
 
+A [Lake Scan Request](lake-scan.md) records a host's selection for a snapshot. Its builder
+returns an internal declaration, not a scan operator. `lake::declare_scans` installs a batch
+on one connection. On that connection `sirius_lake_scan(BIGINT)` reads an installed ID:
+the planner lowers it to a local Parquet `GPU_SCAN`, or to typed empty `GPU_VALUES` if the
+request has no files. Neither path uses pinned rows or permits CPU replay.
+
 Before a query runs, `sirius_scan_manager::prepare_for_query` walks the plan's `GPU_SCAN` operators. For each it either (a) matches a pinned-table cache entry and serves the scan from cached batches, or (b) builds a `split_provider` over the operator's ingestible. Scan workers prepare metadata while `preparation_coordinator` coalesces ready inputs, balances each batch onto a GPU, and publishes splits to each operator's `split_connector`.
 
 Data reaches the GPU through cuCascade's IO layer (`cucascade::io::ioctx` / `cucascade::io::datasource`, with the pinned-memory `fs_cache` under `cache.mode: cucs`) — see [IO Layer (cuCascade io)](#io-layer-cucascade-io). The scan path consumes that layer: each split carries prefetch hints, and the read for a split goes through the `ioctx` its backend resolves to. The target device travels with the request.
@@ -166,7 +172,8 @@ A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not c
 
 These checks are about names, not about positions or field IDs. Without a reader projection cuDF decodes the columns in the file's order, and such a read is still refused for a file of one of the two shapes above. What is not checked is that the file holds the scan's columns in that order, nor, for a `schema` argument that identifies columns by field ID, that a name the scan reads belongs to the column with that ID.
 
-A bound Parquet scan declares the file's own names, and its declaration is checked instead.
+A bound Parquet scan and a Lake scan declare the file's own names. Each checks its declaration
+instead, including columns the query does not project.
 
 ### Bound Parquet scan
 
@@ -274,7 +281,11 @@ on their lists.
 **Delete discovery** (`iceberg_metadata_reader.{
   hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields (`content_offset`, `content_size_in_bytes`, `referenced_data_file`) and the partition an entry is stored under. For a snapshot with position deletes, `iceberg_manifests()` supplies each manifest's spec ID from the manifest list, in the transaction that read the entries (a list that does not name a manifest of those entries is another table's and declines the scan), and `read_avro` queries supply the tuples on every statement: one per spec over the manifests that list a position delete (those that hold a deletion vector apart), and one per spec over the data manifests of a spec under which a position delete is stored with a partition tuple. Each manifest is given to `read_avro` as a file to open by its name (`{'filename': ...}`); given as a string, a name with `[`, `*` or `?` is a pattern and may open another file. A query binds its manifests by name to the union of their columns, so tuples of one spec that name different fields decline the scan and a field written in two types is read in one both cast to. DuckDB has no such type for a date and an int, the two ways a `day` value is written: that query fails, and each of its manifests is read by a query of its own, on a new connection. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
 
-Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
+Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Once the reader obtains a file's metadata, it checks subsequent attempts against the same size, modification time, version tag and available local device and inode identifiers. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
+
+Each scan reads position-delete files in batches. [`iceberg_position_delete_max_files`](configuration.md#operator-parameters) defaults to 16. DuckDB's thread count and open-file allowance can reduce the batch size. A file failure leaves the other reads in its batch running. Successful batches are appended in manifest order. Positions for each data file are sorted only if needed.
+
+After the batch releases its handles, the reader handles failures in manifest order. It retries a file once, serially, only for a direct `EMFILE` or `ENFILE` error. Subsequent batches read one file at a time. A failed retry or any other error aborts the load. This includes errors aggregated by DuckDB, which can report only the first of several block failures.
 
 Eligible deletion-vector inputs are prepared per file during execution; positional-delete files and scans without a bounded reservation keep eager loading. See [Preparation and publication](scan-contracts-design.md#preparation-and-publication) for admission and lifetime rules.
 

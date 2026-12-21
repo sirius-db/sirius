@@ -44,8 +44,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/exec_policy.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // cuda
@@ -136,7 +136,7 @@ bool sirius_dynamic_small_in_list_filter::supports(cudf::column_view const& keys
 }
 
 sirius_dynamic_small_in_list_filter::sirius_dynamic_small_in_list_filter(
-  cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view const& keys, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   if (!supports(keys)) {
     throw std::invalid_argument(
@@ -179,7 +179,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_small_in_list_filter::compute_mask(
   std::uint32_t const* prior_mask_words,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(probe, prior_mask_words, nullptr, device_id, stream, mr);
 }
@@ -189,7 +189,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_small_in_list_filter::compute_mask_
   cudf::column_view const& prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(
     probe, nullptr, detail::checked_prior_keep(probe, prior_keep), device_id, stream, mr);
@@ -201,7 +201,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_small_in_list_filter::compute_mask_
   bool const* prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return detail::compute_membership_mask(_store.get(),
                                          _domain,

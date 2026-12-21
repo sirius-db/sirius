@@ -21,6 +21,7 @@
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/client_context.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace sirius::planner {
@@ -67,6 +68,20 @@ duckdb::unique_ptr<duckdb::BoundAggregateExpression> bind_builtin_aggregate(
   duckdb::FunctionBinder binder(context);
   return binder.BindAggregateFunction(
     builtin_aggregate(context, name, {type}), std::move(children), std::move(filter));
+}
+
+bool is_host_builtin_count(duckdb::ClientContext& context,
+                           duckdb::BoundAggregateFunction const& function,
+                           std::size_t arity)
+{
+  auto& catalog = duckdb::Catalog::GetSystemCatalog(context);
+  auto& entry   = catalog.GetEntry<duckdb::AggregateFunctionCatalogEntry>(
+    context, duckdb::QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, "count"));
+  auto const& overloads = entry.functions.functions;
+  auto const canonical  = std::ranges::find_if(overloads, [arity](auto const& candidate) {
+    return candidate->GetSignature().GetParameters().size() == arity;
+  });
+  return canonical != overloads.end() && function.GetCallbacks() == (*canonical)->GetCallbacks();
 }
 
 char const* sum_blocker(duckdb::LogicalType const& argument, sum_grouping grouping)

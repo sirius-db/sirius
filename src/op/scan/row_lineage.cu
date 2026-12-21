@@ -18,6 +18,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/sort.h>
 
 #include <algorithm>
@@ -206,14 +207,14 @@ __global__ void fill_ordinals(int64_t* output,
 
 void row_lineage::validate_on(int64_t rows,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr) const
+                              ::cuda::mr::device_resource_ref mr) const
 {
   validate_on_impl(rows, stream, mr, false);
 }
 
 void row_lineage::validate_on_impl(int64_t rows,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
+                                   ::cuda::mr::device_resource_ref mr,
                                    bool strict) const
 {
   auto const& [state, domain, runs, per_row, validated, binding] = data();
@@ -252,7 +253,7 @@ void row_lineage::validate_on_impl(int64_t rows,
 
 row_lineage row_lineage::validated_copy(int64_t rows,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr) const
+                                        ::cuda::mr::device_resource_ref mr) const
 {
   validate(rows);
   // A copy of an already sealed object still goes through strict device
@@ -299,7 +300,7 @@ std::size_t lineage_conversion_workspace_bytes(std::size_t rows, std::size_t int
 
 row_lineage consume_reader_positions(std::unique_ptr<gpu_row_positions> positions,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr,
+                                     ::cuda::mr::device_resource_ref mr,
                                      std::shared_ptr<lineage_domain const> expected_domain)
 {
   if (!positions || !positions->rows || positions->rows->type().id() != cudf::type_id::UINT64 ||
@@ -399,7 +400,7 @@ row_lineage consume_reader_positions(std::unique_ptr<gpu_row_positions> position
 row_lineage select_host_lineage(row_lineage const& before,
                                 std::span<int64_t const> selected,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                ::cuda::mr::device_resource_ref mr)
 {
   if (selected.size() > std::numeric_limits<cudf::size_type>::max())
     throw std::invalid_argument("delivered selection exceeds column limit");
@@ -437,7 +438,7 @@ row_lineage select_host_lineage(row_lineage const& before,
 void validate_lineage_composition(row_lineage const& before,
                                   row_lineage const& step,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  ::cuda::mr::device_resource_ref mr)
 {
   std::unordered_map<std::string, int64_t> files;
   for (std::size_t i = 0; i < before.domain()->files.size(); ++i)
@@ -540,7 +541,7 @@ void validate_lineage_composition(row_lineage const& before,
 
 std::unique_ptr<cudf::column> concatenate_lineage_ordinals(std::span<row_lineage const> parts,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   struct concat_state {
     std::vector<row_lineage> parts;
@@ -613,7 +614,7 @@ std::unique_ptr<cudf::column> concatenate_lineage_ordinals(std::span<row_lineage
 }
 
 std::unique_ptr<cudf::column> row_lineage::ordinal_column(::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr) const
+                                                          ::cuda::mr::device_resource_ref mr) const
 {
   auto const& [state, domain, runs, per_row, validated, binding] = data();
   auto rows                                                      = output_length();
@@ -670,14 +671,14 @@ std::unique_ptr<cudf::column> row_lineage::ordinal_column(::cuda::stream_ref str
 
 row_lineage row_lineage::select(cudf::column_view selected,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr) const
+                                ::cuda::mr::device_resource_ref mr) const
 {
   return select_impl(selected, stream, mr, {});
 }
 
 row_lineage row_lineage::select_impl(cudf::column_view selected,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr,
+                                     ::cuda::mr::device_resource_ref mr,
                                      std::shared_ptr<cudf::column const> selected_owner) const
 {
   auto const& [state, domain, runs, per_row, validated, binding] = data();
@@ -770,7 +771,7 @@ void append_lineage_virtual_columns(owning_table_view& table,
                                     scan_plan const& plan,
                                     std::span<uint64_t const> file_indices,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    ::cuda::mr::device_resource_ref mr)
 {
   if (plan.virtual_columns.empty()) return;
   if (table.n_columns() != plan.data_columns.size())
@@ -933,7 +934,7 @@ void apply_lineage_visibility(
   row_lineage& lineage,
   std::function<block_span<int64_t const>(std::string const&)> const& lookup,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   lineage.validate_on(table.num_rows(), stream, mr);
   if (!table.num_rows()) return;

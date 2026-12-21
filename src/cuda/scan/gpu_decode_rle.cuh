@@ -18,8 +18,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/scan/gpu_native_decode.cuh>
 #include <cuda/stream>
 
@@ -37,6 +36,6 @@ void decode_rle_data(gpu_codec_run const& run,
                      cudf::data_type type,
                      uint32_t type_size,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr);
+                     ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::cuda::scan

@@ -21,8 +21,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -126,7 +126,7 @@ class dense_count_layout {
 [[nodiscard]] std::optional<std::pair<int64_t, int64_t>> dense_count_global_minmax(
   std::vector<cudf::column_view> const& keys,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /** @brief One accumulate launch: a batch, restricted to a window of histogram slots. */
 struct dense_count_launch {
@@ -154,7 +154,7 @@ class dense_count_state {
    */
   dense_count_state(dense_count_layout const& layout,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr,
+                    ::cuda::mr::device_resource_ref mr,
                     std::optional<std::size_t> window_bytes = std::nullopt);
 
   /** @brief Accumulate every batch of non-NULL preserved keys, which must lie in the domain.
@@ -187,7 +187,7 @@ class dense_count_state {
                                                   int64_t null_group_rows,
                                                   dense_count_bounds bounds,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr) const;
+                                                  ::cuda::mr::device_resource_ref mr) const;
 
  private:
   template <typename CountT>
@@ -206,23 +206,24 @@ class dense_count_state {
   template <typename CountT>
   [[nodiscard]] static histograms<CountT> make_bins(std::size_t slots,
                                                     ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr);
+                                                    ::cuda::mr::device_resource_ref mr);
 
   dense_count_layout _layout;
   bins_variant _bins;
   std::size_t _window_bytes;
-  rmm::device_async_resource_ref _mr;
+  ::cuda::mr::device_resource_ref _mr;
 };
 
 /** @brief Build the `[key, BIGINT count]` table holding only the preserved-side NULL group.
  *
  * One row when @p null_group_rows > 0, an empty table otherwise.
  */
-[[nodiscard]] std::unique_ptr<cudf::table> make_null_group_table(cudf::data_type key_type,
-                                                                 dense_count_semantics semantics,
-                                                                 int64_t null_group_rows,
-                                                                 ::cuda::stream_ref stream,
-                                                                 rmm::device_async_resource_ref mr);
+[[nodiscard]] std::unique_ptr<cudf::table> make_null_group_table(
+  cudf::data_type key_type,
+  dense_count_semantics semantics,
+  int64_t null_group_rows,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr);
 
 /** @brief Validate equal-length, non-null INT64 products against BIGINT overflow.
  *
@@ -231,6 +232,6 @@ class dense_count_state {
 void throw_if_count_product_overflows(cudf::column_view const& lhs,
                                       cudf::column_view const& rhs,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr);
+                                      ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

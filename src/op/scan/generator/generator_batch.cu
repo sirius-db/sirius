@@ -39,6 +39,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/tabulate.h>
 #include <thrust/transform.h>
@@ -364,7 +365,7 @@ drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   if (column_index >= spec.columns.size()) {
     throw std::out_of_range("sirius_generate: column " + std::to_string(column_index) +
@@ -421,7 +422,7 @@ drawn_column draw_column(const generator_spec& spec,
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             std::uint64_t batch_index,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            ::cuda::mr::device_resource_ref mr)
 {
   return generate_batch(spec, all_columns(spec), batch_index, stream, mr);
 }
@@ -430,7 +431,7 @@ std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             const std::vector<std::size_t>& output_columns,
                                             std::uint64_t batch_index,
                                             ::cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            ::cuda::mr::device_resource_ref mr)
 {
   if (batch_index >= spec.num_batches) {
     throw std::out_of_range("sirius_generate: batch " + std::to_string(batch_index) +

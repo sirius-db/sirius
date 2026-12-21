@@ -31,6 +31,7 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                            sirius_physical_partition& probe,
                            sirius_physical_concat* build_concat,
                            bool probe_drives                         = false,
+                           sirius_physical_concat* probe_concat      = nullptr,
                            sirius_physical_concat* kept_probe_concat = nullptr);
 void bind_partition_inputs(sirius_physical_nested_loop_join& join,
                            sirius_physical_partition& build,

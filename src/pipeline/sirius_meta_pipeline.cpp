@@ -114,6 +114,14 @@ void sirius_meta_pipeline::ready()
   }
 }
 
+void sirius_meta_pipeline::build_terminal(sirius_pipeline& current,
+                                          op::sirius_physical_operator& terminal,
+                                          op::sirius_physical_operator& input)
+{
+  state.add_pipeline_operator(current, terminal);
+  create_child_meta_pipeline(current, terminal).build(input);
+}
+
 sirius_meta_pipeline& sirius_meta_pipeline::create_child_meta_pipeline(
   sirius_pipeline& current, op::sirius_physical_operator& op)
 {

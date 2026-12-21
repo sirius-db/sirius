@@ -433,10 +433,74 @@ TEST_CASE("decimal128 partial sums - the merge falls back unless the total stays
   auto const sliced      = cudf::slice(values->view(), {1, 2})[0];
   constexpr auto quarter = __int128{1} << 125;
   auto const fits        = d128({-quarter + 1, 7});
-  auto const exceeds     = d128({-quarter, 7});
+  // The range alone reaches 2^127 for both. Only the second actually reaches it.
+  auto const uneven  = d128({-quarter, 7});
+  auto const exceeds = d128({-quarter, -quarter});
   CHECK_NOTHROW(check({sliced, all_null->view(), fits->view()}));
+  CHECK_NOTHROW(check({sliced, all_null->view(), uneven->view()}));
   CHECK_THROWS_AS(check({sliced, all_null->view(), exceeds->view()}),
                   sirius::not_implemented_exception);
+}
+
+TEST_CASE("decimal128 partial sums - partials that met in one column are measured",
+          "[aggregate][decimal_sum_overflow]")
+{
+  constexpr auto max128 = std::numeric_limits<__int128>::max();
+  auto const check      = [](std::vector<cudf::column_view> const& partials,
+                        std::size_t max_rows_per_key = 0) {
+    sirius::op::require_decimal128_partial_sums_in_range(partials,
+                                                         cudf::get_default_stream(),
+                                                         cudf::get_current_device_resource_ref(),
+                                                         max_rows_per_key);
+  };
+  constexpr auto big   = __int128{1} << 126;
+  constexpr auto small = __int128{1} << 64;
+  // Two local aggregate batches can each have both keys. Their combined column
+  // reaches 2^127 across keys, but a single key has at most two partials.
+  constexpr auto quarter = __int128{1} << 125;
+  auto const grouped     = d128({quarter, quarter, quarter, quarter});
+  CHECK_NOTHROW(check({grouped->view()}, 2));
+  CHECK_THROWS_AS(check({grouped->view()}, 4), sirius::not_implemented_exception);
+
+  auto const one_big   = d128({big});
+  auto const one_small = d128({small});
+  // One partial per batch: 2^126 + 2^64 stays below 2^127.
+  CHECK_NOTHROW(check({one_big->view(), one_small->view()}));
+  // The same partials in one column, as a PARTITION that hashed both batches in one task leaves
+  // them: rows x max |v| is 2^127, the sum of the magnitudes is not.
+  auto const both = d128({big, small});
+  CHECK_NOTHROW(check({both->view()}));
+  auto const mixed_signs = d128({-big, small, -small, 0});
+  CHECK_NOTHROW(check({mixed_signs->view(), one_small->view()}));
+  // A total that could pass 2^127 still falls back, whatever the signs.
+  auto const two_big  = d128({big, big});
+  auto const opposite = d128({big, -big});
+  CHECK_THROWS_AS(check({two_big->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({opposite->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({both->view(), both->view()}), sirius::not_implemented_exception);
+  auto const near_max = d128({max128 - small, small, 1});
+  CHECK_THROWS_AS(check({near_max->view()}), sirius::not_implemented_exception);
+  auto const lowest = d128({std::numeric_limits<__int128>::min(), 1});
+  CHECK_THROWS_AS(check({lowest->view()}), sirius::not_implemented_exception);
+  // The sum of the magnitudes is exact: a total of 2^127 - 1 passes, in one column or over
+  // several, and one more falls back.
+  auto const at_max = d128({big, big - 1});
+  CHECK_NOTHROW(check({at_max->view()}));
+  auto const at_max_signed = d128({-big, big - 1});
+  CHECK_NOTHROW(check({at_max_signed->view()}));
+  auto const rest = d128({big - small - 1});
+  CHECK_NOTHROW(check({both->view(), rest->view()}));
+  constexpr auto unit      = __int128{10'000'000'000};
+  auto const at_max_units  = d128({max128 - unit, unit});
+  auto const one_past_max  = d128({max128 - unit, unit, 1});
+  auto const one_past_rest = d128({big - small});
+  CHECK_NOTHROW(check({at_max_units->view()}));
+  CHECK_THROWS_AS(check({one_past_max->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({both->view(), one_past_rest->view()}), sirius::not_implemented_exception);
+  // NULL partials count for nothing.
+  auto with_null = d128({big, big, small});
+  set_validity(*with_null, 0b101);
+  CHECK_NOTHROW(check({with_null->view()}));
 }
 
 TEST_CASE("decimal sum narrowing - nulls, empty input and no candidates",

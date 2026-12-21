@@ -26,6 +26,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/memory_resource>
+
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -59,7 +61,7 @@ void restore_bundle(std::vector<std::size_t> const& output_positions,
                     cudf::table_view const& batch,
                     std::map<std::size_t, std::unique_ptr<cudf::column>>& restored_by_position,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr,
+                    ::cuda::mr::device_resource_ref mr,
                     transfer_context transfers)
 {
   auto const rowids = batch.column(static_cast<cudf::size_type>(rowid_at));
@@ -147,7 +149,7 @@ void check_port_batch_is_not_orphaned(port_materialize_directive const& directiv
 std::unique_ptr<cudf::table> materialize_at_port(port_materialize_directive const& directive,
                                                  cudf::table_view const& batch,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr,
+                                                 ::cuda::mr::device_resource_ref mr,
                                                  transfer_context transfers)
 {
   nvtx_scoped_range nvtx_range{"sirius::late_mat::materialize_at_port"};

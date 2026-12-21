@@ -84,21 +84,20 @@ bool hash_join_partition_observer::before_claim()
 }
 
 std::optional<uint64_t> hash_join_partition_observer::before_transform(
-  pipelineable_operator_data const& input,
+  std::optional<uint64_t> original_id,
   cucascade::read_only_data_batch const& batch,
   ::cuda::stream_ref stream)
 {
   // Join-wide MARK build facts (any row, any NULL key) for a hash-partitioned build.
   _join.observe_partitioned_build_batch(batch);
   if (!_accumulating.load(std::memory_order_acquire)) { return std::nullopt; }
-  auto& session  = _join.dynamic_filter_session();
-  auto const ids = input.original_batch_ids();
-  if (!_input.port_directive().empty() || input.get_data_batches().size() != 1 || ids.size() != 1) {
+  auto& session = _join.dynamic_filter_session();
+  if (!_input.port_directive().empty() || !original_id) {
     session.decline_accumulation();
     return std::nullopt;
   }
-  session.contribute(ids.front(), batch, stream);
-  return ids.front();
+  session.contribute(*original_id, batch, stream);
+  return original_id;
 }
 
 void hash_join_partition_observer::after_transform(uint64_t id,

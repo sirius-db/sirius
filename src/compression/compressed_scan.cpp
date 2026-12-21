@@ -26,6 +26,8 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cuda/memory_resource>
+
 #include <api/simpatico_codegen.hpp>
 #include <codegen/selection/selection.hpp>
 #include <codegen/util/stream_pool.hpp>
@@ -347,7 +349,7 @@ std::size_t requested_membership_probes(pushdown_request const& request) noexcep
 [[nodiscard]] std::unique_ptr<cudf::column> survivor_positions(
   sirius::codegen::scan_filter_result& result,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (result.survivor_count < 0) { return nullptr; }
   auto const count = static_cast<cudf::size_type>(result.survivor_count);
@@ -384,7 +386,7 @@ std::unique_ptr<cudf::table> decompress_with_pushdown(simpatico::compressed_tabl
                                                       decode_visibility_mask const& keep_mask,
                                                       std::span<const ::cuda::stream_ref> lanes,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr,
+                                                      ::cuda::mr::device_resource_ref mr,
                                                       pushdown_outcome& outcome)
 {
   // The conjuncts the chunk's compression plans cannot influence: an equality
@@ -737,7 +739,7 @@ decompress_result decompress_chunk(
   cucascade::memory::memory_space const& space,
   cucascade::memory::reservation_aware_resource_adaptor::AllocationTrackingScope tracking_scope,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   decompress_result out;
   static pushdown_request const no_request;

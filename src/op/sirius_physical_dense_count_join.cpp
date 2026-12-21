@@ -41,6 +41,8 @@
 
 #include <rmm/aligned.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
@@ -102,7 +104,7 @@ std::unique_ptr<cudf::table> sparse_partial_count(cudf::column_view const& keys,
                                                   cudf::column_view const& values,
                                                   cudf::null_policy value_policy,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   cudf::groupby::groupby gb(cudf::table_view({keys}), cudf::null_policy::EXCLUDE, cudf::sorted::NO);
   std::vector<cudf::groupby::aggregation_request> requests(1);
@@ -120,7 +122,7 @@ std::unique_ptr<cudf::table> sparse_partial_count(cudf::column_view const& keys,
 std::unique_ptr<cudf::table> sparse_merge_pair(std::unique_ptr<cudf::table> lhs,
                                                std::unique_ptr<cudf::table> rhs,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::table_view> views{lhs->view(), rhs->view()};
   auto combined = cudf::concatenate(views, stream, mr);
@@ -146,7 +148,7 @@ std::unique_ptr<cudf::table> sparse_merge_partials(
   std::vector<std::unique_ptr<cudf::table>> partials,
   cudf::data_type key_type,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (partials.empty()) {
     return sirius::make_empty_table({key_type, cudf::data_type{cudf::type_id::INT64}});
