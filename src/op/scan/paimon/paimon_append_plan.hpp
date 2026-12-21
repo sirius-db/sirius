@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -84,6 +85,8 @@ struct paimon_append_plan {
   // Aliases keep the bound SDK plan, descriptors and planning grant alive.
   std::vector<std::shared_ptr<paimon_parquet::append_split const>> raw_splits;
   decision admission;
+  // Shared by all descriptors using this plan's SDK pool.
+  std::mutex& dv_mutex() const;
   // Borrowed for the lifetime of this plan. Missing or out of range returns null.
   paimon::SplitReadDescriptor const* descriptor(std::size_t split_index) const;
 };

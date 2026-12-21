@@ -632,6 +632,7 @@ T checked(paimon::Result<T> result, planning_filesystem const& fs)
 }  // namespace
 
 struct paimon_plan_owner {
+  mutable std::mutex dv_mutex;
   std::shared_ptr<void> modules;
   std::shared_ptr<paimon::MemoryPool> pool;
   std::unique_ptr<paimon::TableScan> scan;
@@ -641,6 +642,12 @@ struct paimon_plan_owner {
   std::vector<paimon_parquet::append_split> raw;
 #endif
 };
+
+std::mutex& paimon_append_plan::dv_mutex() const
+{
+  if (!owner) throw std::logic_error("Missing Paimon plan owner");
+  return owner->dv_mutex;
+}
 
 paimon::SplitReadDescriptor const* paimon_append_plan::descriptor(std::size_t i) const
 {

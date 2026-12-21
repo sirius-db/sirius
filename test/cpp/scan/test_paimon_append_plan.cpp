@@ -513,13 +513,15 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   constexpr uint64_t pool = 8 << 20;
   using budget            = paimon_query_budget;
   std::vector<budget::scan_limit> limits{{pool, 6, 8}, {pool, 6, 8}};
-  refuses(paimon_refusal::limit, [&] { budget(2 * pool + 11, 16, limits); });
-  refuses(paimon_refusal::limit, [&] { budget(2 * pool + 12, 15, limits); });
-  refuses(paimon_refusal::limit, [&] { budget(UINT64_MAX, 16, {{UINT64_MAX, 1, 1}}); });
+  budget::device_limits device{20, 20, 28, UINT64_MAX, 20};
+  std::array<budget::plan_limit, 2> bounds{{{6, 8, 12, 2}, {6, 8, 12, 2}}};
+  refuses(paimon_refusal::limit, [&] { budget(2 * pool - 1, device, limits); });
+  refuses(paimon_refusal::limit,
+          [&] { budget(UINT64_MAX, device, {{UINT64_MAX, 1, 1}, {1, 1, 1}}); });
 
-  budget query(2 * pool + 16, 20, limits);
-  REQUIRE(query.host_request(0) == pool + 10);
-  REQUIRE(query.host_request(1) == pool + 6);
+  budget query(2 * pool + 16, device, limits);
+  REQUIRE(query.host_request(0) == 2 * pool + 16);
+  REQUIRE(query.host_request(1) == 0);
   namespace sm = sirius::scan_manager;
   sm::test::test_reservation_provider provider;
   provider.grant_bytes = 2 * pool + 16;
@@ -532,11 +534,13 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   auto request = [&](size_t slot, planner& scan, auto& plan) -> sm::preparation_request {
     return {{{}, {query.host_request(slot)}, true},
             [&](sm::preparation_ledger& ledger) { query.prepare(ledger); },
-            [&](auto grant) {
+            [&, slot](auto grant) {
               admission = std::move(grant);
               plan      = scan.run();
+              query.register_plan(slot, bounds[slot]);
             },
             [&]() noexcept {
+              query.cancel();
               plan.reset();
               admission.reset();
             }};
@@ -553,13 +557,393 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   REQUIRE_THROWS_AS(query.prepare(unrelated), std::logic_error);
   auto reopen = [&] {
     REQUIRE(provider.outstanding() == 0);
-    query = budget(provider.grant_bytes, 20, limits);
+    query = budget(provider.grant_bytes, device, limits);
     REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
     CHECK(provider.seen->requests == 2);
     REQUIRE(probe);
     REQUIRE(build);
     CHECK(provider.outstanding() == 1);
   };
+  SECTION("Only complete actual bounds can authorize publication")
+  {
+    REQUIRE_THROWS_AS(query.require_ready(), std::logic_error);
+    query.register_plan(0, {});
+    REQUIRE_THROWS_AS(query.require_ready(), std::logic_error);
+    query.register_plan(1, {});
+    query.require_ready();
+    REQUIRE_THROWS_AS(query.register_plan(1, {}), std::logic_error);
+    REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+  }
+  SECTION("Actual floors must fit the grant and strict limits before publication")
+  {
+    uint64_t room      = 12;
+    auto check_refusal = [&] {
+      provider.grant_bytes          = 2 * pool + room;
+      query                         = budget(provider.grant_bytes, device, limits);
+      requests[0].envelope.retained = {query.host_request(0)};
+      auto bind = [&] { sm::prepare_statement_resources(provider, requests, host, 1); };
+      if (bounds[1].window_host_bytes < 6) {
+        REQUIRE_THROWS_AS(bind(), std::logic_error);
+      } else {
+        refuses(paimon_refusal::limit, bind);
+      }
+      REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+      CHECK(provider.outstanding() == 0);
+    };
+    SECTION("Retained host floors")
+    {
+      room = 11;
+      check_refusal();
+    }
+    SECTION("Single physical group")
+    {
+      device.hard = 7;
+      check_refusal();
+    }
+    SECTION("Strict statement cap")
+    {
+      device.strict = 15;
+      check_refusal();
+    }
+    SECTION("Inconsistent window")
+    {
+      bounds[1].window_host_bytes = 5;
+      check_refusal();
+    }
+  }
+  SECTION("Layout construction reserves the whole scan before any groups are claimed")
+  {
+    // 64 layouts versus two queued groups. Each synthetic layout costs one
+    // byte, and construction temporarily needs another four bytes.
+    provider.grant_bytes          = 2 * pool + 12 + 64 + 1;
+    query                         = budget(provider.grant_bytes, device, limits);
+    requests[0].envelope.retained = {query.host_request(0)};
+    std::shared_ptr<void const> layouts;
+    bounds[0].resident_bytes = 64;
+    requests[0].bind         = [&](auto grant) {
+      admission = std::move(grant);
+      probe     = a.run();
+      layouts   = query.reserve_resident(0, 68);
+      query.register_plan(0, bounds[0]);
+    };
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(0, 6, 8);
+    REQUIRE(first);
+    budget::notify_started(first);
+    CHECK_FALSE(query.reserve_group(0, 2, 1));
+    auto extra = query.reserve_group(0, 1, 1);
+    REQUIRE(extra);
+    extra.reset();
+    CHECK_FALSE(query.reserve_group(0, 2, 1));
+    CHECK(query.reserve_group(0, 1, 1));
+    CHECK(query.reserve_group(1, 6, 8));
+    query.cancel();
+    budget::notify_finished(first);
+    first.reset();
+    probe.reset();
+    build.reset();
+    admission.reset();
+    CHECK(provider.outstanding() == 1);
+    layouts.reset();
+    CHECK(provider.outstanding() == 0);
+  }
+  SECTION("Overlapping layout reservations cannot reuse the same host allowance")
+  {
+    std::shared_ptr<void const> held;
+    auto original    = requests[0].bind;
+    requests[0].bind = [&](auto grant) {
+      admission = std::move(grant);
+      probe     = a.run();
+      build     = b.run();
+      held      = query.reserve_resident(0, 10);
+      query.reserve_resident(1, 7);
+    };
+    refuses(paimon_refusal::limit,
+            [&] { sm::prepare_statement_resources(provider, requests, host, 1); });
+    CHECK(provider.outstanding() == 1);
+    REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+    held.reset();
+    CHECK(provider.outstanding() == 0);
+    requests[0].bind = std::move(original);
+    reopen();
+  }
+  SECTION("Cancellation during layout construction retains backing but forbids publication")
+  {
+    std::shared_ptr<void const> held;
+    requests[0].bind = [&](auto grant) {
+      admission = std::move(grant);
+      probe     = a.run();
+      held      = query.reserve_resident(0, 16);
+      query.cancel();
+      query.register_plan(0, {6, 8, 12, 2, 1});
+    };
+    REQUIRE_THROWS_AS(sm::prepare_statement_resources(provider, requests, host, 1),
+                      std::system_error);
+    CHECK(provider.outstanding() == 1);
+    held.reset();
+    CHECK(provider.outstanding() == 0);
+  }
+  SECTION("An underestimated or missing construction reservation cannot publish")
+  {
+    bounds[0].resident_bytes = 3;
+    bool precharge           = GENERATE(false, true);
+    requests[0].bind         = [&](auto grant) {
+      admission = std::move(grant);
+      probe     = a.run();
+      auto held = precharge ? query.reserve_resident(0, 2) : nullptr;
+      query.register_plan(0, bounds[0]);
+    };
+    REQUIRE_THROWS_AS(sm::prepare_statement_resources(provider, requests, host, 1),
+                      std::logic_error);
+    REQUIRE_THROWS_AS(query.require_ready(), std::system_error);
+    CHECK(provider.outstanding() == 0);
+  }
+  SECTION("Soft pressure preserves each actual floor without permitting extra device debt")
+  {
+    auto check_progress = [&] {
+      bounds.fill({3, 4, 6, 2});
+      provider.grant_bytes          = 2 * pool + 9;
+      query                         = budget(provider.grant_bytes, device, limits);
+      requests[0].envelope.retained = {query.host_request(0)};
+      REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+      query.require_ready();
+      query.bind_wakeup(sm::preparation_wakeup{gate});
+      auto first = query.reserve_group(0, 3, 4);
+      REQUIRE(first);
+      budget::notify_started(first);
+      CHECK_FALSE(query.reserve_group(0, 1, 1));
+      CHECK(query.reserve_group(1, 3, 4));
+      refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 4, 4); });
+    };
+    SECTION("Share below the sum")
+    {
+      device.limit_share = 7;
+      check_progress();
+    }
+    SECTION("Trigger below one group")
+    {
+      device.trigger = 3;
+      check_progress();
+    }
+    SECTION("Stop at the sum")
+    {
+      device.stop = 8;
+      check_progress();
+    }
+    SECTION("Strict cap at the sum")
+    {
+      device.strict = 8;
+      check_progress();
+    }
+  }
+  SECTION("The trigger reserves the largest actual group across unequal plans")
+  {
+    device.trigger = 21;  // 21 - 8 - (8 + 4) leaves one device byte.
+    bounds[1]      = {3, 4, 6, 2};
+    query          = budget(provider.grant_bytes, device, limits);
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(1, 3, 4);
+    REQUIRE(first);
+    budget::notify_started(first);
+    CHECK_FALSE(query.reserve_group(1, 1, 2));
+    auto last = query.reserve_group(1, 1, 1);
+    REQUIRE(last);
+    CHECK(query.reserve_group(0, 6, 8));
+  }
+  SECTION("Only first execution frees a queued slot and opens the independent window")
+  {
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(0, 1, 1);
+    REQUIRE(first);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    REQUIRE_THROWS_AS(budget::notify_started(std::make_shared<int>(1)), std::logic_error);
+    REQUIRE_THROWS_AS(budget::notify_started(std::shared_ptr<void const>(first, gate.get())),
+                      std::logic_error);
+    CHECK(gate->wake_generation == 0);
+    budget::notify_started(first);
+    CHECK(gate->wake_generation == 1);
+    auto second = query.reserve_group(0, 1, 1);
+    auto third  = query.reserve_group(0, 1, 1);
+    REQUIRE(second);
+    REQUIRE(third);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_started(first);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_started(third);
+    CHECK(query.reserve_group(0, 1, 1));
+    CHECK(query.reserve_group(1, 6, 8));
+  }
+  SECTION("Independent append groups share the statement host surplus with another active scan")
+  {
+    bounds.fill({6, 8, 18, 3});
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto left  = query.reserve_group(0, 6, 1);
+    auto right = query.reserve_group(1, 6, 1);
+    REQUIRE(left);
+    REQUIRE(right);
+    budget::notify_started(left);
+    budget::notify_started(right);
+    auto one   = query.reserve_group(0, 1, 1);
+    auto two   = query.reserve_group(0, 1, 1);
+    auto three = query.reserve_group(0, 1, 1);
+    REQUIRE(one);
+    REQUIRE(two);
+    REQUIRE(three);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    auto peer = query.reserve_group(1, 1, 1);
+    REQUIRE(peer);
+    budget::notify_started(two);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    peer.reset();
+    CHECK(query.reserve_group(0, 1, 1));
+  }
+  SECTION("Execution ends before retirement and queued work can restart the scan")
+  {
+    bounds[0].window_host_bytes = 6;
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(0, 1, 1);
+    budget::notify_started(first);
+    auto queued = query.reserve_group(0, 6, 1);
+    REQUIRE(queued);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_finished(first);
+    budget::notify_finished(first);
+    budget::notify_started(first);
+    first.reset();
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    auto retry = queued;
+    queued.reset();
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_started(retry);
+    CHECK(query.reserve_group(0, 1, 1));
+    budget::notify_finished(retry);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    retry.reset();
+    auto next = query.reserve_group(0, 1, 1);
+    REQUIRE(next);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    query.cancel();
+    auto cancelled = gate->wake_generation;
+    budget::notify_started(next);
+    budget::notify_finished(next);
+    REQUIRE_THROWS_AS(query.reserve_group(1, 1, 1), std::system_error);
+    probe.reset();
+    build.reset();
+    admission.reset();
+    CHECK(provider.outstanding() == 1);
+    next.reset();
+    CHECK(gate->wake_generation == cancelled);
+    CHECK(provider.outstanding() == 0);
+    reopen();
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto fresh = query.reserve_group(0, 1, 1);
+    REQUIRE(fresh);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+  }
+  SECTION("A full window refills on a later start without retirement")
+  {
+    bounds[0] = {6, 8, 48, 8};
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto first = query.reserve_group(0, 1, 1);
+    budget::notify_started(first);
+    std::array<std::shared_ptr<void const>, 8> queued;
+    for (auto& group : queued) {
+      group = query.reserve_group(0, 1, 1);
+      REQUIRE(group);
+    }
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    auto retry = queued.back();
+    CHECK(gate->wake_generation == 0);
+    budget::notify_started(retry);
+    CHECK(gate->wake_generation == 1);
+    budget::notify_finished(first);
+    auto replacement = query.reserve_group(0, 1, 1);
+    REQUIRE(replacement);
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_started(retry);
+    CHECK(gate->wake_generation == 1);
+    budget::notify_finished(retry);
+    replacement.reset();
+    CHECK_FALSE(query.reserve_group(0, 1, 1));
+    CHECK(query.reserve_group(1, 6, 8));
+  }
+  SECTION("An unstarted probe cannot borrow and shared credit wakes the waiting peer")
+  {
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto probe_group = query.reserve_group(0, 6, 8);
+    auto build_group = query.reserve_group(1, 6, 8);
+    REQUIRE(probe_group);
+    REQUIRE(build_group);
+    CHECK_FALSE(query.reserve_group(0, 4, 4));
+    budget::notify_started(build_group);
+    CHECK(gate->wake_generation == 0);
+    auto extra = query.reserve_group(1, 4, 4);
+    REQUIRE(extra);
+    budget::notify_started(probe_group);
+    CHECK(gate->wake_generation == 1);
+    CHECK_FALSE(query.reserve_group(0, 4, 4));
+    budget::notify_started(extra);
+    budget::notify_finished(extra);
+    CHECK(gate->wake_generation == 1);
+    CHECK_FALSE(query.reserve_group(0, 4, 4));
+    extra.reset();
+    CHECK(gate->wake_generation == 2);
+    CHECK(query.reserve_group(0, 4, 4));
+  }
+  SECTION("The consumer takes the first batch before execution unblocks the next claim")
+  {
+    namespace pt      = sirius::test::preparation;
+    using coordinator = sm::preparation_coordinator;
+    bounds[0].window  = 1;
+    REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
+    auto out = std::make_shared<pt::sink>();
+    std::array<std::shared_ptr<void const>, 2> live;
+    int next   = 0;
+    bool taken = false, parked = false, started = false;
+    pt::fixture f(1, 4, sm::k_interrupt_check_interval, sm::preparation_options{1, 4, 4, 1});
+    f.source(
+      std::make_shared<pt::accumulator>(1),
+      out,
+      [&]() -> coordinator::claim_result {
+        if (next == 2) return sm::preparation_exhausted{};
+        live[next] = query.reserve_group(0, 4, 4);
+        if (!live[next]) {
+          if (taken) parked = true;
+          return sm::preparation_pending{};
+        }
+        return coordinator::job{[id = next++] { return std::make_unique<pt::tagged>(id); }, {}};
+      },
+      {},
+      [query](auto wake) { query.bind_wakeup(std::move(wake)); });
+    f.coordinator.before_control_wait_for_testing([&] {
+      if (!taken && out->count() == 1) {
+        out->consume();
+        taken = true;
+      } else if (parked && !started) {
+        started = true;
+        budget::notify_started(live[0]);
+      }
+    });
+    auto guard = f.shutdown_guard();
+    f.start();
+    REQUIRE(out->await_closed());
+    f.finish();
+    CHECK_FALSE(f.completion.has_error());
+    CHECK(taken);
+    CHECK(parked);
+    CHECK(started);
+    REQUIRE(live[0]);
+    REQUIRE(live[1]);
+    CHECK(out->published == std::vector<int>{0, 1});
+    budget::notify_finished(live[0]);
+  }
   SECTION("A failed second binding releases the first plan and the statement grant")
   {
     bool rolled_back = false;
@@ -642,6 +1026,11 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
       CHECK(split.files[0].path == (a.root / "bucket-0" / names[i]).string());
       CHECK(split.files[0].path == build->splits[0].files[i].path);
     }
+    // Model an already running input so the initial one-group gate cannot
+    // hide the difference between coordinator count and byte pressure.
+    query.bind_wakeup(sm::preparation_wakeup{gate});
+    auto running = query.reserve_group(0, 1, 1);
+    budget::notify_started(running);
     // With one job slot both byte claims fit. With two slots only one claim fits.
     auto out       = std::make_shared<pt::sink>();
     size_t next    = 0;
@@ -685,6 +1074,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     std::sort(out->published.begin(), out->published.end());
     CHECK(out->published == std::vector<int>{3, 11});
     CHECK(out->close_calls == 1);
+    budget::notify_finished(running);
+    running.reset();
     CHECK(runtime->permits_in_flight() == 0);
     runtime->close();
     runtime.reset();
@@ -826,14 +1217,21 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     query.bind_wakeup(sm::preparation_wakeup{gate});
     auto first = query.reserve_group(0, 6, 8);
     REQUIRE(first);
+    auto other = query.reserve_group(1, 6, 8);
+    REQUIRE(other);
+    budget::notify_started(first);
+    budget::notify_started(other);
+    CHECK(&probe->dv_mutex() != &build->dv_mutex());
+    {
+      auto copy = *probe;
+      CHECK(&copy.dv_mutex() == &probe->dv_mutex());
+    }
     // Failure on either axis must not debit the other one.
     REQUIRE_FALSE(query.reserve_group(0, 5, 4));
     REQUIRE_FALSE(query.reserve_group(0, 4, 5));
     auto spare = query.reserve_group(0, 4, 4);
     REQUIRE(spare);
     REQUIRE_FALSE(query.reserve_group(0, 1, 1));
-    auto other = query.reserve_group(1, 6, 8);
-    REQUIRE(other);
     refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 7, 1); });
     refuses(paimon_refusal::limit, [&] { query.reserve_group(1, 1, 9); });
 
@@ -842,6 +1240,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     REQUIRE_THROWS_AS(
       query.reserve_group(1, 1, 1, sirius::scan_manager::preparation_stop_token(stop.get_token())),
       sirius::query_interrupted);
+    budget::notify_finished(first);
     auto delayed = first;
     first.reset();
     REQUIRE_FALSE(query.reserve_group(1, 4, 4));
@@ -851,10 +1250,16 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     CHECK(gate->wake_generation == 1);
     auto borrowed = query.reserve_group(1, 4, 4);
     REQUIRE(borrowed);
+    // Even a claim within the floor must wait for the queued group to start.
+    REQUIRE_FALSE(query.reserve_group(0, 1, 1));
+    budget::notify_started(spare);
+    CHECK(gate->wake_generation == 2);
+    // Now only the peer's shared credit blocks this claim.
     REQUIRE_FALSE(query.reserve_group(0, 3, 1));
     borrowed.reset();
-    CHECK(gate->wake_generation == 2);
+    CHECK(gate->wake_generation == 3);
     REQUIRE(query.reserve_group(0, 6, 8));
+    budget::notify_finished(spare);
     spare.reset();
     probe.reset();
     REQUIRE_THROWS_WITH(a.run(), "Paimon scan slot planned twice");

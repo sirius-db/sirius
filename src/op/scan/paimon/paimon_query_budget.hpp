@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <utility>
 
 namespace sirius::op::scan {
@@ -19,32 +20,38 @@ class paimon_query_budget {
     uint64_t pool_bytes, host_bytes, device_bytes;
   };
 
-  // Protect a planning pool and one maximum-sized group per scan. Only the
-  // surplus can be borrowed, so a probe cannot starve the build side of a join.
-  paimon_query_budget(uint64_t host, uint64_t device, std::vector<scan_limit> const& scans)
+  // hard is the physical single-group limit. Share the other thresholds
+  // across queries before construction. UINT64_MAX means no user override.
+  struct device_limits {
+    uint64_t hard, stop, trigger, strict, limit_share;
+  };
+  struct plan_limit {
+    uint64_t max_h{}, max_g{}, window_host_bytes{};
+    size_t window{};
+    // Immutable layouts for the entire scan, excluded from h and the window.
+    uint64_t resident_bytes{};
+  };
+
+  paimon_query_budget(uint64_t host, device_limits device, std::vector<scan_limit> const& scans)
     : state_(std::make_shared<state>())
   {
-    state_->host_limit = host;
     if (scans.empty()) throw std::invalid_argument("Missing Paimon scans");
+    state_->host_limit = host;
+    state_->device     = device;
     for (auto limit : scans) {
-      if (!limit.pool_bytes || !limit.host_bytes || !limit.device_bytes ||
-          limit.pool_bytes > host || limit.host_bytes > host - limit.pool_bytes ||
-          limit.device_bytes > device)
-        throw paimon_planning_error(paimon_refusal::limit,
-                                    "Paimon query cannot admit one group per scan");
-      host -= limit.pool_bytes + limit.host_bytes;
-      device -= limit.device_bytes;
+      if (!limit.pool_bytes || !limit.host_bytes || !limit.device_bytes || limit.pool_bytes > host)
+        throw paimon_planning_error(paimon_refusal::limit, "Invalid Paimon planning envelope");
+      host -= limit.pool_bytes;
       state_->slots.push_back({limit});
     }
-    state_->initial_host = state_->free_host = host;
-    state_->free_device                      = device;
+    state_->free_host = host;
   }
 
-  // Sum these retained requests in prepare_statement_resources exactly once.
+  // The statement ledger sums retained requests. Charge the envelope once.
   uint64_t host_request(size_t index) const
   {
-    auto const& limit = state_->slots.at(index).limit;
-    return limit.pool_bytes + limit.host_bytes + (index == 0 ? state_->initial_host : 0);
+    if (index >= state_->slots.size()) throw std::out_of_range("Invalid Paimon slot");
+    return index == 0 ? state_->host_limit : 0;
   }
 
   // Run in preparation_request::prepare. The ledger still owns the grant
@@ -55,6 +62,7 @@ class paimon_query_budget {
     if (!backing || ledger.granted_capacity() < state_->host_limit)
       throw std::logic_error("Missing or undersized Paimon statement reservation");
     std::lock_guard lock(state_->mutex);
+    state_->check_live();
     if (state_->backing &&
         (state_->backing->owner_before(backing) || backing.owner_before(*state_->backing)))
       throw std::logic_error("Different statement reservations for Paimon scans");
@@ -66,6 +74,7 @@ class paimon_query_budget {
     std::shared_ptr<void const> backing;
     std::lock_guard lock(state_->mutex);
     auto& scan = state_->slots.at(index);
+    state_->check_live();
     if (!bytes || bytes > scan.limit.pool_bytes)
       throw paimon_planning_error(paimon_refusal::limit, "Paimon planning pool exceeds scan limit");
     if (state_->backing) backing = state_->backing->lock();
@@ -78,6 +87,26 @@ class paimon_query_budget {
     return claim;
   }
 
+  // Before constructing any layouts, charge their combined construction
+  // peak against the statement grant. The planning pool is already accounted
+  // for. Share its lifetime handle, never its reserved bytes. On failure the
+  // caller rolls back the entire attempt, just as for a failed plan.
+  std::shared_ptr<void const> reserve_resident(size_t index, uint64_t peak_bytes) const
+  {
+    std::shared_ptr<pool_claim> pool;
+    std::lock_guard lock(state_->mutex);
+    state_->check_live();
+    auto& scan = state_->slots.at(index);
+    pool       = scan.pool.lock();
+    if (!pool || scan.registered || scan.layout_peak || !peak_bytes)
+      throw std::logic_error("Invalid Paimon layout reservation");
+    if (peak_bytes > state_->free_host)
+      throw paimon_planning_error(paimon_refusal::limit, "Paimon layout peak exceeds host grant");
+    state_->free_host -= peak_bytes;
+    scan.layout_peak = peak_bytes;
+    return pool;
+  }
+
   // All sources in this attempt share the coordinator's weak gate.
   void bind_wakeup(scan_manager::preparation_wakeup wake) const
   {
@@ -85,8 +114,68 @@ class paimon_query_budget {
     state_->wake = std::move(wake);
   }
 
-  // Called from try_claim_split before advancing the cursor. Empty means
-  // pending. Pass the same claim into prepare and through final device use.
+  // Register once per scan, including {} for a scan with no groups. No
+  // source may publish before the last plan establishes the actual floors.
+  void register_plan(size_t index, plan_limit bounds) const
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->check_live();
+    state_->cancelled = true;  // A failed registration invalidates the entire attempt.
+    auto& scan        = state_->slots.at(index);
+    if (scan.registered) throw std::logic_error("Duplicate Paimon plan");
+    if (bounds.resident_bytes > scan.layout_peak || (scan.layout_peak && !bounds.resident_bytes))
+      throw std::logic_error("Paimon layout charge does not match reservation");
+    // Construction temporaries are gone. Only this scan's unneeded peak
+    // allowance returns to the shared balance. No physical grant is released.
+    state_->free_host += scan.layout_peak - bounds.resident_bytes;
+    if (bounds.max_h || bounds.max_g || bounds.window_host_bytes || bounds.window ||
+        bounds.resident_bytes) {
+      if (!bounds.max_h || !bounds.max_g || !bounds.window ||
+          bounds.window_host_bytes < bounds.max_h || scan.pool.expired())
+        throw std::logic_error("Incomplete Paimon plan bounds");
+      if (bounds.max_h > scan.limit.host_bytes || bounds.max_g > scan.limit.device_bytes ||
+          bounds.max_g > state_->device.hard || bounds.max_h > state_->free_host)
+        throw paimon_planning_error(paimon_refusal::limit, "Cannot protect Paimon scan progress");
+    }
+    scan.bounds     = bounds;
+    scan.registered = true;
+    state_->free_host -= bounds.max_h;
+    state_->max_g = std::max(state_->max_g, bounds.max_g);
+    if (++state_->registered == state_->slots.size()) {
+      auto const& d = state_->device;
+      auto soft     = std::min({d.limit_share, d.stop, remaining(d.trigger, state_->max_g)});
+      auto strict   = d.strict;
+      for (auto const& s : state_->slots) {
+        soft = remaining(soft, s.bounds.max_g);
+        if (d.strict != UINT64_MAX) {
+          if (s.bounds.max_g > strict)
+            throw paimon_planning_error(paimon_refusal::limit, "Paimon floors exceed query limit");
+          strict -= s.bounds.max_g;
+        }
+      }
+      state_->free_device = std::min(soft, strict);
+    }
+    state_->cancelled = false;
+  }
+
+  void require_ready() const
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->check_ready();
+  }
+
+  void cancel() const
+  {
+    scan_manager::preparation_wakeup wake;
+    {
+      std::lock_guard lock(state_->mutex);
+      state_->cancelled = true;
+      wake              = state_->take_wake();
+    }
+    wake();
+  }
+
+  // A pending claim leaves both balances and the caller's cursor untouched.
   std::shared_ptr<void const> reserve_group(size_t index,
                                             uint64_t host,
                                             uint64_t device,
@@ -95,69 +184,166 @@ class paimon_query_budget {
     std::shared_ptr<pool_claim> pool;
     std::lock_guard lock(state_->mutex);
     check_paimon_stop(stop);
-    auto& scan = state_->slots.at(index);
-    if (!host || !device || host > scan.limit.host_bytes || device > scan.limit.device_bytes)
-      throw paimon_planning_error(paimon_refusal::limit, "Paimon group exceeds scan limit");
+    state_->check_ready();
+    auto& scan    = state_->slots.at(index);
+    auto const& b = scan.bounds;
+    if (!host || !device || host > b.max_h || device > b.max_g)
+      throw paimon_planning_error(paimon_refusal::limit, "Paimon group exceeds plan bounds");
     pool = scan.pool.lock();
     if (!pool || !state_->wake) throw std::logic_error("Inactive Paimon scan");
-    auto h = shared_bytes(scan.host, host, scan.limit.host_bytes);
-    auto d = shared_bytes(scan.device, device, scan.limit.device_bytes);
-    if (h > state_->free_host || d > state_->free_device) {
-      state_->pending = true;
+    auto h = shared_bytes(scan.host, host, b.max_h);
+    auto g = shared_bytes(scan.device, device, b.max_g);
+    // Until a group actually executes, protect a single claim. Once the
+    // last execution exits, existing queued work keeps its claims and may
+    // start, but no new work borrows against a historical start.
+    if ((!scan.running && scan.host) || scan.queued >= b.window ||
+        host > b.window_host_bytes - scan.queued_host || h > state_->free_host ||
+        g > state_->free_device) {
+      scan.pending = true;
       return {};
     }
-    auto claim = std::make_shared<group_claim>(state_, std::move(pool), index, host, device);
+    // The private deleter identifies the original erased lease. If control
+    // block allocation fails it deletes an uncharged claim without relocking.
+    auto* claim = new group_claim{state_, pool, index, host, device};
+    std::shared_ptr<void const> result(claim, release_group{claim});
     state_->free_host -= h;
-    state_->free_device -= d;
+    state_->free_device -= g;
     scan.host += host;
     scan.device += device;
-    return claim;
+    ++scan.queued;
+    scan.queued_host += host;
+    claim->charged = true;
+    return result;
+  }
+
+  // Only the first full execution grant frees a preparation slot. The bytes
+  // stay charged through execution and retirement, including retries.
+  static void notify_started(std::shared_ptr<void const> const& lease)
+  {
+    auto* original = get_claim(lease);
+    if (!original) throw std::logic_error("Invalid Paimon group lease");
+    auto& claim = *original;
+    scan_manager::preparation_wakeup wake;
+    {
+      std::lock_guard lock(claim.owner->mutex);
+      if (claim.owner->cancelled || claim.stage != execution::queued) return;
+      claim.stage = execution::running;
+      auto& scan  = claim.owner->slots[claim.index];
+      --scan.queued;
+      scan.queued_host -= claim.host;
+      ++scan.running;
+      wake = claim.owner->take_wake(scan);
+    }
+    wake();
+  }
+
+  // Called by the executor's scope guard, also on exceptions. No queued
+  // slot or byte becomes available here. Retirement is a separate event.
+  static void notify_finished(std::shared_ptr<void const> const& lease) noexcept
+  {
+    auto* claim = get_claim(lease);
+    if (!claim) return;
+    std::lock_guard lock(claim->owner->mutex);
+    if (claim->stage != execution::running) return;
+    claim->stage = execution::finished;
+    --claim->owner->slots[claim->index].running;
   }
 
  private:
+  enum class execution { queued, running, finished };
   struct pool_claim {
     std::shared_ptr<void const> backing;
   };
   struct slot {
     scan_limit limit;
     std::weak_ptr<pool_claim> pool{};
-    bool planned = false;
-    uint64_t host{}, device{};
+    bool planned = false, registered = false, pending = false;
+    plan_limit bounds{};
+    size_t queued{}, running{};
+    uint64_t layout_peak{}, queued_host{}, host{}, device{};
   };
   struct state {
     std::mutex mutex;
     std::vector<slot> slots;
-    uint64_t host_limit{}, initial_host{}, free_host{}, free_device{};
+    device_limits device{};
+    size_t registered{};
+    uint64_t host_limit{}, free_host{}, free_device{}, max_g{};
     std::optional<std::weak_ptr<void const>> backing;
     std::optional<scan_manager::preparation_wakeup> wake;
-    bool pending = false;
+    bool cancelled = false;
+
+    void check_live() const
+    {
+      if (cancelled) throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    }
+    void check_ready() const
+    {
+      check_live();
+      if (registered != slots.size()) throw std::logic_error("Missing Paimon plan");
+    }
+    // Pending registration and notification share the claim mutex. A start
+    // only frees this slot. Shared credit can unblock any scan on the same
+    // coordinator, whose generation covers notifications before it parks.
+    scan_manager::preparation_wakeup take_wake(slot& scan)
+    {
+      return std::exchange(scan.pending, false) ? *wake : scan_manager::preparation_wakeup{};
+    }
+    scan_manager::preparation_wakeup take_wake()
+    {
+      bool waiting = false;
+      for (auto& scan : slots)
+        waiting |= std::exchange(scan.pending, false);
+      return waiting ? *wake : scan_manager::preparation_wakeup{};
+    }
   };
-  // The change in max(used - floor, 0), computed without adding to used.
+  static uint64_t remaining(uint64_t limit, uint64_t bytes)
+  {
+    return limit - std::min(limit, bytes);
+  }
   static uint64_t shared_bytes(uint64_t used, uint64_t bytes, uint64_t floor)
   {
-    return bytes - std::min(bytes, floor - std::min(used, floor));
+    return remaining(bytes, remaining(floor, used));
   }
   struct group_claim {
     std::shared_ptr<state> owner;
     std::shared_ptr<pool_claim> pool;
     size_t index;
     uint64_t host, device;
+    bool charged    = false;
+    execution stage = execution::queued;
 
     ~group_claim()
     {
+      if (!charged) return;
       scan_manager::preparation_wakeup wake;
       {
         std::lock_guard lock(owner->mutex);
         auto& scan = owner->slots[index];
+        if (stage == execution::running) --scan.running;
+        if (stage == execution::queued) {
+          --scan.queued;
+          scan.queued_host -= host;
+        }
         scan.host -= host;
         scan.device -= device;
-        owner->free_host += shared_bytes(scan.host, host, scan.limit.host_bytes);
-        owner->free_device += shared_bytes(scan.device, device, scan.limit.device_bytes);
-        if (std::exchange(owner->pending, false)) wake = *owner->wake;
+        auto h = shared_bytes(scan.host, host, scan.bounds.max_h);
+        auto g = shared_bytes(scan.device, device, scan.bounds.max_g);
+        owner->free_host += h;
+        owner->free_device += g;
+        wake = h || g ? owner->take_wake() : owner->take_wake(scan);
       }
       wake();
     }
   };
+  struct release_group {
+    group_claim* claim;
+    void operator()(group_claim* p) const noexcept { delete p; }
+  };
+  static group_claim* get_claim(std::shared_ptr<void const> const& lease) noexcept
+  {
+    auto tag = std::get_deleter<release_group>(lease);
+    return tag && tag->claim == lease.get() ? tag->claim : nullptr;
+  }
   std::shared_ptr<state> state_;
 };
 }  // namespace sirius::op::scan
