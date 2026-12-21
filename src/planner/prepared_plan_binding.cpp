@@ -73,71 +73,11 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
       throw not_implemented_exception(
         "Public preparation supports only SINGLE aggregates; "
         "PARTIAL and FINAL require fragment preparation");
-    prepared_aggregate binding{bind_node(*aggregate->input), {}, {}, {}, {}, {}};
-    const auto& in = *aggregate->input->schema;
-    for (auto key : aggregate->keys)
-      binding.groups.push_back(column(in, key));
-    std::map<std::size_t, std::uint32_t> widened;
-    std::size_t output = aggregate->keys.size();
-    for (const auto& field : node.schema->fields)
-      binding.types.push_back(c_api::engine_type(field.type));
-    for (const auto& measure : aggregate->measures) {
-      constexpr aggregate_id functions[] = {aggregate_id::count_star,
-                                            aggregate_id::sum,
-                                            aggregate_id::avg,
-                                            aggregate_id::min,
-                                            aggregate_id::max,
-                                            aggregate_id::count};
-      std::vector<std::unique_ptr<ast::node>> arguments;
-      if (measure.function != SIRIUS_AGGREGATE_COUNT_STAR) {
-        auto argument = column(in, measure.column);
-        if ((measure.function == SIRIUS_AGGREGATE_SUM ||
-             measure.function == SIRIUS_AGGREGATE_AVG) &&
-            in.fields[measure.column].type == SIRIUS_TYPE_FLOAT32) {
-          auto found = widened.find(measure.column);
-          if (found == widened.end()) {
-            if (binding.input_columns.empty()) {
-              for (std::size_t i = 0; i < in.fields.size(); ++i)
-                binding.input_columns.push_back(column(in, i));
-            }
-            if (!std::in_range<std::uint32_t>(binding.input_columns.size()))
-              throw not_implemented_exception("Aggregate has too many input columns");
-            const auto index = static_cast<std::uint32_t>(binding.input_columns.size());
-            binding.input_columns.push_back(std::make_unique<ast::node>(
-              ast::cast{std::move(argument), logical_type::make(type_id::DOUBLE)}));
-            found = widened.emplace(measure.column, index).first;
-          }
-          argument = std::make_unique<ast::node>(
-            ast::reference{found->second, logical_type::make(type_id::DOUBLE)});
-        }
-        arguments.push_back(std::move(argument));
-      }
-      if (measure.function == SIRIUS_AGGREGATE_SUM &&
-          node.schema->fields[output].type == SIRIUS_TYPE_INT64)
-        binding.types[output] = logical_type::make(type_id::HUGEINT);
-      binding.measures.push_back(std::make_unique<ast::node>(
-        ast::aggregate{functions[measure.function - SIRIUS_AGGREGATE_COUNT_STAR],
-                       std::move(arguments),
-                       binding.types[output],
-                       false,
-                       {}}));
-      ++output;
-    }
-    if (widened.empty()) binding.input_columns.clear();
-    bool narrow = false;
-    for (std::size_t i = 0; i < binding.types.size(); ++i) {
-      auto value = std::make_unique<ast::node>(
-        ast::reference{static_cast<std::uint32_t>(i), binding.types[i]});
-      auto type = c_api::engine_type(node.schema->fields[i].type);
-      if (binding.types[i] != type) {
-        value  = std::make_unique<ast::node>(ast::cast{std::move(value), type});
-        narrow = true;
-      }
-      binding.output_columns.push_back(std::move(value));
-    }
-    if (!narrow) binding.output_columns.clear();
+    auto binding  = bind_single_aggregate(node);
+    binding.input = bind_node(*aggregate->input);
     return std::make_unique<prepared_node>(prepared_node{node, std::move(binding)});
   }
+
   if (const auto* sort = std::get_if<plan::sort>(&node.value))
     return std::make_unique<prepared_node>(
       prepared_node{node, prepared_sort{bind_node(*sort->input), sort_keys(sort->keys)}});
@@ -153,6 +93,76 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
   throw not_implemented_exception("Preparation does not support this plan node");
 }
 }  // namespace
+
+prepared_aggregate bind_single_aggregate(const sirius_plan_node& node)
+{
+  const auto* aggregate = std::get_if<plan::aggregate>(&node.value);
+  if (!aggregate || aggregate->phase != SIRIUS_AGGREGATE_SINGLE)
+    throw not_implemented_exception("SINGLE aggregate binding requires a SINGLE aggregate");
+  prepared_aggregate binding{nullptr, {}, {}, {}, {}, {}};
+  const auto& in = *aggregate->input->schema;
+  for (auto key : aggregate->keys)
+    binding.groups.push_back(column(in, key));
+  std::map<std::size_t, std::uint32_t> widened;
+  std::size_t output = aggregate->keys.size();
+  for (const auto& field : node.schema->fields)
+    binding.types.push_back(c_api::engine_type(field.type));
+  for (const auto& measure : aggregate->measures) {
+    constexpr aggregate_id functions[] = {aggregate_id::count_star,
+                                          aggregate_id::sum,
+                                          aggregate_id::avg,
+                                          aggregate_id::min,
+                                          aggregate_id::max,
+                                          aggregate_id::count};
+    std::vector<std::unique_ptr<ast::node>> arguments;
+    if (measure.function != SIRIUS_AGGREGATE_COUNT_STAR) {
+      auto argument = column(in, measure.column);
+      if ((measure.function == SIRIUS_AGGREGATE_SUM || measure.function == SIRIUS_AGGREGATE_AVG) &&
+          in.fields[measure.column].type == SIRIUS_TYPE_FLOAT32) {
+        auto found = widened.find(measure.column);
+        if (found == widened.end()) {
+          if (binding.input_columns.empty()) {
+            for (std::size_t i = 0; i < in.fields.size(); ++i)
+              binding.input_columns.push_back(column(in, i));
+          }
+          if (!std::in_range<std::uint32_t>(binding.input_columns.size()))
+            throw not_implemented_exception("Aggregate has too many input columns");
+          const auto index = static_cast<std::uint32_t>(binding.input_columns.size());
+          binding.input_columns.push_back(std::make_unique<ast::node>(
+            ast::cast{std::move(argument), logical_type::make(type_id::DOUBLE)}));
+          found = widened.emplace(measure.column, index).first;
+        }
+        argument = std::make_unique<ast::node>(
+          ast::reference{found->second, logical_type::make(type_id::DOUBLE)});
+      }
+      arguments.push_back(std::move(argument));
+    }
+    if (measure.function == SIRIUS_AGGREGATE_SUM &&
+        node.schema->fields[output].type == SIRIUS_TYPE_INT64)
+      binding.types[output] = logical_type::make(type_id::HUGEINT);
+    binding.measures.push_back(std::make_unique<ast::node>(
+      ast::aggregate{functions[measure.function - SIRIUS_AGGREGATE_COUNT_STAR],
+                     std::move(arguments),
+                     binding.types[output],
+                     false,
+                     {}}));
+    ++output;
+  }
+  if (widened.empty()) binding.input_columns.clear();
+  bool narrow = false;
+  for (std::size_t i = 0; i < binding.types.size(); ++i) {
+    auto value =
+      std::make_unique<ast::node>(ast::reference{static_cast<std::uint32_t>(i), binding.types[i]});
+    auto type = c_api::engine_type(node.schema->fields[i].type);
+    if (binding.types[i] != type) {
+      value  = std::make_unique<ast::node>(ast::cast{std::move(value), type});
+      narrow = true;
+    }
+    binding.output_columns.push_back(std::move(value));
+  }
+  if (!narrow) binding.output_columns.clear();
+  return binding;
+}
 
 prepared_output bind_prepared_plan(const sirius_plan& plan, sirius_output_delivery delivery)
 {

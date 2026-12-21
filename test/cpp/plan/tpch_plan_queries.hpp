@@ -127,7 +127,7 @@ inline constexpr std::int32_t k1995 = 9131;  // 1995-01-01
 
 /// The sum of query 6 over @p splits of lineitem, in @p phase. Its predicate is a filter above
 /// the scan.
-inline sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::AggregatePhase phase)
+inline sirius::Relation q6_sum(std::vector<sirius::ScanSplit> splits, sirius::AggregatePhase phase)
 {
   using namespace sirius;
   Field columns[] = {{"l_extendedprice", DataType::float64, true},
@@ -135,7 +135,7 @@ inline sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::Ag
                      {"l_quantity", DataType::float64, true},
                      {"l_shipdate", DataType::date32, true}};
   auto scan =
-    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+    Relation::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
   auto date     = [](std::int32_t days) { return Expression::literal_date32(days).value(); };
   auto number   = [](double value) { return Expression::literal_float64(value).value(); };
   auto shipdate = scan.column(3).value();
@@ -158,7 +158,7 @@ inline sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::Ag
 }
 
 /// What each scan of query 6 computes: the partial sum of its share of lineitem.
-inline sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits)
+inline sirius::Relation q6_partial(std::vector<sirius::ScanSplit> splits)
 {
   return q6_sum(std::move(splits), sirius::AggregatePhase::partial);
 }
@@ -169,7 +169,7 @@ inline std::vector<sirius::AggregateState> q6_states()
   return {{sirius::AggregateFunction::sum, sirius::DataType::float64}};
 }
 
-inline sirius::PlanNode q6_final(const sirius::PlanNode& states)
+inline sirius::Relation q6_final(const sirius::Relation& states)
 {
   using namespace sirius;
   Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
@@ -191,7 +191,7 @@ inline double q6_expected()
 inline constexpr std::int32_t kQ1LastShipdate = 10471;  // 1998-09-02
 
 /// The aggregates of query 1 over @p splits of lineitem, in @p phase.
-inline sirius::PlanNode q1_aggregates(std::vector<sirius::ScanSplit> splits,
+inline sirius::Relation q1_aggregates(std::vector<sirius::ScanSplit> splits,
                                       sirius::AggregatePhase phase)
 {
   using namespace sirius;
@@ -203,7 +203,7 @@ inline sirius::PlanNode q1_aggregates(std::vector<sirius::ScanSplit> splits,
                      {"l_tax", DataType::float64, true},
                      {"l_shipdate", DataType::date32, true}};
   auto scan =
-    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+    Relation::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
   auto rows = scan
                 .filter(scan.column(6)
                           .value()
@@ -235,7 +235,7 @@ inline sirius::PlanNode q1_aggregates(std::vector<sirius::ScanSplit> splits,
 }
 
 /// What each scan of query 1 computes: the partial aggregates of its share of lineitem.
-inline sirius::PlanNode q1_partial(std::vector<sirius::ScanSplit> splits)
+inline sirius::Relation q1_partial(std::vector<sirius::ScanSplit> splits)
 {
   return q1_aggregates(std::move(splits), sirius::AggregatePhase::partial);
 }
@@ -257,7 +257,7 @@ inline std::vector<sirius::AggregateState> q1_states()
 
 /// The final aggregates over the partial states: 2 keys, 4 sums, 3 averages of two columns
 /// each, and the count.
-inline sirius::PlanNode q1_final(const sirius::PlanNode& states)
+inline sirius::Relation q1_final(const sirius::Relation& states)
 {
   using namespace sirius;
   std::size_t keys[] = {0, 1};
@@ -272,7 +272,7 @@ inline sirius::PlanNode q1_final(const sirius::PlanNode& states)
   return states.aggregate(AggregatePhase::final, keys, measures).value();
 }
 
-inline sirius::PlanNode q1_sorted(const sirius::PlanNode& rows)
+inline sirius::Relation q1_sorted(const sirius::Relation& rows)
 {
   sirius::SortKey keys[] = {{0}, {1}};
   return rows.sort(keys).value();

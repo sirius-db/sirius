@@ -93,6 +93,12 @@ struct prepared {
 ///   of the same filter id. A filter id names one filter of the plans of this call: the sink
 ///   and the sources can be in different plans, where the source's plan sends on an edge that
 ///   the join reads under its left input.
+/// Expression translation and SINGLE aggregate binding/lowering are shared with the public
+/// Context::prepare path. This fragment entry point additionally handles exchange placement,
+/// joins, runtime filters and explicit PARTIAL/FINAL phases; it does not materialize host Arrow.
+/// Float32 SUM/AVG inputs are widened before accumulation in both SINGLE and PARTIAL.
+/// Top-N limits above INT32_MAX and expanded expression trees above 100,000 nodes are refused.
+///
 /// - A filter becomes a FILTER and a project node a PROJECTION, each over the engine's own
 ///   expression tree.
 /// - A PARTIAL aggregate becomes a HASH_GROUP_BY, whose output is the states. A FINAL aggregate

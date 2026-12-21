@@ -39,10 +39,10 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_filter(
 
 using operator_ptr = duckdb::unique_ptr<op::sirius_physical_operator>;
 
-duckdb::vector<logical_type> output_types(const prepared_node& node)
+duckdb::vector<logical_type> output_types(const sirius_plan_node& node)
 {
   duckdb::vector<logical_type> result;
-  for (const auto& field : node.plan_node.schema->fields)
+  for (const auto& field : node.schema->fields)
     result.push_back(c_api::engine_type(field.type));
   return result;
 }
@@ -79,7 +79,7 @@ duckdb::vector<duckdb::BoundOrderByNode> order_keys(const prepared_node& node,
   return result;
 }
 
-operator_ptr lower_aggregate(const prepared_node& node,
+operator_ptr lower_aggregate(const sirius_plan_node& node,
                              const prepared_aggregate& aggregate,
                              operator_ptr input,
                              const operator_params& options,
@@ -147,11 +147,13 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
       } else if constexpr (std::is_same_v<T, prepared_filter>) {
         return lower_filter(binding, lower_input(*binding.input));
       } else if constexpr (std::is_same_v<T, prepared_project>) {
-        return projection(output_types(node), binding.columns, lower_input(*binding.input));
+        return projection(
+          output_types(node.plan_node), binding.columns, lower_input(*binding.input));
       } else if constexpr (std::is_same_v<T, prepared_aggregate>) {
-        return lower_aggregate(node, binding, lower_input(*binding.input), options, runtime);
+        return lower_aggregate(
+          node.plan_node, binding, lower_input(*binding.input), options, runtime);
       } else if constexpr (std::is_same_v<T, prepared_sort>) {
-        auto types = output_types(node);
+        auto types = output_types(node.plan_node);
         duckdb::vector<std::size_t> identity(types.size());
         std::iota(identity.begin(), identity.end(), 0);
         auto order = duckdb::make_uniq<op::sirius_physical_order>(
@@ -161,8 +163,12 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
                                    sort_exchange_options::from(options, op::split_equal_keys::yes));
       } else {
         static_assert(std::is_same_v<T, prepared_top_n>);
-        auto local = duckdb::make_uniq<op::sirius_physical_top_n>(
-          output_types(node), order_keys(node, binding.keys), binding.limit, 0, nullptr, 0);
+        auto local = duckdb::make_uniq<op::sirius_physical_top_n>(output_types(node.plan_node),
+                                                                  order_keys(node, binding.keys),
+                                                                  binding.limit,
+                                                                  0,
+                                                                  nullptr,
+                                                                  0);
         local->children.push_back(lower_input(*binding.input));
         auto merge = duckdb::make_uniq<op::sirius_physical_top_n_merge>(local.get());
         merge->children.push_back(std::move(local));
@@ -173,6 +179,16 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
 }
 
 }  // namespace
+
+duckdb::unique_ptr<op::sirius_physical_operator> lower_single_aggregate(
+  const sirius_plan_node& node,
+  const prepared_aggregate& aggregate,
+  duckdb::unique_ptr<op::sirius_physical_operator> input,
+  const operator_params& options,
+  duckdb::SiriusContext& runtime)
+{
+  return lower_aggregate(node, aggregate, std::move(input), options, runtime);
+}
 
 duckdb::unique_ptr<op::sirius_physical_arrow_result_collector> lower_prepared_plan(
   const prepared_output& collector,

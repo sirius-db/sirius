@@ -83,15 +83,21 @@ struct parquet_file {
   ~parquet_file() { std::filesystem::remove(path); }
 };
 
-sirius::PlanNode scan_of(const parquet_file& file, std::span<const sirius::Field> fields)
+sirius::Relation scan_of(const parquet_file& file, std::span<const sirius::Field> fields)
 {
-  return sirius::PlanNode::scan_parquet(file.path, sirius::Schema::create(fields).value()).value();
+  return sirius::Relation::scan_parquet(file.path, sirius::Schema::create(fields).value()).value();
+}
+
+sirius::Plan plan_of(const sirius::Terminal& root) { return sirius::Plan::from_root(root).value(); }
+sirius::Plan plan_of(const sirius::Relation& root)
+{
+  return plan_of(root.output("result").value());
 }
 
 /// What prepare() makes of the plan of @p root, which has no port.
-std::variant<prepared, unsupported> lowered(const sirius::PlanNode& root)
+std::variant<prepared, unsupported> lowered(const sirius::Relation& root)
 {
-  auto const plan          = sirius::Plan::from_root(root).value();
+  auto const plan          = plan_of(root);
   const sirius_plan* one[] = {plan.c_plan()};
   return prepare(one, execution_bindings{});
 }
@@ -113,7 +119,7 @@ rows rows_of(duckdb::QueryResult& result)
 
 /// The result of the plan of @p root, which has no port, on @p one.
 /// @throws what the run of its fragment throws.
-duckdb::unique_ptr<duckdb::QueryResult> result_of(engine& one, const sirius::PlanNode& root)
+duckdb::unique_ptr<duckdb::QueryResult> result_of(engine& one, const sirius::Relation& root)
 {
   auto plan = lowered(root);
   if (auto const* refused = std::get_if<unsupported>(&plan)) {
@@ -153,7 +159,7 @@ duckdb::vector<duckdb::LogicalType> types_of(const sirius::Schema& schema)
 }
 
 /// The rows of the plan of @p root, in columns of the types that its schema states.
-rows run(engine& one, const sirius::PlanNode& root)
+rows run(engine& one, const sirius::Relation& root)
 {
   auto const result = result_of(one, root);
   CHECK(result->GetTypes() == types_of(root.schema()));
@@ -162,7 +168,7 @@ rows run(engine& one, const sirius::PlanNode& root)
 
 /// The `id` values, in order, of the rows of @p input that pass @p predicate over its columns.
 /// `id` is the first column of @p input.
-rows ids_where(engine& one, const sirius::PlanNode& input, const sirius::Expression& predicate)
+rows ids_where(engine& one, const sirius::Relation& input, const sirius::Expression& predicate)
 {
   auto const kept              = input.filter(predicate).value();
   sirius::NamedExpression id[] = {{"id", kept.column(0).value()}};
@@ -213,7 +219,8 @@ const sirius::Field measured_fields[] = {{"k", sirius::DataType::int64, true},
                                          {"l", sirius::DataType::int64, true},
                                          {"d", sirius::DataType::float64, true},
                                          {"s", sirius::DataType::string, true},
-                                         {"t", sirius::DataType::date32, true}};
+                                         {"t", sirius::DataType::date32, true},
+                                         {"f", sirius::DataType::float32, true}};
 
 /// The query of the rows of measured_rows[] at @p positions, in the types of measured_fields[].
 std::string measured_select(std::initializer_list<int> positions)
@@ -223,7 +230,7 @@ std::string measured_select(std::initializer_list<int> positions)
     values += (values.empty() ? "" : ", ") + std::string(measured_rows[position]);
   }
   return "SELECT k::BIGINT AS k, b::BOOLEAN AS b, i::INTEGER AS i, l::BIGINT AS l, d::DOUBLE AS "
-         "d, s::VARCHAR AS s, t::DATE AS t FROM (VALUES " +
+         "d, s::VARCHAR AS s, t::DATE AS t, d::FLOAT AS f FROM (VALUES " +
          values + ") AS r(k, b, i, l, d, s, t)";
 }
 
@@ -263,7 +270,12 @@ const measured measures[] = {{F::count_star, 0, "3", "3", "6"},
                              {F::sum, 4, "4.0", "3.0", "7.0"},
                              {F::avg, 2, "2000000000.0", "1.0", "800000000.6"},
                              {F::avg, 3, "15.0", "8.0", "10.8"},
-                             {F::avg, 4, "2.0", "1.0", "1.4"}};
+                             {F::avg, 4, "2.0", "1.0", "1.4"},
+                             {F::count, 7, "2", "3", "5"},
+                             {F::min, 7, "1.5", "-1.0", "-1.0"},
+                             {F::max, 7, "2.5", "3.75", "3.75"},
+                             {F::sum, 7, "4.0", "3.0", "7.0"},
+                             {F::avg, 7, "2.0", "1.0", "1.4"}};
 
 /// The port of edge 3 with two senders: hashed on the first column, or a single partition.
 sirius::Port two_senders(bool keyed)
@@ -281,17 +293,17 @@ sirius::Port two_senders(bool keyed)
 /// after the first two ranks ran the plans of @p first and @p second, which send on it.
 /// @throws what the run of a fragment throws.
 rows merged(engine& one,
-            const sirius::PlanNode& first,
-            const sirius::PlanNode& second,
-            const sirius::PlanNode& reader,
+            const sirius::Terminal& first,
+            const sirius::Terminal& second,
+            const sirius::Relation& reader,
             const std::string& id)
 {
   auto const context =
     one.con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   loopback_workers ranks(
     3, *context->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
-  auto const spec_of = [&](const sirius::PlanNode& root, sirius::exchange::worker_t rank) {
-    auto const plan          = sirius::Plan::from_root(root).value();
+  auto const spec_of = [&](const auto& root, sirius::exchange::worker_t rank) {
+    auto const plan          = plan_of(root);
     const sirius_plan* one[] = {plan.c_plan()};
     auto result = prepare(one, execution_bindings{{{3, {2}}}, ranks.all[rank].service, id});
     if (auto const* refused = std::get_if<unsupported>(&result)) {
@@ -491,8 +503,8 @@ TEST_CASE("a cast converts as the plan API states, whichever expression strategy
       ids({2, 3, 8}));
   });
 
-  // The engine's strategies do not round a Float64 to an Int64 alike, so no plan with that cast
-  // is run, wherever an expression holds it.
+  // Float64-to-Int64 uses the same checked, ties-to-even cast under every strategy,
+  // including nested expressions that previously had inconsistent rounding.
   auto const f_to_l   = f.cast(DataType::int64).value();
   auto const is_two   = f_to_l.compare(Comparison::equal, two).value();
   auto const is_seven = l.compare(Comparison::equal, Expression::literal_int64(7).value()).value();
@@ -509,27 +521,34 @@ TEST_CASE("a cast converts as the plan API states, whichever expression strategy
     {"otherwise of a CASE", Expression::case_(on_seven, f_to_l).value()},
     {"input of a cast", f_to_l.cast(DataType::float64).value()},
     {"input of a NULL test", f_to_l.is_null().value()}};
-  for (auto const& holder : holders) {
-    INFO("the cast is the " << holder.name);
-    NamedExpression column[] = {{"held", holder.expression}};
-    auto const projected     = lowered(scan.project(column).value());
-    REQUIRE(std::holds_alternative<unsupported>(projected));
-    CHECK(std::get<unsupported>(projected).node == "Project");
-    CHECK_THAT(std::get<unsupported>(projected).reason,
-               ContainsSubstring("it casts a Float64 to an Int64"));
+  const char* sql[] = {"CAST(f AS BIGINT) + 2::BIGINT",
+                       "2::BIGINT + CAST(f AS BIGINT)",
+                       "(l = 7::BIGINT) AND (CAST(f AS BIGINT) = 2::BIGINT)",
+                       "CASE WHEN CAST(f AS BIGINT) = 2::BIGINT THEN 2::BIGINT ELSE 2::BIGINT END",
+                       "CASE WHEN l = 7::BIGINT THEN CAST(f AS BIGINT) ELSE 2::BIGINT END",
+                       "CASE WHEN l = 7::BIGINT THEN 2::BIGINT ELSE CAST(f AS BIGINT) END",
+                       "CAST(CAST(f AS BIGINT) AS DOUBLE)",
+                       "CAST(f AS BIGINT) IS NULL"};
+  for (std::size_t h = 0; h < std::size(holders); ++h) {
+    INFO("the cast is the " << holders[h].name);
+    NamedExpression columns[] = {{"id", id}, {"held", holders[h].expression}};
+    auto expected = one.writer.Query("SELECT id, " + std::string(sql[h]) + " FROM read_parquet('" +
+                                     numbers.path + "') ORDER BY id");
+    REQUIRE_FALSE(expected->HasError());
+    auto const values = rows_of(*expected);
+    under_each_strategy(one, [&] {
+      CHECK(run(one, scan.project(columns).value().sort(in_order).value()) == values);
+    });
   }
-  auto const filtered = lowered(scan.filter(is_two).value());
-  REQUIRE(std::holds_alternative<unsupported>(filtered));
-  CHECK(std::get<unsupported>(filtered).node == "Filter");
-  CHECK_THAT(std::get<unsupported>(filtered).reason,
-             ContainsSubstring("it casts a Float64 to an Int64"));
+  under_each_strategy(one, [&] { CHECK(ids_where(one, scan, is_two) == ids({2, 3, 8})); });
 
-  // The builder accepts the five casts above and no other. A sixth has to be run or refused
-  // here before this count changes.
+  // All distinct pairs of the five numeric types are supported by the current builder.
+
   const Expression of_each_type[] = {Expression::literal_boolean(true).value(),
                                      Expression::literal_int32(1).value(),
                                      Expression::literal_int64(1).value(),
                                      Expression::literal_float64(1.0).value(),
+                                     Expression::literal_float32(1.0f).value(),
                                      Expression::literal_string("1").value(),
                                      Expression::literal_date32(1).value()};
   int accepted                    = 0;
@@ -538,12 +557,13 @@ TEST_CASE("a cast converts as the plan API states, whichever expression strategy
                           DataType::int32,
                           DataType::int64,
                           DataType::float64,
+                          DataType::float32,
                           DataType::string,
                           DataType::date32}) {
       accepted += from.cast(to).has_value();
     }
   }
-  CHECK(accepted == 5);
+  CHECK(accepted == 20);
 }
 
 TEST_CASE("a Float64 comparison puts NaN above every other value and -0.0 beside 0.0",
@@ -652,7 +672,7 @@ TEST_CASE("a measure gives its value over each input type that the builder accep
           keyed ? std::span<const std::size_t>(key) : std::span<const std::size_t>();
         auto const values = keyed ? rows{{"1", expected->of_key_1}, {"2", expected->of_key_2}}
                                   : rows{{expected->of_all}};
-        auto const sorted = [&](const PlanNode& node) {
+        auto const sorted = [&](const Relation& node) {
           return keyed ? node.sort(in_order).value() : node;
         };
         CHECK(run(one, sorted(scan.aggregate(AggregatePhase::single, keys, measure).value())) ==
@@ -670,7 +690,7 @@ TEST_CASE("a measure gives its value over each input type that the builder accep
                               ? AggregateState{function}
                               : AggregateState{function, measured_fields[column].type}};
         Measure merge[]  = {{function, keys.size(), "m"}};
-        auto const final = PlanNode::exchange_source(partial(part_a).schema(), read, 0)
+        auto const final = Relation::exchange_source(partial(part_a).schema(), read, 0)
                              .value()
                              .aggregate(AggregatePhase::final, keys, merge)
                              .value();
@@ -745,7 +765,7 @@ TEST_CASE("a sum of Int64 values that does not fit in Int64 fails its plan", "[p
     auto read        = sent;
     read.states      = {{F::sum, DataType::int64}};
     Measure merge[]  = {{F::sum, keys.size(), "total"}};
-    auto const final = PlanNode::exchange_source(partial(cancelling).schema(), read, 0)
+    auto const final = Relation::exchange_source(partial(cancelling).schema(), read, 0)
                          .value()
                          .aggregate(AggregatePhase::final, keys, merge)
                          .value();
@@ -795,7 +815,7 @@ TEST_CASE(
   // the file, so this scan reads nothing.
   ScanSplit last_byte[] = {{some.path, std::filesystem::file_size(some.path) - 1, 1}};
   auto const unread =
-    PlanNode::scan_parquet_splits("some", last_byte, Schema::create(fields).value()).value();
+    Relation::scan_parquet_splits("some", last_byte, Schema::create(fields).value()).value();
   for (auto const* input : {&filtered, &unread}) {
     INFO((input == &filtered ? "a filter that no row passes" : "a split without a row group"));
     REQUIRE(run(one, *input).empty());

@@ -73,14 +73,22 @@ unsupported refusal_of(std::span<const sirius_plan* const> plans,
   return std::get<unsupported>(result);
 }
 
-unsupported refusal_of(const sirius::PlanNode& root, const execution_bindings& bindings = {})
+sirius::Plan plan_of(const sirius::Plan& root) { return root; }
+sirius::Plan plan_of(const sirius::Terminal& root) { return sirius::Plan::from_root(root).value(); }
+sirius::Plan plan_of(const sirius::Relation& root)
 {
-  auto const plan          = sirius::Plan::from_root(root).value();
+  return plan_of(root.output("result").value());
+}
+
+template <typename Root>
+  requires(std::is_same_v<Root, sirius::Relation> || std::is_same_v<Root, sirius::Terminal> ||
+           std::is_same_v<Root, sirius::Plan>)
+unsupported refusal_of(const Root& root, const execution_bindings& bindings = {})
+{
+  auto const plan          = plan_of(root);
   const sirius_plan* one[] = {plan.c_plan()};
   return refusal_of(one, bindings);
 }
-
-sirius::Plan plan_of(const sirius::PlanNode& root) { return sirius::Plan::from_root(root).value(); }
 
 std::string data_path(const char* table)
 {
@@ -95,14 +103,14 @@ sirius::Schema schema_of(std::span<const sirius::Field> fields)
 }
 
 /// `l_returnflag` of @p splits of lineitem.
-sirius::PlanNode flags(std::vector<sirius::ScanSplit> splits)
+sirius::Relation flags(std::vector<sirius::ScanSplit> splits)
 {
   sirius::Field fields[] = {{"l_returnflag", sirius::DataType::string, true}};
-  return sirius::PlanNode::scan_parquet_splits("lineitem", splits, schema_of(fields)).value();
+  return sirius::Relation::scan_parquet_splits("lineitem", splits, schema_of(fields)).value();
 }
 
 /// The number of rows of @p input per value of its first column, in the single phase.
-sirius::PlanNode counted(const sirius::PlanNode& input)
+sirius::Relation counted(const sirius::Relation& input)
 {
   std::size_t keys[]      = {0};
   sirius::Measure count[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
@@ -110,9 +118,9 @@ sirius::PlanNode counted(const sirius::PlanNode& input)
 }
 
 /// An exchange source of @p port that receives `l_returnflag`.
-sirius::PlanNode flags_from(const sirius::Port& port, std::uint32_t partition = 0)
+sirius::Relation flags_from(const sirius::Port& port, std::uint32_t partition = 0)
 {
-  return sirius::PlanNode::exchange_source(
+  return sirius::Relation::exchange_source(
            flags({{"/data/a.parquet", 0, 1}}).schema(), port, partition)
     .value();
 }
@@ -124,11 +132,11 @@ sirius::Port hash_port(std::uint32_t edge, std::uint32_t partitions, std::uint32
 }
 
 /// An exchange source of the single partition of edge @p edge that receives the counts.
-sirius::PlanNode counts_from(std::uint32_t edge)
+sirius::Relation counts_from(std::uint32_t edge)
 {
   sirius::Field fields[] = {{"l_returnflag", sirius::DataType::string, true},
                             {"cnt", sirius::DataType::int64, false}};
-  return sirius::PlanNode::exchange_source(schema_of(fields), sirius::Port{edge}, 0).value();
+  return sirius::Relation::exchange_source(schema_of(fields), sirius::Port{edge}, 0).value();
 }
 
 /// The plans of one process that count the rows of lineitem by `l_returnflag`: the leaf sends
@@ -312,8 +320,8 @@ const sirius::op::sirius_physical_operator& partitioned_scan(
 
 /// Split scans of customer and orders with the columns a join case needs.
 struct join_inputs {
-  sirius::PlanNode customer;
-  sirius::PlanNode orders;
+  sirius::Relation customer;
+  sirius::Relation orders;
 
   join_inputs(std::span<const sirius::Field> customer_fields,
               std::span<const sirius::Field> order_fields)
@@ -321,10 +329,10 @@ struct join_inputs {
   {
   }
 
-  static sirius::PlanNode scan(const char* table, std::span<const sirius::Field> fields)
+  static sirius::Relation scan(const char* table, std::span<const sirius::Field> fields)
   {
     sirius::ScanSplit splits[] = {{data_path(table), 0, 100}};
-    return sirius::PlanNode::scan_parquet_splits(table, splits, schema_of(fields)).value();
+    return sirius::Relation::scan_parquet_splits(table, splits, schema_of(fields)).value();
   }
 };
 
@@ -458,7 +466,7 @@ TEST_CASE("prepare() returns the node that the engine cannot run, and why", "[pl
   std::size_t key[] = {0};
 
   auto refused =
-    refusal_of(PlanNode::scan_parquet("s3://bucket/lineitem.parquet", lines.schema()).value());
+    refusal_of(Relation::scan_parquet("s3://bucket/lineitem.parquet", lines.schema()).value());
   CHECK(refused.node == "ParquetScan");
   CHECK_THAT(refused.reason, ContainsSubstring("S3 object"));
 
@@ -473,7 +481,7 @@ TEST_CASE("prepare() returns the node that the engine cannot run, and why", "[pl
     refused =
       refusal_of(lines
                    .nested_loop_join(
-                     PlanNode::scan_parquet_splits(
+                     Relation::scan_parquet_splits(
                        "other", std::vector<ScanSplit>{{"/data/b.parquet", 0, 9}}, schema_of(other))
                        .value(),
                      side)
@@ -530,7 +538,7 @@ TEST_CASE("a prepared fragment builds without an error that its plans cause", "[
                         {"l_discount", DataType::float64, true},
                         {"l_returnflag", DataType::string, true}};
   ScanSplit splits[] = {{data_path("lineitem"), 0, 100}};
-  auto const lines   = PlanNode::scan_parquet_splits("lineitem", splits, schema_of(fields)).value();
+  auto const lines   = Relation::scan_parquet_splits("lineitem", splits, schema_of(fields)).value();
 
   // Every column type of a plan is a hash key of a port: build() refuses none.
   one.in_transaction([&] {
@@ -569,7 +577,7 @@ TEST_CASE("a scan of one local Parquet file reads the whole file", "[plan][lower
 
   Field fields[] = {{"l_returnflag", DataType::string, true}};
   // The root is the aggregate itself: its rows are the result, as an output's are.
-  auto const plan = plan_of(counted(PlanNode::scan_parquet(path, schema_of(fields)).value()));
+  auto const plan = plan_of(counted(Relation::scan_parquet(path, schema_of(fields)).value()));
   one.in_transaction([&] {
     streaming_fragment fragment(*one.con.context, spec_of(plan, execution_bindings{}));
     fragment.build();
@@ -587,7 +595,7 @@ TEST_CASE("a sum goes to the node above it in the type its plan states", "[plan]
   parquet_file const numbers(
     one, "numbers", "SELECT * FROM (VALUES (7::BIGINT, 1::BIGINT), (7, 2)) AS t(k, v)");
   Field fields[]  = {{"k", DataType::int64, true}, {"v", DataType::int64, true}};
-  auto const scan = PlanNode::scan_parquet(numbers.path, schema_of(fields)).value();
+  auto const scan = Relation::scan_parquet(numbers.path, schema_of(fields)).value();
 
   // The engine adds Int64 values up in 128 bits. The outer sum reads the inner one's result,
   // which is the Int64 the plan states.
@@ -639,7 +647,7 @@ TEST_CASE("the states of a partial aggregate cross a port to the final aggregate
                         {AggregateFunction::sum, 2, "lines"}};
   auto const partial = [&](ScanSplit split) {
     ScanSplit splits[] = {std::move(split)};
-    return PlanNode::scan_parquet_splits("lineitem", splits, schema_of(fields))
+    return Relation::scan_parquet_splits("lineitem", splits, schema_of(fields))
       .value()
       .aggregate(AggregatePhase::partial, keys, measures)
       .value();
@@ -661,7 +669,7 @@ TEST_CASE("the states of a partial aggregate cross a port to the final aggregate
                         {AggregateFunction::count, 4, "keys"},
                         {AggregateFunction::sum, 5, "lines"}};
   SortKey in_order[] = {{0}};
-  auto const reader  = plan_of(PlanNode::exchange_source(first.schema(), reading, 0)
+  auto const reader  = plan_of(Relation::exchange_source(first.schema(), reading, 0)
                                 .value()
                                 .aggregate(AggregatePhase::final, keys, merged)
                                 .value()
@@ -716,7 +724,7 @@ TEST_CASE("a final aggregate reduces a batch that holds a group more than once",
   counted_states.states = {{AggregateFunction::count_star}};
 
   /// What rank 1 returns for @p reader over the columns @p fields of the file, sent by rank 0.
-  auto const merged = [&](std::span<const Field> fields, const PlanNode& reader, const char* id) {
+  auto const merged = [&](std::span<const Field> fields, const Relation& reader, const char* id) {
     loopback_workers ranks(2, one.gpu());
     rows result;
     one.in_transaction([&] {
@@ -726,7 +734,7 @@ TEST_CASE("a final aggregate reduces a batch that holds a group more than once",
       reading.build();
       streaming_fragment sending(
         *one.con.context,
-        spec_of(plan_of(PlanNode::scan_parquet(states.path, schema_of(fields))
+        spec_of(plan_of(Relation::scan_parquet(states.path, schema_of(fields))
                           .value()
                           .exchange_sink(sent)
                           .value()),
@@ -743,21 +751,21 @@ TEST_CASE("a final aggregate reduces a batch that holds a group more than once",
 
   // By key: one row per group.
   CHECK(merged(both_fields,
-               PlanNode::exchange_source(schema_of(both_fields), counted_states, 0)
+               Relation::exchange_source(schema_of(both_fields), counted_states, 0)
                  .value()
                  .aggregate(AggregatePhase::final, key, by_key)
                  .value(),
                "by key") == rows{{"7", "3"}});
   // Without keys: one row.
   CHECK(merged(count_field,
-               PlanNode::exchange_source(schema_of(count_field), counted_states, 0)
+               Relation::exchange_source(schema_of(count_field), counted_states, 0)
                  .value()
                  .aggregate(AggregatePhase::final, {}, in_all)
                  .value(),
                "in all") == rows{{"3"}});
   // With keys and no measure the final phase gives the distinct rows of any input.
   CHECK(rows_of(*result_of(one,
-                           plan_of(PlanNode::scan_parquet(states.path, schema_of(key_field))
+                           plan_of(Relation::scan_parquet(states.path, schema_of(key_field))
                                      .value()
                                      .aggregate(AggregatePhase::final, key, {})
                                      .value()))) == rows{{"7"}});
@@ -842,7 +850,7 @@ TEST_CASE("a prepared plan joins two edges that arrive from other ranks", "[plan
   Field line_fields[]  = {{"l_orderkey", DataType::int64, true}};
   auto const scan      = [](const char* table, const std::string& path, const Schema& schema) {
     ScanSplit splits[] = {{path, 0, static_cast<std::uint64_t>(std::filesystem::file_size(path))}};
-    return PlanNode::scan_parquet_splits(table, splits, schema).value();
+    return Relation::scan_parquet_splits(table, splits, schema).value();
   };
   // Ranks 0 and 2 send a table each to rank 1, which joins them.
   auto const orders =
@@ -852,9 +860,9 @@ TEST_CASE("a prepared plan joins two edges that arrive from other ranks", "[plan
   std::size_t key[] = {0};
   Measure count[]   = {{AggregateFunction::count_star, 0, "pairs"}};
   auto const joined =
-    PlanNode::exchange_source(schema_of(order_fields), Port{1}, 0)
+    Relation::exchange_source(schema_of(order_fields), Port{1}, 0)
       .value()
-      .hash_join(PlanNode::exchange_source(schema_of(line_fields), Port{2}, 0).value(),
+      .hash_join(Relation::exchange_source(schema_of(line_fields), Port{2}, 0).value(),
                  JoinType::inner,
                  JoinBuildSide::right,
                  key,
@@ -1230,15 +1238,15 @@ TEST_CASE("a runtime filter is built by a join and applied by the scans under it
                               {"o_clerk", DataType::string, true},
                               {"o_totalprice", DataType::float64, true}};
   auto const lines =
-    PlanNode::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields)).value();
+    Relation::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields)).value();
   auto const orders =
-    PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
+    Relation::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
   std::size_t key[]        = {0};
   std::size_t text_key[]   = {1};
   std::size_t number_key[] = {2};
   /// @p left probes @p right in a left semi join on the columns @p keys.
   auto const semi =
-    [](const PlanNode& left, const PlanNode& right, std::span<const std::size_t> keys) {
+    [](const Relation& left, const Relation& right, std::span<const std::size_t> keys) {
       return left.hash_join(right, JoinType::left_semi, JoinBuildSide::right, keys, keys).value();
     };
   auto const applied = [&](std::size_t column, FilterWait wait = FilterWait::build) {
@@ -1302,7 +1310,7 @@ TEST_CASE("a runtime filter is built by a join and applied by the scans under it
   });
 
   /// What prepare() refuses of @p root: the node and a part of the reason.
-  auto const refused = [](const PlanNode& root, const char* node, const char* reason) {
+  auto const refused = [](const Relation& root, const char* node, const char* reason) {
     auto const refusal = refusal_of(root);
     CHECK(refusal.node == node);
     CHECK_THAT(refusal.reason, ContainsSubstring(reason));
@@ -1386,9 +1394,9 @@ TEST_CASE("a right semi join builds a runtime filter for the scan of its left in
   // The join returns the customers that have an order. An order of no customer changes
   // nothing, so the filter of the customer keys is for the scan of orders.
   auto const customers =
-    PlanNode::scan_parquet_splits("customer", customer_splits, schema_of(customer_fields)).value();
+    Relation::scan_parquet_splits("customer", customer_splits, schema_of(customer_fields)).value();
   auto const plan =
-    plan_of(PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields))
+    plan_of(Relation::scan_parquet_splits("orders", order_splits, schema_of(order_fields))
               .value()
               .runtime_filter_source(7, 0, FilterWait::build)
               .value()
@@ -1421,9 +1429,9 @@ TEST_CASE("a runtime filter crosses the plans of one fragment", "[plan][lower_pl
   Field line_fields[]      = {{"l_orderkey", DataType::int64, true}};
   Field order_fields[]     = {{"o_orderkey", DataType::int64, true}};
   auto const lines =
-    PlanNode::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields)).value();
+    Relation::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields)).value();
   auto const orders =
-    PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
+    Relation::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
   std::size_t key[] = {0};
   // One plan scans lineitem under the filter and sends its rows on an edge. Another reads
   // that edge and probes orders with them, which builds the filter.
@@ -1434,7 +1442,7 @@ TEST_CASE("a runtime filter crosses the plans of one fragment", "[plan][lower_pl
                      .value());
   };
   auto const reader = [&](std::uint32_t edge) {
-    return plan_of(PlanNode::exchange_source(lines.schema(), Port{edge}, 0)
+    return plan_of(Relation::exchange_source(lines.schema(), Port{edge}, 0)
                      .value()
                      .hash_join(orders.runtime_filter_sink(7, 0).value(),
                                 JoinType::left_semi,
@@ -1474,10 +1482,10 @@ TEST_CASE("a runtime filter crosses the plans of one fragment", "[plan][lower_pl
   });
 
   // Each plan alone is half a filter: its other end is not in the fragment.
-  auto refused = refusal_of(sending.root(), bindings_of(ranks, 0, "alone", {{1, {1}}}));
+  auto refused = refusal_of(sending, bindings_of(ranks, 0, "alone", {{1, {1}}}));
   CHECK(refused.node == "RuntimeFilterSource");
   CHECK_THAT(refused.reason, ContainsSubstring("is not in this fragment"));
-  refused = refusal_of(reading.root(), bindings_of(ranks, 1, "alone", {}));
+  refused = refusal_of(reading, bindings_of(ranks, 1, "alone", {}));
   CHECK(refused.node == "RuntimeFilterSink");
   CHECK_THAT(refused.reason, ContainsSubstring("no source of runtime filter 7"));
 

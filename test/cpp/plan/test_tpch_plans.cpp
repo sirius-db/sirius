@@ -146,7 +146,7 @@ run_result run_plans(const std::vector<ranked_plan>& plans,
 }
 
 /// The plan of one rank that returns the rows of @p root.
-std::vector<ranked_plan> alone(const sirius::PlanNode& root)
+std::vector<ranked_plan> alone(const sirius::Relation& root)
 {
   return {{sirius::Plan::from_root(root.output("result").value()).value(), 0}};
 }
@@ -182,32 +182,32 @@ sirius::Port with_states(sirius::Port port, std::vector<sirius::AggregateState> 
   return port;
 }
 
-sirius::Plan sending(const sirius::PlanNode& rows, const sirius::Port& port)
+sirius::Plan sending(const sirius::Relation& rows, const sirius::Port& port)
 {
   return sirius::Plan::from_root(rows.exchange_sink(port).value()).value();
 }
 
-sirius::PlanNode reading(const sirius::Schema& schema,
+sirius::Relation reading(const sirius::Schema& schema,
                          const sirius::Port& port,
                          std::uint32_t partition = 0)
 {
-  return sirius::PlanNode::exchange_source(schema, port, partition).value();
+  return sirius::Relation::exchange_source(schema, port, partition).value();
 }
 
 const std::vector<worker_t> kEveryRank{0, 1, 2, 3};
 
 // ---- Query 12: lineitem joined to orders, two conditional counts by l_shipmode.
 
-sirius::PlanNode q12_orders(std::vector<sirius::ScanSplit> splits)
+sirius::Relation q12_orders(std::vector<sirius::ScanSplit> splits)
 {
   using namespace sirius;
   Field columns[] = {{"o_orderkey", DataType::int64, true},
                      {"o_orderpriority", DataType::string, true}};
-  return PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+  return Relation::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
 }
 
 /// The lineitem rows of query 12, as (l_orderkey, l_shipmode).
-sirius::PlanNode q12_lineitem(std::vector<sirius::ScanSplit> splits)
+sirius::Relation q12_lineitem(std::vector<sirius::ScanSplit> splits)
 {
   using namespace sirius;
   Field columns[] = {{"l_orderkey", DataType::int64, true},
@@ -216,7 +216,7 @@ sirius::PlanNode q12_lineitem(std::vector<sirius::ScanSplit> splits)
                      {"l_commitdate", DataType::date32, true},
                      {"l_receiptdate", DataType::date32, true}};
   auto scan =
-    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+    Relation::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
   auto column = [&](std::size_t index) { return scan.column(index).value(); };
   auto text   = [](std::string_view value) { return Expression::literal_string(value).value(); };
   auto date   = [](std::int32_t days) { return Expression::literal_date32(days).value(); };
@@ -241,7 +241,7 @@ sirius::PlanNode q12_lineitem(std::vector<sirius::ScanSplit> splits)
 
 /// orders probes a hash table of the filtered lineitem, as the frontend planned it, and each
 /// joined row adds to one of two counts of its ship mode.
-sirius::PlanNode q12_partial(const sirius::PlanNode& orders, const sirius::PlanNode& lineitem)
+sirius::Relation q12_partial(const sirius::Relation& orders, const sirius::Relation& lineitem)
 {
   using namespace sirius;
   std::size_t order_key[] = {0};
@@ -276,7 +276,7 @@ std::vector<sirius::AggregateState> q12_states()
           {sirius::AggregateFunction::sum, sirius::DataType::int64}};
 }
 
-sirius::PlanNode q12_final(const sirius::PlanNode& states)
+sirius::Relation q12_final(const sirius::Relation& states)
 {
   using namespace sirius;
   std::size_t keys[] = {0};
@@ -285,7 +285,7 @@ sirius::PlanNode q12_final(const sirius::PlanNode& states)
   return states.aggregate(AggregatePhase::final, keys, measures).value();
 }
 
-sirius::PlanNode q12_sorted(const sirius::PlanNode& rows)
+sirius::Relation q12_sorted(const sirius::Relation& rows)
 {
   sirius::SortKey keys[] = {{0}};
   return rows.sort(keys).value();
@@ -313,24 +313,24 @@ constexpr std::uint32_t kPartFilter = 1;
 
 /// lineitem as (l_partkey, l_extendedprice): the rows whose part key the filter can match. The
 /// scan waits for the right input of the filter's join, or with @p wait never starts at once.
-sirius::PlanNode filtered_lineitem(std::vector<sirius::ScanSplit> splits, sirius::FilterWait wait)
+sirius::Relation filtered_lineitem(std::vector<sirius::ScanSplit> splits, sirius::FilterWait wait)
 {
   using namespace sirius;
   Field columns[] = {{"l_partkey", DataType::int64, true},
                      {"l_extendedprice", DataType::float64, true}};
-  return PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value())
+  return Relation::scan_parquet_splits("lineitem", splits, Schema::create(columns).value())
     .value()
     .runtime_filter_source(kPartFilter, 0, wait)
     .value();
 }
 
 /// The keys of the parts of size 1.
-sirius::PlanNode small_parts(std::vector<sirius::ScanSplit> splits)
+sirius::Relation small_parts(std::vector<sirius::ScanSplit> splits)
 {
   using namespace sirius;
   Field columns[] = {{"p_partkey", DataType::int64, true}, {"p_size", DataType::int32, true}};
   auto scan =
-    PlanNode::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
+    Relation::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
   auto rows = scan
                 .filter(scan.column(1)
                           .value()
@@ -343,8 +343,8 @@ sirius::PlanNode small_parts(std::vector<sirius::ScanSplit> splits)
 
 /// @p lineitem probes @p parts, whose keys the join builds the filter from, and the joined rows
 /// are counted and their prices added, in @p phase.
-sirius::PlanNode filtered_totals(const sirius::PlanNode& lineitem,
-                                 const sirius::PlanNode& parts,
+sirius::Relation filtered_totals(const sirius::Relation& lineitem,
+                                 const sirius::Relation& parts,
                                  sirius::AggregatePhase phase)
 {
   using namespace sirius;
@@ -617,7 +617,9 @@ TEST_CASE("a runtime filter that crosses the plans of one fragment returns DuckD
   auto const sent_lines = sending(lines, Port{2});
   auto const joined     = Plan::from_root(filtered_totals(reading(lines.schema(), Port{2}),
                                                       reading(parts.schema(), Port{1}),
-                                                      AggregatePhase::single))
+                                                      AggregatePhase::single)
+                                        .output("result")
+                                        .value())
                         .value();
 
   auto con        = engine_connection();

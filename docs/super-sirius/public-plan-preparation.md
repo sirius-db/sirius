@@ -113,3 +113,24 @@ an explicit state-producing or state-consuming phase as `SINGLE`.
 Float32 SUM and AVG states use Float64 sum columns and Int64 counts; MIN and MAX
 retain Float32. Integer SUM overflow across explicit phases remains unspecified by
 the state API. A public materialization contract for wide integer states is future work.
+
+## Reconciliation when inserting this layer
+
+The rebased fragment lowerer in #2947 calls `planner::lower_prepared_expression` and
+`planner::bind_single_aggregate` / `lower_single_aggregate`. It no longer carries its
+older expression translator or rejects Float64-to-Int64 casts supported by the base.
+Both paths share checked SUM results, Float32 widening, CASE semantics and expansion
+limits. Fragment PARTIAL also widens Float32 SUM/AVG before accumulation, and grouped
+PARTIAL declares its expanded sum/count layout. Explicit FINAL retains mandatory
+merging for a single batch with duplicate groups.
+
+The entry points keep their ownership and result models: public preparation retains an
+immutable binding tree and yields host Arrow or discard output; fragment preparation
+accepts several plans, binds their exchange ports and produces an engine streaming
+fragment. Joins and explicit phases are available through the fragment path. This
+insertion does not expose the fragment API through `sirius_context_prepare`.
+
+Existing sort range layouts and equal-key splitting from the newer base are preserved.
+Exchange target lists are added without restoring the obsolete range-boundary setter.
+Root exchange sinks remain terminal alongside the public Arrow collector, and generator
+sources retain their input-free startup behavior.
