@@ -116,8 +116,9 @@ void accumulate_column_buffers(cudf::column_view const& col, column_buffer_accou
     auto const mask_bytes = cudf::bitmask_allocation_size_bytes(col.size());
     record_column_buffer(acc, mask_bytes);
   }
-  for (cudf::size_type i = 0; i < col.num_children(); ++i) {
-    accumulate_column_buffers(col.child(i), acc);
+  // child(i) is noexcept but copies the child view, which can allocate for nested columns.
+  for (auto it = col.child_begin(); it != col.child_end(); ++it) {
+    accumulate_column_buffers(*it, acc);
   }
 }
 
