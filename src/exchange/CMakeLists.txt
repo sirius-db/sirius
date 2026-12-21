@@ -3,6 +3,7 @@ target_sources(
   PRIVATE all_gather.cpp
           attempt_directory.cpp
           batch_io.cpp
+          bounded_inbox.cpp
           distributed_session.cpp
           exchange_runtime.cpp
           exchange_service.cpp
