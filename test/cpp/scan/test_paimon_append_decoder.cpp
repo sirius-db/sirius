@@ -936,6 +936,8 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
 TEST_CASE("Paimon adaptive source retries the minimum before waiting and never skips a file",
           "[scan][paimon_append][paimon_append_schedule]")
 {
+  const bool park = GENERATE(false, true);
+  CAPTURE(park);
   fixture f;
   for (int i = 0; i < 24; ++i)
     f.write(100);
@@ -967,7 +969,7 @@ TEST_CASE("Paimon adaptive source retries the minimum before waiting and never s
     f.limits,
     [&](group_size const& g) -> std::shared_ptr<void const> {
       attempts.push_back(g.files);
-      if (attempts.size() <= 2 || !live.expired()) return {};
+      if (attempts.size() <= (park ? 2u : 1u) || !live.expired()) return {};
       auto token = std::make_shared<int>(1);
       live       = token;
       return token;
@@ -979,25 +981,37 @@ TEST_CASE("Paimon adaptive source retries the minimum before waiting and never s
     layout);
   REQUIRE(registered);
   REQUIRE(source.coalescer->target_batch_bytes() == (sum + 1) / 2);
-  REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
-  REQUIRE(attempts.size() == 2);
-  REQUIRE(attempts.front() > 8);
-  REQUIRE(attempts.back() == 1);
-  auto claim = source.try_claim();
-  REQUIRE(attempts.at(2) == attempts.front());
-  auto& job     = std::get<sm::preparation_job>(claim);
-  auto prepared = job.run({});
-  size_t cursor = 0;
-  auto step     = source.coalescer->advance(*prepared, cursor, 1);
-  REQUIRE(step.finished);
-  REQUIRE(step.batch);
-  auto identity = append_identity(*step.batch).value();
-  REQUIRE(identity.first_file == 0);
-  REQUIRE(identity.files == attempts.front());
-  REQUIRE(identity.unit == 0);
-  REQUIRE_FALSE(live.expired());
-  step.batch.reset();
-  REQUIRE(live.expired());
+  if (park) REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+  size_t first = 0, unit = 0;
+  do {
+    auto claim = source.try_claim();
+    if (!first) {
+      REQUIRE(attempts.size() == (park ? 3 : 2));
+      REQUIRE(attempts.front() > 8);
+      REQUIRE(attempts[1] == 1);
+      REQUIRE(attempts.back() == (park ? attempts.front() : 1));
+    }
+    auto prepared = std::get<sm::preparation_job>(claim).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*prepared, cursor, 1);
+    REQUIRE(step.finished);
+    REQUIRE(step.batch);
+    auto identity = append_identity(*step.batch).value();
+    REQUIRE(identity.first_file == first);
+    REQUIRE(identity.files == attempts.back());
+    REQUIRE(identity.files > 0);
+    REQUIRE(identity.unit == unit);
+    ++unit;
+    first += identity.files;
+    REQUIRE_FALSE(live.expired());
+    step.batch.reset();
+    REQUIRE(live.expired());
+  } while (!park && first < f.split->files.size());
+  if (!park) {
+    REQUIRE(first == f.split->files.size());
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+    return;
+  }
   auto next = source.try_claim();
   std::stop_source stop;
   stop.request_stop();
