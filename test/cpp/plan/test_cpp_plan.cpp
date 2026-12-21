@@ -264,3 +264,121 @@ TEST_CASE("C++ Float32 literals and the additional casts preserve result types",
   CHECK(Expression::literal_boolean(true)->cast(DataType::float32)->type() == DataType::float32);
   CHECK(value.cast(DataType::boolean)->type() == DataType::boolean);
 }
+
+namespace {
+std::string describe_literal(const sirius::Expression& literal)
+{
+  using namespace sirius;
+  const Field fields[] = {{"id", DataType::int64, false}};
+  auto schema          = Schema::create(fields).value();
+  auto scan            = Relation::scan_parquet("unused.parquet", schema).value();
+  auto predicate       = literal.compare(Comparison::equal, literal).value();
+  return Plan::from_root(scan.filter(predicate)->output("result").value())
+    .value()
+    .describe()
+    .value();
+}
+}  // namespace
+
+TEST_CASE("C++ optional literals distinguish NULL from zero, false and empty text", "[cpp_plan]")
+{
+  using namespace sirius;
+  auto check = [](std::expected<Expression, Error> expression,
+                  DataType type,
+                  bool nullable,
+                  std::string_view text) {
+    REQUIRE(expression.has_value());
+    CHECK(expression->type() == type);
+    CHECK(expression->nullable() == nullable);
+    CHECK(describe_literal(*expression).starts_with("e1 = " + std::string(text) + "\n"));
+  };
+
+  check(Expression::literal_int64(std::optional<std::int64_t>{0}), DataType::int64, false, "0");
+  check(
+    Expression::literal_int64(std::optional<std::int64_t>{}), DataType::int64, true, "NULL Int64");
+  check(Expression::literal_int64(std::nullopt), DataType::int64, true, "NULL Int64");
+  check(
+    Expression::literal_int32(std::optional<std::int32_t>{0}), DataType::int32, false, "int32 0");
+  check(
+    Expression::literal_int32(std::optional<std::int32_t>{}), DataType::int32, true, "NULL Int32");
+  check(Expression::literal_int32(std::nullopt), DataType::int32, true, "NULL Int32");
+  check(Expression::literal_boolean(std::optional<bool>{false}), DataType::boolean, false, "false");
+  check(
+    Expression::literal_boolean(std::optional<bool>{}), DataType::boolean, true, "NULL Boolean");
+  check(Expression::literal_boolean(std::nullopt), DataType::boolean, true, "NULL Boolean");
+  check(
+    Expression::literal_float32(std::optional<float>{0.0f}), DataType::float32, false, "float32 0");
+  check(
+    Expression::literal_float32(std::optional<float>{}), DataType::float32, true, "NULL Float32");
+  check(Expression::literal_float32(std::nullopt), DataType::float32, true, "NULL Float32");
+  check(
+    Expression::literal_float64(std::optional<double>{0.0}), DataType::float64, false, "float64 0");
+  check(
+    Expression::literal_float64(std::optional<double>{}), DataType::float64, true, "NULL Float64");
+  check(Expression::literal_float64(std::nullopt), DataType::float64, true, "NULL Float64");
+  check(Expression::literal_date32(std::optional<std::int32_t>{0}),
+        DataType::date32,
+        false,
+        "date32 '1970-01-01'");
+  check(Expression::literal_date32(std::optional<std::int32_t>{}),
+        DataType::date32,
+        true,
+        "NULL Date32");
+  check(Expression::literal_date32(std::nullopt), DataType::date32, true, "NULL Date32");
+  check(
+    Expression::literal_string(std::optional<std::string>{""}), DataType::string, false, "\"\"");
+  check(Expression::literal_string(std::optional<std::string_view>{""}),
+        DataType::string,
+        false,
+        "\"\"");
+  check(Expression::literal_string(std::optional<std::string>{}),
+        DataType::string,
+        true,
+        "NULL String");
+  check(Expression::literal_string(std::optional<std::string_view>{}),
+        DataType::string,
+        true,
+        "NULL String");
+  check(Expression::literal_string(std::nullopt), DataType::string, true, "NULL String");
+  // Runtime-selected NULL construction remains available for every type.
+  for (auto type : {DataType::boolean,
+                    DataType::int32,
+                    DataType::int64,
+                    DataType::float32,
+                    DataType::float64,
+                    DataType::date32,
+                    DataType::string}) {
+    auto expression = Expression::literal_null(type);
+    REQUIRE(expression);
+    CHECK(expression->type() == type);
+    CHECK(expression->nullable());
+  }
+}
+
+TEST_CASE("C++ optional strings own their text and retain native validation", "[cpp_plan]")
+{
+  using namespace sirius;
+  auto owned       = Expression::literal_string(std::optional<std::string>{"MAIL"}).value();
+  std::string text = "SHIP";
+  const std::optional<std::string_view> view{text};
+  auto copied = Expression::literal_string(view).value();
+  text.assign("changed");
+  CHECK(describe_literal(owned).starts_with("e1 = \"MAIL\"\n"));
+  CHECK(describe_literal(copied).starts_with("e1 = \"SHIP\"\n"));
+
+  // These existing call shapes must remain unambiguous after adding optional overloads.
+  CHECK(Expression::literal_string("MAIL")->type() == DataType::string);
+  CHECK(Expression::literal_string(std::string{"MAIL"})->type() == DataType::string);
+  CHECK(Expression::literal_string(std::string_view{"MAIL"})->type() == DataType::string);
+  for (const std::string bad : {std::string("a\0b", 3), std::string("\xff", 1)}) {
+    const auto plain    = Expression::literal_string(bad);
+    const auto owning   = Expression::literal_string(std::optional<std::string>{bad});
+    const auto borrowed = Expression::literal_string(std::optional<std::string_view>{bad});
+    REQUIRE_FALSE(plain);
+    REQUIRE_FALSE(owning);
+    REQUIRE_FALSE(borrowed);
+    CHECK(owning.error().code == ErrorCode::invalid_argument);
+    CHECK(owning.error().message == plain.error().message);
+    CHECK(borrowed.error().message == plain.error().message);
+  }
+}

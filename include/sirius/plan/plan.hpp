@@ -6,6 +6,7 @@
 #include <sirius-c/plan/plan.h>
 #include <sirius/schema.hpp>
 
+#include <concepts>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -93,6 +94,17 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a typed Int64 literal from an optional value; std::nullopt gives a NULL of that type.
+  /// Engaged values use the same validation as the non-optional overload.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_int64(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_int64(
+    std::optional<std::int64_t> value) noexcept
+  {
+    return value ? literal_int64(*value) : literal_null(DataType::int64);
+  }
+
   /// Create a non-null signed 32-bit literal usable with any input node.
   /// @code{.cpp}
   /// auto zero = sirius::Expression::literal_int32(0);
@@ -106,6 +118,17 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a typed Int32 literal from an optional value; std::nullopt gives a NULL of that type.
+  /// Engaged values use the same validation as the non-optional overload.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_int32(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_int32(
+    std::optional<std::int32_t> value) noexcept
+  {
+    return value ? literal_int32(*value) : literal_null(DataType::int32);
+  }
+
   /// Create a non-null boolean literal usable with any input node.
   /// @code{.cpp}
   /// auto enabled = sirius::Expression::literal_boolean(true);
@@ -117,6 +140,17 @@ class Expression {
     const auto status         = sirius_expression_literal_boolean(value, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Expression(result);
+  }
+
+  /// Create a typed Boolean literal from an optional value; std::nullopt gives a NULL of that type.
+  /// Engaged values use the same validation as the non-optional overload.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_boolean(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_boolean(
+    std::optional<bool> value) noexcept
+  {
+    return value ? literal_boolean(*value) : literal_null(DataType::boolean);
   }
 
   /// Create a non-null Float64 literal with no input scope. Every value is accepted, also an
@@ -133,6 +167,17 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a typed Float64 literal from an optional value; std::nullopt gives a NULL of that type.
+  /// Engaged values use the same validation as the non-optional overload.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_float64(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_float64(
+    std::optional<double> value) noexcept
+  {
+    return value ? literal_float64(*value) : literal_null(DataType::float64);
+  }
+
   /// Create a non-null IEEE 754 binary32 literal, including infinity and NaN.
   /// @code{.cpp}
   /// auto half = sirius::Expression::literal_float32(0.5f);
@@ -146,6 +191,17 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a typed Float32 literal from an optional value; std::nullopt gives a NULL of that type.
+  /// Engaged values use the same validation as the non-optional overload.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_float32(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_float32(
+    std::optional<float> value) noexcept
+  {
+    return value ? literal_float32(*value) : literal_null(DataType::float32);
+  }
+
   /// Create a non-null Date32 literal with no input scope: days since 1970-01-01.
   /// @code{.cpp}
   /// auto day = sirius::Expression::literal_date32(8766);  // 1994-01-01
@@ -157,6 +213,17 @@ class Expression {
     const auto status         = sirius_expression_literal_date32(days, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Expression(result);
+  }
+
+  /// Create a typed Date32 literal from an optional value; std::nullopt gives a NULL of that type.
+  /// Engaged values use the same validation as the non-optional overload.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_date32(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_date32(
+    std::optional<std::int32_t> value) noexcept
+  {
+    return value ? literal_date32(*value) : literal_null(DataType::date32);
   }
 
   /// Create a non-null String literal with no input scope. The literal owns a copy of the
@@ -173,6 +240,30 @@ class Expression {
       sirius_expression_literal_string(text.data(), text.size(), &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Expression(result);
+  }
+
+  /// Create a String literal from an optional owned string or string view. An engaged value,
+  /// including an empty string, is copied and validated as UTF-8 without NUL. An empty optional
+  /// gives a String NULL. The optional overload is constrained so existing string literals,
+  /// std::string and std::string_view calls keep selecting the non-optional constructor.
+  /// @code{.cpp}
+  /// auto mode = sirius::Expression::literal_string(std::optional<std::string>{"MAIL"});
+  /// @endcode
+  template <class Text>
+    requires(std::same_as<Text, std::string> || std::same_as<Text, std::string_view>)
+  [[nodiscard]] static std::expected<Expression, Error> literal_string(
+    const std::optional<Text>& text) noexcept
+  {
+    return text ? literal_string(std::string_view(*text)) : literal_null(DataType::string);
+  }
+
+  /// Create a String NULL while retaining the typed constructor spelling.
+  /// @code{.cpp}
+  /// auto missing = sirius::Expression::literal_string(std::nullopt);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_string(std::nullopt_t) noexcept
+  {
+    return literal_null(DataType::string);
   }
 
   /// Create a NULL literal of a stated type with no input scope, as the choice of a case_()
