@@ -9,10 +9,8 @@
 #include <functional>
 #endif
 
-#include <atomic>
 #include <cerrno>
 #include <deque>
-#include <map>
 #include <mutex>
 #include <system_error>
 #include <utility>
@@ -61,7 +59,6 @@ struct read_layout {
 
   bool accepts(size_t first, size_t width, append_split::eligibility route) const
   {
-    // Joining ready jobs can cross a boundary even when each claim was legal.
     return partition_prefix(first, width) == width &&
            (route != append_split::eligibility::raw_dv || prefix(first, width) == width);
   }
@@ -217,14 +214,11 @@ class append_progress {
     return next_ == count && !pending_ && tails_.empty();
   }
 
-  size_t forecast(uint64_t workspace, size_t files, uint64_t projected)
+  size_t forecast(uint64_t workspace, size_t files)
   {
     std::lock_guard lock(mutex_);
-    // Let the first claim probe the encoding. Until it publishes, avoid
-    // reserving many speculative raw prefixes at one byte per file.
-    auto chunks = chunks_ ? chunks_ : (pending_ ? projected : 1);
     return std::max<uint64_t>(
-      1, std::min({workspace / chunks, files / row_groups_, uint64_t(shortened_)}));
+      1, std::min({workspace / chunks_, files / row_groups_, uint64_t(shortened_)}));
   }
 
  private:
@@ -233,7 +227,7 @@ class append_progress {
   std::deque<cursor> tails_;
   size_t next_{}, first_{}, pending_{};
   size_t shortened_{SIZE_MAX};
-  uint64_t chunks_{}, row_groups_{1};
+  uint64_t chunks_{1}, row_groups_{1};
 };
 
 // Equal shares of projected fixed-width rows (including the DV pass),
@@ -257,19 +251,15 @@ inline group_size choose_group(append_split const& split,
   // successive claims by remaining work per executor. Near the tail,
   // amortize the fixed workspace over up to half an initial share. This
   // is a sizing hint only: physical boundaries and hard grants win.
-  // A raw claim can feed an executor directly. Balance it once across
-  // the wider stage, without subdividing every executor's share again.
   auto total    = progress.remaining();
-  auto lanes    = std::min<uint64_t>(limits.preparation_depth, capacity.window);
-  auto slots    = dv ? limits.execution_slots : std::max(limits.execution_slots, lanes);
+  auto slots    = limits.execution_slots;
   auto variable = minimum.device_bytes - limits.workspace_bytes;
   auto floor    = std::max<uint64_t>(
     1, std::min<uint64_t>(split.files.size() / slots / 2, limits.workspace_bytes / variable));
   auto shares = std::min<uint64_t>(slots, 1 + (total.files - 1) / floor);
   auto share  = [shares](uint64_t n) { return n / shares + (n % shares != 0); };
-  auto count  = std::min(
-    files.size(),
-    progress.forecast(limits.workspace_bytes, share(total.files), dv ? 1 : minimum.delivery_bytes));
+  auto count =
+    std::min(files.size(), progress.forecast(limits.workspace_bytes, share(total.files)));
   count              = layout.partition_prefix(first, count);
   limits.host_bytes  = std::min(limits.host_bytes, capacity.host_bytes);
   limits.grant_limit = limits.grant_limit ? std::min(limits.grant_limit, capacity.device_bytes)
@@ -337,87 +327,6 @@ inline group_limits independent_limits(group_limits limits, file const& f, bool 
   }
   return limits;
 }
-
-// DV mask reads are serial within a claim. Split each execution share
-// across preparation lanes so a slow descriptor need not stall the rest.
-inline size_t dv_preparation_width(size_t remaining, group_limits limits, group_capacity free)
-{
-  auto lanes = std::min<uint64_t>(limits.preparation_depth, std::max<size_t>(1, free.window));
-  auto share = 1 + (remaining - 1) / limits.execution_slots;
-  return 1 + (share - 1) / lanes;
-}
-
-// A single execution may have a lower ceiling than the sum of live
-// grants. Every snapshot and successful claim is bounded by that sealed
-// ceiling. Taking their maximum can underfill, never overdraw, a batch.
-struct batch_limit {
-  uint64_t host{}, device{};
-  void include(group_capacity snapshot, uint64_t h, uint64_t g)
-  {
-    host   = std::max({host, snapshot.host_bytes, h});
-    device = std::max({device, snapshot.device_bytes, g});
-  }
-  bool fits(group_size const& size) const
-  {
-    return size.host_bytes <= host && size.device_bytes <= device;
-  }
-};
-
-// The coordinator already queues completion tickets and gates output. Index
-// their payloads only until the first eligible ticket drains them. Never wait
-// for a missing neighbour. A ticket absorbed by another returns no batch.
-template <class T>
-class ready_window {
- public:
-  explicit ready_window(size_t depth) : depth_(depth) {}
-
-  template <class Stamp>
-  void publish(size_t key, std::unique_ptr<T> value, std::atomic_flag const& accounted, Stamp stamp)
-  {
-    std::lock_guard lock(mutex_);
-    if (ready_.size() >= depth_ || ready_.contains(key))
-      throw std::logic_error("Invalid Paimon ready window");
-    stamp(*value, ready_.size() + 1);
-    ready_.try_emplace(key, std::move(value), accounted);
-  }
-
-  void discard(size_t key) noexcept
-  {
-    typename decltype(ready_)::node_type retired;
-    std::lock_guard lock(mutex_);
-    retired = ready_.extract(key);
-  }
-
-  template <class Fits>
-  std::vector<std::unique_ptr<T>> drain(size_t first, Fits fits)
-  {
-    std::vector<std::unique_ptr<T>> batch;
-    std::lock_guard lock(mutex_);
-    auto it = ready_.find(first);
-    while (
-      it != ready_.end() && it->first == first &&
-      (batch.empty() || (it->second.accounted.test() && fits(*batch.front(), *it->second.value)))) {
-      first += it->second.value->charge.files;
-      batch.push_back(std::move(it->second.value));
-      it = ready_.erase(it);
-    }
-    return batch;
-  }
-
- private:
-  size_t depth_;
-  std::mutex mutex_;
-  struct entry {
-    std::unique_ptr<T> value;
-    // The ticket discards its entry under this same mutex before its
-    // flag dies. No reference escapes drain, including on cancellation.
-    std::atomic_flag const& accounted;
-    entry(std::unique_ptr<T> v, std::atomic_flag const& flag) : value(std::move(v)), accounted(flag)
-    {
-    }
-  };
-  std::map<size_t, entry> ready_;
-};
 
 struct open_pressure {
   int error{};

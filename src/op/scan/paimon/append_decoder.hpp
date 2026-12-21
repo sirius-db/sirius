@@ -32,7 +32,7 @@ struct merge_layout;
 #endif
 // Only allocated for diagnostic runs. Times are steady-clock nanoseconds.
 struct file_timing {
-  uint64_t task{}, active{}, depth{}, loads{};
+  uint64_t loads{};
   int64_t begin{}, open{}, trailer{}, fetch{}, parse{}, schema{}, row_groups{}, ready{};
   int64_t dv_begin{}, dv_read{}, dv_bitmap{}, dv_release{}, dv_end{};
 };
@@ -45,7 +45,6 @@ struct prepared_group final : group_owner, scan_info {
   group_size charge{};
   // The packed footer may narrow charge, but the original claim stays live.
   uint64_t granted_host{}, granted_device{};
-  uint64_t retained_device{};  // Sum of underlying grants, including unused workspaces.
   group_capacity available{};
   size_t requested_files{}, reserve_attempts{};
   int fd_errno{};

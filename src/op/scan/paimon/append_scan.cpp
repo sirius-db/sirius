@@ -113,8 +113,7 @@ void trace_decode(prepared_group const& g,
                             g.metrics.decode_begin.time_since_epoch())
                             .count();
       if (submit < t.ready) throw std::logic_error("Missing Paimon decode submission");
-      line << R"(,"prepare_task":)" << t.task << R"(,"prepare_begin_ns":)" << t.begin
-           << R"(,"prepare_active":)" << t.active << R"(,"ready_depth":)" << t.depth
+      line << R"(,"prepare_task":)" << g.unit << R"(,"prepare_begin_ns":)" << t.begin
            << R"(,"open_ns":)" << t.open << R"(,"trailer_ns":)" << t.trailer
            << R"(,"footer_loads":)" << t.loads << R"(,"footer_read_ns":)" << t.fetch
            << R"(,"footer_parse_ns":)" << t.parse << R"(,"schema_ns":)" << t.schema
@@ -132,7 +131,7 @@ void trace_decode(prepared_group const& g,
       if (!i && limits.handle_share) {
         line << R"(,"attempted_files":)" << g.attempted_files << R"(,"accepted_files":)"
              << g.charge.files << R"(,"granted_host":)" << g.granted_host << R"(,"granted_device":)"
-             << g.granted_device << R"(,"retained_device":)" << g.retained_device
+             << g.granted_device << R"(,"retained_device":)" << g.granted_device
              << R"(,"workspace_bytes":)" << g.charge.decode_bytes() - g.buffer_limit
              << R"(,"available_host":)" << g.available.host_bytes << R"(,"available_device":)"
              << g.available.device_bytes << R"(,"open_sources":)" << g.open_sources

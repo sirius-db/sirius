@@ -449,7 +449,6 @@ struct preparation_coordinator::state : std::enable_shared_from_this<state> {
         if (source.on_query_owner()) source.provider.settle_claim();
         s.input  = std::move(value);
         s.status = slot::phase::complete;
-        if (s.input) s.input->preparation_accounted();
         ++results;
         stats.results_peak = std::max(stats.results_peak, results);
       }

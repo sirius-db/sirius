@@ -65,54 +65,7 @@ TEST_CASE("Paimon binds DV scratch per original file before registration",
 }
 #endif
 
-TEST_CASE("Paimon ready work drains without waiting for a slow first file",
-          "[scan][paimon_append][paimon_append_host]")
-{
-  struct unit {
-    group_size charge{1};
-    std::shared_ptr<int> lease;
-  };
-  std::atomic_flag accounted{};
-  ready_window<unit> queue(2);
-  auto token   = std::make_shared<int>(0);
-  auto publish = [&](size_t i) {
-    auto v   = std::make_unique<unit>();
-    v->lease = token;
-    queue.publish(i, std::move(v), accounted, [&](unit&, size_t depth) { *token = int(depth); });
-  };
-  auto drain = [&](size_t i) { return queue.drain(i, [](auto&, auto&) { return true; }); };
-  REQUIRE(drain(0).empty());
-  // A worker can return the second file before its bytes have been
-  // settled. Consuming both now would underflow coordinator work_bytes.
-  publish(0);
-  publish(1);
-  REQUIRE(drain(0).size() == 1);
-  accounted.test_and_set();
-  REQUIRE(drain(1).size() == 1);
-  publish(2);
-  REQUIRE(*token == 1);
-  REQUIRE_THROWS_AS(publish(2), std::logic_error);
-  publish(3);
-  REQUIRE(*token == 2);
-  REQUIRE_THROWS_AS(publish(1), std::logic_error);
-  {
-    auto ready = drain(2);
-    REQUIRE(ready.size() == 2);
-    REQUIRE(drain(3).empty());
-    REQUIRE(token.use_count() == 3);
-  }
-  REQUIRE(token.use_count() == 1);
-  publish(0);
-  publish(4);
-  REQUIRE(drain(0).size() == 1);
-  queue.discard(4);
-  REQUIRE(token.use_count() == 1);
-  REQUIRE(drain(4).empty());
-  publish(1);
-  REQUIRE(drain(1).size() == 1);
-}
-
-TEST_CASE("Paimon ready DV batches cross only whole descriptors in one partition",
+TEST_CASE("Paimon DV batches cross only whole descriptors in one partition",
           "[scan][paimon_append][paimon_append_host]")
 {
   using route = append_split::eligibility;
@@ -153,39 +106,6 @@ TEST_CASE("Paimon DV protects a large singleton without inflating later small fi
   auto left = large.workspace_bytes;
   REQUIRE(admit_chunk(75000001ULL * 8, left, false));
   REQUIRE_THROWS_AS(admit_chunk(left + 1, left, false), std::length_error);
-}
-
-TEST_CASE("Paimon combined grants respect the single-execution ceiling",
-          "[scan][paimon_append][paimon_append_host]")
-{
-  constexpr uint64_t mib = 1 << 20;
-  group_limits limits{0, 32 * mib, 64 * mib, 1200 * mib, 2 * mib, 160 * mib};
-  std::vector<file> files{{"/a", 2 * mib, 1048576, 0}, {"/b", 2 * mib, 1048576, 0}};
-  auto single = next_group(std::span{files}.first(1), 2, limits, true);
-  auto both   = next_group(files, 2, limits, true);
-  REQUIRE(single.device_bytes < both.device_bytes);
-  REQUIRE(both.device_bytes < 2 * single.device_bytes);
-  batch_limit bound;
-  bound.include(
-    {limits.host_bytes, single.device_bytes, 1}, single.host_bytes, single.device_bytes);
-  bound.include(
-    {limits.host_bytes, single.device_bytes, 1}, single.host_bytes, single.device_bytes);
-  REQUIRE_FALSE(bound.fits(both));
-  bound.include({limits.host_bytes, both.device_bytes, 1}, single.host_bytes, single.device_bytes);
-  REQUIRE(bound.fits(both));
-}
-
-TEST_CASE("Paimon DV preparation units reflect remaining work and parallel capacity",
-          "[scan][paimon_append][paimon_append_host]")
-{
-  group_limits limits{};
-  limits.execution_slots   = 4;
-  limits.preparation_depth = 8;
-  REQUIRE(dv_preparation_width(320, limits, {0, 0, 8}) == 10);
-  REQUIRE(dv_preparation_width(320, limits, {0, 0, 2}) == 40);
-  limits.execution_slots = 8;
-  REQUIRE(dv_preparation_width(320, limits, {0, 0, 2}) == 20);
-  REQUIRE(dv_preparation_width(3, limits, {0, 0, 2}) == 1);
 }
 
 TEST_CASE("Paimon append validates independent reads and unambiguous mappings",
@@ -746,16 +666,20 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     free.positions = 0;
     REQUIRE(choose(42).files == 1);
   }
-  SECTION("raw preparation and execution share one work distribution")
+  SECTION("preparation lanes do not subdivide an execution share")
   {
     limits.preparation_depth = 4;
-    free.window              = 2;
-    REQUIRE(choose().files == 30);
-    REQUIRE(choose(45).files == 15);
-    free.window = 8;
-    REQUIRE(choose().files == 15);
-    limits.execution_slots = 6;
-    REQUIRE(choose().files == 10);
+    for (auto route :
+         {append_split::eligibility::independent_append, append_split::eligibility::raw_dv}) {
+      split.admission        = route;
+      limits.execution_slots = 2;
+      free.window            = 2;
+      REQUIRE(choose().files == 30);
+      free.window = 4;
+      REQUIRE(choose().files == 30);
+      limits.execution_slots = 6;
+      REQUIRE(choose().files == 10);
+    }
   }
   SECTION("the fixed workspace keeps the last wave from splitting into singletons")
   {
@@ -772,16 +696,6 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     REQUIRE(choose(48).files == 12);
     limits.workspace_bytes = 256;
     REQUIRE(choose(48).files == 6);
-  }
-  SECTION("concurrent raw claims use projected values until the first footer observation")
-  {
-    append_progress progress({60 * 1024, 6000, 0, 60});
-    auto one = next_group(std::span{split.files}.first(1), 2, limits);
-    progress.claimed({0, 0, 60}, workload::of(one));
-    limits.workspace_bytes = 4 * one.delivery_bytes;
-    REQUIRE(pick(progress, 1).files == 4);
-    progress.publish({0, 0, 1}, {}, 128, 1);
-    REQUIRE(pick(progress, 1).files == 29);
   }
   SECTION("completion changes only unclaimed widths")
   {

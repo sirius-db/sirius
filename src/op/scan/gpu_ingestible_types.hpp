@@ -169,10 +169,6 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
 
   virtual ~scan_info() = default;
 
-  // Under the preparation gate, after this result's bytes have been charged.
-  // Only signal eligibility for coalescing. Never block, allocate or call back.
-  virtual void preparation_accounted() noexcept {}
-
   [[nodiscard]] std::span<const fadvise_entry> fadvise_hints() const { return _hints; }
 
   [[nodiscard]] std::span<const std::shared_ptr<cucascade::io::datasource>> datasources() const

@@ -994,7 +994,7 @@ TEST_CASE("Paimon append resumes bounded groups without skipping files under pre
   REQUIRE(run.live.load() == 0);
 }
 
-TEST_CASE("Paimon cannot consume a ready neighbour before coordinator accounting",
+TEST_CASE("Paimon publishes only settled claims and releases held work on stop",
           "[scan][paimon_append][paimon_append_schedule]")
 {
   auto cancel = GENERATE(true, false);
@@ -1002,6 +1002,7 @@ TEST_CASE("Paimon cannot consume a ready neighbour before coordinator accounting
   f.write(50);
   f.write(60);
   f.limits.preparation_depth = 2;
+  f.limits.execution_slots   = 2;
   scheduled_scan run;
   run.capacity      = 2;
   auto held         = run.runner.make_hold();
@@ -1028,101 +1029,6 @@ TEST_CASE("Paimon cannot consume a ready neighbour before coordinator accounting
   REQUIRE(run.runner.completion.has_error() == cancel);
   REQUIRE(run.live.load() == 0);
   REQUIRE_FALSE(run.published.try_acquire());
-}
-
-TEST_CASE("Paimon drains ready neighbours exactly once and leaves late files independent",
-          "[scan][paimon_append][paimon_append_schedule]")
-{
-  fixture f;
-  for (int i = 0; i < 4; ++i)
-    f.write(100 + i);
-  f.limits.preparation_depth = 4;
-  f.limits.handle_share      = 8;
-  auto layout                = std::make_shared<read_layout>();
-  layout->ends               = {1, 2, 3, 4};
-  layout->partition_breaks   = {3};
-  std::vector<std::weak_ptr<int>> leases;
-  size_t started = 0, finished = 0;
-  group_hooks hooks{};
-  enum class drain_mode { abandon, tight, combine };
-  auto mode       = GENERATE(drain_mode::abandon, drain_mode::tight, drain_mode::combine);
-  auto together   = next_group(std::span{f.split->files}.subspan(1, 2), 2, f.limits);
-  hooks.available = [&] {
-    return group_capacity{
-      f.limits.host_bytes, together.device_bytes - (mode == drain_mode::tight), 4};
-  };
-  hooks.start_group  = [&](auto const&) { ++started; };
-  hooks.finish_group = [&](auto const&) { ++finished; };
-  auto source        = make_packed_append_source(
-    {f.split},
-    42,
-    17,
-    f.limits,
-    [&](group_size const& g) {
-      REQUIRE(g.files == 1);
-      auto lease = std::make_shared<int>(0);
-      leases.push_back(lease);
-      return lease;
-    },
-    [](auto) {},
-    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
-    hooks,
-    {},
-    layout);
-  auto claim  = [&] { return std::get<sm::preparation_job>(source.try_claim()); };
-  auto slow   = claim();
-  auto first  = claim().run({});
-  auto second = claim().run({});
-  auto last   = claim().run({});
-  REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
-  if (mode == drain_mode::abandon) {
-    first.reset();
-    second.reset();
-    last.reset();
-    slow = sm::preparation_job{};
-    for (auto const& lease : leases)
-      REQUIRE(lease.expired());
-    return;
-  }
-  size_t cursor = 0;
-  auto drain    = [&](auto& input) { return source.coalescer->advance(*input, cursor, 1).batch; };
-  second->preparation_accounted();
-  last->preparation_accounted();
-  auto batch = drain(first);
-  REQUIRE(batch);
-  REQUIRE(append_identity(*batch)->first_file == 1);
-  if (mode == drain_mode::tight) {
-    REQUIRE(append_identity(*batch)->files == 1);
-    auto next = drain(second);
-    REQUIRE(next);
-    REQUIRE(append_identity(*next)->first_file == 2);
-    REQUIRE(append_identity(*next)->files == 1);
-    return;
-  }
-  REQUIRE(append_identity(*batch)->files == 2);
-  REQUIRE(append_identity(*batch)->granted_device == together.device_bytes);
-  REQUIRE_FALSE(drain(second));
-  auto tail = drain(last);
-  REQUIRE(append_identity(*tail)->first_file == 3);
-  REQUIRE(append_identity(*tail)->files == 1);
-  auto late = slow.run({});
-  auto head = drain(late);
-  REQUIRE(append_identity(*head)->first_file == 0);
-  REQUIRE(append_identity(*head)->files == 1);
-  REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
-  rmm::cuda_stream stream;
-  auto result =
-    decode_scheduled(*batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {});
-  REQUIRE(started == 2);
-  REQUIRE(finished == 2);
-  check_output(*result, *f.split, 1);
-  REQUIRE_FALSE(leases[1].expired());
-  REQUIRE_FALSE(leases[2].expired());
-  result.reset();
-  head.reset();
-  tail.reset();
-  for (auto const& lease : leases)
-    REQUIRE(lease.expired());
 }
 
 TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or waiting",
@@ -2221,8 +2127,9 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     append_split::mapping::field_ids,
     2});
 
-  SECTION("ready raw DV tasks retain descriptor offsets, masks and grants in decode order")
+  SECTION("out-of-order raw DV tasks retain their own descriptor offsets, masks and grants")
   {
+    limits.execution_slots   = 2;
     limits.preparation_depth = 2;
     auto layout              = std::make_shared<read_layout>();
     layout->ends             = {1, 2};
@@ -2267,69 +2174,20 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     auto first = a.run({});
     REQUIRE(reserved == std::vector<uint64_t>{21, 21, 22});
     REQUIRE(returned == std::vector<uint64_t>{22, 21});
-    b->preparation_accounted();
-    size_t cursor = 0;
-    auto batch    = source.coalescer->advance(*first, cursor, 1).batch;
-    REQUIRE(batch);
-    REQUIRE(append_identity(*batch)->files == 2);
-    REQUIRE_FALSE(source.coalescer->advance(*b, cursor, 1).batch);
     rmm::cuda_stream stream;
-    auto result = decode_scheduled(
-      *batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {}, split.get());
-    auto const& data = result->source();
-    REQUIRE(data.positions.resolve(4) == std::pair<size_t, int64_t>{1, 0});
-    REQUIRE(data.retained_device > data.granted_device);
-    for (size_t i = 0; i < 2; ++i) {
-      REQUIRE(data.deletions.at(i).source.identity == split->files.at(i).path);
-      REQUIRE(std::get<std::vector<uint8_t>>(data.deletions.at(i).mask).at(0) == (1 << i));
-    }
-    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
-  }
-
-  SECTION("ready DV fragments cannot absorb the next descriptor")
-  {
-    fixture tmp;
-    for (size_t i = 0; i < 2; ++i) {
-      auto copy = split->files[i];
-      copy.path = (fs::path(tmp.dir) / std::to_string(i)).string();
-      fs::copy_file(split->files[i].path, copy.path);
-      split->files.push_back(copy);
-    }
-    auto layout              = std::make_shared<read_layout>();
-    layout->ends             = {2, 4};
-    limits.preparation_depth = 4;
-    auto source              = make_packed_append_source(
-      {split},
-      42,
-      17,
-      limits,
-      [](auto const&) { return std::make_shared<int>(1); },
-      [](auto) {},
-      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
-      {.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 4, 4}; }},
-      {.read =
-                      [](prepared_group const& g, sm::preparation_stop_token) {
-           REQUIRE(g.charge.files == 1);
-           return std::vector<file_deletions>{{g.positions.domain()->files.at(0), no_deletions{}}};
-         }},
-      layout);
-    auto slow = std::get<sm::preparation_job>(source.try_claim());
-    auto one  = std::get<sm::preparation_job>(source.try_claim()).run({});
-    auto two  = std::get<sm::preparation_job>(source.try_claim()).run({});
-    two->preparation_accounted();
-    auto take = [&](auto& ticket, size_t first, size_t count) {
+    for (size_t i : {1, 0}) {
       size_t cursor = 0;
-      auto batch    = source.coalescer->advance(*ticket, cursor, 1).batch;
+      auto batch    = source.coalescer->advance(i ? *b : *first, cursor, 1).batch;
       REQUIRE(batch);
-      REQUIRE(append_identity(*batch)->first_file == first);
-      REQUIRE(append_identity(*batch)->files == count);
-    };
-    take(one, 1, 1);  // [1,3) is forbidden. File 2 must remain ready.
-    auto three = std::get<sm::preparation_job>(source.try_claim()).run({});
-    three->preparation_accounted();
-    take(two, 2, 2);
-    auto zero = slow.run({});
-    take(zero, 0, 1);
+      REQUIRE(append_identity(*batch)->files == 1);
+      auto result = decode_scheduled(
+        *batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {}, split.get());
+      auto const& data = result->source();
+      REQUIRE(data.first_file == i);
+      REQUIRE(data.positions.resolve(0) == std::pair<size_t, int64_t>{0, 0});
+      REQUIRE(data.deletions.at(0).source.identity == split->files.at(i).path);
+      REQUIRE(std::get<std::vector<uint8_t>>(data.deletions.at(0).mask).at(0) == (1 << i));
+    }
     REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
   }
 
