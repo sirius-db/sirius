@@ -20,11 +20,11 @@ They cover SF10000, SF30000 and SF100000 with io_uring scans. They are meant for
 (`lineitem/`, `orders/`, ...), on a file system the compute nodes mount. `preflight` stops if a table has
 no Parquet files. Our runs used tpchgen-rs data with the money columns as DOUBLE.
 
-The query texts come from DuckDB's `tpch` extension (`tpch_queries()`,
-the standard TPC-H parameters): `bench.py preflight` writes them to `<run folder>/queries/` on the
-node, with the checkout's Python, and installs the extension there if it is missing. Expected answers made with
-standard parameters match these texts, not those in `../tpch_queries/orig/` and `../queries.py`, whose parameters
-differ.
+The query texts are those of `../queries.py`, the ones the other TPC-H runners send: DuckDB's
+`tpch_queries()`, with the standard TPC-H parameters, and Q11's fraction set to `0.0001 / SF`.
+`bench.py preflight` writes them to `<run folder>/queries/`, from the copy of `test/performance`
+it runs from, so keep that copy at the checkout's commit. Expected answers made with the standard
+parameters match them.
 
 ## Answer check
 
@@ -38,8 +38,8 @@ other rows in full: among rows tied at the `LIMIT` boundary, correct runs return
 `preflight` stops before any query if `REF` lacks the file of a query of the run, if `REF`'s
 `manifest.json` names another scale factor or other query texts, or if `DATA`'s `supplier` table
 does not have 10,000 rows per unit of the scale factor. A wrong answer fails the run, and
-`summary.md` names the query and what differs. Write the manifest once per `REF` folder, where
-`duckdb` is installed:
+`summary.md` names the query and what differs. Write the manifest once per `REF` folder, on a
+machine that mounts it:
 
 ```bash
 pixi run python test/performance/distributed/bench.py reference --expected <REF> --sf <SF>

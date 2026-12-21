@@ -59,15 +59,15 @@ class InputTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.tpch_ids("0-2")
 
-    def test_q11_fraction_keeps_four_significant_digits(self):
-        # The expected answers were made with these texts; queries.q11_fraction() gives
-        # 0.0000000033 at SF30000.
-        self.assertEqual(bench.q11_fraction(10000), "0.00000001")
-        self.assertEqual(bench.q11_fraction(30000), "0.000000003333")
-        self.assertEqual(bench.q11_fraction(100000), "0.000000001")
+    def test_the_query_texts_end_as_duckdb_writes_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bench.write_queries(Path(tmp) / "queries")
+            q1 = (Path(tmp) / "queries" / "q1.sql").read_text()
+            self.assertTrue(q1.endswith("l_linestatus;\n"), q1[-40:])
+            self.assertEqual(len(list((Path(tmp) / "queries").iterdir())), 22)
 
 
-# The texts as DuckDB's tpch_queries() gives them, which preflight writes to <out>/queries.
+# Short stand-ins for the texts that preflight writes to <out>/queries.
 DUCKDB_Q1 = "SELECT l_returnflag, count(*) AS count_order\nFROM lineitem\nWHERE l_shipdate <= CAST('1998-09-02' AS date)\nGROUP BY l_returnflag;\n"
 DUCKDB_Q11 = (
     "SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value FROM partsupp\n"
@@ -476,12 +476,7 @@ class ReferenceTest(unittest.TestCase):
         con = duckdb.connect()
         for n in range(1, 23):
             con.execute(f"COPY (SELECT {n} AS x) TO '{ref}/q{n:02d}.parquet'")
-        con.execute("INSTALL tpch")
-        con.execute("LOAD tpch")
-        for n, text in con.execute(
-            "SELECT query_nr, query FROM tpch_queries()"
-        ).fetchall():
-            (self.out / "queries" / f"q{n}.sql").write_text(text)
+        bench.write_queries(self.out / "queries")
         with contextlib.redirect_stdout(io.StringIO()):
             bench.cmd_reference(argparse.Namespace(expected=str(ref), sf=30000))
         manifest = (ref / "manifest.json").read_text()

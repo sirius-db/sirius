@@ -25,11 +25,11 @@ import subprocess
 import sys
 from collections import Counter
 from datetime import datetime
-from decimal import Context, Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import expected_answers  # noqa: E402
+import queries  # noqa: E402
 
 TPCH_TABLES = "customer lineitem nation orders part partsupp region supplier".split()
 PIXI_PATH = 'export PATH="${PIXI_HOME:-$HOME/.pixi}/bin:$PATH"'
@@ -38,13 +38,6 @@ HEARTBEAT_STALE = 600
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 ENGINE = "d-sirius"
 q = shlex.quote
-
-
-def q11_fraction(sf):
-    """0.0001 / SF to 4 significant digits. Not queries.q11_fraction(), which rounds to 10
-    decimals (0.0000000033 at SF30000): the expected answers were made with this text.
-    """
-    return format(Context(prec=4).divide(Decimal("0.0001"), Decimal(sf)), "f")
 
 
 def say(*parts):
@@ -192,26 +185,25 @@ def node_facts(plan):
 
 
 # Run on the node with the checkout's Python: the head node has no duckdb module.
-DUMP_QUERIES = """
+COUNT_SUPPLIERS = """
 import sys
-from pathlib import Path
 import duckdb
-con = duckdb.connect()
-con.execute("INSTALL tpch")
-con.execute("LOAD tpch")
-for n, text in con.execute("SELECT query_nr, query FROM tpch_queries()").fetchall():
-    (Path(sys.argv[1]) / f"q{n}.sql").write_text(text)
-data = sys.argv[2].replace("'", "''")
-print("SUPPLIERS=%d" % con.execute(f"SELECT count(*) FROM read_parquet('{data}/supplier/*.parquet')").fetchone()[0])
+data = sys.argv[1].replace("'", "''")
+print("SUPPLIERS=%d" % duckdb.sql(f"SELECT count(*) FROM read_parquet('{data}/supplier/*.parquet')").fetchone()[0])
 """
 
 
-def fetch_queries(plan):
-    """Writes DuckDB's 22 TPC-H query texts (the standard parameters) to <out>/queries, and
-    returns the row count of the dataset's supplier table (10,000 per unit of scale factor).
-    """
-    folder = Path(plan["out"]) / "queries"
+def write_queries(folder):
+    """Writes the 22 TPC-H query texts of ../queries.py, DuckDB's tpch_queries() (the
+    validation parameters, Q11 for SF1), to folder as q1.sql to q22.sql."""
+    folder = Path(folder)
     folder.mkdir(exist_ok=True)
+    for n in range(1, 23):
+        (folder / f"q{n}.sql").write_text(queries.QUERIES[f"q{n}"] + ";\n")
+
+
+def count_suppliers(plan):
+    """The row count of the dataset's supplier table (10,000 per unit of scale factor)."""
     env = [
         f"export {key}={q(value)}"
         for key, value in sorted(plan["env"].items())
@@ -221,16 +213,15 @@ def fetch_queries(plan):
         [
             *env,
             PIXI_PATH,
-            f"cd {q(plan['checkout'])} && pixi run python -I - {q(str(folder))} {q(plan['data'])} << 'PY'",
-            DUMP_QUERIES.strip(),
+            f"cd {q(plan['checkout'])} && pixi run python -I - {q(plan['data'])} << 'PY'",
+            COUNT_SUPPLIERS.strip(),
             "PY",
         ]
     )
     result = node_sh(plan, script)
-    missing = [n for n in range(1, 23) if not (folder / f"q{n}.sql").is_file()]
-    if result.returncode != 0 or missing:
+    if result.returncode != 0:
         die(
-            f"could not get the TPC-H queries from DuckDB's tpch extension on {plan['node']}: "
+            f"could not count the suppliers of {plan['data']} on {plan['node']}: "
             f"{result.stderr.strip()[-400:]}"
         )
     found = re.search(r"^SUPPLIERS=(\d+)$", result.stdout, re.M)
@@ -273,10 +264,8 @@ def reference_problems(plan, manifest_text):
 
 
 def cmd_reference(args):
-    """Writes REF's manifest.json. Needs duckdb, for DuckDB's query texts."""
+    """Writes REF's manifest.json: its scale factor and the query texts of ../queries.py."""
     import tempfile
-
-    import duckdb
 
     missing = [
         n
@@ -285,14 +274,8 @@ def cmd_reference(args):
     ]
     if missing:
         die(f"{args.expected} lacks the expected answers of queries {missing}")
-    con = duckdb.connect()
-    con.execute("INSTALL tpch")
-    con.execute("LOAD tpch")
     with tempfile.TemporaryDirectory() as folder:
-        for n, text in con.execute(
-            "SELECT query_nr, query FROM tpch_queries()"
-        ).fetchall():
-            (Path(folder) / f"q{n}.sql").write_text(text)
+        write_queries(folder)
         fingerprint = reference_fingerprint(args.sf, folder)
     expected_answers.write_manifest(
         args.expected, fingerprint, [f"q{n:02d}" for n in range(1, 23)]
@@ -347,7 +330,8 @@ def cmd_preflight(args):
         f"{host}: dataset {'incomplete' if empty else 'ok'}, {gpus or '?'} GPU(s), "
         f"build {facts.get('COMMIT', 'absent')}"
     )
-    suppliers = fetch_queries(plan)
+    write_queries(Path(plan["out"]) / "queries")
+    suppliers = count_suppliers(plan)
     if suppliers != 10000 * int(plan["sf"]):
         problems.append(
             f"{plan['data']}: supplier has {suppliers} rows, SF {plan['sf']} has "
@@ -389,7 +373,7 @@ def query_text(plan, qid):
         literals = set(re.findall(r"\*\s*(0\.0+[1-9]\d*)\b", text))
         if len(literals) != 1:
             die("Q11: the fraction is not in the query text once")
-        text = text.replace(literals.pop(), q11_fraction(plan["sf"]))
+        text = text.replace(literals.pop(), queries.q11_fraction(plan["sf"]))
     if "$q$" in text:
         die(f"{qid}: a query cannot contain $q$")
     return text
@@ -766,7 +750,7 @@ def report(plan):
         f"- {plan['ranks']} ranks on node {plan['node']}",
         f"- Dataset `{plan['data']}`, scale factor {plan['sf']}",
         f"- Sirius config: {plan['config_label']} (`{plan['config_file']}`)",
-        f"- Q11 fraction {q11_fraction(plan['sf'])} (0.0001 / SF)",
+        f"- Q11 fraction {queries.q11_fraction(plan['sf'])} (0.0001 / SF)",
         "",
         "| Query | " + " | ".join(f"run {r} (s)" for r in runs) + " | best (s) |",
         "|---|" + "---|" * (plan["runs"] + 1),
