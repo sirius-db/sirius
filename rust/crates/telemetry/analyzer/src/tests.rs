@@ -458,12 +458,15 @@ fn empty_query_has_supported_empty_data_flow() {
     );
 }
 
-fn memory_timeline(entity_type: &str, config: TimelineConfig) -> TimelineRequest<OperatorFilter> {
+fn memory_timeline(
+    entity_type: Option<&str>,
+    config: TimelineConfig,
+) -> TimelineRequest<OperatorFilter> {
     TimelineRequest::Resource(ResourceTimelineRequest {
         resource_id: id(8),
         long_entities_threshold_s: None,
         entity_filter: EntityFilter {
-            entity_type_name: Some(entity_type.into()),
+            entity_type_name: entity_type.map(str::to_owned),
         },
         application: OperatorFilter {
             operator_ids: vec![id(6)],
@@ -488,7 +491,7 @@ fn resource_timelines_and_entity_listing_use_generated_fsms() {
     for (entity_type, state) in [("Task", "computing"), ("DataBatch", "stationary")] {
         let response = analyzer
             .single_resource_timeline(SingleTimelineRequest {
-                entry: memory_timeline(entity_type, config),
+                entry: memory_timeline(Some(entity_type), config),
                 app_params: QueryFilter { query_id: id(4) },
             })
             .unwrap();
@@ -1023,7 +1026,7 @@ fn unknown_entity_type_only_fails_the_requested_timeline() {
     };
     let single = analyzer.single_resource_timeline(SingleTimelineRequest {
         app_params: QueryFilter { query_id: id(4) },
-        entry: memory_timeline("Taks", config),
+        entry: memory_timeline(Some("Taks"), config),
     });
     assert!(matches!(single, Err(AnalyzerError::UnknownEntityType(name)) if name == "Taks"));
 
@@ -1031,8 +1034,8 @@ fn unknown_entity_type_only_fails_the_requested_timeline() {
         .bulk_resource_timeline(BulkTimelineRequest {
             app_params: QueryFilter { query_id: id(4) },
             entries: [
-                ("bad".into(), memory_timeline("Taks", config)),
-                ("batch".into(), memory_timeline("DataBatch", config)),
+                ("bad".into(), memory_timeline(Some("Taks"), config)),
+                ("batch".into(), memory_timeline(Some("DataBatch"), config)),
             ]
             .into(),
         })
@@ -1052,6 +1055,55 @@ fn unknown_entity_type_only_fails_the_requested_timeline() {
         timeline.capacities_states_values["bytes"]["stationary"],
         [400.0; 2]
     );
+}
+
+#[test]
+fn memory_timelines_only_include_claims_overlapping_each_window() {
+    use quent_ui::timeline::{request::BulkTimelineRequest, response::BulkTimelinesResponseEntry};
+
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), fixture().into_iter()).unwrap();
+    let window = |start, end| TimelineConfig {
+        start,
+        end,
+        num_bins: 1,
+    };
+    // Both entities exist at 2 s. Batch residency starts at 3 s and task reservations at 5 s.
+    let single = analyzer
+        .single_resource_timeline(SingleTimelineRequest {
+            app_params: QueryFilter { query_id: id(4) },
+            entry: memory_timeline(None, window(2.0, 3.0)),
+        })
+        .unwrap();
+    assert!(
+        matches!(single.data, ResourceTimeline::Binned(data) if data.capacities_values.is_empty())
+    );
+
+    let task = |start, end| memory_timeline(Some("Task"), window(start, end));
+    let bulk = analyzer
+        .bulk_resource_timeline(BulkTimelineRequest {
+            app_params: QueryFilter { query_id: id(4) },
+            entries: [
+                ("idle".into(), task(3.0, 5.0)),
+                ("active".into(), task(6.0, 7.0)),
+            ]
+            .into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        &bulk.entries["idle"],
+        BulkTimelinesResponseEntry::Ok { data: ResourceTimeline::BinnedByState(data), .. }
+            if data.capacities_states_values.is_empty()
+    ));
+    let BulkTimelinesResponseEntry::Ok {
+        data: ResourceTimeline::BinnedByState(data),
+        ..
+    } = &bulk.entries["active"]
+    else {
+        panic!("expected state timeline")
+    };
+    let states = &data.capacities_states_values["bytes"];
+    assert_eq!(states.len(), 1);
+    assert_eq!(states["computing"], [100.0]);
 }
 
 #[test]
@@ -1091,12 +1143,23 @@ fn chunked_gpu_memory_includes_residency_and_reservations() {
             entries: [
                 ("total".into(), entry(None)),
                 ("batch".into(), entry(Some("DataBatch"))),
+                ("task".into(), entry(Some("Task"))),
                 ("bad".into(), entry(Some("Taks"))),
             ]
             .into(),
             configs: vec![first, second],
         })
         .unwrap();
+    assert!(matches!(
+        &response.entries["task"][0],
+        BulkTimelinesResponseEntry::Ok { data: ResourceTimeline::BinnedByState(data), .. }
+            if data.capacities_states_values.is_empty()
+    ));
+    assert!(matches!(
+        &response.entries["task"][1],
+        BulkTimelinesResponseEntry::Ok { data: ResourceTimeline::BinnedByState(data), .. }
+            if data.capacities_states_values["bytes"]["computing"] == [0.0, 100.0, 100.0]
+    ));
     assert_eq!(response.entries["bad"].len(), 2);
     for slot in &response.entries["bad"] {
         assert!(matches!(

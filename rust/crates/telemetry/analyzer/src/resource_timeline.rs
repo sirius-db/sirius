@@ -318,7 +318,7 @@ where
     let plain_index = index_entries_by_resource(plain_entries);
     let per_state_index = index_entries_by_resource(per_state_entries);
 
-    let mut chunks = SmallVec::<[usize; 1]>::new();
+    let mut chunks = SmallVec::<[_; 1]>::new();
     let mut populate =
         |id: Uuid,
          entity_span: SpanNanoSec,
@@ -329,11 +329,10 @@ where
                 return Ok(());
             }
 
-            // Sending an entity to an unrelated chunk would create an all-zero series there.
             chunks.clear();
             for (i, chunk) in windows.iter().enumerate() {
                 if entity_span.intersects(chunk) {
-                    chunks.push(i);
+                    chunks.push((i, chunk));
                 }
             }
             if chunks.is_empty() {
@@ -347,7 +346,7 @@ where
                     &plain_index,
                     claim.resource.uuid(),
                     matches,
-                    entity_span,
+                    span,
                     &chunks,
                     |builder| builder.try_push(id, span, capacities()),
                 )?;
@@ -356,7 +355,7 @@ where
                     &per_state_index,
                     claim.resource.uuid(),
                     matches,
-                    entity_span,
+                    span,
                     &chunks,
                     |builder| builder.try_push(state_name, id, span, capacities()),
                 )?;
@@ -474,22 +473,22 @@ fn try_for_each_matching_builder<B>(
     index: &HashMap<Uuid, Vec<usize>>,
     resource_id: Uuid,
     matches: &MatchesEntry<'_>,
-    entity_span: SpanNanoSec,
-    chunks: &[usize],
+    claim_span: SpanNanoSec,
+    chunks: &[(usize, &SpanNanoSec)],
     mut push: impl FnMut(&mut B) -> Result<(), UnknownCapacity>,
 ) -> QueryEngineResult<()> {
     for &idx in index.get(&resource_id).into_iter().flatten() {
         let entry = &mut entries[idx];
-        if entry
-            .window
-            .is_some_and(|window| !entity_span.intersects(&window))
-            || !matches(entry.entity_type.as_deref(), &entry.operator_ids)
-        {
+        if !matches(entry.entity_type.as_deref(), &entry.operator_ids) {
             continue;
         }
         let builders = entry.builders.as_mut();
-        for &chunk in chunks {
-            push(&mut builders[chunk]).map_err(AnalyzerError::from_source)?;
+        for &(chunk, chunk_window) in chunks {
+            // A claim outside the window would allocate an all-zero series.
+            let window = entry.window.as_ref().unwrap_or(chunk_window);
+            if claim_span.intersection(window).is_some() {
+                push(&mut builders[chunk]).map_err(AnalyzerError::from_source)?;
+            }
         }
     }
     Ok(())
