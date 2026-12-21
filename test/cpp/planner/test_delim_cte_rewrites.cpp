@@ -443,6 +443,8 @@ TEST_CASE_METHOD(
 
     auto result = con->Query(sql);
     REQUIRE(result->HasError());
+    INFO(result->GetError());
+    REQUIRE(result->GetErrorType() == ExceptionType::CONVERSION);
   }
 
   SECTION("reordered throwing OR terms guarded by a nested floating-point NULL")
@@ -459,6 +461,8 @@ TEST_CASE_METHOD(
 
     auto result = con->Query(sql);
     REQUIRE(result->HasError());
+    INFO(result->GetError());
+    REQUIRE(result->GetErrorType() == ExceptionType::CONVERSION);
   }
 }
 

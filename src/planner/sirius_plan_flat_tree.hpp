@@ -123,8 +123,8 @@ std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expres
 ///   - a NULL nested constant whose type holds floats, other than as a direct operand of a
 ///     comparison,
 ///   - an interval inside a nested constant,
-///   - (conservatively) any non-NULL VARIANT constant or nested constant whose type holds floats
-///     or intervals.
+///   - (conservatively) any non-NULL VARIANT constant or non-NULL nested constant whose type
+///     contains FLOAT, DOUBLE, INTERVAL or VARIANT.
 ///
 /// DuckDB's expression equality treats `0.0` and `-0.0` as equal, and any two NaNs, though dividing
 /// by `0.0` and by `-0.0` gives infinities of opposite sign, so the two expressions differ. Inside
