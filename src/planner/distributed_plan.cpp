@@ -843,6 +843,7 @@ namespace {
 struct complete_group_pass {
   parquet_footer_reader footers;
   transparent::footer_read_limits limits;
+  complete_group_guards guards;
   exchange::exchange_service* service  = nullptr;
   cucascade::memory::memory_space* gpu = nullptr;
   std::uint64_t query                  = 0;
@@ -996,7 +997,9 @@ struct complete_group_pass {
   std::optional<std::vector<std::vector<key_range>>> read_local_ranges(candidate const& local)
   {
     auto const& files = local.scan->resolved_file_paths;
-    if (!within_footer_budget(files)) { return std::nullopt; }
+    if (!within_footer_budget(files) || (guards.pinned && guards.pinned(files))) {
+      return std::nullopt;
+    }
     auto const type =
       local.type == sirius::type_id::BIGINT ? cudf::type_id::INT64 : cudf::type_id::INT32;
     std::vector<std::vector<key_range>> ranges(files.size());
@@ -1515,7 +1518,8 @@ void start(plan_description const& built,
            cucascade::memory::memory_space& gpu,
            std::uint64_t query,
            parquet_footer_reader footers,
-           transparent::footer_read_limits limits)
+           transparent::footer_read_limits limits,
+           complete_group_guards guards)
 {
   auto const started = std::chrono::steady_clock::now();
   bool const complete_groups =
@@ -1527,7 +1531,8 @@ void start(plan_description const& built,
                     std::chrono::steady_clock::now() - started)
                     .count());
   if (complete_groups) {
-    complete_group_pass{std::move(footers), limits, &service, &gpu, query}.visit(plan);
+    complete_group_pass{std::move(footers), limits, std::move(guards), &service, &gpu, query}.visit(
+      plan);
   }
 }
 
@@ -1544,7 +1549,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      parquet_footer_reader footers,
                      parquet_footer_reader prefetch,
                      std::span<std::uint64_t const> swapped_joins,
-                     transparent::footer_read_limits limits)
+                     transparent::footer_read_limits limits,
+                     complete_group_guards guards)
 {
   try {
     auto const own = prepare(plan,
@@ -1557,7 +1563,14 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                              given,
                              std::move(prefetch),
                              swapped_joins);
-    start(own ? *own : *given, *plan, *service, gpu, query, std::move(footers), limits);
+    start(own ? *own : *given,
+          *plan,
+          *service,
+          gpu,
+          query,
+          std::move(footers),
+          limits,
+          std::move(guards));
   } catch (...) {
     // The query is numbered, so a peer that planned it may already wait for this worker in the
     // all-gather of descriptions, and nothing else tells it: no window runs a plan that failed

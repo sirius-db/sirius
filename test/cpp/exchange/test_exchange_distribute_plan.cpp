@@ -331,7 +331,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                     sirius::planner::plan_description const* given        = nullptr,
                                     sirius::planner::parquet_footer_reader const& footers = {},
                                     sirius::planner::parquet_footer_reader const& prefetch = {},
-                                    sirius::transparent::footer_read_limits limits         = {})
+                                    sirius::transparent::footer_read_limits limits         = {},
+                                    sirius::planner::complete_group_guards const& guards   = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -350,7 +351,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          footers,
                                          prefetch,
                                          {},
-                                         limits);
+                                         limits,
+                                         guards);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -1591,6 +1593,41 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     CHECK(opened.load() == (limit == 0 ? 0 : 2));
     for (auto& p : plans) {
       CHECK(static_cast<bool>(partial(*p).complete_groups) == (limit != 0));
+    }
+  }
+
+  SECTION("a worker whose shard a pin could serve proves nothing, so no worker does")
+  {
+    // A pin is a snapshot: the rows it serves can predate the footer. Here the first worker to
+    // ask is told it has one, so it opens no footer and the other worker's proof fails too.
+    bool const both = GENERATE(true, false);
+    CAPTURE(both);
+    std::atomic<int> asked{0};
+    sirius::planner::complete_group_guards const guards{
+      .pinned = [&](std::span<std::string const>) { return asked++ == 0 || both; }};
+    auto const real = f.footers();
+    std::atomic<int> opened{0};
+    auto const read = [&](auto const& file, auto const* planned) {
+      ++opened;
+      return real(file, planned);
+    };
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans,
+                       c,
+                       f,
+                       7,
+                       0,
+                       nullptr,
+                       nullptr,
+                       read,
+                       {},
+                       sirius::planner::complete_group_footer_limits,
+                       guards) == std::vector<std::string>(2));
+    CHECK(asked.load() == 2);
+    CHECK(opened.load() == (both ? 0 : 1));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
     }
   }
 

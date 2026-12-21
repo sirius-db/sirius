@@ -226,6 +226,14 @@ bool require_same_description(plan_description const& description,
 inline constexpr transparent::footer_read_limits complete_group_footer_limits{.remote = 1024,
                                                                               .local  = 16384};
 
+/// What the complete-group HAVING proof asks the engine on each worker; an empty one answers no.
+struct complete_group_guards {
+  /// Whether a GPU pin could serve this worker's scan of @p files. A pin is a snapshot, so the
+  /// rows it serves can differ from what the current footers describe; such a worker proves
+  /// nothing, and so no worker does.
+  std::function<bool(std::span<std::string const> files)> pinned;
+};
+
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
  * @p service, each over its own shard of the scanned files. It prepares the plan, which talks to
@@ -267,6 +275,7 @@ inline constexpr transparent::footer_read_limits complete_group_footer_limits{.r
  * @param swapped_joins As plan_fingerprint's, from this worker's own plan.
  * @param limits Caps attempted remote and local footer opens separately for each worker's scan;
  *        tests lower it.
+ * @param guards When the complete-group HAVING proof must give up on this worker.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs or its
@@ -283,7 +292,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      parquet_footer_reader footers                = {},
                      parquet_footer_reader prefetch               = {},
                      std::span<std::uint64_t const> swapped_joins = {},
-                     transparent::footer_read_limits limits       = complete_group_footer_limits);
+                     transparent::footer_read_limits limits       = complete_group_footer_limits,
+                     complete_group_guards guards                 = {});
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before
