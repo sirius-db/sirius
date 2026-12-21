@@ -60,10 +60,13 @@ fn is_resource_group(entity: SiriusEntityId) -> bool {
 fn derive_resource_scope_types(model: &SiriusModel) -> HashMap<String, ResourceGroupTypeDecl> {
     let mut declarations = HashMap::<_, HashSet<&str>>::default();
     for resource in model.resources() {
-        for entity in model.resource_path(resource.uuid()).skip(1) {
-            if !model.resource_types.contains_key(entity.type_name()) {
+        let mut parent = model.parent_id(resource);
+        while let Some(id) = parent {
+            let node = &model.resource_tree_entities[&id];
+            parent = node.parent;
+            if !model.resource_types.contains_key(node.entity.type_name()) {
                 declarations
-                    .entry(entity.type_name())
+                    .entry(node.entity.type_name())
                     .or_default()
                     .insert(resource.type_name());
             }
@@ -101,12 +104,18 @@ fn ui_entity_ref(entity: SiriusEntityId) -> EntityRef {
 
 type BatchKey = (Id<schema::Worker>, u64);
 
+struct ResourceNode {
+    entity: SiriusEntityId,
+    parent: Option<Uuid>,
+    worker: Option<Id<schema::Worker>>,
+}
+
 /// Recorded Sirius events and derived indices for a single engine.
 pub struct SiriusModel {
     engine_id: Id<schema::Engine>,
     pub(crate) store: SiriusStore,
     pub(crate) ref_tree: RefTreeIndex,
-    resource_tree_entities: IndexMap<Uuid, (SiriusEntityId, Option<Uuid>)>,
+    resource_tree_entities: IndexMap<Uuid, ResourceNode>,
     operator_spans: HashMap<Id<schema::Operator>, SpanUnixNanoSec>,
     pub(crate) resource_types: IndexMap<&'static str, &'static [CapacityDecl]>,
     children: HashMap<Uuid, Vec<Uuid>>,
@@ -280,7 +289,7 @@ impl SiriusModel {
     pub(crate) fn resource_capacities_of(&self, id: Uuid) -> Result<&'static [CapacityDecl]> {
         self.resource_tree_entities
             .get(&id)
-            .and_then(|(entity, _)| self.resource_types.get(entity.type_name()))
+            .and_then(|node| self.resource_types.get(node.entity.type_name()))
             .copied()
             .ok_or(AnalyzerError::InvalidId(id))
     }
@@ -295,30 +304,20 @@ impl SiriusModel {
     pub(crate) fn parent_id(&self, entity: SiriusEntityId) -> Option<Uuid> {
         self.resource_tree_entities
             .get(&entity.uuid())
-            .and_then(|(_, parent)| *parent)
-    }
-
-    /// Returns the resource followed by its ancestors up to the engine.
-    fn resource_path(&self, id: Uuid) -> impl Iterator<Item = SiriusEntityId> {
-        let mut next = Some(id);
-        std::iter::from_fn(move || {
-            let &(entity, parent) = self.resource_tree_entities.get(&next?)?;
-            next = parent;
-            Some(entity)
-        })
+            .and_then(|node| node.parent)
     }
 
     pub(crate) fn resources(&self) -> impl Iterator<Item = SiriusEntityId> + '_ {
         self.resource_tree_entities
             .values()
-            .map(|&(entity, _)| entity)
+            .map(|node| node.entity)
             .filter(|entity| self.resource_types.contains_key(entity.type_name()))
     }
 
     pub(crate) fn resource_groups(&self) -> impl Iterator<Item = SiriusEntityId> + '_ {
         self.resource_tree_entities
             .values()
-            .map(|&(entity, _)| entity)
+            .map(|node| node.entity)
             .filter(|&entity| is_resource_group(entity))
     }
 
@@ -332,24 +331,24 @@ impl SiriusModel {
             return Err(AnalyzerError::InvalidId(root));
         }
         let mut resources = HashSet::default();
-        let Some(&(root, _)) = self.resource_tree_entities.get(&root) else {
+        if !self.resource_tree_entities.contains_key(&root) {
             // A valid entity outside the resource tree has no resources below it.
             return self
                 .ref_tree
                 .children(root)
                 .map(|_| resources)
                 .map_err(|_| AnalyzerError::InvalidId(root));
-        };
+        }
         if !self.resource_types.contains_key(name) {
             return Ok(resources);
         }
 
-        let mut pending = vec![root.uuid()];
+        let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if visible.is_some_and(|ids| !ids.contains(&id)) {
                 continue;
             }
-            if self.resource_tree_entities[&id].0.type_name() == name {
+            if self.resource_tree_entities[&id].entity.type_name() == name {
                 resources.insert(id);
             }
             pending.extend(self.children.get(&id).into_iter().flatten().copied());
@@ -359,8 +358,8 @@ impl SiriusModel {
 
     pub(crate) fn extend_visible(&self, visible: &mut HashSet<Uuid>) {
         // Groups and resources are indexed in parent-before-child order.
-        for (&id, (_, parent)) in &self.resource_tree_entities {
-            if parent.is_some_and(|id| visible.contains(&id)) {
+        for (&id, node) in &self.resource_tree_entities {
+            if node.parent.is_some_and(|id| visible.contains(&id)) {
                 visible.insert(id);
             }
         }
@@ -403,9 +402,10 @@ impl SiriusModel {
         id: Uuid,
         visible: &HashSet<Uuid>,
     ) -> Result<Option<ResourceTree<EntityRef>>> {
-        let Some(&(entity, _)) = self.resource_tree_entities.get(&id) else {
+        let Some(node) = self.resource_tree_entities.get(&id) else {
             return Ok(None);
         };
+        let entity = node.entity;
 
         let mut children = self
             .children
@@ -481,9 +481,28 @@ impl SiriusModel {
         ]);
         let mut resource_tree_entities = IndexMap::new();
         let mut children = HashMap::<Uuid, Vec<Uuid>>::default();
-        resource_tree_entities.insert(engine_id.uuid(), (SiriusEntityId::Engine(engine_id), None));
+        resource_tree_entities.insert(
+            engine_id.uuid(),
+            ResourceNode {
+                entity: SiriusEntityId::Engine(engine_id),
+                parent: None,
+                worker: None,
+            },
+        );
         let mut add = |entity: SiriusEntityId, parent: Uuid| {
-            resource_tree_entities.insert(entity.uuid(), (entity, Some(parent)));
+            // Inherit ownership once per node so each claim needs only one lookup.
+            let worker = match entity {
+                SiriusEntityId::Worker(worker) => Some(worker),
+                _ => resource_tree_entities[&parent].worker,
+            };
+            resource_tree_entities.insert(
+                entity.uuid(),
+                ResourceNode {
+                    entity,
+                    parent: Some(parent),
+                    worker,
+                },
+            );
             children.entry(parent).or_default().push(entity.uuid());
         };
         for worker in store.entity_ids::<schema::Worker>()? {
@@ -667,19 +686,17 @@ impl SiriusModel {
         claimant: SiriusEntityId,
     ) -> Result<()> {
         let id = resource.uuid();
-        let mut path = self.resource_path(id);
-        if path.next() != Some(resource) {
+        let Some(owner) = self
+            .resource_tree_entities
+            .get(&id)
+            .filter(|node| node.entity == resource)
+            .and_then(|node| node.worker)
+        else {
             return Err(AnalyzerError::Validation(format!(
                 "resource {id} does not identify a {}",
                 resource.type_name()
             )));
-        }
-        let owner = path
-            .find_map(|entity| match entity {
-                SiriusEntityId::Worker(id) => Some(id),
-                _ => None,
-            })
-            .ok_or_else(|| AnalyzerError::Validation(format!("resource {id} has no worker")))?;
+        };
         if owner != worker {
             return Err(AnalyzerError::Validation(format!(
                 "{} {} on worker {} references {} {id} on worker {}",
