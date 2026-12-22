@@ -1,6 +1,8 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "op/scan/paimon/paimon_split.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -12,58 +14,6 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
-
-#if __has_include("op/scan/paimon/paimon_split.hpp")
-#include "op/scan/paimon/paimon_split.hpp"
-#else
-namespace sirius::op::scan::paimon_parquet {
-
-// The physical projection and the admission route belong to the same split.
-// Put the requested fields (including filters) in output order first. For
-// name binding, append every remaining field so even a narrow read checks
-// the entire unchanged schema. Only the requested prefix is decoded.
-struct field {
-  int32_t id;
-  std::string name;
-  // Zero precision denotes BIGINT. Decimals have precision 10 to 18.
-  int32_t precision;
-  int32_t scale;
-  bool nullable;
-  bool signed_byte{false};  // Reserved for the keyed _VALUE_KIND field.
-  bool operator==(field const&) const = default;
-};
-struct file {
-  std::string path;
-  int64_t file_size, row_count, schema_id;
-};
-struct partition_value {
-  int32_t field_id;
-  std::optional<int64_t> value;
-  bool operator==(partition_value const&) const = default;
-};
-struct append_split {
-  enum class eligibility { unknown, independent_append, merge, raw_dv };
-  int64_t snapshot_id, schema_id;
-  std::size_t split_index;
-  std::vector<field> fields;
-  std::vector<file> files;
-  enum class mapping { field_ids, same_schema_names };
-  eligibility admission{eligibility::unknown};
-  // Name binding requires the planner to prove the same schema, with no rename.
-  mapping binding{mapping::field_ids};
-  std::optional<std::size_t> projection_count{};
-  std::vector<partition_value> partition{};
-
-  std::span<field const> projection() const
-  {
-    auto n = projection_count.value_or(fields.size());
-    if (!n || n > fields.size()) throw std::invalid_argument("Invalid Paimon projection");
-    return std::span<field const>{fields}.first(n);
-  }
-};
-
-}  // namespace sirius::op::scan::paimon_parquet
-#endif
 
 namespace sirius::op::scan::paimon_parquet {
 struct group_limits {
@@ -106,14 +56,19 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
 {
   bool const dv    = split.admission == append_split::eligibility::raw_dv;
   bool const merge = split.admission == append_split::eligibility::merge;
-  if (split.partition.size() > split.fields.size() - split.projection().size())
-    throw std::invalid_argument("Paimon partition in physical projection");
+  auto projection  = split.projection();
+  if (split.partition.size() > split.fields.size())
+    throw std::invalid_argument("Invalid Paimon partition width");
   auto data_fields = split.fields.size() - split.partition.size();
   for (size_t i = 0; i < split.partition.size(); ++i) {
-    auto const& key    = split.partition[i];
-    auto const& column = split.fields[data_fields + i];
-    if (key.field_id != column.id || column.precision || column.signed_byte ||
-        (!key.value && !column.nullable))
+    auto const& key = split.partition[i];
+    auto column     = split.mapped_append()
+                        ? std::find_if(split.fields.begin(),
+                                   split.fields.end(),
+                                   [&](auto const& f) { return f.id == key.field_id; })
+                        : split.fields.begin() + data_fields + i;
+    if (column == split.fields.end() || key.field_id != column->id || column->precision ||
+        column->signed_byte || (!key.value && !column->nullable))
       throw std::invalid_argument("Invalid BIGINT Paimon partition");
   }
   if (dv || merge) {
@@ -130,7 +85,8 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
         split.fields[4] != field{1073741823, "_KEY_" + key.name, 0, 0, false})
       throw std::invalid_argument("Invalid Paimon keyed physical schema");
   }
-  if ((!dv && !merge && split.admission != append_split::eligibility::independent_append) ||
+  if ((!dv && !merge && split.admission != append_split::eligibility::independent_append &&
+       split.admission != append_split::eligibility::selected_append) ||
       split.snapshot_id <= 0 || split.schema_id < 0 || split.files.empty() ||
       (split.binding != append_split::mapping::field_ids &&
        split.binding != append_split::mapping::same_schema_names))
@@ -145,8 +101,30 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
       throw std::invalid_argument("Unsupported Paimon field mapping");
   }
   for (auto const& f : split.files) {
-    if (f.schema_id != split.schema_id || f.row_count <= 0 || f.file_size < 12 ||
-        !f.path.starts_with('/') || f.path.find('\0') != std::string::npos ||
+    if (f.mapping.empty() != split.files.front().mapping.empty() ||
+        (!f.mapping.empty() && f.mapping.size() != projection.size()))
+      throw std::invalid_argument("Inconsistent Paimon mapped projection");
+    for (size_t i = 0; i < f.mapping.size(); ++i) {
+      auto const& m      = f.mapping[i];
+      auto const& target = projection[i];
+      auto writer        = std::get_if<field>(&m.from);
+      auto part          = std::get_if<partition_value>(&m.from);
+      bool partitioned   = std::any_of(split.partition.begin(),
+                                     split.partition.end(),
+                                     [&](auto const& p) { return p.field_id == target.id; });
+      if (m.target != target || partitioned != bool(part) ||
+          (part && (part->field_id != target.id || (!part->value && !target.nullable))) ||
+          (std::holds_alternative<null_value>(m.from) &&
+           (!target.nullable || f.schema_id == split.schema_id)) ||
+          (writer && (writer->id != target.id || writer->precision != target.precision ||
+                      writer->scale != target.scale || writer->nullable != target.nullable ||
+                      writer->signed_byte != target.signed_byte || writer->name.empty() ||
+                      writer->name.find('.') != writer->name.npos)))
+        throw std::invalid_argument("Inconsistent Paimon mapped field");
+    }
+    if (f.schema_id < 0 || f.schema_id > split.schema_id ||
+        (f.schema_id != split.schema_id && !split.mapped_append()) || f.row_count <= 0 ||
+        f.file_size < 12 || !f.path.starts_with('/') || f.path.find('\0') != std::string::npos ||
         !paths.insert(f.path).second)
       throw std::invalid_argument("Unsupported Paimon append file");
   }
@@ -170,7 +148,8 @@ inline void validate_input(std::span<std::shared_ptr<append_split const> const> 
     if (!split || !indices.insert(split->split_index).second ||
         split->snapshot_id != first.snapshot_id || split->schema_id != first.schema_id ||
         split->admission != first.admission || split->binding != first.binding ||
-        split->fields != first.fields || split->partition.size() != first.partition.size() ||
+        split->mapped_append() != first.mapped_append() || split->fields != first.fields ||
+        split->partition.size() != first.partition.size() ||
         split->projection().size() != first.projection().size())
       throw std::invalid_argument("Inconsistent Paimon append input");
     validate(*split, paths);
@@ -214,9 +193,19 @@ inline group_size next_group(std::span<file const> files,
     throw std::invalid_argument("Missing Paimon decode limits");
   group_size g{};
   uint64_t metadata = 0;
+  auto scalars =
+    files.empty()
+      ? 0
+      : std::count_if(
+          files.front().mapping.begin(), files.front().mapping.end(), [](auto const& m) {
+            return std::holds_alternative<partition_value>(m.from);
+          });
   for (auto const& f : files) {
     if (f.row_count <= 0 || f.file_size <= 0)
       throw std::invalid_argument("Invalid file dimensions");
+    // Never apply the first file's projection or typed constants to a
+    // different layout. A shortened MERGE is rejected by whole_merge_group.
+    if (f.mapping != files.front().mapping) break;
     if ((merge && g.files >= limits.files) ||
         (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
         uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||
@@ -241,6 +230,11 @@ inline group_size next_group(std::span<file const> files,
       break;
     auto decode_bytes =
       bytes + limits.workspace_bytes + narrow + (columns - size_t(merge)) * per_column;
+    // Mapped RAW broadcasts partition values before visibility. Output and
+    // masks are included above. Account for each scalar's value and validity.
+    auto scalar_bytes = 2 * rounded_device_bytes(1);
+    if (uint64_t(scalars) > (limits.device_bytes - decode_bytes) / scalar_bytes) break;
+    decode_bytes += scalars * scalar_bytes;
     // The final release() copies the visible view into the pipeline allocator
     // while the decoded and filtered tables are both live. Leave room for both
     // the filtered output and that copy, even if every row survives.
@@ -313,7 +307,7 @@ inline std::vector<group_size> validate_input(
       auto const group = next_group(remaining,
                                     split->projection().size(),
                                     limits,
-                                    split->admission == append_split::eligibility::raw_dv);
+                                    append_split::uses_selection(split->admission));
       groups.push_back(group);
       remaining = remaining.subspan(group.files);
     }

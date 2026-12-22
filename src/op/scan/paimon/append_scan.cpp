@@ -168,7 +168,7 @@ void trace_decode(prepared_group const& g,
       line << (j ? "," : "") << groups[j];
     line << "]";
 #ifdef SIRIUS_PAIMON_DV
-    if (split.admission == append_split::eligibility::raw_dv) {
+    if (append_split::uses_selection(split.admission)) {
       auto bits = std::get_if<std::vector<uint8_t>>(&g.deletions.at(i).mask);
       line << R"(,"has_dv":)" << (bits ? "true" : "false") << R"(,"deleted_positions":[)";
       size_t count = 0;
@@ -221,6 +221,10 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                                        ::cuda::mr::device_resource_ref{work.input->device},
                                        stop);
   auto view   = work.output.view();
+  // An unchanged append batch retains the ordinary decode/consume trace.
+  if (g.split->admission == append_split::eligibility::selected_append &&
+      g.charge.rows == static_cast<uint64_t>(view.num_rows()))
+    return owning_table_view{std::move(work), view};
   if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
     std::ostringstream line;
     line << R"({"event":"visibility","scan_id":)" << g.generation << R"(,"contract":)"
@@ -377,7 +381,8 @@ class append_source final : public gpu_ingestible {
         first.snapshot_id != *plan_->snapshot_id || first.schema_id != plan_->schema_id)
       throw std::invalid_argument("Paimon input does not match plan");
     auto width = merge ? 2 : decoded.size();
-    auto parts = std::span{first.fields}.last(first.partition.size());
+    // Mapped append inputs already contain the requested constants.
+    auto parts = std::span{first.fields}.last(first.mapped_append() ? 0 : first.partition.size());
     info_.names.resize(dv || merge ? 2 + parts.size() : first.fields.size());
     for (auto const& f : first.fields)
       if ((!dv && !merge) || size_t(f.id) < info_.names.size()) info_.names.at(f.id) = f.name;
@@ -409,7 +414,7 @@ class append_source final : public gpu_ingestible {
       order_.push_back(f.id);
       slots_.push_back(slot);
     }
-    // A partition-only append read decodes one anchor for its row count.
+    // Only legacy partition-only reads need a physical anchor.
     if (width != std::max<size_t>(1, consumed) ||
         ((dv || merge) && limits_.partition_columns != parts.size()))
       throw std::invalid_argument("Paimon input does not match projection");
@@ -425,7 +430,9 @@ class append_source final : public gpu_ingestible {
 #endif
     for (size_t i = 0; i < inputs.size(); ++i) {
       auto const& split = *inputs[i];
-      if (split.split_index != i || ((dv || merge || !parts.empty()) && !plan_->descriptor(i)) ||
+      if (split.split_index != i ||
+          ((append_split::uses_selection(split.admission) || merge || !parts.empty()) &&
+           !plan_->descriptor(i)) ||
           inputs[i].owner_before(plan_->owner) || plan_->owner.owner_before(inputs[i]))
         throw std::invalid_argument("Unbound Paimon split");
 #ifdef SIRIUS_PAIMON_DV
@@ -497,7 +504,7 @@ class append_source final : public gpu_ingestible {
             if (index != last) {
               if (first != layout->start(index) || first + g.charge.files != layout->ends.at(last))
                 throw std::logic_error("Incomplete Paimon DV batch");
-              std::vector<paimon::SplitReadDescriptor const*> descriptors;
+              std::vector<paimon::SplitReadPlan const*> descriptors;
               descriptors.reserve(last - index + 1);
               for (auto i = index; i <= last; ++i)
                 descriptors.push_back(plan->descriptor(i));

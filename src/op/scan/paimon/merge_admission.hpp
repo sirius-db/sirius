@@ -14,7 +14,7 @@ inline group_size whole_merge_group(std::span<file const> files,
   if (files.empty() || files.size() != layout.files.size())
     throw std::invalid_argument("Incomplete Paimon MERGE input");
   // Paimon exposes key, sequence, INT8 kind and a single BIGINT value.
-  if (layout.groups.size() != 1 || layout.payload.size() != 1 ||
+  if ((!layout.decoded_bounds && layout.groups.size() != 1) || layout.payload.size() != 1 ||
       layout.payload.front().type != merge_field::bigint || layout.payload.front().scale != 0)
     throw std::invalid_argument("Unsupported Paimon MERGE layout");
   auto charge = next_group(files, 4, limits, false, true);

@@ -66,6 +66,8 @@ struct prepared_group final : group_owner, scan_info {
 #ifdef SIRIUS_PAIMON_DV
   std::vector<file_deletions> deletions;
 #endif
+  // Footer-ordered decoder columns -> logical output slots.
+  std::vector<size_t> order;
   std::vector<parquet_source> sources;
   cudf::io::parquet_reader_options options =
     cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
@@ -91,6 +93,7 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
 // addresses and lend only a view to downstream operations.
 class decoded_group {
  public:
+  ~decoded_group();
   decoded_group(decoded_group const&)            = delete;
   decoded_group& operator=(decoded_group const&) = delete;
   prepared_group const& source() const { return *input; }
@@ -103,6 +106,8 @@ class decoded_group {
   std::unique_ptr<prepared_group> input;
   rmm::mr::limiting_resource_adaptor device;
   std::unique_ptr<cudf::table> columns;
+  struct assembly;
+  std::unique_ptr<assembly> pending;
   decoded_group(std::unique_ptr<prepared_group> group, ::cuda::mr::device_resource_ref mr);
   friend std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group>,
                                                ::cuda::stream_ref,

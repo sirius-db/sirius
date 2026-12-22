@@ -151,6 +151,72 @@ void check_output(decoded_group const& batch, append_split const& split, std::si
   REQUIRE(pos == view.num_rows());
 }
 
+TEST_CASE("Paimon mapped append decodes writer names and synthesizes only explicit constants",
+          "[scan][paimon_append][paimon_field_mapping]")
+{
+  fixture f;
+  f.write(2051);
+  auto& split    = *f.split;
+  auto& file     = split.files.front();
+  file.schema_id = 2;
+  auto writer    = split.fields;
+  field renamed{11, "amount", 15, 2, true}, added{17, "unused", 12, 2, true},
+    dt{18, "dt", 0, 0, true};
+  split.fields    = {renamed, writer[1], added, dt};
+  split.partition = {{18, -42}};
+  file.mapping    = {{renamed, writer[0]},
+                     {writer[1], writer[1]},
+                     {added, null_value{}},
+                     {dt, split.partition.front()}};
+  SECTION("footer order is restored before delivery")
+  {
+    auto group = f.open();
+    REQUIRE(group->order == std::vector<size_t>{1, 0});
+    rmm::cuda_stream stream;
+    auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
+    check_output(*batch, split, 0);
+    auto table = batch->view();
+    REQUIRE(table.num_columns() == 4);
+    CHECK(table.column(2).type() == cudf::data_type{cudf::type_id::DECIMAL64, -2});
+    CHECK(table.column(2).null_count() == 2051);
+    CHECK(download<int64_t>(table.column(3).head(), 2051) == std::vector<int64_t>(2051, -42));
+  }
+  SECTION("no physical columns still verifies the footer and reads no chunks")
+  {
+    split.fields = {added, dt};
+    file.mapping.erase(file.mapping.begin(), file.mapping.begin() + 2);
+    auto group = f.open();
+    CHECK(group->order.empty());
+    CHECK(group->projected_chunks == 0);
+    REQUIRE(group->positions.resolve(2050) == std::pair{size_t{0}, int64_t{2050}});
+    rmm::cuda_stream stream;
+    auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
+    auto table = batch->view();
+    REQUIRE(table.num_columns() == 2);
+    REQUIRE(table.num_rows() == 2051);
+    CHECK(table.column(0).null_count() == 2051);
+    CHECK(download<int64_t>(table.column(1).head(), 2051) == std::vector<int64_t>(2051, -42));
+    batch.reset();
+    file.row_count++;
+    REQUIRE_THROWS_WITH(f.open(), "Paimon row count mismatch");
+  }
+  SECTION("a missing writer field must fail")
+  {
+    std::get<field>(file.mapping[0].from).name = "missing";
+    REQUIRE_THROWS_WITH(f.open(), "Missing Paimon column");
+  }
+  SECTION("a late broadcast failure retires all columns and the grant")
+  {
+    rmm::cuda_stream stream;
+    sirius::op::scan::detail::read_retirement_test_hooks hooks(
+      sirius::op::scan::detail::read_checkpoint::BATCH);
+    REQUIRE_THROWS_AS(decode(f.open(), stream, cudf::get_current_device_resource_ref(), {}),
+                      rmm::out_of_memory);
+    CHECK(hooks.checkpoint_reached);
+    CHECK(f.lease.expired());
+  }
+}
+
 TEST_CASE("Paimon append projects the requested order and retains file ordinals through decode",
           "[scan][paimon_append]")
 {
