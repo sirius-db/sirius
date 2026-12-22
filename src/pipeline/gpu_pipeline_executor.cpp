@@ -25,6 +25,7 @@
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
+#include "pipeline/gpu_task_admission.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/task_request.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
@@ -36,6 +37,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <format>
 #include <memory>
@@ -115,6 +117,10 @@ void gpu_pipeline_executor::manager_loop()
 
   rmm::cuda_set_device_raii set_device_guard(rmm::cuda_device_id{_memory_space->get_device_id()});
   sirius::util::enable_log_on_default_stream();
+  auto const* setting = std::getenv("SIRIUS_GPU_TASK_BUDGET_PERCENT");
+  auto const budget =
+    gpu_task_admission::budget_bytes(_memory_space->get_max_memory(), setting ? setting : "");
+  gpu_task_admission admission(budget);
   while (_running.load()) {
     auto slot = _bounded_pool->reserve();  // block till a thread is available
     if (!slot) {
@@ -145,13 +151,14 @@ void gpu_pipeline_executor::manager_loop()
     }
     // Everything past this point is per-task and must not be able to stop the manager thread:
     // it serves every in-flight query on this device.
-    process_task(std::move(pipeline_task), std::move(slot), manager_thread_handle);
+    process_task(std::move(pipeline_task), std::move(slot), admission, manager_thread_handle);
   }
 }
 
 void gpu_pipeline_executor::process_task(
   std::unique_ptr<parallel::itask> pipeline_task,
   exec::bounded_thread_pool::slot slot,
+  gpu_task_admission& admission,
   quent::Handle<quent::TaskManagerLoopThread>& manager_thread_handle) noexcept
 {
   // Resolved as soon as the task is known so every failure path below — including an unexpected
@@ -179,8 +186,23 @@ void gpu_pipeline_executor::process_task(
     if (!_query_lifecycle.accepts_work(query_id)) { return; }
     // Pass this executor's memory space so cross-space inputs (host/disk tiers and GPU data on
     // another device, which prepare clones into this space) are counted in the reservation.
-    auto reservation_info = gpu_task->get_estimated_reservation_size_info(_memory_space);
-    auto bytes_needs      = reservation_info.reservation_size;
+    reservation_size_info reservation_info;
+    auto permit = admission.acquire(
+      [&] {
+        reservation_info = gpu_task->get_estimated_reservation_size_info(_memory_space);
+        return reservation_info.reservation_size;
+      },
+      [&] { return !_running.load() || !_query_lifecycle.accepts_work(query_id); });
+    if (!permit) { return; }
+    if (admission.admitted() % 128 == 1) {
+      SIRIUS_LOG_INFO("[gpu_admission] gpu={} budget={} admitted={} deferred={} peak_tasks={}",
+                      _memory_space->get_device_id(),
+                      admission.budget(),
+                      admission.admitted(),
+                      admission.deferred(),
+                      admission.peak());
+    }
+    auto bytes_needs = reservation_info.reservation_size;
     gpu_task->telemetry_fsm().reserving({
       .requested_bytes      = reservation_info.reservation_size,
       .input_basis          = reservation_info.input_basis,
@@ -419,6 +441,7 @@ void gpu_pipeline_executor::process_task(
       },
       [this,
        query_id,
+       permit     = std::move(*permit),
        task       = std::move(pipeline_task),
        exc_stream = std::move(exc_stream),
        consumers  = std::move(output_consumers),

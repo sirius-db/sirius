@@ -19,6 +19,7 @@
 #include "exec/config.hpp"
 #include "pipeline/gpu_pipeline_executor.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
+#include "pipeline/gpu_task_admission.hpp"
 #include "pipeline/pipeline_build_context.hpp"
 #include "pipeline/sirius_pipeline_task_states.hpp"
 #include "pipeline/task_request.hpp"
@@ -33,6 +34,7 @@
 #include <chrono>
 #include <cstddef>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -240,6 +242,86 @@ class paused_gpu_executor : public sirius::pipeline::gpu_pipeline_executor {
 };
 
 }  // namespace
+
+TEST_CASE("GPU admission budgets scale with reservable memory", "[gpu_task_admission]")
+{
+  using sirius::pipeline::gpu_task_admission;
+  constexpr auto max = std::numeric_limits<std::size_t>::max();
+  CHECK(gpu_task_admission::budget_bytes(max, "100") == max);
+  CHECK(gpu_task_admission::budget_bytes(187690070835ULL, "30") == 56307021250ULL);
+  for (auto setting : {"", "0", "-1", "101", "1x", "999999999999999"}) {
+    CHECK(gpu_task_admission::budget_bytes(1000, setting) == 0);
+  }
+  gpu_task_admission disabled(0);
+  auto first = disabled.acquire([] { return 42; }, [] { return true; });
+  REQUIRE(first);
+  CHECK(disabled.acquire([] { return 42; }, [] { return true; }).has_value());
+  CHECK(disabled.admitted() == 0);
+}
+
+TEST_CASE("GPU admission accounts for aggregate bytes and releases discarded work",
+          "[gpu_task_admission]")
+{
+  using sirius::pipeline::gpu_task_admission;
+  gpu_task_admission gate(80);
+  auto cancel_if_blocked = [] { return true; };
+  std::vector<gpu_task_admission::permit> held;
+  for (int i = 0; i < 8; ++i) {
+    auto grant = gate.acquire([] { return 10; }, cancel_if_blocked);
+    REQUIRE(grant);
+    held.emplace_back(std::move(*grant));
+  }
+  CHECK(gate.peak() == 8);
+  CHECK_FALSE(gate.acquire([] { return 1; }, cancel_if_blocked).has_value());
+  held.pop_back();
+  CHECK_FALSE(gate.acquire([] { return 11; }, cancel_if_blocked).has_value());
+  CHECK(gate.acquire([] { return 10; }, cancel_if_blocked).has_value());
+  held.clear();
+  {
+    auto retry =
+      gate.acquire([] { return std::numeric_limits<std::size_t>::max(); }, cancel_if_blocked);
+    REQUIRE(retry);
+    CHECK_FALSE(gate.acquire([] { return 1; }, cancel_if_blocked).has_value());
+  }
+  CHECK(gate.acquire([] { return 80; }, cancel_if_blocked).has_value());
+}
+
+TEST_CASE("GPU admission rechecks a changed estimate after a worker releases memory",
+          "[gpu_task_admission][concurrency]")
+{
+  using namespace std::chrono_literals;
+  sirius::pipeline::gpu_task_admission gate(80);
+  auto first  = gate.acquire([] { return 50; }, [] { return true; });
+  auto second = gate.acquire([] { return 30; }, [] { return true; });
+  REQUIRE(first);
+  REQUIRE(second);
+  // Wait for the manager to observe the full budget before releasing the first task.
+  std::promise<void> waiting;
+  auto worker         = std::async(std::launch::async, [&, held = std::move(first)]() mutable {
+    if (waiting.get_future().wait_for(2s) == std::future_status::ready) { held.reset(); }
+  });
+  bool waiting_once   = true;
+  int estimates       = 0;
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  auto grant          = gate.acquire(
+    [&] {
+      if (++estimates == 1) { return 40; }
+      // The reload grew while blocked. It cannot fit alongside the second task.
+      return 60;
+    },
+    [&] {
+      if (estimates == 1 && waiting_once) {
+        waiting_once = false;
+        waiting.set_value();
+      }
+      if (estimates == 2) { second.reset(); }
+      return std::chrono::steady_clock::now() > deadline;
+    });
+  worker.get();
+  REQUIRE(grant);
+  CHECK(estimates == 3);
+  CHECK(gate.deferred() == 1);
+}
 
 TEST_CASE("GPU cancellation preserves staged work until the manager restores readiness",
           "[gpu_pipeline_executor][query_lifecycle_gate][concurrency]")
