@@ -120,12 +120,13 @@ elif [[ "$phase" == build ]]; then
     cd "$runtime"
     git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
     printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
-    if [[ -f "$sdk_prefix/include/paimon/table/source/split_read_descriptor.h" && -n "$native" ]]; then
-      touch split-descriptor
+    if [[ -n "$native" && -f "$sdk_prefix/include/paimon/table/source/read_plan.h" &&
+          -f "$sdk_prefix/include/paimon/table/source/read_plan_builder.h" ]]; then
+      touch physical-read-plan
     fi
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
-    if [[ -f split-descriptor ]]; then
-      sha256sum split-descriptor >> runtime.sha256
+    if [[ -f physical-read-plan ]]; then
+      sha256sum physical-read-plan >> runtime.sha256
     fi
     cp runtime.sha256 "$REPORT_DIR/"
     tar -cf "$bundle" .
@@ -174,8 +175,8 @@ elif [[ "$phase" == test ]]; then
     test "$?" = 1
     echo "SQL policy and signed joins: NOT RUN (no bound-scan veto)"
   fi
-  if [[ -f "$runtime/split-descriptor" ]]; then
-    args+=(--descriptor)
+  if [[ -f "$runtime/physical-read-plan" ]]; then
+    args+=(--read-plan)
   fi
   python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"

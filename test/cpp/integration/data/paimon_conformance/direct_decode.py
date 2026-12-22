@@ -80,6 +80,7 @@ def check_execution(
     ]
     origins = {}
     explicit = None
+    selected = None
     pending = {}
     batches = set()
     used = set()
@@ -102,6 +103,13 @@ def check_execution(
                 not {"has_dv", "deleted_positions", "deleted_rows"}.intersection(event),
                 "keyed decode on append scan",
             )
+            selection = "excluded_positions" in event
+            require(selection == ("excluded_rows" in event), "partial row selection")
+            if selected is None:
+                selected = selection
+            require(selected == selection, "inconsistent row selection evidence")
+            if selection:
+                check(event, excluded_positions=[], excluded_rows=0)
             source = "source_split_index" in event
             require(source == ("source_file_index" in event), "partial source position")
             if explicit is None:

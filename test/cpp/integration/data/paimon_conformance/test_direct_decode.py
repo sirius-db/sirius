@@ -123,6 +123,26 @@ def write_fixture(history):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_append_row_selection(self):
+        root = Path("/warehouse")
+
+        def verify(**changes):
+            def mutate(events):
+                for event in events[1:3]:
+                    event.update(excluded_rows=0, excluded_positions=[])
+                events[2].update(changes)
+
+            check_run(*fixture(root, 1, mutate=mutate), root, 1)
+
+        verify()
+        for changes in (
+            dict(excluded_rows=1),
+            dict(excluded_rows=False),
+            dict(excluded_positions=[0]),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                verify(**changes)
+
     def test_wrong_or_incomplete_route(self):
         root = Path("/warehouse")
         for index, key, value in [
@@ -133,6 +153,8 @@ class DecodeTests(unittest.TestCase):
             (0, "optimized_field_ids", [1, 0]),
             (1, "has_dv", True),
             (1, "deleted_rows", 3),
+            (1, "excluded_rows", 1),
+            (1, "excluded_positions", [0]),
             (1, "backend", "arrow"),
             (1, "row_groups", []),
             (1, "file_index", 1),

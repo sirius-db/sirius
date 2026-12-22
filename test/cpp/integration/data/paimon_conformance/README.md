@@ -256,7 +256,7 @@ generated case list qualifies a GPU route.
 ### Direct SQL and forced-CPU pair
 
 The stock SDK job discovers both hidden groups and reports their execution
-as `NOT RUN`. Direct execution additionally requires the split descriptor API,
+as `NOT RUN`. Direct execution additionally requires the physical read plan API,
 the native scan and SQL connector, and an SDK build that observes row reads
 through `SIRIUS_PAIMON_TRACE` and writes the adjacent `.sdk` counters.
 Use the same SDK runner with the installed library directory on the loader
@@ -264,10 +264,10 @@ path and a signed provider installed in the current home.
 
 ```bash
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
-  build/release/test/cpp/sirius_unittest build/paimon-direct --descriptor --sql-policy session
+  build/release/test/cpp/sirius_unittest build/paimon-direct --read-plan --sql-policy session
 ```
 
-This selects eleven descriptor planning tests in place of the ten stock
+This selects physical planning tests in place of the ten stock
 planning tests and runs both hidden groups. The command fails on missing
 trace data. For a separate run with pinned installation receipts, follow
 the steps below.

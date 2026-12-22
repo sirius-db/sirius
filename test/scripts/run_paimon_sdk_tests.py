@@ -115,21 +115,24 @@ def main():
         help="Test only the stock SDK and shared Arrow when native planning is absent",
     )
     parser.add_argument(
-        "--descriptor", action="store_true", help="Require the split descriptor build"
+        "--read-plan",
+        "--descriptor",
+        action="store_true",
+        help="Require the physical read plan build",
     )
     parser.add_argument("--sql-policy", choices=("bound", "session"))
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
-    if args.descriptor:
+    if args.read_plan:
         if args.stock_controls:
-            parser.error("descriptor support requires native planning")
+            parser.error("read plan support requires native planning")
         plan = PLAN_CASES - {
             "Paimon plans bound and historical append snapshots without authorizing direct reads"
         }
         plan.update(
             {
-                "Paimon authorizes only descriptor-backed bound and historical append snapshots",
+                "Paimon authorizes only snapshot-bound and historical append snapshots",
                 "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
             }
         )
@@ -166,7 +169,7 @@ def main():
         )
         count = verify_execution(execution, selector, locations)
         print(f"{group}: {count} cases passed", flush=True)
-    if args.descriptor and args.sql_policy == "session":
+    if args.read_plan and args.sql_policy == "session":
         run_direct(binary, args.reports)
         direct = "Direct pair and history passed"
     else:
@@ -196,7 +199,7 @@ def main():
             ):
                 raise ValueError(f"Unexpected hidden cases for {selector}")
         direct = (
-            "Direct pair and history NOT RUN (requires descriptors and SQL routing)"
+            "Direct pair and history NOT RUN (requires a physical read plan and SQL routing)"
         )
     print(direct, flush=True)
     message = (
