@@ -58,6 +58,7 @@ CATCH_REGISTER_LISTENER(progress_line_listener)
  * tests of the same type share a single DuckDB/SiriusContext instance without
  * any intermediate teardown.
  *
+ *   [isolated_context] → no env active   (takes priority over shared/integration tags)
  *   [shared_context]  → g_shared_env      (scan/operator unit tests)
  *   [integration]               → g_integration_env (one-GPU integration tests)
  *   [integration][multi_gpu]    → g_integration_env_2gpu
@@ -70,6 +71,11 @@ struct shared_env_listener : Catch::EventListenerBase {
 
   static env_need classify(Catch::TestCaseInfo const& info)
   {
+    // Isolated cases create their own runtime, even if also tagged integration
+    // or shared_context. Decide this before any tag can select a shared engine.
+    for (auto const& tag : info.tags) {
+      if (tag.original == "isolated_context") return env_need::NONE;
+    }
     bool is_integration = false;
     bool is_multi_gpu   = false;
     for (auto const& tag : info.tags) {
