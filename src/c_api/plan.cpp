@@ -874,6 +874,7 @@ sirius_status sirius_plan_project(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Project input is NULL");
+    require(!std::holds_alternative<output>(input->value), "A terminal node cannot be an input");
     require(columns && column_count, "Expected at least one output column");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     project value{acquire(input), {}};
@@ -905,6 +906,7 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Aggregate input is NULL");
+    require(!std::holds_alternative<output>(input->value), "A terminal node cannot be an input");
     require(phase == SIRIUS_AGGREGATE_SINGLE, "Unknown aggregate phase");
     require(key_count || measure_count, "Expected at least one key or measure");
     require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
@@ -956,6 +958,7 @@ sirius_status sirius_plan_sort(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Sort input is NULL");
+    require(!std::holds_alternative<output>(input->value), "A terminal node cannot be an input");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     sort value{acquire(input), sort_keys_of(*input, keys, key_count)};
     return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
@@ -970,6 +973,7 @@ sirius_status sirius_plan_top_n(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Top-N input is NULL");
+    require(!std::holds_alternative<output>(input->value), "A terminal node cannot be an input");
     require(limit != 0, "A top-N keeps at least one row");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     top_n value{acquire(input), sort_keys_of(*input, keys, key_count), limit};

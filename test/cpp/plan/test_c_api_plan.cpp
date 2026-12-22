@@ -478,6 +478,45 @@ TEST_CASE("C output terminals retain their input and must be terminal", "[public
   CHECK(sirius_plan_filter(collector.get(), predicate.get(), &invalid, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(invalid == nullptr);
+
+  // These descriptors are valid independently of the input, so refusal must enforce
+  // the terminal boundary rather than fail a scope, key, or measure check.
+  auto one                                = literal(1);
+  const sirius_named_expression columns[] = {{one.get(), "one", 3}};
+  const sirius_measure measures[]         = {{SIRIUS_AGGREGATE_COUNT_STAR, 999, "rows", 4}};
+  const sirius_sort_key order[]           = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
+  const auto refused                      = [&](auto create) {
+    sirius_plan_node* out = nullptr;
+    sirius_error* error   = nullptr;
+    auto status           = create(&out, &error);
+    node_handle result(out, sirius_plan_node_release);
+    auto diagnostic =
+      std::unique_ptr<sirius_error, decltype(&sirius_error_destroy)>(error, sirius_error_destroy);
+    CHECK(status == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    CHECK(std::string_view(sirius_error_message(error), sirius_error_message_size(error))
+            .find("terminal") != std::string_view::npos);
+  };
+  refused([&](auto out, auto error) {
+    return sirius_plan_project(collector.get(), columns, std::size(columns), out, error);
+  });
+  refused([&](auto out, auto error) {
+    return sirius_plan_aggregate(collector.get(),
+                                 SIRIUS_AGGREGATE_SINGLE,
+                                 nullptr,
+                                 0,
+                                 measures,
+                                 std::size(measures),
+                                 out,
+                                 error);
+  });
+  refused([&](auto out, auto error) {
+    return sirius_plan_sort(collector.get(), order, std::size(order), out, error);
+  });
+  refused([&](auto out, auto error) {
+    return sirius_plan_top_n(collector.get(), 1, order, std::size(order), out, error);
+  });
 }
 
 TEST_CASE("Plan descriptions escape literal path bytes", "[public_plan]")

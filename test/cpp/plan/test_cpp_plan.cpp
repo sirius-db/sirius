@@ -565,3 +565,38 @@ TEST_CASE("C++ Float32 aggregates widen sums and means and preserve extrema type
       "\"greatest\": Float32?, \"count\": Int64\n"));
   }
 }
+
+TEST_CASE("C++ relations recover every new kind directly and through an output", "[cpp_plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"id", DataType::int64, true}};
+  auto source = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  NamedExpression columns[] = {{"id", source.column(0).value()}};
+  std::size_t keys[]        = {0};
+  Measure measures[]        = {{AggregateFunction::count_star, 0, "rows"}};
+  SortKey order[]           = {{0}};
+  for (const auto& relation : {source.project(columns).value(),
+                               source.aggregate(AggregatePhase::single, keys, measures).value(),
+                               source.sort(order).value(),
+                               source.top_n(1, order).value()}) {
+    auto direct = Relation::from_node(relation.node());
+    REQUIRE(direct.has_value());
+    CHECK(direct->node().kind() == relation.node().kind());
+    CHECK(direct->filter(Expression::literal_boolean(true).value()).has_value());
+
+    auto inspected = [&] {
+      auto plan = Plan::from_root(relation.output("inner").value()).value();
+      CHECK_FALSE(Relation::from_node(plan.root()).has_value());
+      return plan.root().input().value();
+    }();
+    auto recovered = Relation::from_node(inspected);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->node().kind() == relation.node().kind());
+    auto extended = recovered->filter(Expression::literal_boolean(true).value());
+    REQUIRE(extended.has_value());
+    auto plan = Plan::from_root(extended->output("outer").value());
+    REQUIRE(plan.has_value());
+    CHECK(plan->root().input()->kind() == PlanNodeKind::filter);
+    CHECK(plan->root().input()->input()->kind() == relation.node().kind());
+  }
+}
