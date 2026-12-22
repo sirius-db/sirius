@@ -241,7 +241,7 @@ inline group_size choose_group(append_split const& split,
                                read_layout const& layout,
                                append_progress& progress)
 {
-  bool dv      = append_split::uses_selection(split.admission);
+  bool dv      = split.admission == append_split::eligibility::raw_dv;
   auto columns = split.projection().size();
   auto minimum = next_group(files.first(1), columns, limits, dv);
   if (!capacity.positions || !capacity.window || capacity.host_bytes < minimum.host_bytes ||

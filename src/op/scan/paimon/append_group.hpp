@@ -85,8 +85,7 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
         split.fields[4] != field{1073741823, "_KEY_" + key.name, 0, 0, false})
       throw std::invalid_argument("Invalid Paimon keyed physical schema");
   }
-  if ((!dv && !merge && split.admission != append_split::eligibility::independent_append &&
-       split.admission != append_split::eligibility::selected_append) ||
+  if ((!dv && !merge && split.admission != append_split::eligibility::independent_append) ||
       split.snapshot_id <= 0 || split.schema_id < 0 || split.files.empty() ||
       (split.binding != append_split::mapping::field_ids &&
        split.binding != append_split::mapping::same_schema_names))
@@ -307,7 +306,7 @@ inline std::vector<group_size> validate_input(
       auto const group = next_group(remaining,
                                     split->projection().size(),
                                     limits,
-                                    append_split::uses_selection(split->admission));
+                                    split->admission == append_split::eligibility::raw_dv);
       groups.push_back(group);
       remaining = remaining.subspan(group.files);
     }

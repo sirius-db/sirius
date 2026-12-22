@@ -168,7 +168,7 @@ void trace_decode(prepared_group const& g,
       line << (j ? "," : "") << groups[j];
     line << "]";
 #ifdef SIRIUS_PAIMON_DV
-    if (append_split::uses_selection(split.admission)) {
+    if (split.admission == append_split::eligibility::raw_dv) {
       auto bits = std::get_if<std::vector<uint8_t>>(&g.deletions.at(i).mask);
       line << R"(,"has_dv":)" << (bits ? "true" : "false") << R"(,"deleted_positions":[)";
       size_t count = 0;
@@ -221,10 +221,6 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                                        ::cuda::mr::device_resource_ref{work.input->device},
                                        stop);
   auto view   = work.output.view();
-  // An unchanged append batch retains the ordinary decode/consume trace.
-  if (g.split->admission == append_split::eligibility::selected_append &&
-      g.charge.rows == static_cast<uint64_t>(view.num_rows()))
-    return owning_table_view{std::move(work), view};
   if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
     std::ostringstream line;
     line << R"({"event":"visibility","scan_id":)" << g.generation << R"(,"contract":)"
@@ -430,9 +426,7 @@ class append_source final : public gpu_ingestible {
 #endif
     for (size_t i = 0; i < inputs.size(); ++i) {
       auto const& split = *inputs[i];
-      if (split.split_index != i ||
-          ((append_split::uses_selection(split.admission) || merge || !parts.empty()) &&
-           !plan_->descriptor(i)) ||
+      if (split.split_index != i || ((dv || merge || !parts.empty()) && !plan_->descriptor(i)) ||
           inputs[i].owner_before(plan_->owner) || plan_->owner.owner_before(inputs[i]))
         throw std::invalid_argument("Unbound Paimon split");
 #ifdef SIRIUS_PAIMON_DV

@@ -6,6 +6,7 @@
 #include "op/scan/parquet_metadata.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "scan_manager/preparation_fixture.hpp"
+#include "util/env_guard.hpp"
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
 #ifdef SIRIUS_PAIMON_MOR
@@ -154,6 +155,7 @@ void check_output(decoded_group const& batch, append_split const& split, std::si
 TEST_CASE("Paimon mapped append decodes writer names and synthesizes only explicit constants",
           "[scan][paimon_append][paimon_field_mapping]")
 {
+  sirius::util::env_guard trace{"SIRIUS_PAIMON_TRACE", "/dev/null"};
   fixture f;
   f.write(2051);
   auto& split    = *f.split;
@@ -191,6 +193,10 @@ TEST_CASE("Paimon mapped append decodes writer names and synthesizes only explic
     REQUIRE(group->positions.resolve(2050) == std::pair{size_t{0}, int64_t{2050}});
     rmm::cuda_stream stream;
     auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
+    auto const& metrics = batch->source().metrics;
+    CHECK(metrics.device_read_bytes == 0);
+    CHECK(metrics.decode_begin.time_since_epoch().count() > 0);
+    CHECK(metrics.retired >= metrics.decode_begin);
     auto table = batch->view();
     REQUIRE(table.num_columns() == 2);
     REQUIRE(table.num_rows() == 2051);

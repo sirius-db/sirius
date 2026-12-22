@@ -199,7 +199,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   if (auto trace = std::getenv("SIRIUS_PAIMON_TRACE"); trace && *trace)
     timings.resize(charge.files);
   auto const attempted = charge.files;
-  auto const dv        = append_split::uses_selection(split->admission);
+  auto const dv        = split->admission == append_split::eligibility::raw_dv;
   auto const merge     = split->admission == append_split::eligibility::merge;
   size_t keep = 0, runs_before = 0, opened = 0, fds = 0;
   uint64_t footers = 0, accepted_chunks = 0;
@@ -340,7 +340,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
         }
       }
       src.row_group_indices.push_back(static_cast<cudf::size_type>(src.row_group_indices.size()));
-      if (!append_split::uses_selection(split->admission))
+      if (split->admission != append_split::eligibility::raw_dv)
         domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
       offset += rg.num_rows;
     }
@@ -353,7 +353,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     }
     // DV reads every row group in physical order. Only that complete,
     // gap-free selection can share a single mask run per file.
-    if (append_split::uses_selection(split->admission))
+    if (split->admission == append_split::eligibility::raw_dv)
       domain->file_runs.push_back({domain->files.size(), 0, offset});
     domain->files.push_back({f.path, offset});
     if (names.empty() || (direct && remaining < f.file_size)) {
@@ -422,7 +422,7 @@ class scheduled_group final : public scan_info {
                 value->unit,
                 value->charge.rows,
                 value->split->snapshot_id,
-                append_split::uses_selection(value->split->admission),
+                value->split->admission == append_split::eligibility::raw_dv,
                 value->split->admission == append_split::eligibility::merge,
                 value->granted_device},
       value_(std::move(value))
@@ -625,10 +625,11 @@ static gpu_ingestible::preparation_source make_source(
       planned = validate_input(splits, limits);
   }
 #ifdef SIRIUS_PAIMON_DV
-  if (append_split::uses_selection(route) != bool(keyed.read))
+  if ((route == append_split::eligibility::raw_dv) != bool(keyed.read))
     throw std::invalid_argument("Mismatched Paimon DV reader");
 #else
-  if (append_split::uses_selection(route)) throw std::invalid_argument("Native Paimon DV disabled");
+  if (route == append_split::eligibility::raw_dv)
+    throw std::invalid_argument("Native Paimon DV disabled");
 #endif
   workload total;
   if (layout) {
@@ -651,7 +652,7 @@ static gpu_ingestible::preparation_source make_source(
   if (packed && !layout)
     for (auto const& split : splits)
       for (auto const& f : split->files)
-        total.add(f, append_split::uses_selection(route));
+        total.add(f, route == append_split::eligibility::raw_dv);
   if (hooks.register_bounds || layout) {
     if (hooks.register_bounds && (!hooks.window || !hooks.start_group || !hooks.finish_group))
       throw std::invalid_argument("Missing Paimon startup window");
@@ -660,11 +661,12 @@ static gpu_ingestible::preparation_source make_source(
       auto const& s = *splits.front();
       uint64_t sum  = 0;
       for (auto const& f : s.files) {
-        total.add(f, append_split::uses_selection(route));
-        auto g = next_group({&f, 1},
-                            s.projection().size(),
-                            independent_limits(limits, f, append_split::uses_selection(route)),
-                            append_split::uses_selection(route));
+        total.add(f, route == append_split::eligibility::raw_dv);
+        auto g =
+          next_group({&f, 1},
+                     s.projection().size(),
+                     independent_limits(limits, f, route == append_split::eligibility::raw_dv),
+                     route == append_split::eligibility::raw_dv);
         sum += std::min(g.host_bytes, UINT64_MAX - sum);
         host   = std::max(host, g.host_bytes);
         device = std::max(device, g.device_bytes);
@@ -727,9 +729,10 @@ static gpu_ingestible::preparation_source make_source(
       return {};
     }
     auto const& split = splits.at(index);
-    auto limits       = independent_limits(base_limits,
-                                     split->files.at(first),
-                                     layout && append_split::uses_selection(split->admission));
+    auto limits =
+      independent_limits(base_limits,
+                         split->files.at(first),
+                         layout && split->admission == append_split::eligibility::raw_dv);
     group_capacity snapshot{};
     group_size charge{};
     if (progress) {
@@ -748,7 +751,7 @@ static gpu_ingestible::preparation_source make_source(
         return next_group(files,
                           split->projection().size(),
                           limits,
-                          append_split::uses_selection(split->admission));
+                          split->admission == append_split::eligibility::raw_dv);
       return choose_group(*split, files, first, limits, available(), *layout, *progress);
     };
     auto claim = [&](group_size& g) {
@@ -994,7 +997,7 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   check_stop(stop);
   if (!group || !group->lease || !group->split || group->sources.empty()
 #ifdef SIRIUS_PAIMON_DV
-      || (append_split::uses_selection(group->split->admission) &&
+      || (group->split->admission == append_split::eligibility::raw_dv &&
           group->deletions.size() != group->sources.size())
 #endif
   )
@@ -1028,6 +1031,8 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
         auto& scalar = work.scalars.emplace_back(*value, true, stream, resource);
         return cudf::make_column_from_scalar(scalar, rows, stream, resource);
       };
+      // With only constants, assembly is the first GPU submission.
+      if (metrics && data.order.empty()) metrics->decode_begin = parquet_read_metrics::clock::now();
       assemble_columns(
         mapping, data.order, work.decoded, work.output, data.charge.rows, constant, [&] {
           check_stop(stop);
