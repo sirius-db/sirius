@@ -52,6 +52,8 @@ class task_creator;
 
 namespace pipeline {
 
+class gpu_task_admission;
+
 struct executor_metrics {
   size_t tasks_executed{0};
 };
@@ -159,11 +161,13 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
    *
    * @param pipeline_task The task popped from this executor's queue. Consumed.
    * @param slot The reserved pool slot. Consumed by dispatch, or released on any early return.
+   * @param admission The per-device budget shared across queries in this manager loop.
    * @param manager_thread_handle This manager thread's telemetry handle, for resource
    * attribution.
    */
   void process_task(std::unique_ptr<sirius::parallel::itask> pipeline_task,
                     exec::bounded_thread_pool::slot slot,
+                    gpu_task_admission& admission,
                     quent::Handle<quent::TaskManagerLoopThread>& manager_thread_handle) noexcept;
 
   cucascade::memory::exclusive_stream_pool _stream_pool;
