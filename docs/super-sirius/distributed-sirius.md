@@ -20,7 +20,8 @@ To set up the workers, the [gateway](distributed-gateway.md) and a client on sev
 the [distributed quick start](distributed-quickstart.md). The gateway forwards each statement to
 every worker, and for a read has worker 0 decide the distributed plan for all of them. It does
 not cut the plan into stages or schedule them: see
-[What the coordinator does, and what it leaves to the workers](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers).
+[What the coordinator does, and what it leaves to the workers](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers). To have
+the workers read Parquet through GPUDirect Storage, see the [GDS runbook](gds-runbook.md).
 
 ## Contents
 
