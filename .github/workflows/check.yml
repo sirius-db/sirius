@@ -70,6 +70,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Run CPU-only fixtures before installing the project environment. CMake
+      # is not present on every runner, so provide it explicitly rather than
+      # relying on the runner image or the later pre-commit setup.
+      - name: Install CMake for fixture checks
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
+        with:
+          run-install: false
+          cache: false
+          pixi-version: v0.84.2
+          global-environments: |
+            cmake=4
+
       - name: Check DuckDB source revisions
         run: |
           [[ "$(git rev-parse HEAD:duckdb)" == "$(git rev-parse HEAD:sirius-duckdb/duckdb)" ]]
