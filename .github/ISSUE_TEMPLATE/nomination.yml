@@ -13,7 +13,7 @@ body:
       value: |
           ---
           ### Nominee information
-          Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
+          Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.md` or `MAINTAINERS.md` (depending on role)
 
   - type: dropdown
     id: role
