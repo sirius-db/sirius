@@ -16,6 +16,7 @@
 
 #include "exchange/exchange_background.hpp"
 #include "utils/allocation_sweep.hpp"
+#include "utils/isolated_checkpoint_test.hpp"
 
 #include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
@@ -27,6 +28,16 @@ using namespace sirius::exchange;
 using namespace std::chrono_literals;
 namespace impl = sirius::exchange::detail;
 constexpr stream_key a{{771, 1}, 1, 1, 2};
+
+bool wait_until(auto predicate)
+{
+  auto until = std::chrono::steady_clock::now() + 3s;
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() >= until) return false;
+    std::this_thread::sleep_for(1ms);
+  }
+  return true;
+}
 
 TEST_CASE("Retirement selection is read-only and protects admitted generations",
           "[exchange][local_runtime][capacity]")
@@ -244,6 +255,76 @@ TEST_CASE("Expiry remembers an observed tighter deadline during contention",
     CHECK(rt->directory->stats().draining_attempts == 0);
   }
 }
+
+TEST_CASE("New generations cannot indefinitely extend an expiry round",
+          "[exchange][local_runtime][expiry]")
+{
+  using time_point = local_runtime_options::time_point;
+  auto now         = time_point{};
+  constexpr execution_id b{771, 2};
+  unsigned visits = 0;
+  std::atomic<unsigned> reports{}, unexpected{};
+  local_runtime_options opts{.expiry_poll_interval = 0ms};
+  opts.limits.attach_timeout = 30s;
+  opts.now                   = [&] { return now; };
+  opts.host.attempt_deadline = [&](execution_id) -> std::optional<time_point> {
+    ++visits;
+    return std::nullopt;
+  };
+  opts.host.on_attempt_error = [&](auto const& report) {
+    if (report.execution == a.execution)
+      ++reports;
+    else
+      ++unexpected;
+  };
+  auto service = make_exchange_background();
+  auto rt      = std::make_shared<impl::runtime_maintenance>(std::move(opts), *service);
+  service->subscribe(rt);
+  auto& dir              = *rt->directory;
+  absl::Cleanup shutdown = [&] { rt->shutdown(); };
+  auto arrive            = [&](execution_id id, unsigned count) {
+    auto pin      = dir.acquire(dir.register_attempt(id).handle, id);
+    auto& attempt = *pin.attempt();
+    for (unsigned i = 1; i <= count; ++i) {
+      inbox_key key{id, i, 1};
+      auto in = std::make_shared<impl::bounded_inbox>(key);
+      attempt.inboxes.emplace(key, in);
+      auto sender = in->check_sender(1, impl::bounded_inbox::numbering::end, 0);
+      impl::budget_lease charge{
+                   {dir.accounting_mutex, in->usage, attempt.usage, dir.runtime_usage}};
+      REQUIRE_FALSE(charge.reserve(rt->opts.limits, {.pending_events = 1, .sender_metadata = 1}));
+      impl::retirement_capacity::permit none;
+      std::shared_ptr<cucascade::data_batch> eos;
+      in->enqueue(sender, 1, 0, false, charge, none, eos);
+      rt->arm(pin.attempt(), in, now);
+    }
+  };
+  arrive(a.execution, 1);
+  now += 1s;
+  arrive(b, GENERATE(31u, 32u));
+  rt->poll_expiry();
+  REQUIRE(visits == 32);
+  REQUIRE_FALSE(dir.failure(a.execution));
+  // Replace the entire tail before each continuation, including one after A fails.
+  for (int turn = 0; turn < 3; ++turn) {
+    rt->stop_inboxes(dir.begin_draining(b).attempt());
+    REQUIRE(dir.wait_drained(2s));
+    now += 30s;
+    arrive(b, 32);
+    visits = 0;
+    rt->poll_expiry();
+    CHECK(visits <= 32);
+  }
+  REQUIRE(dir.failure(a.execution));
+  REQUIRE(wait_until([&] { return reports == 1 && dir.stats().pending_events == 32; }));
+  CHECK_FALSE(dir.failure(b));
+  CHECK(unexpected == 0);
+  std::move(shutdown).Invoke();
+  CHECK(reports == 1);
+  CHECK(dir.stats().pending_events == 0);
+  CHECK(dir.stats().sender_metadata == 0);
+}
+
 TEST_CASE("Host executor startup rolls back every partially constructed worker on OOM",
           "[.][host_allocation_fault][exchange_allocation_fault][local_runtime_oom]")
 {
@@ -268,7 +349,7 @@ struct blocked_receiver final : local_inbound {
   void on_end(worker_t, end_offer& offer) override { (void)offer.commit(); }
 };
 
-void submit_adapter(exchange_background& service,
+void submit_adapter(impl::retirement_executor& executor,
                     impl::attempt_directory::attempt_guard pin,
                     std::function<void()> block)
 {
@@ -276,7 +357,129 @@ void submit_adapter(exchange_background& service,
   r->block = std::move(block);
   impl::receiver_list receivers;
   receivers.emplace_back(std::move(pin), std::move(r));
-  service.executor.submit(receivers);
+  executor.submit(receivers);
+}
+
+// Drive scale() ourselves while the two warm workers cannot take the next job.
+struct busy_pool {
+  std::atomic<unsigned> entered{};
+  std::atomic<bool> release{};
+  impl::cancellation_queue wake;
+  impl::retirement_capacity capacity{4};
+  std::shared_ptr<impl::attempt_directory> dir = std::make_shared<impl::attempt_directory>();
+  impl::attempt_directory::attempt_guard pin =
+    dir->acquire(dir->register_attempt(a.execution).handle, a.execution);
+  impl::retirement_executor pool{4, wake, capacity};
+
+  void submit(std::function<void()> job)
+  {
+    submit_adapter(pool, dir->retain(pin.attempt()), std::move(job));
+  }
+  void occupy()
+  {
+    for (int i = 0; i < 2; ++i)
+      submit([this] {
+        ++entered;
+        release.wait(false);
+      });
+    REQUIRE(wait_until([&] { return entered == 2; }));
+  }
+  ~busy_pool()
+  {
+    release = true;
+    release.notify_all();
+  }
+};
+
+TEST_CASE("Elastic workers survive persistent host OOM during growth and idle exit",
+          "[.][host_allocation_fault][exchange_allocation_fault][local_runtime_oom]")
+{
+  if (sirius::test::run_isolated()) return;
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  REQUIRE(fault::supports_persistence());
+  std::atomic<bool> failed{};
+  std::atomic<unsigned> calls{}, armed{};
+  busy_pool busy;
+  busy.occupy();
+  busy.submit([&] { ++calls; });
+  // Sweep until the first ordinal past thread construction. No Catch allocations while armed.
+  for (unsigned ordinal = 1;; ++ordinal) {
+    CAPTURE(ordinal);
+    failed = false;
+    fault inject(fault::every_allocation_scope, ordinal);
+    inject.persist(failed);
+    auto retry = busy.pool.scale();
+    (void)inject.stop();
+    if (!failed) {
+      REQUIRE(ordinal > 1);
+      break;
+    }
+    REQUIRE(retry != impl::retirement_executor::clock::time_point::max());
+    REQUIRE(busy.pool.size() == 2);
+    REQUIRE(calls == 0);
+  }
+  REQUIRE(wait_until([&] { return calls == 1; }));
+  // Arm the elastic worker itself. After each failed exit it must run the next job
+  // without another scale() call. Successful exit ends the sweep.
+  for (unsigned ordinal = 1;; ++ordinal) {
+    CAPTURE(ordinal);
+    busy.submit([&, ordinal] {
+      thread_local std::optional<fault> inject;
+      failed = false;
+      inject.emplace(fault::every_allocation_scope, ordinal);
+      inject->persist(failed);
+      ++armed;
+    });
+    REQUIRE(wait_until([&] { return armed == ordinal; }));
+    REQUIRE(wait_until([&] { return failed || busy.pool.size() == 2; }));
+    if (!failed) {
+      REQUIRE(ordinal > 1);
+      break;
+    }
+    REQUIRE(busy.pool.size() == 3);
+  }
+  CHECK(calls == 1);
+}
+
+TEST_CASE("Elastic worker slots stay occupied until thread-local destruction finishes",
+          "[exchange][local_runtime][retirement_stress]")
+{
+  if (sirius::test::run_isolated()) return;
+  std::atomic<unsigned> exiting{}, calls{};
+  std::atomic<bool> resume{};
+  busy_pool busy;
+  busy.occupy();
+  absl::Cleanup unblock = [&] {
+    resume = true;
+    resume.notify_all();
+  };
+  for (unsigned i = 1; i <= impl::retirement_policy::limit - 2; ++i) {
+    busy.submit([&] {
+      struct barrier {
+        std::atomic<unsigned>& exiting;
+        std::atomic<bool>& resume;
+        ~barrier()
+        {
+          ++exiting;
+          resume.wait(false);
+        }
+      };
+      thread_local barrier at_exit{exiting, resume};
+      (void)at_exit;
+    });
+    busy.pool.scale();
+    REQUIRE(wait_until([&] { return exiting == i; }));
+  }
+  busy.submit([&] { ++calls; });
+  CHECK(busy.pool.scale() != impl::retirement_executor::clock::time_point::max());
+  CHECK(busy.pool.size() == 2);
+  CHECK(calls == 0);
+  std::move(unblock).Invoke();
+  REQUIRE(wait_until([&] {
+    busy.pool.scale();
+    return calls == 1;
+  }));
 }
 
 TEST_CASE("The host keeps two warm workers and reserves independent release turns",
@@ -294,32 +497,26 @@ TEST_CASE("The host keeps two warm workers and reserves independent release turn
   bool delayed = GENERATE(false, true);
   auto service = make_exchange_background(delayed ? 7 : 4);
   CHECK(service->executor.size() == 2);
-  auto dir  = std::make_shared<impl::attempt_directory>();
-  auto pin  = dir->acquire(dir->register_attempt(a.execution).handle, a.execution);
-  auto wait = [&](auto predicate) {
-    auto until = std::chrono::steady_clock::now() + 3s;
-    while (!predicate() && std::chrono::steady_clock::now() < until)
-      std::this_thread::sleep_for(1ms);
-    return predicate();
-  };
+  auto dir = std::make_shared<impl::attempt_directory>();
+  auto pin = dir->acquire(dir->register_attempt(a.execution).handle, a.execution);
 
   absl::Cleanup unblock = [&] { done.set_value(); };
   for (unsigned i = 0; i < 2; ++i)
-    submit_adapter(*service, dir->retain(pin.attempt()), block);
+    submit_adapter(service->executor, dir->retain(pin.attempt()), block);
   if (delayed) {
     std::array<impl::generation_slot, 7> slots;
     std::vector<impl::retirement_capacity::permit> permits;
     for (auto& slot : slots)
       permits.push_back(service->capacity->try_reserve(slot));
-    submit_adapter(*service, dir->retain(pin.attempt()), block);
-    REQUIRE(wait([&] { return entered == 3; }));
+    submit_adapter(service->executor, dir->retain(pin.attempt()), block);
+    REQUIRE(wait_until([&] { return entered == 3; }));
     auto peer     = dir->register_attempt({772, 1});
     auto released = std::make_shared<std::promise<void>>();
     auto finished = released->get_future();
-    submit_adapter(*service, dir->acquire(peer.handle, peer.handle.execution()), [released] {
-      released->set_value();
-    });
-    REQUIRE(wait([&] { return service->executor.size() == 4; }));
+    submit_adapter(service->executor,
+                   dir->acquire(peer.handle, peer.handle.execution()),
+                   [released] { released->set_value(); });
+    REQUIRE(wait_until([&] { return service->executor.size() == 4; }));
     // Keep the fourth task queued for longer than the elastic idle timeout.
     REQUIRE(finished.wait_for(1200ms) == std::future_status::timeout);
     permits.pop_back();  // No other submission or timer may be needed for progress.
@@ -338,13 +535,13 @@ TEST_CASE("The host keeps two warm workers and reserves independent release turn
     notice.front().owner             = dir;
     notice.front().report.generation = pin.attempt();
     service->executor.submit(notice);
-    REQUIRE(wait([&] { return entered == 5; }));
+    REQUIRE(wait_until([&] { return entered == 5; }));
     CHECK(service->executor.size() >= 5);
     CHECK(service->executor.size() <= 10);
   }
   std::move(unblock).Invoke();
   REQUIRE(dir->wait_drained(2s));
-  REQUIRE(wait([&] { return service->executor.size() == 2; }));
+  REQUIRE(wait_until([&] { return service->executor.size() == 2; }));
   service.reset();
   CHECK_FALSE(timed_out.load());
 }

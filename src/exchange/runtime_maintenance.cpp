@@ -263,21 +263,23 @@ bool runtime_maintenance::poll_expiry()
 {
   auto guard = directory->try_enter_host_callback();
   if (!guard) return false;
-  {
+  if (!poll_remaining) {
+    // Bound the whole round as well as each slice. New timers past the cursor
+    // must not indefinitely postpone revisiting an earlier, now overdue inbox.
     std::lock_guard lock{timer_mutex};
-    if (timers.empty()) {
-      poll_cursor.reset();
-      return false;
-    }
+    poll_cursor.reset();
+    poll_remaining = timers.size();
+    if (!poll_remaining) return false;
   }
   auto now = opts.now();
-  for (unsigned i = 0; i < 32; ++i) {
+  for (unsigned i = 0; i < 32 && poll_remaining; ++i) {
     if (!expire_next(now, poll_cursor, true)) {
-      poll_cursor.reset();
-      return false;
+      poll_remaining = 0;
+      break;
     }
+    --poll_remaining;
   }
-  return true;
+  return poll_remaining != 0;
 }
 
 void runtime_maintenance::shutdown()
