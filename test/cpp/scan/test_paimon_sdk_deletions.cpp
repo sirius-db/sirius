@@ -81,8 +81,10 @@ std::shared_ptr<descriptor const> describe(std::string const& root,
   ReadContextBuilder read(root);
   if (pool) read.WithMemoryPool(pool);
   read.SetTableSchema(schema).SetOptions(opts).EnablePrefetch(false).SetReadFieldIds({0, 1});
-  return std::make_shared<descriptor>(take(
-    descriptor::Create(plan->Splits().front(), take(read.Finish()), FileReaderCapabilities{})));
+  auto builder = take(SplitReadDescriptorBuilder::Create(take(read.Finish())));
+  if (!builder) throw std::runtime_error("Missing Paimon descriptor builder");
+  return std::make_shared<descriptor>(
+    take(builder->Build(plan->Splits().front(), FileReaderCapabilities{})));
 }
 
 using namespace sirius::op::scan;
@@ -107,7 +109,9 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   // ALL selection cannot satisfy the later snapshot's three-file domain.
   REQUIRE(missing->GetReadType() == descriptor::ReadType::RAW_FILE);
   REQUIRE(missing->Files().size() == 1);
-  CHECK(take(missing->Files().front().ReadRowSelection()).type == paimon::RowSelection::Type::ALL);
+  auto all = take(missing->Files().front().ReadRowSelection());
+  CHECK(all.type == paimon::RowSelection::Type::ALL);
+  CHECK_FALSE(all.bitmap.has_value());
   auto plan = describe(fixture("history"), 6);
   REQUIRE(plan->GetReadType() == descriptor::ReadType::RAW_FILE);
   auto const& files = plan->Files();

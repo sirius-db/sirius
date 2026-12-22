@@ -24,6 +24,22 @@ inline void visit_positions(auto const& bitmap, int64_t rows, auto check_stop, a
     throw std::invalid_argument("Paimon row cardinality mismatch");
 }
 
+inline void validate_selection(auto const& selection)
+{
+  using type = paimon::RowSelection::Type;
+  switch (selection.type) {
+    case type::ALL:
+    case type::NONE:
+      if (selection.bitmap) throw std::invalid_argument("Unexpected Paimon row bitmap");
+      break;
+    case type::INCLUDE:
+    case type::EXCLUDE:
+      if (!selection.bitmap) throw std::invalid_argument("Missing Paimon row bitmap");
+      break;
+    default: throw std::invalid_argument("Unknown Paimon row selection");
+  }
+}
+
 // One bit means invisible. Always index by original int64 file positions,
 // including gaps between decoded row groups. ALL needs no dense allocation.
 inline std::optional<std::vector<uint8_t>> pack_selection(auto const& selection,
@@ -33,28 +49,22 @@ inline std::optional<std::vector<uint8_t>> pack_selection(auto const& selection,
 {
   check_stop();
   if (rows <= 0) throw std::invalid_argument("Invalid Paimon row domain");
-  using type         = paimon::RowSelection::Type;
-  auto const& bitmap = selection.bitmap;
-  auto const count   = bitmap.Cardinality();
-  switch (selection.type) {
-    case type::ALL:
-    case type::NONE:
-      if (count) throw std::invalid_argument("Unexpected Paimon row bitmap");
-      if (selection.type == type::ALL) return std::nullopt;
-      break;
-    case type::INCLUDE:
-    case type::EXCLUDE:
-      if (count < 0 || count > rows) throw std::invalid_argument("Invalid Paimon bitmap size");
-      break;
-    default: throw std::invalid_argument("Unknown Paimon row selection");
+  using type = paimon::RowSelection::Type;
+  validate_selection(selection);
+  if (selection.type == type::ALL) return std::nullopt;
+  if (selection.bitmap) {
+    auto count = selection.bitmap->Cardinality();
+    if (count < 0 || count > rows) throw std::invalid_argument("Invalid Paimon bitmap size");
   }
   auto bytes = uint64_t(rows / 8) + (rows % 8 != 0);
   if (bytes > budget) throw std::length_error("Paimon row bitmap budget exceeded");
   bool invert = selection.type == type::NONE || selection.type == type::INCLUDE;
   std::vector<uint8_t> bits(bytes, invert ? 0xff : 0);
   if (rows % 8) bits.back() &= uint8_t((1u << (rows % 8)) - 1);
-  visit_positions(
-    bitmap, rows, check_stop, [&](int64_t pos) { bits[pos / 8] ^= uint8_t(1u << (pos % 8)); });
+  if (selection.bitmap)
+    visit_positions(*selection.bitmap, rows, check_stop, [&](int64_t pos) {
+      bits[pos / 8] ^= uint8_t(1u << (pos % 8));
+    });
   check_stop();
   return bits;
 }
