@@ -265,11 +265,13 @@ struct local_exchange_runtime::core {
     } catch (...) {
       return reject(std::current_exception());
     }
+    // A concurrent attach or drain may see the batch as soon as we unlock.
+    bool const wake  = frame && frame->admission.release_producer_slot();
     bool const drain = inbox->claim_drain();
     lock.unlock();
-    // Enqueue transferred the owner, budget and retirement permit. Release
-    // producer capacity outside the inbox lock and before synchronous delivery.
-    if (frame) frame->admission.finish_production();
+    if (frame && opts.hooks.on_after_batch_enqueue)
+      opts.hooks.on_after_batch_enqueue(inbox->key, sequence);
+    if (wake) attempt->gate->capacity_change.notify();
     if (drain) drain_inbox_claimed(attempt, inbox, /*rethrow_callback_exception=*/false);
     return {};
   }
@@ -495,9 +497,9 @@ ingress_result local_channel::state::preflight(admission& slot,
                 .error;
     }
     if (!error) {
-      if (attempt->active_producers >= runtime->opts.max_pending_producers_per_attempt)
+      if (attempt->active_producers.load() >= runtime->opts.max_pending_producers_per_attempt)
         return ingress_result::would_block;
-      ++attempt->active_producers;
+      attempt->active_producers.fetch_add(1);
       slot.producer_limit = runtime->opts.max_pending_producers_per_attempt;
       return ingress_result::accepted;
     }
@@ -508,13 +510,15 @@ ingress_result local_channel::state::preflight(admission& slot,
     .result;
 }
 
-void detail::delivery_admission::finish_production() noexcept
+bool detail::delivery_admission::release_producer_slot() noexcept
 {
   auto const limit = std::exchange(producer_limit, 0);
-  if (!limit) return;
-  auto& attempt = *guard.attempt();
-  std::lock_guard lock{attempt.mutex};
-  if (attempt.active_producers-- == limit) attempt.gate->capacity_change.notify();
+  return limit && guard.attempt()->active_producers.fetch_sub(1) == limit;
+}
+
+void detail::delivery_admission::finish_production() noexcept
+{
+  if (release_producer_slot()) guard.attempt()->gate->capacity_change.notify();
 }
 
 // The producer may outlive the host execution window. Never resolve a reused

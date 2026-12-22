@@ -18,6 +18,7 @@
 
 #include "exchange/local_exchange_budget.hpp"
 
+#include <cstdint>
 #include <stdexcept>
 
 namespace sirius::exchange {
@@ -32,7 +33,9 @@ class exchange_background;
 [[nodiscard]] std::shared_ptr<exchange_background> make_exchange_background(
   unsigned slots = 4, std::chrono::milliseconds claim_timeout = std::chrono::seconds{1});
 
+/// send() and send_prepared() throw this only when their own reservation is refused.
 /// Retry with the original owner and position when host capacity becomes available.
+/// These calls wrap the same exception from a callback or a stored failure.
 struct exchange_would_block : std::exception {
   char const* what() const noexcept override { return "local exchange: retirement capacity busy"; }
 };
@@ -52,6 +55,8 @@ struct local_runtime_options {
     std::function<void(inbox_key const&, worker_t, bool /*is_end*/)> on_before_inbox_publish;
     /// Invoked inside the inbox right before pushing a queued event, to test exception rollback.
     std::function<void(inbox_key const&, worker_t, bool /*is_end*/)> on_before_enqueue;
+    /// After unlocking a committed batch, before this sender continues. Must not throw.
+    std::function<void(inbox_key const&, std::uint64_t)> on_after_batch_enqueue;
   };
 
   local_exchange_limits limits;
