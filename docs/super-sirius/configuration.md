@@ -1623,7 +1623,7 @@ Sirius). Sirius is pinned to the Meld commit `SIRIUS_MELD_COMMIT` in
 | `fused_scan_max_selectivity` | 0.35 | Maximum surviving-row fraction for ordinary compaction. |
 | `fused_scan_full_route_max_selectivity` | 0.10 | Maximum surviving-row fraction when decoding full-width outputs. A batch that also has a dictionary output uses `fused_scan_max_selectivity` instead, if larger. |
 | `fused_scan_index_walk_max_selectivity` | 0.15 | Maximum surviving-row fraction for the survivor-index walk. |
-| `fused_scan_max_membership_sources` | 1 | Maximum join-filter probes carried by one decode; nonnegative integer. Zero disables these probes. |
+| `fused_scan_max_membership_sources` | 3 | Maximum join-filter probes carried by one decode; nonnegative integer. Zero disables these probes. |
 
 Selectivity thresholds must be finite and greater than zero; values above one are accepted,
 and a small positive index-walk threshold effectively disables that route.

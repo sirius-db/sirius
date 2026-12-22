@@ -3,6 +3,7 @@
 
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
+#include "codegen/plan/validity.hpp"
 #include "codegen/selection/decompression_pushdown_policy.hpp"
 #include "codegen/selection/selection.hpp"
 #include "codegen/util/cuda_check.hpp"
@@ -14,6 +15,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -300,6 +302,55 @@ std::unique_ptr<cudf::table> decode_table_columns(
   return std::make_unique<cudf::table>(session.finish());
 }
 
+// decode_table_columns, except that a slot whose @p kept entry holds a column takes it instead of
+// decoding. A kept column holds the walk's null-free values, owned by its lane in @p kept_lanes
+// and completed; its validity is attached here.
+std::unique_ptr<cudf::table> decode_table_columns_keeping(
+  compressed_table const& table,
+  std::span<std::size_t const> selected,
+  std::span<decode_predicate const> predicates,
+  std::vector<std::unique_ptr<cudf::column>>& kept,
+  std::span<::cuda::stream_ref const> kept_lanes,
+  std::span<const ::cuda::stream_ref> streams,
+  ::cuda::mr::device_resource_ref mr,
+  std::span<const std::optional<cudf::data_type>> output_types)
+{
+  auto const takes_kept = [&](std::size_t i) {
+    return kept[i] != nullptr && (predicates.empty() || !predicates[i].active());
+  };
+  std::vector<std::size_t> rest;
+  std::vector<decode_predicate> rest_predicates;
+  std::vector<std::optional<cudf::data_type>> rest_types;
+  for (std::size_t i = 0; i < selected.size(); ++i) {
+    if (takes_kept(i)) continue;
+    rest.push_back(selected[i]);
+    if (!predicates.empty()) rest_predicates.push_back(predicates[i]);
+    // The scan supplies types for its delivered prefix only; trailing filter-only columns have
+    // none.
+    if (!output_types.empty())
+      rest_types.push_back(i < output_types.size() ? output_types[i] : std::nullopt);
+  }
+  std::vector<std::unique_ptr<cudf::column>> decoded;
+  if (!rest.empty()) {
+    decoded =
+      decode_table_columns(table, rest, rest_predicates, streams, mr, rest_types)->release();
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns(selected.size());
+  std::vector<::cuda::stream_ref> lanes;
+  std::size_t next = 0;
+  for (std::size_t i = 0; i < selected.size(); ++i) {
+    if (!takes_kept(i)) {
+      columns[i] = std::move(decoded[next++]);
+      continue;
+    }
+    attach_validity(*kept[i], table.columns[selected[i]].plan_tree->validity, kept_lanes[i], mr);
+    columns[i] = std::move(kept[i]);
+    lanes.push_back(kept_lanes[i]);
+  }
+  throw_if_cuda_error(synchronize_distinct(lanes), "decompress: kept key validity");
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
 std::vector<std::size_t> all_columns(compressed_table const& table)
 {
   std::vector<std::size_t> selected(table.num_columns());
@@ -314,11 +365,10 @@ std::vector<std::size_t> all_columns(compressed_table const& table)
 //           streams; stream 0 waits on the others (events, no host sync),
 //           AND-combines, counts (per-chunk popcount + CUB scan -> chunk_offsets)
 //           and D2H's the survivor count — the one added host sync, and it
-//           gates wave-2 allocations. Membership probes are wave-1 sources
-//           only when there is no range, BOOL8, or keep-mask source;
-//           otherwise they run after the combine and before the count, one
-//           at a time on stream 0, each given the running combined mask as
-//           its prior.
+//           gates wave-2 allocations. Membership probes run after the combine
+//           and before the count, one at a time on stream 0, each given the
+//           running combined mask as its prior; with no range, BOOL8, or
+//           keep-mask source, the first probe is a wave-1 source instead.
 //   wave 2: compactable columns decode straight to survivor width; the rest
 //           decode full width and gather to survivor rows on their own
 //           streams, in parallel, each waiting first for the gather map
@@ -351,13 +401,17 @@ std::vector<std::size_t> all_columns(compressed_table const& table)
 // A semantic precondition or completed selectivity decision may decline this
 // optimization. Execution failures drain the phase and propagate unchanged;
 // allocation, compilation, and device errors never become ordinary-decode retries.
+// A decline after wave 1 leaves in @p kept_keys, by slot, the key columns wave 1 decoded for
+// `full` outputs, with their lanes in @p kept_lanes, for decode_table_columns_keeping.
 std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
   compressed_table const& table,
   std::span<const std::size_t> selected,
   sirius::codegen::scan_filter_request const& request,
   sirius::codegen::scan_filter_result& result,
   std::span<const ::cuda::stream_ref> streams,
-  ::cuda::mr::device_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr,
+  std::vector<std::unique_ptr<cudf::column>>& kept_keys,
+  std::vector<::cuda::stream_ref>& kept_lanes)
 {
   namespace sc = sirius::codegen;
 
@@ -423,11 +477,6 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     auto const& col = table.columns[idx];
     if (!col.plan_tree || col.num_rows != num_rows)
       return refuse("selected column missing plan_tree or row-count mismatch");
-    // A compacted decode returns the surviving rows while the stored bitmask
-    // still spans the whole chunk, and nothing on this path compacts one against
-    // the other. Refused here, before any device work, rather than as a
-    // per-column failure that unwinds the whole batch mid-flight.
-    if (!col.plan_tree->validity.empty()) return refuse("selected column is nullable");
   }
   for (auto const& f : request.filters) {
     if (f.column >= selected.size()) return refuse("filter directive column out of range");
@@ -468,6 +517,15 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     bool8_of_slot[request.bool8_filters[b].column] = static_cast<int>(b);
   }
 
+  // Delivered value outputs whose plan stores validity. Wave 2 decodes their null-free values and
+  // the stored bitmask is compacted against the same mask. A BOOL8 answer needs neither: it is
+  // gathered from a full-width result that already carries the column's validity.
+  std::vector<std::size_t> nullable_outputs;
+  for (std::size_t i = 0; i < delivered; ++i) {
+    if (!is_bool8_slot[i] && !table.columns[selected[i]].plan_tree->validity.empty())
+      nullable_outputs.push_back(i);
+  }
+
   // Static check, zero-cost: a requested compacted route must match the plan's
   // own; `full` is admitted for anything and takes the wave-2 full-decode +
   // survivor-gather path, with its economics enforced once the survivor count
@@ -482,14 +540,32 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     routes[f.column] = sc::decode_route::bitpack_mask;
   for (size_t i = 0; i < selected.size(); ++i) {
     if (is_bool8_slot[i]) continue;  // the slot's output is the compacted BOOL8 answer
-    // `full` is always available — every plan decodes full width, and a
-    // null-masked column declines the batch rather than corrupting it. Any
+    // `full` is always available — every plan decodes full width. Any
     // other requested route must be the one this plan
     // supports; one probe answers that, so a route and a capability cannot
     // disagree.
     if (routes[i] == sc::decode_route::full) { continue; }
     if (routes[i] != probe_column(*table.columns[selected[i]].plan_tree).compact_route) {
       return refuse("requested decode route does not match the column's plan shape");
+    }
+  }
+
+  // Wave 1 decodes a membership key column full width to probe it, the same walk a `full` output
+  // runs. The first probe of a delivered `full` slot keeps that column: wave 2 gathers its
+  // survivors instead of decoding it again, and a declined batch hands it to the plain decode.
+  kept_keys.clear();
+  kept_keys.resize(selected.size());
+  kept_lanes.assign(selected.size(), streams.front());
+  std::vector<char> keeps_keys(k_member, 0);
+  {
+    std::vector<char> claimed(selected.size(), 0);
+    for (size_t m = 0; m < k_member; ++m) {
+      auto const slot = request.membership_filters[m].column;
+      if (slot >= delivered || is_bool8_slot[slot] || routes[slot] != sc::decode_route::full ||
+          claimed[slot] || wants_dictionary_output(request.output_types, slot))
+        continue;
+      claimed[slot] = 1;
+      keeps_keys[m] = 1;
     }
   }
 
@@ -581,17 +657,27 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
         predicate_result{decode_predicate{directive.equals_any}, next_destination()},
         {}});
     }
-    // With another mask source to prime a prior from (a static range/bool8 strip or the
-    // positional keep mask), membership probes run sequentially on s0 after the combine, so dead
-    // rows skip the set/Bloom lookup. Otherwise they run concurrently here, prior-free.
-    bool const sequential_membership = k_member > 0 && (k_range + k_bool8 > 0 || has_keep_mask);
+    // Membership probes run sequentially on s0 after the combine, each given the running mask as
+    // its prior, so dead rows skip the set/Bloom lookup. With no static source to prime that prior
+    // (a range/bool8 strip or the positional keep mask), the first probe runs here, prior-free, and
+    // primes it: probing every row once per filter would cost more than the decode.
+    bool const static_prior          = k_range + k_bool8 > 0 || has_keep_mask;
+    std::size_t const first_cascaded = static_prior ? 0 : std::min<std::size_t>(k_member, 1);
+    bool const sequential_membership = first_cascaded < k_member;
     // Which membership probes ran, by request position, for the measurement.
     std::vector<bool> member_ran(k_member, false);
-    for (size_t m = 0; !sequential_membership && m < k_member; ++m) {
-      auto const& directive = request.membership_filters[m];
-      auto const& column    = table.columns[selected[directive.column]];
-      auto const status     = wave1.append(mask_decode_request{
-        *column.plan_tree, membership_source{directive.probe, column.dtype}, next_destination()});
+    for (size_t m = 0; m < first_cascaded; ++m) {
+      auto const& directive               = request.membership_filters[m];
+      auto const& column                  = table.columns[selected[directive.column]];
+      std::unique_ptr<cudf::column>* keys = nullptr;
+      if (keeps_keys[m]) {
+        keys                         = &kept_keys[directive.column];
+        kept_lanes[directive.column] = wave1.next_stream();
+      }
+      auto const status = wave1.append(
+        mask_decode_request{*column.plan_tree,
+                            membership_source{directive.probe, column.dtype, nullptr, keys},
+                            next_destination()});
       declined_members += status == mask_source_status::DECLINED;
       member_ran[m] = status != mask_source_status::DECLINED;
     }
@@ -629,29 +715,29 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
       mask_ptrs.push_back(keep_dst);
     }
 
-    // ── Membership measurement counters on s0, copied back by the CNT wave's host sync. Counter m
-    // holds the rows that pass every probe up to m (concurrent probes; their masks are counted
-    // before the combine overwrites source 0), or, for the cascade, counter 0 holds its input and
-    // counter m + 1 the rows that pass every probe up to m.
-    bool const measure_members = request.measure_membership && k_member > 0;
+    // ── Counters on s0, copied back by the CNT wave's host sync. With the membership measurement,
+    // counter m holds the rows that pass every probe up to m when the first probe primes the
+    // cascade, or, behind a static prior, counter 0 holds the cascade's input and counter m + 1
+    // the rows that pass every probe up to m. After those, one counter per nullable output holds
+    // its valid survivors, which gives its null count.
+    bool const measure_members   = request.measure_membership && k_member > 0;
+    std::size_t const valid_base = measure_members ? k_member + 1 : 0;
     rmm::device_buffer member_counters;
     std::vector<std::uint32_t> member_counts;
     auto member_counter = [&](std::size_t index) {
       return static_cast<std::uint32_t*>(member_counters.data()) + index;
     };
-    if (measure_members) {
-      member_counts.resize(k_member + 1);
+    if (valid_base + nullable_outputs.size() > 0) {
+      member_counts.resize(valid_base + nullable_outputs.size());
       member_counters = rmm::device_buffer(member_counts.size() * sizeof(std::uint32_t), s0, mr);
-      if (cudaMemsetAsync(member_counters.data(), 0, member_counters.size(), s0.get()) !=
-          cudaSuccess) {
-        throw plan_error("filtered decode: membership counter reset failed");
-      }
-      std::vector<std::uint32_t const*> ran_masks;
-      for (size_t m = 0; !sequential_membership && m < k_member; ++m) {
+      throw_if_cuda_error(
+        cudaMemsetAsync(member_counters.data(), 0, member_counters.size(), s0.get()),
+        "filtered decode: counter reset");
+    }
+    if (measure_members) {
+      for (size_t m = 0; m < first_cascaded; ++m) {
         if (!member_ran[m]) continue;
-        ran_masks.push_back(mask_ptrs[m]);
-        sc::count_masked_rows(
-          ran_masks.data(), static_cast<int>(ran_masks.size()), alloc_words, member_counter(m), s0);
+        sc::count_masked_rows(&mask_ptrs[m], 1, alloc_words, member_counter(m), s0);
       }
     }
 
@@ -668,19 +754,21 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     std::optional<decode_session> cascade;
     if (sequential_membership) {
       std::array<std::uint32_t const*, 1> const cascade_input{combined};
-      if (measure_members) {
+      if (measure_members && static_prior) {
         sc::count_masked_rows(cascade_input.data(), 1, alloc_words, member_counter(0), s0);
       }
       cascade.emplace(std::span{&s0, 1}, mr);
       rmm::device_buffer membership_scratch(mask_bytes, s0, mr);
       auto* member_words = static_cast<std::uint32_t*>(membership_scratch.data());
       std::array<std::uint32_t const*, 2> const and_sources{combined, member_words};
-      for (size_t m = 0; m < k_member; ++m) {
+      for (size_t m = first_cascaded; m < k_member; ++m) {
         auto const& directive = request.membership_filters[m];
         auto const& column    = table.columns[selected[directive.column]];
+        auto* const keys      = keeps_keys[m] ? &kept_keys[directive.column] : nullptr;
+        if (keys != nullptr) kept_lanes[directive.column] = s0;
         if (cascade->append(
               mask_decode_request{*column.plan_tree,
-                                  membership_source{directive.probe, column.dtype, combined},
+                                  membership_source{directive.probe, column.dtype, combined, keys},
                                   {member_words, num_rows}}) == mask_source_status::DECLINED) {
           ++declined_members;
           continue;
@@ -688,7 +776,8 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
         member_ran[m] = true;
         sc::combine_masks_and(combined, and_sources.data(), 2, alloc_words, s0);
         if (measure_members) {
-          sc::count_masked_rows(cascade_input.data(), 1, alloc_words, member_counter(m + 1), s0);
+          sc::count_masked_rows(
+            cascade_input.data(), 1, alloc_words, member_counter(static_prior ? m + 1 : m), s0);
         }
       }
     }
@@ -722,6 +811,10 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     // the combine and the cascade have completed, so per_filter teardown is safe.
     sc::selection_mask sel{
       combined, num_rows, -1, static_cast<std::uint32_t*>(result.chunk_offsets.data())};
+    for (std::size_t j = 0; j < nullable_outputs.size(); ++j) {
+      auto const& validity = table.columns[selected[nullable_outputs[j]]].plan_tree->validity;
+      sc::count_valid_survivors(sel, validity.words(), member_counter(valid_base + j), s0);
+    }
     sc::run_selection_cnt(sel, s0, mr, {member_counter(0), member_counts});
     // CNT is the genuine host observation. finish also checks external phase work after request
     // submission before publishing the dual-delivery BOOL8 owners.
@@ -731,12 +824,12 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     result.membership_probes_applied = k_member - declined_members;
     if (measure_members && declined_members < k_member) {
       // Each probe saw the rows every earlier probe that ran kept.
-      int64_t rows_in           = sequential_membership ? member_counts[0] : num_rows;
+      int64_t rows_in           = static_prior ? member_counts[0] : num_rows;
       result.membership_rows_in = rows_in;
       result.membership_probe_rows.resize(request.membership_filters.size());
       for (size_t m = 0; m < k_member; ++m) {
         if (!member_ran[m]) continue;
-        int64_t const rows_out          = member_counts[sequential_membership ? m + 1 : m];
+        int64_t const rows_out          = member_counts[static_prior ? m + 1 : m];
         result.membership_probe_rows[m] = {rows_in, rows_out};
         rows_in                         = rows_out;
       }
@@ -851,6 +944,22 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
       index_lanes.push_back(lane);
     };
 
+    // The survivors' validity of each nullable output, on s0 beside the indices. The decodes below
+    // leave their outputs null-free, and these masks are attached once they complete.
+    std::vector<::cuda::device_buffer<cudf::bitmask_type>> output_masks;
+    std::vector<cudf::size_type> output_null_counts;
+    if (sel.survivor_count > 0) {
+      auto const survivors = static_cast<cudf::size_type>(sel.survivor_count);
+      for (std::size_t j = 0; j < nullable_outputs.size(); ++j) {
+        auto const& validity = table.columns[selected[nullable_outputs[j]]].plan_tree->validity;
+        auto& mask           = output_masks.emplace_back(
+          cudf::create_null_mask(survivors, cudf::mask_state::ALL_NULL, s0, mr));
+        sc::compact_validity(sel, validity.words(), mask.data(), s0);
+        output_null_counts.push_back(survivors -
+                                     static_cast<cudf::size_type>(member_counts[valid_base + j]));
+      }
+    }
+
     // Wave 2 decodes only the delivered prefix to survivor rows. Columns past it may have supplied
     // wave-1 filters but need no value decode or gather. Compacted routes decode compacted in the
     // kernel; `full` routes decode full width and gather in the same request, releasing the
@@ -878,6 +987,21 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
         result.routes[i] = sc::decode_route::full;
         continue;
       }
+      if (kept_keys[i]) {
+        auto const lane = kept_lanes[i];
+        wait_for_indices(lane);
+        columns[i] = std::move(cudf::gather(cudf::table_view{{kept_keys[i]->view()}},
+                                            survivor_indices,
+                                            cudf::out_of_bounds_policy::DONT_CHECK,
+                                            lane,
+                                            mr)
+                                 ->release()
+                                 .front());
+        kept_keys[i].reset();
+        if (std::none_of(index_lanes.begin(), index_lanes.end(), same_stream(lane)))
+          index_lanes.push_back(lane);
+        continue;
+      }
       auto const& column = table.columns[selected[i]];
       decode_selection selection;
       selection.diagnostics        = request.fused_scan.diagnostics;
@@ -888,6 +1012,7 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
       selection.enumerate_by_index = index_walk_pick &&
                                      selection.route == sc::decode_route::bitpack_mask &&
                                      sel.survivor_count > 0;
+      selection.caller_reattaches_validity = !column.plan_tree->validity.empty();
       // Forward the caller's restore type only for a lossless widening of the stored type: same
       // DECIMAL scale, a wider signed integer, or TIMESTAMP_DAYS for a narrowed DATE.
       // Unsigned storage is excluded: the JIT decoder has no unsigned element types.
@@ -915,6 +1040,9 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     auto decoded = wave2.finish();
     for (std::size_t i = 0; i < decoded.size(); ++i)
       columns[decoded_positions[i]] = std::move(decoded[i]);
+    for (std::size_t j = 0; j < output_masks.size(); ++j)
+      columns[nullable_outputs[j]]->set_null_mask(std::move(output_masks[j]),
+                                                  output_null_counts[j]);
     // The session completed its own lanes; the indices kernel and the BOOL8 gathers are this
     // phase's work on s0 and the lanes in index_lanes.
     throw_if_cuda_error(synchronize_distinct(index_lanes), "filtered decode: gather completion");
@@ -924,12 +1052,13 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     result.keep_mask_applied = has_keep_mask;
     return columns;
   } catch (unsupported_nullable_selection const&) {
-    // Nulls in selected values or predicate ballots require a clean drain before declining row
-    // selection. A failed drain is a failure.
+    // A selection the decoder cannot align with a stored bitmask requires a clean drain before
+    // declining row selection. A failed drain is a failure.
     if (auto const status = synchronize_distinct(streams); status != cudaSuccess) {
       reset_result(sc::scan_filter_status::failed);
       throw_if_cuda_error(status, "simpatico: filtered decode cleanup");
     }
+    kept_keys.clear();
     reset_result(sc::scan_filter_status::refused);
     return refuse("row selection on a null-masked column is not supported");
   } catch (...) {
@@ -1141,6 +1270,12 @@ std::unique_ptr<cudf::column> decompress_column_rows(const compressed_table& tab
 {
   auto const* tree = column_plan(table, column_index, error_out, "decompress_column_rows");
   if (tree == nullptr) { return nullptr; }
+  if (!tree->validity.empty() && stripped_validity == nullptr) {
+    if (error_out) {
+      *error_out = "decompress_column_rows: a nullable column needs stripped_validity";
+    }
+    return nullptr;
+  }
   if (rows.num_rows < 0 || rows.num_rows > std::numeric_limits<cudf::size_type>::max() ||
       !rows.valid()) {
     if (error_out) { *error_out = "decompress_column_rows: the row set is not valid"; }
@@ -1178,6 +1313,12 @@ std::unique_ptr<cudf::column> decompress_column_compacted(
 {
   auto const* tree = column_plan(table, column_index, error_out, "decompress_column_compacted");
   if (tree == nullptr) { return nullptr; }
+  if (!tree->validity.empty() && stripped_validity == nullptr) {
+    if (error_out) {
+      *error_out = "decompress_column_compacted: a nullable column needs stripped_validity";
+    }
+    return nullptr;
+  }
   if (mask.words == nullptr || mask.chunk_offsets == nullptr || mask.survivor_count < 0) {
     if (error_out) {
       *error_out = "decompress_column_compacted: the mask has not been counted (no chunk_offsets)";
@@ -1291,7 +1432,10 @@ std::unique_ptr<cudf::table> decompress_scan_filter(
 {
   nvtx_scoped_range nvtx_range{"simpatico::decompress_table[scan_filter,streams]"};
   result = sirius::codegen::scan_filter_result{};
-  if (auto cols = try_decompress_fused(table, selected_columns, request, result, streams, mr)) {
+  std::vector<std::unique_ptr<cudf::column>> kept_keys;
+  std::vector<::cuda::stream_ref> kept_lanes;
+  if (auto cols = try_decompress_fused(
+        table, selected_columns, request, result, streams, mr, kept_keys, kept_lanes)) {
     if (request.fused_scan.diagnostics) {
       int n_a = 0, n_delta = 0, n_dict = 0, n_str_split = 0, n_b = 0;
       for (auto const t : result.routes) {
@@ -1326,16 +1470,26 @@ std::unique_ptr<cudf::table> decompress_scan_filter(
   // must NOT be a plain decode, or every declined batch would silently lose the
   // BOOL8-substitution win (q19 -21.4%). Re-express them as ordinary
   // decode_predicates so the fallback degrades to the substitution behaviour,
-  // never below it.
+  // never below it. Key columns a declined wave 1 already decoded are not decoded again.
+  std::vector<decode_predicate> predicates;
   if (!request.bool8_filters.empty()) {
-    std::vector<decode_predicate> predicates(selected_columns.size());
+    predicates.resize(selected_columns.size());
     for (auto const& b : request.bool8_filters) {
       if (b.column < predicates.size()) predicates[b.column].equals_any = b.equals_any;
     }
-    return decode_table_columns(
-      table, selected_columns, predicates, streams, mr, request.output_types);
   }
-  return decode_table_columns(table, selected_columns, {}, streams, mr, request.output_types);
+  if (std::ranges::any_of(kept_keys, [](auto const& keys) { return keys != nullptr; })) {
+    return decode_table_columns_keeping(table,
+                                        selected_columns,
+                                        predicates,
+                                        kept_keys,
+                                        kept_lanes,
+                                        streams,
+                                        mr,
+                                        request.output_types);
+  }
+  return decode_table_columns(
+    table, selected_columns, predicates, streams, mr, request.output_types);
 }
 
 std::unique_ptr<cudf::table> decompress_scan_filter(

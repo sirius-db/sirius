@@ -905,8 +905,8 @@ int main()
         auto const caps = simpatico::probe_column(*ct.columns[0].plan_tree);
         expect(caps.can_answer_equality,
                "dict_equality_nulls: nullable dictionary answers equality");
-        expect(caps.compact_route == sirius::codegen::decode_route::full,
-               "dict_equality_nulls: a nullable column never reports a compacted route");
+        expect(caps.compact_route == sirius::codegen::decode_route::dict_codes,
+               "dict_equality_nulls: validity does not change the compacted route");
 
         for (auto const& wanted : std::vector<std::vector<std::string>>{
                {"alpha"}, {"beta", "delta"}, {"alpha", "beta", "gamma", "delta"}, {"absent"}}) {

@@ -14,6 +14,10 @@
 //   * count_masked_rows : the rows set in the AND of a few masks, accumulated into
 //                         a device counter that run_selection_cnt can read back
 //                         with its host sync (the membership measurement).
+//   * and_validity_into_mask / count_valid_survivors / compact_validity : a
+//                         nullable column's stored bitmask against the mask —
+//                         nulls stop a filter source selecting, and a carried
+//                         column's validity is compacted to the survivors.
 //
 // CNT's shape is deliberate and was measured: one block per chunk is the
 // obvious form and the slow one; it is word-per-thread grid-stride with a warp
@@ -48,6 +52,7 @@
 // — but it is the one worth revisiting if cudf promotes it.
 
 #include "codegen/selection/selection.hpp"
+#include "codegen/util/cuda_check.hpp"
 #include "util/host_observation.hpp"
 
 #include <rmm/device_buffer.hpp>
@@ -265,6 +270,77 @@ __global__ void mask_from_bool8_kernel(uint8_t const* __restrict__ flags,
   }
 }
 
+// A zero mask word leaves the validity word unread: past the batch's rows every mask word is zero.
+__global__ void and_validity_kernel(uint32_t* __restrict__ words,
+                                    uint32_t const* __restrict__ validity,
+                                    int64_t num_words)
+{
+  int64_t const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t w = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; w < num_words;
+       w += stride) {
+    uint32_t const v = words[w];
+    if (v != 0) words[w] = v & validity[w];
+  }
+}
+
+__global__ void count_valid_survivors_kernel(uint32_t const* __restrict__ words,
+                                             uint32_t const* __restrict__ validity,
+                                             int64_t num_words,
+                                             uint32_t* __restrict__ count)
+{
+  int64_t const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  unsigned pc          = 0;
+  for (int64_t w = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; w < num_words;
+       w += stride) {
+    uint32_t const v = words[w];
+    if (v != 0) pc += __popc(v & validity[w]);
+  }
+  for (int o = 16; o; o >>= 1)
+    pc += __shfl_down_sync(kFullWarp, pc, o);
+  if ((threadIdx.x & 31) == 0 && pc != 0) atomicAdd(count, pc);
+}
+
+// Validity of the survivors, in survivor order. One warp per chunk, laid out like
+// mask_to_indices_kernel: lane l owns mask word l, and its survivors' validity bits are packed
+// into a run of popc(word) bits at the word's output position, which straddles at most two
+// output words.
+__global__ void compact_validity_kernel(uint32_t const* __restrict__ words,
+                                        uint32_t const* __restrict__ validity,
+                                        uint32_t const* __restrict__ chunk_offsets,
+                                        int64_t num_chunks,
+                                        uint32_t* __restrict__ out)
+{
+  int const lane               = threadIdx.x & 31;
+  int64_t const warps_per_grid = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+  int64_t warp                 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  for (; warp < num_chunks; warp += warps_per_grid) {
+    int64_t const w = warp * kWordsPerChunk + lane;
+    uint32_t wv     = words[w];
+    int const pc    = __popc(wv);
+    int x           = pc;
+    for (int o = 1; o < 32; o <<= 1) {
+      int const y = __shfl_up_sync(kFullWarp, x, o);
+      if (lane >= o) x += y;
+    }
+    if (wv != 0) {
+      uint32_t const vv = validity[w];
+      uint32_t packed   = 0;
+      for (int k = 0; wv != 0; ++k) {
+        int const b = __ffs(wv) - 1;
+        wv &= wv - 1u;
+        packed |= ((vv >> b) & 1u) << k;
+      }
+      int64_t const pos = static_cast<int64_t>(chunk_offsets[warp]) + (x - pc);
+      int const shift   = static_cast<int>(pos & 31);
+      if (uint32_t const low = packed << shift; low != 0) atomicOr(out + (pos >> 5), low);
+      if (shift != 0) {
+        if (uint32_t const high = packed >> (32 - shift); high != 0)
+          atomicOr(out + (pos >> 5) + 1, high);
+      }
+    }
+  }
+}
+
 // Chunk c is touched iff it holds a survivor, i.e. its offsets differ.
 __global__ void count_touched_kernel(uint32_t const* __restrict__ offsets,
                                      int64_t num_chunks,
@@ -410,6 +486,56 @@ void mask_to_row_indices(selection_mask const& mask,
   mask_to_indices_kernel<<<grid_for(nc, warps_per_block), kBlock, smem, stream.get()>>>(
     mask.words, mask.chunk_offsets, nc, out_indices);
   throw_on_cuda(cudaPeekAtLastError(), "mask_to_indices launch");
+}
+
+void and_validity_into_mask(uint32_t* mask_words,
+                            uint32_t const* validity,
+                            int64_t num_rows,
+                            ::cuda::stream_ref stream)
+{
+  if (mask_words == nullptr || num_rows <= 0)
+    throw std::runtime_error("selection_wave: and_validity_into_mask on an unbound mask");
+  int64_t const num_words = selection_mask::WordsFor(num_rows);
+  if (validity == nullptr) {
+    simpatico::throw_if_cuda_error(
+      cudaMemsetAsync(mask_words, 0, num_words * sizeof(uint32_t), stream.get()),
+      "all-null validity memset");
+    return;
+  }
+  and_validity_kernel<<<grid_for(num_words, kBlock), kBlock, 0, stream.get()>>>(
+    mask_words, validity, num_words);
+  simpatico::throw_if_cuda_error(cudaPeekAtLastError(), "and_validity launch");
+}
+
+void count_valid_survivors(selection_mask const& mask,
+                           uint32_t const* validity,
+                           uint32_t* count,
+                           ::cuda::stream_ref stream)
+{
+  if (mask.words == nullptr || count == nullptr)
+    throw std::runtime_error("selection_wave: count_valid_survivors on unbound buffers");
+  if (validity == nullptr || mask.num_rows <= 0) return;
+  int64_t const num_words = selection_mask::WordsFor(mask.num_rows);
+  count_valid_survivors_kernel<<<grid_for(num_words, kBlock), kBlock, 0, stream.get()>>>(
+    mask.words, validity, num_words, count);
+  simpatico::throw_if_cuda_error(cudaPeekAtLastError(), "count_valid_survivors launch");
+}
+
+void compact_validity(selection_mask const& mask,
+                      uint32_t const* validity,
+                      uint32_t* out_bitmask,
+                      ::cuda::stream_ref stream)
+{
+  if (mask.survivor_count < 0 || mask.chunk_offsets == nullptr)
+    throw std::runtime_error("selection_wave: compact_validity before CNT ran");
+  if (mask.survivor_count == 0 || validity == nullptr) return;
+  if (out_bitmask == nullptr)
+    throw std::runtime_error("selection_wave: compact_validity without an output bitmask");
+  int64_t const nc          = selection_mask::ChunksFor(mask.num_rows);
+  int const warps_per_block = kBlock / 32;
+  compact_validity_kernel<<<grid_for(nc, warps_per_block), kBlock, 0, stream.get()>>>(
+    mask.words, validity, mask.chunk_offsets, nc, out_bitmask);
+  simpatico::throw_if_cuda_error(cudaPeekAtLastError(), "compact_validity launch");
 }
 
 }  // namespace sirius::codegen

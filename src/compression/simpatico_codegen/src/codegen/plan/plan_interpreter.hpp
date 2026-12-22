@@ -220,8 +220,9 @@ struct column_decode_caps {
   ///                  in lockstep with the renderer's masked
   ///                  offsets-reconstruction coverage,
   ///   full         — everything else: decode full width, then gather.
-  /// A nullable column (non-empty PlanTree::validity) reports @c full throughout:
-  /// selection has no null model yet.
+  /// Validity (a non-empty PlanTree::validity) does not change the route: a
+  /// selection over a nullable column decodes the null-free values and needs
+  /// @c decode_selection::caller_reattaches_validity.
   sirius::codegen::decode_route compact_route = sirius::codegen::decode_route::full;
 
   /// The plan resolves a set-membership predicate WITHOUT materialising the
@@ -283,7 +284,7 @@ std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
 /// @p mask_words — NO column output is allocated or written. @p mask_words
 /// must hold ``selection_mask::AllocWordsFor(num_rows)`` words; every word of
 /// every covered chunk is written (out-of-range lanes ballot to 0, so tail
-/// bits are zero by construction). Returns false + @p error_out when the plan
+/// bits are zero by construction). A null row ballots 0. Returns false + @p error_out when the plan
 /// or destination fails host validation. Returns true only after mask writes complete.
 /// Execution failures throw; mask contents must not be used after a failed call.
 bool decompress_column_selection_mask(PlanTree const& tree,
