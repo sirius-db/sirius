@@ -55,7 +55,7 @@ struct planner {
   auto run(std::vector<int32_t> ids = {1, 0}) { return plan_paimon_append(metadata, ids, env, {}); }
 };
 
-#if defined(SIRIUS_PAIMON_READ_PLAN)
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
 constexpr auto planned = paimon_append_plan::decision::raw;
 TEST_CASE("Paimon authorizes only snapshot-bound and historical append snapshots",
           "[paimon_append_plan]")
@@ -72,7 +72,7 @@ TEST_CASE("Paimon plans bound and historical append snapshots without authorizin
     REQUIRE(plan->snapshot_id == snapshot);
     REQUIRE(plan->schema_id == 0);
     REQUIRE(plan->admission == planned);
-#if defined(SIRIUS_PAIMON_READ_PLAN)
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     REQUIRE(plan->raw_splits.size() == 1);
     auto const& split = *plan->raw_splits.front();
     REQUIRE(split.snapshot_id == snapshot);
@@ -118,7 +118,7 @@ void refuses(paimon_refusal expected, F call, char const* detail = nullptr)
   }
 }
 
-#if defined(SIRIUS_PAIMON_READ_PLAN)
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
 TEST_CASE("Paimon RAW keeps the grant and checks all writer fields for narrow projections",
           "[paimon_append_plan][paimon_descriptor]")
 {
@@ -309,7 +309,7 @@ TEST_CASE("Paimon rejects incompatible bindings and field maps before reading da
 }
 
 // The physical plan qualifies explicit codecs and dynamic packing directly.
-#ifdef SIRIUS_PAIMON_READ_PLAN
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
 constexpr auto option_route = paimon_split_decision::raw;
 #else
 constexpr auto option_route = paimon_split_decision::missing_split_eligibility;
@@ -388,7 +388,12 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
     bytes.replace(suffix, 8, ".unknown");
     std::ofstream(manifest, std::ios::binary) << bytes;
     p.metadata.path = copy.string();
-    REQUIRE_THROWS_WITH(p.run({0}), "Unsupported Paimon data file");
+    REQUIRE_THROWS_MATCHES(
+      p.run({0}), paimon_planning_error, Catch::Matchers::Message("Unsupported Paimon data file"));
+    REQUIRE(p.retained.expired());
+    fs::copy_file(
+      p.root / "manifest" / manifest.filename(), manifest, fs::copy_options::overwrite_existing);
+    REQUIRE(p.run({0})->admission == option_route);
   }
   REQUIRE(p.retained.expired());
 }
@@ -499,7 +504,7 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
                "manifest.format":"avro","merge-engine":"first-row"}})";
   keyed.partition_equals.emplace(2, 10);
   auto classify = [&] { return classify_paimon_read(keyed, {0, 1, 2}); };
-#if defined(SIRIUS_PAIMON_READ_PLAN)
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   auto multi = original;
   multi.schema_json =
     R"({"version":3,"id":0,"highestFieldId":3,"partitionKeys":["q","p"],"primaryKeys":[],

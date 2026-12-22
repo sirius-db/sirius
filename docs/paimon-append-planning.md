@@ -53,14 +53,17 @@ With the stock SDK below, every nonempty plan reports
 `missing_split_eligibility`. Its append-only `GetFileList()` supplies metadata
 for planning tests and cannot authorize a read.
 
-### Physical read plan
+### Split read descriptors
 
-When both `paimon/table/source/read_plan.h` and `read_plan_builder.h` are
-present in the same SDK include directory, CMake selects
-`SIRIUS_PAIMON_READ_PLAN` for SDKs with physical read support. The
-planner transfers one read context to `CreateReadPlan` for the entire
-snapshot. The SDK plan, physical plan, modules and pool reservation live
-through the final scheduled input.
+The native build uses the public
+[split descriptor API](https://github.com/apache/paimon-cpp/blob/b86b373d84e271a57568c797995eff9a23eb3c7c/include/paimon/table/source/split_read_descriptor.h).
+CMake detects `paimon/table/source/split_read_descriptor.h` and enables
+`SIRIUS_PAIMON_SPLIT_DESCRIPTOR`. Use the headers and shared libraries
+from the same installation. The planner runs one bound `TableScan` and
+passes a fresh read context to `SplitReadDescriptor::Create` for every
+split. All contexts use the same planning pool. The scan, descriptors,
+modules and pool reservation outlive the last scheduled input. A TABLE_READ
+decision on any split declines the whole native scan.
 
 For each file, the adapter resolves `FieldMapping()` against the SDK's
 `GetFileReadSchema()` and ordered `Partition()` tuple. It retains writer IDs
@@ -80,7 +83,7 @@ failed lookup authorizes filling NULL. A renamed writer can only supply a
 FILE slot with the same ID, type and nullability. The storage binding still
 qualifies only schema 0. Historical mappings are exercised in isolated
 consumer tests. Native SQL declines evolved snapshots, unrequested SDK
-dependencies, file predicates, mixed routes and non-independent splits.
+dependencies, file predicates and unsupported split types.
 The bound projection retains all SQL residual inputs through visibility.
 
 Append and MERGE require ALL. With `SIRIUS_PAIMON_DV`, keyed RAW files
@@ -98,8 +101,8 @@ execution failures cannot select this path.
 ### Native profiles
 
 Supply `SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if CMake cannot find the matching
-Arrow C headers. Native readers require the SDK's physical read plan API,
-including deletion-vector metadata and uniform merge capability. Stock
+Arrow C headers. Native readers require the split descriptor API and Zlib for
+index checksum validation. Stock
 SDK planning and the default SDK-disabled build remain available.
 
 * Append requires RAW files without row exclusions. Request all fields
@@ -113,9 +116,11 @@ SDK planning and the default SDK-disabled build remain available.
   The keyed RAW layout also serves deduplication with deletion vectors.
   Apply each file's mask in original file coordinates. A snapshot
   predating the first index can have no masks.
-* Other keyed reads request MERGE even for disjoint inputs. Preserve sections,
-  sorted runs and bucket identity within each partition.
-  Every file must occur exactly once.
+* Deduplicate without deletion vectors requests sequence number and row
+  kind explicitly. Preserve the SDK's MERGE sections and sorted runs. If
+  the SDK certifies RAW, pass each sorted file as a separate run to the
+  same reducer. Keep bucket identity within each partition. Every file
+  must occur exactly once.
 
 For partitioned inputs, pass BIGINT equality hints by field ID before
 planning and retain the SQL predicate. The SDK supplies constants in
@@ -187,6 +192,16 @@ group claim through the last use of its inputs and device outputs. Its
 release returns both credits and wakes a pending coordinator outside the lock.
 The coordinator stops new claims on cancellation. Retire claims outside
 its gate lock and drop both the bound plan and admission on rollback.
+
+The public descriptor hides individual deletion-vector lengths. For an
+indexed snapshot, divide the remaining SDK pool capacity by the preparation
+window to reserve concurrent jobs. The pool enforces the total limit on
+actual allocations. A large vector may borrow spare capacity. If the pool
+refuses a read, release partial allocations and retry once without other
+reads on that plan. A permanent refusal fails at read time. The trace's
+`peak_dv_bytes` counts reserved shares. Use pool statistics for actual
+SDK allocation peaks. Validate each index path, version, frame bounds and
+CRC on the lazy read. ALL selections require no dense bitmap.
 
 These checks cover declared charges and the lifetime of the original HOST
 reservation. They do not redirect SDK allocations into that reservation,

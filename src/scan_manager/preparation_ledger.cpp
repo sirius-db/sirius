@@ -495,6 +495,14 @@ uint64_t preparation_ledger::charged_bytes(w_permit const& permit) const
   std::lock_guard lock(state_->mutex);
   return add(permit.state_->temporary, state_->units.at(permit.state_->key).retained);
 }
+void preparation_ledger::hold_until_release(std::shared_ptr<void> statement_permit)
+{
+  if (!state_ || !statement_permit) throw std::logic_error("Missing statement permit");
+  std::lock_guard lock(state_->mutex);
+  if (state_->closed || !state_->grant || state_->grant->handle->statement_permit_)
+    throw std::logic_error("Expected a fresh statement reservation");
+  state_->grant->handle->statement_permit_ = std::move(statement_permit);
+}
 std::shared_ptr<void const> preparation_ledger::reservation_lifetime() const
 {
   if (!state_) return {};

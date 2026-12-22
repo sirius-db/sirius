@@ -4,7 +4,7 @@
 #include "op/scan/paimon/paimon_append_plan.hpp"
 
 #include <arrow/c/abi.h>
-#include <paimon/table/source/read_plan.h>
+#include <paimon/table/source/split_read_descriptor.h>
 #include <paimon/utils/special_field_ids.h>
 
 #include <algorithm>
@@ -14,7 +14,7 @@
 #include <string_view>
 
 namespace sirius::op::scan::physical_read {
-using reader  = paimon::SplitReadPlan::ReadType;
+using reader  = paimon::SplitReadDescriptor::ReadType;
 using source  = paimon::FieldReadInfo::Source;
 using special = paimon::SpecialFieldIds;
 
@@ -105,7 +105,6 @@ inline bool supports_merge(auto const& spec, std::string const& key)
 
 struct capabilities final : paimon::FileReaderCapabilities {
   capabilities(bool enabled, std::string const& key) : enabled(enabled), key(key) {}
-  bool RequiresMergeForPrimaryKeys() const override { return enabled; }
   bool SupportsMerge(paimon::MergeSpec const& spec) const override
   {
     return enabled && supports_merge(spec, key);
@@ -132,9 +131,29 @@ inline std::optional<paimon_parquet::file_mapping> map_file(auto const& file,
   auto fields         = schema(file.GetFileReadSchema());
   auto const& mapping = file.FieldMapping();
   if (mapping.size() != logical.size()) throw std::runtime_error("Incomplete Paimon field mapping");
+  auto const system = merge ? 2u : 0u;
+  if (merge) {
+    if (logical.size() < system) throw std::runtime_error("Incomplete Paimon MERGE schema");
+    // The SDK exports nullable system columns. The decoder checks actual
+    // non-null values before reduction. Require their exact source ordinals.
+    for (size_t i = logical.size() - system; i < logical.size(); ++i) {
+      auto const& m = mapping[i];
+      auto index    = static_cast<size_t>(m.source_index);
+      auto const& c = logical[i];
+      bool sequence = i == logical.size() - system;
+      if (c.id != (sequence ? special::SEQUENCE_NUMBER : special::VALUE_KIND) ||
+          c.name != (sequence ? "_SEQUENCE_NUMBER" : "_VALUE_KIND") ||
+          c.format != (sequence ? "l" : "c") || m.source != source::FILE ||
+          index >= fields.size() || fields[index] != c)
+        throw std::runtime_error("Invalid Paimon MERGE system field");
+    }
+  }
+  // Returning nullopt here would allow fallback for inconsistent file metadata.
+  if (file.FileFormat() != "parquet")
+    throw paimon_planning_error(paimon_refusal::unsupported, "Unsupported Paimon data file");
   file_mapping result;
-  bool supported = file.FileFormat() == "parquet";
-  for (size_t i = 0; i < mapping.size(); ++i) {
+  bool supported = true;
+  for (size_t i = 0; i < mapping.size() - system; ++i) {
     auto const& target = logical[i];
     auto const& m      = mapping[i];
     auto index         = static_cast<size_t>(m.source_index);
@@ -183,14 +202,7 @@ inline std::optional<paimon_parquet::file_mapping> map_file(auto const& file,
   }
   auto expected = std::count_if(
     mapping.begin(), mapping.end(), [](auto const& m) { return m.source == source::FILE; });
-  if (fields.size() != static_cast<size_t>(expected) + (merge ? 2 : 0)) supported = false;
-  if (merge) {
-    auto contains = [&](column const& c) {
-      return std::find(fields.begin(), fields.end(), c) != fields.end();
-    };
-    supported &= contains({special::SEQUENCE_NUMBER, "_SEQUENCE_NUMBER", "l", false}) &&
-                 contains({special::VALUE_KIND, "_VALUE_KIND", "c", false});
-  }
+  if (fields.size() != static_cast<size_t>(expected)) supported = false;
   if (!supported || file.GetPushDownPredicate()) return std::nullopt;
   return result;
 }
@@ -215,33 +227,21 @@ inline void keyed_projection(paimon_parquet::file_mapping& mapping, bool merge)
 // Return layouts only when every split qualifies. Split and file ordinals
 // match the retained SDK plan, including in the presence of packing.
 inline std::optional<paimon_parquet::plan_mappings> admit(
-  auto const& plan,
+  auto const& splits,
   size_t count,
   std::vector<paimon_plan_field> const& requested,
   std::vector<int32_t> const& partitions,
   auto const& caps,
   bool merge,
+  bool defer_selection,
   auto check_stop)
 {
   check_stop();
-  if (!plan.CanReadSplitsIndependently()) return std::nullopt;
-  if (plan.Splits().size() != count) throw std::runtime_error("Paimon split count changed");
+  if (splits.size() != count) throw std::runtime_error("Paimon split count changed");
   paimon_parquet::plan_mappings layouts;
-  if (!count) return layouts;
-  auto logical = schema(plan.GetReadSchema());
-  if (logical.size() < requested.size()) throw std::runtime_error("Incomplete Paimon read schema");
-  for (size_t i = 0; i < requested.size(); ++i) {
-    auto const& f = requested[i];
-    auto format   = f.type == "BIGINT"           ? "l"
-                    : f.type == "DECIMAL(12, 2)" ? "d:12,2"
-                    : f.type == "DECIMAL(15, 2)" ? "d:15,2"
-                                                 : nullptr;
-    if (!format) return std::nullopt;
-    if (logical[i] != column{f.id, f.name, format, f.nullable})
-      throw std::runtime_error("Paimon logical projection changed");
-  }
-  bool supported = logical.size() == requested.size();
-  for (auto const& split : plan.Splits()) {
+  layouts.reserve(count);
+  bool supported = true;
+  for (auto const& split : splits) {
     check_stop();
     auto type = split.GetReadType();
     if (type == reader::TABLE_READ) {
@@ -257,13 +257,28 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
     for (size_t i = 0; i < partitions.size(); ++i)
       if (split.Partition()[i].field_id != partitions[i])
         throw std::runtime_error("Paimon partition identity changed");
-    supported &= bool(info) == merge;
+    auto logical = schema(split.GetReadSchema());
+    if (logical.size() < requested.size())
+      throw std::runtime_error("Incomplete Paimon read schema");
+    for (size_t i = 0; i < requested.size(); ++i) {
+      auto const& f = requested[i];
+      auto format   = f.type == "BIGINT"           ? "l"
+                      : f.type == "DECIMAL(12, 2)" ? "d:12,2"
+                      : f.type == "DECIMAL(15, 2)" ? "d:15,2"
+                                                   : nullptr;
+      if (!format) return std::nullopt;
+      if (logical[i] != column{f.id, f.name, format, f.nullable})
+        throw std::runtime_error("Paimon logical projection changed");
+    }
+    auto expected = requested.size() + (merge ? 2u : 0u);
+    supported &= logical.size() == expected && (!info || merge);
     if (info) supported &= caps.SupportsMerge(info->merge_spec);
     auto& files = layouts.emplace_back();
     files.reserve(split.Files().size());
     for (auto const& file : split.Files()) {
       check_stop();
-      auto mapping = map_file(file, logical, split.Partition(), info != nullptr);
+      auto mapping =
+        map_file(file, logical, split.Partition(), merge && logical.size() == expected);
       // The storage binding still authenticates only schema 0. Never use
       // synthetic history or a renamed field to bypass that qualification.
       supported &= mapping.has_value() && file.FileMeta().schema_id == 0;
@@ -278,13 +293,11 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
       }
       // All versions must remain available for strict sequence validation.
       // Without the visibility decoder, RAW also requires an explicit ALL.
-      if (file.GetDeletionVector()) {
-#ifdef SIRIUS_PAIMON_DV
-        if (info) supported = false;
-#else
+      if (defer_selection && !merge && !info) {
+#ifndef SIRIUS_PAIMON_DV
         supported = false;
 #endif
-        continue;  // Never open an index before validating its binding.
+        continue;
       }
       auto selection = file.ReadRowSelection();
       if (!selection.ok() && selection.status().IsCancelled()) check_stop();
