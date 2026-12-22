@@ -150,6 +150,7 @@ duckdb::vector<duckdb::LogicalType> types_of(const sirius::Schema& schema)
       case sirius::DataType::boolean: types.push_back(duckdb::LogicalType::BOOLEAN); break;
       case sirius::DataType::int32: types.push_back(duckdb::LogicalType::INTEGER); break;
       case sirius::DataType::int64: types.push_back(duckdb::LogicalType::BIGINT); break;
+      case sirius::DataType::float32: types.push_back(duckdb::LogicalType::FLOAT); break;
       case sirius::DataType::float64: types.push_back(duckdb::LogicalType::DOUBLE); break;
       case sirius::DataType::string: types.push_back(duckdb::LogicalType::VARCHAR); break;
       case sirius::DataType::date32: types.push_back(duckdb::LogicalType::DATE); break;
