@@ -25,9 +25,11 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <rmm/detail/error.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <data/data_batch_utils.hpp>
@@ -169,7 +171,7 @@ class pinned_counts {
   [[nodiscard]] std::size_t size() const noexcept { return _bytes / sizeof(cudf::size_type); }
 
  private:
-  rmm::host_device_async_resource_ref _mr;
+  ::cuda::mr::host_device_resource_ref _mr;
   ::cuda::stream_ref _stream;
   std::size_t _bytes;
   cudf::size_type* _data;
@@ -721,7 +723,7 @@ void release_execution_storage(application_result_state& result) noexcept
 void apply_cascade(application_result_state& result,
                    cudf::table_view input,
                    ::cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr)
+                   ::cuda::mr::device_resource_ref mr)
 {
   auto current = input;
   if (result.ast_mask) {
@@ -748,7 +750,7 @@ void apply_cascade(application_result_state& result,
 void compact_row_ids(application_result_state& result,
                      cudf::column_view mask,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   result.scratch_table = sirius::apply_retention_mask(
     cudf::table_view({result.deferred.row_ids->view()}), mask, stream, mr);
@@ -763,7 +765,7 @@ void compact_row_ids(application_result_state& result,
 void apply_deferred_keys(application_result_state& result,
                          cudf::table_view input,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   auto& state = result.deferred;
   // The testing entry point enables invariant checks after each deferred-selection transition.
@@ -854,7 +856,7 @@ void apply_deferred_keys(application_result_state& result,
 void allocate_prefix_counters(application_result_state& result,
                               bool has_initial_mask,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              ::cuda::mr::device_resource_ref mr)
 {
   if (!result.program->want_counts) { return; }
   // Without an initial mask, the host already knows how many rows enter the first probe.
@@ -895,7 +897,7 @@ void fold_membership_masks(application_result_state& result,
                            cudf::table_view input,
                            bool has_initial_mask,
                            ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr)
+                           ::cuda::mr::device_resource_ref mr)
 {
   auto const& program           = *result.program;
   auto* const counts            = result.counters ? result.counters->data() : nullptr;
@@ -923,7 +925,7 @@ void fold_membership_masks(application_result_state& result,
 void apply_gather_once(application_result_state& result,
                        cudf::table_view input,
                        ::cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr)
+                       ::cuda::mr::device_resource_ref mr)
 {
   auto const& program = *result.program;
   // One payload selection already supplies the only needed marginal without a count copy.
@@ -965,7 +967,7 @@ void apply_gather_once(application_result_state& result,
 void apply_cached(application_result_state& result,
                   cudf::table_view input,
                   ::cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr)
+                  ::cuda::mr::device_resource_ref mr)
 {
   auto const& program  = *result.program;
   auto const projected = input.select(program.projected_columns);
@@ -1111,7 +1113,7 @@ std::unique_ptr<application_result_state> execute_program(
   std::unique_ptr<application_result_state> result,
   cudf::table_view input,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   Faults& faults)
 {
   nvtx_scoped_range nvtx_range{"dynfilter::apply_output"};
@@ -1361,7 +1363,7 @@ application_result dynamic_filter_consumer::run(application_program&& program,
                                                 std::unique_ptr<application_result_state> state,
                                                 std::optional<cudf::table_view> input_view,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                ::cuda::mr::device_resource_ref mr,
                                                 Faults& faults) const
 {
   if (!program._state || program._state->receipt.endpoint != _channel) {
@@ -1396,7 +1398,7 @@ application_result dynamic_filter_consumer::run(application_program&& program,
 application_result dynamic_filter_consumer::apply(application_program&& program,
                                                   cucascade::read_only_data_batch source,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr) const
+                                                  ::cuda::mr::device_resource_ref mr) const
 {
   auto state = std::make_unique<application_result_state>();
   state->source.emplace(std::move(source));
@@ -1408,7 +1410,7 @@ application_result dynamic_filter_consumer::apply(
   application_program&& program,
   owning_table_view source,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   bool like_swar_fastpath,
   std::shared_ptr<const sirius::expression_query_caches> expression_caches,
   expression_query_policy policy) const
@@ -1590,7 +1592,7 @@ application_result detail::consumer_test_access::run(
   std::unique_ptr<application_result_state> state,
   std::optional<cudf::table_view> input_view,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   execution_fault fault,
   std::optional<application_result>* retained)
 {
@@ -1609,7 +1611,7 @@ application_result detail::consumer_test_access::apply(dynamic_filter_consumer c
                                                        application_program&& program,
                                                        cucascade::read_only_data_batch source,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr,
+                                                       ::cuda::mr::device_resource_ref mr,
                                                        execution_fault fault,
                                                        std::optional<application_result>* retained)
 {
@@ -1623,7 +1625,7 @@ application_result detail::consumer_test_access::apply(dynamic_filter_consumer c
                                                        application_program&& program,
                                                        std::shared_ptr<cudf::table const> source,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr,
+                                                       ::cuda::mr::device_resource_ref mr,
                                                        execution_fault fault,
                                                        std::optional<application_result>* retained,
                                                        std::optional<cudf::table_view> input_view)

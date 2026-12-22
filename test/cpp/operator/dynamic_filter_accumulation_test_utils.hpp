@@ -41,6 +41,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
@@ -73,7 +75,7 @@ struct accumulated_bloom_test_access {
   static auto finish(accumulated_bloom_builder& builder,
                      rmm::cuda_device_id root,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr,
+                     ::cuda::mr::device_resource_ref mr,
                      bool force_host,
                      workspace_observation* observation = nullptr)
   {
@@ -253,7 +255,7 @@ void wait_until(Predicate done, std::chrono::milliseconds timeout = std::chrono:
   cudf::column_view const& probe,
   int device,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::uint32_t const* prior_mask_words = nullptr)
 {
   auto const mask = bloom.compute_mask(probe, prior_mask_words, device, stream, mr);

@@ -45,7 +45,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include <cstdio>
 #include <span>

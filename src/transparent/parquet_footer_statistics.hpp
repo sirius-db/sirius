@@ -30,7 +30,9 @@
 #include <vector>
 
 namespace duckdb {
+class BaseStatistics;
 class LogicalGet;
+class Value;
 }  // namespace duckdb
 
 namespace duckdb_parquet {
@@ -48,7 +50,8 @@ namespace sirius::transparent {
 /// optimizer then uses as it would a single file's statistics. Per-file statistics are cached for
 /// the process and reused while the file keeps its size, inode and version tag (an object store's
 /// ETag) or a modification time old enough to trust. Checking a remote file costs one request, so
-/// the files are checked and read concurrently.
+/// the files are checked and read concurrently. Scans of \p plan over the same files with the same
+/// reader options, such as the scans of a view referenced more than once, share one check.
 ///
 /// A scan is covered whole or not at all, since the statistics of some of its files are not
 /// statistics of the scan. The footers a scan would have read, those not cached for the file's
@@ -70,6 +73,10 @@ std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
                                           duckdb::LogicalOperator& plan,
                                           bool gpu_candidate = true);
 
+/// Whether \p path names a remote file (`s3://` and the other remote schemes), which the footer
+/// read limits count apart from local files.
+[[nodiscard]] bool is_remote_file(std::string const& path);
+
 /// The most footers add_parquet_footer_statistics may read for one scan; a negative limit is none.
 struct footer_read_limits {
   std::int64_t remote = -1;
@@ -79,6 +86,11 @@ struct footer_read_limits {
 /// \brief The limits in force for a planning on \p context: the connection's settings, and the
 /// engine configuration where the connection has set none.
 [[nodiscard]] footer_read_limits footer_read_limits_of(duckdb::ClientContext& context);
+
+/// \brief The integer a statistics bound or a constant holds, or nullopt for a type that is not
+/// stored as an integer of up to 64 bits. A DECIMAL gives its unscaled value and a DATE its day
+/// number, which count values as well as the values themselves do.
+[[nodiscard]] std::optional<__int128> integer_of(duckdb::Value const& value);
 
 /// \brief The number of rows in all files of \p get, a Parquet scan add_parquet_footer_statistics
 /// covered (a one-file scan too), or nullopt. Exact and unfiltered: the sum of the footers' row
@@ -100,6 +112,17 @@ struct footer_read_limits {
 /// through its file list.
 [[nodiscard]] std::optional<std::size_t> parquet_scan_row_count(
   std::string_view function_name, duckdb::FunctionData const* bind_data);
+
+/// Exact endpoints, including unsigned 64-bit values. A copied single-file bind has no
+/// open reader, so its scan needs both endpoints to intersect a constant range.
+struct integer_bounds {
+  __int128 low;
+  __int128 high;
+};
+
+[[nodiscard]] std::optional<integer_bounds> bounds_of(duckdb::BaseStatistics const& statistics);
+[[nodiscard]] std::optional<integer_bounds> parquet_scan_bounds(duckdb::LogicalGet const& get,
+                                                                std::size_t column);
 
 /// \brief How many values lie from the smallest to the largest that column \p column holds across
 /// all files of \p get (max - min + 1), or nullopt when the footers give it no integer range.

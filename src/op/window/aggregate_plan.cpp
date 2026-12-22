@@ -27,6 +27,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <stdexcept>
 #include <type_traits>
@@ -189,7 +191,7 @@ void check_window_input(window_aggregate_plan const& plan,
 prepared_window_values prepare_window_values(window_aggregate_plan const& plan,
                                              cudf::table_view input,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   using preparation = plan_type::preparation;
   std::vector<int> candidates;
@@ -256,7 +258,7 @@ std::vector<std::unique_ptr<cudf::column>> make_window_outputs(
   window_aggregate_plan const& plan,
   std::vector<std::unique_ptr<cudf::column>> results,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   // Bring every result to its request's type. Counts are also 0 instead of NULL.
   for (std::size_t r = 0; r < plan.requests.size(); ++r) {

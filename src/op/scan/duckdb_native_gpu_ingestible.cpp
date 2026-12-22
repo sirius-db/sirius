@@ -42,6 +42,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <cuda/memory_resource>
+
 // cucascade
 #include <cucascade/memory/memory_space.hpp>
 
@@ -604,7 +606,7 @@ std::unique_ptr<cudf::table> duckdb_native_gpu_ingestible::post_filter_and_proje
   auto const decoded_cols        = _column_layout.data_roles.size();
   auto const projection_required = (output_arity > 0) && (decoded_cols > output_arity);
 
-  rmm::device_async_resource_ref mr_ref(mem_space.get_default_allocator());
+  ::cuda::mr::device_resource_ref mr_ref(mem_space.get_default_allocator());
 
   //===----------Filter Evaluation----------===//
   // A ROW_FILTERED state means the decode already applied the whole conjunction

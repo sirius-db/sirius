@@ -193,6 +193,29 @@ TEST_CASE("cache_entry_info: parquet different file set misses", "[scan][can_ser
   REQUIRE(pinned.can_serve_with_columns(two_files).empty());
 }
 
+TEST_CASE("cache_entry_info: a parquet pin serves a byte-range split only when it covers the file",
+          "[scan][can_serve]")
+{
+  auto pinned = parquet_cache({"a.parquet"}, {0});
+  parquet_ingestible_table_info scan;
+  fill(scan, {"a.parquet"}, {0});
+
+  // One of two workers' halves of the file: the pin would return the other half too.
+  scan.set_splits({"a.parquet"}, {{{0, 500}}}, {1000});
+  REQUIRE(pinned.can_serve_with_columns(scan).empty());
+  scan.set_splits({"a.parquet"}, {{{500, 500}}}, {1000});
+  REQUIRE(pinned.can_serve_with_columns(scan).empty());
+
+  // A split that spans the whole file is the file.
+  scan.set_splits({"a.parquet"}, {{{0, 1000}}}, {1000});
+  REQUIRE(pinned.can_serve_with_columns(scan) == std::vector<std::size_t>{0});
+  // So is the whole-file marker, and a scan without ranges.
+  scan.set_splits({"a.parquet"}, {{{0, 0}}});
+  REQUIRE(pinned.can_serve_with_columns(scan) == std::vector<std::size_t>{0});
+  scan.set_splits({"a.parquet"}, {});
+  REQUIRE(pinned.can_serve_with_columns(scan) == std::vector<std::size_t>{0});
+}
+
 TEST_CASE("cache_entry_info: parquet virtual columns always bypass a matching pin",
           "[scan][can_serve][virtual_columns]")
 {

@@ -286,7 +286,7 @@ void with_initialized_engine(duckdb::Connection& con,
       std::move(extracted.prepared), std::move(sirius_plan));
     auto collector =
       duckdb::make_uniq_base<op::sirius_physical_result_collector,
-                             op::sirius_physical_materialized_collector>(*prepared, context);
+                             op::sirius_physical_materialized_collector>(prepared, context);
 
     sirius_engine engine(context, *query_id);
     engine.initialize(std::move(collector));

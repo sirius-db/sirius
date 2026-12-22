@@ -24,8 +24,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cstddef>
@@ -195,7 +194,7 @@ bool runs(window_aggregate_plan const& plan, prepared_window_values const& value
 prepared_window_values prepare_window_values(window_aggregate_plan const& plan,
                                              cudf::table_view input,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr);
+                                             ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Make the outputs of @p plan from the request results.
@@ -212,7 +211,7 @@ std::vector<std::unique_ptr<cudf::column>> make_window_outputs(
   window_aggregate_plan const& plan,
   std::vector<std::unique_ptr<cudf::column>> results,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace detail
 }  // namespace sirius::op

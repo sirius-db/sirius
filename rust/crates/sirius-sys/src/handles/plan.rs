@@ -66,7 +66,11 @@ impl Schema {
             name: f.name.as_ptr().cast(),
             name_size: f.name.len(),
             type_: f.data_type,
-            nullable: f.nullable.into(),
+            nullable: if f.nullable {
+                c_api::SIRIUS_FIELD_NULLABLE
+            } else {
+                c_api::SIRIUS_FIELD_REQUIRED
+            },
         }));
         // SAFETY: descriptors and borrowed names remain readable throughout the call.
         factory(|out, err| unsafe {
@@ -95,7 +99,7 @@ impl Schema {
         Ok(Field {
             name: std::str::from_utf8(bytes).expect("Sirius guarantees UTF-8 field names"),
             data_type: field.type_,
-            nullable: field.nullable != 0,
+            nullable: field.nullable == c_api::SIRIUS_FIELD_NULLABLE,
         })
     }
 }
@@ -131,6 +135,15 @@ impl PlanNode {
         // SAFETY: both borrowed inputs remain live during construction.
         factory(|out, err| unsafe {
             c_api::sirius_plan_filter(self.0.as_ptr(), predicate.0.as_ptr(), out, err)
+        })
+        .map(Self)
+    }
+
+    /// Attach a terminal collector for local Arrow results.
+    pub fn output(&self, name: &str) -> Result<Self, Error> {
+        // SAFETY: self stays live while the collector retains its input.
+        factory(|out, err| unsafe {
+            c_api::sirius_plan_output(self.0.as_ptr(), name.as_ptr().cast(), name.len(), out, err)
         })
         .map(Self)
     }

@@ -167,7 +167,8 @@ if [ "$ENGINE" = "sirius" ]; then
 fi
 # Both engines use the same plain SQL queries — transparent execution
 # routes queries through GPU when SiriusContext is initialized.
-QUERY_DIR="$PROJECT_DIR/test/performance/tpch_queries/orig"
+# q11.sql holds the SF1 fraction; queries.py writes the files with 0.0001 / SF.
+QUERY_DIR="$(python3 "$SCRIPT_DIR/queries.py" render "$SF")" || exit 1
 
 
 case "$RESULT_FORMAT" in rows|parquet) ;; *) echo "Invalid --result-format: $RESULT_FORMAT" >&2; exit 1;; esac

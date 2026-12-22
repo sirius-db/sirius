@@ -21,6 +21,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/count.h>
 #include <thrust/transform.h>
 
@@ -54,7 +55,7 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
   cudf::device_span<cudf::size_type const> build_indices,
   cudf::size_type n_rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto bool_col = cudf::make_fixed_width_column(
     cudf::data_type{cudf::type_id::BOOL8}, n_rows, cudf::mask_state::UNALLOCATED, stream, mr);
@@ -82,7 +83,7 @@ void clear_matched_rows(cudf::device_span<cudf::size_type const> build_indices,
 
 cudf::size_type count_kept_rows(cudf::column_view const& mask,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                ::cuda::mr::device_resource_ref mr)
 {
   return static_cast<cudf::size_type>(thrust::count(
     rmm::exec_policy(stream, mr), mask.data<uint8_t>(), mask.data<uint8_t>() + mask.size(), 1));

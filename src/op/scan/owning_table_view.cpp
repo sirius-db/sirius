@@ -18,6 +18,8 @@
 
 #include "op/scan/detail/read_retirement.hpp"
 
+#include <cuda/memory_resource>
+
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -116,7 +118,7 @@ void owning_table_view::record_reader_event(::cuda::stream_ref stream) const
   }
 }
 
-void owning_table_view::materialize(::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+void owning_table_view::materialize(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   if (auto* view = std::get_if<std::unique_ptr<detail::my_view>>(&_state)) {
     if (auto output = (*view)->try_materialize_without_copy()) {
@@ -146,7 +148,7 @@ void owning_table_view::materialize(::cuda::stream_ref stream, rmm::device_async
 }
 
 std::unique_ptr<cudf::table> owning_table_view::release(::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   materialize(stream, mr);
   std::unique_ptr<cudf::table> out;

@@ -44,11 +44,17 @@ class sirius_physical_result_collector : public sirius_physical_operator {
     SiriusPhysicalOperatorType::RESULT_COLLECTOR;
 
  public:
-  explicit sirius_physical_result_collector(::sirius::sirius_prepared_statement_data& data);
+  /// Takes shared ownership of @p data: the engine and the query lifecycle registry retain the
+  /// collector, and through it the operator tree it executes. A query whose GPU completion is
+  /// unconfirmed keeps the tree's operator-owned resources while the runtime remains alive.
+  explicit sirius_physical_result_collector(
+    duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> data);
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
+  //! Owns the plan below; declared first so it outlives the reference.
+  duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> statement;
   duckdb::StatementType statement_type;
   duckdb::StatementProperties properties;
   sirius_physical_operator& plan;
@@ -78,8 +84,9 @@ class sirius_physical_materialized_collector : public sirius_physical_result_col
     return sirius::OrderPreservationType::INSERTION_ORDER;
   }
 
-  sirius_physical_materialized_collector(::sirius::sirius_prepared_statement_data& data,
-                                         duckdb::ClientContext& client_ctx);
+  sirius_physical_materialized_collector(
+    duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> data,
+    duckdb::ClientContext& client_ctx);
   duckdb::unique_ptr<duckdb::ColumnDataCollection> result_collection;
 
  public:

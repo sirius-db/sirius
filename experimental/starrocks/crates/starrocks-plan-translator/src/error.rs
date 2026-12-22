@@ -1,3 +1,4 @@
+use starrocks_thrift::data_sinks::TDataSinkType;
 use starrocks_thrift::exprs::TExprNodeType;
 use starrocks_thrift::plan_nodes::TPlanNodeType;
 use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
@@ -5,7 +6,7 @@ use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
 /// Translator result alias.
 pub type Result<T> = std::result::Result<T, TranslateError>;
 
-/// Structured failures emitted by the StarRocks-to-Substrait translator.
+/// Structured failures emitted by the StarRocks plan translators.
 ///
 /// Marked `#[non_exhaustive]`: as the supported plan/expression/type surface
 /// grows, new variants can be added without a breaking change, so downstream
@@ -35,6 +36,25 @@ pub enum TranslateError {
         /// StarRocks plan-node type.
         node_type: TPlanNodeType,
         /// Short unsupported reason.
+        reason: &'static str,
+    },
+    /// The fragment uses a result format this backend cannot deliver.
+    #[error("unsupported sink {sink_type:?}: {reason}")]
+    UnsupportedSink {
+        /// Sink requested by the frontend.
+        sink_type: TDataSinkType,
+        /// Unsupported sink behavior.
+        reason: &'static str,
+    },
+    /// The output requires a projection beyond the backend's capabilities.
+    #[error("unsupported output projection: {0}")]
+    UnsupportedProjection(&'static str),
+    /// A scan assignment contains inconsistent metadata.
+    #[error("malformed scan range at node {node_id}: {reason}")]
+    MalformedScanRange {
+        /// StarRocks plan-node id of the scan.
+        node_id: i32,
+        /// Inconsistency in the supplied assignment.
         reason: &'static str,
     },
     /// A FILE_SCAN broker scan range is outside the supported v1 slice (e.g. a

@@ -1,13 +1,14 @@
-select
-  100.00 * sum(case
-    when p.p_type like 'PROMO%'
-      then l.l_extendedprice * (1 - l.l_discount)
-    else 0
-  end) / sum(l.l_extendedprice * (1 - l.l_discount)) as promo_revenue
-from
-  lineitem l,
-  part p
-where
-  l.l_partkey = p.p_partkey
-  and l.l_shipdate >= date '1994-08-01'
-  and l.l_shipdate < date '1994-09-01';
+SELECT
+    100.00 * sum(
+        CASE WHEN p_type LIKE 'PROMO%' THEN
+            l_extendedprice * (1 - l_discount)
+        ELSE
+            0
+        END) / sum(l_extendedprice * (1 - l_discount)) AS promo_revenue
+FROM
+    lineitem,
+    part
+WHERE
+    l_partkey = p_partkey
+    AND l_shipdate >= date '1995-09-01'
+    AND l_shipdate < CAST('1995-10-01' AS date);

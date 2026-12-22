@@ -21,6 +21,9 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+#include <rmm/error.hpp>
+
+#include <cuda/memory_resource>
 
 #include <catch.hpp>
 #include <duckdb/common/multi_file/multi_file_reader.hpp>
@@ -49,7 +52,7 @@ template <class T>
 std::unique_ptr<cudf::column> upload(std::vector<T> const& values,
                                      cudf::type_id type,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   auto result = cudf::make_numeric_column(
     cudf::data_type{type}, values.size(), cudf::mask_state::UNALLOCATED, stream, mr);
@@ -148,7 +151,7 @@ struct scenario {
       std::make_shared<visibility_bindings const>(visibility_bindings{{"A", deletes}});
     inputs.mapping = std::make_shared<certified_mapping const>(program, plan, domain);
   }
-  decode_result decode(::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
+  decode_result decode(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr) const
   {
     auto a        = upload<int32_t>({1, 101, 102, 103, 104}, cudf::type_id::INT32, stream, mr);
     auto b        = upload<int32_t>({1000, 5, 200, 300, 50}, cudf::type_id::INT32, stream, mr);
@@ -358,7 +361,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   sirius::util::env_guard test_options("SIRIUS_ENABLE_TEST_OPTIONS", "1");
   recorder observer;
@@ -417,7 +420,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   test.inputs.phase = GENERATE(materialization_phase::decoded, materialization_phase::complete);
   bool const empty_input   = GENERATE(false, true);
@@ -489,7 +492,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   auto plan = std::make_shared<scan_plan>(*test.split.plan);
   plan->output_layout.clear();
@@ -537,7 +540,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   std::function<void(decode_result&)> corrupt;
   std::optional<std::string> expected_error;
@@ -661,7 +664,7 @@ TEST_CASE_METHOD(
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   int calls        = 0;
   decode_fn decode = [&](auto const&, auto const&, auto const&, auto s, auto resource) {
@@ -737,7 +740,7 @@ TEST_CASE_METHOD(
                           },
                           *space,
                           stream,
-                          rmm::device_async_resource_ref{tracked}),
+                          ::cuda::mr::device_resource_ref{tracked}),
                         Catch::Matchers::ContainsSubstring("cancelled"));
     CHECK(cudaStreamQuery(stream.value()) == cudaSuccess);
     CHECK(tracked.state->live == 0);
@@ -914,9 +917,7 @@ TEST_CASE_METHOD(
     cucascade::memory::memory_space counted(cucascade::memory::gpu_memory_space_config{
       .device_id       = space->get_device_id(),
       .memory_capacity = space->get_max_memory(),
-      .mr_factory_fn   = [&](int, std::size_t) {
-        return cuda::mr::any_resource<cuda::mr::device_accessible>{tracked};
-      }});
+      .mr_factory_fn = [&](int, std::size_t) { return ::cuda::mr::any_device_resource{tracked}; }});
     auto run = [&] {
       auto decoded =
         core.materialize_metadata_to_table(*splits.front(), counted, stream, false, nullptr);
@@ -965,7 +966,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   sirius::util::env_guard opt("SIRIUS_ENABLE_TEST_OPTIONS", "1");
   recorder observed;
@@ -1097,7 +1098,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   auto domain = std::make_shared<lineage_domain>(*test.split.input_domain);
   domain->files.push_back({"B", 2});
@@ -1221,7 +1222,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   REQUIRE(space);
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource resource(space->get_default_allocator(), stream);
-  rmm::device_async_resource_ref mr{resource};
+  ::cuda::mr::device_resource_ref mr{resource};
   scenario test;
   auto plan           = std::make_shared<scan_plan>(*test.split.plan);
   bool const virtuals = GENERATE(false, true);
@@ -1295,7 +1296,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   auto plan = std::make_shared<scan_plan>(*test.split.plan);
   plan->virtual_columns.push_back({999,
@@ -1358,7 +1359,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   bool const omission = GENERATE(false, true);
   // CPU oracle starts from the original input, independently of reported coverage.
@@ -1403,7 +1404,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   auto domain               = std::make_shared<lineage_domain>(*test.split.input_domain);
   domain->files[0].identity = "AA";
@@ -1492,7 +1493,7 @@ TEST_CASE_METHOD(
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   test.inputs.validation         = validation_policy::legacy_iceberg;
   test.inputs.diagnostic_context = "legacy-file";
@@ -1566,7 +1567,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   test.inputs.phase = materialization_phase::decoded;
   test.inputs.visibility.clear();
@@ -1645,7 +1646,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto mr = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto mr = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   scenario test;
   bool const visibility_done = GENERATE(false, true);
   if (!visibility_done) {
@@ -1716,7 +1717,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   REQUIRE(space);
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource tracked(space->get_default_allocator(), stream);
-  auto mr = rmm::device_async_resource_ref(tracked);
+  auto mr = ::cuda::mr::device_resource_ref(tracked);
   scenario test;
   test.inputs.visibility.clear();
   test.program->required_visibility.reset();
@@ -1974,7 +1975,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     },
     *space,
     stream,
-    rmm::device_async_resource_ref(space->get_default_allocator()));
+    ::cuda::mr::device_resource_ref(space->get_default_allocator()));
   std::vector<int32_t> expected;
   for (int32_t i = disjoint ? 12 : 0; i < 20; ++i)
     if (i != 11) expected.push_back(i);
@@ -2050,7 +2051,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
   REQUIRE(space);
   rmm::cuda_stream stream;
-  auto upstream = rmm::device_async_resource_ref(space->get_default_allocator());
+  auto upstream = ::cuda::mr::device_resource_ref(space->get_default_allocator());
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(upload<int32_t>({42}, cudf::type_id::INT32, stream, upstream));
   owning_table_view table{std::make_unique<cudf::table>(std::move(columns))};
@@ -2066,7 +2067,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     lineage,
     [&](std::string const&) -> std::span<int64_t const> { return deletes; },
     stream,
-    rmm::device_async_resource_ref(tracked));
+    ::cuda::mr::device_resource_ref(tracked));
   CHECK(table.num_rows() == 0);
   CHECK(tracked.state->peak <= shared_materialization_workspace_bytes(1, 4, 1024, 128));
   CHECK_FALSE(tracked.state->wrong_stream);

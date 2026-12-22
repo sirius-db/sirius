@@ -289,23 +289,23 @@ Controls the disk spill tier. Data evicted from host memory is written here. Dis
 | `disk_id` | int | 0 | Identifier for the disk space. |
 | `capacity_bytes` | bytes | 1Ti | Capacity bound for reservations / in-flight conversions, not a quota on stored spill files. The filesystem must have enough free space. |
 | `downgrade_root_dirs` | string | "" | Directory path for spill files. **Must be set** to enable disk spilling. Use a fast local mount (NVMe preferred). |
-| `allow_gds` | bool | true | Whether spills may use GPUDirect Storage. When true, the space uses the shared cuFile context if `downgrade_root_dirs` is on a filesystem the cuFile driver serves through GDS, and the shared io_uring context otherwise. When false, it always uses io_uring and never opens the cuFile driver. |
+| `allow_gds` | bool | false | Allow GPUDirect Storage (GDS) for spills on eligible mounts. By default, spills use io_uring. |
 
-Raw and compressed `.hpln` spills use the DISK space's shared `cucascade::io::ioctx`.
-The default is adopted lazily on first conversion and shared process-wide through a weak
-cache. It is chosen per mount: the shared **cuFile** context when `allow_gds` is true and
-the mount's filesystem is one the cuFile driver serves through GDS (ext4/xfs on NVMe,
-GPFS, Lustre, WekaFS, BeeGFS, NFS), else the shared **io_uring** context. The check is a
-prediction: cuFile can still serve a file on such a mount in compatibility mode, which
-works but is slower than io_uring; set `allow_gds: false` to rule it out. The context
-owns its reactor teardown and its staging; see
-[DISK I/O and ownership](memory-management.md#disk-io-and-ownership).
-On a GDS host it also takes a registered GPU arena per visible GPU when it starts at the
-first spill; Sirius reserves that arena on its GPUs at startup, before the GPU memory pools
-exist, when a space allows GDS on a GDS mount (see
-[arena memory](#scan_managercufile--local-cufile-reads-iocufileconfighpp)). If the cuFile
-context cannot be built then (no room left for an arena, a driver that does not open), a
-warning is logged and the space spills through the shared io_uring context instead.
+By default, raw and compressed `.hpln` spills use the shared **io_uring** context.
+Sirius skips the GDS mount check and cuFile arena reservation for these spills.
+The DISK space adopts its [shared I/O context](memory-management.md#disk-io-and-ownership)
+on first conversion.
+
+Set `allow_gds: true` to restore automatic selection per mount. If the cuFile driver
+serves the filesystem under `downgrade_root_dirs` through GDS (ext4/xfs on NVMe,
+GPFS, Lustre, WekaFS, BeeGFS, NFS), the space selects the shared **cuFile** context.
+Other mounts keep using io_uring. Even on an eligible mount, cuFile can serve
+individual files in compatibility mode.
+
+The cuFile context needs a registered [arena per visible GPU](#scan_managercufile--local-cufile-reads-iocufileconfighpp).
+For eligible spaces with GDS enabled, Sirius tries to reserve that arena on its GPUs
+at startup, before creating the GPU memory pools. If cuFile context creation fails
+at the first spill, cuCascade logs a warning and falls back to io_uring.
 
 The existing `disk_id`, `capacity_bytes`, and `downgrade_root_dirs` keys and spill-file
 layouts are unchanged. Apart from `allow_gds`, there are no DISK-backend or per-mount
@@ -421,7 +421,7 @@ Each tier is a **YAML sequence** of space configs. Byte fields accept suffixes; 
 | `disk_id` | int | -1 | Identifier for the disk space. |
 | `mount_path` | string | "" | Spill directory. |
 | `memory_capacity` | bytes | space default | Reservation / in-flight conversion bound, not a stored-file quota. |
-| `allow_gds` | bool | true | As `sirius.memory.disk.allow_gds`: whether this space's spills may use GPUDirect Storage. |
+| `allow_gds` | bool | false | Set to `true` to allow GPUDirect Storage for spills on this disk, as with `sirius.memory.disk.allow_gds`. |
 
 These spaces use the same [lazy DISK I/O default](#disk-memory-siriusmemorydisk),
 independent of the scan contexts; the low-level YAML surface adds no I/O selection knobs.
@@ -462,7 +462,11 @@ See [Thread Pool Configuration](#thread-pool-configuration) for rounding, limits
 
 Thread pool (fixed default `num_threads: 4`). Task creation
 policy and within-branch priority are internal: Sirius currently creates tasks
-on demand and prioritizes source-side pipelines first. The former
+on demand and prioritizes source-side pipelines first. Setting the environment
+variable `SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1` before Sirius starts reverses that
+ranking, so pipelines closer to the result run first and consume what the scans
+produced before more is read; any other value keeps source-first. The reversal
+also ranks a join's probe-side scan ahead of its build-side scan. The former
 `sirius.executor.task_creator.strategy` and
 `sirius.executor.task_creator.priority_order` keys have been removed;
 configurations that still contain either key must delete it.
@@ -823,9 +827,9 @@ slots and 32 write slots of 8 MiB), `cudaMalloc`ed outside RMM, registered with 
 kept for the life of the process. Lanes take registered slots before any whose
 registration failed. Sirius reserves the arena at startup **before** the GPU memory pools
 are created, so it comes on top of `sirius.memory.gpu.usage_limit_*`; on a small GPU,
-lower the usage limit, `lanes`, `lane_bytes` or `read_slots_per_lane`. The
-[DISK tier's default context](#disk-memory-siriusmemorydisk) on a GDS host is a second
-cuFile context with cuCascade's defaults over every visible GPU. An arena belongs to
+lower the usage limit, `lanes`, `lane_bytes` or `read_slots_per_lane`. With
+[`allow_gds: true`](#disk-memory-siriusmemorydisk) on a GDS mount, the DISK tier uses
+a second cuFile context with cuCascade's defaults over every visible GPU. An arena belongs to
 the GPU, not to a context: it serves every context on the GPU that it covers (at least as
 many lanes, read slots and slot bytes, registered the same way), and their lanes share its
 slots. A context it does not cover gets an arena that covers both (logged as a warning);
@@ -1062,8 +1066,8 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `enable_compressed_materialization` | true | Store eligible integer and fixed-point DECIMAL values in value-preserving narrower carriers when exact pin-time bounds permit it; restore native carriers at type-sensitive boundaries. |
 | `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
 | `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition. Auto = 33% of GPU memory. |
-| `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers; must be greater than zero |
-| `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition |
+| `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers. An INNER or LEFT hash join task produces at most the larger of this and 256 MiB of output, and leaves the rest of its probe batch to further tasks. Must be greater than zero |
+| `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition. It is also how much input a hash PARTITION takes per task, up to 2 GiB and, for batches on a GPU, up to an eighth of that GPU's memory limit: its waiting input batches up to this size are hashed in one task and leave one batch per partition. 0 keeps one input batch per task |
 | `cross_join_task_bytes` | Shared physical/effective GPU batch default described above | Target output size of each cross product task; a larger pair of input batches is split into tasks over row ranges of the left batch |
 | `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort partition boundaries. 0 waits for all the input. In a distributed plan, a sort whose rows are exchanged between workers and that is left at 0 takes one `scan_task_batch_size`; a sort that stays on worker 0 still waits for all its input |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows x 16 B; unavailable row counts decline admission). 0 disables BUILD_PROBE. |
@@ -1085,7 +1089,10 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `enable_partial_aggregate_below_join` | true | Compute `SUM`/`MIN`/`MAX` per join key below a join whose other side only adds variable-width columns the aggregate groups by, and combine the partial results above it (TPC-H q10 shape). The join is an inner join, or an outer join that keeps every row of the aggregated side. See [Partial Aggregate Below a Payload Join](optimizations.md#partial-aggregate-below-a-payload-join). |
 | `enable_subquery_key_carry` | true | Restrict every table a correlated subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins (TPC-Havoc Q05 shape). See [Subquery Keys Carried Across an Equality](optimizations.md#subquery-keys-carried-across-an-equality). |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group. See [EXISTS Answered from an Aggregate Subquery](optimizations.md#exists-answered-from-an-aggregate-subquery). |
+| `enable_narrowing_expression_pushdown` | true | Compute a projection's DECIMAL or DOUBLE `+`, `-`, `*` expression below the inner join under it when its inputs come from one join side, are used nowhere else, and are wider than the result (TPC-H q9's `amount`). A DECIMAL operation moves only when it cannot overflow. When both row counts are available, the estimated join output must be more than 20% of that side's estimated rows to limit extra arithmetic; exactly 20% is DuckDB's default filter estimate. |
+| `enable_late_dimension_join` | false | Experimental. Join a small unfiltered lookup table after the aggregation instead of below the joins when its columns are only GROUP BY keys (TPC-H q9's `nation`). Only one-argument `sum`, `min` and `max` qualify. A `sum` over a 128-bit input moves only when the input is a DECIMAL of at most 19 digits, whose subtotals stay below 10^38; a wider DECIMAL or a HUGEINT keeps the join. For a floating-point `sum`, a grouped lookup column must be the join key, a PRIMARY KEY or a top-level physical Parquet column the planner proves distinct and non-NULL in the current files (at most 64 files and 100,000 rows, with default Parquet reader options including INT96 and UTF-8 decoding). On a distributed worker, any pin of some of those files that holds the column declines the proof, because a worker can serve its shard from it. Every pin of those files holding the column must also prove it unique with `pin_table_prove_unique_keys` enabled. This includes partial pins because adding missing columns can retain the pinned values. The join moves only when the lookup columns the rows would stop carrying reach one GPU's downgrade threshold, so small data keeps its plan. |
 | `dense_count_join_max_bytes` | 0 (auto) | Internal: not accepted in YAML, and settable with `SET` only when `SIRIUS_ENABLE_TEST_OPTIONS=1`. Cap on `DENSE_COUNT_JOIN`'s combined direct-address histogram footprint; a key domain too wide for the budget takes the operator's exact sparse (eager-aggregation) strategy. Auto = 10% of the smallest GPU memory space, or 2 GiB when that capacity is unknown. |
+| `stream_right_joins` | true | Size a RIGHT hash join from its build side, so a build that fits in memory runs BUILD_PROBE and streams the probe through the kept hash table instead of pairing build and probe batches. A COUNT directly above such a join that groups on the build key alone is then computed inside the join (TPC-H Q13). |
 | `pin_table_prove_unique_keys` | true | Prove pinned parquet columns distinct at pin time (every integer and string column is observed, and every column of a table under one million rows) and let a join whose build key was proven distinct take the single-pass distinct hash join, as for a PRIMARY KEY. `false` makes the planner ignore pin-time facts and disables the probe, so late materialization also gets no group-by-rowid ride or rider. |
 | `pin_table_unique_exact_max_bytes` | 0 (auto) | Cap on the values a pin retains, across all columns together, for the pin-time exact uniqueness check, which sorts a whole column when its chunks overlap in range. Each retained chunk holds a GPU reservation, and integer columns, then earlier columns, take priority when the cap, free GPU memory or a reservation is short; the check's peak GPU use is about three times the cap. A column that no longer fits stays unproven. `0` uses 10% of the capacity of the GPU memory space the pin runs on. |
 | `parquet_footer_statistics_max_remote_reads` | 1024 | The most footers of remote files (`s3://`) the footer-statistics pass reads for one Parquet scan while planning. A scan that needs more is planned without footer statistics and without a footer row count; none of its footers is read. Only files whose statistics are not cached for their current version count. `-1`: no limit. `0`: cached statistics only. The SQL setting of the same name overrides it for a connection. |
@@ -1093,6 +1100,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `iceberg_equality_key_bounds_max_bytes` | 256 MiB | Host bytes of Iceberg equality-delete key bounds one scan's plan keeps, of delete and data files together. A plan that would keep more keeps none and takes no delete file off a list. `0` turns the pruning off. See [Equality deletes](scan.md#equality-deletes). |
 | `iceberg_equality_key_bounds_max_comparisons` | 4194304 | Times one plan compares the bounds of a key between an equality-delete file and a data file. Past it a delete file stays on the lists it was not compared for. `0` turns the pruning off. |
 | `iceberg_equality_key_bound_max_length` | 64 | Longest key bound, in bytes, a plan keeps and compares; a longer one counts as not recorded. `0` turns the pruning off. |
+| `iceberg_position_delete_max_files` | 16 | Maximum number of Iceberg position-delete files in a batch. DuckDB's thread count and open-file allowance can reduce the batch size. Set to `1` to read one file at a time. |
 | `dynamic_filter_keep_threshold` | 0.9 | Finite threshold in [0, 1] for disabling post-decode filtering once a measured split keeps more than this fraction of its rows; 1.0 keeps filtering always on. |
 | `enable_pinned_zone_map_pruning` | true | Capture per-chunk min/max statistics while pinning and use them to skip cached chunks that cannot match a scan filter. |
 | `admission_bytes_per_gpu` | 0 (off) | Target projected input bytes per GPU. At admission the engine estimates the bytes a query's scans decode (their output columns, plus the columns read only to evaluate pushed-down filters) and its streaming sources receive, and takes the smallest GPU subset that keeps each GPU under this figure, bounded by `topology.gpus_per_query`. `0` disables the estimate, leaving the allocation to `topology.gpus_per_query` alone. The row count per scan is the larger of the planner's filtered estimate and the scan's unfiltered row count, because the planner's filter selectivity under-counts range and `LIKE` filters by several times and under-counting admits too few GPUs. The unfiltered count is the table's row count for a DuckDB table and the sum of the files' footer row counts for a Parquet scan the footer-statistics pass covered: `parquet_footer_statistics` on (its default), no more uncached footers than `parquet_footer_statistics_max_remote_reads` / `parquet_footer_statistics_max_local_reads` allow, and a file list DuckDB did not replace while optimizing. Any other Parquet scan takes DuckDB's own estimate of its unfiltered rows. A `STREAMING_SOURCE` (the input stream of a fragment) that is closed when the query is admitted is sized from the decoded bytes of the batches it holds, which is its real size; a fragment's inputs are always closed by then, since it runs only once they are. A stream still open at admission is sized from the row count its fragment declared (`Fragment::declare_input_cardinality`) and the widths of its declared columns. A query with an input that has no row count, such as an open stream that declared none or declared `0`, is not sized and keeps every GPU `topology.gpus_per_query` allows. The per-scan facts are collected at plan time only when the setting is non-zero and the query has more than one candidate GPU (or DEBUG logging is on), and not for a plan already left to DuckDB (`gpu_execution` off, or a CPU fallback), so a query planned with the setting at `0` costs nothing extra. On a single GPU the estimate decides nothing and is logged at DEBUG. |
@@ -1417,8 +1425,9 @@ SET enable_dictionary_carrier = true;
 
 ### Pipeline / Operator
 
-The Iceberg equality-delete key-bound limits under [Operator Parameters](#operator-parameters)
-also accept connection-level `SET` overrides using the same names.
+The Iceberg equality-delete key-bound limits and position-delete limits under
+[Operator Parameters](#operator-parameters) also accept connection-level `SET` overrides
+using the same names. Both position-delete limits must be positive integers.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -1441,6 +1450,10 @@ also accept connection-level `SET` overrides using the same names.
 | `partial_aggregate_min_rows_per_key` | 8 | The rows each group of the pushed aggregate must be estimated to combine, at least, for the partial aggregate pushdown to apply where the query does not group by the aggregate's keys; 0 leaves the statistics out, so only the grouping decides. Test-only: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`, and has no YAML key. |
 | `enable_subquery_key_carry` | true | Restrict every table a subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins; see [Optimizations](optimizations.md#subquery-keys-carried-across-an-equality). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_subquery_key_carry` in YAML. |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group; see [Optimizations](optimizations.md#exists-answered-from-an-aggregate-subquery). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_exists_from_aggregate` in YAML. |
+| `stream_right_joins` | true | Size a RIGHT hash join from its build side, so a build that fits in memory runs BUILD_PROBE and streams the probe through the kept hash table instead of pairing build and probe batches. A COUNT directly above such a join that groups on the build key alone is then computed inside the join (TPC-H Q13). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.stream_right_joins` in YAML. |
+| `enable_narrowing_expression_pushdown` | true | Compute a projection's DECIMAL or DOUBLE `+`, `-`, `*` expression below the inner join under it when its inputs come from one join side, are used nowhere else, and are wider than the result (TPC-H q9's `amount`). A DECIMAL operation moves only when it cannot overflow, by its types or by DuckDB's statistics of its inputs: below the join it also runs on the rows the join drops. When both row counts are available, the estimated join output must be more than 20% of that side's estimated rows to limit extra arithmetic; exactly 20% is DuckDB's default filter estimate. Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_narrowing_expression_pushdown` in YAML. |
+| `enable_late_dimension_join` | false | Experimental. Join a small unfiltered lookup table after the aggregation instead of below the joins when its columns are only GROUP BY keys. The aggregate groups by the foreign key, the lookup table is joined to its groups, and a second aggregate merges them (TPC-H q9's `nation`). Only one-argument `sum`, `min` and `max` qualify. A `sum` over a 128-bit input moves only when the input is a DECIMAL of at most 19 digits, whose subtotals stay below 10^38; a wider DECIMAL or a HUGEINT keeps the join. For a floating-point `sum`, a grouped lookup column must be the join key, a PRIMARY KEY or a top-level physical Parquet column the planner proves distinct and non-NULL in the current files (at most 64 files and 100,000 rows, with default Parquet reader options including INT96 and UTF-8 decoding). On a distributed worker, any pin of some of those files that holds the column declines the proof, because a worker can serve its shard from it. Every pin of those files holding the column must also prove it unique with `pin_table_prove_unique_keys` enabled. This includes partial pins because adding missing columns can retain the pinned values. The join moves only when DuckDB estimates at most 1,000,000 groups and lookup rows, and when the rows it estimates into the aggregate would stop carrying at least one GPU's downgrade threshold of lookup columns, so small data keeps its plan. The test-only `SET` variable exists when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_late_dimension_join` in YAML. |
+| `enable_complete_group_having` | true | Distributed execution: when the Parquet footers prove a GROUP BY key never spans two row groups (apart from row-group boundary values), apply the HAVING above the merge to each scan batch's partial groups before the exchange (TPC-H Q18). |
 
 Eligible GROUP BY and TOP_N merge pipelines are fused automatically. This is an engine-owned plan
 policy rather than a user configuration choice; see

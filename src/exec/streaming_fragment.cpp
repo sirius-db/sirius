@@ -214,10 +214,12 @@ duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_result
       std::to_string(subtree->types.size()) + " output column(s)");
   }
 
-  _result_plan = duckdb::make_shared_ptr<sirius::sirius_prepared_statement_data>(
+  // The collector owns the prepared plan, so the engine and the lifecycle registry keep the
+  // operator tree alive for as long as they retain the collector.
+  auto result_plan = duckdb::make_shared_ptr<sirius::sirius_prepared_statement_data>(
     std::move(prepared), std::move(subtree));
   return duckdb::make_uniq_base<op::sirius_physical_result_collector,
-                                op::sirius_physical_materialized_collector>(*_result_plan,
+                                op::sirius_physical_materialized_collector>(std::move(result_plan),
                                                                             _context);
 }
 

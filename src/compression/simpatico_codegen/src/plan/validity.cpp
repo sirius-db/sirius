@@ -9,6 +9,8 @@
 
 #include <cudf/null_mask.hpp>
 
+#include <cuda/memory_resource>
+
 #include <vector>
 
 namespace simpatico {
@@ -16,7 +18,7 @@ namespace simpatico {
 cudf::column_view strip_validity(cudf::column_view input,
                                  validity_sidecar& out,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   auto const n     = input.size();
   auto const nulls = input.null_count();
@@ -65,7 +67,7 @@ cudf::column_view strip_validity(cudf::column_view input,
 void attach_validity(cudf::column& col,
                      validity_sidecar const& v,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   switch (v.kind) {
     case validity_kind::all_valid: return;

@@ -31,6 +31,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -172,7 +174,7 @@ cudf::column_view narrowing_rep_view(cudf::column_view const& column)
 std::unique_ptr<cudf::column> cast_through_rep(cudf::column_view const& column,
                                                cudf::data_type target,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   // Given caller-established carrier provenance, tunnel only when exactly one side is a
   // representation-backed DATE and the other is a strict narrow carrier. Every other pair,
@@ -293,7 +295,7 @@ std::size_t dictionary_keys_bytes(cudf::column const& column)
 
 std::unique_ptr<cudf::column> decode_dictionary_carrier(cudf::column_view const& column,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr)
+                                                        ::cuda::mr::device_resource_ref mr)
 {
   if (column.size() == 0) { return cudf::make_empty_column(cudf::type_id::STRING); }
   return cudf::dictionary::decode(cudf::dictionary_column_view(column), stream, mr);
@@ -301,7 +303,7 @@ std::unique_ptr<cudf::column> decode_dictionary_carrier(cudf::column_view const&
 
 std::unique_ptr<cudf::table> concatenate_carriers(std::vector<cudf::table_view> tables,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   // An empty carrier may lack the keys child, so its type cannot match a populated one.
   if (tables.size() > 1) {
@@ -423,7 +425,7 @@ std::optional<cudf::data_type> choose_narrow_physical_type(const logical_type& t
 std::optional<numeric_range> compute_exact_numeric_range(cudf::column_view const& column,
                                                          logical_type const& logical,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   if (!is_narrowable_numeric_type(logical) || column.size() == 0 ||
       column.null_count() == column.size()) {
@@ -438,7 +440,7 @@ std::optional<numeric_range> compute_exact_numeric_range(cudf::column_view const
 bool column_values_fit(cudf::column_view const& column,
                        cudf::data_type target,
                        ::cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr)
+                       ::cuda::mr::device_resource_ref mr)
 {
   if (!is_supported_numeric_carrier(column.type()) || !is_supported_numeric_carrier(target)) {
     return false;
@@ -453,7 +455,7 @@ bool column_values_fit(cudf::column_view const& column,
 
 std::optional<numeric_range> compute_exact_numeric_range(cudf::column_view const& column,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   if (!is_supported_numeric_carrier(column.type()) || column.size() == 0 ||
       column.null_count() == column.size()) {

@@ -22,8 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <memory>
@@ -82,6 +81,6 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   window_order const& order,
   std::vector<ranking_function> const& functions,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

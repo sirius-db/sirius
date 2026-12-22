@@ -169,12 +169,10 @@ class streaming_fragment {
   duckdb::ClientContext& _context;
   fragment_spec _spec;
 
-  // Declaration order is the lifetime contract (destroyed in reverse): repositories and
-  // `_result_plan` (referenced by a RESULT_COLLECTOR) outlive the plan, and `_session` dies
-  // before the operators it borrows. `_plan_root` holds the plan from build() until run() moves
-  // it into `_engine`.
+  // Declaration order is the lifetime contract (destroyed in reverse): repositories outlive the
+  // plan, and `_session` dies before the operators it borrows. A RESULT_COLLECTOR owns its
+  // prepared plan. `_plan_root` holds the plan from build() until run() moves it into `_engine`.
   std::map<stream_id_t, std::shared_ptr<cucascade::shared_data_repository>> _output_repos;
-  duckdb::shared_ptr<sirius::sirius_prepared_statement_data> _result_plan;
   duckdb::unique_ptr<duckdb::QueryResult> _result;
   duckdb::unique_ptr<op::sirius_physical_operator> _plan_root;
   std::unique_ptr<sirius::sirius_engine> _engine;

@@ -82,6 +82,7 @@
 #include <rmm/device_uvector.hpp>
 
 #include <cuda/cmath>
+#include <cuda/memory_resource>
 #include <cuda/std/limits>
 #include <cuda/std/numeric>
 #include <cuda/std/type_traits>
@@ -399,7 +400,7 @@ void launch_alp_typed(detail::cta_block_desc const* h_descs,
                       size_t num_vecs,
                       T* d_output,
                       ::cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr)
+                      ::cuda::mr::device_resource_ref mr)
 {
   constexpr uint32_t MAX_PACKED_BYTES = duckdb::AlpConstants::ALP_VECTOR_SIZE * sizeof(T);
   // Two guard words past the live data for the 64-bit straddle case.
@@ -631,7 +632,7 @@ void launch_alprd_typed(detail::cta_block_desc const* h_descs,
                         size_t num_vecs,
                         T* d_output,
                         ::cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr)
+                        ::cuda::mr::device_resource_ref mr)
 {
   // Live shmem: left stream (left_bw ≤ MAX_DICTIONARY_BIT_WIDTH) + right
   // stream (right_bw ≤ sizeof(T)*8). Two guard words past each region for
@@ -682,7 +683,7 @@ void decode_alp_data(gpu_codec_run const& run,
                      cudf::data_type /*type*/,
                      uint32_t type_size,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   auto const descs = detail::build_block_descs<ALP_VECTOR_SIZE>(run);
   if (descs.empty()) return;
@@ -722,7 +723,7 @@ void decode_alprd_data(gpu_codec_run const& run,
                        cudf::data_type /*type*/,
                        uint32_t type_size,
                        ::cuda::stream_ref stream,
-                       rmm::device_async_resource_ref mr)
+                       ::cuda::mr::device_resource_ref mr)
 {
   auto const descs = detail::build_block_descs<ALP_VECTOR_SIZE>(run);
   if (descs.empty()) return;

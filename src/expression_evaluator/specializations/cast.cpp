@@ -39,6 +39,8 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 // standard library
 #include <cmath>
 #include <cstdint>
@@ -80,7 +82,7 @@ constexpr __int128_t power_of_ten(int32_t exponent)
 void require_hugeint_cast_in_range(cudf::column_view const& input,
                                    logical_type const& target,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   ::cuda::mr::device_resource_ref mr)
 {
   __int128_t minimum = 0;
   __int128_t maximum = 0;
@@ -175,7 +177,7 @@ std::unique_ptr<cudf::column> cast_to_integer(cudf::column_view const& input,
                                               logical_type const& target,
                                               bool try_cast,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   auto const type = sirius::require_cudf_type(target);
   if (input.is_empty() ||

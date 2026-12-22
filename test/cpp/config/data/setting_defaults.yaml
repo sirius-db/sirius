@@ -35,6 +35,7 @@ sirius:
     iceberg_equality_key_bounds_max_bytes: 10MiB
     iceberg_equality_key_bounds_max_comparisons: 1234
     iceberg_equality_key_bound_max_length: 48
+    iceberg_position_delete_max_files: 8
     scan_task_batch_size: 1MiB
     max_sort_partition_bytes: 2MiB
     max_sort_partition_memory_fraction: 0.25

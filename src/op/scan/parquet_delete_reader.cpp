@@ -16,6 +16,7 @@
 
 #include "op/scan/parquet_delete_reader.hpp"
 
+#include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -25,24 +26,58 @@
 #include <parquet_reader.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <exception>
 #include <mutex>
+#include <system_error>
 #include <unordered_set>
 #include <vector>
 
 namespace sirius::op::scan {
+bool is_descriptor_exhausted_error(std::exception_ptr const& error)
+{
+  try {
+    if (error) std::rethrow_exception(error);
+  } catch (std::system_error const& ex) {
+    return ex.code() == std::errc::too_many_files_open ||
+           ex.code() == std::errc::too_many_files_open_in_system;
+  } catch (duckdb::IOException const& ex) {
+    // DuckDB's task executor rethrows only the first block error as a base Exception.
+    // Its errno alone cannot rule out a concurrent non-retryable failure.
+    duckdb::ErrorData data(ex);
+    auto const& info = data.ExtraInfo();
+    auto const it    = info.find("errno");
+    return data.Type() == duckdb::ExceptionType::IO && it != info.end() &&
+           (it->second == std::to_string(EMFILE) || it->second == std::to_string(ENFILE));
+  } catch (...) {
+  }
+  return false;
+}
+
 namespace {
-// DuckDB's async pool transports ErrorData. Keep the original exception (including
-// S3 version information) until both the decoding and I/O tasks have drained.
+// Preserve the original exception across DuckDB's ErrorData transport. An in-flight
+// read error takes precedence over descriptor exhaustion on another worker.
 struct delete_read_failure {
   std::atomic<bool> failed{false};
-  std::once_flag first;
+  std::mutex mutex;
   std::exception_ptr error;
+  std::exception_ptr descriptor_error;
 
-  void capture()
+  bool capture()
   {
-    std::call_once(first, [&] { error = std::current_exception(); });
+    auto current   = std::current_exception();
+    bool exhausted = false;
+    try {
+      exhausted = is_descriptor_exhausted_error(current);
+    } catch (...) {
+      // A classification failure must not become retryable when the file error is rethrown.
+      current = std::current_exception();
+    }
+    std::lock_guard lock(mutex);
+    auto& slot = exhausted ? descriptor_error : error;
+    if (!slot) slot = std::move(current);
     failed.store(true, std::memory_order_release);
+    return exhausted;
   }
 };
 
@@ -57,13 +92,13 @@ class delete_prefetch_task : public duckdb::AsyncTask {
   duckdb::idx_t GetIOSize() const override { return task->GetIOSize(); }
   void Execute() override
   {
-    if (failure.failed.load(std::memory_order_relaxed)) return;
+    if (failure.failed.load(std::memory_order_acquire)) return;
     try {
       check_stop();
       task->Execute();
     } catch (...) {
-      failure.capture();
-      throw;
+      // DuckDB forwards std::system_error as text, losing the errno needed for retry.
+      if (!failure.capture()) throw;
     }
   }
 
@@ -73,22 +108,6 @@ class delete_prefetch_task : public duckdb::AsyncTask {
   std::function<void()> const& check_stop;
 };
 
-class delete_scan_task : public duckdb::BaseExecutorTask {
- public:
-  delete_scan_task(duckdb::TaskExecutor& executor, std::function<void()> run)
-    : BaseExecutorTask(executor), run(std::move(run))
-  {
-  }
-  void ExecuteTask() override
-  {
-    auto execute = std::move(run);
-    execute();
-  }
-  void Cancel() override { run = nullptr; }
-
- private:
-  std::function<void()> run;
-};
 void scan_delete_row_groups(duckdb::ClientContext& context,
                             duckdb::ParquetReader& reader,
                             duckdb::vector<duckdb::LogicalType> const& types,
@@ -115,7 +134,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
   auto claim = [&](ParquetReadLocalState& state) {
     check_stop();
     std::lock_guard lock(claim_mutex);
-    return !failure.failed.load(std::memory_order_relaxed) &&
+    return !failure.failed.load(std::memory_order_acquire) &&
            reader.TryInitializeScan(context, global, state);
   };
   auto schedule_io = [&](ParquetReadLocalState& state) {
@@ -126,11 +145,18 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
   using prefetch_job = ScanReadAheadJobWrapper<ParquetReadLocalState>;
   auto produce       = [&](duckdb::vector<duckdb::unique_ptr<AsyncTask>>& tasks)
     -> duckdb::unique_ptr<ScanReadAheadJob> {
+    duckdb::unique_ptr<prefetch_job> job;
     try {
-      auto job = make_uniq<prefetch_job>();
+      job = make_uniq<prefetch_job>();
       if (!claim(*job)) return nullptr;
-      job->batch_index = job->group_index;
-      auto io          = schedule_io(*job);
+    } catch (...) {
+      failure.capture();
+      throw;
+    }
+
+    job->batch_index = job->group_index;
+    try {
+      auto io = schedule_io(*job);
       if (io.HasTasks()) {
         tasks = io.ExtractAsyncTasks();
         for (auto& task : tasks)
@@ -138,11 +164,13 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
       } else if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT) {
         throw IOException("Parquet delete I/O did not complete");
       }
-      return std::move(job);
     } catch (...) {
-      failure.capture();
-      throw;
+      // A later job may already be waiting for this index. Preserve the slot on
+      // recoverable exits so a gap error cannot prevent the outer serial retry.
+      if (!failure.capture()) throw;
+      tasks.clear();
     }
+    return std::move(job);
   };
   std::atomic<uint64_t> admitted{0};
   const auto expected = reader.NumRows();
@@ -151,7 +179,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
     TableFunctionInput input(nullptr, nullptr, &global);
     DataChunk chunk;
     chunk.Initialize(context, types);
-    while (!failure.failed.load(std::memory_order_relaxed)) {
+    while (!failure.failed.load(std::memory_order_acquire)) {
       duckdb::unique_ptr<ScanReadAheadJob> job;
       auto* state = &serial_state;
       if (read_ahead) {
@@ -168,8 +196,10 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
         if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT)
           throw IOException("Parquet delete I/O did not complete");
       }
+      // The claim sets this index even if scheduling failed and the job has no tasks.
+      auto const row_group = state->group_index;
       while (true) {
-        if (failure.failed.load(std::memory_order_relaxed)) return;
+        if (failure.failed.load(std::memory_order_acquire)) return;
         verify(*state->scan_state.file_handle);
         chunk.Reset();
         auto scan = reader.Scan(context, global, *state, chunk);
@@ -190,7 +220,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
           } while (!admitted.compare_exchange_weak(
             count, count + chunk.size(), std::memory_order_relaxed));
           if (failure.failed.load(std::memory_order_acquire)) return;
-          consume(chunk);
+          consume(chunk, row_group);
         }
         if (status == AsyncResultType::FINISHED) break;
       }
@@ -228,11 +258,12 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
     try {
       read_ahead->ThrowIfError();
     } catch (...) {
-      if (!executor_error) executor_error = std::current_exception();
+      failure.capture();
     }
   }
   if (failure.error) std::rethrow_exception(failure.error);
   if (executor_error) std::rethrow_exception(executor_error);
+  if (failure.descriptor_error) std::rethrow_exception(failure.descriptor_error);
   verify(reader.GetHandle());
   if (admitted.load(std::memory_order_relaxed) != expected)
     throw IOException("Incomplete Parquet delete footer coverage");
@@ -257,8 +288,11 @@ void read_parquet_delete_batches(duckdb::ClientContext& context,
   info->options["validate_external_file_cache"] = Value::BOOLEAN(true);
   file.extended_info                            = std::move(info);
   ParquetReader reader(context, std::move(file), ParquetOptions(context));
-  auto& opened  = reader.GetHandle();
-  auto identity = opened.GetFileHandle()->Stats();
+  auto& opened = reader.GetHandle();
+  std::optional<FileMetadata> single_attempt;
+  auto& first_open = options.retry_identity ? *options.retry_identity : single_attempt;
+  if (!first_open) first_open.emplace(opened.GetFileHandle()->Stats());
+  auto const& identity = *first_open;
   bool local = identity.file_type == FileType::FILE_TYPE_REGULAR && identity.device_id.IsValid() &&
                identity.file_id.IsValid();
   if (identity.file_size < 0 || opened.GetFileSize() != static_cast<uint64_t>(identity.file_size) ||

@@ -21,16 +21,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <new>
 
 namespace {
 
 struct fault_state {
-  int scope            = 0;
-  std::size_t fail_at  = 0;
-  std::size_t observed = 0;
-  bool inspecting      = false;
-  bool fired           = false;
+  int scope             = 0;
+  std::size_t fail_at   = 0;
+  std::size_t observed  = 0;
+  std::size_t largest   = 0;
+  std::size_t bytes     = 0;
+  std::size_t min_bytes = 0;
+  bool inspecting       = false;
+  bool fired            = false;
 };
 
 thread_local fault_state fault;
@@ -78,36 +82,55 @@ bool matches_scope() noexcept
  * @brief Arms one publisher thread: scope 1 selects filter shells and 2 selects every allocation. A
  * zero ordinal only counts matching allocations.
  *
- * This helper is loaded only for the hidden host-allocation tests. Ordinary test runs do not link
- * or load it.
+ * Only isolated fault tests preload this helper.
  */
 extern "C" void sirius_test_host_fault_arm(int scope, std::size_t ordinal) noexcept
 {
   fault = {.scope = scope, .fail_at = ordinal};
 }
 
+extern "C" void sirius_test_host_fault_min_bytes(std::size_t minimum) noexcept
+{
+  fault.min_bytes = minimum;
+}
+
 extern "C" std::size_t sirius_test_host_fault_disarm() noexcept
 {
-  fault.scope = 0;
+  fault.scope     = 0;
+  fault.min_bytes = 0;
   return fault.observed;
 }
 
 extern "C" bool sirius_test_host_fault_fired() noexcept { return fault.fired; }
+
+extern "C" std::size_t sirius_test_host_fault_largest() noexcept { return fault.largest; }
+
+extern "C" std::size_t sirius_test_host_fault_bytes() noexcept { return fault.bytes; }
 
 void* operator new(std::size_t bytes)
 {
   using allocator            = void* (*)(std::size_t);
   static auto const upstream = reinterpret_cast<allocator>(dlsym(RTLD_NEXT, "_Znwm"));
   if (upstream == nullptr) { std::abort(); }
-  if (fault.scope != 0 && !fault.inspecting) {
-    fault.inspecting   = true;
-    auto const matches = matches_scope();
-    fault.inspecting   = false;
-    if (matches && ++fault.observed == fault.fail_at) {
-      fault.scope = 0;
-      fault.fired = true;
-      throw std::bad_alloc{};
+  bool matches = false;
+  if (fault.scope != 0 && bytes >= fault.min_bytes && !fault.inspecting) {
+    fault.inspecting = true;
+    matches          = matches_scope();
+    fault.inspecting = false;
+    if (matches) {
+      if (bytes > fault.largest) { fault.largest = bytes; }
+      if (++fault.observed == fault.fail_at) {
+        fault.scope     = 0;
+        fault.min_bytes = 0;
+        fault.fired     = true;
+        throw std::bad_alloc{};
+      }
     }
   }
-  return upstream(bytes);
+  auto* pointer = upstream(bytes);
+  if (matches) {
+    auto const max = std::numeric_limits<std::size_t>::max();
+    fault.bytes    = bytes > max - fault.bytes ? max : fault.bytes + bytes;
+  }
+  return pointer;
 }

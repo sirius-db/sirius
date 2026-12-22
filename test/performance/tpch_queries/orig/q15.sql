@@ -1,32 +1,29 @@
-with revenue_view as (
-  select
-    l_suppkey as supplier_no,
-    sum(l_extendedprice * (1 - l_discount)) as total_revenue
-  from
-    lineitem
-  where
-    l_shipdate >= date '1993-05-01'
-    and l_shipdate < date '1993-08-01'
-  group by
-    l_suppkey
+WITH revenue AS (
+    SELECT
+        l_suppkey AS supplier_no,
+        sum(l_extendedprice * (1 - l_discount)) AS total_revenue
+    FROM
+        lineitem
+    WHERE
+        l_shipdate >= CAST('1996-01-01' AS date)
+      AND l_shipdate < CAST('1996-04-01' AS date)
+    GROUP BY
+        supplier_no
 )
-
-select
-  s.s_suppkey,
-  s.s_name,
-  s.s_address,
-  s.s_phone,
-  r.total_revenue
-from
-  supplier s,
-  revenue_view r
-where
-  s.s_suppkey = r.supplier_no
-  and r.total_revenue = (
-    select
-      max(total_revenue)
-    from
-      revenue_view
-  )
-order by
-  s.s_suppkey;
+SELECT
+    s_suppkey,
+    s_name,
+    s_address,
+    s_phone,
+    total_revenue
+FROM
+    supplier,
+    revenue
+WHERE
+    s_suppkey = supplier_no
+    AND total_revenue = (
+        SELECT
+            max(total_revenue)
+        FROM revenue)
+ORDER BY
+    s_suppkey;

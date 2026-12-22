@@ -26,8 +26,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -192,7 +191,7 @@ enum class narrow_domain : uint8_t { NONE, SIGNED_INTEGER, UNSIGNED_INTEGER, DEC
   cudf::column_view const& column,
   cudf::data_type target,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Checks whether a conversion is a strict carrier-width reduction
@@ -261,7 +260,7 @@ inline constexpr std::size_t dictionary_carrier_max_keys_bytes = std::size_t{512
 [[nodiscard]] std::unique_ptr<cudf::column> decode_dictionary_carrier(
   cudf::column_view const& column,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Concatenates @p tables whose columns may carry a dictionary carrier in some tables and
@@ -274,7 +273,7 @@ inline constexpr std::size_t dictionary_carrier_max_keys_bytes = std::size_t{512
 [[nodiscard]] std::unique_ptr<cudf::table> concatenate_carriers(
   std::vector<cudf::table_view> tables,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Checks whether exact bounds are representable by a numeric carrier
@@ -321,7 +320,7 @@ inline constexpr std::size_t dictionary_carrier_max_keys_bytes = std::size_t{512
 [[nodiscard]] bool column_values_fit(cudf::column_view const& column,
                                      cudf::data_type target,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr);
+                                     ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Computes exact bounds for a column matching its declared logical type
@@ -341,7 +340,7 @@ inline constexpr std::size_t dictionary_carrier_max_keys_bytes = std::size_t{512
   cudf::column_view const& column,
   logical_type const& logical,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Computes exact bounds directly from a supported physical carrier
@@ -357,6 +356,6 @@ inline constexpr std::size_t dictionary_carrier_max_keys_bytes = std::size_t{512
  * or has an unsupported fixed-point scale
  */
 [[nodiscard]] std::optional<numeric_range> compute_exact_numeric_range(
-  cudf::column_view const& column, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+  cudf::column_view const& column, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius

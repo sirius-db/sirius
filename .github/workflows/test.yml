@@ -58,7 +58,7 @@ jobs:
       - name: Init build submodules
         run: git submodule update --init --depth=1 --jobs 5 duckdb substrait cucascade sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           cache: false
           locked: true
@@ -225,7 +225,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           cache: false
           locked: true
@@ -334,6 +334,20 @@ jobs:
           pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
             --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
 
+      - name: Test StarRocks native plan conversion
+        # The StarRocks Pixi workspace targets CUDA 13 and provides the Thrift compiler.
+        if: matrix.cuda.version == '13'
+        run: |
+          git submodule update --init --depth=1 experimental/starrocks/starrocks
+          pixi install --locked --manifest-path experimental/starrocks/pixi.toml -e cn
+          export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
+            --manifest-path experimental/starrocks/Cargo.toml -p starrocks-plan-translator \
+            --features native-plan --test native_plan
+          pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo clippy --locked \
+            --manifest-path experimental/starrocks/Cargo.toml -p starrocks-plan-translator \
+            --features native-plan --all-targets -- -D warnings
+
       - name: Scan smoke in no-export hosts (as linked)
         id: smoke
         # Loads the extension into the no-export CLI and runs a filtered Parquet scan and a
@@ -429,7 +443,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           cache: false
           locked: true

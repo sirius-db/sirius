@@ -28,7 +28,7 @@ defaults, call order) can lag the source, so check those against the code.
 | Expressions | [`src/expression_evaluator/`](../../src/expression_evaluator/), [`src/expression/`](../../src/expression/) | [Expression Evaluator](expression-executor.md) |
 | Task scheduling, GPU executors | [`src/pipeline/`](../../src/pipeline/) | [Pipeline Execution](pipeline-execution.md), [Data Size Estimation](data-size-estimation.md) |
 | Task creation | [`src/creator/`](../../src/creator/) | [Task Creator](task-creator.md) |
-| Scans and I/O | [`src/op/scan/`](../../src/op/scan/), [`src/scan_manager/`](../../src/scan_manager/), [`src/io/`](../../src/io/) | [Scan](scan.md), [Scan Contracts](scan-contracts-design.md) |
+| Scans and I/O | [`src/op/scan/`](../../src/op/scan/), [`src/scan_manager/`](../../src/scan_manager/), [`src/io/`](../../src/io/) | [Scan](scan.md), [Scan Contracts](scan-contracts-design.md), [Lake Scan Request](lake-scan.md) |
 | Dynamic filters | [`src/op/dynamic_filter/`](../../src/op/dynamic_filter/) | [Dynamic Filters](dynamic-filters.md) |
 | Late materialization | [`src/late_mat/`](../../src/late_mat/) | [Late Materialization](late-materialization.md) |
 | Memory tiers, reservations, spilling | [`src/memory/`](../../src/memory/), [`src/downgrade/`](../../src/downgrade/) | [Memory Management](memory-management.md) |

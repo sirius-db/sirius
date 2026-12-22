@@ -42,6 +42,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_hash_join.hpp"
+#include "op/sirius_physical_limit.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
@@ -747,7 +748,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto plan = generate_sirius_plan(*con, aggregate_key_query, keep_shape);
     INFO(tree_to_string(plan.get()));
 
-    // Disabled statistics prevent selection of the separate perfect-hash aggregate path.
     REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY) != nullptr);
 
     auto endpoints = collect(plan.get(), SiriusPhysicalOperatorType::DYNAMIC_FILTER);
@@ -3556,14 +3556,73 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(build == MemoryBarrierType::FULL);
   }
 
-  SECTION("RIGHT join: the probe drives partition sizing and arrives whole")
+  SECTION("RIGHT join on equalities: the probe streams and the build arrives whole")
   {
+    // stream_right_joins is on by default: the build side sizes the partitions.
     auto plan = generate_sirius_plan(
       *con, "SELECT * FROM big_left l RIGHT JOIN small_right r ON l.id = r.rid", keep_shape);
     INFO(tree_to_string(plan.get()));
     auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
     REQUIRE(join != nullptr);
     REQUIRE(join->Cast<sirius::op::sirius_physical_hash_join>().is_right_family());
+    auto const [probe, build] = barriers(join);
+    CHECK(probe == MemoryBarrierType::PARTIAL);
+    CHECK(build == MemoryBarrierType::FULL);
+  }
+
+  SECTION("RIGHT join whose probe carries a LIST column does not stream")
+  {
+    // Its emit task could have to make the probe's NULL columns before any probe batch arrives,
+    // from types that do not hold a LIST column's element type.
+    scoped_file_removal const parquet{_db_path.path() + ".nested_left.parquet"};
+    REQUIRE_FALSE(con
+                    ->Query("COPY (SELECT id, [id] AS tags FROM big_left) TO '" + parquet.path +
+                            "' (FORMAT parquet)")
+                    ->HasError());
+    auto plan = generate_sirius_plan(*con,
+                                     "SELECT * FROM read_parquet('" + parquet.path +
+                                       "') l RIGHT JOIN small_right r ON l.id = r.rid",
+                                     keep_shape);
+    INFO(tree_to_string(plan.get()));
+    auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(join != nullptr);
+    auto const& hash_join = join->Cast<sirius::op::sirius_physical_hash_join>();
+    REQUIRE(hash_join.is_right_family());
+    CHECK_FALSE(hash_join.right_may_stream());
+  }
+
+  SECTION(
+    "RIGHT join on equalities with stream_right_joins off: the probe drives partition sizing "
+    "and arrives whole")
+  {
+    sirius::test::scoped_sirius_setting const probe_driven(*con, "stream_right_joins", false);
+    auto plan = generate_sirius_plan(
+      *con, "SELECT * FROM big_left l RIGHT JOIN small_right r ON l.id = r.rid", keep_shape);
+    INFO(tree_to_string(plan.get()));
+    auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(join != nullptr);
+    auto const& hash_join = join->Cast<sirius::op::sirius_physical_hash_join>();
+    REQUIRE(hash_join.is_right_family());
+    CHECK_FALSE(hash_join.right_may_stream());
+    auto const [probe, build] = barriers(join);
+    CHECK(probe == MemoryBarrierType::FULL);
+    CHECK(build == MemoryBarrierType::FULL);
+  }
+
+  SECTION(
+    "RIGHT join with a non-equality condition: the probe drives partition sizing and "
+    "arrives whole")
+  {
+    auto plan = generate_sirius_plan(
+      *con,
+      "SELECT * FROM big_left l RIGHT JOIN small_right r ON l.id = r.rid AND l.val < r.other",
+      keep_shape);
+    INFO(tree_to_string(plan.get()));
+    auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(join != nullptr);
+    auto const& hash_join = join->Cast<sirius::op::sirius_physical_hash_join>();
+    REQUIRE(hash_join.is_right_family());
+    REQUIRE(hash_join.is_mixed_join());
     auto const [probe, build] = barriers(join);
     CHECK(probe == MemoryBarrierType::FULL);
     CHECK(build == MemoryBarrierType::FULL);
@@ -3682,7 +3741,8 @@ duckdb::unique_ptr<sirius_physical_operator> make_projection_leaf(
 // An INNER hash join on column 0 of both sides with a 4-column INTEGER output.
 duckdb::unique_ptr<sirius_physical_operator> make_wrap_hash_join(
   duckdb::unique_ptr<sirius_physical_operator> left,
-  duckdb::unique_ptr<sirius_physical_operator> right)
+  duckdb::unique_ptr<sirius_physical_operator> right,
+  duckdb::JoinType join_type = duckdb::JoinType::INNER)
 {
   duckdb::LogicalDummyScan stub(duckdb::TableIndex(0));
   stub.types = {duckdb::LogicalType::INTEGER,
@@ -3699,7 +3759,7 @@ duckdb::unique_ptr<sirius_physical_operator> make_wrap_hash_join(
     std::move(left),
     std::move(right),
     std::move(conditions),
-    duckdb::JoinType::INNER,
+    join_type,
     /*left_projection_map=*/duckdb::vector<std::size_t>{},
     /*right_projection_map=*/duckdb::vector<std::size_t>{},
     /*delim_types=*/duckdb::vector<sirius::logical_type>{},
@@ -3784,6 +3844,52 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
     require_wrap_sidecars(plan->children[0].get(), {});
     require_wrap_sidecars(plan->children[1].get(), {});
+  }
+}
+
+// A join that records matches (LEFT, ANTI, RIGHT, FULL OUTER, and a RIGHT ANTI that keeps no build)
+// takes both sides of a partition in batches. Every other join still gets the side its rows are
+// decided against as one batch.
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - hash-join wrap folds a side only for a join that records no "
+                 "matches",
+                 "[plan_tree_shape]")
+{
+  struct expectation {
+    duckdb::JoinType join_type;
+    bool kept_build;
+    bool fold_build;
+    bool fold_probe;
+  };
+  for (auto const& e : {expectation{duckdb::JoinType::INNER, false, false, false},
+                        expectation{duckdb::JoinType::LEFT, false, false, false},
+                        expectation{duckdb::JoinType::ANTI, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT, false, false, false},
+                        expectation{duckdb::JoinType::OUTER, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT_ANTI, false, false, false},
+                        expectation{duckdb::JoinType::RIGHT_ANTI, true, true, false},
+                        expectation{duckdb::JoinType::SEMI, false, true, false},
+                        expectation{duckdb::JoinType::SINGLE, false, true, false},
+                        expectation{duckdb::JoinType::RIGHT_SEMI, false, false, true},
+                        expectation{duckdb::JoinType::RIGHT_SEMI, true, true, false}}) {
+    DYNAMIC_SECTION(duckdb::JoinTypeToString(e.join_type)
+                    << (e.kept_build ? " that keeps its build" : ""))
+    {
+      sirius::planner::sirius_physical_plan_generator gen(*con->context);
+      auto plan =
+        make_wrap_hash_join(make_projection_leaf(2), make_projection_leaf(2), e.join_type);
+      plan->Cast<sirius::op::sirius_physical_hash_join>().set_kept_build_streaming(e.kept_build);
+
+      gen.insert_gpu_pipeline_operators(plan);
+
+      REQUIRE(plan->type == SiriusPhysicalOperatorType::HASH_JOIN);
+      require_wrap_sidecars(plan->children[0].get(), {});
+      require_wrap_sidecars(plan->children[1].get(), {});
+      CHECK(plan->children[0]->Cast<sirius::op::sirius_physical_concat>().concat_all() ==
+            e.fold_probe);
+      CHECK(plan->children[1]->Cast<sirius::op::sirius_physical_concat>().concat_all() ==
+            e.fold_build);
+    }
   }
 }
 
@@ -4161,12 +4267,30 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     *con, "SELECT * FROM big_left ORDER BY id LIMIT 7 OFFSET 2", {duckdb::OptimizerType::TOP_N});
   auto* limit = find_first(plan.get(), SiriusPhysicalOperatorType::STREAMING_LIMIT);
   REQUIRE(limit);
+  auto const& spec = limit->Cast<sirius::op::sirius_physical_streaming_limit>().spec;
+  CHECK(spec.limit == 7);
+  CHECK(spec.offset == 2);
   REQUIRE(limit->children.size() == 1);
   auto* boundary = limit->children[0].get();
   REQUIRE(boundary->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
   REQUIRE(boundary->is_sink());
   REQUIRE(limit->is_source());
   REQUIRE(limit->input_barrier_for(*boundary) == sirius::op::MemoryBarrierType::FULL);
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "inline LIMIT preserves an omitted offset and explicit zero",
+                 "[plan_tree_shape][ordering][isolated_context]")
+{
+  auto const explicit_zero = GENERATE(false, true);
+  auto plan                = generate_sirius_plan(
+    *con,
+    explicit_zero ? "SELECT * FROM big_left LIMIT 7 OFFSET 0" : "SELECT * FROM big_left LIMIT 7");
+  auto* limit = find_first(plan.get(), SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT);
+  REQUIRE(limit);
+  auto const& spec = limit->Cast<sirius::op::sirius_physical_unordered_streaming_limit>().spec;
+  CHECK(spec.limit == 7);
+  CHECK(spec.offset == (explicit_zero ? std::optional<std::size_t>{0} : std::nullopt));
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,

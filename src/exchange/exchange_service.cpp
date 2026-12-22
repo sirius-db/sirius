@@ -24,7 +24,6 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,23 +50,6 @@ std::uint64_t bytes_of(cucascade::data_batch& batch)
   return batch.to_read_only().get_data()->get_size_in_bytes();
 }
 
-/// Tells @p receiver of @p error. One that throws does not keep the error from the receivers
-/// after it, or from the peers.
-void notify_error(inbound& receiver, stream_id stream, std::exception_ptr const& error) noexcept
-{
-  try {
-    receiver.on_error(error);
-  } catch (...) {
-    // Nor does a warning that cannot be written: wording it allocates.
-    auto const thrown = std::current_exception();
-    log::log_noexcept([&] {
-      SIRIUS_LOG_WARN("exchange: the receiver of stream {} threw when told of an error: {}",
-                      stream,
-                      what_of(thrown));
-    });
-  }
-}
-
 }  // namespace
 
 exchange_service::exchange_service(fabric& fabric,
@@ -78,51 +60,40 @@ exchange_service::exchange_service(fabric& fabric,
                                    transport::options opts)
   : _worker{fabric.worker()}, _world_size{fabric.world_size()}
 {
-  transport::callbacks cb{[this](stream_id stream,
-                                 worker_t from,
-                                 std::uint64_t batch,
-                                 std::shared_ptr<cucascade::data_batch> data) {
-                            if (from != _worker && data) {
-                              auto const bytes = bytes_of(*data);
-                              std::lock_guard lock{_mutex};
-                              // A batch that arrives after its query retired would start a
-                              // traffic entry that nothing drops.
-                              if (!retired(query_of(stream))) {
-                                auto& t = _traffic[query_of(stream)];
-                                t.received_bytes += bytes;
-                                ++t.received_batches;
-                              }
-                            }
-                            if (auto r = receiver_of(stream, {from, batch, data})) {
-                              r->on_batch(from, batch, std::move(data));
-                            }
-                          },
-                          [this](stream_id stream, worker_t from, input_estimate input) {
-                            if (auto r = receiver_of(stream, {from, 0, nullptr, input})) {
-                              r->on_end_with_estimate(from, input);
-                            }
-                          },
-                          [this](std::exception_ptr error) {
-                            std::map<stream_id, std::shared_ptr<inbound>> receivers;
-                            {
-                              std::lock_guard lock{_mutex};
-                              // Fail-stop: nothing reconnects, so later queries say how to recover.
-                              _error    = std::make_exception_ptr(sirius::internal_exception(
-                                "exchange: the transport to the other workers failed ({}); restart "
-                                   "every worker to run distributed queries again",
-                                what_of(error)));
-                              receivers = _receivers;
-                            }
-                            for (auto& [stream, r] : receivers) {
-                              notify_error(*r, stream, error);
-                            }
-                          },
-                          [this](distributed_query_id query, worker_t from, std::string what) {
-                            end_query(
-                              query,
-                              std::make_exception_ptr(sirius::internal_exception(
-                                "exchange: query {} failed on worker {}: {}", query, from, what)));
-                          }};
+  transport::callbacks cb{
+    [this](stream_id stream,
+           worker_t from,
+           std::uint64_t batch,
+           std::shared_ptr<cucascade::data_batch> data) {
+      if (from != _worker && data) {
+        auto const bytes = bytes_of(*data);
+        std::lock_guard lock{_mutex};
+        // A batch that arrives after its query retired would start a
+        // traffic entry that nothing drops.
+        if (!retired(query_of(stream))) {
+          auto& t = _traffic[query_of(stream)];
+          t.received_bytes += bytes;
+          ++t.received_batches;
+        }
+      }
+      _registry.deliver(stream_key_of(stream, from, _worker), batch, std::move(data));
+    },
+    [this](stream_id stream, worker_t from, input_estimate input) {
+      _registry.end(stream_key_of(stream, from, _worker), input);
+    },
+    [this](std::exception_ptr error) {
+      // Fail-stop: nothing reconnects, so later queries say how to recover.
+      auto const receivers = _registry.fail_all(std::make_exception_ptr(sirius::internal_exception(
+        "exchange: the transport to the other workers failed ({}); restart "
+        "every worker to run distributed queries again",
+        what_of(error))));
+      stream_registry::tell(receivers, error);
+    },
+    [this](distributed_query_id query, worker_t from, std::string what) {
+      end_query(query,
+                std::make_exception_ptr(sirius::internal_exception(
+                  "exchange: query {} failed on worker {}: {}", query, from, what)));
+    }};
   auto given   = std::move(opts.on_tick);
   opts.on_tick = [this, given = std::move(given)](std::chrono::steady_clock::time_point now) {
     if (given) { given(now); }
@@ -136,61 +107,35 @@ exchange_service::exchange_service(fabric& fabric,
 
 void exchange_service::tick_receivers(std::chrono::steady_clock::time_point now)
 {
-  // One receiver at a time, found again by its stream id. A copy of them all would allocate on
-  // every tick, and an allocation that failed here would fail the transport, and every query
-  // with it.
-  std::optional<stream_id> told;
-  while (true) {
-    stream_id stream{};
-    std::shared_ptr<inbound> receiver;
-    {
-      std::lock_guard lock{_mutex};
-      auto const next = told ? _receivers.upper_bound(*told) : _receivers.begin();
-      if (next == _receivers.end()) { return; }
-      stream   = next->first;
-      receiver = next->second;
-    }
-    told = stream;
+  // One receiver at a time, found again by its inbox. A copy of them all would allocate on every
+  // tick, and an allocation that failed here would fail the transport, and every query with it.
+  std::optional<inbox_key> told;
+  while (auto next = _registry.next_receiver(told)) {
+    auto const& [key, receiver] = *next;
+    told                        = key;
     // Outside the lock: a receiver that gives up calls its owner.
     try {
       receiver->on_tick(now);
     } catch (...) {
       // As a throw from on_batch() or on_end(): it fails the stream's query, not the transport.
-      this->abort(query_of(stream), what_of(std::current_exception()));
+      this->abort(key.execution.lo, what_of(std::current_exception()));
     }
   }
-}
-
-std::shared_ptr<inbound> exchange_service::receiver_of(stream_id stream, held event)
-{
-  std::lock_guard lock{_mutex};
-  // The engine thread delivers until shutdown() has joined it, after _held was cleared: a batch
-  // kept now would outlive the memory space it lives in.
-  if (_shut_down) { return nullptr; }
-  if (_aborted.contains(query_of(stream))) { return nullptr; }
-  if (auto it = _receivers.find(stream); it != _receivers.end()) { return it->second; }
-  if (!retired(query_of(stream)) && !_detached.contains(stream)) {
-    _held[stream].push_back(std::move(event));
-  }
-  return nullptr;
 }
 
 bool exchange_service::end_query(distributed_query_id query, std::exception_ptr error)
 {
-  std::vector<std::pair<stream_id, std::shared_ptr<inbound>>> receivers;
+  std::optional<std::vector<stream_registry::receiver>> receivers;
   {
     std::lock_guard lock{_mutex};
-    if (retired(query) || !_aborted.emplace(query, error).second) { return false; }
-    // Senders of this query waiting for room in the transport stop waiting: cleanup waits for them.
-    if (_transport) { _transport->cancel(query); }
-    for (auto const& [stream, r] : _receivers) {
-      if (query_of(stream) == query) { receivers.emplace_back(stream, r); }
-    }
-    std::erase_if(_held, [query](auto const& h) { return query_of(h.first) == query; });
+    if (retired(query)) { return false; }
+    receivers = _registry.fail(execution_of(query), error, [&] {
+      // Cleanup waits for senders blocked on room in the transport.
+      if (_transport) { _transport->cancel(query); }
+    });
+    if (!receivers) { return false; }
   }
-  for (auto const& [stream, r] : receivers) {
-    notify_error(*r, stream, error);
-  }
+  stream_registry::tell(*receivers, error);
   return true;
 }
 
@@ -214,14 +159,13 @@ void exchange_service::shutdown()
   std::shared_ptr<transport> stopped;
   {
     std::lock_guard lock{_mutex};
-    if (!_error) {
-      _error = std::make_exception_ptr(
+    auto error = _registry.failure();
+    if (!error) {
+      error = std::make_exception_ptr(
         sirius::internal_exception("exchange: shut down with the Sirius context"));
     }
-    stopped    = std::move(_transport);
-    _shut_down = true;
-    _held.clear();
-    _receivers.clear();
+    _registry.shut_down(std::move(error));
+    stopped = std::move(_transport);
   }
   // Outside the lock: the engine thread calls back into this service until it is joined. A
   // sender still inside the transport wakes, and holds it until it returns.
@@ -230,33 +174,20 @@ void exchange_service::shutdown()
 
 void exchange_service::attach(stream_id stream, std::shared_ptr<inbound> receiver)
 {
-  // Replayed under the lock, so nothing arriving meanwhile overtakes what was held.
-  std::lock_guard lock{_mutex};
-  auto const [slot, inserted] = _receivers.emplace(stream, receiver);
-  if (!inserted) {
+  if (!_registry.attach(inbox_of(stream, _worker), std::move(receiver))) {
     throw sirius::invalid_input_exception("exchange: stream {} already has a receiver", stream);
   }
-  try {
-    if (auto it = _held.find(stream); it != _held.end()) {
-      for (auto& e : it->second) {
-        if (e.data) {
-          receiver->on_batch(e.from, e.batch, std::move(e.data));
-        } else {
-          receiver->on_end_with_estimate(e.from, e.input);
-        }
-      }
-      _held.erase(it);
-    }
-    if (_error) { receiver->on_error(_error); }
-    if (auto it = _aborted.find(query_of(stream)); it != _aborted.end()) {
-      receiver->on_error(it->second);
-    }
-  } catch (...) {
-    // The caller never got a receiver it could detach: leave the stream as detach() would.
-    _receivers.erase(slot);
-    _held.erase(stream);
-    if (!retired(query_of(stream))) { _detached.insert(stream); }
-    throw;
+}
+
+void exchange_service::attach(inbox_key const& key, std::shared_ptr<inbound> receiver)
+{
+  if (key.receiver != _worker) {
+    throw sirius::invalid_input_exception(
+      "exchange: inbox receiver worker {} is not this worker, {}", key.receiver, _worker);
+  }
+  auto const stream = stream_id_of(key.execution, key.edge);
+  if (!_registry.attach(key, std::move(receiver))) {
+    throw sirius::invalid_input_exception("exchange: stream {} already has a receiver", stream);
   }
 }
 
@@ -266,26 +197,21 @@ void exchange_service::send(stream_id stream,
                             bool wait_for_room,
                             std::optional<std::uint64_t> number)
 {
-  auto const bytes = to != _worker && batch ? bytes_of(*batch) : 0;
+  auto const bytes     = to != _worker && batch ? bytes_of(*batch) : 0;
+  auto const execution = execution_of(query_of(stream));
   std::shared_ptr<transport> running;
   {
     std::lock_guard lock{_mutex};
-    if (_error) { std::rethrow_exception(_error); }
-    // A peer failed this query: stop producing for it. close() still goes through, since sinks
-    // and all-gathers close their streams on the way out.
-    if (auto it = _aborted.find(query_of(stream)); it != _aborted.end()) {
-      std::rethrow_exception(it->second);
-    }
+    // The exchange's error, else the query's: a peer failed it, so stop producing for it. close()
+    // still goes through, since sinks and all-gathers close their streams on the way out.
+    if (auto const error = _registry.failure(execution)) { std::rethrow_exception(error); }
     running = _transport;
   }
   running->send(stream, to, std::move(batch), wait_for_room, number);
   // An abort that arrived meanwhile may have woken this sender without queueing its batch: it
   // fails like one that started after the abort.
   std::lock_guard lock{_mutex};
-  if (_error) { std::rethrow_exception(_error); }
-  if (auto it = _aborted.find(query_of(stream)); it != _aborted.end()) {
-    std::rethrow_exception(it->second);
-  }
+  if (auto const error = _registry.failure(execution)) { std::rethrow_exception(error); }
   // Counted once the send was not refused; not for a query that retired while it waited.
   if (bytes > 0 && !retired(query_of(stream))) {
     auto& t = _traffic[query_of(stream)];
@@ -308,26 +234,25 @@ std::shared_ptr<transport> exchange_service::running_transport()
 
 void exchange_service::throw_if_failed()
 {
-  std::lock_guard lock{_mutex};
-  if (_error) { std::rethrow_exception(_error); }
+  if (auto const error = _registry.failure()) { std::rethrow_exception(error); }
 }
 
-void exchange_service::detach(stream_id stream)
+void exchange_service::detach(stream_id stream) { _registry.detach(inbox_of(stream, _worker)); }
+
+void exchange_service::detach(inbox_key const& key)
 {
-  std::lock_guard lock{_mutex};
-  _receivers.erase(stream);
-  _held.erase(stream);
-  // Sources go with their plan, which can outlive the query's retirement.
-  if (!retired(query_of(stream))) { _detached.insert(stream); }
+  if (key.receiver != _worker) {
+    throw sirius::invalid_input_exception(
+      "exchange: inbox receiver worker {} is not this worker, {}", key.receiver, _worker);
+  }
+  (void)stream_id_of(key.execution, key.edge);
+  _registry.detach(key);
 }
 
 bool exchange_service::retired(distributed_query_id query) const
 {
   // Queries are numbered from 1; streams of query 0 belong to no query and never retire.
-  if (query == 0) { return false; }
-  if (query <= _retired) { return true; }
-  auto const after = _retired_above.upper_bound(query);
-  return after != _retired_above.begin() && query <= std::prev(after)->second;
+  return _registry.retired(execution_of(query));
 }
 
 void exchange_service::forget(distributed_query_id query) { forget_range(query, query); }
@@ -337,33 +262,7 @@ void exchange_service::forget_range(distributed_query_id first, distributed_quer
   first = std::max<distributed_query_id>(first, 1);
   if (first > last) { return; }
   std::lock_guard lock{_mutex};
-  // Merge [first, last] with the ranges it overlaps or touches, then advance the watermark.
-  // Numbers stay below distributed_query_limit, so hi + 1 cannot wrap.
-  auto lo = first;
-  auto hi = last;
-  auto it = _retired_above.upper_bound(lo);
-  if (it != _retired_above.begin()) {
-    if (auto const before = std::prev(it); before->second + 1 >= lo) {
-      lo = before->first;
-      hi = std::max(hi, before->second);
-      it = _retired_above.erase(before);
-    }
-  }
-  while (it != _retired_above.end() && it->first <= hi + 1) {
-    hi = std::max(hi, it->second);
-    it = _retired_above.erase(it);
-  }
-  if (lo <= _retired + 1) {
-    _retired = std::max(_retired, hi);
-  } else {
-    _retired_above.emplace(lo, hi);
-  }
-  auto const in_range = [first, last](distributed_query_id query) {
-    return query >= first && query <= last;
-  };
-  std::erase_if(_detached, [&](stream_id stream) { return in_range(query_of(stream)); });
-  std::erase_if(_held, [&](auto const& h) { return in_range(query_of(h.first)); });
-  _aborted.erase(_aborted.lower_bound(first), _aborted.upper_bound(last));
+  _registry.retire_range(execution_of(first), execution_of(last));
   for (auto t = _traffic.lower_bound(first); t != _traffic.end() && t->first <= last;) {
     SIRIUS_LOG_INFO(
       "exchange: query {} on worker {}: sent {:.3f} GB in {} batches, received {:.3f} GB in {} "

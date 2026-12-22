@@ -16,44 +16,19 @@
 
 #pragma once
 
+#include "exchange/stream_registry.hpp"
 #include "exchange/transport.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
-#include <vector>
 
 namespace sirius::exchange {
-
-/// Where an exchange stream's batches arrive: its EXCHANGE_SOURCE. Called from any thread, possibly
-/// under the service's lock (on attach() replay), so a callback must not call into
-/// exchange_service.
-class inbound {
- public:
-  virtual ~inbound() = default;
-  /// Batch @p batch of the stream from worker @p from: numbered per sender, from 0 in send order
-  /// unless the sender numbered its batches itself.
-  virtual void on_batch(worker_t from,
-                        std::uint64_t batch,
-                        std::shared_ptr<cucascade::data_batch> data) = 0;
-  /// Worker @p from will send no more.
-  virtual void on_end(worker_t from) = 0;
-  /// Collectives can attach input estimates to the end marker.
-  virtual void on_end_with_estimate(worker_t from, input_estimate) { on_end(from); }
-  /// The exchange failed. A batch callback already selected for delivery may still run
-  /// concurrently or afterward. A throw is logged and goes no further, so the other receivers and
-  /// the peers are still told; on attach() replay it goes to the caller instead.
-  virtual void on_error(std::exception_ptr error) = 0;
-  /// The time, from the transport's engine thread, about every transport::options::tick_interval
-  /// while attached: for a receiver that gives up at a deadline. A throw fails the stream's query
-  /// on every worker, as one from on_batch() or on_end() does.
-  virtual void on_tick(std::chrono::steady_clock::time_point /*now*/) {}
-};
 
 /**
  * @brief One process's end of every exchange: a transport, and the streams' receivers.
@@ -100,10 +75,20 @@ class exchange_service {
 
   /// Routes @p stream to @p receiver, replaying what arrived for it before. If a replayed callback
   /// throws, the stream is left detached and the exception goes on.
-  /// @throws sirius::invalid_input_exception when the stream already has a receiver.
+  /// @throws sirius::invalid_input_exception when @p receiver is null or the stream already has a
+  ///         receiver.
   void attach(stream_id stream, std::shared_ptr<inbound> receiver);
+  /// Routes @p key to @p receiver in this service's stream registry, using logical stream
+  /// addressing (stream_key.hpp). Same replay and conflict rules as attach(stream_id, ...).
+  /// @throws sirius::invalid_input_exception when @p receiver is null, @p key has no stream id,
+  ///         @p key.receiver is not this worker, or the inbox already has a receiver.
+  void attach(inbox_key const& key, std::shared_ptr<inbound> receiver);
   /// Stops routing @p stream; later arrivals for it are dropped.
   void detach(stream_id stream);
+  /// Stops routing @p key; later arrivals for it are dropped.
+  /// @throws sirius::invalid_input_exception when @p key has no stream id or @p key.receiver is
+  ///         not this worker.
+  void detach(inbox_key const& key);
 
   /// This worker's run of @p query failed with @p what: fails its streams here and on every peer,
   /// so no worker waits for the others. Once per query; a query a peer aborted is not re-sent.
@@ -114,9 +99,13 @@ class exchange_service {
   /// past that point; their later send() and close() throw.
   void shutdown();
 
-  /// This worker has retired @p query: drops what is kept for it, and what arrives for it from now
-  /// on. Queries are numbered when planned, so one run later (a prepared statement) can retire
-  /// after higher-numbered ones.
+  /// Distributed Sirius legacy retirement for @p query (delegates to stream_registry::retire_range
+  /// and transport::forget): drops held/detached/failure state and unattached late arrivals, while
+  /// leaving already-attached receivers routed (unlike stream_registry::forget()'s terminal drop).
+  /// Callers must finish sending and call close() and wait_sent() for @p query's streams before
+  /// calling forget(), because transport::forget() clears sender numbering needed to emit EOS.
+  /// Queries are numbered when planned, so one run later (a prepared statement) can retire after
+  /// higher-numbered ones.
   void forget(distributed_query_id query);
   /// Retires every query from @p first to @p last, as forget() does each: numbers this worker
   /// skipped (a gateway numbers each statement, and not every one runs here), so they never hold
@@ -124,14 +113,6 @@ class exchange_service {
   void forget_range(distributed_query_id first, distributed_query_id last);
 
  private:
-  struct held {
-    worker_t from;
-    std::uint64_t batch;
-    std::shared_ptr<cucascade::data_batch> data;  // null: the end of `from`
-    input_estimate input{};
-  };
-
-  [[nodiscard]] std::shared_ptr<inbound> receiver_of(stream_id stream, held event);
   /// Tells every attached receiver the time. Finding them allocates nothing.
   void tick_receivers(std::chrono::steady_clock::time_point now);
   void throw_if_failed();
@@ -144,11 +125,6 @@ class exchange_service {
   worker_t _worker;
   worker_t _world_size;
   std::mutex _mutex;
-  std::map<stream_id, std::shared_ptr<inbound>> _receivers;
-  /// TODO(#2376): held batches sit outside any repository, so they cannot spill.
-  std::map<stream_id, std::vector<held>> _held;
-  std::set<stream_id> _detached;
-  std::map<distributed_query_id, std::exception_ptr> _aborted;
   /// What each live query sent to and received from peers; logged when it retires.
   struct traffic {
     std::uint64_t sent_bytes{0};
@@ -157,14 +133,7 @@ class exchange_service {
     std::uint64_t received_batches{0};
   };
   std::map<distributed_query_id, traffic> _traffic;
-  /// Every query from 1 to this one has retired here, and so has each range in _retired_above.
-  distributed_query_id _retired{0};
-  /// Disjoint, non-adjacent ranges above _retired + 1: first query to last query, both retired.
-  std::map<distributed_query_id, distributed_query_id> _retired_above;
-  /// The transport's failure, worded for the queries after it.
-  std::exception_ptr _error;
-  /// shutdown() has begun: nothing that arrives from here on is kept.
-  bool _shut_down{false};
+  stream_registry _registry;
   // Last: its engine thread calls back into the members above until it is stopped. Null once
   // shut down. Shared, so that a sender still inside it when shutdown() runs keeps it alive.
   std::shared_ptr<transport> _transport;
