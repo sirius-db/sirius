@@ -7,10 +7,9 @@ using namespace sirius::op::scan::paimon_parquet;
 struct input_file {
   std::string file_path;
   int64_t file_size = 256, row_count = 2, schema_id = 0;
-  bool masked = false;
+  std::optional<int64_t> delete_row_count{0};
   auto const& FileMeta() const { return *this; }
   std::string_view FileFormat() const { return "parquet"; }
-  bool GetDeletionVector() const { return masked; }
 };
 struct scheduled_split {
   struct field {
@@ -30,7 +29,7 @@ struct scheduled_split {
   auto const& projection() const { return fields; }
 };
 struct split_input {
-  using type = paimon::SplitReadPlan::ReadType;
+  using type = paimon::SplitReadDescriptor::ReadType;
   struct merge {
     std::vector<paimon::Section> sections;
   } info;
@@ -38,7 +37,7 @@ struct split_input {
   std::vector<input_file> files;
   type route = type::MERGE_FILE;
   auto GetReadType() const { return route; }
-  auto GetMergeReadInfo() const { return &info; }
+  auto GetMergeReadInfo() const { return route == type::RAW_FILE ? nullptr : &info; }
   auto const& Files() const { return files; }
   auto const& Partition() const { return parts; }
 };
@@ -127,14 +126,19 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
     ++input.files[0].row_count;
     reject();
   }
-  SECTION("deletion vector")
+  SECTION("independent files do not imply inter-file ordering")
   {
-    input.files[0].masked = true;
+    input.route = split_input::type::RAW_FILE;
+    auto layout = make_merge_layout(input, 3, plan);
+    REQUIRE(layout.groups.size() == 1);
+    CHECK(layout.groups[0].runs == std::vector<std::vector<size_t>>{{0}, {1}, {2}});
+    CHECK_THROWS_AS(build(), std::length_error);
+    input.files[0].delete_row_count.reset();
     reject();
   }
   SECTION("different route")
   {
-    input.route = split_input::type::RAW_FILE;
+    input.route = split_input::type::TABLE_READ;
     reject();
   }
   SECTION("missing section")
