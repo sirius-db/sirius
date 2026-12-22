@@ -25,6 +25,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -189,7 +190,7 @@ class chars_end_read_back {
   }
 
  private:
-  rmm::host_device_async_resource_ref _mr;
+  ::cuda::mr::host_device_resource_ref _mr;
   std::size_t _bytes;
   void* _data;
   cudaEvent_t _event{nullptr};
@@ -239,7 +240,7 @@ struct window_buffer::impl {
   std::size_t capacity{0};
   std::size_t size{0};
   std::size_t active{0};
-  rmm::device_async_resource_ref mr;
+  ::cuda::mr::device_resource_ref mr;
   /// Stream of the last device work on the slots; later work on another stream waits for it.
   cudaStream_t last_stream{nullptr};
   /// Columns the caller declared free of NULLs (set_null_free); view() gives them no mask.
@@ -248,7 +249,7 @@ struct window_buffer::impl {
   /// Where consume() reads the chars ends back to; set only when a column is a STRING.
   std::optional<chars_end_read_back> read_back;
 
-  impl(std::size_t capacity_rows, rmm::device_async_resource_ref resource, cudaStream_t stream)
+  impl(std::size_t capacity_rows, ::cuda::mr::device_resource_ref resource, cudaStream_t stream)
     : capacity(capacity_rows), mr(resource), last_stream(stream)
   {
   }
@@ -368,7 +369,7 @@ window_buffer::window_buffer(std::vector<cudf::data_type> fetch_types,
                              std::size_t window_rows,
                              std::vector<std::size_t> est_chars_bytes_per_row,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             ::cuda::mr::device_resource_ref mr)
 {
   if (est_chars_bytes_per_row.size() != fetch_types.size()) {
     throw std::invalid_argument("window_buffer: one chars estimate per fetched column is needed");

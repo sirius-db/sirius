@@ -26,6 +26,8 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <absl/cleanup/cleanup.h>
 #include <api/simpatico_codegen.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
@@ -70,7 +72,7 @@ struct merge_fixture {
   std::vector<merge_input_cursor> cursors;
   ::cuda::stream_ref stream{cudf::get_default_stream()};
 
-  rmm::device_async_resource_ref mr() { return get_resource_ref(space); }
+  ::cuda::mr::device_resource_ref mr() { return get_resource_ref(space); }
 
   void add_run(const cudf::table_view& unsorted,
                const merge_key_spec& keys,
@@ -169,7 +171,7 @@ TEST_CASE("windowed_merger windows never span the batches of a run", "[windowed_
                              std::span<const std::uint8_t> truncated,
                              cudf::size_type max_rows,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr) {
+                             ::cuda::mr::device_resource_ref mr) {
     auto& rows = window_rows.emplace_back();
     for (const auto& window : windows) {
       rows.push_back(window.num_rows());
@@ -220,7 +222,7 @@ TEST_CASE("windowed_merger leaves cursors and locks untouched when the merge thr
                            std::span<const std::uint8_t> truncated,
                            cudf::size_type max_rows,
                            ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr) {
+                           ::cuda::mr::device_resource_ref mr) {
     if (++calls == 2) { throw std::runtime_error("injected merge failure"); }
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
   };
@@ -334,7 +336,7 @@ TEST_CASE("windowed_merger stops a run() at the rows its output table can hold",
                              std::span<const std::uint8_t> truncated,
                              cudf::size_type max_rows,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr) {
+                             ::cuda::mr::device_resource_ref mr) {
     asked.push_back(max_rows);
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
   };
@@ -396,7 +398,7 @@ TEST_CASE("windowed_merger rejects inconsistent inputs", "[windowed_merger]")
                           std::span<const std::uint8_t>,
                           cudf::size_type,
                           ::cuda::stream_ref,
-                          rmm::device_async_resource_ref) {
+                          ::cuda::mr::device_resource_ref) {
       bounded_merge_result result;
       result.output = cudf::empty_like(windows.front());
       result.consumed.assign(windows.size(), 0);
@@ -446,7 +448,7 @@ TEST_CASE("windowed_merger starts from cursors left by an earlier task", "[windo
                             std::span<const std::uint8_t> truncated,
                             cudf::size_type max_rows,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr) {
+                            ::cuda::mr::device_resource_ref mr) {
     // The exhausted run never contributes a window, and no window is empty.
     CHECK(windows.size() <= 3);
     for (const auto& window : windows) {
@@ -480,7 +482,7 @@ TEST_CASE("windowed_merger holds the read locks of GPU batches during a round", 
                                 std::span<const std::uint8_t> truncated,
                                 cudf::size_type max_rows,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr) {
+                                ::cuda::mr::device_resource_ref mr) {
     if (rounds++ == 0) {
       // The first batch of each run is windowed, so it is read-locked; run 0's second batch is
       // not touched yet.
@@ -540,7 +542,7 @@ TEST_CASE("windowed_merger rejects a bounded merge that breaks its contract", "[
                                         std::span<const std::uint8_t> truncated,
                                         cudf::size_type max_rows,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr) {
+                                        ::cuda::mr::device_resource_ref mr) {
       auto result = reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
       tamper(result);
       return result;
@@ -584,7 +586,7 @@ TEST_CASE("windowed_merger rejects a bounded merge that breaks its contract", "[
              std::span<const std::uint8_t> truncated,
              cudf::size_type max_rows,
              ::cuda::stream_ref stream,
-             rmm::device_async_resource_ref mr) {
+             ::cuda::mr::device_resource_ref mr) {
       // With no window counted as truncated the merge emits every row up to its bound.
       const std::vector<std::uint8_t> complete(truncated.size(), 0);
       return reference_bounded_merge(windows, key_spec, complete, 2 * max_rows, stream, mr);
@@ -642,7 +644,7 @@ struct host_merge_fixture {
     }
   }
 
-  rmm::device_async_resource_ref mr() { return get_resource_ref(*memory.gpu0); }
+  ::cuda::mr::device_resource_ref mr() { return get_resource_ref(*memory.gpu0); }
 
   void add_host_run(const cudf::table_view& unsorted,
                     const merge_key_spec& keys,
@@ -698,7 +700,7 @@ TEST_CASE("windowed_merger reads every HOST row once across run() calls", "[wind
                             std::span<const std::uint8_t> truncated,
                             cudf::size_type max_rows,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr) {
+                            ::cuda::mr::device_resource_ref mr) {
     ++rounds;
     for (std::size_t w = 0; w < windows.size(); ++w) {
       REQUIRE(windows[w].num_rows() > 0);
@@ -740,7 +742,7 @@ TEST_CASE("windowed_merger drops its HOST windows when a run() fails or the curs
                            std::span<const std::uint8_t> truncated,
                            cudf::size_type max_rows,
                            ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr) {
+                           ::cuda::mr::device_resource_ref mr) {
     if (++calls == fail_at) { throw std::runtime_error("injected merge failure"); }
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
   };
@@ -913,7 +915,7 @@ std::unique_ptr<cudf::table> merge_with_rebase(windowed_merger& merger,
                                                const std::vector<test_run>& runs,
                                                std::vector<merge_input_cursor>& cursors,
                                                const std::vector<::cuda::stream_ref>& streams,
-                                               rmm::device_async_resource_ref mr,
+                                               ::cuda::mr::device_resource_ref mr,
                                                merge_round_stats& stats)
 {
   // References held while the merger has all of them: the run, the repository and the merger.
@@ -1038,7 +1040,7 @@ TEST_CASE("windowed_merger rebase_consumed after a failed run() replays exactly"
                            std::span<const std::uint8_t> truncated,
                            cudf::size_type max_rows,
                            ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr) {
+                           ::cuda::mr::device_resource_ref mr) {
     if (++calls == 4) { throw std::runtime_error("injected merge failure"); }
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
   };
@@ -1299,7 +1301,7 @@ TEST_CASE("windowed_merger stops with the round whose output bytes reach the tar
                              std::span<const std::uint8_t> truncated,
                              cudf::size_type max_rows,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr) {
+                             ::cuda::mr::device_resource_ref mr) {
     auto result = reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
     round_bytes.push_back(result.output->alloc_size());
     return result;
@@ -1653,7 +1655,7 @@ TEST_CASE("windowed_merger waits for another stream before slicing a GPU run",
                              std::span<const std::uint8_t>,
                              cudf::size_type,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref) {
+                             ::cuda::mr::device_resource_ref) {
     merging.store(true, std::memory_order_release);
     if (windows.size() != 1 || windows.front().num_rows() != static_cast<cudf::size_type>(rows)) {
       throw std::runtime_error("expected one complete GPU window");

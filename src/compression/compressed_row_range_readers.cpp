@@ -27,8 +27,8 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -120,7 +120,7 @@ class tagged_payload_source final : public simpatico::payload_source {
   void make_resident(const simpatico_compressed_representation& representation,
                      std::size_t max_bytes,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
   {
     if (_resident != nullptr || _resident_tried) { return; }
     _resident_tried  = true;
@@ -155,14 +155,14 @@ class tagged_payload_source final : public simpatico::payload_source {
   /// another memory resource than @p mr: an earlier read ran on such a stream or allocated from
   /// such a resource. The cursors must then be dropped before this read builds or uses one.
   [[nodiscard]] bool cursors_built_otherwise(cudaStream_t stream,
-                                             rmm::device_async_resource_ref mr) const noexcept
+                                             ::cuda::mr::device_resource_ref mr) const noexcept
   {
     return (_event != nullptr && _stream != stream) || (_resource.has_value() && *_resource != mr);
   }
 
   /// Names the memory resource the cursors built from now on allocate from. Called once the
   /// cursors of any other resource are gone, before a cursor is built.
-  void set_cursor_resource(rmm::device_async_resource_ref mr) noexcept { _resource = mr; }
+  void set_cursor_resource(::cuda::mr::device_resource_ref mr) noexcept { _resource = mr; }
 
   /// Marks the end of the work a read enqueued on @p stream.
   void record_read(cudaStream_t stream) noexcept
@@ -227,7 +227,7 @@ class tagged_payload_source final : public simpatico::payload_source {
   }
 
   /// The resource the state's cursors were built with; compared, never allocated from.
-  std::optional<rmm::device_async_resource_ref> _resource;
+  std::optional<::cuda::mr::device_resource_ref> _resource;
   std::shared_ptr<simpatico::payload_source> _source;
   /// The payload on the device, when it was small enough to copy whole. Declared after _source:
   /// it is released first.

@@ -31,7 +31,6 @@
 #include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime.h>

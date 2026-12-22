@@ -29,6 +29,8 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/cudf/host_table.hpp>
@@ -356,7 +358,7 @@ struct windowed_merger::impl {
   void fill_window(run_window& run,
                    std::size_t run_idx,
                    ::cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr,
+                   ::cuda::mr::device_resource_ref mr,
                    cucascade::memory::reservation* scratch,
                    merge_round_stats& stats)
   {
@@ -554,7 +556,7 @@ struct windowed_merger::impl {
   }
 
   std::unique_ptr<cudf::table> run(::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
+                                   ::cuda::mr::device_resource_ref mr,
                                    merge_round_stats* stats)
   {
     // An empty reservation of the task's GPU space: the readers allocate through its allocator,
@@ -814,7 +816,7 @@ windowed_merger& windowed_merger::operator=(windowed_merger&&) noexcept = defaul
 windowed_merger::~windowed_merger()                                     = default;
 
 std::unique_ptr<cudf::table> windowed_merger::run(::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr,
+                                                  ::cuda::mr::device_resource_ref mr,
                                                   merge_round_stats* stats)
 {
   return _impl->run(stream, mr, stats);
