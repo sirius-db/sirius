@@ -497,6 +497,14 @@ TEST_CASE(
   }
   SECTION("last chunk extends past EOF without a dictionary")
   {
+    enum class selection { full, none, first_only };
+    auto read = GENERATE(selection::full, selection::none, selection::first_only);
+    if (read != selection::full) {
+      f.split->projection_count.reset();
+      f.range = append_range{41, -10, -1};
+      if (read == selection::first_only)
+        meta->row_groups.front().columns.at(0).meta_data.statistics = {};
+    }
     last.dictionary_page_offset = 0;
     last.data_page_offset       = bytes - 1;
     last.total_compressed_size  = 2;

@@ -178,6 +178,13 @@ std::size_t prepared_group::estimated_bytes() const noexcept
 }
 
 namespace {
+std::vector<cudf::size_type> all_groups(pq::FileMetaData const& metadata)
+{
+  std::vector<cudf::size_type> all(metadata.row_groups.size());
+  std::iota(all.begin(), all.end(), 0);
+  return all;
+}
+
 // Bind through the verified physical read, never through a target name
 // (a retired writer column may still have that name).
 std::optional<key_range_selection> select_groups(append_split const& split,
@@ -196,10 +203,8 @@ std::optional<key_range_selection> select_groups(append_split const& split,
     auto const& f = fields[order.empty() ? i : order[i]];
     if (f.id != range.field_id || f.precision || f.signed_byte) continue;
     key_range_column key{i, cudf::type_id::INT64, {range.min, range.max}};
-    std::vector<cudf::size_type> all(metadata.row_groups.size());
-    std::iota(all.begin(), all.end(), 0);
     return row_groups_within_key_ranges(
-      metadata, all, std::span{&key, 1}, options.get_column_names(), width);
+      metadata, all_groups(metadata), std::span{&key, 1}, options.get_column_names(), width);
   }
   return {};
 }
@@ -402,11 +407,15 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     if (split->admission == append_split::eligibility::raw_dv)
       domain->file_runs.push_back({domain->files.size(), 0, offset});
     domain->files.push_back({f.path, offset});
-    if (names.empty() || src.row_group_indices.empty() || (direct && remaining < f.file_size)) {
+    if (names.empty() || (direct && remaining < f.file_size)) {
       hints.push_back({src.datasource, {}});
       continue;
     }
-    auto ranges   = column_chunk_ranges(*src.metadata, options, src.row_group_indices);
+    // Keep the original whole-file range checks even for skipped chunks.
+    // The direct path above already checked them during the footer walk.
+    bool const pruned = src.row_group_indices.size() != src.metadata->row_groups.size();
+    auto ranges   = pruned ? column_chunk_ranges(*src.metadata, options, all_groups(*src.metadata))
+                           : column_chunk_ranges(*src.metadata, options, src.row_group_indices);
     uint64_t left = f.file_size;
     for (auto const& range : ranges) {
       if (range.offset() > uint64_t(f.file_size) ||
@@ -415,7 +424,13 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       left -= range.size();
     }
     if (ranges.empty()) throw std::runtime_error("Missing Paimon column ranges");
-    if (uring) ranges.clear();
+    if (uring) {
+      ranges.clear();
+    } else if (pruned) {
+      ranges = column_chunk_ranges(*src.metadata, options, src.row_group_indices);
+      if (!src.row_group_indices.empty() && ranges.empty())
+        throw std::runtime_error("Missing Paimon column ranges");
+    }
     hints.push_back({src.datasource, std::move(ranges)});
   }
   require_same_parquet_schema(sources);
