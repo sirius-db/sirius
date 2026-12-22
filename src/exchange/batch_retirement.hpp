@@ -105,7 +105,7 @@ class retirement_executor {
     queue.splice(queue.end(), items);
     signal();
   }
-  void run(bool elastic) noexcept;
+  void run(worker* elastic) noexcept;
   void stop() noexcept;
   void signal() noexcept;
   void promote(attempt_state& generation) noexcept;

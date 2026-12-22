@@ -64,7 +64,9 @@ struct runtime_maintenance {
   bool expire_next(time_point now, std::optional<deadline_key>& cursor, bool background);
   std::mutex timer_mutex;
   deadline_index timers;
+  // Only the maintenance thread advances a background round.
   std::optional<deadline_key> poll_cursor;
+  std::size_t poll_remaining{};
 };
 }  // namespace detail
 

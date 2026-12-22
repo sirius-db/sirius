@@ -51,7 +51,7 @@ retirement_executor::retirement_executor(unsigned generations,
   try {
     live = warm;
     for (unsigned i = 0; i < warm; ++i)
-      workers[i].thread = std::thread([this] { run(false); });
+      workers[i].thread = std::thread([this] { run(nullptr); });
   } catch (...) {
     stop();
     throw;
@@ -223,7 +223,7 @@ void retirement_executor::claim(unsigned lane, task& work, clock::time_point now
   signal();
 }
 
-void retirement_executor::run(bool elastic) noexcept
+void retirement_executor::run(worker* elastic) noexcept
 {
   task work;
   auto idle = clock::now();
@@ -253,7 +253,24 @@ void retirement_executor::run(bool elastic) noexcept
     }
     if (n == policy::none) {
       if (elastic && now >= idle + 1s) {
+        // Register before exposing a future. Otherwise unwinding a failed
+        // registration can allocate a broken_promise while already out of memory.
+        lock.unlock();
+        std::future<void> ready;
+        try {
+          std::promise<void> signal;
+          signal.set_value_at_thread_exit();
+          ready = signal.get_future();
+        } catch (...) {
+          // Stay counted and available for work until the next idle timeout.
+          lock.lock();
+          idle = clock::now();
+          continue;
+        }
+        lock.lock();
+        elastic->exited = std::move(ready);
         --live;
+        wake.wake();  // Work may have arrived while the lock was released.
         return;
       }
       if (deadline == clock::time_point::max())
@@ -285,42 +302,36 @@ void retirement_executor::run(bool elastic) noexcept
 retirement_executor::clock::time_point retirement_executor::scale() noexcept
 {
   auto deadline = clock::time_point::max();
+  worker* slot  = nullptr;
   {
     std::lock_guard lock{mutex};
     if (schedule.busy < live || live == limit ||
         schedule.next(runnable(clock::now(), deadline)) == policy::none)
       return deadline;
-    ++live;
-  }
-  // A thread-local deleter can block after run() returns. Count its handle
-  // against the hard cap until the at-exit future is ready. Never join it early.
-  try {
+    // A thread-local deleter may block after run() returns. Keep its handle
+    // against the hard cap until the at-exit future is ready.
     for (unsigned i = warm; i < limit; ++i) {
       auto& w = workers[i];
-      if (w.thread.joinable()) {
-        if (w.exited.wait_for(0s) != std::future_status::ready) continue;
-        w.thread.join();
+      if (!w.thread.joinable() ||
+          (w.exited.valid() && w.exited.wait_for(0s) == std::future_status::ready)) {
+        slot = &w;
+        break;
       }
-      std::promise<void> exit;
-      w.exited = exit.get_future();
-      w.thread = std::thread([this, signal = std::move(exit)]() mutable {
-        try {
-          signal.set_value_at_thread_exit();
-        } catch (...) {
-          std::lock_guard lock{mutex};
-          --live;
-          wake.wake();
-          return;
-        }
-        run(true);
-      });
-      return deadline;
     }
+    if (!slot) return clock::now() + 1ms;
+    ++live;
+  }
+  // Only maintenance reuses slots. Keep joins and allocations outside the lock.
+  try {
+    if (slot->thread.joinable()) slot->thread.join();
+    slot->exited = {};
+    slot->thread = std::thread([this, slot] { run(slot); });
+    return deadline;
   } catch (...) {
     // Partial expansion never discards a queued job. Retry off the sender.
+    std::lock_guard lock{mutex};
+    --live;
+    return clock::now() + 1ms;
   }
-  std::lock_guard lock{mutex};
-  --live;
-  return clock::now() + 1ms;
 }
 }  // namespace sirius::exchange::detail
