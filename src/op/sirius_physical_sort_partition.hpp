@@ -21,9 +21,20 @@
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_range_layout.hpp"
 
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+
+#include <cuda/memory_resource>
+#include <cuda/stream>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace sirius {
 namespace op {
@@ -46,8 +57,61 @@ class sort_partition_output : public pipelineable_operator_data {
   std::vector<std::size_t> partitions;
 };
 
+/**
+ * @brief Cuts the sorted batches of a task on the range boundaries of its sort_range_layout.
+ *
+ * A task with one input batch leaves one slice of it per range. A task with several (behind a
+ * range exchange whose source hands out groups, see
+ * sirius_physical_exchange_source::group_batches()) leaves, per range, the rows of all its
+ * batches sorted as one run: a range then reaches MERGE_SORT as one run per group, not one per
+ * batch, and the runs are large enough to be compressed when they are spilled. A run is at most
+ * kMaxRunBytes, so a range that takes most of a group leaves several. A retried task leaves one
+ * run per slice, which needs no concatenation and no second sort.
+ */
 class sirius_physical_sort_partition : public sirius_physical_operator {
  public:
+  /// Most decoded bytes, as estimated from the average row of each input batch, of one run built
+  /// from several batches.
+  static constexpr std::size_t kMaxRunBytes = std::size_t{512} << 20;
+  /// Most characters of one string column of such a run: what a cuDF string column with 32-bit
+  /// offsets holds.
+  static constexpr std::size_t kMaxRunStringBytes =
+    static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+
+  /// One input batch's slice of a range, as run planning sees it.
+  struct run_piece {
+    std::size_t bytes = 0;  ///< decoded bytes at the average row size of its batch
+    std::size_t rows  = 0;
+    /// Characters of each string column, in column order; empty when they were not measured.
+    std::vector<std::size_t> string_bytes;
+  };
+
+  /**
+   * @brief Groups the pieces of one range into runs, in order.
+   *
+   * A run ends before a piece that would take it past @p max_bytes, past cuDF's row limit, or
+   * past @p max_string_bytes in one string column. The average row size says little about one
+   * range's strings, so the string limit counts measured characters. A piece larger than a limit
+   * is a run of its own. With @p separate every piece is a run.
+   *
+   * Pure function of its arguments; exposed for tests.
+   *
+   * @return The number of pieces in each run.
+   */
+  [[nodiscard]] static std::vector<std::size_t> plan_runs(
+    std::vector<run_piece> const& pieces,
+    bool separate,
+    std::size_t max_bytes        = kMaxRunBytes,
+    std::size_t max_string_bytes = kMaxRunStringBytes);
+
+  /// The character bytes of each string column of @p table, in column order, in each slice
+  /// [cuts[i], cuts[i + 1]) of its rows: one read of the offsets at the cuts per column.
+  [[nodiscard]] static std::vector<std::vector<std::size_t>> string_bytes_by_slice(
+    cudf::table_view const& table,
+    std::vector<cudf::size_type> const& cuts,
+    ::cuda::stream_ref stream,
+    ::cuda::mr::device_resource_ref mr);
+
   struct range_size {
     std::size_t rows   = 0;
     std::size_t bytes  = 0;
@@ -111,6 +175,11 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
   std::once_flag _initialize_partitions;
   mutable std::mutex _range_sizes_mutex;
   std::vector<range_size> _range_sizes;
+  /// Tasks that cut their input, and the batches they cut and the runs they left; logged when
+  /// the operator ends.
+  std::atomic<std::uint64_t> _tasks{0};
+  std::atomic<std::uint64_t> _cut_batches{0};
+  std::atomic<std::uint64_t> _runs{0};
 };
 
 }  // namespace op

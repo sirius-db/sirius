@@ -3490,6 +3490,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     "order-by becomes MERGE_SORT -> SORT_PARTITION -> SORT_SAMPLE -> SORT_KEY_SAMPLE -> "
     "ORDER_BY")
   {
+    // The local sort per input batch. With run coalescing, which is on by default, ORDER_BY
+    // reads its input through a PASSTHROUGH_SINK; see the next section.
+    sirius::test::scoped_sirius_setting const per_batch(*con, "sort_coalesce_runs", false);
     auto plan = generate_sirius_plan(*con, "SELECT * FROM big_left ORDER BY val");
     INFO(tree_to_string(plan.get()));
 
@@ -3516,6 +3519,58 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(key_sample->is_source());
     CHECK_FALSE(key_sample->children[0]->is_sink());
     CHECK_FALSE(key_sample->children[0]->is_source());
+    auto& order = key_sample->children[0]->Cast<sirius::op::sirius_physical_order>();
+    CHECK_FALSE(order.run_coalescing_enabled());
+    REQUIRE(order.children.size() == 1);
+    CHECK(order.children[0]->type != SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
+  }
+
+  SECTION("order-by with run coalescing reads its input through a PASSTHROUGH_SINK")
+  {
+    REQUIRE(duckdb::query_operator_options(*con->context)->sort_coalesce_runs);
+    auto plan = generate_sirius_plan(*con, "SELECT * FROM big_left ORDER BY val");
+    INFO(tree_to_string(plan.get()));
+
+    // The chain above the local sort is the one a sort per batch has.
+    auto* merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_SORT);
+    REQUIRE(merge != nullptr);
+    REQUIRE(merge->children.size() == 1);
+    auto* sort_partition = merge->children[0].get();
+    REQUIRE(sort_partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
+    REQUIRE(sort_partition->children.size() == 1);
+    auto* sort_sample = sort_partition->children[0].get();
+    REQUIRE(sort_sample->type == SiriusPhysicalOperatorType::SORT_SAMPLE);
+    REQUIRE(sort_sample->children.size() == 1);
+    auto* key_sample = sort_sample->children[0].get();
+    REQUIRE(key_sample->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
+    REQUIRE(key_sample->children.size() == 1);
+    REQUIRE(key_sample->children[0]->type == SiriusPhysicalOperatorType::ORDER_BY);
+
+    // The engine sizes a run: ORDER_BY sorts groups of input batches, within what one GPU may
+    // sort at once, and is scheduled ahead of its producer, which it can hold back.
+    auto& order = key_sample->children[0]->Cast<sirius::op::sirius_physical_order>();
+    CHECK(order.run_coalescing_enabled());
+    CHECK(order.run_limits().max_run_bytes > 0);
+    CHECK(order.run_limits().max_concurrent_bytes >= order.run_limits().max_run_bytes);
+    CHECK(order.run_limits().max_backlog_bytes > 0);
+    CHECK(order.runs_ahead_of_producer());
+
+    // SORT_KEY_SAMPLE still ends the sorting pipeline; ORDER_BY starts it, at its input port.
+    CHECK(key_sample->is_sink());
+    CHECK(order.is_source());
+    CHECK_FALSE(order.is_sink());
+    REQUIRE(order.children.size() == 1);
+    auto* input_sink = order.children[0].get();
+    REQUIRE(input_sink->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
+    CHECK(input_sink->is_sink());
+    CHECK(order.input_barrier_for(*input_sink) == sirius::op::MemoryBarrierType::PARTIAL);
+    CHECK(order.input_residency_policy("default").downgrade_priority < 0);
+    // The sink passes the sort's input on as it is.
+    REQUIRE(input_sink->children.size() == 1);
+    CHECK(input_sink->types == input_sink->children[0]->types);
+    CHECK(input_sink->types == order.types);
+    CHECK(input_sink->children[0]->type != SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
+    require_parent_links(plan.get(), /*expected_parent=*/nullptr);
   }
 
   SECTION("top-n becomes MERGE_TOP_N -> TOP_N")
@@ -4373,6 +4428,13 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::yes);
   REQUIRE(sample.children[0]->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
   auto& local_sort = sample.children[0]->children[0]->Cast<sirius::op::sirius_physical_order>();
+  // The sort under a framed window gets no run limits, though sort_coalesce_runs is on: it sorts
+  // every input batch on its own, inside its input's pipeline.
+  REQUIRE(duckdb::query_operator_options(*con->context)->sort_coalesce_runs);
+  CHECK_FALSE(local_sort.run_coalescing_enabled());
+  CHECK_FALSE(local_sort.is_source());
+  REQUIRE(local_sort.children.size() == 1);
+  CHECK(local_sort.children[0]->type != SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
   REQUIRE(local_sort.orders.size() == 2);
   auto slot_of = [](duckdb::BoundOrderByNode const& node) {
     return node.expression->Cast<duckdb::BoundReferenceExpression>().Index();

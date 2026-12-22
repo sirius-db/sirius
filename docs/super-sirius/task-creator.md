@@ -75,6 +75,44 @@ can supply a read descriptor.
   The exchange must wake the pipeline on both success and failure. Holding a creation
   worker until the other samples arrive would tie up a bounded pool.
 
+### ORDER_BY
+
+A per-batch sort runs in its producer's pipeline. A [coalescing sort](../../src/op/sirius_physical_order.cpp)
+starts a pipeline and uses `plan_next_run` for both the readiness hint and the input claim.
+It can claim a full group, or the last partial group after the producer finishes, only when
+the group's GPU has room to sort another run. The claim counts the group's bytes against
+that GPU until the task finishes. If every batch in a group has spilled, the claim counts
+against all GPUs until the task starts, then only against the GPU sorting the group.
+If the producer has finished and the GPU is busy, the sort task that frees capacity
+schedules the operator again.
+
+### Input backlog
+
+Before claiming input under the creation guard, the creator calls `input_backlogged(port_id)`
+on the consumers of the pipeline's sink. If any consumer reports a backlog, the loop
+stops. The consumer must schedule itself when its own task finishes. That request can
+then follow the hints back to the producer and restart it.
+
+With `sort_input_backpressure`, a coalescing `ORDER_BY` bounds unsorted input and
+`SORT_SAMPLE` bounds sorted runs waiting for partitioning. Both count buffered batches
+and estimate the input from unfinished producer tasks at the average batch size.
+Neither holds back a finished producer. The limit must leave enough input for a task
+to run and wake the producer. For that reason, `ORDER_BY` allows enough bytes to fill
+a group and `SORT_SAMPLE` waits until it has boundaries before reporting a backlog.
+Distributed `SORT_SAMPLE` does not apply this limit.
+
+### Pipeline order
+
+A source can also request earlier dispatch with `runs_ahead_of_producer()`.
+For a chain of such sources with one producer each, `compute_pipeline_priorities()`
+redistributes the chain's existing priorities from the last consumer back to the first
+producer. Other pipelines keep their priorities. A source with multiple producers keeps
+its original order.
+
+For a coalescing sort with backpressure, the scheduler therefore favors
+`[SORT_SAMPLE, SORT_PARTITION]` over `[ORDER_BY, SORT_KEY_SAMPLE]`, and both over the
+pipeline ending in `PASSTHROUGH_SINK`.
+
 ## When a pipeline can finish
 
 Consider a worker taking the last batch just as the previous task completes. The input

@@ -469,6 +469,45 @@ TEST_CASE("lock_or_prepare_batch host to GPU keeps move semantics", "[batch_lock
   REQUIRE(upgraded_values == source_values);
 }
 
+TEST_CASE("batch preparation rechecks the space under the returned reader",
+          "[batch_lock_utils][batch_relock]")
+{
+  batch_lock_utils_fixture f;
+  REQUIRE(f.setup(1));
+  rmm::cuda_stream stream;
+  auto batch = f.make_host_batch(kNumRows, stream);
+
+  // Give a spill the exclusive lock between the reload and the next read lock.
+  // Forcing the interleaving here avoids relying on thread scheduling.
+  bool const every_time = GENERATE(false, true);
+  int reads             = 0;
+  auto acquire_reader   = [&] {
+    ++reads;
+    REQUIRE(reads <= 4);
+    if (reads == 2 || (every_time && reads > 2)) {
+      auto mut = batch->try_to_mutable();
+      REQUIRE(mut.has_value());
+      REQUIRE(mut->get_memory_space() == f.gpu0);
+      mut->convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), f.host0, stream);
+    }
+    return batch->to_read_only();
+  };
+  auto prepared = sirius::pipeline::detail::lock_in_space(batch, f.gpu0, stream, acquire_reader);
+  if (every_time) {
+    CHECK_FALSE(prepared.has_value());
+    CHECK(reads == 4);
+    CHECK(batch->try_to_mutable().has_value());
+  } else {
+    REQUIRE(prepared.has_value());
+    CHECK(reads == 3);
+    auto const& reader = std::get<sirius::pipeline::lock_to_existing_batch>(*prepared).ro_lock;
+    CHECK(reader.get_batch_id() == batch->get_batch_id());
+    CHECK(reader.get_memory_space() == f.gpu0);
+    CHECK(batch->get_read_only_count() == 1);
+  }
+}
+
 TEST_CASE("concurrent same-GPU upgrades of a shared spilled batch race safely",
           "[batch_lock_utils]")
 {

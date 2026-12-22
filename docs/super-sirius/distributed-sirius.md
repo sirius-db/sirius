@@ -271,6 +271,13 @@ created a task.
   the source waits, its hint names that pipeline's head, so the task creator's walk reaches this
   worker's own scans.
 - **Unordered,** each batch is a task on arrival.
+- **Grouped** (`group_batches(bytes)`), a task takes the queued batches, in arrival order, up to
+  that many decoded bytes, and none while fewer are queued and a sender is still running. A larger
+  batch is a task of its own. It applies to arrivals queued in the port's repository. The range
+  exchange of a sort whose local `ORDER_BY` coalesces uses it, with the size of one local run
+  (`sort_run_limits::max_run_bytes`): every sorted run of every worker arrives cut into one piece
+  per worker, and `SORT_PARTITION` leaves each of its ranges one sorted run per group instead of
+  one slice per piece (see [SORT_PARTITION](operators.md#sirius_physical_sort_partition--sort_partition)).
 - **Ordered,** nothing is released until every sender has ended. Then everything goes out as one
   task, by worker and then batch number. Worker i holds the i-th range of the sort order, so this
   is the global order once each worker's batches are numbered in that worker's order (below).
@@ -373,6 +380,8 @@ It is used four ways:
   For a sort that splits equal keys, each sender includes the bytes and rows its input
   represents in the sample stream's end marker. Each receiver sizes merge partitions for
   its expected share of those totals using its own byte target, even when its scan was empty.
+  With `sort_partition_auto_sizing` that target is chosen for one worker: of a planner
+  estimate, which covers every worker, an equal share decides whether the sort fits its GPUs.
   It also keeps at least the partition count for its own input because disjoint key
   ranges can send all of that input back to it. Query-wide planner estimates, including scan
   projections derived from planner cardinality, count once across workers. The planner
@@ -502,6 +511,12 @@ take the materialization's placement. A hash exchange may start from an input on
 gathered scalar): worker 0 sends its rows by key, and the other workers' copies of it hold none.
 A `GPU_VALUES` (a `VALUES` list, or a `count(*)` DuckDB answered from Parquet metadata) is on
 worker 0 the same way: every worker planned the same rows, so the other workers' copies emit none.
+
+A sort whose local `ORDER_BY` coalesces has a `PASSTHROUGH_SINK` between `ORDER_BY` and its input.
+The rewrite steps over it: the sink only ends its input's pipeline, so the rows stay where they
+are and the sort takes the placement of the sink's input. When that sort gets a range exchange,
+the exchange's source hands `SORT_PARTITION` the exchanged pieces in groups of one local run's
+size (`group_batches()`, above).
 
 A hash join's build side is broadcast when its estimated size is at most 1 GiB and at most the
 probe side's divided by workers − 1, and when its join type emits build rows only with a probe match.
@@ -769,6 +784,14 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 in `sirius_unittest` only, which `pixi run make` builds. `pixi run test-distributed-sql` runs SQL
 files on two GPU workers and compares each answer with DuckDB's: it needs no test binary.
 
+`pixi run scripts/distributed_test_order_by.sh [workers] [base port] [rows]` checks `ORDER BY` on
+N local GPUs (default 2), worker i on GPU i, and needs no test binary either. It writes a Parquet
+table and runs `ORDER BY` queries on it under different sort settings: each `sort_merge_mode`,
+`sort_coalesce_runs` off, string keys, a worker with no rows, `LIMIT`. Worker 0's rows are
+compared with DuckDB's in the order returned; every query orders on a unique last key, so there
+is one right answer. `CASES` (a regular expression on case names) runs a subset, and `KEEP=1`
+keeps the work directory, which a failure does too.
+
 | Tag | Covers |
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
@@ -800,5 +823,5 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
 | `src/planner/distributed_plan.*` | The plan rewrite and description check; each worker's share of a table's files, and the scans no worker can split |
 | `src/op/dynamic_filter/cross_worker_filter_merge.hpp`, `src/op/distributed/bloom_all_gather_merge.*` | The publisher's merge interface; the Bloom merge across workers |
-| `scripts/distributed_run_sql.sh`, `distributed_test_nixl.sh` | Launchers on one host |
+| `scripts/distributed_run_sql.sh`, `distributed_test_nixl.sh`, `distributed_test_order_by.sh` | Launchers on one host |
 | `scripts/launcher_env.sh` | Defaults every launcher sources: `UCX_TLS`, `DUCKDB_AGENT_MODE` |

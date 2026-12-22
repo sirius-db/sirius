@@ -36,9 +36,11 @@ An operator's position in a pipeline is determined by `sirius_engine::initialize
 | `get_next_task_hint()` | Names a ready operator, reports a wait with an optional upstream producer, or returns no hint |
 | `get_next_task_input_data()` | Claims input for a task or returns no input |
 | `all_ports_empty()` | Checks for empty input repositories by default. Overrides can account for pending input-free work |
+| `input_backlogged(port_id)` | Asks the creator to pause the producer while enough input waits on this port. Defaults to false |
+| `runs_ahead_of_producer()` | Requests dispatch ahead of the pipeline producing this operator's input. Defaults to false |
 
 The [operator header](../../src/op/sirius_physical_operator.hpp) defines the `TaskCreationHint` enum and the `task_creation_hint` struct.
-See [Task Creator](task-creator.md) for how these methods affect pipeline completion.
+See [Task Creator](task-creator.md) for the [input backlog](task-creator.md#input-backlog) contract and how these methods affect pipeline completion.
 
 ## Output ordering
 
@@ -61,8 +63,8 @@ This is not proof that runtime batches carry positions. A planner must establish
 contract before choosing an ordered consumer; it must not silently treat this value as `NO_ORDER`.
 The analysis does not consult DuckDB's insertion-order setting or repository runtime state.
 
-Use this analysis after the child's GPU operator expansion. `ORDER_BY` and `TOP_N` execute local
-per-batch sorting; their expanded global result is established by `MERGE_SORT` and `MERGE_TOP_N`.
+Use this analysis after the child's GPU operator expansion. `ORDER_BY` and `TOP_N` sort locally,
+within a task; their expanded global result is established by `MERGE_SORT` and `MERGE_TOP_N`.
 The planner can query `limit.children[0]->output_order()` before choosing a LIMIT implementation
 and its pipeline boundary. The planner chooses `UNORDERED_STREAMING_LIMIT` only for a resolved `NO_ORDER`;
 `FIXED_ORDER` and unresolved `INSERTION_ORDER` retain `STREAMING_LIMIT` and its full barrier.
@@ -544,11 +546,29 @@ DISTINCT lowering's grouped aggregate over the union itself, keyed on every colu
 ### `sirius_physical_order` — `ORDER_BY`
 **File:** `src/op/sirius_physical_order.hpp`
 
-Local sort of each data batch.
+Local sort: sorts its input into runs for SORT_PARTITION and MERGE_SORT. Its two modes differ in
+which rows share a run, never in the rows or in how a run is sorted.
 
-- **GPU execution:** `gpu_order_impl::local_order_by()` using `cudf::order_by()`
+- **Per batch:** the operator runs inside its producer's pipeline and every input batch becomes one sorted run.
+- **Coalescing** (`enable_run_coalescing()`): the planner ends the operator's input with a PASSTHROUGH_SINK, so the operator starts the pipeline it shares with SORT_KEY_SAMPLE and reads its producer's batches from its `"default"` port. A task claims a group of batches, concatenates them and sorts the concatenation as one run, so a range reaches MERGE_SORT as one run per group instead of one per input batch.
+
+In both modes:
+
+- **GPU execution:** `gpu_order_impl::local_order_by()` computes the row order of a run and gathers the output columns in that order. With `sort_key_encoding` (default on) it first asks `order::encoded_sorted_order()` (`src/op/order/encoded_sort_order.hpp`), which orders string keys and keys of several columns by stable radix sorts over a fixed-width encoding of the keys. That function declines, and `cudf::sorted_order()` sorts instead, for a single fixed-width key of at most 64 bits (cuDF already radix-sorts it), a key column that is neither fixed-width nor a string, a string key longer than 256 bytes, fewer than 4096 rows, and a sort whose working memory (32 bytes per row) would exceed a quarter of the memory space's limit. Both orders are valid results of the same sort.
 - **Key members:** `orders` (sort keys with ASC/DESC and null ordering), `projections` (output columns), `is_index_sort`
-- **Pipeline role:** under a SORT_KEY_SAMPLE, which is where the planner puts it, it is neither a sink nor a source and runs inside that operator's pipeline. On its own it ends its pipeline.
+- **Pipeline role:** under a SORT_KEY_SAMPLE, which is where the planner puts it, it is not a sink. Per batch it is not a source either and runs inside its producer's pipeline; coalescing, it is the source of the pipeline that SORT_KEY_SAMPLE ends. On its own it ends its pipeline.
+- **Log:** when its pipeline finishes, one INFO line `[order_by][stats] op=… coalesce=… max_run_bytes=… max_concurrent_bytes=… max_backlog_bytes=… tasks=… batches_in=… runs_out=… concat_bytes=…`.
+
+In coalescing mode:
+
+- **Barrier:** `input_barrier_for` picks PARTIAL for the PASSTHROUGH_SINK, so groups are sorted while the producer is still running.
+- **Groups:** `plan_next_run()` forms them from batch metadata, per GPU device, so a run is built from batches already on the GPU that sorts them; batches that are not on a GPU form one more group. A group is complete when the next batch of its device would take it past `sort_run_limits::max_run_bytes`, past cuDF's row limit or, in a schema with a string column, past the bytes one string column with 32-bit offsets holds. A batch larger than a run is a group of one. Once the producer has finished, what is left is grouped in repository order whatever its device. The task hint and the claim apply the same rule (see [Task Creator](task-creator.md#order_by)).
+- **Sort units:** `execute()` splits a group again where the real tables would pass cuDF's row or string limits, where two batches differ in a column's type, and where they lie in different memory spaces, and sorts each unit as one run. Batch metadata can lack a row count (a spilled batch), so the cuDF limits are enforced here.
+- **Run limits** (`make_sort_run_limits()`): `sort_coalesce_memory_fraction` (0.25) of the smallest GPU's memory limit is what the inputs of the sorts running at once on one GPU may add up to (`max_concurrent_bytes`). A run is that total divided by `sort_coalesce_concurrent_runs` (2), and a GPU that is sorting starts another sort only within the total. A group none of whose batches is on a GPU gets its GPU when its task is created: until that task runs it counts against every GPU, and it is claimed only when it fits beside the GPU that sorts the most. Once a task runs, its claim counts against the GPU that sorts it (`place_claim()`). With `sort_coalesce_concurrent_runs = 0` a run is the total divided by the GPU executor's thread count and every thread may sort one. A task that sorts several batches holds its inputs, their concatenation, the sort's scratch and the sorted copy; `no_history_peak_memory_estimate()` is three times its input. For a key the encoded sort takes, the scratch is counted at that sort's 32 bytes for each of the task's rows where that is more than the input (rows narrower than 32 bytes, at the row width of the batches seen so far) and within the quarter of the GPU the encoded sort may use.
+- **Producer hold-back** (`sort_input_backpressure`, default on): `input_backlogged()` is true while the producer is still running and unsorted input of at least `max_backlog_bytes` is waiting, counting the parked batches plus the producer's unfinished tasks at the average batch size seen so far. The limit is twice the total above times the number of GPUs, which is more than the groups still being filled can hold, so a complete group exists whenever the producer is stopped. `runs_ahead_of_producer()` puts the operator's pipeline ahead of its producer's, and a sort task that finishes calls `task_creator::schedule(this)`, which is what restarts the producer (see [Input backlog](task-creator.md#input-backlog)). The input port's downgrade priority is then -50, so unsorted input is spilled after every input at the default priority (see [Input Residency and Downgrade Priority](memory-management.md#input-residency-and-downgrade-priority)).
+- **Retries:** a retried sort task emits one run per input batch to reduce peak memory. The task's claim is filed under the ID its first batch had when it was claimed (`original_batch_ids()`), so a retry on another GPU, which holds clones with other IDs, still releases it.
+
+`build_sort_exchange` leaves the sort per batch when it is given no run limits (`sort_coalesce_runs` off, or no initialized engine to size a run from), when a column is nested, when a sort key is not a plain column, and when a sort key is a string while `sort_coalesce_string_keys` or `sort_key_encoding` is off (`sort_runs_coalescible()`). The sort under a framed `WINDOW` is always per batch. How it sorts a batch follows `sort_key_encoding` like every other local sort.
 
 ### `sirius_physical_sort_key_sample` — `SORT_KEY_SAMPLE`
 **File:** `src/op/sirius_physical_sort_key_sample.hpp`
@@ -753,16 +773,24 @@ partitioned task and executor OOM path.
 ### `sirius_physical_passthrough_sink` — `PASSTHROUGH_SINK`
 **File:** `src/op/sirius_physical_passthrough_sink.hpp`
 
-Terminates one arm of a `UNION`, forwarding every batch unchanged into the downstream `UNION`'s
-`"union_{i}"` port. It replaces the join arm's `PARTITION -> CONCAT` chain, which a union needs
-neither half of.
+Ends its input's pipeline and forwards every batch unchanged into a port of its consumer. The
+planner puts it in three places:
+
+- at the end of each arm of a `UNION`, feeding that arm's `"union_{i}"` port. It replaces the join
+  arm's `PARTITION -> CONCAT` chain, which a union needs neither half of;
+- below a `STREAMING_LIMIT`, which claims its slices from complete input behind a FULL barrier;
+- below a coalescing `ORDER_BY`, which reads its producer's batches from its `"default"` port
+  through a PARTIAL barrier, so that one sort task can claim several of them (see
+  [ORDER_BY](#sirius_physical_order--order_by)).
+
+Its properties:
 
 - **Emits `pipelineable_operator_data`, not `partitioned_operator_data`.** With no partition and no
   stamped device the task creator selects a device by data locality instead of a partition
   placement, so each batch is consumed on the GPU its scan produced it on.
-- **Owns its port name.** `sirius_physical_union::input_port_for` returns a `string_view` into
-  `_union_port_label`, which the wiring descriptor and `next_port_info` retain for the life of the
-  query.
+- **Owns a `UNION` arm's port name.** `sirius_physical_union::input_port_for` returns a
+  `string_view` into `_union_port_label`, which the wiring descriptor and `next_port_info` retain
+  for the life of the query. The other two consumers read the `"default"` port.
 - Inherits the base task-driver methods: it is single-input, so `UNION`'s fan-in hazards cannot
   arise.
 
@@ -794,10 +822,23 @@ Without a cross-worker hook, boundary computation is one task that takes one bat
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
 - The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore excludes the task from the pipeline's memory history (`operator_data::exclude_from_memory_history()`): `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task's peak is not recorded, so the later one-batch tasks are not sized by it.
-- `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate. It also caps expected rows per range at half cuDF's column limit. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
+- `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate; the number of ranges follows from that size as described under *Range count* below. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
 - With equal-key splitting enabled (`split_equal_keys::yes`, passed by `ORDER BY` and default full-key framed windows; explicit partition-key framed cuts pass `no`), each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The policy is a required constructor argument (`split_equal_keys`), with no default. Repeated boundary keys are retained whenever fractions are present, because their fractions can identify different cuts within the same key. A cross-worker hook is asked for the same split (`request::split_equal_keys`): `sample_all_gather_boundaries` returns fractions for this worker's `SORT_PARTITION` boundaries, taken from the part of the global sample inside its range, and gives the range exchange's boundaries their own fractions, so a key with many rows is also cut between workers.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
+
+**Range count.** `choose_sort_ranges()` (`src/op/sort_range_count.hpp`) derives the number of ranges from the input size under a `sort_range_policy` the planner sets (`set_range_policy()`):
+
+- `max_sort_partition_bytes`, when set, is the target range size and decides alone.
+- Without auto sizing, the target is `max_sort_partition_memory_fraction` of the GPU memory free when the boundaries are chosen. This holds with `sort_partition_auto_sizing` off, for an operator built without the planner, and for the sort under a framed `WINDOW`.
+- With auto sizing (`sort_partition_auto_sizing`, default on, a query `ORDER BY` only) the target is that fraction of the GPU's memory limit, so the count does not move with the memory in use. When this worker's data and its sorted copy do not fit its GPUs, runs are spilled while the sort still produces them, and the target is a tenth of the limit, which keeps more of each merge on the GPU. A planner estimate in a distributed sort covers every worker, so an equal share of it is what must fit. The merge route then adds its own term:
+  - `sort_merge_mode = 'one_shot'`: a range must also fit with its merge temporaries, 3 × its bytes plus 8 bytes per row, for two merges at once;
+  - `'windowed'` on several GPUs: one range per merge task a GPU runs at once, within bounds on how small a range and a piece of an input batch may get;
+  - `'auto'`: ranges small enough to be merged whole, whose merges could not run side by side on the GPU, give way to fewer ranges large enough to be merged in windows. The target becomes the size of those ranges, since a worker of a distributed sort takes its count from the target.
+
+Every rule keeps two bounds: a range is expected to hold at most half cuDF's column limit in rows, and there are no more ranges than sampled rows. The doc comment of `choose_sort_ranges()` has the exact terms and constants; the rule that decided is in the DEBUG line `Sort sample: … rule=…`.
+
+**Backlog bound.** With `sort_input_backpressure`, `wrap_order_by` gives the operator a limit (`set_input_backlog_bytes()`), the same amount as ORDER_BY's `max_backlog_bytes`, whichever mode the local sort is in. Once the boundaries exist (`DONE`), `input_backlogged()` is true while the producer is still running and the sorted runs waiting in the port, plus the producer's unfinished tasks at the average size of those runs, reach the limit; the pipeline that sorts then gets no further task. `runs_ahead_of_producer()` schedules this operator's pipeline ahead of that one, so a run is cut as soon as it exists, and each of its tasks asks the task creator for the next (`task_creator::schedule(this)`), which is what restarts the producer (see [Input backlog](task-creator.md#input-backlog)). The bound never applies before the boundaries exist, when the runs wait for the sample and not for a task, nor with a cross-worker hook, where they wait for the other workers. With the default `sort_sample_bytes = 0` the boundaries are chosen only once the input has ended, so the bound acts only with a nonzero `sort_sample_bytes`; the pipeline order is the same either way.
 
 `set_boundary_key_count(n)` restricts the boundaries to the first `n` sort keys; by default all keys are used. A prefix shorter than the sort key requires `split_equal_keys::no` and is rejected otherwise. With a prefix, the boundary table holds only those columns.
 
@@ -829,10 +870,13 @@ boundaries containing every sort key; it preserves key order but may change the 
 
 Batches are compared with the boundaries on as many leading sort keys as the boundary table has columns, so a key prefix set on SORT_SAMPLE applies here without a second setting. A batch whose key columns differ in physical type from the boundaries throws `internal_exception`: boundary rows come from the sample batches, so a column must use one carrier in every batch reaching the sort.
 
-Each range slice is published to its original repository partition, retaining indices even when
+A task with one input batch leaves one slice of it per range. A task with several, which the source of a range exchange hands out in a distributed sort whose local ORDER_BY coalesces (`sirius_physical_exchange_source::group_batches()`, see [distributed-sirius.md](distributed-sirius.md)), cuts every batch and then, per range, concatenates the slices and sorts them as one run with `gpu_order_impl::local_order_by()`. The run is sorted on every sort key, also where the boundaries hold only a prefix of them. A range then reaches MERGE_SORT as one run per group instead of one per exchanged piece, and the runs are large enough to be compressed when they are spilled. A run is at most `kMaxRunBytes` (512 MiB, estimated at the average row size of each batch), so a range that takes most of a group leaves several. The characters of each string column are measured per slice, and a run also ends before one of them passes what a string column with 32-bit offsets holds (`plan_runs()`). A retried task leaves one run per slice, as a task with one batch does, so it allocates no concatenation and sorts nothing again. The batches of one task must lie in one GPU memory space.
+
+Each range slice or run is published to its original repository partition, retaining indices even when
 intermediate ranges are empty. A FULL barrier separates SORT_PARTITION from MERGE_SORT.
 The operator counts rows, data bytes, and slices per range when `sink()` publishes each slice.
-At finalization, `Sort ranges:` logs the claimed input batch count, sample size, key-row
+At finalization, one INFO line `[sort_partition][stats] op=… tasks=… batches_in=… runs_out=… partitions=…`
+gives the tasks that cut input, the batches they cut and the slices and runs they left, and `Sort ranges:` logs the claimed input batch count, sample size, key-row
 count, stride, whether equal-key splitting is enabled, the number of boundaries with positive
 fractions, target and observed range sizes, while
 `Sort range sizes:` lists each range's row and byte counts at DEBUG level.
@@ -844,7 +888,7 @@ Merges the sorted runs of each range partition into the query's output order. Ev
 SORT_PARTITION publishes to a partition is one sorted run. The operator starts after the
 SORT_PARTITION producer finishes (FULL barrier) and skips empty partitions.
 
-The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`. The options also say how MERGE_SORT merges: `merge` holds the merge settings (one-shot by default) and `device_budget` the provider of the GPU memory and task concurrency that windows are sized from. `sort_exchange_options::from(params, split)` copies the query's `sort_merge_*` settings, and `wrap_order_by` in the plan generator adds the device budget.
+The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`. The options also say how MERGE_SORT merges: `merge` holds the merge settings (one-shot by default) and `device_budget` the provider of the GPU memory and task concurrency that windows are sized from. `sort_exchange_options::from(params, split)` copies the query's `sort_merge_*` settings, and `wrap_order_by` in the plan generator adds the device budget. Three options are set only for a query `ORDER BY`, by `wrap_order_by` from the settings and the running engine: `run_limits` (with them, and a schema and sort keys that allow it, ORDER_BY coalesces and the chain ends in `ORDER_BY → PASSTHROUGH_SINK → input`), `auto_range_sizing` and `input_backlog_bytes` (both for SORT_SAMPLE). `build_window_sort_exchange` leaves them at their defaults, so the sort under a framed window stays per batch, sizes its ranges from the free GPU memory and holds no producer back. `coalesce_string_keys` comes from the settings for both and has no effect without `run_limits`.
 
 #### Routes
 
@@ -1260,11 +1304,11 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | UNORDERED_STREAMING_LIMIT | Relational | Inline claims, retry-safe slices, early pipeline completion |
 | STREAMING_LIMIT | Relational | Serial slice claims after FULL input barrier |
 | REPLICATE | Relational | `gpu_replicate_impl::plan_slices()` + `materialize()`; one `cudf::gather` per output batch |
-| ORDER_BY | Sort | `gpu_order_impl::local_order_by()` |
+| ORDER_BY | Sort | `gpu_order_impl::local_order_by()` on each batch, or on a group of batches concatenated into one run |
 | TOP_N | Sort | Order + limit |
 | SORT_KEY_SAMPLE | Sort | Key rows of each sorted batch, kept in host memory |
 | SORT_SAMPLE | Sort | Boundary computation from the kept key rows |
-| SORT_PARTITION | Sort | Range partition by boundaries |
+| SORT_PARTITION | Sort | Range partition by boundaries; the slices of a task's several batches are sorted into one run per range |
 | MERGE_SORT | Sort | `gpu_merge_impl::merge_order_by()` (one-shot), `merge::windowed_merger` (windowed) |
 | UNGROUPED_AGGREGATE | Agg | `gpu_aggregate_impl::local_ungrouped_aggregate()` |
 | HASH_GROUP_BY | Agg | `gpu_aggregate_impl::local_grouped_aggregate()` |
@@ -1277,7 +1321,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | PARTITION | Pipeline | Hash/range partitioning |
 | BUILD_FILTER | Pipeline | Complete-build Bloom publication; forwards batches unchanged |
 | CONCAT | Pipeline | Partition reassembly |
-| PASSTHROUGH_SINK | Pipeline | UNION arm terminator; forwards batches unpartitioned |
+| PASSTHROUGH_SINK | Pipeline | Ends a UNION arm, or the input of a STREAMING_LIMIT or a coalescing ORDER_BY; forwards batches unpartitioned |
 | MERGE_TOP_N | Pipeline | Merge per-partition top-N |
 | CTE | CTE | Forward the definition's batches to every CTE_SCAN's parent |
 | RESULT_COLLECTOR | Result | Final result materialization |

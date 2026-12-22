@@ -33,6 +33,8 @@
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <utility>
+#include <variant>
 
 namespace sirius {
 namespace pipeline {
@@ -89,91 +91,53 @@ inline void try_rebind_stream(const std::shared_ptr<cucascade::data_batch>& batc
   }
 }
 
-}  // namespace detail
-
-/**
- * @brief Lock or prepare a single data batch for processing in the requested memory space.
- *
- * Acquires a read-only (shared) lock on the batch. On a memory-space mismatch the behavior
- * depends on where the data currently lives:
- *
- * - GPU -> GPU (cross-device): the batch is cloned into the target space via
- *   read_only_data_batch::clone_to while only the shared lock is held. The source is never
- *   exclusively locked or mutated — concurrent readers (e.g. probe tasks on another GPU sharing
- *   a build batch) proceed during the transfer — and it stays resident in its original space for
- *   consumers local to that device. The returned accessor references the NEW (cloned) batch.
- *   Source lifetime is ownership-driven: whoever still needs the original (repositories, other
- *   tasks) holds a reference to it; once the last reference drops it is freed. The source is
- *   back in the idle state as soon as this function returns, so it is downgrade-eligible.
- *
- * - HOST/DISK -> GPU (upgrade/readback): the batch is upgraded to a mutable (exclusive) lock and
- *   converted in-place, freeing the spilled copy — intentional move semantics for the common
- *   single-consumer case. The returned accessor references the same batch. If a concurrent
- *   consumer converted the batch during the (non-atomic) lock upgrade, the state observed under
- *   the exclusive lock is re-dispatched: same space -> wait for its writer; a different GPU ->
- * clone (a GPU-resident batch is never moved cross-device); still host/disk -> move as planned.
- *
- * @param batch                   The batch to lock/prepare.
- * @param requested_memory_space  Target memory space; may be nullptr to use the batch's current
- *                                space.
- * @param stream                  Consumer CUDA stream, also used for data movement.
- * @return A read_only_data_batch holding the shared lock (on the clone for cross-GPU inputs),
- *         or std::nullopt on failure.
- * @throws rmm::out_of_memory  If a GPU memory allocation fails during the conversion or clone.
- */
-inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
+/// A spill can win the interval between releasing exclusive access and taking the next
+/// reader. Only the space protected by the reader we return is authoritative.
+inline std::optional<lock_and_prepare_batch_result> lock_in_space(
   const std::shared_ptr<cucascade::data_batch>& batch,
-  const cucascade::memory::memory_space* requested_memory_space,
-  ::cuda::stream_ref stream)
+  const cucascade::memory::memory_space* target_space,
+  ::cuda::stream_ref stream,
+  auto&& acquire_reader)
 {
-  if (!batch) { return std::nullopt; }
+  constexpr int max_conversions = 3;
+  for (int attempt = 0;; ++attempt) {
+    cucascade::read_only_data_batch read_accessor = acquire_reader();
+    auto const* space                             = read_accessor.get_memory_space();
+    if (space == nullptr) { return std::nullopt; }
+    if (target_space == nullptr || space->get_id() == target_space->get_id()) {
+      wait_for_gpu_writer(read_accessor.get_data(), stream);
+      return lock_to_existing_batch{.ro_lock = std::move(read_accessor)};
+    }
+    if (attempt == max_conversions) {
+      SIRIUS_LOG_ERROR("Batch {} moved before read lock after {} preparation attempts",
+                       batch->get_batch_id(),
+                       attempt);
+      return std::nullopt;
+    }
+    auto& registry = sirius::converter_registry::get();
 
-  // A skipped rebind still has its read ordered below. The mismatch path allocates new buffers on
-  // the consumer stream, so it needs no rebind.
-  detail::try_rebind_stream(batch, requested_memory_space, stream);
+    switch (target_space->get_tier()) {
+      case cucascade::memory::Tier::GPU: {
+        if (read_accessor.get_current_tier() == cucascade::memory::Tier::GPU) {
+          // Cross-GPU: clone into the target space under the shared lock. The source is never
+          // exclusively locked or mutated. clone_to routes through convert_gpu_to_gpu, which waits
+          // on the source's writer event and synchronizes its copy stream before returning, so
+          // holding read_accessor across the call is sufficient ordering and the copy is complete
+          // when it returns. No normalize_gpu_list_offsets here: that fixup only reverses the
+          // INT64 offsets promotion of host->GPU reconstruction, and a GPU->GPU copy preserves the
+          // source's column types (a GPU-resident source is already normalized — the same-space
+          // fast path above depends on that invariant).
+          // TODO(dhruv9vats): attach a DataBatch probe so compute IDs resolve to a traced clone.
+          auto clone = read_accessor.clone_to<cucascade::gpu_table_representation>(
+            registry, get_next_batch_id(), target_space, stream);
+          return lock_to_new_batch{
+            .new_batch = clone,
+            .ro_lock   = clone->to_read_only(),
+          };
+          // read_accessor to the original batch dropped.
+        }
 
-  // Acquire a read-only lock
-  cucascade::read_only_data_batch read_accessor = batch->to_read_only();
-
-  // Determine the target memory space
-  const auto* target_space =
-    requested_memory_space != nullptr ? requested_memory_space : read_accessor.get_memory_space();
-  if (target_space == nullptr) { return std::nullopt; }
-
-  // Order the representation protected by this lease. Rebinding can be skipped, and the batch
-  // can change between releasing the exclusive lock and acquiring this shared lock.
-  if (read_accessor.get_memory_space() != nullptr &&
-      read_accessor.get_memory_space()->get_id() == target_space->get_id()) {
-    detail::wait_for_gpu_writer(read_accessor.get_data(), stream);
-    return lock_to_existing_batch{.ro_lock = std::move(read_accessor)};
-  }
-
-  // Memory space mismatch — clone or move depending on where the data lives.
-  auto& registry = sirius::converter_registry::get();
-
-  switch (target_space->get_tier()) {
-    case cucascade::memory::Tier::GPU: {
-      if (read_accessor.get_current_tier() == cucascade::memory::Tier::GPU) {
-        // Cross-GPU: clone into the target space under the shared lock. The source is never
-        // exclusively locked or mutated. clone_to routes through convert_gpu_to_gpu, which waits
-        // on the source's writer event and synchronizes its copy stream before returning, so
-        // holding read_accessor across the call is sufficient ordering and the copy is complete
-        // when it returns. No normalize_gpu_list_offsets here: that fixup only reverses the
-        // INT64 offsets promotion of host->GPU reconstruction, and a GPU->GPU copy preserves the
-        // source's column types (a GPU-resident source is already normalized — the same-space
-        // fast path above depends on that invariant).
-        // TODO(dhruv9vats): attach a DataBatch probe so compute IDs resolve to a traced clone.
-        auto clone = read_accessor.clone_to<cucascade::gpu_table_representation>(
-          registry, get_next_batch_id(), target_space, stream);
-        return lock_to_new_batch{
-          .new_batch = clone,
-          .ro_lock   = clone->to_read_only(),
-        };
-        // read_accessor to the original batch dropped.
-      }
-
-      // HOST/DISK -> GPU upgrade/readback: convert in place (move), freeing the spilled copy
-      {
+        // HOST/DISK -> GPU upgrade/readback: convert in place (move), freeing the spilled copy
         std::ignore =
           cucascade::data_batch::to_idle(std::move(read_accessor));  // release the read lock
         cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
@@ -212,15 +176,9 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
                                                compressed);
         }
 
-        // exclusive mutable access dropped.
+        break;
       }
-
-      auto ready = batch->to_read_only();
-      detail::wait_for_gpu_writer(ready.get_data(), stream);
-      return lock_to_existing_batch{.ro_lock = std::move(ready)};
-    }
-    case cucascade::memory::Tier::HOST: {
-      {
+      case cucascade::memory::Tier::HOST: {
         // release the read lock to get mutable access
         std::ignore = cucascade::data_batch::to_idle(std::move(read_accessor));
         cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
@@ -243,17 +201,62 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
               registry, target_space, stream);
           }
         }
-        // exclusive mutable access dropped.
+        break;
       }
-      return lock_to_existing_batch{
-        .ro_lock = batch->to_read_only(),
-      };
+      default:
+        SIRIUS_LOG_ERROR("lock_or_prepare_batch: unsupported target tier for batch {}",
+                         read_accessor.get_batch_id());
+        return std::nullopt;
     }
-    default:
-      SIRIUS_LOG_ERROR("lock_or_prepare_batch: unsupported target tier for batch {}",
-                       read_accessor.get_batch_id());
-      return std::nullopt;
   }
+}
+
+}  // namespace detail
+
+/**
+ * @brief Lock or prepare a single data batch for processing in the requested memory space.
+ *
+ * Acquires a read-only (shared) lock on the batch. On a memory-space mismatch the behavior
+ * depends on where the data currently lives:
+ *
+ * - GPU -> GPU (cross-device): the batch is cloned into the target space via
+ *   read_only_data_batch::clone_to while only the shared lock is held. The source is never
+ *   exclusively locked or mutated — concurrent readers (e.g. probe tasks on another GPU sharing
+ *   a build batch) proceed during the transfer — and it stays resident in its original space for
+ *   consumers local to that device. The returned accessor references the NEW (cloned) batch.
+ *   Source lifetime is ownership-driven: whoever still needs the original (repositories, other
+ *   tasks) holds a reference to it; once the last reference drops it is freed. The source is
+ *   back in the idle state as soon as this function returns, so it is downgrade-eligible.
+ *
+ * - HOST/DISK -> GPU (upgrade/readback): the batch is upgraded to a mutable (exclusive) lock and
+ *   converted in-place, freeing the spilled copy — intentional move semantics for the common
+ *   single-consumer case. The returned accessor references the same batch. If a concurrent
+ *   consumer converted the batch during the (non-atomic) lock upgrade, the state observed under
+ *   the exclusive lock is re-dispatched: same space -> wait for its writer; a different GPU ->
+ *   clone (a GPU-resident batch is never moved cross-device); still host/disk -> move as planned.
+ *   If another tier move wins the transition back to a reader, retry up to three conversions.
+ *
+ * @param batch                   The batch to lock/prepare.
+ * @param requested_memory_space  Target memory space; may be nullptr to use the batch's current
+ *                                space.
+ * @param stream                  Consumer CUDA stream, also used for data movement.
+ * @return A read_only_data_batch holding the shared lock (on the clone for cross-GPU inputs),
+ *         or std::nullopt on failure.
+ * @throws rmm::out_of_memory  If a GPU memory allocation fails during the conversion or clone.
+ */
+inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
+  const std::shared_ptr<cucascade::data_batch>& batch,
+  const cucascade::memory::memory_space* requested_memory_space,
+  ::cuda::stream_ref stream)
+{
+  if (!batch) { return std::nullopt; }
+
+  // A skipped rebind still has its read ordered below. The mismatch path allocates new buffers on
+  // the consumer stream, so it needs no rebind.
+  detail::try_rebind_stream(batch, requested_memory_space, stream);
+
+  return detail::lock_in_space(
+    batch, requested_memory_space, stream, [&] { return batch->to_read_only(); });
 }
 
 /**

@@ -21,20 +21,28 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "log/logging.hpp"
 #include "op/cudf_sort_order.hpp"
+#include "op/order/gpu_order_impl.hpp"
 #include "op/sort_equal_key_cut.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_config.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/search.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
+
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -42,6 +50,101 @@
 
 namespace sirius {
 namespace op {
+
+std::vector<std::vector<std::size_t>> sirius_physical_sort_partition::string_bytes_by_slice(
+  cudf::table_view const& table,
+  std::vector<cudf::size_type> const& cuts,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref mr)
+{
+  std::vector<std::vector<std::size_t>> bytes(cuts.empty() ? 0 : cuts.size() - 1);
+  for (auto const& column : table) {
+    if (column.type().id() != cudf::type_id::STRING) { continue; }
+    // A column without rows may have no offsets.
+    std::vector<std::int64_t> at(cuts.size(), 0);
+    if (column.size() > 0 && column.num_children() > 0) {
+      std::vector<cudf::size_type> rows(cuts.size());
+      for (std::size_t i = 0; i < cuts.size(); ++i) {
+        rows[i] = column.offset() + cuts[i];
+      }
+      auto positions = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                                 static_cast<cudf::size_type>(rows.size()),
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(positions->mutable_view().data<cudf::size_type>(),
+                                    rows.data(),
+                                    rows.size() * sizeof(cudf::size_type),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      std::vector<cudf::column_view> const offsets{cudf::strings_column_view(column).offsets()};
+      auto const found  = cudf::gather(cudf::table_view(offsets),
+                                      positions->view(),
+                                      cudf::out_of_bounds_policy::DONT_CHECK,
+                                      stream,
+                                      mr);
+      auto const values = found->get_column(0).view();
+      if (values.type().id() == cudf::type_id::INT64) {
+        CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
+                                      values.data<std::int64_t>(),
+                                      at.size() * sizeof(std::int64_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+      } else {
+        std::vector<std::int32_t> narrow(at.size());
+        CUDF_CUDA_TRY(cudaMemcpyAsync(narrow.data(),
+                                      values.data<std::int32_t>(),
+                                      narrow.size() * sizeof(std::int32_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+        std::copy(narrow.begin(), narrow.end(), at.begin());
+      }
+    }
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+      bytes[i].push_back(static_cast<std::size_t>(std::max<std::int64_t>(0, at[i + 1] - at[i])));
+    }
+  }
+  return bytes;
+}
+
+std::vector<std::size_t> sirius_physical_sort_partition::plan_runs(
+  std::vector<run_piece> const& pieces,
+  bool separate,
+  std::size_t max_bytes,
+  std::size_t max_string_bytes)
+{
+  constexpr auto max_rows = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  std::vector<std::size_t> runs;
+  std::size_t bytes = 0;
+  std::size_t rows  = 0;
+  std::vector<std::size_t> string_bytes;
+  for (auto const& piece : pieces) {
+    bool fits = !runs.empty() && !separate &&
+                piece.bytes <= max_bytes - std::min(bytes, max_bytes) &&
+                piece.rows <= max_rows - std::min(rows, max_rows);
+    auto const columns = std::min(piece.string_bytes.size(), string_bytes.size());
+    for (std::size_t c = 0; fits && c < columns; ++c) {
+      fits =
+        piece.string_bytes[c] <= max_string_bytes - std::min(string_bytes[c], max_string_bytes);
+    }
+    if (fits) {
+      for (std::size_t c = 0; c < columns; ++c) {
+        string_bytes[c] += piece.string_bytes[c];
+      }
+    } else {
+      runs.push_back(0);
+      bytes        = 0;
+      rows         = 0;
+      string_bytes = piece.string_bytes;
+    }
+    ++runs.back();
+    bytes += piece.bytes;
+    rows += piece.rows;
+  }
+  return runs;
+}
 
 sirius_physical_sort_partition::sirius_physical_sort_partition(sirius_physical_order* order_by)
   : sirius_physical_sort_partition(order_by->types,
@@ -144,13 +247,30 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   std::vector<std::size_t> output_partitions;
 
+  // A retried task leaves one run per slice, as a task with one batch does: sorting a range's
+  // slices as one run again would allocate their concatenation and the sort's scratch again.
+  auto const* delivery = input.delivery();
+  bool const retry     = delivery != nullptr && delivery->retry_count != 0;
+  bool const grouped   = !retry && input_batches.size() > 1;
+
+  // The slices of every input batch, by range, and what run planning needs of each.
+  std::vector<std::vector<cudf::table_view>> slices(num_parts);
+  std::vector<std::vector<run_piece>> pieces(num_parts);
+  cucascade::memory::memory_space* space = nullptr;
+  std::size_t cut_batches                = 0;
+
   for (auto const& batch : input_batches) {
-    auto* space = batch.get_memory_space();
-    if (!space) { continue; }
+    auto* batch_space = batch.get_memory_space();
+    if (!batch_space) { continue; }
+    if (space != nullptr && batch_space != space) {
+      throw internal_exception("Sort partition: the batches of a task are on several GPUs");
+    }
+    space            = batch_space;
     auto input_table = get_cudf_table_view(batch);
     auto num_rows    = input_table.num_rows();
 
     if (num_rows == 0) { continue; }
+    ++cut_batches;
 
     // Extract sort key columns from the input batch
     std::vector<cudf::column_view> sort_key_cols;
@@ -215,29 +335,104 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     // Build slice indices: [0, split[0], split[0], split[1], ..., split[P-2], num_rows]
     std::vector<cudf::size_type> slice_indices;
     slice_indices.reserve(num_parts * 2);
+    // The same cuts once each: [0, split[0], ..., split[P-2], num_rows]
+    std::vector<cudf::size_type> cuts;
+    cuts.reserve(num_parts + 1);
     cudf::size_type prev = 0;
     for (size_t i = 0; i < num_splits; i++) {
       slice_indices.push_back(prev);
       slice_indices.push_back(splits_host[i]);
+      cuts.push_back(prev);
       prev = splits_host[i];
     }
     // Last partition: from last split to end
     slice_indices.push_back(prev);
     slice_indices.push_back(num_rows);
+    cuts.push_back(prev);
+    cuts.push_back(num_rows);
 
     // Slice into partitions
-    auto partition_views = cudf::slice(input_table, slice_indices, stream);
-
-    // Create data_batches for non-empty partitions
+    auto const batch_bytes     = batch.get_data()->get_size_in_bytes();
+    auto const partition_views = cudf::slice(input_table, slice_indices, stream);
+    // Measured only in a task that concatenates slices.
+    auto string_bytes =
+      grouped ? string_bytes_by_slice(input_table, cuts, stream, space->get_default_allocator())
+              : std::vector<std::vector<std::size_t>>{};
+    if (slices.size() < partition_views.size()) {
+      slices.resize(partition_views.size());
+      pieces.resize(partition_views.size());
+    }
     for (size_t i = 0; i < partition_views.size(); i++) {
-      if (partition_views[i].num_rows() == 0) { continue; }
-      auto partition_table =
-        std::make_unique<cudf::table>(partition_views[i], stream, space->get_default_allocator());
-      output_partitions.push_back(i);
-      output_batches.push_back(
-        make_data_batch(std::move(partition_table), *space, stream, batch_telemetry()));
+      auto const rows = partition_views[i].num_rows();
+      if (rows == 0) { continue; }
+      slices[i].push_back(partition_views[i]);
+      pieces[i].push_back(
+        {static_cast<std::size_t>(static_cast<double>(batch_bytes) * rows / num_rows),
+         static_cast<std::size_t>(rows),
+         i < string_bytes.size() ? std::move(string_bytes[i]) : std::vector<std::size_t>{}});
     }
   }
+
+  // Several slices of one range are sorted again as one run, on every sort key: the boundaries
+  // may hold only a prefix of them.
+  std::vector<int> run_key_idx;
+  std::vector<cudf::order> run_column_order;
+  std::vector<cudf::null_order> run_null_precedence;
+  if (cut_batches > 1) {
+    for (auto const& ord : orders) {
+      if (ord.expression->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+        throw not_implemented_exception("Sort partition only supports bound reference expressions");
+      }
+      run_key_idx.push_back(
+        static_cast<int>(ord.expression->Cast<duckdb::BoundReferenceExpression>().Index()));
+      run_column_order.push_back(to_cudf_order(ord.type));
+      run_null_precedence.push_back(to_cudf_null_order(ord.type, ord.null_order));
+    }
+  }
+  bool const sort_key_encoding = operator_options().sort_key_encoding;
+
+  // Create data_batches for non-empty partitions: a copy of a single slice, which is sorted as
+  // its batch was, or several slices concatenated and sorted as one run.
+  for (size_t i = 0; i < slices.size(); i++) {
+    auto next = slices[i].begin();
+    for (auto const count : plan_runs(pieces[i], retry)) {
+      std::vector<cudf::table_view> const run(next, next + static_cast<std::ptrdiff_t>(count));
+      next += static_cast<std::ptrdiff_t>(count);
+      std::shared_ptr<cucascade::data_batch> out;
+      if (run.size() == 1) {
+        out = make_data_batch(
+          std::make_unique<cudf::table>(run.front(), stream, space->get_default_allocator()),
+          *space,
+          stream,
+          batch_telemetry());
+      } else {
+        // The concatenation lives only until its sorted copy exists.
+        auto const concatenated =
+          make_data_batch(cudf::concatenate(run, stream, space->get_default_allocator()),
+                          *space,
+                          stream,
+                          batch_telemetry());
+        std::vector<int> all_columns(static_cast<std::size_t>(run.front().num_columns()));
+        std::iota(all_columns.begin(), all_columns.end(), 0);
+        out = gpu_order_impl::local_order_by(concatenated->to_read_only(),
+                                             run_key_idx,
+                                             run_column_order,
+                                             run_null_precedence,
+                                             all_columns,
+                                             stream,
+                                             *space,
+                                             batch_telemetry(),
+                                             sort_key_encoding);
+      }
+      if (out) {
+        output_partitions.push_back(i);
+        output_batches.push_back(std::move(out));
+      }
+    }
+  }
+  _tasks.fetch_add(1, std::memory_order_relaxed);
+  _cut_batches.fetch_add(cut_batches, std::memory_order_relaxed);
+  _runs.fetch_add(output_batches.size(), std::memory_order_relaxed);
 
   auto end      = std::chrono::high_resolution_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
@@ -300,6 +495,15 @@ void sirius_physical_sort_partition::sink(const operator_data& output, ::cuda::s
 void sirius_physical_sort_partition::on_finalize_operator()
 {
   sirius::log::log_noexcept([&] {
+    if (auto const tasks = _tasks.load(std::memory_order_relaxed); tasks > 0) {
+      SIRIUS_LOG_INFO(
+        "[sort_partition][stats] op={} tasks={} batches_in={} runs_out={} partitions={}",
+        has_operator_id() ? std::to_string(get_operator_id()) : std::string("-"),
+        tasks,
+        _cut_batches.load(std::memory_order_relaxed),
+        _runs.load(std::memory_order_relaxed),
+        _layout ? _layout->num_partitions() : 1);
+    }
     auto sizes = get_range_sizes();
     auto const sample =
       _layout && _layout->ready() ? _layout->sample_stats() : sort_range_layout::stats{};
