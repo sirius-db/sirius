@@ -301,9 +301,11 @@ command for both `pair` and `history`. It requires the frozen input receipt
 and enforces runtime identity automatically. Pin the SDK core and all three
 shared modules described below. A binary-only signed provider may omit its
 source revision in this mode. Its artifact path and SHA-256 remain required.
-The launcher uses GNU `nm -D -C` to match the backend import of
-`SplitReadDescriptor::Create` to the SDK export. It rejects a private
-`ReadPlanBuilder`, `LD_PRELOAD`, `LD_AUDIT` and unexpected `route.sdk` files.
+The launcher uses GNU `nm -D -C` to match the backend imports of
+`SplitReadDescriptorBuilder::Create`, `SplitReadDescriptorBuilder::Build`
+and `MergeSpec::UseLookupMerge` to the SDK exports. It rejects the obsolete
+`SplitReadDescriptor::Create`, private `ReadPlanBuilder`, `LD_PRELOAD`,
+`LD_AUDIT` and unexpected `route.sdk` files.
 
 Both modes check the complete SQL windows, file inventory, cuDF decodes,
 GPU scan consumption, CPU control and result rows. Descriptor mode also

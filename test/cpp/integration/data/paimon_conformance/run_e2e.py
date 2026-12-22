@@ -263,23 +263,37 @@ def descriptor_symbol(images, roles, timeout):
         raise ValueError("Descriptor qualification requires a shared libpaimon.so")
     if os.environ.get("LD_PRELOAD") or os.environ.get("LD_AUDIT"):
         raise ValueError("Descriptor qualification forbids loader interposition")
-    symbols = {}
-    for role, kind in (("backend", "U"), ("sdk", "T")):
-        table = subprocess.check_output(
+    tables = [
+        subprocess.check_output(
             ["nm", "-D", "-C", images[role]["path"]], text=True, timeout=timeout
         )
-        if "paimon::ReadPlanBuilder" in table:
-            raise ValueError(f"Private ReadPlanBuilder in {role}")
-        matches = re.findall(
-            rf"^[0-9a-fA-F ]*{kind} (paimon::SplitReadDescriptor::Create\(.*\))$",
-            table,
-            re.MULTILINE,
-        )
-        if len(matches) != 1:
-            raise ValueError(f"Expected one SplitReadDescriptor::Create in {role}")
-        symbols[role] = matches[0]
+        for role in ("backend", "sdk")
+    ]
+    return validate_descriptor_abi(*tables)
+
+
+def validate_descriptor_abi(backend, sdk):
+    names = (
+        "SplitReadDescriptorBuilder::Create",
+        "SplitReadDescriptorBuilder::Build",
+        "MergeSpec::UseLookupMerge",
+    )
+    symbols = {}
+    for role, kind, table in (("backend", "U", backend), ("sdk", "T", sdk)):
+        if "paimon::ReadPlanBuilder" in table or "paimon::SplitReadDescriptor::Create(" in table:
+            raise ValueError(f"Obsolete or private Paimon descriptor ABI in {role}")
+        symbols[role] = []
+        for name in names:
+            matches = re.findall(
+                rf"^[0-9a-fA-F ]*{kind} (paimon::{re.escape(name)}\([^\n]*\)(?: const)?)$",
+                table,
+                re.MULTILINE,
+            )
+            if len(matches) != 1:
+                raise ValueError(f"Expected one {name} in {role}")
+            symbols[role].append(matches[0])
     if symbols["backend"] != symbols["sdk"]:
-        raise ValueError("SplitReadDescriptor::Create ABI mismatch")
+        raise ValueError("Paimon descriptor ABI mismatch")
     return symbols["sdk"]
 
 

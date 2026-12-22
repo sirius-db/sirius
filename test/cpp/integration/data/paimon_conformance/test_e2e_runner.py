@@ -891,11 +891,16 @@ class E2ERunnerTests(unittest.TestCase):
             'case "$ABI" in\n'
             "missing) exit 0;;\n"
             "mixed) echo '    U paimon::ReadPlanBuilder::Build()'; ABI=int;;\n"
+            "old) echo '    U paimon::SplitReadDescriptor::Create(int)'; ABI=int;;\n"
+            "duplicate) echo '000b T paimon::MergeSpec::UseLookupMerge() const'; ABI=int;;\n"
             "esac\n"
             'case "$3" in\n'
-            '*/libpaimon.so) echo "000a T paimon::SplitReadDescriptor::Create($ABI)";;\n'
-            "*) echo '    U paimon::SplitReadDescriptor::Create(int)';;\n"
+            "*/libpaimon.so) prefix='000a T';;\n"
+            "*) prefix='    U'; ABI=int;;\n"
             "esac\n"
+            'echo "$prefix paimon::SplitReadDescriptorBuilder::Create($ABI)"\n'
+            '[ "$ABI" = no_build ] || echo "$prefix paimon::SplitReadDescriptorBuilder::Build(int) const"\n'
+            'echo "$prefix paimon::MergeSpec::UseLookupMerge() const"\n'
         )
         nm.chmod(0o755)
         provider_revision = pins["revisions"].pop("paimon_provider")
@@ -903,8 +908,11 @@ class E2ERunnerTests(unittest.TestCase):
         for abi, plugins_in, descriptor, diagnostic in (
             ("int", ("gpu",), True, None),
             ("long", ("gpu",), True, "ABI mismatch"),
-            ("missing", ("gpu",), True, "Expected one SplitReadDescriptor"),
-            ("mixed", ("gpu",), True, "Private ReadPlanBuilder"),
+            ("missing", ("gpu",), True, "Expected one SplitReadDescriptorBuilder::Create in backend"),
+            ("mixed", ("gpu",), True, "Obsolete or private Paimon descriptor ABI in backend"),
+            ("old", ("gpu",), True, "Obsolete or private Paimon descriptor ABI in backend"),
+            ("no_build", ("gpu",), True, "Expected one SplitReadDescriptorBuilder::Build in sdk"),
+            ("duplicate", ("gpu",), True, "Expected one MergeSpec::UseLookupMerge in sdk"),
             ("int", (), True, "Missing SDK module"),
             ("int", ("gpu",), False, "Unexpected route.sdk"),
         ):

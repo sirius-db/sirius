@@ -79,17 +79,18 @@ struct bitmap {
 };
 struct selection {
   kind type = kind::ALL;
-  struct bitmap bitmap{};
+  std::optional<struct bitmap> bitmap{};
 };
 column const key{0, "k", "l", false}, value{1, "v", "l", true}, part{2, "p", "l", true};
 struct spec {
   paimon::MergeEngine engine = paimon::MergeEngine::DEDUPLICATE;
-  bool ignore = false, dv = false;
+  bool ignore = false, dv = false, lookup = false;
   columns keys{key}, sequence{};
   auto GetMergeEngine() const { return engine; }
   auto GetPrimaryKeySchema() const { return export_schema(keys); }
   auto GetSequenceFieldSchema() const { return export_schema(sequence); }
   bool IgnoreDelete() const { return ignore; }
+  bool UseLookupMerge() const { return lookup; }
   bool HasDeletionVector() const { return dv; }
 };
 struct caps {
@@ -269,8 +270,8 @@ TEST_CASE("One snapshot maps two writer schemas before visibility and residual p
       rows.push_back(std::move(row));
     }
   };
-  project(old, {kind::EXCLUDE, {{1}}});
-  project(current, {kind::INCLUDE, {{1, 2}}});
+  project(old, {kind::EXCLUDE, bitmap{{1}}});
+  project(current, {kind::INCLUDE, bitmap{{1, 2}}});
   CHECK(rows ==
         std::vector<cells>{{std::nullopt, 102, 12, 42, std::nullopt}, {21, 201, 14, 42, 1300}});
   // SDK may report different writer order even for compatible files.
@@ -389,7 +390,7 @@ TEST_CASE("A zero-column physical projection preserves the verified row domain",
       if (n) {
         for (auto visibility : {kind::INCLUDE, kind::NONE}) {
           selection selected{visibility, {}};
-          if (visibility == kind::INCLUDE) selected.bitmap.values = {0, 3};
+          if (visibility == kind::INCLUDE) selected.bitmap.emplace().values = {0, 3};
           auto mask = dv::pack_selection(selected, n, 1, [] {});
           cells visible;
           for (int i = 0; i < n; ++i)
@@ -520,7 +521,7 @@ TEST_CASE("Physical plan checks independence and every file before dispatch", "[
   SECTION("RAW selection is deferred only with the mask decoder")
   {
     second.rows.data.type          = kind::INCLUDE;
-    second.rows.data.bitmap.values = {2};
+    second.rows.data.bitmap.emplace().values = {2};
     CHECK_FALSE(plan.accepted());
     second.rows.failed = true;
 #ifdef SIRIUS_PAIMON_DV
@@ -623,6 +624,11 @@ TEST_CASE("Physical plan advertises only whole-row system-sequence Deduplicate",
     s.engine = paimon::MergeEngine::FIRST_ROW;
     declines();
   }
+  SECTION("lookup merge needs a different reducer")
+  {
+    s.lookup = true;
+    declines();
+  }
   SECTION("ignore deletes")
   {
     s.ignore = true;
@@ -711,7 +717,9 @@ TEST_CASE("RAW visibility uses original 64-bit positions and clears tail bits",
           "[paimon_read_plan]")
 {
   auto pack = [](kind type, std::vector<int64_t> values = {}) {
-    return dv::pack_selection(selection{type, {values}}, 10, 2, [] {});
+    selection rows{type};
+    if (!values.empty()) rows.bitmap = bitmap{std::move(values)};
+    return dv::pack_selection(rows, 10, 2, [] {});
   };
   constexpr int64_t high = INT64_C(4294967298);
   std::vector<int64_t> visited;
@@ -724,7 +732,13 @@ TEST_CASE("RAW visibility uses original 64-bit positions and clears tail bits",
   CHECK(*pack(kind::EXCLUDE, {2, 5, 9}) == std::vector<uint8_t>{36, 2});
   for (auto pos : std::vector<int64_t>{-1, 10, INT64_C(4294967298)})
     CHECK_THROWS_AS(pack(kind::EXCLUDE, {pos}), std::invalid_argument);
-  CHECK_THROWS_AS(pack(kind::ALL, {0}), std::invalid_argument);
+  for (auto type : {kind::ALL, kind::NONE}) {
+    CHECK_THROWS_AS(pack(type, {0}), std::invalid_argument);
+    CHECK_THROWS_AS(dv::pack_selection(selection{type, bitmap{}}, 10, 2, [] {}),
+                    std::invalid_argument);
+  }
+  for (auto type : {kind::INCLUDE, kind::EXCLUDE})
+    CHECK_THROWS_AS(pack(type), std::invalid_argument);
   CHECK_THROWS_AS(pack(static_cast<kind>(99)), std::invalid_argument);
   CHECK_THROWS_AS(dv::pack_selection(selection{kind::NONE}, 10, 1, [] {}), std::length_error);
   CHECK_THROWS_AS(dv::pack_selection(selection{kind::NONE}, INT64_C(4294967298), 2, [] {}),
