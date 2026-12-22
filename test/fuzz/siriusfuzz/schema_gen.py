@@ -16,11 +16,23 @@ import datetime as dt
 import decimal
 import random
 import string
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import query_shapes, sqltypes as st
 from .config import FuzzConfig
+
+
+def string_flags(values: Iterable[str]) -> tuple[bool, bool]:
+    """Whether the column contains non-ASCII text or strings over 40 bytes."""
+    utf8 = long_string = False
+    for value in values:
+        utf8 |= not value.isascii()
+        long_string |= len(value.encode("utf8")) > 40
+        if utf8 and long_string:
+            break
+    return utf8, long_string
 
 
 @dataclass
@@ -30,6 +42,8 @@ class Column:
     null_ratio: float = 0.0
     all_null: bool = False
     no_null: bool = False
+    # SQL-generated fact payloads have no Python rows to scan for coverage.
+    generated_string_flags: tuple[bool, bool] | None = None
 
     def ddl(self) -> str:
         return f'"{self.name}" {self.type.name}'
@@ -244,7 +258,7 @@ class DataGenerator:
             words += _UNICODE_WORDS
         elif self.cfg.data.strings.charset == "utf8":
             words += ["café", "東京", "😀"]
-        self._pools["varchar"] = words
+        self._pools["varchar"] = self._bounded_strings(words)
         self._pools["bool"] = [True, False]
         if self.cfg.types.array:
             self._pools["array"] = [[0, 0, 0], [1, 2, 3], [-1, 0, 1]]
@@ -253,6 +267,10 @@ class DataGenerator:
         if not self._pools:
             self._build_pools()
         return self._pools[kind]
+
+    def _bounded_strings(self, words: list[str]) -> list[str]:
+        limit = self.cfg.data.strings.max_len
+        return [word for word in words if len(word.encode("utf8")) <= limit]
 
     # -- schema ------------------------------------------------------------
 
@@ -334,6 +352,13 @@ class DataGenerator:
             pool = [self._fit(value, col.type) for value in self.pool(col.type.kind)]
             odd = rng.randrange(1, 1000) * 2 + 1
             salt = rng.randrange(1, 100000)
+            if col.type.kind == "varchar":
+                # The SQL selector repeats after at most len(pool) rows. Tiny
+                # facts or a non-coprime stride may visit only part of the pool.
+                col.generated_string_flags = string_flags(
+                    pool[(i * odd + salt) % len(pool)]
+                    for i in range(min(count, len(pool)))
+                )
             arms = " ".join(
                 f"WHEN {j} THEN "
                 + (
@@ -485,6 +510,7 @@ class DataGenerator:
             choices = ["", " ", "   ", "%", "_", "''", "\\", "a%b", "a_b"]
             if ev.unicode_case:
                 choices += ["straße", "İstanbul", "ǅ", "😀"]
+            choices = self._bounded_strings(choices)
             if (
                 ev.long_string
                 and not getattr(self, "_large", False)

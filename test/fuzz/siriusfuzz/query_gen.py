@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from . import query_shapes, sqltypes as st
 from .config import FuzzConfig
-from .schema_gen import DataGenerator, Dataset
+from .schema_gen import DataGenerator, Dataset, string_flags
 from .sqlast import (
     Agg,
     Alias,
@@ -176,19 +176,13 @@ class QueryGenerator:
                 for index, column in enumerate(table.columns):
                     if column.type.kind != "varchar":
                         continue
-                    values = (
+                    utf8, long_string = column.generated_string_flags or string_flags(
                         row[index] for row in table.rows if isinstance(row[index], str)
                     )
-                    for value in values:
-                        if any(ord(char) > 127 for char in value):
-                            self._utf8_columns.add((table.name, column.name))
-                        if len(value.encode("utf8")) > 40:
-                            self._long_string_columns.add((table.name, column.name))
-                        if (table.name, column.name) in self._utf8_columns and (
-                            table.name,
-                            column.name,
-                        ) in self._long_string_columns:
-                            break
+                    if utf8:
+                        self._utf8_columns.add((table.name, column.name))
+                    if long_string:
+                        self._long_string_columns.add((table.name, column.name))
         self._alias_n = 0
         self._cte_n = 0
 
@@ -335,7 +329,7 @@ class QueryGenerator:
                     left
                     and right
                     and left.kind == right.kind == "decimal"
-                    and left != right
+                    and left.scale != right.scale
                 ):
                     self._note("type:decimal_mixed_scale")
             if isinstance(node, Compare):
@@ -636,6 +630,12 @@ class QueryGenerator:
             items = []
             for i, typ in enumerate(required):
                 expr = self._gen_expr(typ.kind, scope, depth + 1)
+                if typ.kind == "int":
+                    # Set-operation arms also insert casts to a common width.
+                    # Use an exact-typed value if the conversion is disabled.
+                    expr = self._integer_cast_source(expr, typ) or self._literal(
+                        "int", typ
+                    )
                 if typ.kind == "decimal" and not self.f.casts.decimal_scale:
                     source = exact_type(expr)
                     if source is None or (
@@ -834,7 +834,7 @@ class QueryGenerator:
         rng = self.rng
         names = sel.output_names()
         kinds = sel.output_kinds()
-        want_limit = self.f.limit.enabled and rng.random() < 0.3
+        want_limit = self.f.can_limit and rng.random() < 0.3
         if want_limit and self.f.limit.require_total_order:
             # A total order over a computed float column is not stable across CPU and GPU.
             want_limit = not has_computed_float(sel.items)
@@ -844,7 +844,7 @@ class QueryGenerator:
         if want_order:
             total = want_limit and self.f.limit.require_total_order
             sel.order_by = self._order_items(names, kinds, total=total)
-        if want_limit and (sel.order_by or not self.f.limit.require_total_order):
+        if want_limit:
             sel.limit = rng.choice([0, 1, 3, 10, 100])
             if self.f.limit.offset and rng.random() < 0.3:
                 sel.offset = rng.choice([1, 2, 5, 50])
@@ -968,15 +968,10 @@ class QueryGenerator:
                     None,
                     allow_fact=outer is None and depth == 0 and not safe_long_chain,
                 )
-            if (
-                (right_scope.table_name or "").startswith("f")
-                and any(
-                    (table.table_name or "").startswith("f") for table in scope.tables
-                )
-                and len(scope.tables) > 1
-            ):
-                # A second fact reached through a dimension creates a many-to-many
-                # product, especially on the intentionally skewed hot keys.
+            right_fact = (right_scope.table_name or "").startswith("f")
+            if right_fact and len(scope.tables) > 1:
+                # Even the first fact can fan out if an earlier join duplicated
+                # dimension keys. Semi/anti joins leave only the original scope.
                 continue
             jt = "inner" if self_variant else rng.choice(self.join_types)
             right_rows = right_scope.row_upper_bound
@@ -1043,6 +1038,9 @@ class QueryGenerator:
             )
             if jt not in ("semi", "anti"):
                 scope.tables.append(right_scope)
+                if right_fact and not (first_scope.table_name or "").startswith("f"):
+                    # Subsequent dimensions must use the fact's foreign keys.
+                    star = False
         if joined + 1 >= LONG_CHAIN_TABLES:
             tree = tree.tagged("join:long_chain")
         return tree, scope
@@ -1783,6 +1781,28 @@ class QueryGenerator:
                 return SimpleCase(operand, values, else_, kind)
         return Case(whens, else_, kind=kind)
 
+    def _integer_cast_source(self, source: Expr, target: st.SqlType) -> Expr | None:
+        """Allow safe widening, and gate sign changes and narrowing independently."""
+        typ = exact_type(source)
+        if typ is None or typ.kind != "int":
+            return None
+        casts = self.f.casts
+        if typ.signed != target.signed:
+            if not casts.integer_sign_change:
+                return None
+        elif typ.bits > target.bits and not casts.integer_narrowing:
+            return None
+        lo, hi = typ.int_range()
+        dst_lo, dst_hi = target.int_range()
+        if casts.integer_out_of_range or (dst_lo <= lo and hi <= dst_hi):
+            return source
+        # Use only bounds representable in the source type, including when
+        # switching between signed and unsigned integers of different widths.
+        in_range = Between(
+            source, Literal(max(lo, dst_lo), typ), Literal(min(hi, dst_hi), typ)
+        )
+        return Case([(in_range, source)], None, kind="int")
+
     def _gen_cast(self, kind: str, scope: Scope, depth: int) -> Expr:
         rng = self.rng
         targets = [t for t in self.cast_targets if t.kind == kind]
@@ -1812,6 +1832,10 @@ class QueryGenerator:
         src_kind = rng.choice(src_kinds)
         try_ = src_kind == "varchar" or (self.f.expressions.try_ and rng.random() < 0.3)
         source = self._gen_expr(src_kind, scope, depth + 1)
+        if src_kind == kind == "int":
+            source = self._integer_cast_source(source, target)
+            if source is None:
+                raise GenerationFailed("quarantined integer cast")
         if src_kind == kind == "decimal" and not self.f.casts.decimal_scale:
             source_type = exact_type(source)
             if source_type is None or source_type.scale > target.scale:
@@ -1832,58 +1856,15 @@ class QueryGenerator:
         if kind == "int":
             for source in ints:
                 for target in self.int_cast_targets:
-                    if source.type == target:
+                    if source.type.signed != target.signed:
+                        family = "integer_sign_change"
+                    elif source.type.bits > target.bits:
+                        family = "integer_narrowing"
+                    else:
                         continue
-                    src_lo, src_hi = source.type.int_range()
-                    dst_lo, dst_hi = target.int_range()
-                    if src_lo >= dst_lo and src_hi <= dst_hi:
-                        # Widening is always in range, including signedness changes.
-                        if (
-                            c.integer_sign_change
-                            and source.type.signed != target.signed
-                        ):
-                            candidates.append(("integer_sign_change", source, target))
-                        elif (
-                            c.integer_narrowing and source.type.signed == target.signed
-                        ):
-                            candidates.append(("integer_narrowing", source, target))
-                    elif c.integer_out_of_range and (
-                        c.integer_narrowing or c.integer_sign_change
-                    ):
-                        # Gaps mode deliberately exposes unchecked overflow and sign changes.
-                        family = (
-                            "integer_sign_change"
-                            if source.type.signed != target.signed
-                            else "integer_narrowing"
-                        )
-                        candidates.append((family, source, target))
-                    elif c.integer_narrowing and source.type.signed == target.signed:
-                        # Narrow only rows within target bounds. Out-of-range rows stay NULL.
-                        guarded = Case(
-                            [
-                                (
-                                    Logical(
-                                        "AND",
-                                        [
-                                            Compare(
-                                                ">=",
-                                                source,
-                                                Literal(dst_lo, source.type),
-                                            ),
-                                            Compare(
-                                                "<=",
-                                                source,
-                                                Literal(dst_hi, source.type),
-                                            ),
-                                        ],
-                                    ),
-                                    source,
-                                )
-                            ],
-                            None,
-                            kind="int",
-                        )
-                        candidates.append(("integer_narrowing", guarded, target))
+                    allowed = self._integer_cast_source(source, target)
+                    if allowed is not None:
+                        candidates.append((family, allowed, target))
             if c.decimal_to_integer:
                 candidates += [("decimal_to_integer", d, st.BIGINT) for d in decimals]
         elif kind == "varchar" and c.integer_to_varchar:

@@ -6,14 +6,21 @@ Every campaign writes a coverage and budget table to `summary.txt`, machine-read
 `coverage`, `accounting`, and `budget` sections to `summary.json`, and one row to
 `yield.jsonl` in the output root. Run `pixi run fuzz coverage-check <run-dir>`
 against a completed campaign. Each yield row identifies its execution backend (`cpu`
-for a CPU-only harness check or `gpu` for Sirius). CPU-only runs record the second
-execution under `cpu_repeat_run`. The comparison budget counts completed baselines,
-including those followed by a failing setting variant. Per-feature coverage records
+for a CPU-only harness check or `gpu` for Sirius). `checkout_revision` identifies the
+source checkout at run time. `shell_sha256` and `extension_sha256` identify the
+binaries recorded in `environment.json`. An absent extension has a null hash.
+CPU-only runs record the second execution under `cpu_repeat_run`. The comparison
+budget counts completed baselines, including those followed by a failing setting
+variant or a campaign stop. A crash or timeout while reducing a finding retains
+the candidate SQL in its own finding without consuming another query or changing
+the original query's coverage. Per-feature coverage records
 the observed verdict and counts quarantined queries separately under `known_issues`.
 
 The coverage check counts features in the final emitted SQL tree
 and requires every claimed feature at least once and at least once per 1,000 queries.
-It excludes join shapes that cannot fit the configured row bounds. Template-only
+Claims account for join slots and row bounds, expression and subquery depth,
+ordering requirements and the configured column types. Targeted templates can
+still emit `UNION ALL` when `features.complexity.query=0`. Template-only
 aggregates such as `list` do not enable grouping sets or scalar subqueries.
 
 | Gap switch | Withheld behavior | Issue |
@@ -174,6 +181,7 @@ respawns marks the run `incomplete`.
 | `ok` | GPU rows match CPU rows, and every setting variant matched the GPU baseline | no |
 | `cpu_error` / `cpu_timeout` | the reference run or CPU-only repeat failed; the query is skipped and counted | no |
 | `harness_error` | the worker reported a harness exception after comparing the baseline but before returning a verdict | no |
+| `baseline_only` | the campaign stopped after the baseline comparison and before the final verdict | no |
 | `ambiguous` | mismatch that changes under permuted row order (nondeterministic query) | no |
 | `known_issue` | matches an entry in `known_issues.toml`; counted, not failed | no |
 | `mismatch` | GPU rows differ from CPU rows | **yes** |
@@ -275,8 +283,10 @@ values out of exact grouping and ordering keys by default.
 
 `features.casts.integer_to_varchar`, `.decimal_to_integer`, `.integer_to_decimal`,
 `.decimal_to_double`, `.date_timestamp`, and `.try_cast` control cast boundary
-shapes. Integer narrowing and sign changes remain in gaps mode while overflow
-behavior differs; decimal scale reduction and timestamp second/millisecond
+shapes. `integer_narrowing` and `integer_sign_change` independently enable
+same-sign narrowing and changes of signedness in ordinary and boundary casts.
+Values outside the target range become NULL unless `integer_out_of_range` is
+also enabled. Decimal scale reduction and timestamp second/millisecond
 casts also remain in gaps mode because one-expression checks found mismatches.
 `data.edge_values.unicode_case` exposes Unicode case-mapping differences in
 gaps mode. NaN/infinity data is also gaps-only because floating aggregates
@@ -285,8 +295,9 @@ by default. Rounding ties such as `0.125` and strings over 64 KiB have their
 own gaps switches. The long-string switch inserts at most one such value per small dataset;
 DuckDB-native GPU scans currently decline overflow strings.
 
-**Type switches.** `types.decimal_widths` chooses the concrete DECIMAL
-widths used for generated columns. The type probe found native scan, filter,
+**Type switches.** `types.decimal_widths` expands a `DECIMAL` entry in
+`features.types`. Explicit types such as `DECIMAL(9,2)` select a single width.
+The type probe found native scan, filter,
 group, and join matches for `(9,2)`, `(9,9)`, `(12,2)`, `(18,0)`, `(18,4)`, and
 `(18,18)`; widths of 19 digits or more and `(4,0)` declined at scan. The
 shipped list includes all six widths after DECIMAL acceptance. Mixed
@@ -313,8 +324,10 @@ acceptance had 31/31 tagged projections OK.
 repeated-match regexp backreference path is quarantined under #2650; the
 separate case-mapping gaps remain controlled by
 `data.edge_values.unicode_case`.
-`data.strings.max_len` is a byte ceiling; lengths near 4,095 are rare so most
-strings remain short. The probe accepted 4,095 bytes and declined 4,096.
+`data.strings.max_len` caps UTF-8 bytes in random strings, shared pools
+(including fact payloads) and ordinary edge values. The opt-in
+`data.edge_values.long_string` probe can exceed the cap once per small dataset
+with a 65,537-byte value. The probe accepted 4,095 bytes and declined 4,096.
 UTF-8 and long-string tags require the referenced source column to contain
 that content in the generated dataset.
 `data.null_density_extremes` adds rare all-NULL and no-NULL columns by
@@ -352,10 +365,13 @@ different order for ambiguity checks.
 
 `data.large.null_fk_ratio`, `dangling_fk_ratio`, and `skew` control foreign-key
 NULLs, keys absent from their dimension, and concentration on hot dimension
-keys. `data.large.fact_bias` is the chance that a top-level FROM clause starts
-at a fact table. Large-tier joins use the `fk_tN = tN.k` relationship. The fuzzer skips
-fact cross joins and inequality-only fact joins because they make the CPU
-reference unbounded.
+keys. For an eligible first input, `data.large.fact_bias` is the probability
+of choosing a fact directly. Otherwise normal input selection can still pick a
+fact uniformly from the base tables. A bias of zero removes the preference.
+Fact-to-dimension joins use `fk_tN = tN.k`. The generator skips a new fact
+after a join that could duplicate dimension keys. A CROSS JOIN involving a
+fact is eligible only when the full input product fits
+`features.joins.cartesian_max_rows`. Inequality-only fact joins are excluded.
 
 ## Finding unsupported features
 

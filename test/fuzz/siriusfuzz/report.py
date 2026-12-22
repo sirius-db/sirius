@@ -19,7 +19,7 @@ from typing import Any
 
 from .classify import SEVERITY, Verdict, normalize_reason
 from .artifacts import write_json
-from . import query_shapes
+from . import query_shapes, sqltypes as st
 from .config import FuzzConfig, FUZZ_DIR
 from .query_gen import LONG_CHAIN_TABLES, SCALAR_AGGS_BY_KIND
 
@@ -720,15 +720,21 @@ def _claimed_joins(cfg: FuzzConfig) -> list[str]:
 
     min_rows = cfg.data.rows[0]
     bounded_derived = (
-        f.complexity.query > 0
-        and f.subqueries.max_depth > 0
-        and f.limit.enabled
-        and (f.order_by.enabled or not f.limit.require_total_order)
+        f.complexity.query > 0 and f.subqueries.max_depth > 0 and f.can_limit
     )
-    pair_fits = bounded_derived or min_rows**2 <= joins.cartesian_max_rows
+    # A forced first self join consumes a slot and both inputs count toward
+    # the next Cartesian bound. A bounded derived start bypasses that choice.
+    forced_self = "inner" in types and joins.self_join and joins.self_join_share == 1
+    inputs = 3 if forced_self else 2
+    pair_fits = bounded_derived or (
+        joins.max_tables >= inputs and min_rows**inputs <= joins.cartesian_max_rows
+    )
     large = cfg.data.large
     fact_pair_fits = (
-        large.fraction > 0 and large.fact_rows[0] ** 2 <= joins.cartesian_max_rows
+        large.fraction > 0
+        and joins.max_tables >= inputs
+        and large.fact_rows[0] ** 2 * (min_rows if forced_self else 1)
+        <= joins.cartesian_max_rows
     )
     if not (pair_fits or fact_pair_fits):
         types.discard("cross")
@@ -765,6 +771,12 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
     if f.targeted_query_share == 1 and targeted:
         return targeted
     claimed = ["where", *targeted]
+    # SELECT expressions and predicates start at depth one.
+    compound = f.complexity.scalar > 0 and f.complexity.max_expr_depth > 1
+    sq = f.subqueries
+    nested = sq.max_depth >= 1
+    cte = f.cte.materialized and f.complexity.query > 0
+    set_ops = f.complexity.query > 0 and not (cte and f.complexity.query >= 1)
     ordinary_aggs = set(f.aggregates.functions) - query_shapes.TEMPLATE_AGGS
     if ordinary_aggs:
         claimed += ["group_by", "ungrouped_aggregate"]
@@ -775,9 +787,9 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
         claimed.append("grouping_sets")
     if f.order_by.enabled:
         claimed.append("order_by")
-    if f.limit.enabled:
+    if f.can_limit:
         claimed.append("limit")
-    if f.cte.materialized:
+    if cte:
         claimed.append("cte")
     for op, on in (
         ("UNION ALL", f.set_ops.union_all),
@@ -787,26 +799,53 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
         ("INTERSECT", f.set_ops.intersect),
         ("INTERSECT ALL", f.set_ops.intersect),
     ):
-        if on:
+        if on and (
+            set_ops or (op == "UNION ALL" and "join:repeated_equal" in targeted)
+        ):
             claimed.append(f"setop:{op}")
-    if f.subqueries.exists:
+    if nested and sq.exists and (sq.correlated or sq.uncorrelated_exists):
         claimed.append("subquery:exists")
         claimed.append("subquery:not_exists")
-    if f.subqueries.in_:
+    if nested and sq.in_:
         claimed.append("subquery:in")
         claimed.append("subquery:not_in")
-    if f.subqueries.scalar and any(
-        ordinary_aggs.intersection(options) for options in SCALAR_AGGS_BY_KIND.values()
+    if (
+        compound
+        and nested
+        and sq.scalar
+        and (sq.correlated or sq.uncorrelated_scalar)
+        and any(
+            ordinary_aggs.intersection(options)
+            for options in SCALAR_AGGS_BY_KIND.values()
+        )
     ):
         claimed.append("subquery:scalar")
     if f.window_functions:
         claimed.append("window")
     if f.distinct:
         claimed.append("distinct")
-    for name in ("upper", "round", "date_arith"):
-        if name in f.scalar_functions.enabled:
+    # Grouping keys, joins and window arguments can bypass _compound.
+    sf = f.scalar_functions
+    window_args = f.window_functions and sf.window_args
+    other_paths = {
+        "upper": ordinary_aggs
+        or window_args
+        or (
+            f.joins.max_tables >= 2 and (f.joins.expression_keys or sf.join_neighbours)
+        ),
+        "round": (ordinary_aggs and f.float_exact_keys) or window_args,
+        "date_arith": False,
+    }
+    for name, independent in other_paths.items():
+        if name in sf.enabled and (
+            independent or (compound and sf.weights.get(name, 1) > 0)
+        ):
             claimed.append(f"func:{name}")
-    if f.expressions.simple_case:
+    if (
+        f.expressions.case
+        and f.expressions.simple_case
+        and f.complexity.max_expr_depth > 1
+    ):
         claimed.append("expr:simple_case")
     for name in (
         "integer_to_varchar",
@@ -816,7 +855,7 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
         "date_timestamp",
         "try_cast",
     ):
-        if f.casts.enabled and getattr(f.casts, name):
+        if compound and f.casts.enabled and getattr(f.casts, name):
             claimed.append(f"cast_boundary:{name}")
     if f.aggregates.expression_args:
         if "sum" in f.aggregates.functions:
@@ -835,12 +874,11 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
         "DECIMAL(18,4)",
         "DECIMAL(18,18)",
     }
-    for width in cfg.types.decimal_widths:
-        if width not in accepted_widths:
-            continue
-        precision, scale = width.removeprefix("DECIMAL(").removesuffix(")").split(",")
-        claimed.append(f"type:decimal_{precision}_{scale}")
-    if cfg.data.strings.charset == "utf8":
+    column_types = st.types_from_names(f.types, cfg.types.decimal_widths)
+    for typ in dict.fromkeys(column_types):
+        if typ.name in accepted_widths:
+            claimed.append(f"type:decimal_{typ.precision}_{typ.scale}")
+    if cfg.data.strings.charset == "utf8" and cfg.data.strings.max_len >= 2:
         claimed.append("type:varchar_utf8")
     if cfg.data.strings.max_len > 40:
         claimed.append("type:varchar_long_below_limit")

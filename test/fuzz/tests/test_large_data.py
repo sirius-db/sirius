@@ -7,10 +7,10 @@ except ImportError:
     duckdb = None
 
 from siriusfuzz.compare import canonical
-from siriusfuzz.config import FuzzConfig
+from siriusfuzz.config import FuzzConfig, load_config
 from siriusfuzz.query_gen import QueryGenerator, Scope, ScopeTable
 from siriusfuzz.schema_gen import DataGenerator
-from siriusfuzz.sqlast import Agg, Cast, ColumnRef, Join, TableRef
+from siriusfuzz.sqlast import Agg, Cast, ColumnRef, Join, Select, SelectItem, TableRef
 
 
 class LargeDataTests(unittest.TestCase):
@@ -63,6 +63,44 @@ class LargeDataTests(unittest.TestCase):
         self.assertGreater(nulls, 0)
         self.assertGreater(dangling, 0)
         self.assertGreater(valid, 0)
+
+    @unittest.skipIf(duckdb is None, "needs the duckdb Python package")
+    def test_fact_varchar_coverage_matches_values_selected_by_sql(self):
+        for rows, limit, expected in (
+            (1000, 4095, True),
+            (1, 4095, False),
+            (1000, 1, False),
+        ):
+            cfg = load_config(
+                None,
+                [
+                    "data.large.fraction=1",
+                    "data.rows=[50,50]",
+                    f"data.large.fact_rows=[{rows},{rows}]",
+                    f"data.strings.max_len={limit}",
+                ],
+            )
+            dg = DataGenerator(cfg, random.Random(1))
+            ds = dg.generate(1)
+            fact = ds.table("f0")
+            self.assertFalse(fact.rows)
+            with duckdb.connect(":memory:") as db:
+                db.execute(fact.create_sql())
+                db.execute(fact.insert_select)
+                utf8, longest = db.execute(
+                    "SELECT bool_or(strlen(c0_s) > length(c0_s)), max(strlen(c0_s)) FROM f0"
+                ).fetchone()
+            self.assertEqual(utf8, expected)
+            self.assertLessEqual(longest, limit)
+            gen = QueryGenerator(cfg, ds, random.Random(1), dg)
+            col = next(c for c in fact.columns if c.name == "c0_s")
+            gen._record_features(
+                Select(
+                    [SelectItem(ColumnRef("f", col.name, col.type), "v")],
+                    TableRef("f0", "f"),
+                )
+            )
+            self.assertEqual(bool(gen.stats["type:varchar_utf8"]), utf8)
 
     def test_fact_dimension_join_uses_foreign_key(self):
         cfg, ds = self._dataset()
@@ -119,9 +157,19 @@ class LargeDataTests(unittest.TestCase):
         self.assertTrue(saw_projection)
         self.assertTrue(saw_wrapped_sum)
 
-    def test_second_fact_never_joins_through_dimension(self):
-        cfg, ds = self._dataset()
-        gen = QueryGenerator(cfg, ds, random.Random(244))
+    def test_facts_do_not_join_through_multiplied_dimension_keys(self):
+        cfg = load_config(
+            None,
+            [
+                "data.large.fraction=1",
+                "data.rows=[200,200]",
+                "data.large.fact_bias=0",
+                "features.joins.types=[inner]",
+                "features.joins.max_tables=3",
+            ],
+        )
+        dg = DataGenerator(cfg, random.Random(7))
+        gen = QueryGenerator(cfg, dg.generate(7), random.Random(7), dg)
 
         def tables(node):
             if isinstance(node, TableRef):
@@ -132,17 +180,19 @@ class LargeDataTests(unittest.TestCase):
                 return tables(node.left) + tables(node.right)
             return []
 
-        for _ in range(500):
+        saw_cross = saw_fact_dimension = False
+        for _ in range(1000):
             tree, _ = gen._gen_from(0, None, {}, None, "full")
             while isinstance(tree, Join):
                 left = tables(tree.left)
                 right = tables(tree.right)
+                saw_cross |= tree.join_type == "cross"
                 if any(name.startswith("f") for name in right):
-                    self.assertFalse(
-                        any(name.startswith("f") for name in left)
-                        and any(name.startswith("t") for name in left)
-                    )
+                    self.assertLessEqual(len(left), 1, tree.sql())
+                    saw_fact_dimension |= any(name.startswith("t") for name in left)
                 tree = tree.left
+        self.assertTrue(saw_cross)
+        self.assertTrue(saw_fact_dimension)
 
 
 if __name__ == "__main__":

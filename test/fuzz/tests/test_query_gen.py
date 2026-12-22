@@ -9,11 +9,12 @@ import random
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from . import conftest_path
 from siriusfuzz.compare import Tolerances, compare_mode, compare_results
 from siriusfuzz.config import load_config
-from siriusfuzz.query_gen import QueryGenerator
+from siriusfuzz.query_gen import GenerationFailed, QueryGenerator, Scope, ScopeTable
 from siriusfuzz.query_gen import exact_type
 from siriusfuzz.report import _CLAIMED_FEATURES
 from siriusfuzz.schema_gen import DataGenerator
@@ -21,6 +22,7 @@ from siriusfuzz.session import Session
 from siriusfuzz.sqlast import (
     Agg,
     Arith,
+    Case,
     Cast,
     Literal,
     ColumnRef,
@@ -92,6 +94,39 @@ def run_batch(cfg, n, seed):
 
 
 class TypeCoverage(unittest.TestCase):
+    def test_mixed_decimal_scale_ignores_precision_only_changes(self):
+        from siriusfuzz import sqltypes as st
+        from siriusfuzz.schema_gen import Dataset
+
+        for scale in (2, 4):
+            gen = QueryGenerator(load_config(None), Dataset([], 1), random.Random(1))
+            left = ColumnRef("t", "a", st.decimal_type(9, 2))
+            right = ColumnRef("t", "b", st.decimal_type(12, scale))
+            expr = Arith("+", left, right, "decimal")
+            gen._record_features(Select([SelectItem(expr, "v")], TableRef("t", "t")))
+            self.assertEqual(gen.stats["type:decimal_mixed_scale"], int(scale != 2))
+
+    def test_pool_and_edge_values_respect_utf8_byte_limit(self):
+        from siriusfuzz import sqltypes as st
+
+        for limit in (1, 3, 4):
+            for edge in (0, 1):
+                cfg = load_config(
+                    None,
+                    [
+                        f"data.strings.max_len={limit}",
+                        "data.common_value_ratio=1",
+                        f"data.edge_values.probability={edge}",
+                        "data.edge_values.unicode_case=true",
+                    ],
+                )
+                dg = DataGenerator(cfg, random.Random(11))
+                samples = [dg.typed_value(st.VARCHAR) for _ in range(100)]
+                for value in samples + dg.pool("varchar"):
+                    self.assertLessEqual(len(value.encode("utf8")), limit)
+                if limit == 1:
+                    self.assertNotIn("type:varchar_utf8", _CLAIMED_FEATURES(cfg))
+
     def test_default_integer_divisors_are_nonzero_literals(self):
         from siriusfuzz import sqltypes as st
         from siriusfuzz.query_gen import Scope, ScopeTable
@@ -409,13 +444,83 @@ class TypeCoverage(unittest.TestCase):
 
 
 class CastQuarantine(unittest.TestCase):
+    def test_integer_cast_families_are_independent_even_with_overflow(self):
+        from siriusfuzz import sqltypes as st
+        from siriusfuzz.schema_gen import Dataset
+
+        col = ColumnRef("t", "i", st.INTEGER)
+        scope = Scope([ScopeTable("t", [col])])
+        for family in ("integer_narrowing", "integer_sign_change"):
+            cfg = load_config(
+                None,
+                [
+                    f"features.casts.{family}=true",
+                    "features.casts.integer_out_of_range=true",
+                ],
+            )
+            gen = QueryGenerator(cfg, Dataset([], 7), random.Random(7))
+            for _ in range(200):
+                cast = gen._gen_cast_boundary("int", scope, 0)
+                self.assertEqual(cast.family, family)
+                self.assertEqual(cast.type.signed, family == "integer_narrowing")
+                self.assertIs(cast.child, col)
+                if cast.type.signed:
+                    self.assertLess(cast.type.bits, col.type.bits)
+
+    def test_ordinary_integer_cast_uses_boundary_restrictions(self):
+        from siriusfuzz import sqltypes as st
+        from siriusfuzz.schema_gen import Dataset
+
+        cfg = load_config(None)
+        gen = QueryGenerator(cfg, Dataset([], 1), random.Random(1))
+        source = Literal(-941, st.INTEGER)
+        with patch.object(gen, "_gen_expr", return_value=source), patch.object(
+            gen.rng, "choice", side_effect=lambda options: options[0]
+        ):
+            for target, family in (
+                (st.UBIGINT, "integer_sign_change"),
+                (st.TINYINT, "integer_narrowing"),
+            ):
+                gen.cast_targets = [target]
+                with self.assertRaises(GenerationFailed):
+                    gen._gen_cast("int", Scope([]), 0)
+                setattr(cfg.features.casts, family, True)
+                guarded = gen._gen_cast("int", Scope([]), 0)
+                self.assertIsInstance(guarded.child, Case)
+                cfg.features.casts.integer_out_of_range = True
+                self.assertIs(gen._gen_cast("int", Scope([]), 0).child, source)
+                cfg.features.casts.integer_out_of_range = False
+                setattr(cfg.features.casts, family, False)
+            gen.cast_targets = [st.BIGINT]
+            self.assertIs(gen._gen_cast("int", Scope([]), 0).child, source)
+
+    def test_set_operation_arm_does_not_force_an_unsafe_integer_cast(self):
+        from siriusfuzz import sqltypes as st
+        from siriusfuzz.schema_gen import Dataset
+
+        cfg = load_config(None)
+        gen = QueryGenerator(cfg, Dataset([], 1), random.Random(1))
+        source = ColumnRef("t", "u", st.UBIGINT)
+        sel = Select([], TableRef("t", "t"))
+        with patch.object(gen, "_gen_expr", return_value=source):
+            gen._gen_body(sel, Scope([]), 0, [st.BIGINT], False)
+            self.assertEqual(exact_type(sel.items[0].expr), st.BIGINT)
+            self.assertNotIn(source, list(walk(sel)))
+            cfg.features.casts.integer_sign_change = True
+            gen._gen_body(sel, Scope([]), 0, [st.BIGINT], False)
+            self.assertIsInstance(sel.items[0].expr.child, Case)
+
     def test_float_to_integer_cast_is_gap_only(self):
         from siriusfuzz import sqltypes as st
         from siriusfuzz.query_gen import Scope, ScopeTable
 
         for enabled in (False, True):
             cfg = load_config(
-                None, [f"features.casts.float_to_int={str(enabled).lower()}"]
+                None,
+                [
+                    f"features.casts.float_to_int={str(enabled).lower()}",
+                    "features.complexity.scalar=0",
+                ],
             )
             dg = DataGenerator(cfg, random.Random(7))
             ds = dg.generate(7)
@@ -428,6 +533,44 @@ class CastQuarantine(unittest.TestCase):
 
 
 class FeatureSettings(unittest.TestCase):
+    def test_claims_follow_query_and_scalar_generation_paths(self):
+        cfg = load_config(None, ["features.complexity.scalar=0"])
+        tags = set(_CLAIMED_FEATURES(cfg))
+        self.assertTrue({"func:upper", "subquery:exists", "subquery:in"} <= tags)
+        self.assertFalse({"subquery:scalar", "func:date_arith", "func:round"} & tags)
+        self.assertFalse(any(t.startswith("cast_boundary:") for t in tags))
+        cfg.features.scalar_functions.window_args = True
+        self.assertIn("func:round", _CLAIMED_FEATURES(cfg))
+
+        cfg = load_config(None, ["features.complexity.query=0"])
+        tags = set(_CLAIMED_FEATURES(cfg))
+        self.assertNotIn("cte", tags)
+        self.assertEqual(
+            {t for t in tags if t.startswith("setop:")}, {"setop:UNION ALL"}
+        )
+        cfg.features.targeted_query_share = 0
+        self.assertNotIn("setop:UNION ALL", _CLAIMED_FEATURES(cfg))
+
+        cfg = load_config(None, ["features.subqueries.max_depth=0"])
+        self.assertFalse(any(t.startswith("subquery:") for t in _CLAIMED_FEATURES(cfg)))
+        cfg.features.order_by.enabled = False
+        self.assertNotIn("limit", _CLAIMED_FEATURES(cfg))
+        cfg.features.limit.require_total_order = False
+        self.assertIn("limit", _CLAIMED_FEATURES(cfg))
+
+    def test_decimal_claims_use_expanded_schema_types(self):
+        cfg = load_config(None, ["features.types=[INTEGER]"])
+
+        def widths():
+            return [t for t in _CLAIMED_FEATURES(cfg) if t.startswith("type:decimal_")]
+
+        self.assertEqual(widths(), [])
+        cfg.features.types = ["integer", "decimal(9, 9)"]
+        self.assertEqual(widths(), ["type:decimal_9_9"])
+        cfg.features.types.append("decimal")
+        cfg.types.decimal_widths = ["decimal(12,2)", "DECIMAL(9,9)", "DECIMAL(38,0)"]
+        self.assertCountEqual(widths(), ["type:decimal_9_9", "type:decimal_12_2"])
+
     def test_union_only_keeps_exact_keys(self):
         cfg = load_config(
             None,
@@ -607,6 +750,26 @@ class JoinBudget(unittest.TestCase):
         self.assertIn("join:cross", _CLAIMED_FEATURES(cfg))
         self.assertNotIn("join:any", _CLAIMED_FEATURES(cfg))
 
+    def test_forced_self_join_needs_another_bounded_slot_for_cross_or_any(self):
+        cfg = load_config(
+            None,
+            [
+                "features.joins.self_join_share=1",
+                "features.joins.max_tables=2",
+                "features.subqueries.max_depth=0",
+            ],
+        )
+        tags = {"join:cross", "join:any"}
+        self.assertTrue(tags.isdisjoint(_CLAIMED_FEATURES(cfg)))
+        self.assertIn("join:self", _CLAIMED_FEATURES(cfg))
+        cfg.features.subqueries.max_depth = 1
+        self.assertTrue(tags.issubset(_CLAIMED_FEATURES(cfg)))
+        cfg.features.subqueries.max_depth = 0
+        cfg.features.joins.max_tables = 3
+        self.assertTrue(tags.isdisjoint(_CLAIMED_FEATURES(cfg)))
+        cfg.data.rows = [20, 20]
+        self.assertTrue(tags.issubset(_CLAIMED_FEATURES(cfg)))
+
     def test_long_chain_claim_requires_four_affordable_joins_or_a_fallback(self):
         cfg = load_config(
             None, ["features.joins.types=[inner]", "features.joins.chain_max_rows=1"]
@@ -721,7 +884,6 @@ class JoinBudget(unittest.TestCase):
             "join:on_filters",
         ):
             self.assertGreater(qg.stats[tag], 0, tag)
-        arith = 0
         joins = [n for q in queries for n in walk(q) if isinstance(n, Join)]
         self.assertTrue(
             any(
@@ -744,15 +906,22 @@ class JoinBudget(unittest.TestCase):
                 and j.cond.left.name != "k"
             ):
                 self.assertFalse(j.left.table.startswith("f"))
-            # Arithmetic keys are widened so a column maximum cannot overflow.
-            if (
-                isinstance(j.cond, Compare)
-                and isinstance(j.cond.left, Arith)
-                and isinstance(j.cond.left.right, Literal)
-            ):
-                self.assertIn("AS BIGINT) + ", j.cond.left.sql())
-                arith += 1
-        self.assertGreater(arith, 0)
+
+    def test_arithmetic_join_keys_widen_before_adding_one(self):
+        from siriusfuzz import sqltypes as st
+        from siriusfuzz.schema_gen import Dataset
+
+        gen = QueryGenerator(load_config(None), Dataset([], 19), random.Random(19))
+        left = Scope([ScopeTable("l", [ColumnRef("l", "k", st.INTEGER)])])
+        right = ScopeTable("r", [ColumnRef("r", "k", st.INTEGER)])
+        # Isolate the arithmetic-key path from other random query choices.
+        with patch.object(gen.rng, "random", return_value=0.0):
+            cond = gen._gen_join_cond(left, right, "inner", allow_ineq_only=False)
+        self.assertIn("join:expression_arith", cond.feature_tags)
+        self.assertIsInstance(cond.left, Arith)
+        self.assertEqual(cond.left.op, "+")
+        self.assertEqual(cond.left.left.type, st.BIGINT)
+        self.assertEqual(cond.right.type, st.BIGINT)
 
 
 class LongChainFanout(unittest.TestCase):

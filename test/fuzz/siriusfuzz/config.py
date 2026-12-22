@@ -283,6 +283,12 @@ class Features:
     )
     complexity: Complexity = field(default_factory=Complexity)
 
+    @property
+    def can_limit(self) -> bool:
+        return self.limit.enabled and (
+            self.order_by.enabled or not self.limit.require_total_order
+        )
+
 
 @dataclass
 class Nulls:
