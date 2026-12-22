@@ -22,8 +22,7 @@
 
 #include <cudf/utilities/default_stream.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <api/chunk_decode.hpp>
@@ -150,7 +149,7 @@ compressed_payload open_compressed_payload(
 std::shared_ptr<simpatico::payload_source> load_resident_payload(
   const simpatico_compressed_representation& representation,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /// load_resident_payload() of a disk batch through a context and a file the caller has open.
 std::shared_ptr<simpatico::payload_source> load_resident_payload(
@@ -158,7 +157,7 @@ std::shared_ptr<simpatico::payload_source> load_resident_payload(
   cucascade::io::ioctx& ctx,
   const cucascade::io::io_object& object,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /// Bytes load_resident_payload() would stage on the device for @p representation: the payload
 /// of a host or disk batch; 0 for any other representation.

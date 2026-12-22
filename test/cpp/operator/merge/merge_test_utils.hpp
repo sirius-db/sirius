@@ -473,7 +473,7 @@ struct collected_sort {
 inline collected_sort collect_full_sort(op::merge::windowed_merger& merger,
                                         std::span<const op::merge::merge_input_cursor> cursors,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr,
+                                        ::cuda::mr::device_resource_ref mr,
                                         op::merge::merge_round_stats* stats = nullptr,
                                         std::size_t max_calls               = 100000)
 {
@@ -552,7 +552,7 @@ struct tiers_fixture {
   {
     return ::cuda::stream_ref{stream.value()};
   }
-  [[nodiscard]] rmm::device_async_resource_ref mr() const
+  [[nodiscard]] ::cuda::mr::device_resource_ref mr() const
   {
     return operator_utils::get_resource_ref(*gpu);
   }

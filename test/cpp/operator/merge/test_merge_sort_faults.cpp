@@ -56,6 +56,7 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -658,7 +659,7 @@ TEST_CASE("windowed merge reads a HOST run from DISK after it is spilled between
                                                std::span<const std::uint8_t> truncated,
                                                cudf::size_type max_rows,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr) {
+                                               ::cuda::mr::device_resource_ref mr) {
     auto result = merge::bounded_kway_merge(windows, keys, truncated, max_rows, stream, mr);
     ++round;
     if (round <= spill_round) {

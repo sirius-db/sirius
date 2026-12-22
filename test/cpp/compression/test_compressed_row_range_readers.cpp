@@ -26,6 +26,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <api/chunk_decode.hpp>
@@ -1591,12 +1592,12 @@ namespace {
 /// reservations of this space, and nothing else, allocate.
 struct counted_gpu_space {
   rmm::mr::statistics_resource_adaptor allocations{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{env().gpu->get_default_allocator()}};
+    ::cuda::mr::any_device_resource{env().gpu->get_default_allocator()}};
   cucascade::memory::memory_space space{cucascade::memory::gpu_memory_space_config{
     .device_id       = env().gpu->get_device_id(),
     .memory_capacity = env().gpu->get_max_memory(),
     .mr_factory_fn   = [this](int, std::size_t) {
-      return cuda::mr::any_resource<cuda::mr::device_accessible>{allocations};
+      return ::cuda::mr::any_device_resource{allocations};
     }}};
 
   [[nodiscard]] std::int64_t bytes_held() const { return allocations.get_bytes_counter().value; }

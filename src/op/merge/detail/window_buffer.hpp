@@ -19,8 +19,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
@@ -89,7 +88,7 @@ class window_buffer {
                 std::size_t window_rows,
                 std::vector<std::size_t> est_chars_bytes_per_row,
                 ::cuda::stream_ref stream,
-                rmm::device_async_resource_ref mr);
+                ::cuda::mr::device_resource_ref mr);
 
   window_buffer(window_buffer&&) noexcept;
   window_buffer& operator=(window_buffer&&) noexcept;

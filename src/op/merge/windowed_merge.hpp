@@ -22,8 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
@@ -191,7 +190,7 @@ using bounded_merge_fn = std::function<bounded_merge_result(std::span<const cudf
                                                             std::span<const std::uint8_t>,
                                                             cudf::size_type,
                                                             ::cuda::stream_ref,
-                                                            rmm::device_async_resource_ref)>;
+                                                            ::cuda::mr::device_resource_ref)>;
 
 /// Signature of detail::convert_run_batch_to_gpu; lets tests substitute the whole-batch fallback.
 using run_fallback_fn =
@@ -288,7 +287,7 @@ class windowed_merger {
    * @return ONE table with the fetched columns in fetch_cols order.
    */
   std::unique_ptr<cudf::table> run(::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
+                                   ::cuda::mr::device_resource_ref mr,
                                    merge_round_stats* stats = nullptr);
 
   /**

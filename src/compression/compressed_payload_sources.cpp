@@ -24,6 +24,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <api/compressed_table_io.hpp>
@@ -344,7 +345,7 @@ class resident_payload_source final : public simpatico::payload_source {
 std::shared_ptr<simpatico::payload_source> load_resident(
   const compressed_host_representation& representation,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const bytes = representation.get_size_in_bytes();
   rmm::device_buffer staged{bytes, stream, mr};
@@ -359,7 +360,7 @@ std::shared_ptr<simpatico::payload_source> load_resident_payload(
   cucascade::io::ioctx& ctx,
   const cucascade::io::io_object& object,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (!ctx.supports_device_read()) {
     throw std::logic_error("compressed spill: DISK context cannot read device memory");
@@ -403,7 +404,7 @@ std::size_t resident_payload_bytes(
 std::shared_ptr<simpatico::payload_source> load_resident_payload(
   const simpatico_compressed_representation& representation,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (auto const* host = dynamic_cast<const compressed_host_representation*>(&representation)) {
     return load_resident(*host, stream, mr);

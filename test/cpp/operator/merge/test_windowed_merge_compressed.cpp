@@ -52,8 +52,8 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -860,7 +860,7 @@ TEST_CASE("windowed_merger reads compressed runs through 1024-row windows",
                                    std::span<const std::uint8_t> truncated,
                                    cudf::size_type max_rows,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr) {
+                                   ::cuda::mr::device_resource_ref mr) {
     ++rounds;
     for (auto const& window : windows) {
       max_window = std::max(max_window, window.num_rows());
@@ -898,9 +898,8 @@ namespace {
 /// Makes @p resource the current device resource until the end of the scope.
 class current_resource_guard {
  public:
-  explicit current_resource_guard(rmm::device_async_resource_ref resource)
-    : _previous(cudf::set_current_device_resource(
-        ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource}))
+  explicit current_resource_guard(::cuda::mr::device_resource_ref resource)
+    : _previous(cudf::set_current_device_resource(::cuda::mr::any_device_resource{resource}))
   {
   }
   current_resource_guard(const current_resource_guard&)            = delete;
@@ -908,7 +907,7 @@ class current_resource_guard {
   ~current_resource_guard() { (void)cudf::set_current_device_resource(std::move(_previous)); }
 
  private:
-  ::cuda::mr::any_resource<::cuda::mr::device_accessible> _previous;
+  ::cuda::mr::any_device_resource _previous;
 };
 
 }  // namespace
@@ -934,8 +933,7 @@ TEST_CASE("windowed_merger keeps the compressed readers' memory in the task's GP
   // What the merge leaves allocated in the current device resource, the one a reader without a
   // scratch reservation uses.
   rmm::mr::statistics_resource_adaptor current{
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-      cudf::get_current_device_resource_ref()}};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
   auto const available_before = fx.gpu->get_available_memory();
   std::vector<cudf::table_view> views;
   std::vector<std::unique_ptr<cudf::table>> chunks;
@@ -943,7 +941,7 @@ TEST_CASE("windowed_merger keeps the compressed readers' memory in the task's GP
     auto merger = runs.make_merger(keys, {.window_rows = 1024, .output_target_bytes = 1});
     merge::merge_round_stats stats;
     {
-      const current_resource_guard guard{rmm::device_async_resource_ref{current}};
+      const current_resource_guard guard{::cuda::mr::device_resource_ref{current}};
       while (!all_exhausted(runs.cursors)) {
         REQUIRE(chunks.size() < 1000);
         chunks.push_back(merger.run(fx.stream_view(), fx.mr(), &stats));
