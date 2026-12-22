@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "cudf/column_data_buffer.hpp"
 #include "dynamic_filter_accumulation_test_utils.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
 #include "op/dynamic_filter/detail/accumulation_failure.hpp"
@@ -25,9 +26,11 @@
 #include "utils/sirius_test_env.hpp"
 #include "utils/test_validation_utility.hpp"
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -1670,7 +1673,7 @@ TEST_CASE("an accumulated fan-out skips bindings whose probe type the key cannot
   REQUIRE(fixture.channel->snapshot().terminal());
 }
 
-TEST_CASE("a certified build survives payload canonicalization during spill and re-upgrade",
+TEST_CASE("a certified build survives spill with mixed string payload offset widths",
           "[dynamic_filter][multi_partition][inventory][spill]")
 {
   acc::fixture fixture;
@@ -1694,35 +1697,52 @@ TEST_CASE("a certified build survives payload canonicalization during spill and 
   for (auto const& key : second_view) {
     second_columns.push_back(std::make_unique<cudf::column>(key, stream, mr));
   }
-  second_columns.push_back(cudf::strings::from_integers(second_view.column(0), stream, mr));
+  // cuCascade preserves offset widths on restore. Give the second payload INT64 offsets
+  // explicitly so the two batches exercise different STRING layouts in either spill order.
+  auto strings          = cudf::strings::from_integers(second_view.column(0), stream, mr);
+  auto const null_count = strings->null_count();
+  auto contents         = strings->release();
+  auto offsets =
+    cudf::cast(contents.children[0]->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  second_columns.push_back(
+    cudf::make_strings_column(second_view.num_rows(),
+                              std::move(offsets),
+                              sirius::strings_data_buffer(std::move(*contents.data)),
+                              null_count,
+                              std::move(*contents.null_mask)));
   auto const second =
     sirius::make_data_batch(std::make_unique<cudf::table>(std::move(second_columns)),
                             fixture.gpu(0),
                             stream,
                             sirius::telemetry::batch_telemetry_info{});
   stream.sync();
-  REQUIRE(sirius::get_cudf_table_view(*first).column(2).child(0).type().id() ==
-          cudf::type_id::INT32);
+  auto const require_offset_widths = [&] {
+    REQUIRE(sirius::get_cudf_table_view(*first).column(2).child(0).type().id() ==
+            cudf::type_id::INT32);
+    REQUIRE(sirius::get_cudf_table_view(*second).column(2).child(0).type().id() ==
+            cudf::type_id::INT64);
+  };
+  require_offset_widths();
+  bool const spill_wide_offsets         = GENERATE(false, true);
   bool const spill_before_certification = GENERATE(true, false);
+  CAPTURE(spill_wide_offsets, spill_before_certification);
+  auto const& spilled = spill_wide_offsets ? second : first;
   if (!spill_before_certification) { REQUIRE(fixture.begin({first, second})); }
   auto* host = fixture.manager->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front();
   {
-    auto writable = first->to_mutable();
+    auto writable = spilled->to_mutable();
     writable.convert_to<cucascade::host_data_representation>(
       sirius::converter_registry::get(), host, stream);
   }
   stream.sync();
   {
-    auto writable = first->to_mutable();
+    auto writable = spilled->to_mutable();
     writable.convert_to<cucascade::gpu_table_representation>(
       sirius::converter_registry::get(), &fixture.gpu(0), stream);
   }
   stream.sync();
-  REQUIRE(sirius::get_cudf_table_view(*first).column(2).offset() == 0);
-  REQUIRE(sirius::get_cudf_table_view(*first).column(2).child(0).type().id() ==
-          cudf::type_id::INT64);
-  REQUIRE(sirius::get_cudf_table_view(*second).column(2).child(0).type().id() ==
-          cudf::type_id::INT32);
+  REQUIRE(sirius::get_cudf_table_view(*spilled).column(2).offset() == 0);
+  require_offset_widths();
   if (spill_before_certification) { REQUIRE(fixture.begin({first, second})); }
   fixture.contribute(first);
   fixture.contribute(second);
