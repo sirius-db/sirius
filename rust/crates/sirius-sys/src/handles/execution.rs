@@ -96,7 +96,9 @@ impl PrepareOptions {
 
 impl Context {
     /// Initialize an engine. Only one engine per process, across all integrations,
-    /// is supported. Drop all engine-owning handles before constructing another.
+    /// is supported. Overlapping initialization returns `SIRIUS_CONTEXT_INITIALIZATION`.
+    /// The native engine retains its exclusive lease through child ownership and teardown.
+    /// Drop all engine-owning handles before constructing another.
     pub fn create(config: &ConfigHandle) -> Result<Self, Error> {
         // SAFETY: config remains live; factory supplies exclusive output slots.
         factory(|out, error| unsafe { c_api::sirius_context_create(config.0.as_ptr(), out, error) })

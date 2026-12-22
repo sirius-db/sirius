@@ -87,17 +87,37 @@ fn retained_handles_nullable_arrow_and_count_only() -> Result<(), Box<dyn std::e
     drop(reader);
     assert_eq!(execution.wait()?.rows, 3);
 
-    // Prepared plans keep the engine alive after Context is dropped.
+    // The native lease follows retained children, not the Rust Context's lifetime.
     let prepared = context.prepare(&plan, Bindings::local())?;
+    let config = ContextConfigBuilder::new()?.build()?;
+    assert!(matches!(
+        Context::create(&config),
+        Err(ExecutionError::ContextInitialization(_))
+    ));
     drop(context);
     drop(plan);
+    assert!(matches!(
+        Context::create(&config),
+        Err(ExecutionError::ContextInitialization(_))
+    ));
     let StartedExecution { execution, reader } = prepared.start()?;
     let mut reader = reader.expect("materialized delivery");
+    assert!(matches!(
+        Context::create(&config),
+        Err(ExecutionError::ContextInitialization(_))
+    ));
     assert_eq!(execution.wait()?.rows, 3);
     while let Some(batch) = reader.next_batch()? {
         batches.push(batch);
     }
-    drop(reader); // The last engine owner is gone; exported buffers remain valid.
+    // Even a reader at EOF owns the engine and excludes replacement.
+    assert!(matches!(
+        Context::create(&config),
+        Err(ExecutionError::ContextInitialization(_))
+    ));
+    let exported_schema = reader.schema();
+    // Final engine teardown can run on another thread; exported buffers remain valid.
+    std::thread::spawn(move || drop(reader)).join().unwrap();
 
     let mut rows = Vec::new();
     for batch in &batches {
@@ -131,6 +151,7 @@ fn retained_handles_nullable_arrow_and_count_only() -> Result<(), Box<dyn std::e
     // Exported arrays do not count as live engines.
     let config = ContextConfigBuilder::new()?.build()?;
     drop(Context::create(&config)?);
+    assert_eq!(exported_schema.fields().len(), 2);
     drop(batches);
     Ok(())
 }
@@ -211,5 +232,41 @@ fn source_errors_and_empty_results() -> Result<(), Box<dyn std::error::Error>> {
             .rows,
         3
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU and the matching native Sirius library; run serially"]
+fn engine_lease_released_after_rollback_and_execution_retirement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let invalid = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        invalid.path(),
+        "sirius:\n  memory:\n    gpu:\n      usage_limit_bytes: 18446744073709551615\n",
+    )?;
+    let invalid_config = ContextConfigBuilder::from_yaml(invalid.path())?.build()?;
+    assert!(matches!(
+        Context::create(&invalid_config),
+        Err(ExecutionError::ContextInitialization(_))
+    ));
+    let config = ContextConfigBuilder::new()?.build()?;
+    let mut context = Context::create(&config)?;
+    let options = PrepareOptions::default().with_output_delivery(OutputDelivery::Discard);
+    let started = context
+        .prepare_with(&fixture_plan(), Bindings::local(), options)?
+        .start()?;
+    assert!(started.reader.is_none());
+    drop(context);
+    assert!(matches!(
+        Context::create(&config),
+        Err(ExecutionError::ContextInitialization(_))
+    ));
+    let report = std::thread::spawn(move || started.execution.wait())
+        .join()
+        .unwrap()?;
+    // Reports retain only copied metadata; neither they nor input plans hold the engine slot.
+    drop(Context::create(&config)?);
+    assert_eq!(report.rows, 3);
+    assert_eq!(report.output_name, "result");
     Ok(())
 }

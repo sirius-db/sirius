@@ -163,8 +163,10 @@ impl PrepareOptions {
 /// An initialized Sirius engine, created from validated configuration.
 ///
 /// Only one engine per process is supported, including engines created by DuckDB
-/// or `sirius-ffi`. Before creating another, drop this context and all prepared
-/// plans, executions, and readers, including readers at end of output. Native
+/// or `sirius-ffi`. Overlapping creation returns [`ExecutionError::ContextInitialization`],
+/// including during initialization and teardown. Before creating another, drop
+/// this context and all prepared plans, executions, and readers, including readers
+/// at end of output. Native
 /// child handles retain the engine independently. Exported [`RecordBatch`] values
 /// and [`ArrowSchemaRef`] values can outlive engine shutdown.
 ///
@@ -188,8 +190,10 @@ impl Context {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::ContextInitialization`] for hardware or resource
-    /// initialization failures, or [`ExecutionError::AllocationFailure`].
+    /// Returns [`ExecutionError::ContextInitialization`] if another engine is active,
+    /// initializing, or shutting down, or for hardware/resource initialization failures.
+    /// Failed initialization releases the engine slot after rollback completes.
+    /// Returns [`ExecutionError::AllocationFailure`] if allocation fails.
     ///
     /// # Panics
     ///

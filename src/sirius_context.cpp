@@ -276,6 +276,23 @@ bool sirius_disabled_by_env()
 
 // ================= sirius_context ================= //
 
+// All entry points share this lease. Unlike a mutex held for the runtime's
+// lifetime, it can be released by whichever thread destroys the last owner.
+struct SiriusContext::ProcessRuntimeLease {
+  ProcessRuntimeLease()
+  {
+    if (occupied_.test_and_set(std::memory_order_acquire)) {
+      throw std::runtime_error("Another Sirius engine is already active or initializing");
+    }
+  }
+  ~ProcessRuntimeLease() { occupied_.clear(std::memory_order_release); }
+  ProcessRuntimeLease(const ProcessRuntimeLease&)            = delete;
+  ProcessRuntimeLease& operator=(const ProcessRuntimeLease&) = delete;
+
+ private:
+  inline static std::atomic_flag occupied_{};
+};
+
 SiriusContext::SiriusContext() = default;
 
 SiriusContext::~SiriusContext() noexcept
@@ -1141,6 +1158,10 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     throw std::runtime_error("Cannot reinitialize a context after a fatal runtime failure");
   }
 
+  // Acquire before telemetry, hardware discovery, or any process-global mutation.
+  // A rejected contender owns no lease and must not release the active engine's.
+  process_runtime_lease_ = std::make_unique<ProcessRuntimeLease>();
+
   // Keep rollback inside the startup affinity scope as well.
   std::optional<cucascade::exec::thread_util::scoped_thread_affinity> startup_affinity;
   // Roll back even when initialize() is called on an existing engine object.
@@ -1153,6 +1174,8 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
       if (committed) { return; }
       self->release_resources();
       if (owns_converter_registry) { sirius::converter_registry::shutdown(); }
+      // Cleanup and registry rollback must finish before another initializer enters.
+      self->process_runtime_lease_.reset();
     }
   } rollback{this};
 
