@@ -439,7 +439,7 @@ Open `http://localhost:8080` and select the captured Sirius engine/query.
 
 ## Query Files
 
-- `tpch_queries/orig/q*.sql` — the 22 TPC-H queries with the validation parameters (DuckDB's
+- `tpch_queries/q*.sql` — the 22 TPC-H queries with the validation parameters (DuckDB's
   `tpch_queries()`); the runners set Q11's fraction for the scale factor
 
 ## Sirius Configuration

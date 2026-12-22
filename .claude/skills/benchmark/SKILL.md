@@ -128,7 +128,7 @@ named queries through TPC-H profiling scripts.
 
 # TPC-H Benchmarks
 
-Queries are the TPC-H validation texts in `test/performance/tpch_queries/orig/q*.sql`, as DuckDB's
+Queries are the TPC-H validation texts in `test/performance/tpch_queries/q*.sql`, as DuckDB's
 `tpch_queries()` gives them; `queries.py` reads them. `performance_test.py` renders Q11's
 scale-dependent fraction from `--scale-factor`, and the shell runners from their scale factor
 argument.

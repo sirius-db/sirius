@@ -901,6 +901,17 @@ Output (under `test/performance/output/tpch_power_<ts>_sf<SF>_s<N>/`): `metrics.
 metrics), `run_info.txt`, `config.yml`, `power/q<N>/result_{clean,postrf1,postrf2}.txt`, and
 `log_dir/` (Sirius logs).
 
+## Distributed Sirius on one GB200 node
+
+[distributed/](distributed/README.md) runs the 22 TPC-H queries on distributed Sirius: a gateway
+and one rank per GPU on one Slurm node, at SF10000, SF30000 or SF100000. It writes
+`metadata.json` and `csv/runtimes.csv` in the layout of `performance_test.py`, with engine
+`d-sirius`:
+
+```bash
+DATA=<SF10000 dataset> REF=<its expected answers> ~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k
+```
+
 ## Profiling with Nsight Systems
 
 A suite of scripts for GPU performance profiling and analysis using NVIDIA Nsight Systems (nsys).
@@ -976,7 +987,7 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 
 ## Query Files
 
-- `tpch_queries/orig/q*.sql` — the 22 TPC-H queries with the validation parameters, as DuckDB's
+- `tpch_queries/q*.sql` — the 22 TPC-H queries with the validation parameters, as DuckDB's
   `tpch_queries()` gives them. `queries.py` reads them, and `queries.py render <SF>` writes a copy
   with Q11's fraction set to `0.0001 / SF` (4 significant digits) for the shell runners.
 
@@ -1002,6 +1013,7 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 | `rewrite_parquet.py` | Rewrite parquet with GPU-optimized row groups (cudf or pyarrow fallback) |
 | `performance_test.py` | Python-based benchmark with result verification |
 | `queries.py` | TPC-H query definitions (base SQL) |
+| `expected_answers.py` | Expected answers of the benchmarks: `compare_parquet()`, a row compare of a run's Parquet answer with the expected one in DuckDB (float tolerance, and a rule for rows tied at a `LIMIT`), used by `distributed/bench.py`; and the manifest of stored expected answers with the identity of the inputs they were made from, used by `tpch_power_throughput.py` |
 | `tpch_pin_columns.py` | Per-query and union column → table mapping for `--pinning-mode per-query` / `pinned-hot` (union helpers also used by the round-robin orderings, i.e. `--profile cold|lukewarm`); emits `CALL pin_table(...)` / `CALL unpin_table(...)` SQL |
 | `generate_test_data.py` | Generate test data via dbgen |
 | `generate_test_data_tpchgen-rs.py` | Generate test data via tpchgen-rs Python wrapper + query files |

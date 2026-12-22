@@ -50,7 +50,7 @@ if [ $# -lt 1 ]; then
     echo "  DUCKDB             - path to DuckDB binary (default: sirius-duckdb/build/release/duckdb)"
     echo "  SIRIUS_EXTENSION_PATH - path to the Sirius extension (default: wrapper release build)"
     echo "  PARQUET_DIR        - path to parquet data directory (default: test_datasets/tpch_parquet_sf<SF>)"
-    echo "  QUERY_DIR          - path to TPC-H query SQL files (default: tpch_queries/orig, Q11 for <scale_factor>)"
+    echo "  QUERY_DIR          - path to TPC-H query SQL files (default: tpch_queries, Q11 for <scale_factor>)"
     echo "  OUTPUT_DIR         - output directory for profiles (default: nsys_profiles/sf<SF>)"
     echo "  QUERY_TIMEOUT      - per-query timeout in seconds (default: 90)"
     echo "  ITERATIONS         - number of query iterations (default: 2 for cold+hot)"
