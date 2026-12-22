@@ -230,6 +230,17 @@ Fingerprints are not content hashes. Keep inputs unchanged; remote S3 object con
 verified by this local manifest. S3 retains the existing GPU-only/no-pinning restrictions and
 needs externally supplied matching references for validation.
 
+TPC-H runs can instead validate against stored expected answers, the folder the distributed runs
+use (`q01.parquet` to `q22.parquet` with a `manifest.json`, see
+[distributed/README.md](distributed/README.md)): `--engine gpu --expected <REF>` writes the
+answers as Parquet and compares every iteration with `expected_answers.compare_parquet()`, as
+`distributed/bench.py` does: columns by position, floats within a relative 1e-6, rows tied at
+Q3's and Q18's `LIMIT` on their sort keys. The manifest must name the run's `--scale-factor` and
+query set; the run stops before the first query otherwise. What differs is written to
+`sirius/q<N>/validation.txt`. No DuckDB reference runs, so this is
+how scale factors too large for a CPU run are validated. It cannot be combined with
+`--duckdb-results` or the concurrent runner.
+
 CPU runs first under `--engine both` and can warm the OS cache. The initial best-effort cache
 drop occurs once before the phases, with no resets during overlap. Use a GPU-only run with
 reused references when you want to avoid running a CPU baseline immediately before measurement.
