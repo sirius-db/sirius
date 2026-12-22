@@ -3085,6 +3085,7 @@ dependencies = [
  "quent-io",
  "quent-query-engine-analyzer",
  "quent-query-engine-browser",
+ "serde_json",
  "sirius-telemetry-analyzer",
  "sirius-telemetry-store",
  "tempfile",

@@ -123,6 +123,9 @@ pixi run -e browser quent-browser-bundle /path/to/telemetry_data out.quent-brows
 The input directory should have data from exactly one engine. If you have telemetry from
 multiple runs, move each into its own directory before converting.
 
+Add `-- --metadata-json` to the Pixi command for a JSON summary on stdout, or
+`-- --metadata-json metadata.json` to write it to a file.
+
 See the [browser crate README](../../rust/crates/telemetry/browser/README.md#hosting-guidance)
 for the analyzer build and hosting contract.
 
