@@ -146,7 +146,7 @@ on 0 or 1 outputs fails at `build()` instead of silently routing every row to on
 
 **`build()`** declares the inputs on fresh repositories, runs `plan_source`, generates the
 physical plan, and roots it in a `sirius_physical_streaming_sink` or
-`sirius_physical_materialized_collector`. The root waits in `_plan_root` until `run()`.
+`sirius_physical_materialized_collector`. The root stays in `_plan_root` until engine initialization.
 
 - **No query window.** It holds the query-lifecycle slot (`SlotGuard`) only around
   `create_plan()`, which reads the pinned-table registry, and records that registry's epoch. The
@@ -202,10 +202,10 @@ still committing its transaction. During that interval `drained(id)` returns fal
 `pull(id)` rejects the read. If commit fails, the output stays poisoned and `drained(id)`
 remains false. Unknown output ids still throw. Use `wait()` to join the worker and callback.
 
-**Member declaration order is the lifetime contract** (C++ destroys in reverse; reordering is a
-use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` references it), then
-`_plan_root` and the engine (one owns the plan, whose operators the session points at), then
-`_session`. The last member, `_worker`, stops and joins before any of these are destroyed.
+**Member declaration order protects the borrowed operators.** C++ destroys members in
+reverse order. The last member, `_worker`, stops and joins first. Then `_session` is
+destroyed before the plan it borrows from. The repositories outlive both `_plan_root` and
+the engine. A result collector owns its prepared plan for as long as the collector lives.
 
 ### Internal asynchronous execution
 

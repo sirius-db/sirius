@@ -120,14 +120,19 @@ decltype(auto) join_on_failure(std::span<::cuda::stream_ref const> streams, Body
   try {
     return std::invoke(std::forward<Body>(body));
   } catch (...) {
-    bool unjoined           = false;
-    cudaError_t failed_join = cudaSuccess;
+    bool unjoined               = false;
+    cudaError_t unjoined_status = cudaSuccess;
+    cudaError_t failed_join     = cudaSuccess;
     for (auto const stream : streams) {
       auto const synced = cudaStreamSynchronize(stream.get());
       if (synced == cudaSuccess) { continue; }
       failed_join = synced;
       (void)cudaGetLastError();
-      unjoined = unjoined || cudaStreamQuery(stream.get()) == cudaErrorNotReady;
+      // Keep the status of the stream that is still running, not of the last one to fail.
+      if (!unjoined && cudaStreamQuery(stream.get()) == cudaErrorNotReady) {
+        unjoined        = true;
+        unjoined_status = synced;
+      }
       (void)cudaGetLastError();
       // The failure being unwound is reported by the caller.
       sirius::log::log_noexcept([&] {
@@ -135,7 +140,9 @@ decltype(auto) join_on_failure(std::span<::cuda::stream_ref const> streams, Body
                          cudaGetErrorString(synced));
       });
     }
-    if (unjoined) { std::throw_with_nested(unjoined_gpu_work{}); }
+    if (unjoined) {
+      std::throw_with_nested(unjoined_gpu_work{unjoined_status, gpu_completion_point::failure});
+    }
     if (failed_join != cudaSuccess) {
       std::throw_with_nested(accumulation_cuda_error{
         failed_join, false, "cudaStreamSynchronize during accumulation failure cleanup"});
