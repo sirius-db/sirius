@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "compression/compressed_representation.hpp"
 #include "dynamic_filter_accumulation_test_utils.hpp"
 #include "op/dynamic_filter/sirius_physical_build_filter.hpp"
 #include "partitioned_join_test_utils.hpp"
@@ -21,8 +22,12 @@
 #include "utils/test_physical_operator.hpp"
 
 #include <catch.hpp>
+#include <cucascade/cudf/host_data_representation.hpp>
 
+#include <atomic>
+#include <barrier>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,10 +52,22 @@ struct build_filter_fixture {
   cucascade::shared_data_repository input_repo;
   std::unique_ptr<op::sirius_physical_build_filter> filter;
 
-  explicit build_filter_fixture(std::uint64_t cap = 256 * acc::mib)
+  explicit build_filter_fixture(std::uint64_t cap = 256 * acc::mib, bool multi_partition = true)
   {
+    auto plan = gpu.make_plan(cap);
+    if (!multi_partition) {
+      using plan_type = op::dynamic_filter_publish_plan;
+      auto const i32  = cudf::data_type{cudf::type_id::INT32};
+      auto const i64  = cudf::data_type{cudf::type_id::INT64};
+      plan            = plan_type{
+                   {{.planner_condition_index = 0, .build_key_ordinal = 0, .storage_type = i32},
+                    {.planner_condition_index = 1, .build_key_ordinal = 1, .storage_type = i64}},
+                   {{gpu.channel, op::dynamic_filter_route_class::scan, false, {{0, 0, i32}, {1, 1, i64}}}},
+                   {gpu.spaces[0]},
+                   {.enable_multi_partition = false, .max_bloom_bytes_per_gpu = cap}};
+    }
     gpu.session =
-      std::make_unique<op::dynamic_filter_publication_session>(gpu.make_plan(cap), &gpu.stats);
+      std::make_unique<op::dynamic_filter_publication_session>(std::move(plan), &gpu.stats);
     filter = std::make_unique<op::sirius_physical_build_filter>(build_types(), 100, *gpu.session);
     sirius::pipeline::sirius_pipeline_build_state state;
     state.add_pipeline_operator(*source, upstream);
@@ -147,33 +164,264 @@ TEST_CASE("declined build filter forwards input and preserves the later publicat
           "[dynamic_filter][build_filter]")
 {
   build_filter_fixture fixture;
+  cucascade::shared_data_repository other_repo;
   auto const batch         = fixture.push(0);
   fixture.source->finished = true;
+  auto expected            = op::build_input_decline_reason::INPUT_SHAPE;
 
-  SECTION("the input barrier cannot certify completeness")
+  SECTION("the input barrier cannot certify completeness (PARTIAL)")
   {
     fixture.filter->get_port("default")->type = op::MemoryBarrierType::PARTIAL;
+    expected                                  = op::build_input_decline_reason::INPUT_SHAPE;
+  }
+  SECTION("a PIPELINE barrier declines for pipeline_barrier without waiting")
+  {
+    fixture.source->finished                  = false;
+    fixture.filter->get_port("default")->type = op::MemoryBarrierType::PIPELINE;
+    expected                                  = op::build_input_decline_reason::PIPELINE_BARRIER;
   }
   SECTION("the arrival ledger does not cover every input batch")
   {
     fixture.input_repo.add_data_batch(fixture.gpu.make_batch(0, 100, 32));
+    expected = op::build_input_decline_reason::INCOMPLETE_INVENTORY;
   }
   SECTION("the input has no producer pipeline")
   {
     fixture.filter->get_port("default")->src_pipeline.reset();
+    expected = op::build_input_decline_reason::INPUT_SHAPE;
   }
-  SECTION("the stage must materialize deferred columns") { install_stage_materialization(fixture); }
+  SECTION("the stage must materialize deferred columns")
+  {
+    fixture.source->finished = false;
+    install_stage_materialization(fixture);
+    expected = op::build_input_decline_reason::PORT_DIRECTIVE;
+  }
+  SECTION("extra repository partition declines for input_shape")
+  {
+    fixture.input_repo.set_num_partitions(2);
+    expected = op::build_input_decline_reason::INPUT_SHAPE;
+  }
+  SECTION("second data-bearing port declines for input_shape")
+  {
+    auto other          = std::make_unique<op::sirius_physical_operator::port>();
+    other->type         = op::MemoryBarrierType::FULL;
+    other->repo         = &other_repo;
+    other->src_pipeline = fixture.source;
+    fixture.filter->add_port("other", std::move(other));
+    expected = op::build_input_decline_reason::INPUT_SHAPE;
+  }
+  SECTION("conflicting PIPELINE + missing source + directive reports pipeline_barrier")
+  {
+    fixture.source->finished                  = false;
+    fixture.filter->get_port("default")->type = op::MemoryBarrierType::PIPELINE;
+    fixture.filter->get_port("default")->src_pipeline.reset();
+    install_stage_materialization(fixture);
+    expected = op::build_input_decline_reason::PIPELINE_BARRIER;
+  }
+  SECTION("conflicting PARTIAL + directive reports input_shape")
+  {
+    fixture.source->finished                  = false;
+    fixture.filter->get_port("default")->type = op::MemoryBarrierType::PARTIAL;
+    install_stage_materialization(fixture);
+    expected = op::build_input_decline_reason::INPUT_SHAPE;
+  }
 
   auto input = fixture.filter->get_next_task_input_data();
   REQUIRE(input);
   fixture.execute(*input, batch);
   REQUIRE_FALSE(fixture.gpu.session->accumulation_claimed());
   REQUIRE(fixture.gpu.channel->filter_count() == 0);
-  REQUIRE(fixture.gpu.stats.snapshot().accumulations_skipped_inventory == 1);
+  acc::require_single_decline_counter(fixture.gpu.stats.snapshot(), expected);
+  // Repeated polls (including draining any extra batches) do not double-count.
+  while (fixture.filter->get_next_task_input_data()) {}
+  acc::require_single_decline_counter(fixture.gpu.stats.snapshot(), expected);
   fixture.filter->finalize_operator();
   REQUIRE_FALSE(fixture.gpu.channel->snapshot().terminal());
   fixture.gpu.session->finish_input();
   REQUIRE(fixture.gpu.channel->snapshot().terminal());
+}
+
+TEST_CASE(
+  "build filter certification handles pending arrivals, disabled builds, arrival faults, "
+  "and concurrent polls",
+  "[dynamic_filter][build_filter]")
+{
+  SECTION("repeated pending polls include intervening arrivals once source completes")
+  {
+    build_filter_fixture fixture;
+    auto const first = fixture.push(0);
+    REQUIRE_FALSE(fixture.filter->get_next_task_input_data());
+    REQUIRE_FALSE(fixture.filter->get_next_task_input_data());
+    acc::require_zero_certification_counters(fixture.gpu.stats.snapshot());
+
+    auto const second        = fixture.push(100);
+    fixture.source->finished = true;
+    auto in1                 = fixture.filter->get_next_task_input_data();
+    auto in2                 = fixture.filter->get_next_task_input_data();
+    REQUIRE(in1);
+    REQUIRE(in2);
+    fixture.execute(*in1, first);
+    fixture.execute(*in2, second);
+    REQUIRE(fixture.gpu.channel->filter_count() == 2);
+    REQUIRE(fixture.gpu.stats.snapshot().accumulation_expected_contributions == 2);
+    REQUIRE(fixture.gpu.stats.snapshot().accumulation_completed_contributions == 2);
+    fixture.filter->finalize_operator();
+  }
+
+  SECTION("disabled multi-partition incurs zero certification counters and never waits")
+  {
+    build_filter_fixture fixture(256 * acc::mib, /*multi_partition=*/false);
+    auto const batch = fixture.push(0);
+    // Source is still unfinished; disabled build filter must not block on certification.
+    auto input = fixture.filter->get_next_task_input_data();
+    REQUIRE(input);
+    fixture.execute(*input, batch);
+    acc::require_zero_certification_counters(fixture.gpu.stats.snapshot());
+    fixture.filter->finalize_operator();
+    REQUIRE_FALSE(fixture.gpu.channel->snapshot().terminal());
+    fixture.gpu.session->finish_input();
+  }
+
+  SECTION("a dependency-only port does not enlarge the input")
+  {
+    build_filter_fixture fixture;
+    auto const first         = fixture.push(0);
+    auto const second        = fixture.push(100);
+    auto dependency          = std::make_unique<op::sirius_physical_operator::port>();
+    dependency->type         = op::MemoryBarrierType::FULL;
+    dependency->src_pipeline = fixture.source;
+    fixture.filter->add_port("dependency", std::move(dependency));
+    fixture.source->finished = true;
+    auto in1                 = fixture.filter->get_next_task_input_data();
+    auto in2                 = fixture.filter->get_next_task_input_data();
+    REQUIRE(in1);
+    REQUIRE(in2);
+    fixture.execute(*in1, first);
+    fixture.execute(*in2, second);
+    REQUIRE(fixture.gpu.stats.snapshot().accumulations_started == 1);
+    REQUIRE(fixture.gpu.stats.snapshot().accumulation_expected_contributions == 2);
+    REQUIRE(fixture.gpu.channel->filter_count() == 2);
+    fixture.filter->finalize_operator();
+  }
+
+  SECTION("arrival failures attribute dedicated counters while downgrade after recording certifies")
+  {
+    SECTION("contended writer-held arrival declines with unreadable_arrival without blocking")
+    {
+      build_filter_fixture fixture;
+      auto const locked = fixture.gpu.make_batch(0, 0, 32);
+      acc::require_nonblocking_arrival(*locked,
+                                       [&] { fixture.filter->push_data_batch("default", locked); });
+      fixture.source->finished = true;
+      auto input               = fixture.filter->get_next_task_input_data();
+      REQUIRE(input);
+      fixture.execute(*input, locked);
+      acc::require_single_decline_counter(fixture.gpu.stats.snapshot(),
+                                          op::build_input_decline_reason::UNREADABLE_ARRIVAL);
+      fixture.filter->finalize_operator();
+      REQUIRE_FALSE(fixture.gpu.channel->snapshot().terminal());
+      fixture.gpu.session->finish_input();
+    }
+
+    SECTION("ordinary HOST arrival declines with unreadable_arrival")
+    {
+      build_filter_fixture fixture;
+      auto const spilled = fixture.gpu.make_batch(0, 0, 32);
+      auto* host =
+        fixture.gpu.manager->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front();
+      auto const stream = fixture.gpu.gpu(0).acquire_stream();
+      {
+        auto writable = spilled->to_mutable();
+        writable.convert_to<cucascade::host_data_representation>(
+          sirius::converter_registry::get(), host, stream);
+      }
+      stream.sync();
+      fixture.filter->push_data_batch("default", spilled);
+      fixture.source->finished = true;
+      auto input               = fixture.filter->get_next_task_input_data();
+      REQUIRE(input);
+      acc::require_single_decline_counter(fixture.gpu.stats.snapshot(),
+                                          op::build_input_decline_reason::UNREADABLE_ARRIVAL);
+      fixture.filter->finalize_operator();
+      fixture.gpu.session->finish_input();
+    }
+
+    SECTION("compressed arrival declines with compressed_arrival")
+    {
+      build_filter_fixture fixture;
+      auto const compressed = fixture.gpu.make_batch(0, 0, 4096);
+      auto* host =
+        fixture.gpu.manager->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front();
+      auto const stream = fixture.gpu.gpu(0).acquire_stream();
+      {
+        auto writable = compressed->to_mutable();
+        writable.convert_to<sirius::compressed_host_representation>(
+          sirius::converter_registry::get(), host, stream);
+      }
+      stream.sync();
+      fixture.filter->push_data_batch("default", compressed);
+      fixture.source->finished = true;
+      auto input               = fixture.filter->get_next_task_input_data();
+      REQUIRE(input);
+      acc::require_single_decline_counter(fixture.gpu.stats.snapshot(),
+                                          op::build_input_decline_reason::COMPRESSED_ARRIVAL);
+      fixture.filter->finalize_operator();
+      fixture.gpu.session->finish_input();
+    }
+
+    SECTION("downgrade AFTER recording still certifies cleanly")
+    {
+      build_filter_fixture fixture;
+      auto const batch = fixture.push(0);
+      auto* host =
+        fixture.gpu.manager->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front();
+      auto const stream = fixture.gpu.gpu(0).acquire_stream();
+      {
+        auto writable = batch->to_mutable();
+        writable.convert_to<cucascade::host_data_representation>(
+          sirius::converter_registry::get(), host, stream);
+      }
+      stream.sync();
+      fixture.source->finished = true;
+      auto input               = fixture.filter->get_next_task_input_data();
+      REQUIRE(input);
+      REQUIRE(fixture.gpu.stats.snapshot().accumulations_started == 1);
+      REQUIRE(fixture.gpu.stats.snapshot().accumulations_declined_unreadable_arrival == 0);
+      fixture.gpu.session->cancel();
+      fixture.filter->finalize_operator();
+    }
+  }
+
+  SECTION("concurrent polls start accumulation at most once")
+  {
+    build_filter_fixture fixture;
+    std::vector<acc::batch_ptr> batches;
+    for (int i = 0; i < 4; ++i) {
+      batches.push_back(fixture.push(i * 100));
+    }
+    fixture.source->finished = true;
+
+    constexpr int num_threads = 6;
+    std::barrier start_gate(num_threads);
+    std::atomic<int> claimed{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < num_threads; ++t) {
+      threads.emplace_back([&] {
+        start_gate.arrive_and_wait();
+        if (auto in = fixture.filter->get_next_task_input_data()) { ++claimed; }
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    REQUIRE(claimed.load() == 4);
+    auto const snap = fixture.gpu.stats.snapshot();
+    REQUIRE(snap.accumulations_started == 1);
+    REQUIRE(snap.publication_attempts == 1);
+    REQUIRE(snap.accumulations_skipped_inventory == 0);
+    fixture.gpu.session->cancel();
+    fixture.filter->finalize_operator();
+  }
 }
 
 TEST_CASE("build filter cancellation and allocation refusal preserve batches",

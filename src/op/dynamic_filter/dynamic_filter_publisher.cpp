@@ -21,6 +21,7 @@
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
 #include "op/dynamic_filter/bloom_sizing.hpp"
+#include "op/dynamic_filter/build_input_certification.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
 #include "op/dynamic_filter/detail/accumulation_failure.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
@@ -685,8 +686,24 @@ void dynamic_filter_publication_session::seal_plan() noexcept
   _state->seal();
 }
 
-bool dynamic_filter_publication_session::try_begin_accumulation(
-  std::optional<complete_build_inventory> inventory)
+void dynamic_filter_publication_session::record_certification_decline(
+  build_input_decline_reason reason) noexcept
+{
+  auto& operation = *_state;
+  {
+    std::scoped_lock lock(operation.mutex);
+    if (operation.current != state::phase::OPEN || operation.input_closed ||
+        !operation.plan.multi_partition_enabled()) {
+      return;
+    }
+    operation.seal();
+  }
+  dynamic_filter_stats_snapshot selection;
+  sirius::op::record_certification_decline(selection, reason);
+  operation.record(selection);
+}
+
+bool dynamic_filter_publication_session::try_begin_accumulation(complete_build_inventory inventory)
 {
   auto& operation = *_state;
   nvtx_scoped_range range{"dynfilter::accum::begin"};
@@ -703,14 +720,10 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
       // Replica placement is final from here on, so the plan can be read without the mutex.
       operation.seal();
     }
-    if (!inventory) {
-      selection.accumulations_skipped_inventory = 1;
-      return false;
-    }
     auto const& plan          = operation.plan;
     auto const& admitted_keys = plan.admitted_keys();
     auto const probe_types    = binding_probe_types(plan);
-    auto const rows           = inventory->total_rows();
+    auto const rows           = inventory.total_rows();
     std::vector<detail::accumulated_bloom_builder::key> keys;
     std::vector<std::size_t> active_keys;
     std::vector<std::optional<double>> estimated_selectivity;
@@ -720,7 +733,7 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
       auto const& key = admitted_keys[index];
       bool const type_matches =
         key.build_key_ordinal >= 0 &&
-        inventory->consistent_type_at(static_cast<std::size_t>(key.build_key_ordinal)) ==
+        inventory.consistent_type_at(static_cast<std::size_t>(key.build_key_ordinal)) ==
           key.storage_type;
       bool const supported = detail::accumulated_bloom_builder::supports(key.storage_type);
       // The fan-out's rule, applied before any array is allocated: a key whose domain can read
@@ -796,7 +809,7 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
       selection.accumulations_skipped_admission = 1;
       return false;
     }
-    auto const expected = inventory->batches().size();
+    auto const expected = inventory.batches().size();
     std::vector<bool> claimed(expected, false);
     {
       std::scoped_lock lock(operation.mutex);
@@ -804,7 +817,7 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
         return false;  // `built` is released here, on the untracked creator thread.
       }
       operation.claimed = std::move(claimed);
-      operation.inventory.emplace(std::move(*inventory));
+      operation.inventory.emplace(std::move(inventory));
       operation.active_keys           = std::move(active_keys);
       operation.estimated_selectivity = std::move(estimated_selectivity);
       operation.builder               = std::move(built);
@@ -855,13 +868,11 @@ void dynamic_filter_publication_session::contribute(std::uint64_t original_id,
     {
       std::scoped_lock lock(operation.mutex);
       if (!operation.inventory) { return; }
-      auto const* entry = operation.inventory->find(original_id);
-      auto const index  = entry != nullptr
-                            ? static_cast<std::size_t>(entry - operation.inventory->batches().data())
-                            : 0;
+      auto const index  = operation.inventory->index_of(original_id);
+      auto const* entry = index ? &operation.inventory->batches()[*index] : nullptr;
       // Retry identity precedes representation validation: a completed batch can have been
       // spilled or cloned since its first contribution.
-      if (entry != nullptr && operation.claimed[index]) {
+      if (index && operation.claimed[*index]) {
         if (operation.current != state::phase::TERMINAL) {
           ++operation.outcome.accumulation_duplicate_contributions;
         } else if (operation.stats) {
@@ -883,7 +894,7 @@ void dynamic_filter_publication_session::contribute(std::uint64_t original_id,
       if (gpu != nullptr) { view.emplace(gpu->get_table_view()); }
       // A late batch without rows is not in the inventory and adds no key.
       if (entry == nullptr && view && view->num_rows() == 0) { return; }
-      if (entry != nullptr) { operation.claimed[index] = true; }
+      if (index) { operation.claimed[*index] = true; }
       bool const valid = entry != nullptr && view && space != nullptr &&
                          space->get_tier() == cucascade::memory::Tier::GPU &&
                          std::cmp_equal(view->num_rows(), entry->rows) &&
