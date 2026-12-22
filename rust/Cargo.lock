@@ -1666,7 +1666,7 @@ dependencies = [
 [[package]]
 name = "nvtx-injection"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "cc",
  "nvtx-sys",
@@ -1676,7 +1676,7 @@ dependencies = [
 [[package]]
 name = "nvtx-server"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "axum",
  "moka",
@@ -1995,22 +1995,46 @@ dependencies = [
 [[package]]
 name = "quent-analyzer"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
- "quent-dynamic-attributes",
+ "quent-build-info",
  "quent-events",
- "quent-schema",
+ "quent-fsm",
+ "quent-io",
+ "quent-ref-tree",
+ "quent-resource",
  "quent-time",
  "rustc-hash",
+ "serde",
  "smallvec",
  "thiserror",
+ "tracing",
  "uuid",
+]
+
+[[package]]
+name = "quent-analyzer-build"
+version = "0.2.0"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
+dependencies = [
+ "prettyplease 0.3.0",
+ "proc-macro2",
+ "quent-constraints",
+ "quent-events-build",
+ "quent-fsm",
+ "quent-ref-target",
+ "quent-ref-tree",
+ "quent-resource",
+ "quent-schema",
+ "quote",
+ "syn 3.0.10",
+ "thiserror",
 ]
 
 [[package]]
 name = "quent-browser-bundle"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "serde",
  "serde_json",
@@ -2021,12 +2045,13 @@ dependencies = [
 [[package]]
 name = "quent-browser-bundle-build"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "postcard",
+ "quent-analyzer",
  "quent-browser-bundle",
+ "quent-build-info",
  "quent-events",
- "quent-store",
  "serde",
  "serde_json",
  "tempfile",
@@ -2038,8 +2063,9 @@ dependencies = [
 [[package]]
 name = "quent-build-info"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
+ "quent-schema",
  "serde",
  "serde_json",
 ]
@@ -2047,7 +2073,7 @@ dependencies = [
 [[package]]
 name = "quent-collector"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-collector-client",
  "quent-collector-proto",
@@ -2061,7 +2087,7 @@ dependencies = [
 [[package]]
 name = "quent-collector-client"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "bitcode",
  "http",
@@ -2080,7 +2106,7 @@ dependencies = [
 [[package]]
 name = "quent-collector-proto"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "prost",
  "protox",
@@ -2092,7 +2118,7 @@ dependencies = [
 [[package]]
 name = "quent-constraints"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "petgraph",
  "quent-schema",
@@ -2103,7 +2129,7 @@ dependencies = [
 [[package]]
 name = "quent-dag"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-constraints",
  "quent-ref-target",
@@ -2115,7 +2141,7 @@ dependencies = [
 [[package]]
 name = "quent-dynamic-attributes"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "serde",
  "ts-rs",
@@ -2124,10 +2150,10 @@ dependencies = [
 [[package]]
 name = "quent-events"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
- "quent-build-info",
  "quent-dynamic-attributes",
+ "quent-schema",
  "quent-time",
  "serde",
  "uuid",
@@ -2136,7 +2162,7 @@ dependencies = [
 [[package]]
 name = "quent-events-build"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "convert_case 0.12.0",
  "prettyplease 0.3.0",
@@ -2152,20 +2178,25 @@ dependencies = [
 [[package]]
 name = "quent-fsm"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "petgraph",
  "quent-constraints",
+ "quent-dynamic-attributes",
+ "quent-events",
  "quent-schema",
+ "quent-time",
  "serde",
  "serde_json",
  "thiserror",
+ "ts-rs",
+ "uuid",
 ]
 
 [[package]]
 name = "quent-instrumentation"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "quent-build-info",
@@ -2185,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "quent-instrumentation-build"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "convert_case 0.12.0",
  "prettyplease 0.3.0",
@@ -2203,7 +2234,7 @@ dependencies = [
 [[package]]
 name = "quent-io"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "http",
@@ -2220,7 +2251,7 @@ dependencies = [
 [[package]]
 name = "quent-io-collector"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "http",
@@ -2235,7 +2266,7 @@ dependencies = [
 [[package]]
 name = "quent-io-msgpack"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "quent-events",
@@ -2250,7 +2281,7 @@ dependencies = [
 [[package]]
 name = "quent-io-ndjson"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "quent-events",
@@ -2265,7 +2296,7 @@ dependencies = [
 [[package]]
 name = "quent-io-postcard"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "postcard",
@@ -2280,7 +2311,7 @@ dependencies = [
 [[package]]
 name = "quent-io-types"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "quent-events",
@@ -2292,7 +2323,7 @@ dependencies = [
 [[package]]
 name = "quent-log"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-constraints",
  "quent-schema",
@@ -2304,7 +2335,7 @@ dependencies = [
 [[package]]
 name = "quent-metric"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-constraints",
  "quent-schema",
@@ -2316,7 +2347,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-analyzer"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-events",
  "quent-nvtx-events",
@@ -2328,7 +2359,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-bridge"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "libc",
  "nvtx-injection",
@@ -2345,7 +2376,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-events"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-events",
  "serde",
@@ -2354,7 +2385,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-ui"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-nvtx-analyzer",
  "quent-time",
@@ -2365,7 +2396,7 @@ dependencies = [
 [[package]]
 name = "quent-os"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-constraints",
  "quent-ref-target",
@@ -2378,7 +2409,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-analyzer"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-analyzer",
  "quent-events",
@@ -2387,18 +2418,18 @@ dependencies = [
  "quent-time",
  "quent-ui",
  "rustc-hash",
+ "thiserror",
  "uuid",
 ]
 
 [[package]]
 name = "quent-query-engine-browser"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "js-sys",
  "postcard",
- "quent-analyzer",
  "quent-browser-bundle",
  "quent-events",
  "quent-query-engine-analyzer",
@@ -2414,7 +2445,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-server"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
  "axum",
@@ -2428,6 +2459,7 @@ dependencies = [
  "quent-query-engine-analyzer",
  "quent-query-engine-ui",
  "quent-query-engine-ui-bindings",
+ "quent-resource",
  "quent-time",
  "quent-ui",
  "rust-embed",
@@ -2446,11 +2478,11 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-ui"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "async-trait",
- "quent-analyzer",
  "quent-dynamic-attributes",
+ "quent-schema",
  "quent-time",
  "quent-ui",
  "serde",
@@ -2461,7 +2493,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-ui-bindings"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-nvtx-ui",
  "quent-query-engine-ui",
@@ -2472,7 +2504,7 @@ dependencies = [
 [[package]]
 name = "quent-ref-target"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "quent-constraints",
  "quent-schema",
@@ -2482,10 +2514,11 @@ dependencies = [
 [[package]]
 name = "quent-ref-tree"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "petgraph",
  "quent-constraints",
+ "quent-events",
  "quent-ref-target",
  "quent-schema",
  "rustc-hash",
@@ -2495,25 +2528,29 @@ dependencies = [
 [[package]]
 name = "quent-resource"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "indexmap",
  "quent-constraints",
+ "quent-events",
  "quent-fsm",
+ "quent-ref-target",
  "quent-schema",
+ "quent-time",
  "rustc-hash",
  "serde",
  "serde_json",
  "thiserror",
+ "ts-rs",
+ "uuid",
 ]
 
 [[package]]
 name = "quent-schema"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
- "indexmap",
- "rustc-hash",
+ "postcard",
  "serde",
  "smallvec",
  "thiserror",
@@ -2522,7 +2559,7 @@ dependencies = [
 [[package]]
 name = "quent-schema-codegen-cpp"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "convert_case 0.11.0",
  "prettyplease 0.3.0",
@@ -2537,43 +2574,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "quent-store"
-version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
-dependencies = [
- "quent-build-info",
- "quent-events",
- "quent-io",
- "quent-time",
- "rustc-hash",
- "serde",
- "smallvec",
- "thiserror",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "quent-store-build"
-version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
-dependencies = [
- "prettyplease 0.3.0",
- "proc-macro2",
- "quent-constraints",
- "quent-events-build",
- "quent-fsm",
- "quent-ref-target",
- "quent-schema",
- "quote",
- "syn 3.0.10",
- "thiserror",
-]
-
-[[package]]
 name = "quent-time"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "serde",
  "thiserror",
@@ -2583,10 +2586,10 @@ dependencies = [
 [[package]]
 name = "quent-ui"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
- "quent-analyzer",
- "quent-dynamic-attributes",
+ "quent-fsm",
+ "quent-resource",
  "quent-time",
  "serde",
  "ts-rs",
@@ -2596,7 +2599,7 @@ dependencies = [
 [[package]]
 name = "quent-yaml"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=d964294ec429306e66a53a519eaf5f304b4618b7#d964294ec429306e66a53a519eaf5f304b4618b7"
+source = "git+https://github.com/rapidsai/quent.git?rev=7daf45af2ec49250dacf4a9753f4b3a477b53354#7daf45af2ec49250dacf4a9753f4b3a477b53354"
 dependencies = [
  "indexmap",
  "quent-constraints",
@@ -3054,18 +3057,27 @@ dependencies = [
 name = "sirius-telemetry-analyzer"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "instrumentation-model",
+ "petgraph",
  "quent-analyzer",
+ "quent-analyzer-build",
+ "quent-build-info",
  "quent-dynamic-attributes",
  "quent-events",
  "quent-io",
  "quent-query-engine-analyzer",
  "quent-query-engine-ui",
- "quent-store",
+ "quent-resource",
+ "quent-schema",
  "quent-time",
  "quent-ui",
+ "quent-yaml",
  "rustc-hash",
- "sirius-telemetry-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smallvec",
  "tempfile",
  "tracing",
  "uuid",
@@ -3086,7 +3098,6 @@ dependencies = [
  "quent-query-engine-analyzer",
  "quent-query-engine-browser",
  "sirius-telemetry-analyzer",
- "sirius-telemetry-store",
  "tempfile",
  "uuid",
  "wasm-bindgen-futures",
@@ -3106,30 +3117,11 @@ dependencies = [
  "quent-query-engine-analyzer",
  "quent-query-engine-server",
  "quent-query-engine-ui",
- "quent-store",
  "quent-ui",
  "sirius-telemetry-analyzer",
- "sirius-telemetry-store",
  "tokio",
  "tracing",
  "ts-rs",
-]
-
-[[package]]
-name = "sirius-telemetry-store"
-version = "0.1.0"
-dependencies = [
- "quent-analyzer",
- "quent-build-info",
- "quent-events",
- "quent-schema",
- "quent-store",
- "quent-store-build",
- "quent-yaml",
- "serde",
- "serde_json",
- "sha2",
- "smallvec",
 ]
 
 [[package]]

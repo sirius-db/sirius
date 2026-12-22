@@ -39,6 +39,6 @@ defaults, call order) can lag the source, so check those against the code.
 | Fragments, streaming, embedder API | `src/exec/`, `src/sirius_ffi.cpp` | [Streaming Sessions](streaming-sessions.md), [Streaming Fragments](streaming-fragments.md) |
 | Parquet `COPY` output | `src/output/` | [Parquet Output](parquet-output.md) |
 | Configuration and settings | `src/config/`, `src/sirius_config.*` | [Configuration](configuration.md) |
-| Telemetry | `src/telemetry/` | [Quent Telemetry](quent-telemetry.md) |
+| Telemetry | `src/telemetry/`, `rust/crates/telemetry/` | [Quent Telemetry](quent-telemetry.md) |
 | Performance work | cross-cutting | [Optimizations](optimizations.md) |
 | Sanitizers, core dumps | tooling | [Debugging](debugging.md) |

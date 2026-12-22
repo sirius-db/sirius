@@ -7,7 +7,7 @@ publish = false
 [features]
 # Native bundle generation from collector output (`sirius-quent-browser-bundle`).
 generate = [
-    "sirius-telemetry-store/filesystem",
+    "sirius-telemetry-analyzer/filesystem",
     "dep:clap",
     "dep:quent-browser-bundle-build",
     "dep:tempfile",
@@ -25,10 +25,10 @@ required-features = ["generate"]
 clap = { version = "4", features = ["derive"], optional = true }
 quent-browser-bundle = { workspace = true }
 quent-browser-bundle-build = { workspace = true, optional = true }
+quent-build-info = { workspace = true }
 quent-events = { workspace = true }
 quent-query-engine-browser = { workspace = true, features = ["wasm"] }
 sirius-telemetry-analyzer = { path = "../analyzer", default-features = false }
-sirius-telemetry-store = { path = "../store", default-features = false }
 tempfile = { version = "3", optional = true }
 uuid = "1"
 # Must match the `wasm-bindgen` selected by Cargo.lock: the export macro names
@@ -43,6 +43,5 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 quent-io = { workspace = true, features = ["ndjson"] }
 quent-query-engine-analyzer = { workspace = true }
 sirius-telemetry-instrumentation = { package = "instrumentation-model", path = "../model" }
-sirius-telemetry-store = { path = "../store" }
 uuid = { version = "1", features = ["v7"] }
 zip = { version = "9", default-features = false }
