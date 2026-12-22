@@ -219,6 +219,17 @@ than decoding when enough rows are dropped:
 - below `fused_scan_index_walk_max_selectivity` (0.15) the decode walks a survivor index list
   instead of the mask bits.
 
+Each join probe a batch carries decodes its key column full width, so a probe pays off only when
+the rows it removes save more downstream than that decode costs. Probes on independently
+selective dimensions multiply: on TPC-DS SF1000 a cap of 3 instead of 1 cuts the rows q88's
+scans deliver from 12.8% to 0.14% and its hot time from 0.92 s to 0.70 s (q7 0.30 s to 0.10 s,
+q75 0.62 s to 0.41 s). Where the joins after the scan are already cheap, the extra probes still
+remove rows but cost more than they save: q50, q25 and q29 run 15–20 ms slower, with each scan
+batch 5–8 ms longer. The cost is the same on a scan's first batch and its later ones: the
+[dynamic filter gate](dynamic-filters.md) stops only a probe whose marginal keep ratio exceeds
+`dynamic_filter_keep_threshold`, and these probes still remove most of the rows they see. Lower
+the cap for a workload of that shape.
+
 These thresholds and `fused_scan_max_membership_sources` (default 3) accept connection-local
 `SET` overrides and YAML startup defaults under `sirius.operator_params`. A query snapshots its
 policy, including diagnostics, so later settings changes do not affect work already submitted.
