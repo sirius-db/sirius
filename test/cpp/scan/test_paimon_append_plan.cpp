@@ -55,9 +55,9 @@ struct planner {
   auto run(std::vector<int32_t> ids = {1, 0}) { return plan_paimon_append(metadata, ids, env, {}); }
 };
 
-#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+#if defined(SIRIUS_PAIMON_READ_PLAN)
 constexpr auto planned = paimon_append_plan::decision::raw;
-TEST_CASE("Paimon authorizes only descriptor-backed bound and historical append snapshots",
+TEST_CASE("Paimon authorizes only snapshot-bound and historical append snapshots",
           "[paimon_append_plan]")
 #else
 constexpr auto planned = paimon_append_plan::decision::missing_split_eligibility;
@@ -72,7 +72,7 @@ TEST_CASE("Paimon plans bound and historical append snapshots without authorizin
     REQUIRE(plan->snapshot_id == snapshot);
     REQUIRE(plan->schema_id == 0);
     REQUIRE(plan->admission == planned);
-#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+#if defined(SIRIUS_PAIMON_READ_PLAN)
     REQUIRE(plan->raw_splits.size() == 1);
     auto const& split = *plan->raw_splits.front();
     REQUIRE(split.snapshot_id == snapshot);
@@ -118,7 +118,7 @@ void refuses(paimon_refusal expected, F call, char const* detail = nullptr)
   }
 }
 
-#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+#if defined(SIRIUS_PAIMON_READ_PLAN)
 TEST_CASE("Paimon RAW keeps the grant and checks all writer fields for narrow projections",
           "[paimon_append_plan][paimon_descriptor]")
 {
@@ -171,7 +171,7 @@ TEST_CASE("Paimon RAW keeps the grant and checks all writer fields for narrow pr
   p.metadata.options["snapshot.num-retained.min"] = "101";
   refuses(paimon_refusal::unsupported, [&] { p.run(); });
 
-  // The descriptor API can certify default Parquet for an unkeyed v3 table.
+  // The physical plan can certify default Parquet for an unkeyed v3 table.
   sirius::test::scoped_temp_directory temp;
   auto copy = fs::path(temp.directory) / "test.db" / "append_basic";
   fs::create_directories(copy);
@@ -308,6 +308,13 @@ TEST_CASE("Paimon rejects incompatible bindings and field maps before reading da
   REQUIRE(p.retained.expired());
 }
 
+// The physical plan qualifies explicit codecs and dynamic packing directly.
+#ifdef SIRIUS_PAIMON_READ_PLAN
+constexpr auto option_route = paimon_split_decision::raw;
+#else
+constexpr auto option_route = paimon_split_decision::missing_split_eligibility;
+#endif
+
 TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block limit",
           "[paimon_append_plan]")
 {
@@ -318,10 +325,10 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
   {
     auto plan = p.run({0});
     REQUIRE(plan->splits.size() == 1);
-    CHECK(plan->admission == paimon_split_decision::missing_split_eligibility);
+    CHECK(plan->admission == option_route);
     CHECK(plan->splits.front().admission == plan->admission);
-    CHECK(plan->raw_splits.empty());
-    CHECK_FALSE(plan->descriptor(0));
+    CHECK(plan->raw_splits.size() == size_t(option_route == paimon_split_decision::raw));
+    CHECK(bool(plan->descriptor(0)) == (option_route == paimon_split_decision::raw));
     auto const& files = plan->splits.front().files;
     REQUIRE(files.size() == 1);
     CHECK_FALSE(p.retained.expired());
@@ -336,23 +343,23 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
     p.metadata.options.clear();
     auto plan = p.run({0});
     REQUIRE(plan->splits.size() == 1);
-    CHECK(plan->splits.front().admission == paimon_split_decision::missing_split_eligibility);
+    CHECK(plan->splits.front().admission == option_route);
     REQUIRE(plan->splits.front().files.size() == 1);
     CHECK(plan->splits.front().files.front().file_size == 330);
     CHECK_FALSE(p.retained.expired());
-    CHECK(plan->raw_splits.empty());
-    CHECK_FALSE(plan->descriptor(0));
+    CHECK(plan->raw_splits.size() == size_t(option_route == paimon_split_decision::raw));
+    CHECK(bool(plan->descriptor(0)) == (option_route == paimon_split_decision::raw));
   }
-  SECTION("A read-only manifest codec cannot authorize a RAW scan")
+  SECTION("A read-only manifest codec still requires SDK authorization")
   {
     planner compressed;
     compressed.metadata.options = {{"manifest.compression", "zstd"}};
     auto plan                   = compressed.run();
     REQUIRE(plan->splits.size() == 1);
     REQUIRE(plan->splits.front().files.size() == 2);
-    CHECK(plan->admission == paimon_split_decision::missing_split_eligibility);
-    CHECK(plan->raw_splits.empty());
-    CHECK_FALSE(plan->descriptor(0));
+    CHECK(plan->admission == option_route);
+    CHECK(plan->raw_splits.size() == size_t(option_route == paimon_split_decision::raw));
+    CHECK(bool(plan->descriptor(0)) == (option_route == paimon_split_decision::raw));
   }
   SECTION("Conflicting manifest codecs fail before reservation")
   {
@@ -492,7 +499,7 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
                "manifest.format":"avro","merge-engine":"first-row"}})";
   keyed.partition_equals.emplace(2, 10);
   auto classify = [&] { return classify_paimon_read(keyed, {0, 1, 2}); };
-#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+#if defined(SIRIUS_PAIMON_READ_PLAN)
   auto multi = original;
   multi.schema_json =
     R"({"version":3,"id":0,"highestFieldId":3,"partitionKeys":["q","p"],"primaryKeys":[],
@@ -1375,8 +1382,8 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     REQUIRE(sm::prepare_statement_resources(provider, requests, host, 1).deferred);
     auto runtime = admission->consume();
     REQUIRE(probe->splits.size() == 2);
-    CHECK(probe->admission == paimon_split_decision::missing_split_eligibility);
-    CHECK(probe->raw_splits.empty());
+    CHECK(probe->admission == option_route);
+    CHECK(probe->raw_splits.size() == (option_route == paimon_split_decision::raw ? 2u : 0u));
     CHECK(build->admission == planned);
     REQUIRE(build->splits.size() == 1);
     REQUIRE(build->splits.front().files.size() == 2);
@@ -1386,7 +1393,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
       auto const& split = probe->splits[i];
       REQUIRE(split.files.size() == 1);
       CHECK(split.admission == probe->admission);
-      CHECK_FALSE(probe->descriptor(i));
+      CHECK(bool(probe->descriptor(i)) == (option_route == paimon_split_decision::raw));
       CHECK(split.files[0].path == (a.root / "bucket-0" / names[i]).string());
       CHECK(split.files[0].path == build->splits[0].files[i].path);
     }

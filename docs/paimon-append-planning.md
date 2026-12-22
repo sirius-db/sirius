@@ -35,7 +35,7 @@ determines the actual manifest codec. For Zstd frames without a declared
 size, admission checks a conservative bound before decode. The decoder
 must still validate the actual Parquet footer, codecs and field mappings.
 
-When using split descriptors, the request may repeat stored table options
+When using physical read plans, the request may repeat stored table options
 only with their original values. In particular, if the table omits
 `file.format`, omit it in the request as well. Adding an explicit
 `file.format=parquet` to that request is rejected, even when the default
@@ -53,17 +53,58 @@ With the stock SDK below, every nonempty plan reports
 `missing_split_eligibility`. Its append-only `GetFileList()` supplies metadata
 for planning tests and cannot authorize a read.
 
-When the selected SDK exports `paimon/table/source/split_read_descriptor.h`,
-the build enables `SIRIUS_PAIMON_SPLIT_DESCRIPTOR`. Supply
-`SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if CMake cannot find the matching Arrow C
-headers. The planner describes every split against the original plan and the
-same snapshot options, schema and requested field IDs. A missing qualification
-on any split prevents publication of all physical read groups. Check the
-plan decision before submitting any work. A schema classification is only
-an estimate for reserving resources.
+### Physical read plan
 
-* Append requires RAW files. Request all fields needed by residual filters.
-  A partition-only projection still reads one data column for the row count.
+When both `paimon/table/source/read_plan.h` and `read_plan_builder.h` are
+present in the same SDK include directory, CMake selects
+`SIRIUS_PAIMON_READ_PLAN` for SDKs with physical read support. The
+planner transfers one read context to `CreateReadPlan` for the entire
+snapshot. The SDK plan, physical plan, modules and pool reservation live
+through the final scheduled input.
+
+For each file, the adapter resolves `FieldMapping()` against the SDK's
+`GetFileReadSchema()` and ordered `Partition()` tuple. It retains writer IDs
+and names separately from logical targets. A group ends before a different
+resolved mapping or partition value. Footer validation checks types,
+nullability, unique names and consistent IDs. Only unnumbered append files
+can use exact writer names alone. The decoder selects in footer order and
+moves each decoded column into its logical slot. It broadcasts BIGINT
+partition values (including SQL NULL) before append visibility. If all slots
+are constants, it verifies row groups and row counts and skips chunk reads.
+Keyed scans retain the reducer's input order and restore partition keys
+after visibility or deduplication.
+
+The consumer supports explicit nullable `NULL_VALUE` slots for BIGINT and
+DECIMAL(12,2) or DECIMAL(15,2). Neither a missing physical column nor a
+failed lookup authorizes filling NULL. A renamed writer can only supply a
+FILE slot with the same ID, type and nullability. The storage binding still
+qualifies only schema 0. Historical mappings are exercised in isolated
+consumer tests. Native SQL declines evolved snapshots, unrequested SDK
+dependencies, file predicates, mixed routes and non-independent splits.
+The bound projection retains all SQL residual inputs through visibility.
+
+With `SIRIUS_PAIMON_DV`, RAW files use SDK row selections and the existing
+visibility budget. INCLUDE is inverted only within the original file domain.
+Without this feature, RAW requires ALL. MERGE requires ALL even when the
+mask decoder is present, so every competing sequence is checked. Each
+section preserves its sorted runs and file ordinals. The decoder checks
+key order across batches, files and sections before publishing the split.
+
+On a capability decline the SQL connector releases preparation grants and
+keeps DuckDB's original verified physical plan if fallback is enabled.
+The provider owns the bound CPU reader. Sirius never rebinds SQL or creates
+a second scan of latest. SDK errors, cancellation, inconsistent metadata and
+execution failures cannot select this path.
+
+### Native profiles
+
+Supply `SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if CMake cannot find the matching
+Arrow C headers. Native readers require the SDK's physical read plan API,
+including deletion-vector metadata and uniform merge capability. Stock
+SDK planning and the default SDK-disabled build remain available.
+
+* Append requires RAW files without row exclusions. Request all fields
+  needed by residual filters.
 * Keyed tables require fixed positive buckets, Parquet, Avro manifests,
   a required BIGINT key at ID 0 and a nullable BIGINT value at ID 1.
   Additional columns must be required BIGINT partition keys included in
@@ -71,10 +112,10 @@ an estimate for reserving resources.
 * First Row requires RAW for every split of the bound snapshot. First Row
   with deletion vectors, embedded retractions or MERGE is unsupported.
   The keyed RAW layout also serves deduplication with deletion vectors.
-  Apply each descriptor's mask in original file coordinates. A snapshot
+  Apply each file's mask in original file coordinates. A snapshot
   predating the first index can have no masks.
-* Other keyed reads require MERGE with one complete deduplication group
-  per split. Keep runs, key bounds and bucket identity within each partition.
+* Other keyed reads request MERGE even for disjoint inputs. Preserve sections,
+  sorted runs and bucket identity within each partition.
   Every file must occur exactly once.
 
 For partitioned inputs, pass BIGINT equality hints by field ID before
