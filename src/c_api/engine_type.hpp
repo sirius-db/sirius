@@ -16,6 +16,8 @@ struct plan_type_mapping {
 inline plan_type_mapping plan_type(sirius_data_type type)
 {
   switch (type) {
+    case SIRIUS_TYPE_STRING: return {type_id::VARCHAR, "u"};
+    case SIRIUS_TYPE_DATE32: return {type_id::DATE, "tdD"};
     case SIRIUS_TYPE_BOOLEAN: return {type_id::BOOLEAN, "b"};
     case SIRIUS_TYPE_INT64: return {type_id::BIGINT, "l"};
     case SIRIUS_TYPE_INT32: return {type_id::INTEGER, "i"};

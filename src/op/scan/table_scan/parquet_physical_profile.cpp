@@ -623,6 +623,10 @@ bool stores_declared_type(cudf::io::parquet::SchemaElement const& field,
   };
   switch (declared.id()) {
     case T::BOOLEAN: return field.type == pq::Type::BOOLEAN && plain;
+    case T::DATE:
+      return field.type == pq::Type::INT32 &&
+             (has_logical ? field.logical_type->type == pq::LogicalType::DATE
+                          : field.converted_type == pq::ConvertedType::DATE);
     case T::FLOAT: return field.type == pq::Type::FLOAT && plain;
     case T::DOUBLE: return field.type == pq::Type::DOUBLE && plain;
     case T::TINYINT: return integer(pq::Type::INT32, 8, true, pq::ConvertedType::INT_8);

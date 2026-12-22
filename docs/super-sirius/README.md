@@ -23,7 +23,8 @@ defaults, call order) can lag the source, so check those against the code.
 | Components, ownership, threads | `src/sirius_context.*`, `src/sirius_engine.*` | [Architecture Overview](architecture-overview.md) |
 | Query entry, transparent interception, CPU fallback | `src/transparent/`, `src/sirius_interface.*` | [Execution Flow](execution-flow.md) |
 | Concurrent queries, admission, query lifetime | `src/exec/query_admission.hpp`, `src/exec/query_lifecycle_registry.hpp` | [Concurrent Queries](concurrent-queries.md), [Query Lifecycle](query-lifecycle.md) |
-| Logical-to-physical plans, pipeline construction | `src/planner/` | [Physical Plan Generation](physical-plan-generation.md) |
+| Logical-to-physical plans, pipeline construction | `src/planner/` | [Public Plan Preparation](public-plan-preparation.md) | Bind and execute public project, aggregate, sort and top-N nodes; comparison with the streaming-fragment path |
+| [Physical Plan Generation](physical-plan-generation.md) |
 | Physical operators | `src/op/` | [Operators](operators.md) |
 | Expressions | `src/expression_evaluator/`, `src/expression/` | [Expression Evaluator](expression-executor.md) |
 | Task scheduling, GPU executors | `src/pipeline/` | [Pipeline Execution](pipeline-execution.md), [Data Size Estimation](data-size-estimation.md) |

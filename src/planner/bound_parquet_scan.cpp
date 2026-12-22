@@ -57,6 +57,7 @@ bool readable_type(sirius::logical_type const& type)
     case T::UBIGINT:
     case T::FLOAT:
     case T::DOUBLE:
+    case T::DATE:
     case T::VARCHAR: return true;
     default: return false;
   }

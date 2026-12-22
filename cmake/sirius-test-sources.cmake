@@ -41,6 +41,7 @@ set(TEST_SOURCES
     test/cpp/config/test_c_api_config.cpp
     test/cpp/plan/test_c_api_plan.cpp
     test/cpp/plan/test_prepared_numeric_casts.cpp
+    test/cpp/plan/test_prepared_plan_nodes.cpp
     test/cpp/config/test_config.cpp
     test/cpp/config/test_config_block.cpp
     test/cpp/config/test_config_create.cpp
