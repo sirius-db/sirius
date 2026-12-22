@@ -782,6 +782,56 @@ TEST_CASE("Paimon keeps overlapping bucket keys local to each partition descript
   REQUIRE(download(first.view()) == rows{{7, 102}, {8, 108}, {11, 111}});
 }
 
+TEST_CASE("Paimon validates decoded runs before concatenating physical sections",
+          "[paimon_deduplicate]")
+{
+  merge_layout layout{
+    {{"b", 1, {}, {}}, {"c", 1, {}, {}}, {"a", 1, {}, {}}, {"d", 1, {}, {}}, {"e", 1, {}, {}}},
+    {{{{2, 0}, {1}}}, {{{3}, {4}}}}};
+  layout.decoded_bounds = true;
+  sirius::op::scan::lineage_domain domain{{{"b", 1}, {"c", 1}, {"a", 1}, {"d", 1}, {"e", 1}},
+                                          {{0, 0, 1}, {1, 0, 1}, {2, 0, 1}, {3, 0, 1}, {4, 0, 1}}};
+  std::vector<version> data{
+    {2, 1, 0, 20}, {1, 2, 2, 11}, {1, 1, 0, 10}, {3, 1, 0, 30}, {3, 2, 3, 31}};
+  std::weak_ptr<int> grant;
+  merge_stats stats{};
+  auto run = [&] {
+    auto bytes = deduplicate_workspace(layout, 2);
+    return merge_owned(layout,
+                       domain,
+                       leased_input(grant, data),
+                       2,
+                       bytes,
+                       bytes,
+                       cudf::get_default_stream(),
+                       cudf::get_current_device_resource_ref(),
+                       {},
+                       stats);
+  };
+  SECTION("a deleted section contributes zero rows")
+  {
+    auto output = run();
+    REQUIRE(download(output.view()) == rows{{1, 11}, {2, 20}});
+    CHECK(stats.groups == 2);
+    CHECK(stats.runs == 4);
+    CHECK(stats.input_rows == 5);
+    CHECK_FALSE(grant.expired());
+  }
+  SECTION("a tie in the last section cannot publish the first section")
+  {
+    data.back().sequence = 1;
+    REQUIRE_THROWS_WITH(run(), "Paimon MERGE ambiguous sequence");
+    CHECK(stats.groups == 0);
+  }
+  SECTION("overlap between sections is an error even for a losing version")
+  {
+    data[3] = {2, 1, 0, 30};
+    REQUIRE_THROWS_WITH(run(), "Paimon MERGE unordered run or section");
+    CHECK(stats.groups == 0);
+  }
+  REQUIRE(grant.expired());
+}
+
 TEST_CASE("Paimon retires a complete merge before publishing stats and releasing its grant",
           "[paimon_deduplicate]")
 {

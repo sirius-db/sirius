@@ -66,6 +66,7 @@ std::optional<cudf::table_view> borrow_run(std::span<cudf::table_view const> par
 // Pack the endpoints on the submitting stream. Read them back together
 // instead of constructing and synchronizing a GPU scalar for each key.
 void check_endpoints(merge_layout const& plan,
+                     std::optional<int64_t>& previous_section,
                      merge_group const& group,
                      std::vector<decoded_merge_file> const& files,
                      std::vector<cudf::table_view> const& chunks,
@@ -90,22 +91,8 @@ void check_endpoints(merge_layout const& plan,
                                 cudaMemcpyDeviceToHost,
                                 stream.get()));
   detail::retire_reads(host, stream, unjoined);
-  auto next = host->begin();
-  for (auto const& run : group.runs) {
-    for (auto index : run) {
-      // The descriptor already proves strict order across files. Within
-      // a file, each additional batch must start after the preceding one.
-      auto const& input = plan.files[index];
-      require(*next == *input.min_key, "Paimon MERGE key bounds");
-      auto const count = files[index].batches.size();
-      for (std::size_t i = 1; i < count; ++i) {
-        next += 2;
-        require(next[-1] < *next, "Paimon MERGE unordered run");
-      }
-      require(next[1] == *input.max_key, "Paimon MERGE key bounds");
-      next += 2;
-    }
-  }
+  previous_section = merge_detail::validate_endpoints(
+    plan, previous_section, group, *host, [&](size_t i) { return files[i].batches.size(); });
 }
 }  // namespace
 
@@ -167,7 +154,8 @@ owning_table_view merge_owned(merge_layout const& layout,
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   if (!reserved_bytes || workspace_bytes != reserved_bytes)
     throw std::length_error("Paimon MERGE workspace does not match reservation");
-  if (layout.groups.size() != 1) throw std::invalid_argument("Expected one Paimon merge group");
+  if (!layout.decoded_bounds && layout.groups.size() != 1)
+    throw std::invalid_argument("Expected one Paimon merge group");
   validate_merge_groups(layout, max_runs);
   auto const rows = decoded.view().num_rows();
   struct pending {
@@ -189,7 +177,16 @@ owning_table_view merge_owned(merge_layout const& layout,
     // directly, independently of completion order and other groups' lifetimes.
     auto outputs = reduce_validated_groups(
       layout, files, stream, rmm::device_async_resource_ref{work->device}, stop, &completed);
-    work->output = std::move(outputs.front());
+    if (outputs.size() == 1) {
+      work->output = std::move(outputs.front());
+    } else {
+      std::vector<cudf::table_view> sections;
+      for (auto const& output : outputs)
+        sections.push_back(output->view());
+      rmm::device_async_resource_ref resource{work->device};
+      work->output =
+        cudf::concatenate(sections, stream, cudf::memory_resources{resource, resource});
+    }
     detail::check_read_checkpoint(detail::read_checkpoint::PAYLOAD);
   } catch (...) {
     detail::retire_reads(work, stream, unjoined);
@@ -198,8 +195,11 @@ owning_table_view merge_owned(merge_layout const& layout,
   detail::retire_reads(work, stream, unjoined);
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-  auto view = work->output->view();
-  if (completed.groups != 1 || completed.runs != layout.groups.front().runs.size() ||
+  auto view   = work->output->view();
+  size_t runs = 0;
+  for (auto const& section : layout.groups)
+    runs += section.runs.size();
+  if (completed.groups != layout.groups.size() || completed.runs != runs ||
       completed.input_rows != static_cast<uint64_t>(rows) ||
       completed.output_rows != static_cast<uint64_t>(view.num_rows()) ||
       static_cast<std::size_t>(view.num_columns()) != layout.payload.size() + 1)
@@ -254,6 +254,7 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
     max_kind(3, true, stream, resources), update_after_kind(2, true, stream, resources);
   merge_stats completed;
   std::vector<std::unique_ptr<cudf::table>> outputs;
+  std::optional<int64_t> previous_section;
   for (auto const& group : plan.groups) {
     std::vector<tv> chunks;
     std::vector<std::size_t> run_ends;
@@ -288,7 +289,7 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
       run_ends.push_back(chunks.size());
     }
     check();
-    check_endpoints(plan, group, files, chunks, stream, mr);
+    check_endpoints(plan, previous_section, group, files, chunks, stream, mr);
     check();
     // Pack only fragmented runs. One allocation per column across all
     // such runs avoids paying alignment and mask padding per small run.

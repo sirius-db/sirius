@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,9 +36,46 @@ struct merge_layout {
   std::vector<merge_group> groups;
   std::vector<merge_field> payload{{merge_field::bigint}};
   std::array<std::string, 2> names{};  // Owned SDK key and value names, in writer order.
+  bool decoded_bounds{};               // Physical read plans supply runs, never file key bounds.
 };
 
 namespace merge_detail {
+// The caller already validated ordinal coverage and strictly increasing keys
+// inside each batch. Endpoints arrive in section/run/file/batch order.
+inline std::optional<int64_t> validate_endpoints(merge_layout const& plan,
+                                                 std::optional<int64_t> previous_section,
+                                                 merge_group const& group,
+                                                 std::span<int64_t const> endpoints,
+                                                 auto batch_count)
+{
+  auto require = [](bool ok, char const* message) {
+    if (!ok) throw std::runtime_error(message);
+  };
+  auto next = endpoints.begin();
+  std::optional<int64_t> section_end;
+  for (auto const& run : group.runs) {
+    auto previous = previous_section;
+    for (auto index : run) {
+      auto const& input = plan.files[index];
+      auto const count  = batch_count(index);
+      if (!count || count > size_t(endpoints.end() - next) / 2)
+        throw std::runtime_error("Missing Paimon MERGE endpoints");
+      if (!plan.decoded_bounds) require(*next == *input.min_key, "Paimon MERGE key bounds");
+      if (previous) require(*previous < *next, "Paimon MERGE unordered run or section");
+      for (std::size_t i = 1; i < count; ++i) {
+        next += 2;
+        require(next[-1] < *next, "Paimon MERGE unordered run");
+      }
+      if (!plan.decoded_bounds) require(next[1] == *input.max_key, "Paimon MERGE key bounds");
+      previous = next[1];
+      if (!section_end || *previous > *section_end) section_end = previous;
+      next += 2;
+    }
+  }
+  if (next != endpoints.end()) throw std::runtime_error("Extra Paimon MERGE endpoints");
+  return section_end;
+}
+
 struct layout_size {
   uint64_t bytes = sizeof(merge_layout);
   void add(uint64_t count, uint64_t width)
@@ -56,7 +94,7 @@ struct layout_size {
 
 // Called before the first layout allocation, on the planner-validated
 // physical split. The caller accounts for its outer storage and backing.
-// SDK08 and the converter reserve empty vectors at their final size. On
+// The physical plan and converter reserve empty vectors at their final size. On
 // the supported libstdc++ ABI, copied strings have capacity max(size, SSO).
 // Count at least sizeof(string) even for a short name and check the actual
 // capacities against this bound before publishing the scan.
@@ -69,7 +107,8 @@ inline uint64_t merge_layout_host_bound(Split const& split)
   merge_detail::layout_size size;
   auto const n = split.files.size();
   size.add(n, sizeof(merge_file));
-  size.add(1, sizeof(merge_group) + sizeof(merge_field));
+  size.add(n, sizeof(merge_group));
+  size.add(1, sizeof(merge_field));
   // Each file occurs once, and no run is empty.
   size.add(n, sizeof(std::vector<std::size_t>) + sizeof(std::size_t));
   for (auto const& f : split.files)
@@ -113,14 +152,17 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
   paths.reserve(files.size());
   for (auto const& f : files) {
     paths.push_back(f.path);
-    if (f.path.empty() || f.row_count <= 0 || !f.min_key || !f.max_key || *f.min_key > *f.max_key)
+    if (f.path.empty() || f.row_count <= 0 ||
+        (plan.decoded_bounds ? (f.min_key || f.max_key)
+                             : (!f.min_key || !f.max_key || *f.min_key > *f.max_key)))
       throw std::invalid_argument("Invalid Paimon merge file");
+    if (f.row_count > remaining) throw std::length_error("Paimon merge row limit");
+    remaining -= f.row_count;
+    if (plan.decoded_bounds) continue;
     // Strict keys must fit the inclusive interval, including at signed extrema.
     auto span = uint64_t(*f.max_key) - uint64_t(*f.min_key);
     if ((f.row_count == 1 && span != 0) || span < uint64_t(f.row_count - 1))
       throw std::invalid_argument("Impossible Paimon key bounds");
-    if (f.row_count > remaining) throw std::length_error("Paimon merge row limit");
-    remaining -= f.row_count;
   }
 
   std::sort(paths.begin(), paths.end());
@@ -139,7 +181,8 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
       for (auto i : run) {
         if (i >= files.size()) throw std::invalid_argument("Invalid Paimon file ordinal");
         if (seen[i]) throw std::invalid_argument("Repeated Paimon merge input");
-        seen[i]       = true;
+        seen[i] = true;
+        if (plan.decoded_bounds) continue;
         auto const& f = files[i];
         if (previous && *f.min_key <= *previous)
           throw std::invalid_argument("Unordered Paimon files");
@@ -148,6 +191,7 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
         hi       = std::max(hi, *f.max_key);
       }
     }
+    if (plan.decoded_bounds) continue;
     // Outputs are concatenated in descriptor order. Sorting the bounds here
     // would conceal a reversed group and produce an unordered result.
     if (previous_group_end && lo <= *previous_group_end)
@@ -222,6 +266,16 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
     // The packed copy is gone before unique. A single run skips unique
     // and retains at most one full table alongside predicates and output.
     bytes += 2 * full + std::max(winners, merge_scratch);
+  }
+  if (plan.groups.size() > 1 && plan.decoded_bounds) {
+    // The scan delivers a single table after all section results are validated.
+    uint64_t rows = 0;
+    for (auto const& f : plan.files)
+      rows += f.row_count;
+    auto width = round(8 * rows) + round((rows + 7) / 8);
+    if (wide_fields + dates > (UINT64_MAX - bytes) / width)
+      throw std::length_error("Paimon section output overflow");
+    bytes += (wide_fields + dates) * width;
   }
   return bytes;
 }
