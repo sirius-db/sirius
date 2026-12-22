@@ -730,10 +730,9 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
     if (valid_base + nullable_outputs.size() > 0) {
       member_counts.resize(valid_base + nullable_outputs.size());
       member_counters = rmm::device_buffer(member_counts.size() * sizeof(std::uint32_t), s0, mr);
-      if (cudaMemsetAsync(member_counters.data(), 0, member_counters.size(), s0.get()) !=
-          cudaSuccess) {
-        throw plan_error("filtered decode: counter reset failed");
-      }
+      throw_if_cuda_error(
+        cudaMemsetAsync(member_counters.data(), 0, member_counters.size(), s0.get()),
+        "filtered decode: counter reset");
     }
     if (measure_members) {
       for (size_t m = 0; m < first_cascaded; ++m) {
