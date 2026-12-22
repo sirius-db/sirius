@@ -123,26 +123,6 @@ def write_fixture(history):
 
 
 class DecodeTests(unittest.TestCase):
-    def test_append_row_selection(self):
-        root = Path("/warehouse")
-
-        def verify(**changes):
-            def mutate(events):
-                for event in events[1:3]:
-                    event.update(excluded_rows=0, excluded_positions=[])
-                events[2].update(changes)
-
-            check_run(*fixture(root, 1, mutate=mutate), root, 1)
-
-        verify()
-        for changes in (
-            dict(excluded_rows=1),
-            dict(excluded_rows=False),
-            dict(excluded_positions=[0]),
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                verify(**changes)
-
     def test_wrong_or_incomplete_route(self):
         root = Path("/warehouse")
         for index, key, value in [

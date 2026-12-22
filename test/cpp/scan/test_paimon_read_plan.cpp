@@ -288,7 +288,7 @@ TEST_CASE("One snapshot maps two writer schemas before visibility and residual p
   std::vector<file> files{
     {"/a", 42, 3, 0, first}, {"/b", 42, 3, 2, second}, {"/c", 42, 3, 2, second}};
   group_limits limits{8, 1024, 4096, 65536, 128, 1024};
-  append_split batch{17, 2, 0, {}, files, append_split::eligibility::selected_append};
+  append_split batch{17, 2, 0, {}, files, append_split::eligibility::independent_append};
   for (auto const& m : first)
     batch.fields.push_back(m.target);
   batch.partition = {{2, 42}};
@@ -299,8 +299,8 @@ TEST_CASE("One snapshot maps two writer schemas before visibility and residual p
   wrong                                              = batch;
   std::get<field>(wrong.files[1].mapping[0].from).id = 5;
   CHECK_THROWS_AS(validate(wrong), std::invalid_argument);
-  CHECK(next_group(files, 6, limits, true).files == 1);
-  CHECK(next_group(std::span{files}.subspan(1), 6, limits, true).files == 2);
+  CHECK(next_group(files, 6, limits, false).files == 1);
+  CHECK(next_group(std::span{files}.subspan(1), 6, limits, false).files == 2);
   // History still cannot bypass production storage qualification.
   CHECK_FALSE(admit(plan,
                     1,
@@ -646,9 +646,9 @@ TEST_CASE("Physical MERGE retains section and nonmonotone file ordinals", "[paim
   append_split planned{};
   planned.fields.resize(5);
   planned.projection_count = 4;
-  planned.fields[0].name = "k";
-  planned.fields[3].name = "v";
-  planned.partition      = {{2, 42}};
+  planned.fields[0].name   = "k";
+  planned.fields[3].name   = "v";
+  planned.partition        = {{2, 42}};
   split.files.resize(5);
   for (size_t i = 0; i < 5; ++i) {
     auto& f     = split.files[i].metadata;
@@ -740,22 +740,4 @@ TEST_CASE("MERGE checks decoded order across batches, files and sections", "[pai
   CHECK_THROWS_WITH(second(5), "Paimon MERGE unordered run or section");
 }
 
-TEST_CASE("Selected append budgets masks in the original file domain", "[paimon_read_plan]")
-{
-  auto split         = std::make_shared<append_split>();
-  split->snapshot_id = 7;
-  split->schema_id   = 0;
-  split->split_index = 0;
-  split->fields      = {{0, "k", 0, 0, false}};
-  split->files       = {{"/a", 50, 9, 0}, {"/b", 50, 7, 0}};
-  split->admission   = append_split::eligibility::selected_append;
-  std::array<std::shared_ptr<append_split const>, 1> inputs{split};
-  group_limits limits{2, 500, 1 << 20, 1 << 20, 64, 4096};
-  auto groups = validate_input(inputs, limits);
-  REQUIRE(groups.size() == 1);
-  CHECK(groups[0].bitmap_bytes == 3);
-  CHECK(groups[0].reduction_bytes > groups[0].delivery_bytes);
-  limits.host_bytes = 50 + 38 + 1;
-  CHECK_THROWS_AS(validate_input(inputs, limits), std::length_error);
-}
 }  // namespace

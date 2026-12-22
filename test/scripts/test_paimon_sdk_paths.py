@@ -234,6 +234,10 @@ class FixtureTests(unittest.TestCase):
                 check()  # The prior inventory omits the new table.
                 inventory.write_bytes(manifest())
             check([])
+            marker = package / "physical-read-plan"
+            marker.touch()
+            check(["--planner-read-plan"])
+            marker.unlink()
             # A corrupt checkout and a matching bad inventory must still fail.
             write(fixtures[-1], "wrong")
             inventory.write_bytes(manifest())

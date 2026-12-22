@@ -267,9 +267,11 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_t
   build/release/test/cpp/sirius_unittest build/paimon-direct --read-plan --sql-policy session
 ```
 
-This selects physical planning tests in place of the ten stock
-planning tests and runs both hidden groups. The command fails on missing
-trace data. For a separate run with pinned installation receipts, follow
+Enable `SIRIUS_PAIMON_NATIVE_SCAN`, `SIRIUS_PAIMON_DV`, and `SIRIUS_PAIMON_MOR`
+for this command. It requires physical planning, file mapping and merge
+tests and runs both hidden groups. It fails on missing trace data.
+Use `--planner-read-plan` in place of `--read-plan` for planner-only builds.
+These builds skip the native groups and direct execution. For a separate run with pinned installation receipts, follow
 the steps below.
 
 Use an SDK-enabled Linux `sirius_unittest` with the ordinary Paimon GPU path available,

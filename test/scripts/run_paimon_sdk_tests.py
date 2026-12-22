@@ -29,6 +29,19 @@ PLAN_CASES = {
     "Paimon preserves corrupt input failures through later refusals and reopens",
 }
 
+READ_PLAN_CASES = {
+    "One snapshot maps two writer schemas before visibility and residual projection",
+    "Admitted RAW layouts preserve partition values, grants and cancellation",
+    "A zero-column physical projection preserves the verified row domain",
+    "Missing writer fields and malformed decoded arrays cannot become NULL",
+    "Mapped MERGE retains sequence, kind and key before reduction",
+    "Physical plan checks independence and every file before dispatch",
+    "Physical plan advertises only whole-row system-sequence Deduplicate",
+    "Physical MERGE retains section and nonmonotone file ordinals",
+    "RAW visibility uses original 64-bit positions and clears tail bits",
+    "MERGE checks decoded order across batches, files and sections",
+}
+
 POLICY_CASES = {
     "A failed physical inventory cannot erase a bound Paimon veto",
     "The replan veto only matches explicit Paimon table functions",
@@ -109,24 +122,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("reports", type=Path)
-    parser.add_argument(
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument(
         "--stock-controls",
         action="store_true",
         help="Test only the stock SDK and shared Arrow when native planning is absent",
     )
-    parser.add_argument(
+    profile.add_argument(
+        "--planner-read-plan",
+        action="store_true",
+        help="Require physical planning without the native scan, DV and MOR groups",
+    )
+    profile.add_argument(
         "--read-plan",
         "--descriptor",
         action="store_true",
-        help="Require the physical read plan build",
+        help="Require the physical read plan, native scan, DV and MOR build",
     )
     parser.add_argument("--sql-policy", choices=("bound", "session"))
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
-    if args.read_plan:
-        if args.stock_controls:
-            parser.error("read plan support requires native planning")
+    if args.read_plan or args.planner_read_plan:
         plan = PLAN_CASES - {
             "Paimon plans bound and historical append snapshots without authorizing direct reads"
         }
@@ -137,6 +154,19 @@ def main():
             }
         )
         groups["plan"] = ("[paimon_append_plan]", len(plan), plan)
+    if args.read_plan:
+        groups["read-plan"] = (
+            "[paimon_read_plan]",
+            len(READ_PLAN_CASES),
+            READ_PLAN_CASES,
+        )
+        groups["merge"] = (
+            "[paimon_sdk_merge]",
+            1,
+            {"Paimon MERGE binds the physical plan to the scheduled files and partition"},
+        )
+    else:
+        print("Native read plan and merge: NOT RUN", flush=True)
     if args.sql_policy:
         policy = POLICY_CASES.copy()
         if args.sql_policy == "session":

@@ -176,7 +176,8 @@ elif [[ "$phase" == test ]]; then
     echo "SQL policy and signed joins: NOT RUN (no bound-scan veto)"
   fi
   if [[ -f "$runtime/physical-read-plan" ]]; then
-    args+=(--read-plan)
+    # This CI build enables the planner only. Native scans require a separate build.
+    args+=(--planner-read-plan)
   fi
   python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \
     2>&1 | tee "$REPORT_DIR/tests.log"

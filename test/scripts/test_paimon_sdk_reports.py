@@ -16,6 +16,7 @@ from run_paimon_sdk_tests import (
     CASES,
     HISTORY_CASES,
     POLICY_CASES,
+    READ_PLAN_CASES,
     SESSION_REQUIRED,
     SIGNED_CASES,
     SIGNED_SQL,
@@ -306,6 +307,28 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             }
             names["[paimon_sql_policy]"] = sorted(POLICY_CASES)
             policy = "bound" if mode == "bound" else "session"
+            options = []
+            if mode.startswith("physical-"):
+                policy = "bound"
+                options = [
+                    "--planner-read-plan" if mode == "physical-planner" else "--read-plan"
+                ]
+                plan = names["[paimon_append_plan]"]
+                plan.remove(
+                    "Paimon plans bound and historical append snapshots without authorizing direct reads"
+                )
+                plan.extend(
+                    [
+                        "Paimon authorizes only snapshot-bound and historical append snapshots",
+                        "Paimon RAW keeps the grant and checks all writer fields for narrow projections",
+                    ]
+                )
+                names["[paimon_read_plan]"] = sorted(READ_PLAN_CASES)
+                names["[paimon_sdk_merge]"] = [
+                    "Paimon MERGE binds the physical plan to the scheduled files and partition"
+                ]
+                if mode == "physical-omit":
+                    names["[paimon_read_plan]"][0] = "unrelated replacement"
             if policy == "session":
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
             names["[paimon_e2e]"] = sorted(CASES)
@@ -317,6 +340,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     str(Path(__file__).with_name("run_paimon_sdk_tests.py")),
                     str(binary),
                     str(reports),
+                    *options,
                     "--sql-policy",
                     policy,
                 ],
@@ -343,6 +367,17 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertTrue((reports / group / "discover.xml").exists())
                 self.assertFalse((reports / group / "run.xml").exists())
                 self.assertFalse((root / "summary").exists())
+            elif mode == "physical-omit":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("required Catch2 cases were not discovered", result.stderr)
+                self.assertFalse((reports / "read-plan/run.xml").exists())
+                self.assertFalse((root / "summary").exists())
+            elif mode.startswith("physical-"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for group in ("read-plan", "merge"):
+                    self.assertEqual(
+                        (reports / group / "run.xml").exists(), mode == "physical-full"
+                    )
             elif mode == "hidden-empty":
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue((reports / "pair/discover.xml").exists())
@@ -368,6 +403,9 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
     def test_entry(self):
         for mode in (
             "ok",
+            "physical-full",
+            "physical-omit",
+            "physical-planner",
             "hidden-empty",
             "empty",
             "vacant",
