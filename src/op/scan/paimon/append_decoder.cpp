@@ -200,7 +200,6 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     timings.resize(charge.files);
   auto const attempted = charge.files;
   auto const dv        = split->admission == append_split::eligibility::raw_dv;
-  auto const merge     = split->admission == append_split::eligibility::merge;
   size_t keep = 0, runs_before = 0, opened = 0, fds = 0;
   uint64_t footers = 0, accepted_chunks = 0;
   char const* shrink = "none";
@@ -254,8 +253,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     }
     auto identity = src.datasource->get_io_object().identity_cache_key();
     if (t) start = now_ns();
-    auto extent = check_footer_size(
-      *src.datasource, f, merge ? limits.footer_bytes_per_file : footer_allowance(f, limits));
+    auto extent = check_footer_size(*src.datasource, f, footer_allowance(f, limits));
     if (t) t->trailer = now_ns() - start;
     footers += extent;
     check_stop(stop);
@@ -619,10 +617,7 @@ static gpu_ingestible::preparation_source make_source(
   } else
 #endif
   {
-    if (layout)
-      validate_input(splits);
-    else
-      planned = validate_input(splits, limits);
+    if (!layout) planned = validate_input(splits, limits);
   }
 #ifdef SIRIUS_PAIMON_DV
   if ((route == append_split::eligibility::raw_dv) != bool(keyed.read))
@@ -638,6 +633,7 @@ static gpu_ingestible::preparation_source make_source(
         layout->ends.back() != splits.front()->files.size() ||
         route == append_split::eligibility::merge)
       throw std::invalid_argument("Invalid Paimon read layout");
+    validate(*splits.front(), layout->partition_breaks);
     size_t previous = 0;
     for (auto end : layout->ends) {
       if (end <= previous) throw std::invalid_argument("Invalid Paimon segment");

@@ -417,11 +417,9 @@ class append_source final : public gpu_ingestible {
     keyed_read keyed;
 #ifdef SIRIUS_PAIMON_DV
     if (dv) {
-      keyed.scratch = [plan = plan_](size_t split, size_t file) {
-        auto descriptor = plan->descriptor(split);
-        if (!descriptor) throw std::invalid_argument("Missing Paimon DV descriptor");
-        return dv::read_pool_bytes(descriptor->Files().at(file));
-      };
+      auto const share = plan_->has_deletion_index()
+        ? dv::selection_share(hooks.dv_capacity_bytes, hooks.window) : uint64_t{0};
+      keyed.scratch = [share](size_t, size_t) { return share; };
     }
 #endif
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -498,12 +496,12 @@ class append_source final : public gpu_ingestible {
             if (index != last) {
               if (first != layout->start(index) || first + g.charge.files != layout->ends.at(last))
                 throw std::logic_error("Incomplete Paimon DV batch");
-              std::vector<paimon::SplitReadPlan const*> descriptors;
+              std::vector<paimon::SplitReadDescriptor const*> descriptors;
               descriptors.reserve(last - index + 1);
               for (auto i = index; i <= last; ++i)
                 descriptors.push_back(plan->descriptor(i));
               return read_sdk_deletions(
-                descriptors, g.positions, g.charge.bitmap_bytes, stop.token(), timings);
+                descriptors, g.positions, g.charge.bitmap_bytes, stop.token(), timings, &plan->selection_gate());
             }
             first -= layout->start(index);
           }
@@ -512,7 +510,7 @@ class append_source final : public gpu_ingestible {
                                     g.positions,
                                     g.charge.bitmap_bytes,
                                     stop.token(),
-                                    timings);
+                                    timings, &plan->selection_gate());
         };
         auto masks = read();
         for (size_t i = 0; i < timings.size(); ++i) {

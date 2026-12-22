@@ -426,6 +426,17 @@ TEST_CASE("Paimon MERGE never schedules a prefix or borrows the delivery grant",
                                 decoded_column_bytes(rows * 2, 1));
   REQUIRE(q.delivery_bytes == 25610240);
   REQUIRE(q.reduction_bytes == workspace);
+  SECTION("host grant covers a file-bounded footer and a capped footer")
+  {
+    files.front().file_size = limits.footer_bytes_per_file / 2;
+    limits.host_bytes       = files.front().file_size + files.back().file_size +
+                        (files.front().file_size - 12) + limits.footer_bytes_per_file;
+    REQUIRE(charge().host_bytes == limits.host_bytes);
+    --limits.host_bytes;
+    REQUIRE_THROWS_AS(charge(), std::length_error);
+    ++limits.host_bytes;
+    REQUIRE(charge().files == files.size());
+  }
   SECTION("one byte short")
   {
     --limits.device_bytes;
@@ -805,6 +816,59 @@ TEST_CASE("Paimon retries only typed open exhaustion and cuts only at an accepte
     REQUIRE(calls == 3);
     REQUIRE(pressure.error == 0);
   }
+}
+
+TEST_CASE("Paimon mapped constants match each original split before packing",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  field day{1, "day", 0, 0, true}, key{0, "key", 0, 0, false};
+  auto owner = std::make_shared<std::vector<append_split>>();
+  for (auto value : std::vector<std::optional<int64_t>>{42, std::nullopt, 0}) {
+    partition_value part{day.id, value};
+    file_mapping mapping{{day, part}, {key, key}};
+    auto i    = owner->size();
+    auto path = "/p/" + std::to_string(i);
+    owner->push_back({1,
+                      0,
+                      i,
+                      {day, key},
+                      {{path + "/a", 42, 3, 0, mapping}, {path + "/b", 42, 3, 0, mapping}},
+                      append_split::eligibility::independent_append,
+                      append_split::mapping::field_ids,
+                      2,
+                      {part}});
+  }
+  physical_inputs inputs;
+  for (auto const& split : *owner)
+    inputs.emplace_back(owner, &split);
+  REQUIRE_NOTHROW(validate_input(inputs));
+  auto reject = [&](size_t index, std::optional<int64_t> wrong) {
+    auto& split = owner->at(index);
+    auto& part  = std::get<partition_value>(split.files.back().mapping.front().from);
+    part.value  = wrong;
+    CHECK_THROWS_AS(validate(split), std::invalid_argument);
+    CHECK_THROWS_AS(validate_input(inputs), std::invalid_argument);
+    part = split.partition.front();
+  };
+  reject(0, -7);
+  reject(1, 0);
+  reject(2, std::nullopt);
+
+  // Agreement between files cannot substitute for the original partition.
+  auto wrong = *inputs.front();
+  for (auto& f : wrong.files)
+    std::get<partition_value>(f.mapping.front().from).value = -7;
+  CHECK_THROWS_AS(validate(wrong), std::invalid_argument);
+
+  read_layout layout;
+  auto packed = pack_append_reads(inputs, layout);
+  REQUIRE(packed.size() == 1);
+  REQUIRE(layout.partition_breaks == std::vector<size_t>{2, 4});
+  REQUIRE_NOTHROW(validate(*packed.front(), layout.partition_breaks));
+  auto corrupt = *packed.front();
+
+  std::get<partition_value>(corrupt.files.back().mapping.front().from).value = 42;
+  CHECK_THROWS_AS(validate(corrupt, layout.partition_breaks), std::invalid_argument);
 }
 
 TEST_CASE("Packed Paimon reads stop at partition changes including null versus zero",

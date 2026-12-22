@@ -145,7 +145,7 @@ target_sources(
 add_subdirectory(scan/arrow)
 
 if(SIRIUS_PAIMON_NATIVE_SCAN)
-  if(NOT SIRIUS_ENABLE_PAIMON_SDK OR NOT SIRIUS_PAIMON_READ_PLAN)
+  if(NOT SIRIUS_ENABLE_PAIMON_SDK OR NOT SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     message(FATAL_ERROR "Native Paimon Append requires a physical read plan")
   endif()
   set(_paimon_required paimon_append_plan.hpp paimon_append_plan.cpp paimon_split.hpp)

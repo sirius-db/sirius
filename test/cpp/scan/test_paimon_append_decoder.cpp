@@ -1718,65 +1718,21 @@ TEST_CASE("Native Append delivers multiple row groups from an SDK plan",
 // External Paimon 1.3.1 fixture. Both partitions use bucket zero and key 7.
 // Compare all visible values after the real preparation and release paths.
 #if defined(SIRIUS_PAIMON_DV) && defined(SIRIUS_PAIMON_MOR)
-TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
-          "[.][paimon_native_partitions]")
+using partition_row   = std::vector<std::optional<int64_t>>;
+using partition_route = sirius::op::scan::paimon_append_plan::decision;
+
+void check_native_partition(std::string const& name,
+                            std::vector<int32_t> const& ids,
+                            std::vector<partition_row> expected,
+                            std::map<int32_t, int64_t> const& filters = {},
+                            partition_route route                     = partition_route::raw,
+                            int64_t snapshot                          = 2)
 {
   namespace scan   = sirius::op::scan;
-  using decision   = scan::paimon_append_plan::decision;
-  using row        = std::vector<std::optional<int64_t>>;
   auto const* root = std::getenv("SIRIUS_TEST_PAIMON_PARTITION_ROOT");
   REQUIRE(root != nullptr);
   REQUIRE(fs::path(root).is_absolute());
   sirius::test::load_paimon_modules();
-  std::string name = "append_multi";
-  std::vector<int32_t> ids{3, 1, 2, 0};
-  std::map<int32_t, int64_t> filters;
-  auto route       = decision::raw;
-  int64_t snapshot = 2;
-  std::vector<row> expected;
-  SECTION("two constants, reordered, NULL distinct from zero")
-  {
-    expected = {{10, 101, {}, 7},
-                {10, 108, {}, 8},
-                {10, 102, {}, 7},
-                {10, 111, {}, 11},
-                {20, 201, 0, 7},
-                {20, 209, 0, 9},
-                {20, 202, 0, 7},
-                {20, 212, 0, 12}};
-  }
-  SECTION("partition only")
-  {
-    ids      = {3};
-    expected = {{10}, {10}, {10}, {10}, {20}, {20}, {20}, {20}};
-  }
-  SECTION("filter with no projected partition")
-  {
-    name     = "append";
-    ids      = {1, 0};
-    filters  = {{2, 10}};
-    expected = {{101, 7}, {102, 7}, {108, 8}, {111, 11}};
-  }
-  SECTION("empty SDK filter")
-  {
-    name    = "append";
-    ids     = {2};
-    filters = {{2, 999}};
-    route   = decision::empty;
-  }
-  SECTION("First Row, DV and MOR have different winners")
-  {
-    name     = GENERATE("first", "dv", "mor");
-    ids      = {0, 1, 2};
-    route    = name == "mor" ? decision::merge : decision::raw_dv;
-    snapshot = name == "mor" ? 2 : 4;
-    expected = {{7, name == "first" ? 101 : 102, 10},
-                {8, 108, 10},
-                {11, 111, 10},
-                {7, name == "first" ? 201 : 202, 20},
-                {9, 209, 20},
-                {12, 212, 20}};
-  }
   auto path = fs::path(root) / name;
   std::ifstream schema(path / "schema/schema-0");
   REQUIRE(schema.good());
@@ -1835,7 +1791,7 @@ TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
     ++opens;
     return ctx;
   });
-  if (route == decision::empty) {
+  if (route == partition_route::empty) {
     REQUIRE(plan->partition_pruned_empty);
     REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
     REQUIRE(registrations == 0);
@@ -1855,7 +1811,7 @@ TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
   auto const* space = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
   REQUIRE(space);
   rmm::cuda_stream stream;
-  std::vector<row> rows;
+  std::vector<partition_row> rows;
   for (;;) {
     auto claim = source.try_claim();
     if (std::holds_alternative<sm::preparation_exhausted>(claim)) break;
@@ -1871,7 +1827,7 @@ TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
     REQUIRE(size_t(view.num_columns()) == ids.size());
     REQUIRE(view.num_rows() > 0);
     auto base = rows.size();
-    rows.resize(base + view.num_rows(), row(ids.size()));
+    rows.resize(base + view.num_rows(), partition_row(ids.size()));
     for (size_t i = 0; i < ids.size(); ++i) {
       auto column = view.column(i);
       REQUIRE(column.type().id() == cudf::type_id::INT64);
@@ -1885,6 +1841,51 @@ TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
   std::sort(rows.begin(), rows.end());
   std::sort(expected.begin(), expected.end());
   REQUIRE(rows == expected);
+}
+
+TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
+          "[.][paimon_native_partitions]")
+{
+  SECTION("two constants, reordered, NULL distinct from zero")
+  {
+    check_native_partition("append_multi",
+                           {3, 1, 2, 0},
+                           {{10, 101, {}, 7},
+                            {10, 108, {}, 8},
+                            {10, 102, {}, 7},
+                            {10, 111, {}, 11},
+                            {20, 201, 0, 7},
+                            {20, 209, 0, 9},
+                            {20, 202, 0, 7},
+                            {20, 212, 0, 12}});
+  }
+  SECTION("partition only")
+  {
+    check_native_partition("append_multi", {3}, {{10}, {10}, {10}, {10}, {20}, {20}, {20}, {20}});
+  }
+  SECTION("filter with no projected partition")
+  {
+    check_native_partition("append", {1, 0}, {{101, 7}, {102, 7}, {108, 8}, {111, 11}}, {{2, 10}});
+  }
+  SECTION("empty SDK filter")
+  {
+    check_native_partition("append", {2}, {}, {{2, 999}}, partition_route::empty);
+  }
+  SECTION("First Row, DV and MOR have different winners")
+  {
+    std::string const name = GENERATE("first", "dv", "mor");
+    check_native_partition(name,
+                           {0, 1, 2},
+                           {{7, name == "first" ? 101 : 102, 10},
+                            {8, 108, 10},
+                            {11, 111, 10},
+                            {7, name == "first" ? 201 : 202, 20},
+                            {9, 209, 20},
+                            {12, 212, 20}},
+                           {},
+                           name == "mor" ? partition_route::merge : partition_route::raw_dv,
+                           name == "mor" ? 2 : 4);
+  }
 }
 #endif
 

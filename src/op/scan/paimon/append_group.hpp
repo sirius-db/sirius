@@ -52,7 +52,9 @@ struct group_size {
   }
 };
 
-inline void validate(append_split const& split, std::unordered_set<std::string_view>& paths)
+inline void validate(append_split const& split,
+                     std::unordered_set<std::string_view>& paths,
+                     std::span<size_t const> partition_breaks = {})
 {
   bool const dv    = split.admission == append_split::eligibility::raw_dv;
   bool const merge = split.admission == append_split::eligibility::merge;
@@ -99,7 +101,15 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
         f.scale > f.precision)
       throw std::invalid_argument("Unsupported Paimon field mapping");
   }
-  for (auto const& f : split.files) {
+  // The original splits are checked before packing. The flattened copy only
+  // retains the first tuple, so later runs use their own first file as witness.
+  size_t run = 0;
+  for (size_t file_index = 0; file_index < split.files.size(); ++file_index) {
+    if (!partition_breaks.empty() && file_index == partition_breaks.front()) {
+      run              = file_index;
+      partition_breaks = partition_breaks.subspan(1);
+    }
+    auto const& f = split.files[file_index];
     if (f.mapping.empty() != split.files.front().mapping.empty() ||
         (!f.mapping.empty() && f.mapping.size() != projection.size()))
       throw std::invalid_argument("Inconsistent Paimon mapped projection");
@@ -108,11 +118,12 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
       auto const& target = projection[i];
       auto writer        = std::get_if<field>(&m.from);
       auto part          = std::get_if<partition_value>(&m.from);
-      bool partitioned   = std::any_of(split.partition.begin(),
-                                     split.partition.end(),
-                                     [&](auto const& p) { return p.field_id == target.id; });
-      if (m.target != target || partitioned != bool(part) ||
-          (part && (part->field_id != target.id || (!part->value && !target.nullable))) ||
+      auto key = std::find_if(split.partition.begin(), split.partition.end(), [&](auto const& p) {
+        return p.field_id == target.id;
+      });
+      if (m.target != target || (key != split.partition.end()) != bool(part) ||
+          (part && (part->field_id != target.id || (!part->value && !target.nullable) ||
+                    (run == 0 ? *part != *key : m.from != split.files[run].mapping[i].from))) ||
           (std::holds_alternative<null_value>(m.from) &&
            (!target.nullable || f.schema_id == split.schema_id)) ||
           (writer && (writer->id != target.id || writer->precision != target.precision ||
@@ -129,10 +140,10 @@ inline void validate(append_split const& split, std::unordered_set<std::string_v
   }
 }
 
-inline void validate(append_split const& split)
+inline void validate(append_split const& split, std::span<size_t const> partition_breaks = {})
 {
   std::unordered_set<std::string_view> paths;
-  validate(split, paths);
+  validate(split, paths, partition_breaks);
 }
 
 // One input has one snapshot and one projection. Each physical file is
@@ -175,6 +186,7 @@ inline uint64_t partition_column_bytes(uint64_t rows)
 inline uint64_t footer_allowance(file const& f, group_limits limits)
 {
   if (f.file_size < 12) throw std::invalid_argument("Invalid Parquet envelope");
+  // Serialized metadata excludes the leading magic and the eight-byte trailer.
   return std::min<uint64_t>(f.file_size - 12, limits.footer_bytes_per_file);
 }
 
@@ -218,7 +230,7 @@ inline group_size next_group(std::span<file const> files,
     // File bitmaps are packed separately. Reserve even when the descriptor
     // later supplies a no-deletions decision for this file.
     auto bitmap = g.bitmap_bytes + (dv ? (uint64_t(f.row_count) + 7) / 8 : 0);
-    auto footer = merge ? limits.footer_bytes_per_file : footer_allowance(f, limits);
+    auto footer = footer_allowance(f, limits);
     if (bytes > limits.host_bytes || bitmap > limits.host_bytes - bytes ||
         metadata > limits.host_bytes - bytes - bitmap ||
         footer > limits.host_bytes - bytes - bitmap - metadata || bytes > limits.device_bytes ||
