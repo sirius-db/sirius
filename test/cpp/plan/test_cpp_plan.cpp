@@ -57,6 +57,18 @@ std::string c_plan_description()
   auto plan   = c_handle(sirius_plan_release, sirius_plan_from_root, output.get());
   return sirius_plan_describe(plan.get());
 }
+
+// The output columns of a node, a `?` after one that admits nulls.
+std::string columns_of(const sirius::Relation& node)
+{
+  auto schema = node.node().schema();
+  std::string text;
+  for (std::size_t i = 0; i < schema.size(); ++i) {
+    auto field = schema.field(i).value();
+    text += (i ? " " : "") + field.name + (field.nullable ? "?" : "");
+  }
+  return text;
+}
 }  // namespace
 
 TEST_CASE("A C++ plan and its inspected handles own their inputs", "[cpp_plan]")
@@ -380,5 +392,211 @@ TEST_CASE("C++ optional strings own their text and retain native validation", "[
     CHECK(owning.error().code == ErrorCode::invalid_argument);
     CHECK(owning.error().message == plain.error().message);
     CHECK(borrowed.error().message == plain.error().message);
+  }
+}
+
+TEST_CASE("A C++ project node over a file scan names the columns its expressions compute",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"id", DataType::int64, true}, {"price", DataType::float64, false}};
+  auto scan  = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  auto price = scan.column(1).value();
+  NamedExpression columns[] = {{"id", scan.column(0).value()},
+                               {"doubled", price.add(price).value()},
+                               {"one", Expression::literal_int32(1).value()}};
+  auto projected            = scan.project(columns).value();
+  CHECK(projected.node().kind() == PlanNodeKind::project);
+  CHECK(Relation::from_node(projected.node()).has_value());
+  CHECK(projected.node().input().value().kind() == PlanNodeKind::parquet_scan);
+  // A column has its expression's type and nullability.
+  CHECK(columns_of(projected) == "id? doubled one");
+  CHECK(projected.node().schema().field(1).value().type == DataType::float64);
+  CHECK(projected.node().schema().field(2).value().type == DataType::int32);
+  CHECK(Plan::from_root(projected.output("result").value()).value().describe().value() ==
+        "e0 = $0\n"
+        "e2 = $1\n"
+        "e1 = e2 + e2\n"
+        "e3 = int32 1\n"
+        "Output(name=\"result\")\n"
+        "└─ Project [id := e0, doubled := e1, one := e3]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"doubled\": Float64, \"one\": Int32\n");
+
+  // The expressions belong to the projected node, and a name is in the output one time.
+  auto of_input = projected.project(columns);
+  REQUIRE_FALSE(of_input.has_value());
+  CHECK(of_input.error().code == ErrorCode::invalid_argument);
+  CHECK(of_input.error().message == "Output expression belongs to another input scope");
+  NamedExpression twice[] = {{"a", price}, {"a", price}};
+  CHECK(scan.project(twice).error().message == "Duplicate output column name");
+  NamedExpression unnamed[] = {{"", price}};
+  CHECK_FALSE(scan.project(unnamed).has_value());
+  CHECK_FALSE(scan.project({}).has_value());
+}
+
+TEST_CASE("A C++ aggregate over a file scan states its keys and measures as columns",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"flag", DataType::string, false},
+                    {"price", DataType::float64, false},
+                    {"units", DataType::int64, true}};
+  auto scan = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::sum, 1, "total"},
+                        {AggregateFunction::avg, 1, "mean"},
+                        {AggregateFunction::count, 2, "sold"}};
+
+  // The key as the scan declares it, a sum and an average that a group without a value leaves
+  // NULL, and a count that is never NULL.
+  auto grouped = scan.aggregate(AggregatePhase::single, keys, measures).value();
+  CHECK(grouped.node().kind() == PlanNodeKind::aggregate);
+  CHECK(Relation::from_node(grouped.node()).has_value());
+  CHECK(grouped.node().input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(columns_of(grouped) == "flag total? mean? sold");
+  CHECK(grouped.node().schema().field(2).value().type == DataType::float64);
+  CHECK(grouped.node().schema().field(3).value().type == DataType::int64);
+  CHECK(Plan::from_root(grouped.output("result").value()).value().describe().value() ==
+        "Output(name=\"result\")\n"
+        "└─ Aggregate single keys=[flag] measures=[total := sum(price), mean := avg(price), "
+        "sold := count(units)]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String, \"total\": Float64?, \"mean\": Float64?, \"sold\": Int64\n");
+  CHECK(columns_of(scan.aggregate(AggregatePhase::single, {}, measures).value()) ==
+        "total? mean? sold");
+
+  auto refused = [](const std::expected<Relation, Error>& node, std::string_view message) {
+    REQUIRE_FALSE(node.has_value());
+    CHECK(node.error().code == ErrorCode::invalid_argument);
+    CHECK(node.error().message == message);
+  };
+  Measure of_string[]   = {{AggregateFunction::sum, 0, "s"}};
+  Measure of_int64[]    = {{AggregateFunction::avg, 2, "a"}};
+  Measure like_a_key[]  = {{AggregateFunction::count_star, 0, "flag"}};
+  std::size_t twice[]   = {0, 0};
+  std::size_t outside[] = {3};
+  refused(scan.aggregate(AggregatePhase::single, keys, of_string), "Sum column is not a number");
+  // An average of an Int64 is a Float64.
+  CHECK(scan.aggregate(AggregatePhase::single, keys, of_int64)
+          .value()
+          .node()
+          .schema()
+          .field(1)
+          .value()
+          .type == DataType::float64);
+  refused(scan.aggregate(AggregatePhase::single, keys, like_a_key), "Duplicate output column name");
+  refused(scan.aggregate(AggregatePhase::single, twice, measures), "Duplicate key column");
+  refused(scan.aggregate(AggregatePhase::single, outside, measures), "Key column is out of range");
+  refused(scan.aggregate(AggregatePhase::single, {}, {}), "Expected at least one key or measure");
+  refused(scan.aggregate(static_cast<AggregatePhase>(0), keys, measures),
+          "Unknown aggregate phase");
+}
+
+TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state their keys",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"id", DataType::int64, true}, {"price", DataType::float64, false}};
+  auto scan = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  SortKey order[] = {{1, SortDirection::descending},
+                     {0, SortDirection::ascending, NullOrder::first}};
+  auto sorted     = scan.sort(order).value();
+  CHECK(sorted.node().kind() == PlanNodeKind::sort);
+  CHECK(Relation::from_node(sorted.node()).has_value());
+  CHECK(sorted.node().input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(columns_of(sorted) == "id? price");
+  auto first = sorted.top_n(10, order).value();
+  CHECK(first.node().kind() == PlanNodeKind::top_n);
+  CHECK(Relation::from_node(first.node()).has_value());
+  CHECK(first.node().input().value().kind() == PlanNodeKind::sort);
+  CHECK(columns_of(first) == "id? price");
+  CHECK(Plan::from_root(first.output("result").value()).value().describe().value() ==
+        "Output(name=\"result\")\n"
+        "└─ TopN 10 [price desc, id asc nulls first]\n"
+        "   └─ Sort [price desc, id asc nulls first]\n"
+        "      └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"price\": Float64\n");
+
+  auto refused = [](const std::expected<Relation, Error>& node, std::string_view message) {
+    REQUIRE_FALSE(node.has_value());
+    CHECK(node.error().code == ErrorCode::invalid_argument);
+    CHECK(node.error().message == message);
+  };
+  SortKey twice[]   = {{0}, {0, SortDirection::descending}};
+  SortKey outside[] = {{2}};
+  refused(scan.sort({}), "Expected at least one sort key");
+  refused(scan.sort(twice), "Duplicate sort key column");
+  refused(scan.sort(outside), "Sort key column is out of range");
+  refused(scan.top_n(0, order), "A top-N keeps at least one row");
+  refused(scan.top_n(10, {}), "Expected at least one sort key");
+  refused(scan.top_n(10, twice), "Duplicate sort key column");
+  refused(scan.top_n(10, outside), "Sort key column is out of range");
+}
+
+TEST_CASE("C++ Float32 aggregates widen sums and means and preserve extrema types",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  for (bool nullable : {false, true}) {
+    const Field fields[] = {{"sample", DataType::float32, nullable}};
+    auto scan = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+    const Measure measures[] = {{AggregateFunction::sum, 0, "total"},
+                                {AggregateFunction::avg, 0, "mean"},
+                                {AggregateFunction::min, 0, "least"},
+                                {AggregateFunction::max, 0, "greatest"},
+                                {AggregateFunction::count, 0, "count"}};
+    auto grouped             = scan.aggregate(AggregatePhase::single, {}, measures);
+    REQUIRE(grouped.has_value());
+    auto schema = grouped->node().schema();
+    CHECK(schema.field(0)->type == DataType::float64);
+    CHECK(schema.field(1)->type == DataType::float64);
+    CHECK(schema.field(2)->type == DataType::float32);
+    CHECK(schema.field(3)->type == DataType::float32);
+    CHECK(schema.field(4)->type == DataType::int64);
+    for (std::size_t i = 0; i < 4; ++i) {
+      CHECK(schema.field(i)->nullable);
+    }
+    CHECK_FALSE(schema.field(4)->nullable);
+    auto plan = Plan::from_root(grouped->output("result").value());
+    REQUIRE(plan.has_value());
+    CHECK(plan->describe()->ends_with(
+      "Output: \"total\": Float64?, \"mean\": Float64?, \"least\": Float32?, "
+      "\"greatest\": Float32?, \"count\": Int64\n"));
+  }
+}
+
+TEST_CASE("C++ relations recover every new kind directly and through an output", "[cpp_plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"id", DataType::int64, true}};
+  auto source = Relation::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  NamedExpression columns[] = {{"id", source.column(0).value()}};
+  std::size_t keys[]        = {0};
+  Measure measures[]        = {{AggregateFunction::count_star, 0, "rows"}};
+  SortKey order[]           = {{0}};
+  for (const auto& relation : {source.project(columns).value(),
+                               source.aggregate(AggregatePhase::single, keys, measures).value(),
+                               source.sort(order).value(),
+                               source.top_n(1, order).value()}) {
+    auto direct = Relation::from_node(relation.node());
+    REQUIRE(direct.has_value());
+    CHECK(direct->node().kind() == relation.node().kind());
+    CHECK(direct->filter(Expression::literal_boolean(true).value()).has_value());
+
+    auto inspected = [&] {
+      auto plan = Plan::from_root(relation.output("inner").value()).value();
+      CHECK_FALSE(Relation::from_node(plan.root()).has_value());
+      return plan.root().input().value();
+    }();
+    auto recovered = Relation::from_node(inspected);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->node().kind() == relation.node().kind());
+    auto extended = recovered->filter(Expression::literal_boolean(true).value());
+    REQUIRE(extended.has_value());
+    auto plan = Plan::from_root(extended->output("outer").value());
+    REQUIRE(plan.has_value());
+    CHECK(plan->root().input()->kind() == PlanNodeKind::filter);
+    CHECK(plan->root().input()->input()->kind() == relation.node().kind());
   }
 }
