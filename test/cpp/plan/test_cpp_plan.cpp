@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 template <class T>
@@ -59,15 +60,40 @@ std::string c_plan_description()
 }
 
 // The output columns of a node, a `?` after one that admits nulls.
-std::string columns_of(const sirius::Relation& node)
+std::string columns_of(const sirius::PlanNode& node)
 {
-  auto schema = node.node().schema();
+  auto schema = node.schema();
   std::string text;
   for (std::size_t i = 0; i < schema.size(); ++i) {
     auto field = schema.field(i).value();
     text += (i ? " " : "") + field.name + (field.nullable ? "?" : "");
   }
   return text;
+}
+std::string columns_of(const sirius::Relation& relation) { return columns_of(relation.node()); }
+
+// Exercise the current terminal-only Plan API while comparing the relation's own tree text.
+std::string describe_relation(const sirius::Relation& relation)
+{
+  auto text = sirius::Plan::from_root(relation.output("result").value()).value().describe().value();
+  const auto start   = text.find("Output(name=\"result\")\n");
+  const auto body    = start + std::string("Output(name=\"result\")\n").size();
+  std::string result = text.substr(0, start);
+  std::size_t pos    = body;
+  bool first         = true;
+  while (pos < text.size()) {
+    auto end = text.find('\n', pos);
+    if (end == std::string::npos) end = text.size();
+    auto line = text.substr(pos, end - pos);
+    if (first && line.starts_with("└─ "))
+      line.erase(0, std::string("└─ ").size());
+    else if (line.starts_with("   "))
+      line.erase(0, 3);
+    result += line + '\n';
+    first = false;
+    pos   = end + 1;
+  }
+  return result;
 }
 }  // namespace
 
@@ -599,4 +625,141 @@ TEST_CASE("C++ relations recover every new kind directly and through an output",
     CHECK(plan->root().input()->kind() == PlanNodeKind::filter);
     CHECK(plan->root().input()->input()->kind() == relation.node().kind());
   }
+}
+
+TEST_CASE("A C++ hash join over file scans states the columns of each join type",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[] = {{"o_key", DataType::int64, false}, {"o_status", DataType::string, false}};
+  Field line_fields[]  = {{"l_key", DataType::int64, true}, {"l_price", DataType::float64, false}};
+  auto orders =
+    Relation::scan_parquet("orders.parquet", Schema::create(order_fields).value()).value();
+  auto lines =
+    Relation::scan_parquet("lineitem.parquet", Schema::create(line_fields).value()).value();
+  std::size_t key[] = {0};
+
+  // Left's columns, then right's: a semi or an anti join keeps one input, and an outer join
+  // makes the other input's columns nullable. The build side changes neither a column nor
+  // which input is the left and which the right.
+  const JoinBuildSide sides[] = {JoinBuildSide::auto_, JoinBuildSide::left, JoinBuildSide::right};
+  const std::pair<JoinType, std::string_view> expected[] = {
+    {JoinType::inner, "o_key o_status l_key? l_price"},
+    {JoinType::left_semi, "o_key o_status"},
+    {JoinType::left, "o_key o_status l_key? l_price?"},
+    {JoinType::right_semi, "l_key? l_price"},
+    {JoinType::right_anti, "l_key? l_price"},
+    {JoinType::null_aware_left_anti, "o_key o_status"},
+    {JoinType::right, "o_key? o_status? l_key? l_price"}};
+  for (auto const& [type, columns] : expected) {
+    for (auto build_side : sides) {
+      auto joined = orders.hash_join(lines, type, build_side, key, key).value();
+      CHECK(joined.node().kind() == PlanNodeKind::hash_join);
+      CHECK(Relation::from_node(joined.node()).has_value());
+      CHECK(columns_of(joined) == columns);
+      CHECK(columns_of(joined.node().input().value()) == "o_key o_status");
+      CHECK(columns_of(joined.node().right_input().value()) == "l_key? l_price");
+      CHECK(joined.node().join_build_side() == build_side);
+    }
+  }
+
+  // A description shows the build side.
+  auto built_left = orders.hash_join(lines, JoinType::inner, JoinBuildSide::left, key, key).value();
+  auto built_right =
+    orders.hash_join(lines, JoinType::inner, JoinBuildSide::right, key, key).value();
+  auto unstated = orders.hash_join(lines, JoinType::inner, JoinBuildSide::auto_, key, key).value();
+  CHECK(
+    describe_relation(built_right) ==
+    "HashJoin inner [o_key] = [l_key] build=right\n"
+    "├─ ParquetScan(path=\"orders.parquet\")\n"
+    "└─ ParquetScan(path=\"lineitem.parquet\")\n"
+    "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
+  CHECK(describe_relation(built_left).starts_with("HashJoin inner [o_key] = [l_key] build=left\n"));
+  CHECK(describe_relation(unstated).starts_with("HashJoin inner [o_key] = [l_key] build=auto\n"));
+
+  auto refused = [](const std::expected<Relation, Error>& node, std::string_view message) {
+    REQUIRE_FALSE(node.has_value());
+    CHECK(node.error().code == ErrorCode::invalid_argument);
+    CHECK(node.error().message == message);
+  };
+  // A build side is one of the three, keys pair up by position and type, and a name is in the
+  // output one time.
+  std::size_t text_key[] = {1};
+  std::size_t outside[]  = {2};
+  auto const right       = JoinBuildSide::right;
+  refused(orders.hash_join(lines, JoinType::inner, static_cast<JoinBuildSide>(3), key, key),
+          "Unknown join build side");
+  CHECK_FALSE(orders.hash_join(lines, JoinType::inner, right, key, {}).has_value());
+  refused(orders.hash_join(lines, JoinType::inner, right, {}, {}),
+          "Expected at least one pair of join keys");
+  refused(orders.hash_join(lines, JoinType::inner, right, text_key, text_key),
+          "Join key types differ");
+  refused(orders.hash_join(lines, JoinType::inner, right, key, outside),
+          "Join key column is out of range");
+  refused(orders.hash_join(orders, JoinType::inner, right, key, key),
+          "Duplicate output column name");
+  CHECK(orders.hash_join(orders, JoinType::right_semi, right, key, key).has_value());
+}
+
+TEST_CASE("A C++ nested-loop join over file scans pairs its inputs", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[] = {{"o_key", DataType::int64, false}, {"o_status", DataType::string, false}};
+  Field line_fields[]  = {{"l_key", DataType::int64, true}, {"l_price", DataType::float64, false}};
+  auto orders =
+    Relation::scan_parquet("orders.parquet", Schema::create(order_fields).value()).value();
+  auto lines =
+    Relation::scan_parquet("lineitem.parquet", Schema::create(line_fields).value()).value();
+
+  // Each input's columns as that input declares them.
+  auto pairs = orders.nested_loop_join(lines, JoinBuildSide::right).value();
+  CHECK(pairs.node().kind() == PlanNodeKind::nested_loop_join);
+  CHECK(Relation::from_node(pairs.node()).has_value());
+  CHECK(columns_of(pairs) == "o_key o_status l_key? l_price");
+  CHECK(columns_of(pairs.node().input().value()) == "o_key o_status");
+  // The right input is the second whatever the build side, and the join gives the stated side.
+  auto built_left = orders.nested_loop_join(lines, JoinBuildSide::left).value();
+  auto unstated   = orders.nested_loop_join(lines, JoinBuildSide::auto_).value();
+  for (auto const& joined : {pairs, built_left, unstated}) {
+    CHECK(columns_of(joined.node().input().value()) == "o_key o_status");
+    CHECK(columns_of(joined.node().right_input().value()) == "l_key? l_price");
+  }
+  CHECK(pairs.node().join_build_side() == JoinBuildSide::right);
+  CHECK(built_left.node().join_build_side() == JoinBuildSide::left);
+  CHECK(unstated.node().join_build_side() == JoinBuildSide::auto_);
+  CHECK(columns_of(built_left) == columns_of(pairs));
+
+  // The condition is a filter over the pairs. A filter has an input and no right input, and a
+  // scan has neither. A node that is not a join states no build side.
+  auto on_key = pairs.column(0).value().compare(Comparison::equal, pairs.column(2).value()).value();
+  auto matched = pairs.filter(on_key).value();
+  CHECK(matched.node().input().value().kind() == PlanNodeKind::nested_loop_join);
+  CHECK_FALSE(matched.node().right_input().has_value());
+  CHECK(matched.node().join_build_side() == JoinBuildSide::auto_);
+  CHECK_FALSE(orders.node().input().has_value());
+  CHECK_FALSE(orders.node().right_input().has_value());
+  CHECK(orders.node().join_build_side() == JoinBuildSide::auto_);
+  CHECK(
+    describe_relation(matched) ==
+    "e1 = $0\n"
+    "e2 = $2\n"
+    "e0 = e1 = e2\n"
+    "Filter(e0)\n"
+    "└─ NestedLoopJoin inner build=right\n"
+    "   ├─ ParquetScan(path=\"orders.parquet\")\n"
+    "   └─ ParquetScan(path=\"lineitem.parquet\")\n"
+    "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
+  // A join is a right input as any other node.
+  std::size_t key[] = {0};
+  auto over = lines.hash_join(pairs, JoinType::left_semi, JoinBuildSide::right, key, key).value();
+  CHECK(over.node().right_input().value().kind() == PlanNodeKind::nested_loop_join);
+
+  auto unknown = orders.nested_loop_join(lines, static_cast<JoinBuildSide>(3));
+  REQUIRE_FALSE(unknown.has_value());
+  CHECK(unknown.error().code == ErrorCode::invalid_argument);
+  CHECK(unknown.error().message == "Unknown join build side");
+  auto twice = orders.nested_loop_join(orders, JoinBuildSide::right);
+  REQUIRE_FALSE(twice.has_value());
+  CHECK(twice.error().code == ErrorCode::invalid_argument);
+  CHECK(twice.error().message == "Duplicate output column name");
 }
