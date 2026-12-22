@@ -31,9 +31,11 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 import duckdb
+import expected_answers
 from comparison_report import write_comparison
 from parquet_output import copy_statements, export_metadata, compare_exports
 from queries import (
+    QUERIES,
     QUERY_SET,
     queries_for_scale_factor,
     scale_factor_metadata_value,
@@ -239,6 +241,7 @@ def setup_benchmark_dir(
     precmd="none",
     data_source="parquet",
     duckdb_results_source=None,
+    expected_answers_source=None,
     concurrency=1,
     concurrency_mode="identical",
     benchmark="tpch",
@@ -318,6 +321,7 @@ def setup_benchmark_dir(
         "nsys_profile": precmd == "nsys",
         "runtime_file": os.path.relpath(runtime_csv, benchmark_dir),
         "duckdb_results_source": duckdb_results_source,
+        "expected_answers_source": expected_answers_source,
     }
     with open(os.path.join(benchmark_dir, "metadata.json"), "w") as f:
         json.dump(metadata, f, indent=2)
@@ -2483,7 +2487,22 @@ def parse_args():
             "without --validation."
         ),
     )
+    p.add_argument(
+        "--expected",
+        type=str,
+        default=None,
+        help=(
+            "TPC-H only: validate Sirius's answers against stored expected answers instead of "
+            "running DuckDB: a folder of q01.parquet .. q22.parquet with a manifest.json, as "
+            "distributed/bench.py reference writes it (the d-Sirius runs use the same folder). "
+            "Its manifest must name this --scale-factor and query set. Needs --engine gpu; the "
+            "answers are written as Parquet (--result-format parquet), and validation.csv is "
+            "written even without --validation."
+        ),
+    )
     args = p.parse_args()
+    if args.expected and args.result_format is None:
+        args.result_format = "parquet"
     if args.result_format is None:
         args.result_format = (
             "fingerprint"
@@ -2491,6 +2510,81 @@ def parse_args():
             else os.environ.get("TPCH_RESULT_FORMAT", "rows")
         )
     return args
+
+
+def expected_problems(args, workload, queries):
+    """Why --expected cannot check this run, before any query runs."""
+    if workload is not None:
+        return ["only TPC-H has expected answers in this form"]
+    if args.engine != "gpu":
+        return [f"needs --engine gpu (got: {args.engine})"]
+    if args.duckdb_results:
+        return ["cannot be combined with --duckdb-results"]
+    from concurrent_benchmark import uses_concurrent_runner
+
+    if uses_concurrent_runner(args):
+        return ["the concurrent runner validates its own way"]
+    if args.result_format != "parquet":
+        return ["the answers are compared as Parquet: use --result-format parquet"]
+    if not os.path.isdir(args.expected):
+        return [f"{args.expected} is not a folder"]
+    missing = [
+        f"q{q:02d}.parquet"
+        for q in queries
+        if not os.path.isfile(expected_answers.tpch_answer_file(args.expected, q))
+    ]
+    if missing:
+        return [f"{args.expected} lacks {', '.join(missing)}"]
+    manifest = os.path.join(args.expected, expected_answers.MANIFEST)
+    text = Path(manifest).read_text() if os.path.isfile(manifest) else None
+    return expected_answers.tpch_reference_problems(
+        args.expected,
+        text,
+        scale_factor_metadata_value(args.scale_factor),
+        {n: QUERIES[f"q{n}"] + ";\n" for n in range(1, 23)},
+        "distributed/bench.py reference --expected <folder> --sf <scale factor>",
+    )
+
+
+def validate_expected(sirius_dir, expected_dir, queries):
+    """{qnum: {"status", "detail"}} for each query's Parquet answers, every iteration, against
+    <expected_dir>/q<NN>.parquet, with expected_answers.compare_parquet as distributed/bench.py
+    compares them. A query whose run wrote no answer is an error. What is wrong with a query is
+    also written to <sirius_dir>/q<N>/validation.txt."""
+    results = {}
+    with duckdb.connect() as con:
+        con.execute("SET enable_progress_bar = false")
+        for qnum in queries:
+            query_dir = Path(sirius_dir, query_name(qnum))
+            runs = [
+                run
+                for run in sorted(query_dir.glob("parquet_iter*"))
+                if run.is_dir() and any(run.glob("*.parquet"))
+            ]
+            want = expected_answers.tpch_answer_file(expected_dir, qnum)
+            ties = expected_answers.TPCH_LIMIT_TIES.get(f"Q{qnum}")
+            differ = [
+                f"{run.name}: {problem}"
+                for run in runs
+                if (
+                    problem := expected_answers.compare_parquet(
+                        con, str(run / "*.parquet"), want, ties
+                    )
+                )
+            ]
+            if not runs:
+                results[qnum] = {"status": "error", "detail": "no Parquet answer"}
+            elif differ:
+                results[qnum] = {"status": "validation", "detail": "\n".join(differ)}
+            else:
+                results[qnum] = {"status": "success", "detail": None}
+                print(f"✓ {query_name(qnum)}: {len(runs)} answer(s) match {want}")
+                continue
+            detail = results[qnum]["detail"]
+            query_dir.mkdir(parents=True, exist_ok=True)
+            (query_dir / "validation.txt").write_text(detail + "\n")
+            print(f"❌ {query_name(qnum)}: {detail.splitlines()[0]}")
+    return results
 
 
 def _resolve_duckdb_results_dir(path, queries=None):
@@ -2639,12 +2733,22 @@ def _main(args, workload=None):
     if s3_input is not None and args.pin != "none":
         s3_input.pin_globs()  # fail before launching a benchmark if pinning is ambiguous
 
-    if args.validation and args.engine != "both" and not duckdb_results_dir:
+    problems = expected_problems(args, workload, queries) if args.expected else []
+    if problems:
+        raise SystemExit("--expected: " + "; ".join(problems))
+    if (
+        args.validation
+        and args.engine != "both"
+        and not duckdb_results_dir
+        and not args.expected
+    ):
         raise SystemExit(
-            "--validation requires --engine both, or --duckdb-results with --engine gpu "
-            "(needs both result sets to compare)"
+            "--validation requires --engine both, or --duckdb-results or --expected with "
+            "--engine gpu (needs both result sets to compare)"
         )
-    do_validate = args.validation or duckdb_results_dir is not None
+    do_validate = (
+        args.validation or duckdb_results_dir is not None or bool(args.expected)
+    )
 
     precmd = args.precmd
     if args.nsys_profile:
@@ -2748,6 +2852,7 @@ def _main(args, workload=None):
         precmd=precmd,
         data_source=args.data_source,
         duckdb_results_source=duckdb_results_dir,
+        expected_answers_source=args.expected,
         concurrency=args.concurrency,
         concurrency_mode=args.concurrency_mode,
         benchmark=args.benchmark,
@@ -2924,7 +3029,11 @@ def _main(args, workload=None):
         duckdb_dir_for_validation = duckdb_results_dir or os.path.join(
             benchmark_dir, "duckdb"
         )
-        if args.result_format == "parquet":
+        if args.expected:
+            results = validate_expected(
+                os.path.join(benchmark_dir, "sirius"), args.expected, queries
+            )
+        elif args.result_format == "parquet":
             results = {}
             for qnum in queries:
                 try:

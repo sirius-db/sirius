@@ -45,6 +45,9 @@ machine that mounts it:
 pixi run python test/performance/distributed/bench.py reference --expected <REF> --sf <SF>
 ```
 
+A single-process run of `performance_test.py` validates against the same folder with
+`--engine gpu --expected <REF>`.
+
 ## Engine settings
 
 The YAML config of the scale sets memory, threads and operators. `SIRIUS_PRE_SQL`, statements

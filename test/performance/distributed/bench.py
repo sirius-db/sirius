@@ -15,7 +15,6 @@ run_tpch.sh calls these steps. Standard library only: the head node has no duckd
 
 import argparse
 import csv
-import hashlib
 import json
 import os
 import re
@@ -250,39 +249,25 @@ def count_suppliers(plan):
     return int(found.group(1)) if found else None
 
 
-def queries_sha256(folder):
-    """The identity of the 22 query texts in folder (q1.sql to q22.sql), for REF's manifest."""
-    texts = [[n, (Path(folder) / f"q{n}.sql").read_text()] for n in range(1, 23)]
-    return hashlib.sha256(json.dumps(texts).encode()).hexdigest()
+def query_files(folder):
+    """{n: the text of q<n>.sql} of the 22 query texts in folder."""
+    return {n: (Path(folder) / f"q{n}.sql").read_text() for n in range(1, 23)}
 
 
 def reference_fingerprint(sf, folder):
-    return {
-        "format": 1,
-        "benchmark": "tpch",
-        "sf": int(sf),
-        "queries_sha256": queries_sha256(folder),
-    }
+    return expected_answers.tpch_fingerprint(sf, query_files(folder))
 
 
 def reference_problems(plan, manifest_text):
     """Why REF cannot check this run: its manifest names another scale factor or other query
     texts, or it has none. The run's texts are in <out>/queries by now."""
-    fix = f"bench.py reference --expected {plan['expected']} --sf {plan['sf']}"
-    if not manifest_text:
-        return [f"{plan['expected']} has no manifest.json: write it once with `{fix}`"]
-    try:
-        stored = json.loads(manifest_text)["fingerprint"]
-    except (ValueError, KeyError, TypeError) as e:
-        return [f"{plan['expected']}/manifest.json is unreadable: {e}"]
-    current = reference_fingerprint(plan["sf"], Path(plan["out"]) / "queries")
-    differ = expected_answers.mismatch(stored, current)
-    if differ:
-        return [
-            f"{plan['expected']} was made for another run: {', '.join(differ)} differ "
-            f"(it says SF {stored.get('sf')}, this run is SF {plan['sf']})"
-        ]
-    return []
+    return expected_answers.tpch_reference_problems(
+        plan["expected"],
+        manifest_text,
+        plan["sf"],
+        query_files(Path(plan["out"]) / "queries"),
+        f"bench.py reference --expected {plan['expected']} --sf {plan['sf']}",
+    )
 
 
 def cmd_reference(args):
@@ -930,12 +915,6 @@ def cmd_report(args):
 
 # ---------------------------------------------------------------------------- answers
 
-# The ORDER BY of the queries whose correct answers can hold different rows among those tied with
-# the last row at the LIMIT: those rows are compared on these sort keys only.
-LIMIT_TIES = {
-    "Q3": [("revenue", "DESC"), ("o_orderdate", "ASC")],
-    "Q18": [("o_totalprice", "DESC"), ("o_orderdate", "ASC")],
-}
 ANSWER_FILE = re.compile(r"Q(\d+)-run(\d+)\.parquet")
 NO_EXPECTED_ANSWER = "no expected answer"
 # The statuses of validation.csv, from best to worst; a query takes its worst run's.
@@ -957,7 +936,9 @@ def compare_answers(answers, expected):
         qid = f"Q{int(match.group(1))}"
         want = Path(expected) / f"q{int(match.group(1)):02d}.parquet"
         found[f"{qid}-run{int(match.group(2))}"] = (
-            expected_answers.compare_parquet(con, path, want, LIMIT_TIES.get(qid))
+            expected_answers.compare_parquet(
+                con, path, want, expected_answers.TPCH_LIMIT_TIES.get(qid)
+            )
             if want.is_file()
             else f"{NO_EXPECTED_ANSWER} {want.name}"
         )
