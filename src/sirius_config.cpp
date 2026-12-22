@@ -738,6 +738,8 @@ try {
     }
   }
 
+  settings._lake_scan_config.enabled = user.lake_scan.enabled.get();
+
   // -- telemetry and compression
   auto& telemetry              = settings._telemetry_config;
   telemetry.enable_quent       = user.telemetry.enable_quent.get();

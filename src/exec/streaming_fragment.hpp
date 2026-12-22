@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -73,6 +74,8 @@ struct fragment_spec {
   std::vector<stream_id_t> outputs;
   /// Absent = gather (single destination, no partitioning). Illegal when outputs.size() < 2.
   std::optional<op::partition_spec> partitioning;
+  /// May reject or replace nodes before build() wraps the finished plan in its terminal.
+  std::function<void(duckdb::unique_ptr<op::sirius_physical_operator>& plan)> finished_plan;
 };
 
 /// Owns repositories, plan, engine, and session for one fragment. The query window exists only
@@ -120,6 +123,12 @@ class streaming_fragment {
                          stream_id_t input_stream_id,
                          sender_id_t sender_id);
 
+  /// Validate the relay before the first pull. A failure here consumes no data or sender.
+  void check_relay(const streaming_fragment& source,
+                   stream_id_t source_stream_id,
+                   stream_id_t input_stream_id,
+                   sender_id_t sender_id) const;
+
   /// @throws sirius::invalid_input_exception before build(), or on an unknown id or sender.
   void close_input(stream_id_t id, sender_id_t sender);
 
@@ -152,7 +161,13 @@ class streaming_fragment {
   ///         batch that is not GPU-resident.
   [[nodiscard]] std::uint64_t output_row_count(stream_id_t id) const;
 
+  /// Discard and poison unpublished output if the caller cannot commit a successful run.
+  void fail_after_run(std::exception_ptr cause) noexcept;
+
   [[nodiscard]] bool is_result() const { return _spec.outputs.empty(); }
+
+  /// Built but not entered. Inputs may still need closing.
+  [[nodiscard]] bool runnable() const noexcept { return _phase.load() == phase::built; }
 
  private:
   enum class phase : std::uint8_t { declared, build_failed, built, running, ran, run_failed };

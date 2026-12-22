@@ -16,6 +16,18 @@ pub use bridge::{
     object_store_config_for_uri,
 };
 
+mod lake;
+pub use lake::{
+    LAKE_KNOWN_REASONS, LakeCallError, LakeClass, LakeColumn, LakeDeleteFile, LakeDeleteKind,
+    LakeFile, LakeFileShape, LakeMissing, LakeOutcome, LakePhase, LakeProfile, LakeReason,
+    LakeScan, LakeScanShape, LakeType, LakeVersion, LakeVersionKind, LakeVisibility,
+    ObjectStoreSet, lake_abi_version, lake_compiled_reasons, lake_scan_name, lake_scan_shape,
+};
+
+/// Test hooks of this wrapper and of the engine library.
+#[cfg(feature = "testing")]
+pub mod testing;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -175,6 +187,7 @@ impl SiriusContext {
         Ok(Fragment {
             inner: FragmentPtr(inner),
             engine: Arc::clone(&self.engine),
+            declared_scans: false,
         })
     }
 }
@@ -215,6 +228,9 @@ pub fn stream_view_name(stream_id: u64) -> String {
 pub struct Fragment {
     inner: FragmentPtr,
     engine: Arc<Engine>,
+    // Whether a scan was declared on it: the typed export reports the wrapper's own Arrow
+    // failures as lake outcomes only then.
+    declared_scans: bool,
 }
 
 impl Fragment {

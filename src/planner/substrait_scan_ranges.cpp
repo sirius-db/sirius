@@ -27,6 +27,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sirius::planner {
@@ -88,11 +89,10 @@ void scan_byte_ranges_state::assert_all_consumed() const
 
 namespace {
 
-/// A non-`file` URI scheme (`s3://`, `gs://`, `hdfs://`, ...). Byte ranges are only defined for
-/// local parquet files; remote reads have their own footer and prefetch lifecycle.
 // The protobuf bundled with the Substrait reader lives under duckdb::.
 namespace pb = duckdb::google::protobuf;
 
+/// A non-`file` URI scheme (`s3://`, `gs://`, `hdfs://`, ...).
 bool has_remote_scheme(const std::string& canonical_path)
 {
   return canonical_path.find("://") != std::string::npos;
@@ -104,13 +104,34 @@ struct read_items {
   std::vector<scan_byte_range> ranges;
 };
 
-/// Every ReadRel's LocalFiles items, grouped per canonical path. Visited by protobuf reflection,
-/// so a read nested under any rel type (or inside an expression) is seen without an exhaustive
-/// rel-type switch, and a plan with no ranges is never refused for its shape.
-void visit_reads(const pb::Message& message, std::vector<std::map<std::string, read_items>>& reads)
+/// Reflection also finds reads nested in expressions. Borrow them until both the admission
+/// and range checks have finished with the parsed plan.
+void visit_reads(const pb::Message& message, std::vector<const substrait::ReadRel*>& reads)
 {
-  if (auto const* read = dynamic_cast<const substrait::ReadRel*>(&message);
-      read != nullptr && read->has_local_files()) {
+  if (auto const* read = dynamic_cast<const substrait::ReadRel*>(&message)) {
+    reads.push_back(read);
+  }
+  auto const* reflection = message.GetReflection();
+  std::vector<const pb::FieldDescriptor*> fields;
+  reflection->ListFields(message, &fields);
+  for (auto const* field : fields) {
+    if (field->cpp_type() != pb::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
+    if (field->is_repeated()) {
+      for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
+        visit_reads(reflection->GetRepeatedMessage(message, field, i), reads);
+      }
+    } else {
+      visit_reads(reflection->GetMessage(message, field), reads);
+    }
+  }
+}
+
+std::vector<std::map<std::string, read_items>> local_file_reads(
+  const std::vector<const substrait::ReadRel*>& plan_reads)
+{
+  std::vector<std::map<std::string, read_items>> reads;
+  for (auto const* read : plan_reads) {
+    if (!read->has_local_files()) { continue; }
     auto& files = reads.emplace_back();
     for (const auto& item : read->local_files().items()) {
       bool const ranged = item.start() != 0 || item.length() != 0;
@@ -137,38 +158,67 @@ void visit_reads(const pb::Message& message, std::vector<std::map<std::string, r
       entry.ranges.emplace_back(item.start(), item.length());
     }
   }
-  auto const* reflection = message.GetReflection();
-  std::vector<const pb::FieldDescriptor*> fields;
-  reflection->ListFields(message, &fields);
-  for (auto const* field : fields) {
-    if (field->cpp_type() != pb::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
-    if (field->is_repeated()) {
-      for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
-        visit_reads(reflection->GetRepeatedMessage(message, field, i), reads);
-      }
-    } else {
-      visit_reads(reflection->GetMessage(message, field), reads);
-    }
+  return reads;
+}
+
+named_column_type stated_type(const substrait::Type& type)
+{
+  auto const plain = [](auto const& kind, named_column_type stated) {
+    return kind.type_variation_reference() == 0 ? stated : named_column_type::other;
+  };
+  switch (type.kind_case()) {
+    case substrait::Type::kBool: return plain(type.bool_(), named_column_type::boolean);
+    case substrait::Type::kI8: return plain(type.i8(), named_column_type::i8);
+    case substrait::Type::kI16: return plain(type.i16(), named_column_type::i16);
+    case substrait::Type::kI32: return plain(type.i32(), named_column_type::i32);
+    case substrait::Type::kI64: return plain(type.i64(), named_column_type::i64);
+    case substrait::Type::kFp32: return plain(type.fp32(), named_column_type::fp32);
+    case substrait::Type::kFp64: return plain(type.fp64(), named_column_type::fp64);
+    case substrait::Type::kString: return plain(type.string(), named_column_type::string);
+    case substrait::Type::kVarchar: return plain(type.varchar(), named_column_type::string);
+    default: return named_column_type::other;
   }
 }
 
-/// Remote LocalFiles items and non-empty direct Iceberg metadata URIs, in first-encounter order.
-/// Inspect the item fields before range validation so an unsupported range form cannot hide a read.
-void visit_remote_items(const pb::Message& message,
-                        std::vector<std::string>& remote,
-                        std::set<std::string>& seen)
+named_table_read inspect_named_table(const substrait::ReadRel& read)
 {
-  auto const* read = dynamic_cast<const substrait::ReadRel*>(&message);
-  if (read != nullptr && read->has_iceberg_table()) {
-    // A local metadata path can reference remote data. Inventory each non-empty direct metadata URI
-    // before the consumer binds iceberg_scan. The consumer rejects an empty URI before that bind.
-    if (auto path = read->iceberg_table().direct().metadata_uri();
-        !path.empty() && seen.insert(path).second) {
-      remote.push_back(std::move(path));
+  named_table_read found;
+  auto const& names = read.named_table().names();
+  found.names.assign(names.begin(), names.end());
+  found.has_emit = read.has_common() && read.common().has_emit();
+  found.has_enhancement =
+    (read.has_advanced_extension() && read.advanced_extension().has_enhancement()) ||
+    (read.has_common() && read.common().has_advanced_extension() &&
+     read.common().advanced_extension().has_enhancement()) ||
+    (read.named_table().has_advanced_extension() &&
+     read.named_table().advanced_extension().has_enhancement());
+  if (read.has_base_schema()) {
+    auto const& schema = read.base_schema();
+    found.has_schema   = true;
+    found.columns.assign(schema.names().begin(), schema.names().end());
+    found.types.reserve(static_cast<std::size_t>(schema.struct_().types_size()));
+    for (auto const& type : schema.struct_().types()) {
+      found.types.push_back(stated_type(type));
     }
   }
-  if (read != nullptr && read->has_local_files()) {
-    for (const auto& item : read->local_files().items()) {
+  return found;
+}
+
+void inspect_read(const substrait::ReadRel& read,
+                  scan_plan_inputs& inputs,
+                  std::set<std::string>& seen)
+{
+  if (read.has_named_table()) { inputs.named_tables.push_back(inspect_named_table(read)); }
+  if (read.has_iceberg_table()) {
+    // A local metadata path can reference remote data. Inventory each non-empty direct metadata URI
+    // before the consumer binds iceberg_scan. The consumer rejects an empty URI before that bind.
+    if (auto path = read.iceberg_table().direct().metadata_uri();
+        !path.empty() && seen.insert(path).second) {
+      inputs.remote_paths.push_back(std::move(path));
+    }
+  }
+  if (read.has_local_files()) {
+    for (const auto& item : read.local_files().items()) {
       std::string raw;
       if (item.has_uri_file()) {
         raw = item.uri_file();
@@ -179,21 +229,8 @@ void visit_remote_items(const pb::Message& message,
       }
       auto path = canonical_scan_path(raw);
       if (has_remote_scheme(path) && seen.insert(path).second) {
-        remote.push_back(std::move(path));
+        inputs.remote_paths.push_back(std::move(path));
       }
-    }
-  }
-  auto const* reflection = message.GetReflection();
-  std::vector<const pb::FieldDescriptor*> fields;
-  reflection->ListFields(message, &fields);
-  for (auto const* field : fields) {
-    if (field->cpp_type() != pb::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
-    if (field->is_repeated()) {
-      for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
-        visit_remote_items(reflection->GetRepeatedMessage(message, field, i), remote, seen);
-      }
-    } else {
-      visit_remote_items(reflection->GetMessage(message, field), remote, seen);
     }
   }
 }
@@ -210,16 +247,18 @@ scan_plan_inputs inspect(const std::string& plan_bytes, bool refuse_remote_range
       "failed to parse the Substrait plan while extracting scan byte ranges");
   }
   scan_plan_inputs out;
+  std::vector<const substrait::ReadRel*> plan_reads;
+  visit_reads(plan, plan_reads);
   if (!refuse_remote_ranges) {
     // Embedding pre-pass: the caller must refuse a non-empty remote inventory before binding or
     // using any range, so no range-only validation (and no range error text) may run first.
     std::set<std::string> seen;
-    visit_remote_items(plan, out.remote_paths, seen);
+    for (auto const* read : plan_reads)
+      inspect_read(*read, out, seen);
     if (!out.remote_paths.empty()) { return out; }
   }
 
-  std::vector<std::map<std::string, read_items>> reads;
-  visit_reads(plan, reads);
+  auto const reads = local_file_reads(plan_reads);
 
   // Ranges are claimed per path after DuckDB binds the plan, so a path's ranges can be
   // attributed to its read only when exactly one ReadRel names that path. With two, the

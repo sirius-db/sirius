@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -106,6 +107,10 @@ class statement_report {
   [[nodiscard]] bool stop_requested() const noexcept;
   /// The first cause; without one, an executor failure after lowering and an internal one before.
   [[nodiscard]] outcome result() const noexcept;
+  [[nodiscard]] bool has_cause() const noexcept
+  {
+    return _first.load(std::memory_order_relaxed) != 0;
+  }
 
  private:
   std::atomic<std::uint32_t> _first{0};  // reason and phase; 0 = none
@@ -131,9 +136,45 @@ class statement_report {
                                           lake_limits const& limits,
                                           declare_options const& options = {});
 
+/// Does not reserve the ID. Exhaustion raises lake_duplicate_scan in phase validation.
+[[nodiscard]] std::int64_t next_scan_id(duckdb::ClientContext& context);
+
 /// Removes a generation. Idempotent. A statement that has bound a scan keeps its request; the
 /// ids of the generation are never declared again.
 void retire_scans(duckdb::ClientContext& context, std::uint64_t generation) noexcept;
+
+/// Owns a generation until destruction, even after detaching it from the connection.
+class scan_generation {
+ public:
+  scan_generation() noexcept;
+  ~scan_generation();
+  scan_generation(scan_generation&&) noexcept;
+  scan_generation& operator=(scan_generation&&) noexcept;
+
+  /// The generation; 0 when this holds none.
+  [[nodiscard]] std::uint64_t id() const noexcept;
+
+  /// Installed handles in input order. Borrow only while the generation stays alive and unmoved.
+  [[nodiscard]] std::span<std::shared_ptr<bound_declaration const> const> declarations()
+    const noexcept;
+
+  /// Remove only this generation's entries without allocating. Detach under the connection
+  /// lock and release the retained owners after unlocking.
+  void detach() noexcept;
+
+ private:
+  struct state;
+  std::unique_ptr<state> _state;
+  friend scan_generation declare_scan_generation(duckdb::ClientContext&,
+                                                 std::span<declared_scan const>,
+                                                 lake_limits const&,
+                                                 declare_options const&);
+};
+
+[[nodiscard]] scan_generation declare_scan_generation(duckdb::ClientContext& context,
+                                                      std::span<declared_scan const> scans,
+                                                      lake_limits const& limits,
+                                                      declare_options const& options = {});
 
 /// The live declaration of @p scan_id; nullopt stands for SQL NULL.
 /// @throws lake_scan_error lake_scan_undeclared for NULL, a negative id or an id that is not live
@@ -142,19 +183,54 @@ void retire_scans(duckdb::ClientContext& context, std::uint64_t generation) noex
 
 /// What the marker's bind takes: the live declaration of @p scan_id and its observer, read
 /// together.
-/// @throws lake_scan_error lake_scan_undeclared, through refuse_bind()
+/// @throws as refuse_bind() does, with lake_scan_undeclared
 [[nodiscard]] std::shared_ptr<bound_declaration const> bind_declared_scan(
   duckdb::ClientContext& context, std::optional<std::int64_t> scan_id);
 
+/// Deliberately not a std::exception: the binder would replace it with a text-only error.
+struct bind_refusal_signal {
+  lake::reason reason;
+  lake::phase phase;
+};
+
 /// Refuses the marker's bind: gives the refusal to the report of on_bind_refusal(), then throws.
+/// @throws bind_refusal_signal in a caller-owned transaction if the capture was taken
+///         between queries and no host query has begun since
+/// @throws lake_scan_error everywhere else
 [[noreturn]] void refuse_bind(duckdb::ClientContext& context, reason why, char const* what);
 
 /// The report of the statement @p context is running. A scan keeps it while it reads.
 [[nodiscard]] std::shared_ptr<statement_report> statement_report_of(duckdb::ClientContext& context);
 
+/// Fresh report for a Fragment lowered outside a SQL statement.
+[[nodiscard]] std::shared_ptr<statement_report> begin_statement_report(
+  duckdb::ClientContext& context);
+
 /// Report a refusal before the host binder replaces the error. An empty callback removes
 /// the handler. A throwing handler cannot replace the refusal.
 void on_bind_refusal(duckdb::ClientContext& context, std::function<void(outcome const&)> report);
+
+/// Hold the connection exclusively and catch bind_refusal_signal around the bind. Only the
+/// innermost capture can signal. Starting a host query disables signalling for the rest of
+/// the capture, including query-end callbacks. Do not acquire a capture in a host callback.
+class bind_refusal_capture {
+ public:
+  explicit bind_refusal_capture(duckdb::ClientContext& context);
+  ~bind_refusal_capture();
+  bind_refusal_capture(bind_refusal_capture const&)            = delete;
+  bind_refusal_capture& operator=(bind_refusal_capture const&) = delete;
+
+  struct refusal {
+    lake::reason reason;
+    lake::phase phase;
+  };
+  /// Recognizes only marker exceptions raised under this capture, without reading diagnostics.
+  [[nodiscard]] std::optional<refusal> refusal_of(std::exception const& failure) const noexcept;
+
+ private:
+  struct state;
+  std::unique_ptr<state> _state;
+};
 
 /// Notes @p why, in phase execution, as the cause of the running statement when it reads a
 /// declared scan. For a cause that is known only where the statement's failure is handled.
