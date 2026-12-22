@@ -40,7 +40,7 @@ only with their original values. In particular, if the table omits
 `file.format`, omit it in the request as well. Adding an explicit
 `file.format=parquet` to that request is rejected, even when the default
 format is Parquet. An explicit manifest codec remains in the SDK options
-and can prevent direct read eligibility.
+and does not by itself disqualify a direct read.
 
 Append tables may also specify Zstd data compression and a pair of
 `source.split.target-size` and `source.split.open-file-cost` properties,
@@ -83,10 +83,9 @@ consumer tests. Native SQL declines evolved snapshots, unrequested SDK
 dependencies, file predicates, mixed routes and non-independent splits.
 The bound projection retains all SQL residual inputs through visibility.
 
-With `SIRIUS_PAIMON_DV`, RAW files use SDK row selections and the existing
-visibility budget. INCLUDE is inverted only within the original file domain.
-Without this feature, RAW requires ALL. MERGE requires ALL even when the
-mask decoder is present, so every competing sequence is checked. Each
+Append and MERGE require ALL. With `SIRIUS_PAIMON_DV`, keyed RAW files
+can also use the SDK deletion vector to exclude original file positions
+within the existing visibility budget. MERGE checks every competing sequence. Each
 section preserves its sorted runs and file ordinals. The decoder checks
 key order across batches, files and sections before publishing the split.
 

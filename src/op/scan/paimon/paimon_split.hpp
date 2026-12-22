@@ -50,11 +50,7 @@ struct file {
   file_mapping mapping{};
 };
 struct append_split {
-  enum class eligibility { unknown, independent_append, merge, raw_dv, selected_append };
-  static bool uses_selection(eligibility route)
-  {
-    return route == eligibility::raw_dv || route == eligibility::selected_append;
-  }
+  enum class eligibility { unknown, independent_append, merge, raw_dv };
   int64_t snapshot_id, schema_id;
   std::size_t split_index;
   std::vector<field> fields;
@@ -71,8 +67,7 @@ struct append_split {
   bool mapped_append() const
   {
     return !files.empty() && !files.front().mapping.empty() &&
-           (admission == eligibility::independent_append ||
-            admission == eligibility::selected_append);
+           admission == eligibility::independent_append;
   }
 
   std::span<field const> projection() const
