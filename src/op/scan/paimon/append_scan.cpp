@@ -48,7 +48,7 @@ struct validator final : split_validator {
   {
     auto g = append_identity(info);
     if (!g || !ctx.contract || g->contract != ctx.contract || ctx.required.any() || !g->scan_id ||
-        !g->files || !g->rows || g->snapshot_id <= 0)
+        !g->files || (!g->rows && (g->raw_dv || g->merge)) || g->snapshot_id <= 0)
       throw std::invalid_argument("Invalid scheduled Paimon group");
     return {};
   }
@@ -98,7 +98,9 @@ void trace_decode(prepared_group const& g,
     std::ostringstream line;
     line << R"({"event":"decode","backend":"cudf","scan_id":)" << scan_id << R"(,"snapshot_id":)"
          << split.snapshot_id << R"(,"split_index":)" << split.split_index << R"(,"file_index":)"
-         << g.first_file + i << R"(,"rows":)" << f.row_count;
+         << g.first_file + i << R"(,"rows":)" << g.file_rows(i) << R"(,"file_rows":)"
+         << f.row_count;
+    if (!i && !g.row_groups) line << R"(,"device_read_bytes":0)";
     // One group measurement, never multiply it by the number of files.
     if (!i && g.metrics.device_read_bytes) {
       auto const& m = g.metrics;
@@ -688,7 +690,8 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
   std::function<std::shared_ptr<void const>(uint64_t)> reserve_resident,
   std::function<group_capacity()> available,
   std::function<void(std::shared_ptr<void const> const&)> notify_prepared,
-  uint64_t dv_capacity_bytes)
+  uint64_t dv_capacity_bytes,
+  std::optional<append_range> range)
 {
   return std::make_shared<append_source>(std::move(plan),
                                          contract,
@@ -703,6 +706,7 @@ std::shared_ptr<gpu_ingestible> make_append_scan(
                                                      std::move(reserve_resident),
                                                      std::move(available),
                                                      std::move(notify_prepared),
-                                                     dv_capacity_bytes});
+                                                     dv_capacity_bytes,
+                                                     range});
 }
 }  // namespace sirius::op::scan::paimon_parquet

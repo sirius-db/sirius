@@ -13,8 +13,16 @@
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 
 #include <functional>
+#include <optional>
 
 namespace sirius::op::scan::paimon_parquet {
+// Necessary closed BIGINT interval on a stable field ID. The caller still
+// evaluates the entire predicate. Only independent Append may use the hint.
+struct append_range {
+  int32_t field_id;
+  int64_t min, max;
+};
+
 // One grant from the execution budget. The caller retains its scan/plan owner
 // in this lease. An empty result signals transient pressure, never EOF.
 // Exceptions propagate unchanged. A budget abort (operation_canceled)
@@ -43,6 +51,9 @@ struct prepared_group final : group_owner, scan_info {
   uint64_t generation{}, unit{};
   std::size_t first_file{};
   group_size charge{};
+  // Grants and retry boundaries cover whole files, including skipped rows.
+  uint64_t selected_rows{};
+  uint64_t file_rows(size_t i) const;
   // The packed footer may narrow charge, but the original claim stays live.
   uint64_t granted_host{}, granted_device{};
   group_capacity available{};
@@ -85,7 +96,8 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
                                         group_limits limits,
                                         reserve_group const& reserve,
                                         io::ioctx_resolver const& resolve,
-                                        scan_manager::preparation_stop_token stop);
+                                        scan_manager::preparation_stop_token stop,
+                                        std::optional<append_range> range = std::nullopt);
 
 }  // namespace testing
 

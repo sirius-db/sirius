@@ -34,6 +34,7 @@ struct group_hooks {
   std::function<group_capacity()> available;
   std::function<void(std::shared_ptr<void const> const&)> notify_prepared{};
   uint64_t dv_capacity_bytes{};
+  std::optional<append_range> range{};
 };
 
 // The metadata worker reads each DV against the admitted original file positions.

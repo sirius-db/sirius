@@ -3,6 +3,7 @@
 
 #include "io/path_utils.hpp"
 #include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/key_range_pruning.hpp"
 #include "op/scan/paimon/append_packed_source.hpp"
 #include "op/scan/paimon/append_packing.hpp"
 #include "op/scan/paimon/field_mapping.hpp"
@@ -28,6 +29,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <system_error>
 #include <utility>
 
@@ -156,6 +158,17 @@ prepared_group::prepared_group(group_owner owner, std::vector<fadvise_entry> hin
   : group_owner(std::move(owner)), scan_info(std::move(hints))
 {
 }
+uint64_t prepared_group::file_rows(size_t i) const
+{
+  auto const& src = sources.at(i);
+  if (src.row_group_indices.size() == src.metadata->row_groups.size())
+    return src.metadata->num_rows;
+  uint64_t rows = 0;
+  for (auto index : src.row_group_indices)
+    rows += src.metadata->row_groups.at(index).num_rows;
+  return rows;
+}
+
 std::size_t prepared_group::estimated_bytes() const noexcept
 {
   auto const columns    = split->projection_count.value_or(split->fields.size());
@@ -165,6 +178,32 @@ std::size_t prepared_group::estimated_bytes() const noexcept
 }
 
 namespace {
+// Bind through the verified physical read, never through a target name
+// (a retired writer column may still have that name).
+std::optional<key_range_selection> select_groups(append_split const& split,
+                                                 append_range range,
+                                                 std::span<size_t const> order,
+                                                 pq::FileMetaData const& metadata,
+                                                 cudf::io::parquet_reader_options const& options)
+{
+  if (split.admission != append_split::eligibility::independent_append || range.min > range.max ||
+      std::ranges::find(split.partition, range.field_id, &partition_value::field_id) !=
+        split.partition.end())
+    return {};
+  auto fields = split.projection();
+  auto width  = split.mapped_append() ? order.size() : fields.size();
+  for (size_t i = 0; i < width; ++i) {
+    auto const& f = fields[order.empty() ? i : order[i]];
+    if (f.id != range.field_id || f.precision || f.signed_byte) continue;
+    key_range_column key{i, cudf::type_id::INT64, {range.min, range.max}};
+    std::vector<cudf::size_type> all(metadata.row_groups.size());
+    std::iota(all.begin(), all.end(), 0);
+    return row_groups_within_key_ranges(
+      metadata, all, std::span{&key, 1}, options.get_column_names(), width);
+  }
+  return {};
+}
+
 std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                                                  std::size_t first_file,
                                                  scan_contract_id contract,
@@ -172,8 +211,9 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                                                  group_size charge,
                                                  io::ioctx_resolver const& resolve,
                                                  scan_manager::preparation_stop_token stop,
-                                                 bool packed               = false,
-                                                 read_layout const* layout = nullptr)
+                                                 bool packed                       = false,
+                                                 read_layout const* layout         = nullptr,
+                                                 std::optional<append_range> range = {})
 {
   check_stop(stop);
   auto const granted_host   = charge.host_bytes;
@@ -301,7 +341,15 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                   leaves.size() == src.metadata->schema.size() - 1;
     int64_t remaining = f.file_size;
     int64_t offset    = 0;
+    if (std::cmp_greater(src.metadata->row_groups.size(), f.row_count))
+      throw std::runtime_error("Invalid Paimon row group count");
+    auto const selected =
+      range ? select_groups(*split, *range, order, *src.metadata, options) : std::nullopt;
+    cudf::size_type index = 0;
     for (auto const& rg : src.metadata->row_groups) {
+      auto const next = src.row_group_indices.size();
+      bool const read =
+        !selected || (next < selected->row_groups.size() && selected->row_groups[next] == index);
       check_stop(stop);
       // This decoder requires a nonempty lineage run for each row group.
       if (rg.num_rows <= 0 || rg.num_rows > f.row_count - offset ||
@@ -334,12 +382,12 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
           if (col.total_uncompressed_size <= 0)
             throw std::invalid_argument("Invalid Paimon uncompressed chunk size");
           auto const bytes = static_cast<uint64_t>(col.total_uncompressed_size);
-          if (fits) fits = admit_chunk(bytes, workspace_left, can_split);
+          if (read && fits) fits = admit_chunk(bytes, workspace_left, can_split);
         }
       }
-      src.row_group_indices.push_back(static_cast<cudf::size_type>(src.row_group_indices.size()));
-      if (split->admission != append_split::eligibility::raw_dv)
-        domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
+      if (read) src.row_group_indices.push_back(index);
+      if (read && !dv) domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
+      ++index;
       offset += rg.num_rows;
     }
     if (offset != f.row_count || src.metadata->num_rows != offset)
@@ -354,7 +402,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     if (split->admission == append_split::eligibility::raw_dv)
       domain->file_runs.push_back({domain->files.size(), 0, offset});
     domain->files.push_back({f.path, offset});
-    if (names.empty() || (direct && remaining < f.file_size)) {
+    if (names.empty() || src.row_group_indices.empty() || (direct && remaining < f.file_size)) {
       hints.push_back({src.datasource, {}});
       continue;
     }
@@ -390,17 +438,19 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   result->open_fds         = fds;
   result->footer_bytes     = footers;
   result->projected_chunks = limits.workspace_bytes - workspace_left;
-  for (auto const& src : sources)
-    result->row_groups += src.row_group_indices.size();
-  result->fd_errno     = pressure.error;
-  result->fd_retries   = pressure.retries;
-  result->shrink       = shrink;
-  result->buffer_limit = charge.decode_bytes() - limits.workspace_bytes;
-  result->sources      = std::move(sources);
-  result->options      = std::move(options);
-  result->order        = std::move(order);
-  result->positions    = row_lineage{row_position_state::identity, std::move(domain)};
-  result->positions.validate(charge.rows);
+  result->fd_errno         = pressure.error;
+  result->fd_retries       = pressure.retries;
+  result->shrink           = shrink;
+  result->buffer_limit     = charge.decode_bytes() - limits.workspace_bytes;
+  result->sources          = std::move(sources);
+  result->options          = std::move(options);
+  result->order            = std::move(order);
+  result->positions        = row_lineage{row_position_state::identity, std::move(domain)};
+  for (size_t i = 0; i < result->sources.size(); ++i) {
+    result->row_groups += result->sources[i].row_group_indices.size();
+    result->selected_rows += result->file_rows(i);
+  }
+  result->positions.validate(result->selected_rows);
   return result;
 }
 
@@ -418,7 +468,7 @@ class scheduled_group final : public scan_info {
                 value->first_file,
                 value->charge.files,
                 value->unit,
-                value->charge.rows,
+                value->selected_rows,
                 value->split->snapshot_id,
                 value->split->admission == append_split::eligibility::raw_dv,
                 value->split->admission == append_split::eligibility::merge,
@@ -512,7 +562,8 @@ std::unique_ptr<prepared_group> testing::prepare(std::shared_ptr<append_split co
                                                  group_limits limits,
                                                  reserve_group const& reserve,
                                                  io::ioctx_resolver const& resolve,
-                                                 scan_manager::preparation_stop_token stop)
+                                                 scan_manager::preparation_stop_token stop,
+                                                 std::optional<append_range> range)
 {
   check_stop(stop);
   if (!split || split->admission != append_split::eligibility::independent_append || !contract ||
@@ -524,8 +575,16 @@ std::unique_ptr<prepared_group> testing::prepare(std::shared_ptr<append_split co
   auto lease        = reserve(charge);
   if (!lease)
     throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-  return prepare_reserved(
-    {std::move(lease), std::move(split)}, first_file, contract, limits, charge, resolve, stop);
+  return prepare_reserved({std::move(lease), std::move(split)},
+                          first_file,
+                          contract,
+                          limits,
+                          charge,
+                          resolve,
+                          stop,
+                          false,
+                          nullptr,
+                          range);
 }
 
 #ifdef SIRIUS_PAIMON_MOR
@@ -698,6 +757,7 @@ static gpu_ingestible::preparation_source make_source(
                       progress,
                       layout,
                       prepared    = std::move(hooks.notify_prepared),
+                      range       = hooks.range,
                       dv_capacity = hooks.dv_capacity_bytes,
                       available   = std::move(hooks.available),
                       pending     = std::optional<append_progress::cursor>{},
@@ -791,6 +851,7 @@ static gpu_ingestible::preparation_source make_source(
        contract,
        limits,
        charge,
+       range,
        resolve,
        generation,
        start,
@@ -817,7 +878,8 @@ static gpu_ingestible::preparation_source make_source(
                                       resolve,
                                       stop,
                                       bool(progress),
-                                      layout.get());
+                                      layout.get(),
+                                      range);
         group->available        = snapshot;
         group->requested_files  = requested;
         group->reserve_attempts = attempts;
@@ -1001,8 +1063,19 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   auto result      = std::unique_ptr<decoded_group>(new decoded_group(std::move(group), mr));
   auto const& data = *result->input;
   std::vector<std::vector<cudf::io::text::byte_range_info>> ranges;
-  for (auto const& h : data.fadvise_hints())
-    ranges.push_back(h.ranges);
+  // An empty selection must never reach a reader as "all row groups".
+  // Keep original owners and file indices intact through stream retirement.
+  std::vector<parquet_source> active;
+  bool const mixed =
+    data.selected_rows && data.selected_rows != data.charge.rows &&
+    std::ranges::any_of(data.sources, [](auto const& s) { return s.row_group_indices.empty(); });
+  for (size_t i = 0; i < data.sources.size(); ++i) {
+    if (mixed) {
+      if (data.sources[i].row_group_indices.empty()) continue;
+      active.push_back(data.sources[i]);
+    }
+    ranges.push_back(data.fadvise_hints()[i].ranges);
+  }
   check_stop(stop);
   auto unjoined       = detail::prepare_unjoined_failure();
   auto trace          = std::getenv("SIRIUS_PAIMON_TRACE");
@@ -1010,12 +1083,18 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   auto const& mapping = data.split->files.at(data.first_file).mapping;
   auto resource       = ::cuda::mr::device_resource_ref{result->device};
   try {
-    if (mapping.empty() || !data.order.empty()) {
-      result->columns =
-        materialize_parquet_profiled(data.sources, data.options, ranges, stream, resource, metrics);
+    if (!data.selected_rows) {
+      if (metrics) metrics->decode_begin = parquet_read_metrics::clock::now();
+      std::vector<std::unique_ptr<cudf::column>> empty;
+      for (auto const& f : data.split->projection())
+        empty.push_back(cudf::make_empty_column(column_type(f)));
+      result->columns = std::make_unique<cudf::table>(std::move(empty));
+    } else if (mapping.empty() || !data.order.empty()) {
+      result->columns = materialize_parquet_profiled(
+        mixed ? active : data.sources, data.options, ranges, stream, resource, metrics);
       if (!result->columns) throw std::runtime_error("Missing Paimon decoded table");
     }
-    if (!mapping.empty()) {
+    if (data.selected_rows && !mapping.empty()) {
       result->pending = std::make_unique<decoded_group::assembly>();
       auto& work      = *result->pending;
       work.scalars.reserve(data.split->partition.size());
@@ -1030,7 +1109,7 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
       // With only constants, assembly is the first GPU submission.
       if (metrics && data.order.empty()) metrics->decode_begin = parquet_read_metrics::clock::now();
       assemble_columns(
-        mapping, data.order, work.decoded, work.output, data.charge.rows, constant, [&] {
+        mapping, data.order, work.decoded, work.output, data.selected_rows, constant, [&] {
           check_stop(stop);
         });
     }
@@ -1054,7 +1133,7 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
     throw rmm::out_of_memory{"Paimon output exceeds group grant"};
   auto const fields = data.split->projection();
   if (!result->columns ||
-      result->columns->num_rows() != static_cast<cudf::size_type>(data.charge.rows) ||
+      result->columns->num_rows() != static_cast<cudf::size_type>(data.selected_rows) ||
       result->columns->num_columns() != static_cast<cudf::size_type>(fields.size()))
     throw std::runtime_error("Paimon decoded shape mismatch");
   auto view = result->columns->view();

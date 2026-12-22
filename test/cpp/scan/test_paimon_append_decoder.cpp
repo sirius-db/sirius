@@ -44,6 +44,7 @@
 #include <duckdb.hpp>
 #include <parquet_extension.hpp>
 #include <utils/local_ioctx.hpp>
+#include <utils/tracking_local_ioctx.hpp>
 
 #include <atomic>
 #include <cstdlib>
@@ -72,6 +73,7 @@ struct fixture {
   int opened{};
   int stop_on{};
   bool pressure{};
+  std::optional<append_range> range;
   auto open(std::size_t first                         = 0,
             std::shared_ptr<cucascade::io::ioctx> ctx = sirius::test::make_test_local_ioctx())
   {
@@ -90,7 +92,8 @@ struct fixture {
         if (++opened == stop_on) cancel.request_stop();
         return ctx;
       },
-      sirius::scan_manager::preparation_stop_token{cancel.get_token()});
+      sirius::scan_manager::preparation_stop_token{cancel.get_token()},
+      range);
   }
 
   fixture()
@@ -150,6 +153,82 @@ void check_output(decoded_group const& batch, append_split const& split, std::si
     }
   }
   REQUIRE(pos == view.num_rows());
+}
+
+TEST_CASE("Paimon append prunes physical row groups without applying the residual",
+          "[scan][paimon_append][paimon_append_range]")
+{
+  fixture f;
+  f.write(5000, "ZSTD", "NULLIF(i + 100, 2150)");
+  f.range = append_range{41, 2148, 2148};
+  SECTION("closed boundaries keep both neighbours")
+  {
+    f.range->min = 2147;
+    auto group   = f.open();
+    REQUIRE(group->sources.at(0).row_group_indices == std::vector<int>{0, 1});
+    CHECK(group->selected_rows == 4096);
+  }
+  SECTION("missing, decimal, reversed and full hints do not remove groups")
+  {
+    f.range    = GENERATE(append_range{55, 0, 1},
+                       append_range{11, 100000, 100001},
+                       append_range{41, 1, 0},
+                       append_range{41, 100, 5099});
+    auto group = f.open();
+    CHECK(group->selected_rows == 5000);
+  }
+  SECTION("renamed physical key and reordered projection keep source positions and NULLs")
+  {
+    auto& split = *f.split;
+    auto writer = split.fields;
+    // The retired "unused" column has values i, not i + 100.
+    split.fields[1].name = "unused";
+    auto& file           = split.files.front();
+    file.schema_id       = 2;
+    file.mapping         = {{writer[0], writer[0]}, {split.fields[1], writer[1]}};
+    f.range              = append_range{41, 4100, 4100};
+    auto group           = f.open();
+    REQUIRE(group->sources.at(0).row_group_indices == std::vector<int>{1});
+    REQUIRE(group->positions.resolve(0) == std::pair{size_t{0}, int64_t{2048}});
+    rmm::cuda_stream stream;
+    auto batch = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
+    auto view  = batch->view();
+    REQUIRE(view.num_rows() == 2048);
+    CHECK(view.column(1).null_count() == 1);
+    CHECK(download<int64_t>(view.column(1).head(), 1).front() == 2148);
+  }
+  SECTION("unrelated groups and files do not issue data reads")
+  {
+    auto bulk = GENERATE(false, true);
+    f.write(5000, "ZSTD", "i+10000");
+    auto ctx = std::make_shared<sirius::test::tracking_local_ioctx>(bulk);
+    rmm::cuda_stream stream;
+    auto mr   = cudf::get_current_device_resource_ref();
+    auto read = [&](std::optional<append_range> hint, int rows, size_t groups) {
+      f.range    = hint;
+      auto group = f.open(0, ctx);
+      REQUIRE(group->charge.rows == 10000);
+      REQUIRE(group->row_groups == groups);
+      auto before = ctx->counts->bytes.load();
+      auto batch  = decode(std::move(group), stream, mr, {});
+      REQUIRE(batch->view().num_rows() == rows);
+      if (groups == 1) {
+        CHECK(batch->source().positions.resolve(0) == std::pair{size_t{1}, int64_t{2048}});
+        CHECK(download<int64_t>(batch->view().column(1).head(), 1).front() == 12048);
+      }
+      if (!groups) {
+        CHECK(batch->source().projected_chunks == 0);
+        CHECK(batch->view().column(0).type() == cudf::data_type{cudf::type_id::DECIMAL64, -2});
+      }
+      return ctx->counts->bytes.load() - before;
+    };
+    auto full = read(std::nullopt, 10000, 6);
+    auto some = read(append_range{41, 12048, 12048}, 2048, 1);
+    CHECK(some > 0);
+    CHECK(some < full);
+    CHECK(read(append_range{41, -5, -1}, 0, 0) == 0);
+    CHECK(f.lease.expired());
+  }
 }
 
 TEST_CASE("Paimon mapped append decodes writer names and synthesizes only explicit constants",
@@ -372,6 +451,32 @@ TEST_CASE(
     seed.reset();
     REQUIRE(f.lease.expired());
   };
+  SECTION("missing statistics keep only the uncertain group for a disjoint interval")
+  {
+    f.split->projection_count.reset();
+    f.range                                                   = append_range{41, -10, -1};
+    meta->row_groups.at(1).columns.at(0).meta_data.statistics = {};
+    publish();
+    auto input = f.open(0, ctx);
+    REQUIRE(input->sources.at(0).metadata.get() == meta.get());
+    CHECK(input->sources.at(0).row_group_indices == std::vector<int>{1});
+  }
+  SECTION("unordered groups that each contain a match all survive")
+  {
+    f.split->projection_count.reset();
+    f.range = append_range{41, 5, 5};
+    publish();
+    CHECK(f.open(0, ctx)->selected_rows == 5000);
+  }
+  SECTION("pruning cannot hide a malformed column chunk")
+  {
+    f.split->projection_count.reset();
+    f.range                      = append_range{41, -10, -1};
+    last.total_uncompressed_size = 0;
+    publish();
+    REQUIRE_THROWS_AS(f.open(0, ctx), std::invalid_argument);
+    CHECK(f.lease.expired());
+  }
   SECTION("dictionary starts the range and unused columns are not charged")
   {
     last.data_page_offset                                                 = bytes - 1;
