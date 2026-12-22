@@ -274,6 +274,26 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
   auto& state = input.global_state.Cast<SiriusGlobalSourceState>();
   if (state.finished) { return duckdb::SourceResultType::FINISHED; }
 
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  // A failed BEGIN can leave the physical operator alive in an unpolled
+  // Submit result. Own the one-shot native plan on this task's stack.
+  decltype(validated_sirius_plan_) native;
+  if (!state.result && contains_paimon_scan(source_policy_)) {
+    if (!state.sirius_context)
+      throw duckdb::InvalidInputException("Missing Paimon runtime");
+    if (state.sirius_context->prepare_paimon(context, *this)) {
+      native = std::move(validated_sirius_plan_);
+    } else {
+      duckdb::SiriusContext::CpuFallbackGuard guard(context.client);
+      state.result.emplace(run_cpu_fallback_plan(
+        context.client, *cpu_fallback_prepared_, state.cpu_executor));
+    }
+  }
+  auto& validated = native ? native : validated_sirius_plan_;
+#else
+  auto& validated = validated_sirius_plan_;
+#endif
+
   // Lazy execution: run the GPU query on first GetData call.
   if (!state.result) {
     SIRIUS_LOG_INFO("Transparent GPU execution: executing query");
@@ -316,7 +336,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         }
         window.emplace(*state.sirius_context, context.client, "transparent_execution");
       }
-      if (!validated_sirius_plan_ && !logical_plan_ && query_sql_.empty()) {
+      if (!validated && !logical_plan_ && query_sql_.empty()) {
         throw duckdb::ExecutorException(
           "Transparent GPU execution is missing the logical plan template");
       }
@@ -345,7 +365,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           !read_view_injection.IsNull()) {
         read_view_injection_stage = read_view_injection.ToString();
       }
-      if (validated_sirius_plan_) {
+      if (validated) {
         duckdb::Value inject_registry_change;
         if (state.sirius_context &&
             context.client.TryGetCurrentSetting("sirius_test_inject_pin_registry_change",
@@ -359,13 +379,13 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
                                      : planned_epoch;
         if (current_epoch == planned_epoch && read_view_injection_stage != "execute" &&
             read_view_injection_stage != "execute_copy_fails") {
-          sirius_plan = std::move(validated_sirius_plan_);
+          sirius_plan = std::move(validated);
           if (state.sirius_context) {
             state.sirius_context->adopt_distributed_query(context.client,
                                                           validated_distributed_query_);
           }
         } else {
-          validated_sirius_plan_.reset();
+          validated.reset();
           SIRIUS_LOG_INFO(
             "Transparent execution: discarding finalize-validated Sirius plan (pinned registry "
             "changed: epoch {} -> {})",

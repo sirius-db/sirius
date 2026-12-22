@@ -13,7 +13,7 @@
 
 namespace sirius::planner {
 // A whole MOR group must fit the qualified HOST and compressed-input
-// envelopes. Each positive-sized file also reserves one full footer.
+// envelopes. Each footer reservation is bounded by its Parquet envelope.
 inline constexpr uint64_t merge_host       = 80ULL << 20;
 inline constexpr uint64_t merge_compressed = 64ULL << 20;
 inline constexpr uint64_t merge_footer     = 2ULL << 20;

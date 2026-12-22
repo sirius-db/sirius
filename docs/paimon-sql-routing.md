@@ -96,13 +96,21 @@ this check.
 
 ## Host memory and open files
 
+An undriven DuckDB submission keeps the bound logical plan without reserving
+HOST memory. The first source task waits in a cancellable FIFO before
+sizing its HOST reservation. At most `max_concurrent_queries` such statements
+per runtime can size or hold a reservation. The scans in a statement share
+one place until the last reference releases the reservation. Waiting takes
+neither a GPU execution slot nor a planning permit. Other sources do not
+enter this queue. The queue does not guarantee memory availability.
+
 Sirius requests one HOST reservation before the SDK returns the file plan.
 It limits each HOST space by its stop and trigger thresholds and leaves at
 least one allocator block per GPU downgrade worker below the reservation
 limit. The statement uses the smaller of its configured query share and the
 remaining room on the selected NUMA node, rounded down to whole blocks.
-The allocator already counts outstanding reservations in usage. Planning
-can overlap even with one execution slot. After the allocator grants the
+The allocator already counts outstanding reservations in usage. Other
+HOST users can still change the available space. After the allocator grants the
 request, Sirius rechecks the node and the remaining space before binding
 the SDK plans. A stale grant that consumes the protected slack or the
 unspent portion of this query share rolls back. This check does not

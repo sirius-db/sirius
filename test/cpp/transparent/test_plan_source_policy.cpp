@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "exec/query_admission.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/sink.hpp"
@@ -68,12 +69,14 @@
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <parquet_extension.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace sirius::transparent;
@@ -1795,6 +1798,45 @@ TEST_CASE("Paimon dynamic SDK shares protect input progress across preparation w
   CHECK(r.sdk_pool(1) > 16 * mib);
 }
 
+TEST_CASE("Paimon dynamic planning slot follows the last HOST reservation owner",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  namespace sm    = sirius::scan_manager;
+  using admission = sirius::exec::query_admission;
+  admission queue;
+  sm::test::test_reservation_provider provider;
+  auto const host = sm::memory_space_id{cucascade::memory::Tier::HOST, 0};
+  // Two scans share one statement reservation. An execution-side reference
+  // can still own that reservation after the planner has dropped its ledger.
+  std::vector<sm::scan_envelope> scans{{{}, {provider.grant_bytes}, true}, {{}, {0}, true}};
+  std::shared_ptr<void const> plan;
+  {
+    sm::preparation_ledger ledger(provider);
+    auto permit = queue.acquire(admission::access::query, [] {});
+    REQUIRE(ledger.admit(scans, host).deferred);
+    ledger.hold_until_release(std::make_shared<admission::permit>(std::move(permit)));
+    CHECK_THROWS_AS(ledger.hold_until_release(std::make_shared<int>()), std::logic_error);
+    plan = ledger.reservation_lifetime();
+    ledger.close();
+  }
+  REQUIRE(provider.outstanding() == 1);
+  REQUIRE(queue.snapshot().active_queries == 1);
+  // The first check runs before enqueue. Cancel only after the caller
+  // really blocked on the outstanding grant.
+  struct cancelled {};
+  CHECK_THROWS_AS(queue.acquire(admission::access::query, [&] {
+                    if (queue.snapshot().queued_queries) throw cancelled{};
+                  }),
+                  cancelled);
+  CHECK(queue.snapshot().queued_queries == 0);
+  CHECK(queue.snapshot().active_queries == 1);
+  plan.reset();
+  CHECK(provider.outstanding() == 0);
+  CHECK(queue.snapshot().active_queries == 0);
+  CHECK(queue.snapshot().completed_queries == 1);
+  CHECK(queue.acquire(admission::access::query, [] {}));
+}
+
 TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
           "[transparent][policy][paimon_sql_policy]")
 {
@@ -2259,6 +2301,60 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     CHECK(failed->RowCount() == 0);
   }
   rows(join, expected);  // A new attempt must not inherit cancellation.
+  {
+    // Keep A undriven on the thread that will synchronously execute B.
+    // Check before B so even an eager reservation regression fails promptly.
+    fixture.run_ok("SET threads=1");
+    duckdb::Connection a(*fixture.db);
+    for (auto sql : {"SET gpu_execution=true",
+                     "SET enable_paimon_gpu=true",
+                     "SET enable_duckdb_fallback=false"})
+      REQUIRE_FALSE(a.Query(sql)->HasError());
+    paimon_envelopes probe(*context);
+    auto held = a.Submit(scan(1));
+    REQUIRE_FALSE(held->HasError());
+    REQUIRE(probe.calls == 0);
+    rows(scan(2), {{"1"}, {"1"}, {"3"}});
+    REQUIRE(probe.calls == 1);
+    held->Complete();
+    REQUIRE_FALSE(held->HasError());
+    CHECK(fixture.collect_rows(*held) == std::vector<std::vector<std::string>>{{"1"}, {"1"}});
+    REQUIRE(probe.calls == 2);
+    auto dropped = a.Submit(scan(2));
+    REQUIRE_FALSE(dropped->HasError());
+    dropped.reset();
+    REQUIRE(probe.calls == 2);
+  }
+  rows(join, expected);
+  {
+    // One worker executes A in the background while the caller retains
+    // its unpolled error. B must not wait for A's result to be destroyed.
+    fixture.run_ok("SET threads=2");
+    duckdb::Connection a(*fixture.db);
+    for (auto sql : {"SET gpu_execution=true",
+                     "SET enable_paimon_gpu=true",
+                     "SET enable_duckdb_fallback=false",
+                     "SET sirius_test_internal_start_mode='invalid'"})
+      REQUIRE_FALSE(a.Query(sql)->HasError());
+    // Same watchdog as the integration stream gate, only for this already
+    // warmed fixture. Neither admission nor release depends on the timer.
+    constexpr auto watchdog = std::chrono::seconds(10);
+    fixture.run_ok(
+      "SET max_execution_time=" +
+      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(watchdog).count()));
+    auto pending = a.Submit(scan(1));
+    REQUIRE_FALSE(pending->HasError());
+    auto const deadline = std::chrono::steady_clock::now() + watchdog;
+    while (!a.context->IsInterrupted() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    REQUIRE(a.context->IsInterrupted());
+    rows(scan(2), {{"1"}, {"1"}, {"3"}});
+    pending->Complete();
+    REQUIRE(pending->HasError());
+    CHECK(pending->GetError().find("sirius_test_internal_start_mode") != std::string::npos);
+    fixture.run_ok("RESET max_execution_time");
+  }
+  fixture.run_ok("RESET threads");
   fixture.run_ok("SET enable_duckdb_fallback=true");
 #else
   auto denied      = con.Query(join);

@@ -31,6 +31,7 @@
 
 namespace duckdb {
 class PreparedStatementData;
+class SiriusContext;
 }  // namespace duckdb
 
 namespace sirius::transparent {
@@ -79,6 +80,7 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   std::string GetName() const override { return "SIRIUS_GPU_EXECUTION"; }
 
  private:
+  friend class duckdb::SiriusContext;
   /// A reusable copy of the optimized logical plan.
   /// DuckDB can execute the same prepared physical operator multiple times, so
   /// we rebuild a fresh Sirius physical plan from this template for each run.

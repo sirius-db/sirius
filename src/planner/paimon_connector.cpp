@@ -85,6 +85,7 @@ struct retained_scan final : duckdb::FunctionData {
   size_t slot;
   fd_snapshot descriptors{};
   paimon_host_guard host_guard{};
+  std::shared_ptr<void> statement_permit;
   uint64_t fd_reserved{}, fd_query_limit{}, max_live_groups{};
   uint64_t host_available{}, host_share{}, host_retained{}, host_block{}, downgrade_workers{};
   uint64_t pool_bytes{}, cpus{}, workers{}, threads{}, scans{}, dv_scans{};
@@ -468,7 +469,7 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
     scan.budget->register_plan(scan.slot, {});
     return result;
   }
-#ifdef SIRIUS_PAIMON_READ_PLAN
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
   if (result->admission == decision::missing_split_eligibility)
     throw paimon_read_plan_declined("Paimon missing_split_eligibility");
   if (result->admission == decision::empty)
@@ -516,7 +517,9 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
   return sm::preparation_request{
     {{}, {budget.host_request(data.slot)}, true},
     [&data, &context](sm::preparation_ledger& ledger) {
+      data.budget->prepare(ledger);
       if (data.slot == 0) {
+        ledger.hold_until_release(std::move(data.statement_permit));
         auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
         if (!runtime) throw duckdb::InvalidInputException("Missing Paimon runtime");
         auto hosts =
@@ -525,7 +528,6 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
         data.host_guard.check(hosts.front()->get_id().device_id,
                               hosts.front()->get_available_memory());
       }
-      data.budget->prepare(ledger);
     },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
@@ -681,6 +683,20 @@ plan_ptr copy_paimon_query(plan_ptr& root,
   auto n = guard.scans.size();
   if (!n || n != request.inputs.size())
     throw duckdb::NotImplementedException("Paimon requires all original scans");
+  auto copy = root->Copy(context);
+  guard.fill(copy, copy, binder);
+  for (auto& scan : guard.scans)
+    if (scan.candidate) throw duckdb::InvalidInputException("Lost Paimon scan during plan copy");
+  return copy;
+}
+
+// Resolve volatile HOST and file headroom only after the statement reaches the front
+// of its queue. The optimizer copy owns only the verified bindings and projections.
+void admit_paimon_query(duckdb::LogicalOperator& root,
+                        size_t n,
+                        duckdb::ClientContext& context,
+                        std::shared_ptr<void> permit)
+{
   std::vector<paimon_query_budget::scan_limit> slots(n);
   std::vector<retained_scan*> scans(n);
   auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -711,14 +727,21 @@ plan_ptr copy_paimon_query(plan_ptr& root,
                              },
                              {target.device_id, available});
   size_t dv = 0, merges = 0;
-  for (auto& item : guard.scans) {
-    auto& get  = item.candidate->Cast<duckdb::LogicalGet>();
-    auto& scan = dynamic_cast<retained_scan&>(*get.bind_data);
-    if (scans.at(scan.slot)) throw duckdb::InvalidInputException("Repeated Paimon binding");
-    scans[scan.slot] = &scan;
-    dv += scan.route == paimon_split_decision::raw_dv;
-    merges += scan.route == paimon_split_decision::merge;
-  }
+  auto visit = [&](auto& self, duckdb::LogicalOperator& node) -> void {
+    if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+      auto& get  = node.Cast<duckdb::LogicalGet>();
+      auto& scan = dynamic_cast<retained_scan&>(*get.bind_data);
+      if (scans.at(scan.slot)) throw duckdb::InvalidInputException("Repeated Paimon binding");
+      scans[scan.slot] = &scan;
+      dv += scan.route == paimon_split_decision::raw_dv;
+      merges += scan.route == paimon_split_decision::merge;
+    }
+    for (auto& child : node.children)
+      self(self, *child);
+  };
+  visit(visit, root);
+  if (scans.empty() || std::ranges::find(scans, nullptr) != scans.end())
+    throw duckdb::InvalidInputException("Lost Paimon binding");
   auto const headroom = file_headroom();
   auto const fd =
     resources.source_handles(headroom.free, config.max_concurrent_queries(), n, dv, merges);
@@ -791,11 +814,7 @@ plan_ptr copy_paimon_query(plan_ptr& root,
     options.max_inflight_dv_jobs);
   for (auto* scan : scans)
     scan->budget = budget;
-  auto copy = root->Copy(context);
-  guard.fill(copy, copy, binder);
-  for (auto& scan : guard.scans)
-    if (scan.candidate) throw duckdb::InvalidInputException("Lost Paimon scan during plan copy");
-  return copy;
+  scans.front()->statement_permit = std::move(permit);
 }
 }  // namespace sirius::planner
 

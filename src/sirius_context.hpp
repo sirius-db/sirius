@@ -88,9 +88,14 @@ class distributed_session;
 class exchange_service;
 }  // namespace sirius::exchange
 
+namespace sirius::transparent {
+class PhysicalSiriusExecution;
+}  // namespace sirius::transparent
+
 namespace duckdb {
 
 class Connection;
+class ExecutionContext;
 class QueryResult;
 
 /// \brief Per-connection Sirius state, registered on every ClientContext under
@@ -646,6 +651,10 @@ class SiriusContext : public ClientContextState {
                                     PreparedStatementData& prepared_statement,
                                     PreparedStatementMode mode) final;
 
+  // Called only by the first source task. False selects the original bound CPU plan.
+  bool prepare_paimon(ExecutionContext& execution,
+                      const sirius::transparent::PhysicalSiriusExecution& op);
+
   /// \brief Called on each execute of a reusable prepared statement. Requests a
   /// rebind for Sirius-backed plans so GPU eligibility is re-decided with current
   /// stats.
@@ -1194,6 +1203,8 @@ class SiriusContext : public ClientContextState {
 
   mutable std::mutex mutex_;
   sirius::exec::query_admission admission_;
+  // Separate from execution permits. Only native Paimon uses a HOST planning queue.
+  std::unique_ptr<sirius::exec::query_admission> paimon_admission_;
   // See runtime_health: latched when a mandatory cleanup step fails.
   std::atomic<bool> runtime_unavailable_{false};
   void release_resources() noexcept;

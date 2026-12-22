@@ -2,6 +2,8 @@
 #pragma once
 #include <duckdb/planner/logical_operator.hpp>
 
+#include <memory>
+
 namespace duckdb {
 class Binder;
 class BoundTableFunction;
@@ -10,6 +12,10 @@ struct FunctionData;
 namespace sirius::planner {
 struct connector;
 struct paimon_sql_request;
+void admit_paimon_query(duckdb::LogicalOperator&,
+                        size_t,
+                        duckdb::ClientContext&,
+                        std::shared_ptr<void>);
 connector const* lookup_paimon(duckdb::BoundTableFunction const&,
                                duckdb::FunctionData const*,
                                duckdb::ClientContext&);
