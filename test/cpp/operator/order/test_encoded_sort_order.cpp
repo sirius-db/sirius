@@ -36,8 +36,8 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -738,19 +738,18 @@ TEST_CASE("encoded sort order: working memory is bounded and freed", "[encoded_s
   // Counts every allocation the sort makes: it must take all its memory from the resource it is
   // given.
   rmm::mr::statistics_resource_adaptor counted{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
-  const rmm::device_async_resource_ref mr{counted};
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
+  const ::cuda::mr::device_resource_ref mr{counted};
   // What the sort takes from anywhere else comes from the current device resource. Its upstream
   // is a copy of the resource that was current, not a reference to it: that would point into
   // the slot the guard below replaces.
   rmm::mr::statistics_resource_adaptor ambient{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
-  sirius::test::tracked_scan_resource elsewhere(rmm::device_async_resource_ref{ambient}, stream);
+    ::cuda::mr::any_device_resource{cudf::get_current_device_resource_ref()}};
+  sirius::test::tracked_scan_resource elsewhere(::cuda::mr::device_resource_ref{ambient}, stream);
   struct resource_guard {
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous;
+    ::cuda::mr::any_device_resource previous;
     ~resource_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
-  } guard{cudf::set_current_device_resource(
-    ::cuda::mr::any_resource<::cuda::mr::device_accessible>{elsewhere})};
+  } guard{cudf::set_current_device_resource(::cuda::mr::any_device_resource{elsewhere})};
   std::mt19937 rng(31);
   const cudf::size_type rows = 300000;
   // Histograms and other per-sort scratch of the radix sort, not proportional to the rows.

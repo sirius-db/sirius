@@ -24,8 +24,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <atomic>
@@ -111,7 +110,7 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
     cudf::table_view const& table,
     std::vector<cudf::size_type> const& cuts,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    ::cuda::mr::device_resource_ref mr);
 
   struct range_size {
     std::size_t rows   = 0;
