@@ -48,7 +48,7 @@ int sirius_test_c_substrait(void)
   CHECK(sirius_schema_field_count(sirius_plan_node_schema(root)) == 1);
   CHECK(sirius_schema_field(sirius_plan_node_schema(root), 0, &field, NULL) == SIRIUS_SUCCESS);
   CHECK(field.name_size == 2 && memcmp(field.name, "id", 2) == 0);
-  CHECK(field.type == SIRIUS_TYPE_INT64 && field.nullable == 1);
+  CHECK(field.type == SIRIUS_TYPE_INT64 && field.nullable == SIRIUS_FIELD_NULLABLE);
 
   for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
     for (diagnostic = 0; diagnostic != 2; ++diagnostic) {
