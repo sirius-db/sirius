@@ -1721,6 +1721,7 @@ enum class stop_at {
   none,
   start,
   schema_probe,
+  snapshot_probe,
   manifest_open,
   seek,
   position,
@@ -1732,8 +1733,10 @@ enum class stop_at {
 struct planning_observation {
   std::stop_source stop;
   std::function<void()> after_read;
-  stop_at point             = stop_at::none;
-  bool io_after_stop        = false;
+  stop_at point      = stop_at::none;
+  bool io_after_stop = false;
+  bool hint_opened   = false;
+  std::vector<std::string> snapshot_probes;
   bool retired_with_modules = false;
 };
 
@@ -1814,11 +1817,17 @@ struct observed_filesystem final : paimon::FileSystem {
   paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& name) const override
   {
     obs.io_after_stop |= obs.stop.stop_requested();
-    return local->GetFileStatus(name);
+    auto result = local->GetFileStatus(name);
+    if (fs::path(name).parent_path().filename() == "snapshot") {
+      obs.snapshot_probes.push_back(name);
+      if (obs.point == stop_at::snapshot_probe) obs.stop.request_stop();
+    }
+    return result;
   }
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& name) const override
   {
     obs.io_after_stop |= obs.stop.stop_requested();
+    obs.hint_opened |= name.ends_with("/snapshot/EARLIEST") || name.ends_with("/snapshot/LATEST");
     auto input = local->Open(name);
     if (!input.ok() || fs::path(name).parent_path().filename() != "manifest") return input;
     if (obs.point == stop_at::sdk_cancelled) return Status::Cancelled("independent SDK failure");
@@ -1863,6 +1872,17 @@ TEST_CASE("Paimon retires the filesystem before modules on every planning exit",
     p.metadata.snapshot_id.reset();
     REQUIRE(run()->admission == paimon_append_plan::decision::empty);
   }
+  SECTION("Both snapshot boundaries use the bound listing without opening global hints")
+  {
+    auto const snapshot    = GENERATE(1, 2);
+    p.metadata.snapshot_id = snapshot;
+    auto plan              = run();
+    REQUIRE(plan->snapshot_id == snapshot);
+    REQUIRE(plan->splits.at(0).files.size() == static_cast<size_t>(snapshot));
+    auto const bound = (p.root / "snapshot" / ("snapshot-" + std::to_string(snapshot))).string();
+    CHECK(obs.snapshot_probes == std::vector<std::string>(2, bound));
+    CHECK_FALSE(obs.hint_opened);
+  }
   SECTION("expired")
   {
     p.metadata.snapshot_id = 42;
@@ -1872,6 +1892,7 @@ TEST_CASE("Paimon retires the filesystem before modules on every planning exit",
   {
     obs.point = GENERATE(stop_at::start,
                          stop_at::schema_probe,
+                         stop_at::snapshot_probe,
                          stop_at::manifest_open,
                          stop_at::seek,
                          stop_at::position,

@@ -447,11 +447,12 @@ class planning_filesystem final : public paimon::FileSystem {
     }
 #endif
     PAIMON_RETURN_NOT_OK(check_thread());
-    // Hints are outside this bound view. The SDK retries missing hints, then
-    // asks ListDir for the available versions.
-    if (name == table_ / "snapshot" / "LATEST" || name == table_ / "snapshot" / "EARLIEST")
-      return Status::IOError("No hints in a bound scan");
     if (error_) return *error_;
+    // The bound view has no global hints. An empty hint makes SnapshotManager
+    // use our checked single-snapshot ListDir without retrying a read error.
+    if (name == table_ / "snapshot" / "LATEST" || name == table_ / "snapshot" / "EARLIEST")
+      return std::unique_ptr<paimon::InputStream>(
+        std::make_unique<paimon::ByteArrayInputStream>("", 0));
     try {
       auto result = admit(name);
       if (!result.ok()) error_ = result.status();
