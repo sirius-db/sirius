@@ -128,25 +128,58 @@ class dense_count_layout {
   ::cuda::stream_ref stream,
   ::cuda::mr::device_resource_ref mr);
 
+/** @brief One accumulate launch: a batch, restricted to a window of histogram slots. */
+struct dense_count_launch {
+  static constexpr std::uint64_t whole_domain = std::numeric_limits<std::uint64_t>::max();
+
+  /// Position of the batch among those its side was accumulated from.
+  std::size_t batch;
+  /// First slot of the window.
+  std::uint64_t window_lo = 0;
+  /// Slots in the window; whole_domain when the launch adds every key.
+  std::uint64_t window_slots = whole_domain;
+
+  [[nodiscard]] bool operator==(dense_count_launch const&) const = default;
+};
+
 /** @brief Accumulate preserved-key multiplicities and counted matches in direct-address histograms.
  */
 class dense_count_state {
  public:
+  /**
+   * @param window_bytes Histogram bytes one accumulation pass may touch once a side carries at
+   *        least eight contributing rows per slot; a larger histogram is accumulated in that many
+   *        windows, unless that takes more than eight. Defaults to the device's L2 size; 0
+   *        disables windows.
+   */
   dense_count_state(dense_count_layout const& layout,
                     ::cuda::stream_ref stream,
-                    ::cuda::mr::device_resource_ref mr);
+                    ::cuda::mr::device_resource_ref mr,
+                    std::optional<std::size_t> window_bytes = std::nullopt);
 
-  /** @brief Accumulate non-NULL preserved keys, which must lie in the histogram domain. */
-  void accumulate_preserved(cudf::column_view const& keys, ::cuda::stream_ref stream);
-
-  /** @brief Accumulate in-domain counted keys.
+  /** @brief Accumulate every batch of non-NULL preserved keys, which must lie in the domain.
    *
-   * @param count_argument COUNT argument column, absent for COUNT(*). Only its validity is read,
-   *        and it must have the same length as @p keys.
+   * Synchronizes @p stream whenever the side's row count admits windows, to read where each
+   * batch's keys lie, even when that check then takes one pass.
+   *
+   * @return The launches made, in order.
    */
-  void accumulate_counted(cudf::column_view const& keys,
-                          std::optional<cudf::column_view> const& count_argument,
-                          ::cuda::stream_ref stream);
+  std::vector<dense_count_launch> accumulate_preserved(std::vector<cudf::column_view> const& keys,
+                                                       ::cuda::stream_ref stream);
+
+  /** @brief Accumulate every batch of in-domain counted keys.
+   *
+   * Synchronizes @p stream whenever the side's row count admits windows, to read where each
+   * batch's keys lie, even when that check then takes one pass.
+   *
+   * @param count_arguments COUNT argument column per batch, each absent for COUNT(*), or empty
+   *        when none is. Only validity is read, and each must have its key batch's length.
+   * @return The launches made, in order.
+   */
+  std::vector<dense_count_launch> accumulate_counted(
+    std::vector<cudf::column_view> const& keys,
+    std::vector<std::optional<cudf::column_view>> const& count_arguments,
+    ::cuda::stream_ref stream);
 
   /** @brief Emit `[key, BIGINT count]`, validating products when @p bounds allows overflow. */
   [[nodiscard]] std::unique_ptr<cudf::table> emit(cudf::data_type key_type,
@@ -177,6 +210,8 @@ class dense_count_state {
 
   dense_count_layout _layout;
   bins_variant _bins;
+  std::size_t _window_bytes;
+  ::cuda::mr::device_resource_ref _mr;
 };
 
 /** @brief Build the `[key, BIGINT count]` table holding only the preserved-side NULL group.

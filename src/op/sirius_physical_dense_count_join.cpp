@@ -635,12 +635,20 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
       preserved_null_keys,
       counted_rows);
     dense_count_state state(*layout, stream, mr);
-    for (auto const& col : preserved_keys) {
-      state.accumulate_preserved(col, stream);
-    }
-    for (std::size_t i = 0; i < counted_keys.size(); ++i) {
-      state.accumulate_counted(counted_keys[i], counted_values[i], stream);
-    }
+    auto const windowed = [](std::vector<dense_count_launch> const& launches) {
+      return std::ranges::count_if(launches, [](dense_count_launch const& launch) {
+        return launch.window_slots != dense_count_launch::whole_domain;
+      });
+    };
+    auto const preserved_launches = state.accumulate_preserved(preserved_keys, stream);
+    auto const counted_launches   = state.accumulate_counted(counted_keys, counted_values, stream);
+    SIRIUS_LOG_INFO(
+      "[dense_count_join] accumulated preserved batches in {} launches ({} windowed), counted "
+      "batches in {} launches ({} windowed)",
+      preserved_launches.size(),
+      windowed(preserved_launches),
+      counted_launches.size(),
+      windowed(counted_launches));
     output = state.emit(key_type, semantics, preserved_null_keys, bounds, stream, mr);
   } else {
     chosen = strategy::SPARSE;
