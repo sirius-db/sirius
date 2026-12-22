@@ -1,6 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
-#include "op/scan/paimon/paimon_split.hpp"
 #include "op/scan/paimon/sdk_merge_plan.hpp"
 
 namespace {
@@ -12,6 +11,23 @@ struct input_file {
   auto const& FileMeta() const { return *this; }
   std::string_view FileFormat() const { return "parquet"; }
   bool GetDeletionVector() const { return masked; }
+};
+struct scheduled_split {
+  struct field {
+    std::string name;
+  };
+  struct partition_value {
+    int32_t field_id;
+    std::optional<int64_t> value;
+  };
+  struct file {
+    std::string path;
+    int64_t file_size, row_count, schema_id;
+  };
+  std::vector<field> fields;
+  std::vector<partition_value> partition;
+  std::vector<file> files;
+  auto const& projection() const { return fields; }
 };
 struct split_input {
   using type = paimon::SplitReadPlan::ReadType;
@@ -35,13 +51,11 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
   input.files         = {{"/late"}, {"/delta"}, {"/early"}};
   input.parts         = {{3, Literal(int64_t{10})}, {2, Literal(int64_t{10})}};
   input.info.sections = {{{{{2, 0}}, {{1}}}}};
-  append_split plan{};
+  scheduled_split plan;
   plan.fields.resize(4);
-  plan.fields[0].name   = "key";
-  plan.fields[3].name   = "value";
-  plan.partition        = {{3, 10}, {2, 10}};
-  plan.projection_count = 4;
-  plan.fields.resize(6);
+  plan.fields[0].name = "key";
+  plan.fields[3].name = "value";
+  plan.partition      = {{3, 10}, {2, 10}};
   for (auto const& f : input.files)
     plan.files.push_back({f.file_path, f.file_size, f.row_count, f.schema_id});
   auto build  = [&] { return make_merge_layout(input, 2, plan); };
@@ -57,6 +71,11 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
     CHECK(layout.names[1] == "value");
     CHECK(layout.files[2].path == "/early");
     CHECK(layout.decoded_bounds);
+  }
+  SECTION("missing projected value")
+  {
+    plan.fields.pop_back();
+    reject();
   }
   SECTION("equal values with swapped field IDs")
   {
