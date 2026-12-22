@@ -84,7 +84,8 @@ void check_sequence_locked(local_channel::state const& st, std::optional<std::ui
 void handle_send_outcome(detail::ingress_outcome const& outcome)
 {
   switch (outcome.result) {
-    case ingress_result::would_block: throw exchange_would_block{};
+    case ingress_result::would_block:
+      throw sirius::internal_exception("local exchange: unexpected refusal after admission");
     case ingress_result::accepted:
     case ingress_result::dropped_detached: return;
     case ingress_result::failed: std::rethrow_exception(outcome.error);
@@ -124,6 +125,30 @@ detail::ingress_outcome send_validated(local_channel& channel,
   }
   // The cleanup needs the cause even without named return value optimization.
   return detail::ingress_outcome{result};
+}
+
+// Only a refusal by this reservation is retryable. A callback or a stored
+// failure can carry the same exception, including before preparation starts.
+template <class Prepare>
+void send_owned(local_channel& channel,
+                local_channel::state& st,
+                std::shared_ptr<cucascade::data_batch>* raw,
+                std::optional<std::uint64_t> sequence,
+                Prepare prepare)
+{
+  try {
+    auto slot = st.reserve_for_send(raw);
+    if (slot) {
+      auto payload = prepare();
+      handle_send_outcome(
+        send_validated(channel, st, payload.batch, payload.footprint(), sequence, *slot));
+      return;
+    }
+  } catch (exchange_would_block const&) {
+    std::throw_with_nested(
+      sirius::internal_exception("local exchange: nested capacity error during send"));
+  }
+  throw exchange_would_block{};
 }
 
 }  // namespace
@@ -171,30 +196,23 @@ ingress_result local_channel::try_send_from(
 void local_channel::send(std::shared_ptr<cucascade::data_batch>&& batch,
                          std::optional<std::uint64_t> sequence)
 {
-  auto slot    = _state->reserve_or_throw(&batch);
-  auto ready   = prepare_local_handoff(std::move(batch));
-  auto payload = std::move(ready).take();
-  handle_send_outcome(
-    send_validated(*this, *_state, payload.batch, payload.footprint(), sequence, slot));
+  send_owned(*this, *_state, &batch, sequence, [&] {
+    return prepare_local_handoff(std::move(batch)).take();
+  });
 }
 
 void local_channel::send_prepared(gpu_handoff::validated_local_batch&& prepared,
                                   std::optional<std::uint64_t> sequence)
 {
-  auto slot    = _state->reserve_or_throw();
-  auto payload = std::move(prepared).take();
-  handle_send_outcome(
-    send_validated(*this, *_state, payload.batch, payload.footprint(), sequence, slot));
+  send_owned(*this, *_state, nullptr, sequence, [&] { return std::move(prepared).take(); });
 }
 
 void local_channel::send_prepared(prepared_local_batch&& prepared,
                                   std::optional<std::uint64_t> sequence)
 {
-  auto slot      = _state->reserve_or_throw(&prepared.batch);
-  auto validated = gpu_handoff::validated_local_batch::validate(std::move(prepared));
-  auto payload   = std::move(validated).take();
-  handle_send_outcome(
-    send_validated(*this, *_state, payload.batch, payload.footprint(), sequence, slot));
+  send_owned(*this, *_state, &prepared.batch, sequence, [&] {
+    return gpu_handoff::validated_local_batch::validate(std::move(prepared)).take();
+  });
 }
 
 }  // namespace sirius::exchange

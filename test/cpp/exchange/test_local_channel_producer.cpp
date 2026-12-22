@@ -684,4 +684,173 @@ TEST_CASE("A rejected producer retains its turn until the unadopted GPU owner is
                     Catch::Matchers::ContainsSubstring("undeclared sender"));
 }
 
+TEST_CASE("Only a local send's own capacity refusal permits retry",
+          "[exchange][local_channel][capacity][send_error]")
+{
+  enum class cause { stored, deadline, host_lookup, full };
+  enum class api { send, prepared, validated };
+  auto const why   = GENERATE(cause::stored, cause::deadline, cause::host_lookup, cause::full);
+  auto const entry = GENERATE(api::send, api::prepared, api::validated);
+  CAPTURE(why, entry);
+  isolated_gpu_space gpu;
+  auto opts                  = manual_expiry_options();
+  opts.background            = make_exchange_background(1);
+  bool armed                 = false;
+  opts.host.attempt_deadline = [&](execution_id) -> std::optional<steady_tp> {
+    if (why == cause::deadline && std::exchange(armed, false)) throw exchange_would_block{};
+    return std::nullopt;
+  };
+  opts.host.is_attempt_ended = [&](execution_id) {
+    if (why == cause::host_lookup && std::exchange(armed, false)) throw exchange_would_block{};
+    return false;
+  };
+  local_exchange_runtime rt(opts);
+  auto a      = rt.register_attempt({41, 1});
+  auto b      = rt.register_attempt({42, 2});
+  auto first  = rt.open_local(a.handle, a.handle.stream(1, 1, 0));
+  auto second = rt.open_local(b.handle, b.handle.stream(1, 1, 0));
+  auto sink   = std::make_shared<event_recorder>();
+  consumer_binding binding;
+  auto other = gpu.batch(91);
+  std::exception_ptr original;
+  if (why == cause::stored) {
+    // A still owns the only retirement slot when its receiver sends on B.
+    sink->on_batch_hook = [&](auto, auto, auto const&) {
+      try {
+        second->send(std::move(other), 91);
+      } catch (exchange_would_block const&) {
+        original = std::current_exception();
+        throw;
+      }
+    };
+    binding = rt.attach(a.handle, first->key().inbox(), {1}, sink);
+    first->send(gpu.batch(10), 10);
+    REQUIRE(original);
+    REQUIRE(other);
+    REQUIRE(rt.failure(first->key().execution) == original);
+  } else if (why == cause::full) {
+    second->send(std::move(other), 91);
+  }
+
+  auto owner                                    = gpu.batch(11);
+  std::weak_ptr<cucascade::data_batch> expected = owner;
+  prepared_local_batch prepared{};
+  std::optional<sirius::gpu_handoff::validated_local_batch> proof;
+  if (entry == api::prepared) prepared.batch = std::move(owner);
+  if (entry == api::validated) proof.emplace(prepare_local_handoff(std::move(owner)));
+  auto send = [&] {
+    if (entry == api::send)
+      first->send(std::move(owner), 11);
+    else if (entry == api::prepared)
+      first->send_prepared(std::move(prepared), 11);
+    else
+      first->send_prepared(std::move(*proof), 11);
+  };
+  armed = true;
+  if (why == cause::full) {
+    REQUIRE_THROWS_AS(send(), exchange_would_block);
+    REQUIRE_FALSE(expected.expired());
+    auto receiver = std::make_shared<event_recorder>();
+    auto attached = rt.attach(b.handle, second->key().inbox(), {1}, receiver);
+    REQUIRE(receiver->selected_batches == 1);
+    REQUIRE_NOTHROW(send());
+  } else {
+    bool nested = false;
+    try {
+      send();
+    } catch (sirius::internal_exception const& error) {
+      try {
+        std::rethrow_if_nested(error);
+      } catch (exchange_would_block const&) {
+        nested = true;
+        if (original) CHECK(std::current_exception() == original);
+      }
+    }
+    REQUIRE(nested);
+    CHECK(rt.failure(first->key().execution) == original);
+    if (why == cause::stored) {
+      CHECK(sink->signal().failure() == original);
+      CHECK(sink->selected_batches == 1);
+      CHECK(rt.stats().explicit_positions == 1);
+      return;
+    }
+    CHECK(rt.stats().explicit_positions == 0);
+    // A throwing host lookup leaves this attempt live and the position available.
+    REQUIRE_NOTHROW(first->send(gpu.batch(11), 11));
+  }
+  binding = rt.attach(a.handle, first->key().inbox(), {1}, sink);
+  REQUIRE(sink->selected_batches == 1);
+  auto event = sink->pop_expected(event_kind::batch);
+  CHECK(event.sequence == 11);
+  if (why == cause::full) check_same_owner(event.data, expected);
+}
+
+TEST_CASE("An inbox cannot expose an output before returning its production slot",
+          "[exchange][local_channel][capacity][exchange_producer]")
+{
+  bool const already_draining = GENERATE(false, true);
+  CAPTURE(already_draining);
+  isolated_gpu_space gpu;
+  test_gate published, prior;
+  test_signal done;
+  auto opts                              = manual_expiry_options();
+  opts.background                        = make_exchange_background(1);
+  opts.max_pending_producers_per_attempt = 1;
+  opts.hooks.on_after_batch_enqueue = [&](inbox_key const& key, std::uint64_t sequence) noexcept {
+    if (key.edge == 1 && sequence == 10) published.block_release();
+  };
+  local_exchange_runtime rt(opts);
+  auto reg      = rt.register_attempt({43, 1});
+  auto x        = rt.open_local(reg.handle, reg.handle.stream(1, 1, 0));
+  auto y        = rt.open_local(reg.handle, reg.handle.stream(2, 1, 0));
+  auto sink     = std::make_shared<event_recorder>();
+  auto previous = gpu.batch(9), current = gpu.batch(10), next = gpu.batch(20);
+  unsigned calls        = 0;
+  ingress_result result = ingress_result::failed;
+  sink->on_batch_hook   = [&](auto, auto sequence, auto const&) {
+    if (sequence == 9) {
+      prior.arrive_and_wait();
+      return;
+    }
+    result = y->try_send_from(
+      [&] {
+        ++calls;
+        return prepare_local_handoff(std::move(next));
+      },
+      20);
+    done.signal();
+  };
+  consumer_binding binding;
+  std::future<void> draining;
+  std::future<ingress_result> sender;
+  absl::Cleanup resume = [&] {
+    published.release();
+    prior.release();
+  };
+  if (already_draining) {
+    binding  = rt.attach(reg.handle, x->key().inbox(), {1}, sink);
+    draining = std::async(std::launch::async, [&] { x->send(std::move(previous), 9); });
+    REQUIRE(prior.wait_until_entered());
+  }
+  sender = std::async(std::launch::async, [&] {
+    return x->try_send_from([&] { return prepare_local_handoff(std::move(current)); }, 10);
+  });
+  REQUIRE(published.wait_until_entered());
+  if (already_draining)
+    prior.release();
+  else
+    binding = rt.attach(reg.handle, x->key().inbox(), {1}, sink);
+  REQUIRE(done.wait(4s));
+  if (already_draining) draining.get();
+  CHECK(result == ingress_result::accepted);
+  CHECK(calls == 1);
+  published.release();
+  REQUIRE(sender.get() == ingress_result::accepted);
+  REQUIRE_FALSE(published.timed_out.load());
+  auto dest     = std::make_shared<event_recorder>();
+  auto attached = rt.attach(reg.handle, y->key().inbox(), {1}, dest);
+  REQUIRE(dest->selected_batches == 1);
+  CHECK(dest->pop_expected(event_kind::batch).sequence == 20);
+}
+
 }  // namespace

@@ -37,6 +37,7 @@ struct delivery_admission {
   // Only try_send_from holds a production slot. Commit and unwind share
   // the same idempotent release, with the generation pinned by guard.
   std::size_t producer_limit{};
+  [[nodiscard]] bool release_producer_slot() noexcept;
   void finish_production() noexcept;
   bool blocked() const noexcept
   {
@@ -68,7 +69,7 @@ struct local_channel::state {
 
   using admission = detail::delivery_admission;
   [[nodiscard]] admission reserve(capacity_waiter* waiter = nullptr) const;
-  [[nodiscard]] admission reserve_or_throw(
+  [[nodiscard]] std::optional<admission> reserve_for_send(
     std::shared_ptr<cucascade::data_batch>* raw = nullptr) const
   {
     // Host lookup can throw before preparation has installed a reader fence.
@@ -78,7 +79,7 @@ struct local_channel::state {
     if (raw) guard->release();
     if (result.blocked()) {
       if (raw) gpu_handoff::fence_refused_handoff(*raw);
-      throw exchange_would_block{};
+      return std::nullopt;
     }
     return result;
   }
