@@ -256,9 +256,10 @@ generated case list qualifies a GPU route.
 ### Direct SQL and forced-CPU pair
 
 The stock SDK job discovers both hidden groups and reports their execution
-as `NOT RUN`. Direct execution additionally requires the physical read plan API,
-the native scan and SQL connector, and an SDK build that observes row reads
-through `SIRIUS_PAIMON_TRACE` and writes the adjacent `.sdk` counters.
+as `NOT RUN`. Direct execution requires physical planning, native scan and
+the SQL connector. By default the launcher also requires an instrumented SDK
+that observes row reads through `SIRIUS_PAIMON_TRACE` and writes the adjacent
+`.sdk` counters.
 Use the same SDK runner with the installed library directory on the loader
 path and a signed provider installed in the current home.
 
@@ -294,6 +295,23 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
   --input-receipt "$SIRIUS_PAIMON_INPUT_RECEIPT" \
   --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
 ```
+
+For a shared community SDK, add `--descriptor-sdk` to this `run_e2e.py`
+command for both `pair` and `history`. It requires the frozen input receipt
+and enforces runtime identity automatically. Pin the SDK core and all three
+shared modules described below. A binary-only signed provider may omit its
+source revision in this mode. Its artifact path and SHA-256 remain required.
+The launcher uses GNU `nm -D -C` to match the backend import of
+`SplitReadDescriptor::Create` to the SDK export. It rejects a private
+`ReadPlanBuilder`, `LD_PRELOAD`, `LD_AUDIT` and unexpected `route.sdk` files.
+
+Both modes check the complete SQL windows, file inventory, cuDF decodes,
+GPU scan consumption, CPU control and result rows. Descriptor mode also
+checks original file coordinates, planned counts and SDK pool reclamation.
+The report records `sdk_reader_counters` as `N/A` because the community SDK
+does not expose process-wide reader attempts, batches or rows. A passing
+route cannot establish those three counts or prove a specific number of
+descriptor calls. Missing counters always fail the default instrumented run.
 
 The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
 and compare its typed rows to the independent append oracle. The same checker

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import unittest
 
-from direct_decode import FILES, check_run
+from direct_decode import FILES, check_route, check_run
 
 
 def encode(events):
@@ -70,7 +70,7 @@ def sample(table, pid, snapshot=2, latest=False):
     ]
 
 
-def fixture(root, pid, history=False, mutate=lambda events: None):
+def fixture(root, pid, history=False, mutate=None):
     trace = b""
     sdk = [
         dict(event="ready", pid=pid),
@@ -92,7 +92,8 @@ def fixture(root, pid, history=False, mutate=lambda events: None):
                 for record in events:
                     if "query_id" in record:
                         record["query_id"] = 2
-            mutate(events)
+            if mutate is not None:
+                mutate(events)
             trace += encode(events)
         receipts[name] = (
             f"trace_range={start},{len(trace)}\n"
@@ -109,13 +110,31 @@ def fixture(root, pid, history=False, mutate=lambda events: None):
     return trace, encode(sdk), receipts
 
 
-def write_fixture(history):
+def descriptor_events(events):
+    events[0].update(
+        planned_files=events[0]["snapshot_id"],
+        planned_splits=1,
+        sdk_plan_bytes=1,
+        sdk_plan_peak_bytes=2,
+        sdk_pool_bytes=3,
+    )
+    for event in events:
+        if event["event"] == "decode":
+            event.update(source_split_index=0, source_file_index=event["file_index"])
+    events[-1].update(budgets=[dict(scan_id=1, sdk_current_bytes=0, sdk_peak_bytes=2)])
+
+
+def write_fixture(history, *, descriptor=False):
     trace, sdk, receipts = fixture(
-        Path(os.environ["SIRIUS_METADATA_TEST_WAREHOUSE"]), os.getpid(), history
+        Path(os.environ["SIRIUS_METADATA_TEST_WAREHOUSE"]),
+        os.getpid(),
+        history,
+        mutate=descriptor_events if descriptor else None,
     )
     path = Path(os.environ["SIRIUS_PAIMON_TRACE"])
     path.write_bytes(trace)
-    path.with_suffix(".sdk").write_bytes(sdk)
+    if not descriptor:
+        path.with_suffix(".sdk").write_bytes(sdk)
     for name, receipt in receipts.items():
         directory = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"]) / name
         directory.mkdir(exist_ok=True)
@@ -123,6 +142,40 @@ def write_fixture(history):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_descriptor_routes(self):
+        root = Path("/warehouse")
+        for history in (False, True):
+            trace, _, receipts = fixture(root, 1, history, descriptor_events)
+            check_route(trace, receipts, root, 1, descriptor=True)
+            for before, after in (
+                (b'"planned_files": 2', b'"planned_files": 1'),
+                (b'"planned_splits": 1', b'"planned_splits": 2'),
+                (b'"sdk_plan_bytes": 1', b'"sdk_plan_bytes": 0'),
+                (b'"sdk_current_bytes": 0', b'"sdk_current_bytes": false'),
+                (b'"sdk_peak_bytes": 2', b'"sdk_peak_bytes": 4'),
+                (b'"source_file_index": 1', b'"source_file_index": 0'),
+                (b'"cudf"', b'"cpu"'),
+                (b'"GPU_SCAN"', b'"CPU_SCAN"'),
+                (b'"fallbacks": 0', b'"fallbacks": 1'),
+                (b'"arrow_imports": 0', b'"arrow_imports": 1'),
+                (b'"cpu_scans": 0', b'"cpu_scans": 1'),
+            ):
+                with self.subTest(history=history, before=before):
+                    bad = trace.replace(before, after, 1)
+                    self.assertNotEqual(trace, bad)
+                    with self.assertRaises(ValueError):
+                        check_route(bad, receipts, root, 1, descriptor=True)
+            with self.assertRaisesRegex(ValueError, "wrong SQL rows"):
+                check_route(
+                    trace,
+                    {k: v.replace("2,NULL", "2,0") for k, v in receipts.items()},
+                    root,
+                    1,
+                    descriptor=True,
+                )
+            with self.assertRaisesRegex(ValueError, "extra trace"):
+                check_route(trace + trace, receipts, root, 1, descriptor=True)
+
     def test_wrong_or_incomplete_route(self):
         root = Path("/warehouse")
         for index, key, value in [
@@ -311,6 +364,9 @@ class DecodeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_run(trace, sdk, {"gpu": receipts["gpu"]}, root, 1)
         for bad in [
+            sdk.splitlines(keepends=True)[0],  # quick_exit skips the SDK destructor
+            sdk.replace(b'"pid": 1', b'"pid": 2', 1),
+            sdk.replace(b'"event": "end", "pid": 1', b'"event": "end", "pid": 2'),
             sdk[:-1],
             sdk + sdk,
             sdk.replace(b'"pid": 1', b'"pid": true'),

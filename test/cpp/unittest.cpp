@@ -276,5 +276,14 @@ int main(int argc, char* argv[])
 
   std::fflush(stdout);
   std::fflush(stderr);
+  // The SDK closes its process trace in a static destructor. Only the isolated
+  // Paimon qualification runs need normal teardown to collect that evidence.
+  if (auto const* trace = std::getenv("SIRIUS_PAIMON_TRACE"); trace && *trace) {
+    auto const& filters = session.config().getTestsOrTags();
+    if (filters.size() == 1 &&
+        (filters.front() == "[paimon_e2e]" || filters.front() == "[paimon_e2e_history]")) {
+      return result;
+    }
+  }
   std::quick_exit(result);
 }

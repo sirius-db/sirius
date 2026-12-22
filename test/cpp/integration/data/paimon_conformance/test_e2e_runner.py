@@ -61,6 +61,7 @@ class E2ERunnerTests(unittest.TestCase):
         ),
         runner=RUNNER,
         route=True,
+        descriptor=False,
     ):
         self.binary.write_text(
             f"#!{sys.executable}\n"
@@ -79,7 +80,7 @@ class E2ERunnerTests(unittest.TestCase):
             )
             + ending
             + (
-                f"\nsys.path.insert(0, {str(RUNNER.parent)!r})\nfrom test_direct_decode import write_fixture\nwrite_fixture({selector == '[paimon_e2e_history]'})\n"
+                f"\nsys.path.insert(0, {str(RUNNER.parent)!r})\nfrom test_direct_decode import write_fixture\nwrite_fixture({selector == '[paimon_e2e_history]'}, descriptor={descriptor})\n"
                 if route and selector != "[paimon_signed_cpu]"
                 else ""
             )
@@ -145,6 +146,17 @@ class E2ERunnerTests(unittest.TestCase):
             r["xml_sha256"],
             hashlib.sha256((self.attempt / "tests.xml").read_bytes()).hexdigest(),
         )
+
+    def test_descriptor_requires_pins_before_discovery(self):
+        report = self.invoke(extra=("--descriptor-sdk",), expected=1)
+        self.assertIn("frozen input receipt", report["error"])
+        self.assertEqual(report["process"]["termination"], "not_started")
+
+    def test_missing_sdk_counters_never_selects_descriptor(self):
+        report = self.invoke(descriptor=True, expected=1)
+        self.assertIn("route.sdk", report["error"])
+        self.assertEqual(report["sdk_mode"], "instrumented")
+        self.assertEqual(report["direct_decode"], "FAIL")
 
     def test_successful_xml_without_route_fails(self):
         report = self.invoke(route=False, expected=1)
@@ -824,7 +836,8 @@ class E2ERunnerTests(unittest.TestCase):
         # Keep the anchors fixed across both statements. Only the GPU loads plug-ins.
         plugins = []
         pins["runtime_images"]["sdk"] = "paimon_sdk"
-        core = paths["paimon_sdk"]
+        core = paths["paimon_sdk"].rename(self.root / "libpaimon.so")
+        pins["artifacts"]["paimon_sdk"]["path"] = str(core)
         images["sdk"] = dict(
             pins["artifacts"]["paimon_sdk"],
             device=core.stat().st_dev,
@@ -871,6 +884,50 @@ class E2ERunnerTests(unittest.TestCase):
                     set(SHARED_NATIVE_MODULES),
                 )
                 self.assertNotIn("native_sdk_modules", results["forced-cpu"])
+        # Exercise the real launcher with synthetic nm output and child mappings.
+        nm = self.root / "nm"
+        nm.write_text(
+            "#!/bin/sh\n"
+            'case "$ABI" in\n'
+            "missing) exit 0;;\n"
+            "mixed) echo '    U paimon::ReadPlanBuilder::Build()'; ABI=int;;\n"
+            "esac\n"
+            'case "$3" in\n'
+            '*/libpaimon.so) echo "000a T paimon::SplitReadDescriptor::Create($ABI)";;\n'
+            "*) echo '    U paimon::SplitReadDescriptor::Create(int)';;\n"
+            "esac\n"
+        )
+        nm.chmod(0o755)
+        provider_revision = pins["revisions"].pop("paimon_provider")
+        pin_file.write_text(json.dumps(pins))
+        for abi, plugins_in, descriptor, diagnostic in (
+            ("int", ("gpu",), True, None),
+            ("long", ("gpu",), True, "ABI mismatch"),
+            ("missing", ("gpu",), True, "Expected one SplitReadDescriptor"),
+            ("mixed", ("gpu",), True, "Private ReadPlanBuilder"),
+            ("int", (), True, "Missing SDK module"),
+            ("int", ("gpu",), False, "Unexpected route.sdk"),
+        ):
+            with self.subTest(abi=abi, diagnostic=diagnostic):
+                shutil.rmtree(artifacts)
+                artifacts.mkdir()
+                (self.attempt / "report.json").unlink()
+                report = self.invoke(
+                    ending=ending + runtime_witness(plugins, plugins_in),
+                    descriptor=descriptor,
+                    extra=(*extra, "--descriptor-sdk"),
+                    env=dict(env, PATH=f"{self.root}:{os.environ['PATH']}", ABI=abi),
+                    expected=int(bool(diagnostic)),
+                )
+                if diagnostic:
+                    self.assertIn(diagnostic, report["error"])
+                else:
+                    self.assertEqual(report["sdk_reader_counters"], "N/A")
+                    self.assertEqual(report["loaded_module_identity"]["state"], "PASS")
+                    self.assertEqual(report["direct_decode"], "PASS")
+                    self.assertEqual(set(report["trace_sha256"]), {"route"})
+        pins["revisions"]["paimon_provider"] = provider_revision
+        pin_file.write_text(json.dumps(pins))
         paths["paimon_provider"].write_text("wrong provider")
         (self.attempt / "report.json").unlink()
         report = self.invoke(extra=extra, env=env, expected=1, route=False)

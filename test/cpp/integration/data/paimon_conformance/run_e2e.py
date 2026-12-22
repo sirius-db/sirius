@@ -23,7 +23,7 @@ import time
 from io import BytesIO
 
 from catch_reports import read_discovery, verify_execution
-from direct_decode import check_run, unique_object
+from direct_decode import check_route, check_run, unique_object
 
 from process_anchor import CHILD_STATUS, LAUNCH_FAILED
 from corpus_checks import validate_inventory
@@ -120,7 +120,7 @@ def signed_inputs(expected_sha):
     }
 
 
-def verify_inputs(path):
+def verify_inputs(path, *, descriptor=False):
     with regular_reader(path) as stream:
         raw = stream.read()
     receipt = json.loads(raw, object_pairs_hook=unique_object)
@@ -131,6 +131,9 @@ def verify_inputs(path):
         raise ValueError("Expected one input receipt with revisions and artifacts")
     revisions = receipt["revisions"]
     for role in ("base", "head", "duckdb", "sirius", "paimon_provider", "paimon_sdk"):
+        # A binary-only signed provider has a pinned digest, no known source commit.
+        if descriptor and role == "paimon_provider" and role not in revisions:
+            continue
         if not re.fullmatch("[a-f0-9]{40}", revisions.get(role, "")):
             raise ValueError(f"Missing or invalid source revision for {role}")
 
@@ -249,6 +252,35 @@ def runtime_expectations(inputs, binary):
     if backend == "duckdb_host" and Path(expected["host"]["path"]) != binary:
         raise ValueError("Host-embedded backend must be in the launched test ELF")
     return expected
+
+
+def descriptor_symbol(images, roles, timeout):
+    """Require a shared SDK and a matching dynamic import in the measured backend."""
+    if (
+        roles["sdk"] != "paimon_sdk"
+        or Path(images["sdk"]["path"]).name != "libpaimon.so"
+    ):
+        raise ValueError("Descriptor qualification requires a shared libpaimon.so")
+    if os.environ.get("LD_PRELOAD") or os.environ.get("LD_AUDIT"):
+        raise ValueError("Descriptor qualification forbids loader interposition")
+    symbols = {}
+    for role, kind in (("backend", "U"), ("sdk", "T")):
+        table = subprocess.check_output(
+            ["nm", "-D", "-C", images[role]["path"]], text=True, timeout=timeout
+        )
+        if "paimon::ReadPlanBuilder" in table:
+            raise ValueError(f"Private ReadPlanBuilder in {role}")
+        matches = re.findall(
+            rf"^[0-9a-fA-F ]*{kind} (paimon::SplitReadDescriptor::Create\(.*\))$",
+            table,
+            re.MULTILINE,
+        )
+        if len(matches) != 1:
+            raise ValueError(f"Expected one SplitReadDescriptor::Create in {role}")
+        symbols[role] = matches[0]
+    if symbols["backend"] != symbols["sdk"]:
+        raise ValueError("SplitReadDescriptor::Create ABI mismatch")
+    return symbols["sdk"]
 
 
 def shared_native_modules(images, roles):
@@ -619,6 +651,11 @@ def main(argv=None):
     )
     parser.add_argument("--ci-build-revisions", type=Path)
     parser.add_argument("--require-runtime-identity", action="store_true")
+    parser.add_argument(
+        "--descriptor-sdk",
+        action="store_true",
+        help="Qualify shared SplitReadDescriptor SDK with pinned runtime images, without private reader counters",
+    )
     args = parser.parse_args(argv)
     if os.name != "posix":
         parser.error("This runner requires POSIX process-group cleanup")
@@ -664,8 +701,15 @@ def main(argv=None):
     try:
         interrupts.check()
         require_identity = (
-            args.require_runtime_identity or args.ci_build_revisions is not None
+            args.require_runtime_identity
+            or args.ci_build_revisions is not None
+            or args.descriptor_sdk
         )
+        if args.descriptor_sdk:
+            report.update(sdk_mode="descriptor", sdk_reader_counters="N/A")
+            report["scope"] += " (shared descriptor SDK, no process-wide reader counts)"
+        elif not signed_cpu:
+            report.update(sdk_mode="instrumented", sdk_reader_counters="NOT RUN")
         if args.provider_sha256 is not None and not signed_cpu:
             raise ValueError("--provider-sha256 applies only to signed-cpu")
         if signed_cpu:
@@ -678,7 +722,9 @@ def main(argv=None):
         if args.input_receipt is not None:
             with regular_reader(args.input_receipt) as stream:
                 (directory / "input-receipt.json").write_bytes(stream.read())
-            report["inputs"] = verify_inputs(args.input_receipt)
+            report["inputs"] = verify_inputs(
+                args.input_receipt, descriptor=args.descriptor_sdk
+            )
             report["loaded_module_identity"] = "NOT RUN by this launcher"
             if (
                 digest(directory / "input-receipt.json")
@@ -720,6 +766,10 @@ def main(argv=None):
             native_modules = shared_native_modules(
                 expected_images, report["inputs"]["runtime_images"]
             )
+            if args.descriptor_sdk:
+                report["descriptor_symbol"] = descriptor_symbol(
+                    expected_images, report["inputs"]["runtime_images"], args.timeout
+                )
             # Embedded plug-ins share the backend anchor. Separate ones use maps.
             for role in SHARED_NATIVE_MODULES:
                 expected_images.pop(role, None)
@@ -808,7 +858,10 @@ def main(argv=None):
             raise ValueError("Signed CPU inputs changed during execution")
         report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
         if args.input_receipt is not None:
-            if verify_inputs(args.input_receipt) != report["inputs"]:
+            if (
+                verify_inputs(args.input_receipt, descriptor=args.descriptor_sdk)
+                != report["inputs"]
+            ):
                 raise ValueError("Input receipt changed during execution")
             report["case_evidence"] = case_evidence(evidence, evidence_names)
         if require_identity:
@@ -843,15 +896,20 @@ def main(argv=None):
             for name in evidence_names:
                 with regular_reader(evidence / name / "result.txt") as stream:
                     receipts[name] = stream.read().decode()
-            with regular_reader(trace) as events, regular_reader(sdk) as counters:
-                check_run(
-                    events.read(),
-                    counters.read(),
-                    receipts,
-                    warehouse,
-                    report["process"]["child_pid"],
-                )
-            report["trace_sha256"] = {p.name: digest(p) for p in (trace, sdk)}
+            with regular_reader(trace) as events:
+                raw = events.read()
+            pid = report["process"]["child_pid"]
+            report["trace_sha256"] = {"route": hashlib.sha256(raw).hexdigest()}
+            if args.descriptor_sdk:
+                if os.path.lexists(sdk):
+                    raise ValueError("Unexpected route.sdk for descriptor SDK")
+                check_route(raw, receipts, warehouse, pid, descriptor=True)
+            else:
+                with regular_reader(sdk) as counters:
+                    counts = counters.read()
+                check_run(raw, counts, receipts, warehouse, pid)
+                report["trace_sha256"]["route.sdk"] = hashlib.sha256(counts).hexdigest()
+                report["sdk_reader_counters"] = "PASS"
             report["direct_decode"] = "PASS"
         interrupts.check()
         report["state"] = "PASS"

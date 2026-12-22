@@ -1,5 +1,5 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
-"""Join the measured SQL windows to the append_basic trace and process-wide SDK counts."""
+"""Join the measured SQL windows to the append_basic trace and, when instrumented, SDK counts."""
 
 import json
 import re
@@ -55,7 +55,18 @@ def check_positions(positions):
 
 
 def check_execution(
-    events, table, snapshot, latest, pid, device, execution, count, collected, plan=None
+    events,
+    table,
+    snapshot,
+    latest,
+    pid,
+    device,
+    execution,
+    count,
+    collected,
+    plan=None,
+    *,
+    descriptor=False,
 ):
     """One raw scan. Match each scheduled file group exactly once, before consumption."""
     require(len(events) >= 4, "incomplete execution")
@@ -154,6 +165,26 @@ def check_execution(
     check_positions(physical)
     check_positions(origins[pos][0] for pos in physical)
     require([origins[pos][1] for pos in physical] == inventory, "wrong source files")
+    if descriptor:
+        require(explicit, "missing descriptor source coordinates")
+        check(
+            bind,
+            planned_files=len(inventory),
+            planned_splits=origins[physical[-1]][0][0] + 1,
+        )
+        peak = number(bind, "sdk_plan_peak_bytes", 1)
+        require(
+            number(bind, "sdk_plan_bytes", 1)
+            <= peak
+            <= number(bind, "sdk_pool_bytes", 1),
+            "invalid SDK planning pool",
+        )
+        (budget,) = end["budgets"]
+        check(budget, scan_id=scan, sdk_current_bytes=0)
+        require(
+            peak <= number(budget, "sdk_peak_bytes") <= bind["sdk_pool_bytes"],
+            "invalid SDK peak",
+        )
     if plan is not None:
         require(explicit, "missing explicit source coordinates")
         for row, pos in zip(plan, physical, strict=True):
@@ -204,15 +235,20 @@ def check_execution(
 
 def check_run(trace, sdk, receipts, warehouse, pid, *, plans=None):
     """Without pre-packing plans, validate file coverage only, not SDK boundaries."""
+    ready, end = records(sdk)
+    check(ready, event="ready", pid=pid)
+    check(end, event="end", pid=pid, attempts=0, batches=0, rows=0)
+    check_route(trace, receipts, warehouse, pid, plans=plans, descriptor=False)
+
+
+def check_route(trace, receipts, warehouse, pid, *, descriptor, plans=None):
+    """Check all statement windows independently of process-wide instrumentation."""
     if plans is not None:
         require(plans.keys() == receipts.keys() - {"forced-cpu"}, "plan coverage")
     require(
         set(receipts) in ({"gpu", "forced-cpu"}, {"history", "history-latest-control"}),
         "missing or unexpected statement receipt",
     )
-    ready, end = records(sdk)
-    check(ready, event="ready", pid=pid)
-    check(end, event="end", pid=pid, attempts=0, batches=0, rows=0)
     cases = json.loads(Path(__file__).with_name("expectations.json").read_bytes())[
         "cases"
     ]
@@ -286,6 +322,7 @@ def check_run(trace, sdk, receipts, warehouse, pid, *, plans=None):
                 len(expected),
                 collected,
                 plans[name] if plans is not None else None,
+                descriptor=descriptor,
             )
     cursor = 0
     for start, stop in sorted(windows):

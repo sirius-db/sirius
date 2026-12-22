@@ -99,6 +99,7 @@ struct file_plan {
   struct meta {
     std::string file_path = "/a";
     int64_t row_count = 10, file_size = 42, schema_id = 0;
+    std::optional<int64_t> delete_row_count{0};
   } metadata;
   columns physical{value, key};
   std::vector<paimon::FieldReadInfo> mapping{
@@ -113,8 +114,6 @@ struct file_plan {
   {
     return predicate ? reinterpret_cast<paimon::Predicate const*>(this) : nullptr;
   }
-  bool has_index = false;
-  bool GetDeletionVector() const { return has_index; }
   auto ReadRowSelection() const { return rows; }
 };
 struct split_plan {
@@ -122,6 +121,8 @@ struct split_plan {
     spec merge_spec;
     std::vector<paimon::Section> sections;
   };
+  columns logical{key, part, value};
+  auto GetReadSchema() const { return export_schema(logical); }
   reader type = reader::RAW_FILE;
   std::optional<merge_info> info;
   std::vector<file_plan> files{file_plan{}};
@@ -147,27 +148,15 @@ struct split_plan {
 };
 struct whole_plan {
   std::vector<split_plan> splits{split_plan{}};
-  columns logical{key, part, value};
-  bool independent = true;
-  bool CanReadSplitsIndependently() const { return independent; }
-  auto const& Splits() const
+  bool accepted(bool merge = false, bool defer = false) const
   {
-    REQUIRE(independent);
-    return splits;
-  }
-  auto GetReadSchema() const
-  {
-    REQUIRE(independent);
-    return export_schema(logical);
-  }
-  bool accepted(bool merge = false) const
-  {
-    return admit(*this,
+    return admit(splits,
                  splits.size(),
                  {{0, "k", "BIGINT", false}, {2, "p", "BIGINT", true}, {1, "v", "BIGINT", true}},
                  {2},
                  caps{},
                  merge,
+                 defer,
                  [] {})
       .has_value();
   }
@@ -219,33 +208,37 @@ TEST_CASE("One snapshot maps two writer schemas before visibility and residual p
   // Use the connector's fixed-width profile. The former amount (ID 5)
   // and its replacement (ID 7) have the same name and physical type.
   whole_plan plan;
-  plan.logical = {{3, "age", "l", true},
-                  {1, "user_name", "l", true},
-                  key,
-                  part,
-                  {7, "amount", "d:12,2", true},
-                  {6, "price", "l", false}};
-  auto& split  = plan.splits.front();
+  plan.splits.front().logical = {{3, "age", "l", true},
+                                 {1, "user_name", "l", true},
+                                 key,
+                                 part,
+                                 {7, "amount", "d:12,2", true},
+                                 {6, "price", "l", false}};
+  auto& split                 = plan.splits.front();
   split.files.resize(2);
   auto& a      = split.files[0];
   auto& b      = split.files[1];
   a.metadata   = {"/a", 3, 42, 0};
   b.metadata   = {"/b", 3, 42, 2};
-  a.physical   = {key, {1, "name", "l", true}, plan.logical.back()};
+  a.physical   = {key, {1, "name", "l", true}, plan.splits.front().logical.back()};
   a.mapping    = {{source::NULL_VALUE, -1},
                   {source::FILE, 1},
                   {source::FILE, 0},
                   {source::PARTITION, 0},
                   {source::NULL_VALUE, -1},
                   {source::FILE, 2}};
-  b.physical   = {plan.logical[4], key, plan.logical.back(), plan.logical[1], plan.logical[0]};
+  b.physical   = {plan.splits.front().logical[4],
+                  key,
+                  plan.splits.front().logical.back(),
+                  plan.splits.front().logical[1],
+                  plan.splits.front().logical[0]};
   b.mapping    = {{source::FILE, 4},
                   {source::FILE, 3},
                   {source::FILE, 1},
                   {source::PARTITION, 0},
                   {source::FILE, 0},
                   {source::FILE, 2}};
-  auto logical = schema(plan.GetReadSchema());
+  auto logical = schema(split.GetReadSchema());
   auto first   = map_file(a, logical, split.Partition(), false).value();
   auto second  = map_file(b, logical, split.Partition(), false).value();
   auto old     = consume(first,
@@ -302,7 +295,7 @@ TEST_CASE("One snapshot maps two writer schemas before visibility and residual p
   CHECK(next_group(files, 6, limits, false).files == 1);
   CHECK(next_group(std::span{files}.subspan(1), 6, limits, false).files == 2);
   // History still cannot bypass production storage qualification.
-  CHECK_FALSE(admit(plan,
+  CHECK_FALSE(admit(plan.splits,
                     1,
                     {{3, "age", "BIGINT", true},
                      {1, "user_name", "BIGINT", true},
@@ -313,6 +306,7 @@ TEST_CASE("One snapshot maps two writer schemas before visibility and residual p
                     {2},
                     caps{},
                     false,
+                    false,
                     [] {}));
 }
 
@@ -320,8 +314,8 @@ TEST_CASE("Admitted RAW layouts preserve partition values, grants and cancellati
           "[paimon_read_plan][paimon_field_mapping]")
 {
   whole_plan plan;
-  plan.logical = {part};
-  plan.splits.resize(2);
+  plan.splits.front().logical = {part};
+  plan.splits.push_back(plan.splits.front());
   plan.splits[1].parts[0].value.number.reset();
   for (auto& split : plan.splits) {
     auto& file = split.files[0];
@@ -330,7 +324,7 @@ TEST_CASE("Admitted RAW layouts preserve partition values, grants and cancellati
   }
   plan.splits[1].files[0].metadata.file_path = "/b";
   auto prepare                               = [&] {
-    return admit(plan, 2, {{2, "p", "BIGINT", true}}, {2}, caps{}, false, [] {});
+    return admit(plan.splits, 2, {{2, "p", "BIGINT", true}}, {2}, caps{}, false, false, [] {});
   };
   auto layouts = prepare().value();
   REQUIRE(layouts.size() == 2);
@@ -464,7 +458,11 @@ TEST_CASE("Mapped MERGE retains sequence, kind and key before reduction",
   auto& f = split.files[0];
   f.physical.push_back({special::VALUE_KIND, "_VALUE_KIND", "c", false});
   f.physical.push_back({special::SEQUENCE_NUMBER, "_SEQUENCE_NUMBER", "l", false});
-  auto mapping = map_file(f, columns{key, part, value}, split.Partition(), true).value();
+  f.mapping.push_back({source::FILE, 3});
+  f.mapping.push_back({source::FILE, 2});
+  auto mapping =
+    map_file(f, columns{key, part, value, f.physical[3], f.physical[2]}, split.Partition(), true)
+      .value();
   keyed_projection(mapping, true);
   auto table = consume(mapping,
                        {{"v", 1},
@@ -483,12 +481,14 @@ TEST_CASE("Mapped MERGE retains sequence, kind and key before reduction",
 TEST_CASE("Physical plan checks independence and every file before dispatch", "[paimon_read_plan]")
 {
   whole_plan plan;
-  plan.independent = false;
+  plan.splits.front().type = reader::TABLE_READ;
   REQUIRE_FALSE(plan.accepted());
-  plan.independent = true;
-  REQUIRE_THROWS_WITH(admit(plan, 2, {}, {}, caps{}, false, [] {}), "Paimon split count changed");
+  plan.splits.front().type = reader::RAW_FILE;
+  REQUIRE_THROWS_WITH(admit(plan.splits, 2, {}, {}, caps{}, false, false, [] {}),
+                      "Paimon split count changed");
   REQUIRE_THROWS_WITH(
-    admit(plan, 1, {}, {}, caps{}, false, [] { throw std::runtime_error("stop"); }), "stop");
+    admit(plan.splits, 1, {}, {}, caps{}, false, false, [] { throw std::runtime_error("stop"); }),
+    "stop");
   auto& files = plan.splits.front().files;
   files.emplace_back();
   auto& second              = files.back();
@@ -497,6 +497,11 @@ TEST_CASE("Physical plan checks independence and every file before dispatch", "[
   second.mapping[0].source_index = 0;
   second.mapping[2].source_index = 1;
   REQUIRE(plan.accepted());
+  SECTION("later split changes the requested schema")
+  {
+    plan.splits.emplace_back().logical.front().name = "other";
+    CHECK_THROWS_WITH(plan.accepted(), "Paimon logical projection changed");
+  }
   SECTION("different read routes")
   {
     plan.splits.emplace_back().type = static_cast<reader>(42);
@@ -517,11 +522,11 @@ TEST_CASE("Physical plan checks independence and every file before dispatch", "[
     second.rows.data.type          = kind::INCLUDE;
     second.rows.data.bitmap.values = {2};
     CHECK_FALSE(plan.accepted());
-    second.has_index = true;
+    second.rows.failed = true;
 #ifdef SIRIUS_PAIMON_DV
-    CHECK(plan.accepted());
+    CHECK(plan.accepted(false, true));
 #else
-    CHECK_FALSE(plan.accepted());
+    CHECK_FALSE(plan.accepted(false, true));
 #endif
   }
   SECTION("mixed plan declines even after valid files")
@@ -556,7 +561,7 @@ TEST_CASE("Physical plan checks independence and every file before dispatch", "[
     second.predicate = true;
     CHECK_FALSE(plan.accepted());
     second.predicate = false;
-    plan.logical.push_back({3, "price", "l", true});
+    plan.splits.front().logical.push_back({3, "price", "l", true});
     for (auto& f : files)
       f.mapping.push_back({source::NULL_VALUE, -1});
     CHECK_FALSE(plan.accepted());
@@ -569,7 +574,6 @@ TEST_CASE("Physical plan checks independence and every file before dispatch", "[
   SECTION("empty independent scan avoids schema access")
   {
     plan.splits.clear();
-    plan.logical.clear();
     CHECK(plan.accepted());
   }
   CHECK(arrow_fields::live == 0);
@@ -586,6 +590,10 @@ TEST_CASE("Physical plan advertises only whole-row system-sequence Deduplicate",
   auto& file    = split.files[0];
   file.physical.push_back({special::VALUE_KIND, "_VALUE_KIND", "c", false});
   file.physical.push_back({special::SEQUENCE_NUMBER, "_SEQUENCE_NUMBER", "l", false});
+  split.logical.push_back(file.physical[3]);
+  split.logical.push_back(file.physical[2]);
+  file.mapping.push_back({source::FILE, 3});
+  file.mapping.push_back({source::FILE, 2});
   REQUIRE(plan.accepted(true));
   REQUIRE_FALSE(plan.accepted(false));
   auto& s       = info.merge_spec;
@@ -628,7 +636,15 @@ TEST_CASE("Physical plan advertises only whole-row system-sequence Deduplicate",
   SECTION("missing sequence")
   {
     file.physical.pop_back();
-    declines();
+    CHECK_THROWS_WITH(plan.accepted(true), "Invalid Paimon MERGE system field");
+  }
+  SECTION("RAW deduplicate split still provides reducer inputs")
+  {
+    split.info.reset();
+    split.type = reader::RAW_FILE;
+    CHECK(plan.accepted(true));
+    std::swap(file.mapping[3], file.mapping[4]);
+    CHECK_THROWS_WITH(plan.accepted(true), "Invalid Paimon MERGE system field");
   }
   SECTION("file selection cannot discard losing sequences")
   {

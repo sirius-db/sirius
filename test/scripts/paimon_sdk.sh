@@ -120,8 +120,7 @@ elif [[ "$phase" == build ]]; then
     cd "$runtime"
     git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
     printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
-    if [[ -n "$native" && -f "$sdk_prefix/include/paimon/table/source/read_plan.h" &&
-          -f "$sdk_prefix/include/paimon/table/source/read_plan_builder.h" ]]; then
+    if [[ -n "$native" && -f "$sdk_prefix/include/paimon/table/source/split_read_descriptor.h" ]]; then
       touch physical-read-plan
     fi
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
