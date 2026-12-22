@@ -605,7 +605,7 @@ TEST_CASE("sirius_physical_order run planning bounds strings by their own bytes"
 {
   auto limits                    = limits_of(1000);
   limits.max_string_column_bytes = 100;
-  auto const with_strings = [](uint64_t id, std::size_t bytes, std::size_t string_bytes) {
+  auto const with_strings        = [](uint64_t id, std::size_t bytes, std::size_t string_bytes) {
     auto batch         = parked(id, bytes, 10);
     batch.string_bytes = string_bytes;
     return batch;
@@ -640,8 +640,8 @@ TEST_CASE("sirius_physical_order run planning holds a group back while its GPU s
   CHECK(sirius_physical_order::plan_next_run(batches, limits, false, false, sorting{{0, 140}}) ==
         indices({0}));
   // No room on device 0: its group waits, also when the producer has finished.
-  CHECK(sirius_physical_order::plan_next_run(batches, limits, false, false, sorting{{0, 141}})
-          .empty());
+  CHECK(
+    sirius_physical_order::plan_next_run(batches, limits, false, false, sorting{{0, 141}}).empty());
   CHECK(
     sirius_physical_order::plan_next_run(batches, limits, false, true, sorting{{0, 141}}).empty());
   // What another device sorts does not count.
@@ -743,10 +743,11 @@ TEST_CASE("sirius_physical_order coalescing sorts a task's batches as one run",
     return op;
   };
   auto make_input = [&] {
-    return std::vector<std::shared_ptr<data_batch>>{make_2col_batch(*space, {5, 3, 1}, {50, 30, 10}),
-                                                    nullptr,
-                                                    make_2col_batch(*space, {4, 2, 6}, {40, 20, 60}),
-                                                    make_2col_batch(*space, {9, 0}, {90, 0})};
+    return std::vector<std::shared_ptr<data_batch>>{
+      make_2col_batch(*space, {5, 3, 1}, {50, 30, 10}),
+      nullptr,
+      make_2col_batch(*space, {4, 2, 6}, {40, 20, 60}),
+      make_2col_batch(*space, {9, 0}, {90, 0})};
   };
   auto column = [](const operator_data& out, std::size_t batch, cudf::size_type col) {
     auto table = sirius::get_cudf_table_view(
@@ -798,8 +799,7 @@ TEST_CASE("sirius_physical_order coalescing sorts a task's batches as one run",
     auto op = make_op(limits_of(1 << 20));
     std::vector<std::shared_ptr<data_batch>> mixed{
       make_2col_batch(*space, {2, 3, 1}, {20, 30, 10}),
-      make_two_column_batch<int64_t, int32_t>(
-        *space, {7, 8}, {70, 80}, cudf::type_id::INT32)};
+      make_two_column_batch<int64_t, int32_t>(*space, {7, 8}, {70, 80}, cudf::type_id::INT32)};
     auto out = op->execute(pipelineable_operator_data(mixed), cudf::get_default_stream());
     REQUIRE(dynamic_cast<const pipelineable_operator_data&>(*out).get_data_batches().size() == 2);
     CHECK(column(*out, 0, 0) == std::vector<int64_t>{3, 2, 1});
@@ -813,8 +813,10 @@ TEST_CASE("sirius_physical_order rejects a zero run size", "[physical_order][coa
   types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
   duckdb::vector<duckdb::BoundOrderByNode> orders;
   orders.push_back(make_order(0, duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT)));
-  sirius_physical_order op(
-    sirius::from_duckdb_vec(std::move(types)), std::move(orders), duckdb::vector<duckdb::idx_t>{0}, 0);
+  sirius_physical_order op(sirius::from_duckdb_vec(std::move(types)),
+                           std::move(orders),
+                           duckdb::vector<duckdb::idx_t>{0},
+                           0);
   CHECK_FALSE(op.run_coalescing_enabled());
   CHECK_THROWS_AS(op.enable_run_coalescing(sort_run_limits{}), std::invalid_argument);
 }

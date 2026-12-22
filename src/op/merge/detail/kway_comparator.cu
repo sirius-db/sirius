@@ -291,8 +291,8 @@ kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view
       const auto* const first =
         column.head<std::uint8_t>() +
         static_cast<std::size_t>(column.offset()) * cudf::size_of(column.type());
-      state->fixed_staging.push_back(fixed_key_input{
-        first, column.nullable() ? column.null_mask() : nullptr, column.offset()});
+      state->fixed_staging.push_back(
+        fixed_key_input{first, column.nullable() ? column.null_mask() : nullptr, column.offset()});
       any_nullable = any_nullable || column.nullable();
     }
     state->fixed_inputs.emplace(cudf::detail::make_device_uvector_async(

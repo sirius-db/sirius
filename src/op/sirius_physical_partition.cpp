@@ -571,7 +571,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
 
 bool sirius_physical_partition::awaits_input_group()
 {
-  if (!_enable_size_estimation || ports.size() != 1) { return false; }
+  if (ports.size() != 1) { return false; }
   auto const routing = layout();
   auto const budget  = operator_options().concat_batch_bytes;
   if (!routing || routing->mode != partition_mode::hash ||
@@ -581,6 +581,8 @@ bool sirius_physical_partition::awaits_input_group()
   // Where claim_input_group() gives no group, a task takes one batch as it arrives.
   if (_spec.preserve_input_order && _spec.key_columns.size() == 1) { return false; }
   auto* port = ports.begin()->second;
+  // Without an estimate only a PARTIAL port waits: a PIPELINE port takes each batch as it arrives.
+  if (!_enable_size_estimation && port->type != MemoryBarrierType::PARTIAL) { return false; }
   if (!port->repo || port->repo->get_ordering() == cucascade::data_repository_ordering::ORDERED ||
       port->type == MemoryBarrierType::FULL || !port->src_pipeline ||
       port->src_pipeline->is_pipeline_finished()) {

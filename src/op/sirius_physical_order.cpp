@@ -63,10 +63,9 @@ std::vector<std::size_t> string_column_bytes(cudf::table_view const& table,
   std::vector<std::size_t> bytes;
   for (auto const& column : table) {
     if (column.type().id() != cudf::type_id::STRING) { continue; }
-    bytes.push_back(column.is_empty()
-                      ? 0
-                      : static_cast<std::size_t>(
-                          cudf::strings_column_view(column).chars_size(stream)));
+    bytes.push_back(column.is_empty() ? 0
+                                      : static_cast<std::size_t>(
+                                          cudf::strings_column_view(column).chars_size(stream)));
   }
   return bytes;
 }
@@ -94,7 +93,8 @@ std::optional<sort_run_limits> make_sort_run_limits(std::size_t gpu_bytes,
                                                     bool backpressure)
 {
   auto const total = static_cast<std::size_t>(static_cast<double>(gpu_bytes) * fraction);
-  auto const runs  = concurrent_runs != 0 ? concurrent_runs : std::max<std::size_t>(1, executor_threads);
+  auto const runs =
+    concurrent_runs != 0 ? concurrent_runs : std::max<std::size_t>(1, executor_threads);
   sort_run_limits limits;
   limits.max_run_bytes = total / runs;
   if (limits.max_run_bytes == 0) { return std::nullopt; }
@@ -145,9 +145,9 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
   }
 
   std::vector<int> proj_idx(projections.begin(), projections.end());
-  const bool sort_key_encoding =
-    _pipeline != nullptr ? _pipeline->get_operator_params().sort_key_encoding
-                         : sirius::operator_params{}.sort_key_encoding;
+  const bool sort_key_encoding = _pipeline != nullptr
+                                   ? _pipeline->get_operator_params().sort_key_encoding
+                                   : sirius::operator_params{}.sort_key_encoding;
 
   std::size_t sorted_batches     = 0;
   std::size_t runs               = 0;
@@ -208,9 +208,9 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
       sort_one(unit.front(), *unit_space);
     } else {
       // The concatenation lives only until its sorted copy exists.
-      auto concatenated   = gpu_merge_impl::concat(unit, stream, *unit_space, batch_telemetry());
+      auto concatenated    = gpu_merge_impl::concat(unit, stream, *unit_space, batch_telemetry());
       auto const read_only = concatenated->to_read_only();
-      concatenated_bytes  += read_only.get_data()->get_size_in_bytes();
+      concatenated_bytes += read_only.get_data()->get_size_in_bytes();
       sort_one(read_only, *unit_space);
     }
     sorted_batches += unit.size();
@@ -256,8 +256,8 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
   return std::make_unique<pipelineable_operator_data>(output_batches);
 }
 
-void sirius_physical_order::enable_run_coalescing(sort_run_limits limits,
-                                                  const std::vector<cudf::data_type>& physical_types)
+void sirius_physical_order::enable_run_coalescing(
+  sort_run_limits limits, const std::vector<cudf::data_type>& physical_types)
 {
   if (limits.max_run_bytes == 0) {
     throw std::invalid_argument("sirius_physical_order: max_run_bytes must be positive");
@@ -330,12 +330,12 @@ std::vector<std::size_t> sirius_physical_order::plan_next_run(
   bool producer_finished,
   const sorting_bytes_by_device& sorting)
 {
-  auto const unlimited = std::numeric_limits<std::size_t>::max();
-  auto const max_bytes = limits.max_run_bytes == 0 ? unlimited : limits.max_run_bytes;
-  auto const max_rows  = limits.max_run_rows == 0 ? unlimited : limits.max_run_rows;
-  auto const max_string_bytes =
-    has_string_column && limits.max_string_column_bytes != 0 ? limits.max_string_column_bytes
-                                                             : unlimited;
+  auto const unlimited        = std::numeric_limits<std::size_t>::max();
+  auto const max_bytes        = limits.max_run_bytes == 0 ? unlimited : limits.max_run_bytes;
+  auto const max_rows         = limits.max_run_rows == 0 ? unlimited : limits.max_run_rows;
+  auto const max_string_bytes = has_string_column && limits.max_string_column_bytes != 0
+                                  ? limits.max_string_column_bytes
+                                  : unlimited;
 
   struct group {
     int device = -1;
@@ -490,10 +490,10 @@ bool sirius_physical_order::input_backlogged(std::string_view /*port_id*/)
   // sees only the parked batches: at the limit one group is complete, and either it is claimed
   // or a run is being sorted, whose task schedules this operator when it finishes.
   if (port->src_pipeline != nullptr && _seen_batches != 0) {
-    auto const created   = port->src_pipeline->get_tasks_created();
-    auto const completed = port->src_pipeline->get_tasks_completed();
+    auto const created    = port->src_pipeline->get_tasks_created();
+    auto const completed  = port->src_pipeline->get_tasks_completed();
     auto const unfinished = created - std::min(created, completed);
-    waiting = memory::saturating_add(
+    waiting               = memory::saturating_add(
       waiting, memory::saturating_mul(unfinished, _seen_bytes / _seen_batches));
   }
   return waiting >= _limits.max_backlog_bytes;
@@ -506,7 +506,7 @@ void sirius_physical_order::finish_claim(uint64_t first_batch_id)
     auto const it = _claims.find(first_batch_id);
     if (it == _claims.end()) { return; }
     auto& sorting = _sorting_bytes[it->second.device];
-    sorting      -= std::min(sorting, it->second.bytes);
+    sorting -= std::min(sorting, it->second.bytes);
     _claims.erase(it);
   }
   // No producer task schedules this operator for a group that was held back, or for the
@@ -545,10 +545,10 @@ std::unique_ptr<operator_data> sirius_physical_order::get_next_task_input_data()
     }
   }
   if (input_batches.empty()) { return nullptr; }
-  auto const device = run_device(parked, members);
+  auto const device                              = run_device(parked, members);
   _claims[input_batches.front()->get_batch_id()] = claim{.device = device, .bytes = claimed_bytes};
   _sorting_bytes[device] = memory::saturating_add(_sorting_bytes[device], claimed_bytes);
-  auto input = std::make_unique<pipelineable_operator_data>(std::move(input_batches));
+  auto input             = std::make_unique<pipelineable_operator_data>(std::move(input_batches));
   input->set_materialize_on_gpu(port->residency.materialize_inputs_on_gpu);
   return input;
 }

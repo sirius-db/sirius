@@ -365,22 +365,22 @@ std::vector<std::int32_t> host_ints(const bounded_merge_result& result)
 
 /// A non-nullable column of @p type whose storage type is T, holding @p values narrowed to T.
 template <typename T, typename Source>
-std::unique_ptr<cudf::column> storage_column(cudf::data_type type, const std::vector<Source>& values)
+std::unique_ptr<cudf::column> storage_column(cudf::data_type type,
+                                             const std::vector<Source>& values)
 {
   std::vector<T> typed;
   typed.reserve(values.size());
   for (const auto v : values) {
     typed.push_back(static_cast<T>(v));
   }
-  return std::make_unique<cudf::column>(
-    type,
-    static_cast<cudf::size_type>(typed.size()),
-    rmm::device_buffer(typed.data(),
-                       typed.size() * sizeof(T),
-                       cudf::get_default_stream(),
-                       cudf::get_current_device_resource_ref()),
-    rmm::device_buffer{},
-    0);
+  return std::make_unique<cudf::column>(type,
+                                        static_cast<cudf::size_type>(typed.size()),
+                                        rmm::device_buffer(typed.data(),
+                                                           typed.size() * sizeof(T),
+                                                           cudf::get_default_stream(),
+                                                           cudf::get_current_device_resource_ref()),
+                                        rmm::device_buffer{},
+                                        0);
 }
 
 /// A key column of @p type: integer-backed types take @p ints, floating-point types @p doubles.
@@ -471,8 +471,9 @@ typed_case make_typed_case(cudf::data_type type,
   const cudf::table unsorted(std::move(columns));
 
   typed_case out;
-  out.keys = merge_key_spec{.key_cols = {0}, .column_order = {order}, .null_precedence = {null_order}};
-  out.all  = cudf::stable_sort_by_key(unsorted.view(),
+  out.keys =
+    merge_key_spec{.key_cols = {0}, .column_order = {order}, .null_precedence = {null_order}};
+  out.all = cudf::stable_sort_by_key(unsorted.view(),
                                      unsorted.view().select({0, 1}),
                                      {cudf::order::ASCENDING, order},
                                      {cudf::null_order::BEFORE, null_order});
@@ -507,7 +508,7 @@ kway_detail::kway_tuning baseline_tuning()
   tuning.specialized_keys = 0;
   tuning.warp_corank      = 0;
   tuning.tile_rows        = 2048;
-  tuning.baseline_shape     = 1;
+  tuning.baseline_shape   = 1;
   return tuning;
 }
 
@@ -516,7 +517,7 @@ kway_detail::kway_tuning baseline_tuning()
 TEST_CASE("bounded_kway_merge with a specialised key equals the generic kernels and the oracle",
           "[bounded_kway_merge][kway_specialized]")
 {
-  const auto type_id = GENERATE(cudf::type_id::INT8,
+  const auto type_id    = GENERATE(cudf::type_id::INT8,
                                 cudf::type_id::INT16,
                                 cudf::type_id::INT32,
                                 cudf::type_id::INT64,
@@ -536,21 +537,21 @@ TEST_CASE("bounded_kway_merge with a specialised key equals the generic kernels 
                                 cudf::type_id::DECIMAL128);
   const auto order      = GENERATE(cudf::order::ASCENDING, cudf::order::DESCENDING);
   const auto null_order = GENERATE(cudf::null_order::BEFORE, cudf::null_order::AFTER);
-  const bool decimal    = type_id == cudf::type_id::DECIMAL32 ||
-                          type_id == cudf::type_id::DECIMAL64 || type_id == cudf::type_id::DECIMAL128;
+  const bool decimal = type_id == cudf::type_id::DECIMAL32 || type_id == cudf::type_id::DECIMAL64 ||
+                       type_id == cudf::type_id::DECIMAL128;
   const cudf::data_type type = decimal ? cudf::data_type{type_id, -2} : cudf::data_type{type_id};
   CAPTURE(static_cast<int>(type_id), static_cast<int>(order), static_cast<int>(null_order));
 
-  const auto seed = static_cast<std::uint32_t>(9000 + static_cast<int>(type_id) * 4 +
-                                               static_cast<int>(order) * 2 +
-                                               static_cast<int>(null_order));
+  const auto seed =
+    static_cast<std::uint32_t>(9000 + static_cast<int>(type_id) * 4 + static_cast<int>(order) * 2 +
+                               static_cast<int>(null_order));
   // Fan-ins on both sides of the one-warp co-rank kernel's limit; one window is empty.
   for (const std::vector<cudf::size_type>& lengths :
        {std::vector<cudf::size_type>{2500, 0, 4100, 3000, 1},
         std::vector<cudf::size_type>(40, 300)}) {
-    const auto input = make_typed_case(type, lengths, order, null_order, seed);
-    const auto k     = lengths.size();
-    const auto total = static_cast<cudf::size_type>(input.all->num_rows());
+    const auto input  = make_typed_case(type, lengths, order, null_order, seed);
+    const auto k      = lengths.size();
+    const auto total  = static_cast<cudf::size_type>(input.all->num_rows());
     const auto stream = cudf::get_default_stream();
     const auto mr     = cudf::get_current_device_resource_ref();
     for (const cudf::size_type max_rows : {2048, 4097, total}) {
