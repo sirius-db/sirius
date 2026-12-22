@@ -150,14 +150,16 @@ class read_view_map_observer {
     info->maps.clear();
   }
 
-  void require_equal_replan_map(std::size_t scans) const
+  /// \p through_hooks: the candidate was planned through the optimizer hooks, not as an internal
+  /// query that bypasses them.
+  void require_equal_replan_map(std::size_t scans, bool through_hooks = false) const
   {
     std::lock_guard lock(info->mutex);
     REQUIRE(info->maps.size() == 2);
     auto const& original  = info->maps[0];
     auto const& candidate = info->maps[1];
     REQUIRE_FALSE(original.internal);
-    REQUIRE(candidate.internal);
+    REQUIRE(candidate.internal == !through_hooks);
     CHECK(original.generation == candidate.generation);
     REQUIRE(original.views.size() == scans);
     REQUIRE(candidate.views.size() == scans);
@@ -578,6 +580,34 @@ TEST_CASE_METHOD(ReadViewFixture,
   CHECK(single_after.execution_rebuilds == after.execution_rebuilds + 1);
   CHECK(single_after.read_view_mismatches == after.read_view_mismatches);
   sirius::test::require_transparent_execution_delta(after, single_after, 1, 0, 1);
+}
+
+TEST_CASE_METHOD(ReadViewFixture,
+                 "execution rebuild of a SELECT plans it again through the optimizer hooks",
+                 "[transparent][read_view][integration][iceberg_multiscan]")
+{
+  auto const fallback = GENERATE(true, false);
+  CAPTURE(fallback);
+  auto& connection = *con;
+  read_view_settings_guard restore{connection};
+  make_tables(connection);
+  query_ok(connection, "SET sirius_test_inject_pin_registry_change = true");
+  query_ok(connection,
+           std::string("SET enable_duckdb_fallback = ") + (fallback ? "true" : "false"));
+  auto const before = sirius::test::get_transparent_execution_stats(connection);
+
+  {
+    read_view_map_observer observed{connection};
+    CHECK(scalar(connection,
+                 "SELECT sum(a.i + b.i) FROM read_view_a a JOIN read_view_b b USING (i)") == "90");
+    observed.require_equal_replan_map(2, /*through_hooks=*/true);
+  }
+
+  auto const after = sirius::test::get_transparent_execution_stats(connection);
+  CHECK(after.execution_rebuilds == before.execution_rebuilds + 1);
+  CHECK(after.read_view_mismatches == before.read_view_mismatches);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
 }
 
 TEST_CASE_METHOD(ReadViewFixture,

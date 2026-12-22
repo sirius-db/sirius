@@ -16,15 +16,11 @@
 
 #include "meld/meld_grouped_aggregate.hpp"
 
-#include "data/data_batch_utils.hpp"
 #include "meld/meld_unit.hpp"
+#include "telemetry/data_batch_probe.hpp"
 #include "telemetry/nvtx.hpp"
 
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-
 #include <utility>
-#include <vector>
 
 namespace sirius::meld {
 
@@ -70,20 +66,7 @@ std::unique_ptr<op::operator_data> meld_grouped_aggregate::execute(
   const op::operator_data& input_data, ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"meld_grouped_aggregate::execute"};
-  auto& input               = dynamic_cast<const op::pipelineable_operator_data&>(input_data);
-  const auto& input_batches = input.get_read_only_batches();
-  std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
-  outputs.reserve(input_batches.size());
-  for (auto const& batch : input_batches) {
-    auto* space = batch.get_memory_space();
-    if (!space) { continue; }
-    outputs.push_back(
-      make_data_batch(_unit->run(*batch.get_data(), stream, space->get_default_allocator()),
-                      *space,
-                      stream,
-                      batch_telemetry()));
-  }
-  return std::make_unique<op::pipelineable_operator_data>(outputs);
+  return _unit->execute(input_data, stream, batch_telemetry());
 }
 
 }  // namespace sirius::meld

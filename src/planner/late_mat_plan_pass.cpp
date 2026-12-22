@@ -18,6 +18,9 @@
 
 #include "expression/ast/node.hpp"
 #include "expression/ast/utils.hpp"
+#ifdef SIRIUS_WITH_MELD_UNITS
+#include "meld/meld_operator.hpp"
+#endif
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/scan/sirius_physical_dynamic_filter.hpp"
 #include "op/sirius_physical_filter.hpp"
@@ -197,12 +200,26 @@ std::optional<group_by_shape> read_group_by(sirius_physical_operator const& node
   return std::nullopt;
 }
 
+/// Whether a Meld unit computes `node`. A unit was compiled against the types of the columns it is
+/// handed, and reads each for its value; a rowid standing for one is not a value it can read.
+bool runs_in_meld([[maybe_unused]] sirius_physical_operator const& node)
+{
+#ifdef SIRIUS_WITH_MELD_UNITS
+  if (dynamic_cast<meld::meld_operator const*>(&node) != nullptr) { return true; }
+  if (auto const* join = dynamic_cast<op::sirius_physical_hash_join const*>(&node)) {
+    return join->meld != nullptr;
+  }
+#endif
+  return false;
+}
+
 step trace_through(sirius_physical_operator const& node,
                    sirius_physical_operator const& from,
                    std::size_t in_pos,
                    bool& nullified,
                    bool rode_group_key)
 {
+  if (runs_in_meld(node)) { return step::reads(); }
   switch (node.type) {
     // Positionally transparent plumbing. A partition rewrites which rows sit in
     // which batch and a wrap concat glues those batches back together; neither

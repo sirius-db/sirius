@@ -108,8 +108,8 @@ auto make_c_context(std::string_view config_path = {})
 
 auto make_c_scan_plan(std::string_view path, bool filter_rows = false, bool include_payload = false)
 {
-  const sirius_field fields[] = {{"count", 5, SIRIUS_TYPE_INT64, 1},
-                                 {"payload", 7, SIRIUS_TYPE_INT64, 1}};
+  const sirius_field fields[] = {{"count", 5, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE},
+                                 {"payload", 7, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE}};
   sirius_schema* schema       = nullptr;
   REQUIRE(sirius_schema_create(fields, include_payload ? 2 : 1, &schema, nullptr) ==
           SIRIUS_SUCCESS);
@@ -312,7 +312,7 @@ TEST_CASE("public prepare rejects a filter expression outside the engine AST ran
     bindings_handle, sirius_bindings_destroy);
 
   namespace plan = sirius::c_api::plan;
-  const sirius_field field{"keep", 4, SIRIUS_TYPE_BOOLEAN, 1};
+  const sirius_field field{"keep", 4, SIRIUS_TYPE_BOOLEAN, SIRIUS_FIELD_NULLABLE};
   sirius_schema* schema_handle = nullptr;
   REQUIRE(sirius_schema_create(&field, 1, &schema_handle, nullptr) == SIRIUS_SUCCESS);
   const plan::owner<sirius_schema> schema(schema_handle);

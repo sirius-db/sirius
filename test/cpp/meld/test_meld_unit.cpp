@@ -191,7 +191,12 @@ std::unique_ptr<cudf::column> doubles(std::vector<double> const& values,
         ++nulls;
       }
     }
-    rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+    auto device_mask =
+      cudf::create_null_mask(column->size(), cudf::mask_state::UNINITIALIZED, stream);
+    cudaMemcpy(device_mask.data(),
+               mask.data(),
+               mask.size() * sizeof(cudf::bitmask_type),
+               cudaMemcpyHostToDevice);
     column->set_null_mask(std::move(device_mask), nulls);
   }
   stream.sync();
@@ -284,7 +289,7 @@ TEST_CASE("meld_unit keeps the copies of its plan runs at the same time parsed",
       threads.emplace_back([&, run] {
         rmm::cuda_stream stream;
         start.arrive_and_wait();
-        auto answer = unit->run(batch, stream.view(), cudf::get_current_device_resource_ref());
+        auto answer = unit->run(batch, stream, cudf::get_current_device_resource_ref());
         stream.synchronize();
         cudaMemcpy(&answers[run],
                    answer->view().column(0).data<double>(),

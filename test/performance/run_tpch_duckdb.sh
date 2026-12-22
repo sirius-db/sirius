@@ -28,8 +28,8 @@
 # Set SIRIUS_NATIVE_SCAN_VERIFY=1 to also emit `SET sirius_log_level='debug'`, exposing the
 # GPU-native-scan log markers (off by default to keep query timings clean).
 #
-# The scale_factor argument is kept for compatibility with benchmark drivers
-# (output filenames, logs). It does not select data inside performance_test.duckdb —
+# The scale_factor argument sets Q11's fraction and names output files and logs. It does
+# not select data inside performance_test.duckdb —
 # that file must already contain the TPC-H tables (customer, lineitem, ...).
 #
 # Environment variables:
@@ -154,7 +154,8 @@ if [ "$ENGINE" = "sirius" ]; then
         DUCKDB_ARGS+=(-cmd "SET enable_duckdb_fallback=false;")
     fi
 fi
-QUERY_DIR="$PROJECT_DIR/test/performance/tpch_queries/orig"
+# q11.sql holds the SF1 fraction; queries.py writes the files with 0.0001 / SF.
+QUERY_DIR="$(python3 "$SCRIPT_DIR/queries.py" render "$SF")" || exit 1
 
 if [ ! -f "$DUCKDB_FILE" ]; then
     echo "DuckDB database not found: $DUCKDB_FILE"

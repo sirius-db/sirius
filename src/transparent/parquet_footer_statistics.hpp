@@ -50,7 +50,8 @@ namespace sirius::transparent {
 /// optimizer then uses as it would a single file's statistics. Per-file statistics are cached for
 /// the process and reused while the file keeps its size, inode and version tag (an object store's
 /// ETag) or a modification time old enough to trust. Checking a remote file costs one request, so
-/// the files are checked and read concurrently.
+/// the files are checked and read concurrently. Scans of \p plan over the same files with the same
+/// reader options, such as the scans of a view referenced more than once, share one check.
 ///
 /// A scan is covered whole or not at all, since the statistics of some of its files are not
 /// statistics of the scan. The footers a scan would have read, those not cached for the file's
@@ -71,6 +72,10 @@ namespace sirius::transparent {
 std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
                                           duckdb::LogicalOperator& plan,
                                           bool gpu_candidate = true);
+
+/// Whether \p path names a remote file (`s3://` and the other remote schemes), which the footer
+/// read limits count apart from local files.
+[[nodiscard]] bool is_remote_file(std::string const& path);
 
 /// The most footers add_parquet_footer_statistics may read for one scan; a negative limit is none.
 struct footer_read_limits {

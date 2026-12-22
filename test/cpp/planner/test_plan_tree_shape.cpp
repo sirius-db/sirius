@@ -42,6 +42,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_hash_join.hpp"
+#include "op/sirius_physical_limit.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
@@ -4266,12 +4267,30 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     *con, "SELECT * FROM big_left ORDER BY id LIMIT 7 OFFSET 2", {duckdb::OptimizerType::TOP_N});
   auto* limit = find_first(plan.get(), SiriusPhysicalOperatorType::STREAMING_LIMIT);
   REQUIRE(limit);
+  auto const& spec = limit->Cast<sirius::op::sirius_physical_streaming_limit>().spec;
+  CHECK(spec.limit == 7);
+  CHECK(spec.offset == 2);
   REQUIRE(limit->children.size() == 1);
   auto* boundary = limit->children[0].get();
   REQUIRE(boundary->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
   REQUIRE(boundary->is_sink());
   REQUIRE(limit->is_source());
   REQUIRE(limit->input_barrier_for(*boundary) == sirius::op::MemoryBarrierType::FULL);
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "inline LIMIT preserves an omitted offset and explicit zero",
+                 "[plan_tree_shape][ordering][isolated_context]")
+{
+  auto const explicit_zero = GENERATE(false, true);
+  auto plan                = generate_sirius_plan(
+    *con,
+    explicit_zero ? "SELECT * FROM big_left LIMIT 7 OFFSET 0" : "SELECT * FROM big_left LIMIT 7");
+  auto* limit = find_first(plan.get(), SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT);
+  REQUIRE(limit);
+  auto const& spec = limit->Cast<sirius::op::sirius_physical_unordered_streaming_limit>().spec;
+  CHECK(spec.limit == 7);
+  CHECK(spec.offset == (explicit_zero ? std::optional<std::size_t>{0} : std::nullopt));
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,

@@ -37,6 +37,7 @@
 #include "sirius_context.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <numeric>
@@ -80,7 +81,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_physical_plan_ge
   //
   // The dedup groups on every column, and a group key cannot be nested; refuse before planning.
   if (!op.setop_all) {
-    for (duckdb::idx_t i = 0; i < op.types.size(); i++) {
+    for (std::size_t i = 0; i < op.types.size(); i++) {
       reject_nested_column_type(op.types[i], "column " + std::to_string(i), "UNION");
     }
   }
@@ -105,7 +106,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_physical_plan_ge
   auto union_op =
     duckdb::make_uniq<sirius::op::sirius_physical_union>(declared_types, op.estimated_cardinality);
 
-  for (duckdb::idx_t arm_index = 0; arm_index < op.children.size(); arm_index++) {
+  for (std::size_t arm_index = 0; arm_index < op.children.size(); arm_index++) {
     auto arm = create_plan(*op.children[arm_index]);
     // Arms are forwarded unconverted, so each must plan the declared schema.
     require_planned_schema(arm->get_types(), op.types, "UNION arm " + std::to_string(arm_index));
@@ -125,11 +126,10 @@ bool sirius_physical_plan_generator::set_operation_deduplicates(
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::plan_full_row_dedup(
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
-  duckdb::idx_t estimated_cardinality)
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> child, std::size_t estimated_cardinality)
 {
-  duckdb::vector<duckdb::idx_t> key_columns(child->get_types().size());
-  std::iota(key_columns.begin(), key_columns.end(), duckdb::idx_t{0});
+  std::vector<std::size_t> key_columns(child->get_types().size());
+  std::iota(key_columns.begin(), key_columns.end(), std::size_t{0});
   return plan_dedup(std::move(child), key_columns, {}, {}, estimated_cardinality);
 }
 
@@ -155,7 +155,7 @@ filtering_set_operation filtering_set_operation_of(duckdb::LogicalOperatorType t
 //! comparing it.
 bool key_needs_collation(duckdb::ClientContext& context,
                          duckdb::LogicalType const& type,
-                         duckdb::idx_t column)
+                         std::size_t column)
 {
   duckdb::unique_ptr<duckdb::Expression> key =
     duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, column);
@@ -168,7 +168,7 @@ duckdb::vector<duckdb::JoinCondition> null_safe_column_conditions(
 {
   duckdb::vector<duckdb::JoinCondition> conditions;
   conditions.reserve(types.size());
-  for (duckdb::idx_t i = 0; i < types.size(); ++i) {
+  for (std::size_t i = 0; i < types.size(); ++i) {
     conditions.emplace_back(duckdb::make_uniq<duckdb::BoundReferenceExpression>(types[i], i),
                             duckdb::make_uniq<duckdb::BoundReferenceExpression>(types[i], i),
                             duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM);
@@ -360,7 +360,7 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
     throw sirius::not_implemented_exception("{} requires exactly two inputs", name);
   }
 
-  for (duckdb::idx_t i = 0; i < op.types.size(); ++i) {
+  for (std::size_t i = 0; i < op.types.size(); ++i) {
     reject_nested_column_type(op.types[i], "column " + std::to_string(i), name);
     // An ARRAY is a cuDF LIST column on the GPU, which no grouping key path supports.
     if (op.types[i].id() == duckdb::LogicalTypeId::ARRAY) {
@@ -391,7 +391,7 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
   // Either child can retain the comparison collation. op.types is the left child's, so checking
   // both children covers it.
   for (auto const& child : op.children) {
-    for (duckdb::idx_t i = 0; i < child->types.size(); ++i) {
+    for (std::size_t i = 0; i < child->types.size(); ++i) {
       if (key_needs_collation(context, child->types[i], i)) {
         throw sirius::not_implemented_exception(
           "{} on column {} ({}): keys DuckDB compares through a collation or normalization not "
@@ -407,7 +407,7 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
   if (op.setop_all) {
     std::array arms{create_plan(*op.children[0]), create_plan(*op.children[1])};
     // The ALL plan is typed from these, so each arm must actually produce them.
-    for (duckdb::idx_t arm = 0; arm < arms.size(); ++arm) {
+    for (std::size_t arm = 0; arm < arms.size(); ++arm) {
       require_planned_schema(
         arms[arm]->get_types(), op.types, name + " input " + std::to_string(arm));
     }
