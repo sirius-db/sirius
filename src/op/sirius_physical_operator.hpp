@@ -1034,16 +1034,6 @@ class sirius_physical_operator {
   //! Get the next task hint
   virtual std::optional<task_creation_hint> get_next_task_hint();
 
-  /// \brief check if there are more tasks to create
-  /// \note not necessarily ready to create at the moment
-  /// the function is called
-  virtual bool can_create_more_tasks() const
-  {
-    // WSM TODO implement this
-    throw std::runtime_error("can_create_more_tasks not implemented for operator " + get_name());
-    return true;
-  }
-
   /// \brief check if this operator has exhausted its limit, allowing the pipeline to finish early
   virtual bool is_limit_exhausted() const { return false; }
 
