@@ -23,6 +23,7 @@ class Verdict(str, Enum):
     CPU_ERROR = "cpu_error"  # reference run failed: query skipped
     CPU_TIMEOUT = "cpu_timeout"
     HARNESS_ERROR = "harness_error"
+    BASELINE_ONLY = "baseline_only"  # stopped after comparison, before final verdict
     AMBIGUOUS = "ambiguous"  # mismatch that flips under permuted row order
     MISMATCH = "mismatch"  # logic bug: GPU rows differ from CPU rows
     VARIANT_MISMATCH = (

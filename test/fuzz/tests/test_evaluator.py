@@ -609,6 +609,24 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(summary["budget"]["compared"], 1)
             self.assertEqual(summary["coverage"]["where"]["verdicts"], {"timeout": 1})
 
+    @staticmethod
+    def _comparison_events(rec, *, result):
+        rec.generator_tags = ["where"]
+        events = [
+            {"type": "generated", "worker": 0},
+            {
+                "type": "begin",
+                "worker": 0,
+                "sql": rec.sql,
+                "dataset": rec.dataset,
+                "generator_tags": rec.generator_tags,
+            },
+            {"type": "baseline_compared", "worker": 0},
+        ]
+        if result:
+            events.append({"type": "result", "worker": 0, "record": asdict(rec)})
+        return events
+
     def test_harness_error_counts_a_completed_baseline_once(self):
         for sent_result in (False, True):
             with self.subTest(result=sent_result), tempfile.TemporaryDirectory() as tmp:
@@ -616,23 +634,16 @@ class ReportTests(unittest.TestCase):
                 report = Report(pathlib.Path(tmp), cfg, [], 1)
                 runner = Orchestrator(cfg, report, 1, OrchestratorOptions(quiet=True))
                 rec, _ = evaluate(gpu_ok)
-                rec.generator_tags = ["where"]
-                finished = set()
-
-                def send(kind, **fields):
-                    runner._handle({"type": kind, "worker": 0, **fields}, finished)
-
-                send("generated")
-                send(
-                    "begin",
-                    sql=rec.sql,
-                    dataset=rec.dataset,
-                    generator_tags=rec.generator_tags,
+                for event in self._comparison_events(rec, result=sent_result):
+                    runner._handle(event, set())
+                runner._handle(
+                    {
+                        "type": "done",
+                        "worker": 0,
+                        "reason": "harness error: restore failed",
+                    },
+                    set(),
                 )
-                send("baseline_compared")
-                if sent_result:
-                    send("result", record=asdict(rec))
-                send("done", reason="harness error: restore failed")
                 summary = report.finish()
                 self.assertEqual(summary["budget"]["compared"], 1)
                 self.assertEqual(summary["budget"]["lost_queries"]["interrupted"], 0)
@@ -641,6 +652,80 @@ class ReportTests(unittest.TestCase):
                 verdict = "ok" if sent_result else "harness_error"
                 self.assertEqual(summary["coverage"]["where"]["verdicts"], {verdict: 1})
                 self.assertFalse(summary["findings"])
+
+    def test_shutdown_credits_completed_baseline_once_after_final_drain(self):
+        for pending in (None, "baseline_compared", "generated", "result"):
+            with self.subTest(pending=pending), tempfile.TemporaryDirectory() as tmp:
+                cfg = load_config(None)
+                report = Report(pathlib.Path(tmp), cfg, [], 1)
+                runner = Orchestrator(cfg, report, 1, OrchestratorOptions(quiet=True))
+                rec, _ = evaluate(gpu_ok)
+                queued = False
+                for msg in self._comparison_events(rec, result=pending == "result"):
+                    queued |= msg["type"] == pending
+                    if queued:
+                        runner.queue.put(msg)
+                    else:
+                        runner._handle(msg, set())
+                report.stop_reason = "duration budget reached"
+                with patch.object(runner, "_run"):
+                    summary = runner.run()
+                self.assertEqual(summary["budget"]["generated"], 1)
+                self.assertEqual(summary["budget"]["compared"], 1)
+                self.assertEqual(summary["budget"]["lost_queries"], {"interrupted": 0})
+                self.assertEqual(runner.total_results, 1)
+                verdict = "ok" if pending == "result" else "baseline_only"
+                self.assertEqual(summary["coverage"]["where"]["verdicts"], {verdict: 1})
+                self.assertFalse(summary["findings"])
+
+    def test_reducer_candidate_failure_retains_finding_without_another_query(self):
+        for verdict in ("crash", "timeout"):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                cfg = load_config(None)
+                report = Report(root, cfg, [], 1)
+                runner = Orchestrator(cfg, report, 1, OrchestratorOptions(quiet=True))
+                rec, _ = evaluate(gpu_wrong)
+                for event in self._comparison_events(rec, result=True):
+                    runner._handle(event, set())
+                runner.active_paths[0] = root / "active.json"
+                runner.active_paths[0].write_text(
+                    json.dumps(
+                        {
+                            "stage": "reduction",
+                            "phase": "gpu",
+                            "status": "running",
+                            "sql": "SELECT candidate",
+                        }
+                    )
+                )
+                process = SimpleNamespace(exitcode=-11, pid=0)
+                with patch.object(runner, "_maybe_respawn"), patch.object(
+                    runner, "_kill_worker"
+                ), patch.object(runner, "_kill_group"):
+                    if verdict == "crash":
+                        runner._worker_died(0, process, set())
+                    else:
+                        runner._worker_hung(0, process, runner.inflight[0], set())
+                summary = report.finish()
+                self.assertEqual(runner.total_results, 1)
+                self.assertEqual(summary["queries"], 1)
+                self.assertEqual(summary["counts"], {"mismatch": 1})
+                self.assertEqual(summary["budget"]["compared"], 1)
+                self.assertEqual(summary["budget"]["lost_queries"], {"interrupted": 0})
+                self.assertEqual(
+                    summary["coverage"]["where"]["verdicts"], {"mismatch": 1}
+                )
+                self.assertEqual(len(report.log_path.read_text().splitlines()), 1)
+                finding = next(
+                    f for f in summary["findings"] if f["verdict"] == verdict
+                )
+                self.assertEqual(finding["sql"], "SELECT candidate")
+                meta = json.loads(
+                    (root / "findings" / finding["name"] / "meta.json").read_text()
+                )
+                self.assertFalse(meta["generator_tags"])
+                self.assertFalse(meta["baseline_compared"])
 
     def test_supervisor_reads_last_messages_of_an_exited_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -827,7 +912,14 @@ class ReportTests(unittest.TestCase):
                     return_value=Engine(
                         "synthetic-shell", "synthetic-extension", False, []
                     ),
-                ), patch("siriusfuzz.cli.provenance", return_value={}), patch.object(
+                ), patch(
+                    "siriusfuzz.cli.provenance",
+                    return_value={
+                        "checkout": {"revision": "source"},
+                        "shell": {"sha256": "shell-hash"},
+                        "extension": {"sha256": "extension-hash"},
+                    },
+                ), patch.object(
                     Orchestrator, "run", autospec=True, side_effect=run_campaign
                 ):
                     self.assertEqual(cmd_run(args), exit_code)
@@ -837,6 +929,10 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(summary["mode"], mode)
                 history = json.loads((pathlib.Path(tmp) / "yield.jsonl").read_text())
                 self.assertEqual(history["backend"], "gpu")
+                self.assertNotIn("engine_revision", history)
+                self.assertEqual(history["checkout_revision"], "source")
+                self.assertEqual(history["shell_sha256"], "shell-hash")
+                self.assertEqual(history["extension_sha256"], "extension-hash")
 
     def test_run_checks_readiness_first_and_defaults_to_a_time_budget(self):
         seen = {}

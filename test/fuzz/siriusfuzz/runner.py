@@ -58,6 +58,7 @@ class Mailbox:
     def __init__(self, directory: pathlib.Path):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
+        self._pending: list[pathlib.Path] = []
 
     def put(self, message: dict[str, Any]) -> None:
         write_json(
@@ -65,10 +66,13 @@ class Mailbox:
         )
 
     def get_nowait(self) -> dict[str, Any]:
-        paths = sorted(self.directory.glob("*.json"))
-        if not paths:
-            raise queue_mod.Empty
-        path = paths[0]
+        # Only the supervisor reads. Drain a snapshot in timestamp order
+        # before scanning again, even when thousands of events await shutdown.
+        if not self._pending:
+            self._pending = sorted(self.directory.glob("*.json"), reverse=True)
+            if not self._pending:
+                raise queue_mod.Empty
+        path = self._pending.pop()
         message = json.loads(path.read_text())
         path.unlink()
         return message
@@ -820,6 +824,11 @@ class InFlightQuery:
     labels: list[str]
     generator_tags: list[str]
     baseline_compared: bool = False
+    result_reported: bool = False
+
+    @property
+    def pending_baseline(self) -> bool:
+        return self.baseline_compared and not self.result_reported
 
 
 class Orchestrator:
@@ -973,13 +982,26 @@ class Orchestrator:
                 except queue_mod.Empty:
                     break
                 if msg["type"] in (
+                    "begin",
+                    "baseline_compared",
                     "result",
                     "reduction",
+                    "idle",
                     "stats",
                     "generated",
                     "accounting",
                 ):
                     self._handle(msg, set())
+            # A baseline can finish before shutdown interrupts ambiguity checks
+            # or setting variants. Give any queued final result precedence.
+            for w, info in self.inflight.items():
+                if info.pending_baseline:
+                    self.report.add(
+                        self._inflight_record(
+                            w, info, Verdict.BASELINE_ONLY, self.report.stop_reason
+                        )
+                    )
+                    self.total_results += 1
         return self.report.finish()
 
     def _run(self) -> None:
@@ -1090,7 +1112,7 @@ class Orchestrator:
         elif t == "result":
             if w in self.inflight:
                 # A later reducer failure is a separate observation.
-                self.inflight[w].baseline_compared = False
+                self.inflight[w].result_reported = True
             rec = QueryRecord(**msg["record"])
             name = self.report.add(rec)
             self.total_results += 1
@@ -1130,9 +1152,11 @@ class Orchestrator:
                         "sql": sql_info.sql if sql_info else None,
                     }
                 )
-                if sql_info is not None and sql_info.baseline_compared:
+                if sql_info and sql_info.pending_baseline:
                     self.report.add(
-                        self._failure_record(w, sql_info, Verdict.HARNESS_ERROR, reason)
+                        self._inflight_record(
+                            w, sql_info, Verdict.HARNESS_ERROR, reason
+                        )
                     )
                     self.total_results += 1
                 p = self.procs.get(w)
@@ -1162,7 +1186,7 @@ class Orchestrator:
             fh.seek(max(0, size - 16000))
             return fh.read().decode("utf-8", "replace")
 
-    def _failure_record(
+    def _inflight_record(
         self,
         worker: int,
         info: InFlightQuery,
@@ -1178,10 +1202,17 @@ class Orchestrator:
             verdict.value,
             reason=reason,
             detail=detail,
-            labels=info.labels,
-            generator_tags=info.generator_tags,
-            baseline_compared=info.baseline_compared,
+            labels=[] if info.result_reported else info.labels,
+            generator_tags=[] if info.result_reported else info.generator_tags,
+            baseline_compared=info.pending_baseline,
         )
+
+    def _record_worker_failure(self, info: InFlightQuery, rec: QueryRecord) -> None:
+        # A running reducer candidate has its own SQL and finding, but the
+        # original generated query already consumed its one result slot.
+        self.report.add(rec, reduction=info.result_reported)
+        if not info.result_reported:
+            self.total_results += 1
 
     def _worker_died(self, w: int, p: Any, finished: set[int]) -> None:
         info = self.inflight.pop(w, None)
@@ -1191,7 +1222,7 @@ class Orchestrator:
         tail = self._stderr_tail(w)
         reason = extract_crash_reason(tail, p.exitcode)
         if info is not None:
-            rec = self._failure_record(w, info, Verdict.CRASH, reason, tail[-4000:])
+            rec = self._inflight_record(w, info, Verdict.CRASH, reason, tail[-4000:])
             self._attach_active(w, rec)
             if self._reducer_outside_query(rec):
                 self.report.status = "incomplete"
@@ -1201,8 +1232,7 @@ class Orchestrator:
                 return
             if rec.context.get("phase") == "cpu":
                 rec.reason = "CPU phase: " + rec.reason
-            self.report.add(rec)
-            self.total_results += 1
+            self._record_worker_failure(info, rec)
             self._say(f"[w{w}] CRASH (exit {p.exitcode}) during query: {reason[:120]}")
         elif p.exitcode not in (0, None):
             self.report.status = "incomplete"
@@ -1228,7 +1258,7 @@ class Orchestrator:
         self._kill_worker(w, p, wait=False)
         finished.add(w)
         tail = self._stderr_tail(w)
-        rec = self._failure_record(
+        rec = self._inflight_record(
             w,
             info,
             Verdict.TIMEOUT,
@@ -1244,8 +1274,7 @@ class Orchestrator:
             return
         if rec.context.get("phase") == "cpu":
             rec.verdict = Verdict.CPU_TIMEOUT.value
-        self.report.add(rec)
-        self.total_results += 1
+        self._record_worker_failure(info, rec)
         self._say(f"[w{w}] HANG: killed after {time.time() - info.started:.0f}s")
         self._maybe_respawn(w, finished, after_pid=p.pid)
 

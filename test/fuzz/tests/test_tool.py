@@ -408,6 +408,11 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(cmd_selftest(args), 0)
             row = json.loads((pathlib.Path(tmp) / "yield.jsonl").read_text())
             self.assertEqual(row["backend"], "cpu")
+            env = json.loads(
+                (pathlib.Path(row["run_dir"]) / "environment.json").read_text()
+            )
+            self.assertEqual(row["shell_sha256"], env["shell"]["sha256"])
+            self.assertIsNone(row["extension_sha256"])
             self.assertGreater(row["budget"]["compared"], 0)
             self.assertIn("cpu_repeat_run", row["accounting"])
             self.assertNotIn("gpu_run", row["accounting"])
@@ -480,6 +485,19 @@ class ToolTests(unittest.TestCase):
             (pathlib.Path(tmp) / "partial.json.tmp").write_text('{"unfinished":')
             box.put({"type": "result", "record": "complete"})
             self.assertEqual(box.get_nowait()["record"], "complete")
+
+    def test_mailbox_drains_queued_events_before_new_arrivals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            box = Mailbox(pathlib.Path(tmp))
+            for event in ("begin", "baseline_compared", "result"):
+                box.put({"type": event})
+            with patch.object(pathlib.Path, "glob", wraps=box.directory.glob) as scan:
+                self.assertEqual(box.get_nowait()["type"], "begin")
+                box.put({"type": "idle"})
+                self.assertEqual(box.get_nowait()["type"], "baseline_compared")
+                self.assertEqual(box.get_nowait()["type"], "result")
+                self.assertEqual(scan.call_count, 1)
+                self.assertEqual(box.get_nowait()["type"], "idle")
 
     def test_cancellation_kills_the_workers_shell(self):
         with tempfile.TemporaryDirectory() as tmp:

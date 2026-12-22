@@ -284,7 +284,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     yield_row = {
         "date": dt.datetime.now(dt.timezone.utc).isoformat(),
         "run_dir": str(run_dir),
-        "engine_revision": env.get("checkout", {}).get("revision"),
+        "checkout_revision": env.get("checkout", {}).get("revision"),
+        "shell_sha256": (env.get("shell") or {}).get("sha256"),
+        "extension_sha256": (env.get("extension") or {}).get("sha256"),
         "configuration": pathlib.Path(cfg.source_path).name,
         "config_hash": summary["config_hash"],
         "mode": args.mode,

@@ -187,9 +187,27 @@ class Report:
 
     # -- ingestion -------------------------------------------------------------
 
-    def add(self, rec: QueryRecord) -> str | None:
-        """Record a query; returns the finding directory name when a new finding was written."""
+    def _record_query(self, rec: QueryRecord, observed: Verdict) -> None:
         self.queries += 1
+        self.counts[rec.verdict] += 1
+        if rec.baseline_compared:
+            self.compared += 1
+        else:
+            bucket = rec.verdict
+            self.loss_queries[bucket] += 1
+            self.loss_seconds[bucket] += rec.elapsed_cpu + rec.elapsed_gpu
+        self.add_accounting(rec.phase_seconds, rec.worker, rec.dataset)
+        for tag in set(rec.generator_tags):
+            self.coverage.setdefault(tag, collections.Counter())[observed.value] += 1
+            if rec.verdict == Verdict.KNOWN_ISSUE:
+                self.known_by_feature[tag] += 1
+        if observed == Verdict.CPU_ERROR:
+            self.cpu_error_reasons[normalize_reason(rec.reason)] += 1
+        self._log.write(json.dumps(asdict(rec), default=str) + "\n")
+        self._log.flush()
+
+    def add(self, rec: QueryRecord, *, reduction: bool = False) -> str | None:
+        """Save findings from any execution, but budget only generated queries."""
         observed = verdict = Verdict(rec.verdict)
         reason = rec.reason
         issue = None
@@ -200,28 +218,8 @@ class Report:
                 rec.verdict = Verdict.KNOWN_ISSUE.value
                 verdict = Verdict.KNOWN_ISSUE
                 break
-        self.counts[rec.verdict] += 1
-        if rec.baseline_compared:
-            self.compared += 1
-        else:
-            bucket = rec.verdict
-            self.loss_queries[bucket] += 1
-            self.loss_seconds[bucket] += rec.elapsed_cpu + rec.elapsed_gpu
-        self.accounting.update(rec.phase_seconds)
-        self.accounting_by_worker.setdefault(rec.worker, collections.Counter()).update(
-            rec.phase_seconds
-        )
-        self.accounting_by_dataset.setdefault(
-            rec.dataset, collections.Counter()
-        ).update(rec.phase_seconds)
-        for tag in set(rec.generator_tags):
-            self.coverage.setdefault(tag, collections.Counter())[observed.value] += 1
-            if issue is not None:
-                self.known_by_feature[tag] += 1
-        if verdict == Verdict.CPU_ERROR:
-            self.cpu_error_reasons[normalize_reason(rec.reason)] += 1
-        self._log.write(json.dumps(asdict(rec), default=str) + "\n")
-        self._log.flush()
+        if not reduction:
+            self._record_query(rec, observed)
         if not verdict.is_finding() and verdict != Verdict.KNOWN_ISSUE:
             return None
         # Signed as observed, so distinct issues or reasons with the same labels stay apart.
@@ -691,7 +689,7 @@ class Report:
         lines.append(
             f"  signatures: {sigs['total']} total, {sigs['known']} known, {sigs['new']} new"
         )
-        lines.extend(["", "coverage (queries, per 1000, OK/fallback/error %):"])
+        lines.extend(["", "coverage (queries, per 1000, OK/fallback/other %):"])
         for tag in _CLAIMED_FEATURES(self.cfg):
             entry = summary["coverage"].get(tag, {"queries": 0, "verdicts": {}})
             n = entry["queries"]
@@ -699,12 +697,12 @@ class Report:
             fallback = sum(
                 verdicts.get(k, 0) for k in ("plan_fallback", "runtime_fallback")
             )
-            error = n - verdicts.get("ok", 0) - fallback
+            other = n - verdicts.get("ok", 0) - fallback
             denom = n or 1
             lines.append(
                 f"  {tag:36s} {n:6d} {1000*n/max(summary['queries'],1):7.2f} "
                 f"{100*verdicts.get('ok',0)/denom:5.1f}/"
-                f"{100*fallback/denom:5.1f}/{100*error/denom:5.1f}"
+                f"{100*fallback/denom:5.1f}/{100*other/denom:5.1f}"
             )
         return "\n".join(lines) + "\n"
 
