@@ -198,9 +198,11 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
       field_type_name(fields[i].type);
-      require(fields[i].nullable == SIRIUS_NOT_NULL || fields[i].nullable == SIRIUS_NULLABLE,
-              "Nullability must be 0 or 1");
-      result.push_back({std::move(name), fields[i].type, fields[i].nullable == SIRIUS_NULLABLE});
+      require(
+        fields[i].nullable == SIRIUS_FIELD_REQUIRED || fields[i].nullable == SIRIUS_FIELD_NULLABLE,
+        "Nullability must be 0 or 1");
+      result.push_back(
+        {std::move(name), fields[i].type, fields[i].nullable == SIRIUS_FIELD_NULLABLE});
     }
     return new sirius_schema(std::move(result));
   });
@@ -222,7 +224,7 @@ sirius_status sirius_schema_field(const sirius_schema* schema,
     *out_field        = {field.name.c_str(),
                          field.name.size(),
                          field.type,
-                  field.nullable ? SIRIUS_NULLABLE : SIRIUS_NOT_NULL};
+                  field.nullable ? SIRIUS_FIELD_NULLABLE : SIRIUS_FIELD_REQUIRED};
   });
 }
 sirius_status sirius_plan_scan_parquet(const char* location,

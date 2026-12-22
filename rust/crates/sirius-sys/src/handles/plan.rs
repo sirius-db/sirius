@@ -67,9 +67,9 @@ impl Schema {
             name_size: f.name.len(),
             type_: f.data_type,
             nullable: if f.nullable {
-                c_api::SIRIUS_NULLABLE
+                c_api::SIRIUS_FIELD_NULLABLE
             } else {
-                c_api::SIRIUS_NOT_NULL
+                c_api::SIRIUS_FIELD_REQUIRED
             },
         }));
         // SAFETY: descriptors and borrowed names remain readable throughout the call.
@@ -99,7 +99,7 @@ impl Schema {
         Ok(Field {
             name: std::str::from_utf8(bytes).expect("Sirius guarantees UTF-8 field names"),
             data_type: field.type_,
-            nullable: field.nullable == c_api::SIRIUS_NULLABLE,
+            nullable: field.nullable == c_api::SIRIUS_FIELD_NULLABLE,
         })
     }
 }

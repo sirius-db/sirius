@@ -37,7 +37,7 @@ auto c_handle(void (*release)(T*) noexcept, auto create, Args... args)
 
 std::string c_plan_description()
 {
-  const sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, SIRIUS_NULLABLE};
+  const sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
   auto schema              = c_handle(sirius_schema_release, sirius_schema_create, &field, 1);
   constexpr std::string_view path = "missing.parquet";
   auto scan                       = c_handle(
