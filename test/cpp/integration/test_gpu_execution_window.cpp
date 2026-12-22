@@ -22,6 +22,7 @@
 #include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
 #include <duckdb/main/appender.hpp>
+#include <op/sirius_physical_merge_sort.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
@@ -860,6 +861,49 @@ TEST_CASE_METHOD(
 
   run_ok("RESET max_sort_partition_bytes");
   run_ok("RESET sort_sample_bytes");
+}
+
+TEST_CASE_METHOD(WindowFixture,
+                 "framed SQL windows read whole sort ranges whatever the merge mode",
+                 "[integration][gpu_execution][window_sql][window_framed]")
+{
+  // About 11 MB in three window partitions. With these settings a plain ORDER BY of the rows
+  // merges windowed and publishes a range in chunks of about 1 MiB. The framed window stages
+  // take each sort range as one positioned batch, so the sort under the window must merge
+  // one-shot all the same.
+  run_ok(
+    "CREATE TABLE wbig AS SELECT i::BIGINT id, (i%3)::INTEGER p, (i%17)::BIGINT v, "
+    "(i*7)::BIGINT a, (i*11)::BIGINT b FROM range(300000) r(i)");
+  run_ok("CHECKPOINT");
+  run_ok("SET scan_task_batch_size=2097152");
+  run_ok("SET sort_merge_mode='windowed'");
+  run_ok("SET sort_merge_window_rows=1024");
+  run_ok("SET sort_merge_output_bytes=1048576");
+
+  sirius::op::sirius_physical_merge_sort::reset_process_counters();
+  compare_window(
+    "SELECT id,a,b,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 "
+    "FOLLOWING),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 5 PRECEDING AND CURRENT "
+    "ROW) "
+    "FROM wbig");
+  auto const under_window = sirius::op::sirius_physical_merge_sort::process_counters();
+  CHECK(under_window.one_shot_partitions >= 1);
+  CHECK(under_window.windowed_partitions == 0);
+  CHECK(under_window.windowed_tasks == 0);
+
+  // The same rows through a plain ORDER BY do take the windowed route under these settings.
+  sirius::op::sirius_physical_merge_sort::reset_process_counters();
+  run_ok("SET gpu_execution=true");
+  compare_gpu_vs_cpu("SELECT id,a,b,v FROM wbig ORDER BY p,id");
+  auto const plain = sirius::op::sirius_physical_merge_sort::process_counters();
+  CHECK(plain.windowed_partitions >= 1);
+  CHECK(plain.one_shot_partitions == 0);
+
+  run_ok("RESET sort_merge_output_bytes");
+  run_ok("RESET sort_merge_window_rows");
+  run_ok("RESET sort_merge_mode");
+  run_ok("RESET scan_task_batch_size");
+  run_ok("DROP TABLE wbig");
 }
 
 TEST_CASE_METHOD(WindowFixture,
