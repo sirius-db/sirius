@@ -102,3 +102,14 @@ multiple Parquet batches, compare mixed aggregates and sort/top-N with DuckDB, c
 validation beneath the new nodes, and cover empty aggregation, overflowing Int64 sums and sliced
 String/Date32 export. The mixed-query and empty/overflow cases run all four expression strategies.
 These require a working GPU runtime; passing host binding tests alone does not verify execution.
+
+## Explicit aggregate phases
+
+The public `Context::prepare` path supports `SINGLE`. It rejects `PARTIAL` and `FINAL`
+with `unsupported`; those phases belong to fragment preparation later in the stack.
+The builder can describe all three phases. Public preparation must never interpret
+an explicit state-producing or state-consuming phase as `SINGLE`.
+
+Float32 SUM and AVG states use Float64 sum columns and Int64 counts; MIN and MAX
+retain Float32. Integer SUM overflow across explicit phases remains unspecified by
+the state API. A public materialization contract for wide integer states is future work.
