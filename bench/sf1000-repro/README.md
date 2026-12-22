@@ -86,7 +86,7 @@ Ten changes, each measured in isolation on this machine.
 
 | # | Change | Effect | Where |
 |---|---|---|---|
-| 1 | `expression_evaluator_strategy = 'ast_jit'` | **−4.17% suite** (q6 −49.7%, q12 −21.9%, q14/q15 −24%, q1 −8.8%) | **config only** — `src/config.cpp:27` ships the slow `AST_INTERPRET` |
+| 1 | `expression_evaluator_strategy = 'ast_jit'` | **−4.17% suite** (q6 −49.7%, q12 −21.9%, q14/q15 −24%, q1 −8.8%) | **config only** — the benchmark baseline used `AST_INTERPRET` |
 | 2 | cuDF `strings::like` backtrack skip | **q13 −36.5%** | `felipeblazing/cudf` `4a345cc` |
 | 3 | q17 `LOGICAL_DELIM_GET` in `build_side_is_derived` | −6.7% suite | `sirius_plan_comparison_join.cpp` |
 | 4 | `interruptible_mpmc` wake-up sentinels | −5.7% suite | `src/exec/interruptible_mpmc.hpp` |
@@ -143,9 +143,8 @@ either column**, so per-query pinning never decodes them.
 
 ### The single most valuable line
 
-`SET expression_evaluator_strategy = 'ast_jit'` is **−4.17% for zero code**. Sirius already
-dispatches to `cudf::compute_column_jit` (`expression_evaluator.cpp:222-226`) but defaults to the
-interpreted AST walker. Nothing in the repo recorded it ever being measured.
+`SET expression_evaluator_strategy = 'ast_jit'` is **−4.17% for zero code**. The benchmark branch already
+supported `cudf::compute_column_jit`, but used the interpreted AST walker by default.
 
 The JIT kernel cache persists to disk (`$HOME/.cudf/$VERSION/$ARCH`, override with
 `LIBCUDF_KERNEL_CACHE_PATH`), so the ~19 s of first-run NVRTC compilation is one-time per

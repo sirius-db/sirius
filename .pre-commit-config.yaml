@@ -100,3 +100,10 @@ repos:
         language: system
         files: ^(test/cpp/.*\.cpp|CMakeLists\.txt|cmake/sirius-.*\.cmake|test/cpp/orphan_test_allowlist\.txt)$
         pass_filenames: false
+      - id: no-doc-line-refs
+        name: Avoid moving source line references in Markdown
+        language: pygrep
+        # The PR digest example illustrates line-specific review comments.
+        exclude: ^\.agents/skills/pr-digest/references/example_digest\.md$
+        types: [markdown]
+        entry: '(?<![\w./:@-])/?(?:[\w.-]+/)*(?:[\w.-]+\.(?:cpp|cc|cxx|hpp|hh|hxx|cu|cuh|c|h|py|rs|sh|sql|cmake)|Makefile|CMakeLists\.txt):[0-9]+\b'

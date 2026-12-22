@@ -67,9 +67,9 @@ interception before a bounded run. CLI details live in [test/fuzz/README.md](tes
 
 ## Architecture
 
-**Super Sirius** is the live engine: namespace `sirius`, source under `src/op/` (operators),
-`src/planner/` (plan builders + `sirius_physical_plan_generator.cpp`), `src/pipeline/`,
-`src/cuda/` (GPU kernels). **Before modifying Super Sirius code, read
+**Super Sirius** is the live engine: namespace `sirius`, source under [`src/op/`](src/op/) (operators),
+[`src/planner/`](src/planner/) (plan builders + [`sirius_physical_plan_generator.cpp`](src/planner/sirius_physical_plan_generator.cpp)), [`src/pipeline/`](src/pipeline/),
+[`src/cuda/`](src/cuda/) (GPU kernels). **Before modifying Super Sirius code, read
 [architecture-overview.md](docs/super-sirius/architecture-overview.md), then the doc for the
 subsystem you are changing** — the [docs README](docs/super-sirius/README.md) maps areas to
 docs. The docs carry contracts and rationale; code details in them can lag, so check those
@@ -77,14 +77,14 @@ against the source.
 
 The I/O layer (`cucascade::io`: local io_uring, native HTTP/1.1 REST over io_uring with kTLS
 or user-space TLS, the pinned `fs_cache`, `cucascade::io::datasource`) comes from the cuCascade submodule, linked as
-`cuCascade::cucascade_io` (the `cudf::io::datasource` bridge is in `cuCascade::cucascade_cudf`); `src/io/` keeps only Sirius glue (`path_utils`, `ioctx_resolver`,
-`parquet_helpers`, `s3/sirius_httpfs`). The shared `src/exec/` primitives (`semi_future`, `try_t`, `completion_controller`, ...)
-re-export `cucascade::exec`; `thread_pool.hpp` and `scoped_dispatcher.hpp` retain Sirius's
+`cuCascade::cucascade_io` (the `cudf::io::datasource` bridge is in `cuCascade::cucascade_cudf`); [`src/io/`](src/io/) keeps only Sirius glue (`path_utils`, `ioctx_resolver`,
+`parquet_helpers`, `s3/sirius_httpfs`). The shared [`src/exec/`](src/exec/) primitives (`semi_future`, `try_t`, `completion_controller`, ...)
+re-export `cucascade::exec`; [`thread_pool.hpp`](src/exec/thread_pool.hpp) and [`scoped_dispatcher.hpp`](src/exec/scoped_dispatcher.hpp) retain Sirius's
 priority queues and dispatch-failure handling. The io internals are
 documented in the doc comments of cuCascade's headers under `cucascade/include/cucascade/io/`.
 
 All new work targets Super Sirius. Memory spilling / CPU fallback is handled by the downgrade executor
-(`src/downgrade/`, `src/creator/`); see `docs/super-sirius/memory-management.md`.
+([`src/downgrade/`](src/downgrade/), [`src/creator/`](src/creator/)); see [`docs/super-sirius/memory-management.md`](docs/super-sirius/memory-management.md).
 
 ## Usage
 
