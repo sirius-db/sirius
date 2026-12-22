@@ -2,6 +2,7 @@
 #pragma once
 
 #include "planner/paimon_metadata_provider.hpp"
+#include "sirius/exception.hpp"
 
 #include <map>
 #include <vector>
@@ -12,6 +13,12 @@ class LogicalOperator;
 }  // namespace duckdb
 
 namespace sirius::planner {
+// Only a physical capability refusal before dispatch may select the original
+// bound CPU plan after preparation starts. Never catch SDK or execution errors.
+struct paimon_read_plan_declined final : not_implemented_exception {
+  using not_implemented_exception::not_implemented_exception;
+};
+
 void register_paimon_option(duckdb::DBConfig&);
 
 // A request only. No source can be authorized by a setting or table function name.

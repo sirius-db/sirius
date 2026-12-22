@@ -468,8 +468,15 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
     scan.budget->register_plan(scan.slot, {});
     return result;
   }
+#ifdef SIRIUS_PAIMON_READ_PLAN
+  if (result->admission == decision::missing_split_eligibility)
+    throw paimon_read_plan_declined("Paimon missing_split_eligibility");
+  if (result->admission == decision::empty)
+    throw paimon_read_plan_declined("Paimon empty plan has no RAW scan");
+#else
   if (result->admission == decision::empty)
     throw duckdb::NotImplementedException("Paimon empty plan has no RAW scan");
+#endif
   if (result->admission != expected_route || result->raw_splits.empty())
     throw duckdb::NotImplementedException("Paimon missing_split_eligibility");
   return result;

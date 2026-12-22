@@ -49,6 +49,7 @@
 #include "memory/topology_index.hpp"
 #include "op/discard_copy_function.hpp"
 #include "planner/distributed_plan.hpp"
+#include "planner/paimon_sql.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
@@ -2553,7 +2554,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   bool retained_paimon = false;
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
   auto permit_original_paimon = [&] {
-    // No takeover or SDK preparation occurred. Running the original bound
+    // No takeover or native execution occurred. Running the original bound
     // DuckDB plan here cannot replay a native scan or rebind its snapshot.
     // Preserve every other source veto, including mixed-plan restrictions.
     for (auto& scan : source_policy.scans) {
@@ -2741,13 +2742,17 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
   } catch (std::exception& error) {
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
-    // Only unsupported operators before native preparation may leave this
-    // validated original in place. Identity failures and late errors stay fatal.
+    // prepare_statement_resources rolls back every participant on a bind
+    // refusal. The verified original still owns the exact snapshot and SQL
+    // residuals. Never rebind SQL or replay a partially executed scan.
     if (retained_paimon && prepared.physical_plan && conn_state->paimon_request() &&
-        !conn_state->paimon_request()->preparation_started &&
-        (dynamic_cast<NotImplementedException*>(&error) ||
-         dynamic_cast<sirius::not_implemented_exception*>(&error)))
+        (dynamic_cast<sirius::planner::paimon_read_plan_declined*>(&error) ||
+         (!conn_state->paimon_request()->preparation_started &&
+          (dynamic_cast<NotImplementedException*>(&error) ||
+           dynamic_cast<sirius::not_implemented_exception*>(&error))))) {
+      if (context.IsInterrupted()) throw InterruptException();
       permit_original_paimon();
+    }
 #endif
     apply_plan_decline_policy(std::current_exception(),
                               plan_decline_stage::validation,
