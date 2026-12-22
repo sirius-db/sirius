@@ -972,7 +972,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     owner->descriptors.reserve(splits.size());
     owner->has_index = fs->has_index();
     fs->seal();
-    for (auto const& split : splits) {
+    if (!splits.empty()) {
       check_paimon_stop(stop);
       auto read = checked(paimon::ReadContextBuilder(m.path)
                             .SetOptions(options)
@@ -985,8 +985,12 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                             .Finish(), *fs);
       if (!read || read->GetReadFieldIds() != read_ids)
         throw std::runtime_error("Paimon read context changed the projection");
-      owner->descriptors.push_back(checked(
-        paimon::SplitReadDescriptor::Create(split, std::move(read), caps), *fs));
+      auto builder = checked(paimon::SplitReadDescriptorBuilder::Create(std::move(read)), *fs);
+      if (!builder) throw std::runtime_error("Missing Paimon descriptor builder");
+      for (auto const& split : splits) {
+        check_paimon_stop(stop);
+        owner->descriptors.push_back(checked(builder->Build(split, caps), *fs));
+      }
     }
     check_paimon_stop(stop);
     auto admitted = physical_read::admit(owner->descriptors,

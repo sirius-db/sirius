@@ -56,14 +56,16 @@ for planning tests and cannot authorize a read.
 ### Split read descriptors
 
 The native build uses the public
-[split descriptor API](https://github.com/apache/paimon-cpp/blob/b86b373d84e271a57568c797995eff9a23eb3c7c/include/paimon/table/source/split_read_descriptor.h).
+[split descriptor API](https://github.com/apache/paimon-cpp/blob/7208be66c293ae66908d4c8262137dfb33ac076b/include/paimon/table/source/split_read_descriptor.h).
 CMake detects `paimon/table/source/split_read_descriptor.h` and enables
 `SIRIUS_PAIMON_SPLIT_DESCRIPTOR`. Use the headers and shared libraries
-from the same installation. The planner runs one bound `TableScan` and
-passes a fresh read context to `SplitReadDescriptor::Create` for every
-split. All contexts use the same planning pool. The scan, descriptors,
-modules and pool reservation outlive the last scheduled input. A TABLE_READ
-decision on any split declines the whole native scan.
+from the same installation. The planner runs one bound `TableScan`. For a
+nonempty scan, it creates one `SplitReadDescriptorBuilder` with a read
+context backed by the planning pool and calls `Build` for each split.
+The scan, descriptors, modules and pool reservation outlive the last
+scheduled input. A TABLE_READ decision or a request for lookup merge
+on any split declines the whole native scan. ALL and NONE require an
+absent bitmap. INCLUDE and EXCLUDE require a bitmap.
 
 For each file, the adapter resolves `FieldMapping()` against the SDK's
 `GetFileReadSchema()` and ordered `Partition()` tuple. It retains writer IDs

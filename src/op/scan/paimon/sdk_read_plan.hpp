@@ -2,6 +2,7 @@
 #pragma once
 
 #include "op/scan/paimon/paimon_append_plan.hpp"
+#include "op/scan/paimon/sdk_row_selection.hpp"
 
 #include <arrow/c/abi.h>
 #include <paimon/table/source/split_read_descriptor.h>
@@ -96,7 +97,7 @@ inline std::vector<column> schema(auto result)
 inline bool supports_merge(auto const& spec, std::string const& key)
 {
   if (spec.GetMergeEngine() != paimon::MergeEngine::DEDUPLICATE || spec.IgnoreDelete() ||
-      spec.HasDeletionVector())
+      spec.UseLookupMerge() || spec.HasDeletionVector())
     return false;
   auto keys     = schema(spec.GetPrimaryKeySchema());
   auto sequence = schema(spec.GetSequenceFieldSchema());
@@ -303,16 +304,7 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
       if (!selection.ok() && selection.status().IsCancelled()) check_stop();
       auto rows  = unwrap(std::move(selection));
       using kind = paimon::RowSelection::Type;
-      switch (rows.type) {
-        case kind::ALL:
-        case kind::NONE:
-          if (rows.bitmap.Cardinality() != 0)
-            throw std::runtime_error("Unexpected Paimon row bitmap");
-          break;
-        case kind::INCLUDE:
-        case kind::EXCLUDE: break;
-        default: throw std::runtime_error("Unknown Paimon row selection");
-      }
+      paimon_parquet::dv::validate_selection(rows);
       supported &= rows.type == kind::ALL;
     }
   }
