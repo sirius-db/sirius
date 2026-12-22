@@ -1,7 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <paimon/table/source/read_plan.h>
+#include <paimon/table/source/split_read_descriptor.h>
 
 #include <cstdint>
 #include <optional>

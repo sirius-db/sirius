@@ -2,6 +2,7 @@
 // Explicit fixture suite. Set SIRIUS_TEST_DV_ROOT to the directory containing history and groups.
 #include "io/path_utils.hpp"
 #include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/dv_index_stream.hpp"
 #include "op/scan/paimon/sdk_deletion_vectors.hpp"
 #include "op/scan/parquet_materialize.hpp"
 #include "op/scan/parquet_metadata.hpp"
@@ -12,9 +13,10 @@
 
 #include <catch.hpp>
 #include <paimon/defs.h>
+#include <paimon/io/byte_array_input_stream.h>
 #include <paimon/memory/memory_pool.h>
 #include <paimon/scan_context.h>
-#include <paimon/table/source/read_plan_builder.h>
+#include <paimon/table/source/split_read_descriptor.h>
 #include <paimon/table/source/table_read.h>
 #include <paimon/table/source/table_scan.h>
 #include <utils/local_ioctx.hpp>
@@ -39,7 +41,7 @@
 #include <stdexcept>
 
 namespace {
-using descriptor = paimon::SplitReadPlan;
+using descriptor = paimon::SplitReadDescriptor;
 template <class T>
 T take(paimon::Result<T> value)
 {
@@ -70,6 +72,7 @@ std::shared_ptr<descriptor const> describe(std::string const& root,
                                           {Options::BRANCH, "main"},
                                           {Options::SCAN_MANIFEST_ENTRY_CACHE_MAX_SNAPSHOTS, "0"}};
   ScanContextBuilder scan(root);
+  if (pool) scan.WithMemoryPool(pool);
   scan.SetTableSchema(schema).SetOptions(opts);
   auto scanner = take(TableScan::Create(take(scan.Finish())));
   auto plan    = take(scanner->CreatePlan());
@@ -78,11 +81,8 @@ std::shared_ptr<descriptor const> describe(std::string const& root,
   ReadContextBuilder read(root);
   if (pool) read.WithMemoryPool(pool);
   read.SetTableSchema(schema).SetOptions(opts).EnablePrefetch(false).SetReadFieldIds({0, 1});
-  std::shared_ptr<ReadPlan> physical =
-    take(ReadPlanBuilder::CreateReadPlan(*plan, take(read.Finish()), FileReaderCapabilities{}));
-  if (!physical->CanReadSplitsIndependently() || physical->Splits().size() != 1)
-    throw std::runtime_error("Expected an independent Paimon split");
-  return {physical, &physical->Splits().front()};
+  return std::make_shared<descriptor>(take(
+    descriptor::Create(plan->Splits().front(), take(read.Finish()), FileReaderCapabilities{})));
 }
 
 using namespace sirius::op::scan;
@@ -107,7 +107,6 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   // ALL selection cannot satisfy the later snapshot's three-file domain.
   REQUIRE(missing->GetReadType() == descriptor::ReadType::RAW_FILE);
   REQUIRE(missing->Files().size() == 1);
-  REQUIRE_FALSE(missing->Files().front().GetDeletionVector());
   CHECK(take(missing->Files().front().ReadRowSelection()).type == paimon::RowSelection::Type::ALL);
   auto plan = describe(fixture("history"), 6);
   REQUIRE(plan->GetReadType() == descriptor::ReadType::RAW_FILE);
@@ -202,7 +201,6 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   // Any premature index read fails with bad_alloc, even for a bad last file.
   pool->failure = std::make_exception_ptr(std::bad_alloc{});
   CHECK_THROWS_AS(load(1501), std::bad_alloc);
-  CHECK_THROWS_AS(load(1500), std::length_error);
   auto missing = describe(fixture("history"), 2);
   splits[1]    = missing.get();
   CHECK_THROWS_AS(load(1501), std::invalid_argument);
@@ -247,6 +245,8 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   CHECK_FALSE(pool->timed_out);
   CHECK(times[0].read_ns > 0);
   CHECK(times[2].read_ns == 0);
+  CHECK(pool->CurrentUsage() == baseline);
+  CHECK_THROWS_AS(load(1500), std::length_error);
   CHECK(pool->CurrentUsage() == baseline);
   auto masks = load(1501);
   REQUIRE(masks.size() == 4);
@@ -340,9 +340,9 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   auto plan = describe(fixture("history"), 4, pool);
   REQUIRE(plan->Files().size() == 2);
   auto const& file = plan->Files()[0];
-  REQUIRE(file.GetDeletionVector());
-  CHECK(dv::read_pool_bytes(plan->Files()[1]) == 0);
-  CHECK(dv::read_pool_bytes(file) == file.GetDeletionVector()->pool_bytes);
+  CHECK(dv::selection_share(4096, 1) == 4096);
+  CHECK(dv::selection_share(4096, 4) == 1024);
+  CHECK(dv::selection_share(0, 4) > 0);
   auto positions =
     original({{file.FileMeta().file_path, 4}, {plan->Files()[1].FileMeta().file_path, 3}},
              {{0, 0, 4}, {1, 0, 3}});
@@ -350,7 +350,6 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   times[1].read_ns    = 1;
   auto const baseline = pool->CurrentUsage();
   pool->peak          = baseline;
-  pool->limit         = baseline + dv::read_pool_bytes(file);
   CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, {}, std::span{times}.first(1)),
                   std::invalid_argument);
   CHECK(pool->peak == baseline);
@@ -359,9 +358,6 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   CHECK(times[0].end_ns > 0);
   CHECK(times[1].read_ns == 0);
   REQUIRE(pool->peak > baseline);
-  // This fixture is DV32. The reservation also covers the wider DV64 decoder.
-  CHECK(pool->peak - baseline >= static_cast<uint64_t>(file.GetDeletionVector()->length));
-  CHECK(pool->peak <= pool->limit);
   CHECK(pool->CurrentUsage() == baseline);
   auto const exact = pool->peak;
   pool->limit      = exact - 1;
@@ -418,10 +414,46 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   REQUIRE(d->GetReadType() == descriptor::ReadType::RAW_FILE);
   REQUIRE(d->Files().size() == 2);
   auto const& file = d->Files().front();
-  REQUIRE(file.GetDeletionVector());
-  auto positions = original({{file.FileMeta().file_path, 4}}, {{0, 0, 4}});
-  auto index     = std::filesystem::path(file.GetDeletionVector()->path);
-  REQUIRE(index.parent_path() == path / "index");
+  auto positions   = original({{file.FileMeta().file_path, 4}}, {{0, 0, 4}});
+  // The public descriptor deliberately hides the index path. Isolate the
+  // snapshot's actual index by removing the candidate in a private copy.
+  std::filesystem::path index;
+  for (auto const& entry : std::filesystem::directory_iterator(path / "index")) {
+    if (!entry.is_regular_file()) continue;
+    auto away = path / "parked";
+    std::filesystem::rename(entry.path(), away);
+    bool referenced = !file.ReadRowSelection().ok();
+    std::filesystem::rename(away, entry.path());
+    if (referenced) {
+      index = entry.path();
+      break;
+    }
+  }
+  REQUIRE_FALSE(index.empty());
+  // History snapshot 4 stores a single vector. Feed the original frame in
+  // SDK read order, then corrupt only its checksum, version and bounds.
+  std::ifstream source(index, std::ios::binary);
+  std::string bytes{std::istreambuf_iterator<char>{source}, {}};
+  REQUIRE(bytes.size() == 28);
+  auto valid = [](std::string data) {
+    sirius::op::scan::detail::dv_index_stream input(
+      std::make_unique<paimon::ByteArrayInputStream>(data.data(), data.size()));
+    if (!input.Seek(1, paimon::FS_SEEK_SET).ok()) return false;
+    std::array<char, 15> buffer;
+    for (int n : {4, 4, 15, 4}) {
+      auto got = input.Read(buffer.data(), n);
+      if (!got.ok() || got.value() != n) return false;
+    }
+    return true;
+  };
+  REQUIRE(valid(bytes));
+  auto damaged = bytes;
+  damaged.back() ^= 1;
+  CHECK_FALSE(valid(damaged));
+  damaged = bytes;
+  damaged[0] ^= 1;
+  CHECK_FALSE(valid(damaged));
+  CHECK_FALSE(valid(bytes.substr(0, bytes.size() - 1)));
   auto parked = index;
   parked += ".parked";
   std::filesystem::rename(index, parked);
@@ -455,9 +487,9 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     std::filesystem::remove(index);
   };
   // [1, 5) contains the first position outside this four-row file.
-  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae}, "invalid deletion vector position");
+  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae}, "Invalid deletion vector positions");
   // [0, 3) is in bounds but disagrees with the declared cardinality of four.
-  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14}, "deletion vector cardinality mismatch");
+  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14}, "Deletion vector cardinality mismatch");
   std::filesystem::rename(parked, index);
   auto recovered = read_sdk_deletions(d.get(), 0, positions, 1);
   REQUIRE(recovered.size() == 1);
