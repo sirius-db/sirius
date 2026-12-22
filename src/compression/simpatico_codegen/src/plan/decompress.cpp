@@ -11,6 +11,7 @@
 #include "decode/decode_session.hpp"
 #include "operators/constant_width_offsets.hpp"
 #include "operators/onpair_representation.hpp"
+#include "util/host_observation.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
@@ -133,6 +134,8 @@ class DecodeWalk {
   // Materialize `consumer` and return the decoded `value` it consumes, for a fused region to bind.
   cudf::column const* bind(NodeId consumer, ValueId value);
   std::unique_ptr<cudf::column> run();
+  /// The decode this walk runs in, for a binder to register a check with.
+  decode_frame& session_frame() { return frame; }
 
  private:
   // Decode the values that `nid` encoded into the memo: every input of a bitjoin, otherwise its
@@ -417,6 +420,24 @@ void bind_real_node_buffers(std::int32_t node_id,
     if (fused->word_offsets.size() == entries * sizeof(std::int32_t)) {
       labeled[codegen::jit::buffer_key(node_id, "kept_bp_offsets")] = {
         fused->word_offsets.data(), entries, sizeof(std::int32_t)};
+      if (fused->word_offsets_mismatch.size() != 0) {
+        auto& frame     = walk.session_frame();
+        auto const slot = pinned_completion_slot();
+        *slot           = 0;
+        frame.check_on_completion([slot] {
+          if (*slot != 0) {
+            throw std::runtime_error("bitpack decode: the stored word offset of chunk " +
+                                     std::to_string(*slot - 1) +
+                                     " is not the one its chunk sizes give");
+          }
+        });
+        throw_if_cuda_error(cudaMemcpyAsync(slot.get(),
+                                            fused->word_offsets_mismatch.data(),
+                                            sizeof(std::uint64_t),
+                                            cudaMemcpyDeviceToHost,
+                                            frame.stream().get()),
+                            "bitpack decode: copy the word offsets check");
+      }
     }
   }
 }
@@ -1117,6 +1138,10 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
   }
   // The analytic offsets are INT32; a larger output takes the general route.
   if (rows * width > std::numeric_limits<cudf::size_type>::max()) return nullptr;
+  if (node.dictionary_key_width_read) {
+    check_constant_width_offsets(
+      offsets_column->view(), 0, static_cast<cudf::size_type>(keys), width, frame);
+  }
   auto const region    = bind_fused_region(tree, codes_nid, walk, frame.stream());
   auto const survivors = static_cast<cudf::size_type>(rows);
   std::vector<std::unique_ptr<cudf::column>> children;
@@ -1242,7 +1267,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
                               offset_data,
                               static_cast<std::size_t>(survivors),
                               reinterpret_cast<std::uint8_t*>(destination),
-                              frame.stream());
+                              frame);
     onpair_chars->check_decoded_size(frame);
   } else if (survivors > 0 && total_chars > 0) {
     launch_masked_char_copy(chars.head<void>(),
@@ -1685,6 +1710,14 @@ std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
       auto const& offsets = fused->word_offsets;
       if (offsets.size() != (static_cast<std::size_t>(counts->size()) + 1) * sizeof(std::int32_t)) {
         return std::nullopt;
+      }
+      // Meld cannot fail its read once it completes, so offsets read from a header are used only
+      // once their check has passed; otherwise Simpatico decodes the column and fails it.
+      if (fused->word_offsets_mismatch.size() != 0) {
+        std::uint64_t mismatch = 0;
+        read_device_bytes_completed(
+          &mismatch, fused->word_offsets_mismatch.data(), sizeof mismatch, stream);
+        if (mismatch != 0) return std::nullopt;
       }
       encoding.channels.push_back({offsets.data(), offsets.size()});
       continue;

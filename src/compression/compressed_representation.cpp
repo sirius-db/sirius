@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -77,6 +78,23 @@ void add_device_to_pinned_blocks(
     const std::size_t chunk = std::min(size - copied, bs - d_off);
     batch.add(dst.at(d_idx).data() + d_off, src + copied, chunk);
     copied += chunk;
+    d_off = 0;
+    ++d_idx;
+  }
+}
+
+void zero_pinned_blocks(
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
+  std::uint64_t dst_offset,
+  std::size_t size)
+{
+  const std::size_t bs = dst.block_size();
+  std::size_t d_idx    = dst_offset / bs;
+  std::size_t d_off    = dst_offset % bs;
+  for (std::size_t zeroed = 0; zeroed < size;) {
+    const std::size_t chunk = std::min(size - zeroed, bs - d_off);
+    std::memset(dst.at(d_idx).data() + d_off, 0, chunk);
+    zeroed += chunk;
     d_off = 0;
     ++d_idx;
   }

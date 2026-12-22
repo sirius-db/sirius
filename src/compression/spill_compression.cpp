@@ -516,8 +516,10 @@ namespace {
 thread_local scoped_spill_release* t_spill_release = nullptr;
 }  // namespace
 
-scoped_spill_release::scoped_spill_release(cucascade::mutable_data_batch& batch) noexcept
-  : _source(batch.get_data()), _previous(std::exchange(t_spill_release, this))
+scoped_spill_release::scoped_spill_release(cucascade::mutable_data_batch&& batch) noexcept
+  : _batch(std::move(batch)),
+    _source(_batch.get_data()),
+    _previous(std::exchange(t_spill_release, this))
 {
 }
 
@@ -533,6 +535,19 @@ std::string default_spill_plan(cudf::column_view const& column, ::cuda::stream_r
 std::string default_pin_plan(cudf::column_view const& column, ::cuda::stream_ref stream)
 {
   return default_plan(column, stream, plan_use::pin);
+}
+
+// A column that encodes larger than it is stored as is, in at most three buffers (null mask,
+// offsets and chars) that each start at a multiple of the payload alignment, so it takes at most
+// that padding more than its bytes.
+std::size_t spill_staging_bytes(std::vector<std::size_t> const& column_bytes)
+{
+  constexpr std::size_t kStoredPadding = 3 * (simpatico::payload_buffer_alignment - 1);
+  return std::accumulate(
+    column_bytes.begin(),
+    column_bytes.end(),
+    std::size_t{0},
+    [](std::size_t total, std::size_t bytes) { return total + bytes + kStoredPadding; });
 }
 
 }  // namespace sirius::compression
@@ -642,14 +657,6 @@ std::size_t largest_column_bytes(std::vector<std::size_t> const& column_bytes)
 {
   if (column_bytes.empty()) { return 0; }
   return std::max<std::size_t>(1, *std::max_element(column_bytes.begin(), column_bytes.end()));
-}
-
-/// Pinned bytes a released batch's columns are staged in, claimed before it is released: those
-/// of its columns as they are. A column's payload is packed, and one that encodes larger than
-/// the column is stored as is, which takes at most the column's bytes.
-std::size_t staging_bytes(std::vector<std::size_t> const& column_bytes)
-{
-  return std::accumulate(column_bytes.begin(), column_bytes.end(), std::size_t{0});
 }
 
 /// What encode_columns_on_workers left of each column.
@@ -859,8 +866,8 @@ column_encodes encode_columns_on_workers(
           compression::plan_cache().chosen(*schema, i, plans[i], ratio);
         }
       }
-      if (stage != nullptr && (*release)[i] && records[i].payload_bytes > column_bytes[i]) {
-        // The staging holds the batch's own bytes.
+      if (release != nullptr && (*release)[i] && records[i].payload_bytes > column_bytes[i]) {
+        // A released batch spills at most its own bytes, which the staging holds.
         store(i, stream);
         record();
       }
@@ -1137,16 +1144,28 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
         return bytes ? space.make_reservation_or_null(*bytes) : nullptr;
       };
     }
-    if (stage != nullptr) { stage->reserve(staging_bytes(column_bytes)); }
+    if (stage != nullptr) { stage->reserve(compression::spill_staging_bytes(column_bytes)); }
     // The workers' streams are not ordered after `stream`, which the batch and the plan
     // sampling ran on.
     {
       nvtx_scoped_range sync_range{"spill_encode::sync"};
       stream.sync();
     }
-    auto columns = source.release_table(stream)->release();
+    std::unique_ptr<cudf::table> table;
+    try {
+      table = source.release_table(stream);
+    } catch (...) {
+      // Rebinding takes the columns out before it allocates their new table, so a throw there
+      // loses them: the batch then has nothing to spill or rebuild.
+      if (source.get_table_view().num_columns() != static_cast<cudf::size_type>(num_columns)) {
+        out.released = true;
+        grant->set_released();
+      }
+      throw;
+    }
     out.released = true;
     grant->set_released();
+    auto columns = table->release();
     // Smallest first: a column's encode scratch scales with it, so the largest columns
     // encode once the rest of the batch is gone.
     std::vector<std::size_t> order(num_columns);
@@ -1391,6 +1410,7 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
                                           static_cast<std::size_t>(buffer.size_bytes));
             }
           }
+          zero_pinned_payload_gaps(*staging, offset, record.buffers, record.payload_bytes);
         }
         CUDF_CUDA_TRY(copies.enqueue(column_stream));
       },
@@ -1438,6 +1458,7 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
                                     static_cast<std::size_t>(buffer.size_bytes));
       }
     }
+    zero_pinned_payload_gaps(*blob->payload, 0, encoded.buffers, encoded.payload_bytes);
     CUDF_CUDA_TRY(copies.enqueue(stream));
     // The device buffers go with `encoded` at return.
     stream.sync();

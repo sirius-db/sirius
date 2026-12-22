@@ -83,7 +83,8 @@ void launch_fastpair(onpair_compressed_representation const& rep,
                    ranges->dst,
                    ranges->n,
                    per_warp,
-                   out);
+                   out,
+                   ranges->failed);
     return;
   }
   auto const blocks =
@@ -115,11 +116,19 @@ void onpair_compressed_representation::copy_ranges(std::int64_t const* src,
                                                    std::int32_t const* dst,
                                                    std::size_t n,
                                                    std::uint8_t* out,
-                                                   ::cuda::stream_ref stream) const
+                                                   decode_frame& frame) const
 {
   if (n == 0 || n_tokens == 0) return;
-  onpair_byte_ranges const ranges{src, dst, n};
-  launch(out, stream.get(), &ranges);
+  // The frame holds the slot before the kernel that writes it is queued, until the stream drains.
+  auto const failed = pinned_completion_slot();
+  *failed           = 0;
+  frame.check_on_completion([failed] {
+    if (*failed != 0) {
+      throw std::runtime_error("onpair: a selected byte range reaches past the stored batches");
+    }
+  });
+  onpair_byte_ranges const ranges{src, dst, n, failed.get()};
+  launch(out, frame.stream().get(), &ranges);
 }
 
 namespace {

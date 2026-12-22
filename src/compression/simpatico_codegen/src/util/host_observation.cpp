@@ -109,20 +109,24 @@ std::shared_ptr<std::uint64_t> pinned_completion_slot()
     std::size_t slots = 0;
   };
   static auto* const slots = new pool;
-  std::lock_guard lock(slots->mu);
-  if (slots->free.empty()) {
-    constexpr std::size_t kSlabSlots = 512;
-    void* slab                       = nullptr;
-    throw_if_cuda_error(
-      cudaHostAlloc(&slab, kSlabSlots * sizeof(std::uint64_t), cudaHostAllocPortable),
-      "pinned completion slot allocation");
-    slots->slots += kSlabSlots;
-    slots->free.reserve(slots->slots);
-    for (std::size_t i = 0; i < kSlabSlots; ++i)
-      slots->free.push_back(static_cast<std::uint64_t*>(slab) + i);
+  std::uint64_t* slot      = nullptr;
+  {
+    std::lock_guard lock(slots->mu);
+    if (slots->free.empty()) {
+      constexpr std::size_t kSlabSlots = 512;
+      slots->free.reserve(slots->slots + kSlabSlots);
+      void* slab = nullptr;
+      throw_if_cuda_error(
+        cudaHostAlloc(&slab, kSlabSlots * sizeof(std::uint64_t), cudaHostAllocPortable),
+        "pinned completion slot allocation");
+      slots->slots += kSlabSlots;
+      for (std::size_t i = 0; i < kSlabSlots; ++i)
+        slots->free.push_back(static_cast<std::uint64_t*>(slab) + i);
+    }
+    slot = slots->free.back();
+    slots->free.pop_back();
   }
-  auto* const slot = slots->free.back();
-  slots->free.pop_back();
+  // Unlocked: if the control block cannot be allocated, the deleter returns the slot.
   return {slot, [](std::uint64_t* released) {
             std::lock_guard lock(slots->mu);
             slots->free.push_back(released);

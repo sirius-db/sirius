@@ -234,32 +234,40 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   // device memory (block-aware, since the payload is a multi-block allocation), as
   // one batch of copies per flush.
   auto const& blob = rep.blob();
-  // A full read takes every leaf, so it uploads the whole payload and reads the leaves in place.
-  std::optional<rmm::device_buffer> image;
-  simpatico::resident_payload resident;
-  if (gpu_mr != nullptr && !rep.selected_indices().has_value()) {
-    image.emplace(upload_payload(blob, stream, ::cuda::mr::device_resource_ref{*gpu_mr}));
-    resident = resident_in(*image, blob);
-  }
-  cuda::device_copy_batch copies;
-  simpatico::payload_fetch_fn fetch =
-    [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
-      add_pinned_payload_to_device(copies, blob, off, dst, sz);
+  try {
+    // A full read takes every leaf, so it uploads the whole payload and reads the leaves in
+    // place.
+    std::optional<rmm::device_buffer> image;
+    simpatico::resident_payload resident;
+    if (gpu_mr != nullptr && !rep.selected_indices().has_value()) {
+      image.emplace(upload_payload(blob, stream, ::cuda::mr::device_resource_ref{*gpu_mr}));
+      resident = resident_in(*image, blob);
+    }
+    cuda::device_copy_batch copies;
+    simpatico::payload_fetch_fn fetch =
+      [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
+        add_pinned_payload_to_device(copies, blob, off, dst, sz);
+      };
+    simpatico::payload_flush_fn flush = [&](::cuda::stream_ref s) {
+      CUDF_CUDA_TRY(copies.enqueue(s));
+      copies.clear();
     };
-  simpatico::payload_flush_fn flush = [&](::cuda::stream_ref s) {
-    CUDF_CUDA_TRY(copies.enqueue(s));
-    copies.clear();
-  };
 
-  return reconstruct_and_decompress_to_gpu(rep.header(),
-                                           fetch,
-                                           rep.selected_indices(),
-                                           rep.pushdown_scan().get(),
-                                           rep.visibility_mask(),
-                                           space,
-                                           stream,
-                                           flush,
-                                           resident);
+    return reconstruct_and_decompress_to_gpu(rep.header(),
+                                             fetch,
+                                             rep.selected_indices(),
+                                             rep.pushdown_scan().get(),
+                                             rep.visibility_mask(),
+                                             space,
+                                             stream,
+                                             flush,
+                                             resident);
+  } catch (...) {
+    // Copies queued from the pinned blocks, all or part of a batch, read them until the stream
+    // drains, and the caller may free them once this throws.
+    (void)cudaStreamSynchronize(stream.get());
+    throw;
+  }
 }
 
 // compressed_device_representation held by another GPU → GPU.

@@ -260,6 +260,7 @@ uploaded_needles upload_needles(std::vector<std::string> const& needles, decode_
 std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_view const& keys,
                                                         cudf::column_view const& indices,
                                                         std::int64_t cached_width,
+                                                        bool cached_width_read,
                                                         decode_frame& frame)
 {
   auto const stream = frame.stream();
@@ -272,6 +273,9 @@ std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_vie
   auto const n_rows    = indices.size();
   int64_t const nbytes = static_cast<int64_t>(n_rows) * width;
   if (nbytes > std::numeric_limits<cudf::size_type>::max()) return nullptr;
+  if (cached_width >= 0 && cached_width_read) {
+    check_constant_width_offsets(keys.offsets(), keys.offset(), keys.size(), width, frame);
+  }
 
   auto offsets = make_constant_width_offsets(n_rows, static_cast<std::int32_t>(width), stream, mr);
   auto chars   = make_column_data_buffer(nbytes, stream, mr);
@@ -755,6 +759,32 @@ std::unique_ptr<cudf::column> make_constant_width_offsets(cudf::size_type rows,
   return offsets;
 }
 
+void check_constant_width_offsets(cudf::column_view const& offsets,
+                                  cudf::size_type first,
+                                  cudf::size_type keys,
+                                  std::int64_t width,
+                                  decode_frame& frame)
+{
+  if (keys < 0) return;
+  auto const it   = cudf::detail::offsetalator_factory::make_input_iterator(offsets, first);
+  auto const slot = pinned_completion_slot();
+  *slot           = 0;
+  frame.check_on_completion([slot, width] {
+    if (*slot != 0) {
+      throw std::runtime_error("dictionary decode: key " + std::to_string(*slot - 1) +
+                               " does not start at a multiple of the stored key width " +
+                               std::to_string(width));
+    }
+  });
+  auto* const mismatch = slot.get();
+  thrust::for_each_n(rmm::exec_policy_nosync(frame.stream(), frame.mr()),
+                     thrust::counting_iterator<int64_t>(0),
+                     static_cast<int64_t>(keys) + 1,
+                     [=] __device__(int64_t i) {
+                       if (it[i] != i * width) { *mismatch = static_cast<std::uint64_t>(i) + 1; }
+                     });
+}
+
 std::unique_ptr<dictionary_compressed_representation>
 dictionary_compressed_representation::from_encoded_column(std::unique_ptr<cudf::column> dict_col,
                                                           ::cuda::stream_ref stream,
@@ -821,8 +851,11 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress(
   if (dict_column->null_count() > 0)
     return cudf::dictionary::decode(dict_column->view(), stream, mr);
   cudf::dictionary_column_view dv(dict_column->view());
-  if (auto output = try_decode_constant_width(
-        cudf::strings_column_view(dv.keys()), dv.indices(), constant_key_width, frame))
+  if (auto output = try_decode_constant_width(cudf::strings_column_view(dv.keys()),
+                                              dv.indices(),
+                                              constant_key_width,
+                                              constant_key_width_read,
+                                              frame))
     return output;
   if (auto output = try_decode_small_dictionary(cudf::strings_column_view(dv.keys()),
                                                 dv.indices(),

@@ -98,6 +98,7 @@ struct dictionary_hints {
   std::int64_t key_width;
   std::int32_t max_key_bytes;
   std::int64_t decoded_chars;
+  bool key_width_read;
 };
 
 // Assemble the dictionary by adopting its channels. cuDF's factories retag unsigned indices (for
@@ -140,9 +141,10 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
       std::move(dictionary), stream, mr);
   }
   auto rep = std::make_unique<dictionary_compressed_representation>(std::move(dictionary));
-  rep->constant_key_width = *key_width;
-  rep->max_key_bytes      = hints->max_key_bytes;
-  rep->decoded_chars      = hints->decoded_chars;
+  rep->constant_key_width      = *key_width;
+  rep->constant_key_width_read = hints->key_width_read;
+  rep->max_key_bytes           = hints->max_key_bytes;
+  rep->decoded_chars           = hints->decoded_chars;
   return rep;
 }
 
@@ -346,15 +348,16 @@ std::unique_ptr<compressed_representation> reconstruct_decode_representation(
   std::vector<std::unique_ptr<cudf::column>> channels,
   decode_frame& frame)
 {
-  return reconstruct(
-    node.op,
-    output_names,
-    std::move(channels),
-    node.meta,
-    dictionary_hints{
-      node.dictionary_key_width_hint, node.dictionary_max_key_bytes, node.dictionary_decoded_chars},
-    frame.stream(),
-    frame.mr());
+  return reconstruct(node.op,
+                     output_names,
+                     std::move(channels),
+                     node.meta,
+                     dictionary_hints{node.dictionary_key_width_hint,
+                                      node.dictionary_max_key_bytes,
+                                      node.dictionary_decoded_chars,
+                                      node.dictionary_key_width_read},
+                     frame.stream(),
+                     frame.mr());
 }
 
 std::unique_ptr<cudf::column> identity_compressed_representation::decompress(

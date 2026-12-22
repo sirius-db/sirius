@@ -577,11 +577,13 @@ struct compression_config {
   /// allow compressed forms that expand relative to the original batch.
   double spill_max_compressed_fraction{0.75};
 
-  /// Encode a spilled batch only when this fraction of its size could be reserved in
-  /// its GPU memory space (the encoder's headroom, beyond the batch itself); otherwise
-  /// it spills uncompressed. Finite and non-negative; 0 skips the check. Multi-column
-  /// batches peak at about 0.7-1.1x of their size, a batch of one string column at up
-  /// to about 2.9x.
+  /// The GPU headroom an encode reserves in its memory space, as a fraction of the bytes it
+  /// encodes. A batch whose columns are freed as they encode needs this share of its largest
+  /// column up front, then reserves it for each column as the column starts, and stores a
+  /// column that gets no share as is. Any other batch reserves it for the whole batch, beyond
+  /// the batch itself. A batch that cannot reserve it spills uncompressed. Finite and
+  /// non-negative; 0 skips the check. Multi-column batches peak at about 0.7-1.1x of their
+  /// size, a batch of one string column at up to about 2.9x.
   double spill_encode_reserve_fraction{1.5};
 };
 

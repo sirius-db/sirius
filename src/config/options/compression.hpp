@@ -79,7 +79,9 @@ struct compression_options : block_base<compression_options> {
     option<double>("spill_encode_reserve_fraction")
       .validate(non_negative_finite{})
       .fallback(defaults().spill_encode_reserve_fraction)
-      .describe("GPU headroom, as a share of the batch, needed to encode a spill")
+      .describe(
+        "GPU headroom to encode a spill, as a share of the bytes encoded: per column as each "
+        "starts when columns are freed as they encode, else of the whole batch")
       .build();
 
   auto fields()

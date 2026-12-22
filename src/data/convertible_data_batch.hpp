@@ -282,26 +282,26 @@ class convertible_data_batch : public convertible_data {
     // completion probe could read.
     return compression::scoped_spill_release::run(mut, [&](auto& release) -> bool {
       absl::Cleanup const keep_readable = [&] {
-        if (release.released() && lost) { mut.set_data(std::move(lost)); }
+        if (release.released() && lost) { release.set_data(std::move(lost)); }
       };
       try {
         auto converted =
           sirius::converter_registry::get().convert<Compressed>(*data, reservation, stream);
         stream.sync();
-        mut.set_data(std::move(converted));
+        release.set_data(std::move(converted));
         lost.reset();
         return true;
       } catch (std::exception const& e) {
         if (!release.released()) {
           SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
-          telemetry::batch_stationary(mut.get_batch_id(), *data);
+          telemetry::batch_stationary(release.batch_id(), *data);
           record_uncompressed_fallback(e, bytes, started);
           return false;
         }
         if (auto table = release.restored()) {
           SIRIUS_LOG_WARN("[spill_compression] {}; spilling the restored batch uncompressed",
                           e.what());
-          mut.set_data(
+          release.set_data(
             std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream));
           lost.reset();
           record_uncompressed_fallback(e, bytes, started);

@@ -191,7 +191,7 @@ compressed_table read_compressed_table_from_memory(
   resident_payload resident                              = {});
 
 /// Give every Bitpack rep of @p table that owns its chunk_count and chunk_bits the per-chunk word
-/// offsets the encoder computed but the header does not store, so each later decode skips its
+/// offsets the encoder computed but the header did not store, so each later decode skips its
 /// offsets scan. For a reconstructed table that is decoded many times, such as a pinned chunk;
 /// allocates from @p mr. Returns the bytes kept per column, which the caller's size accounting
 /// must add to the table's payload.

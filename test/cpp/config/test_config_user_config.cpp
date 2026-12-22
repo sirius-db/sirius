@@ -110,7 +110,8 @@ TEST_CASE("telemetry and compression options", "[config][config_user]")
   REQUIRE(read_error("sirius:\n  compression:\n    spill_encode_reserve_fraction: -0.1\n") ==
           "'sirius.compression.spill_encode_reserve_fraction': value out of range: '-0.1' (must "
           "be finite and not negative)"
-          "; GPU headroom, as a share of the batch, needed to encode a spill");
+          "; GPU headroom to encode a spill, as a share of the bytes encoded: per column as each "
+          "starts when columns are freed as they encode, else of the whole batch");
   auto const config = read_user_config(
     "sirius:\n  compression:\n    max_compressed_fraction: 1.5\n    min_batch_size_bytes: 0\n"
     "    spill_encode_reserve_fraction: 1.5\n");

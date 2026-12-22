@@ -44,11 +44,13 @@ inline constexpr int kOnPairK                    = 6;
 inline constexpr std::uint32_t kOnPairBatchCodes = 32u * kOnPairK;
 
 /// Byte ranges to decode: [src[i], src[i] + dst[i + 1] - dst[i]) goes to out + dst[i]. The
-/// ranges ascend and do not overlap; dst holds n + 1 offsets.
+/// ranges ascend and do not overlap; dst holds n + 1 offsets. *failed, device writable, is set
+/// when a range reaches bytes the stored batches do not hold.
 struct onpair_byte_ranges {
   std::int64_t const* src;
   std::int32_t const* dst;
   std::uint64_t n;
+  std::uint64_t* failed;
 };
 
 /// GPU OnPair encoder settings. The characters are cut into fixed segments that GPU
@@ -126,13 +128,14 @@ struct onpair_compressed_representation : standalone_compressed_representation {
     std::unique_ptr<cudf::column> lens);
 
   /// Decodes only the byte ranges [src[i], src[i] + dst[i + 1] - dst[i]) of the
-  /// uncompressed bytes, to out + dst[i]: the n ranges ascend and do not overlap, and only
-  /// the batches they reach into are decoded.
+  /// uncompressed bytes, to out + dst[i], on @p frame's stream: the n ranges ascend and do not
+  /// overlap, and only the batches they reach into are decoded. Fails @p frame's session, once it
+  /// completes, if a range reaches bytes the stored batches do not hold.
   void copy_ranges(std::int64_t const* src,
                    std::int32_t const* dst,
                    std::size_t n,
                    std::uint8_t* out,
-                   ::cuda::stream_ref stream) const;
+                   decode_frame& frame) const;
 
   /// Fails @p frame's session, once it completes, if the codes decode to other than the stored
   /// size: the sidecar's last entry, copied back without waiting. The decode kernels keep

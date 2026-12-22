@@ -115,17 +115,19 @@ struct PlanNode {
   leaf_meta_v meta{leaf_meta::none{}};
 
   // Byte width of a `dictionary` node's keys: > 0 when every key has that uniform width, 0 when the
-  // keys are variable-width or empty, -1 when unknown. Written only before the tree is published
-  // and never serialized: the compress walk (plan/compress.cpp) copies the representation's
-  // prepared width, and the reader (api/compressed_table_io.cpp) derives it from the self-stored
-  // representation or a supported identity `keys_offsets` leaf. Loading leaves the hint unknown for
-  // offsets it cannot inspect, including large arrays and INT64 offsets. A `keys_offsets` output
-  // consumed by another node stays -1 on both. Consumed by reconstruct_decode_representation
-  // (plan/representation_factory.cpp), which publishes it on the decode-local representation and
-  // checks that a positive width matches the total key character size, and by the dict_codes gather
-  // specialization (plan/decompress.cpp), which declines a value <= 0. A positive hint must
-  // describe every key; decode does not recheck each offset.
+  // keys are variable-width or empty, -1 when unknown. Written only before the tree is published:
+  // the compress walk (plan/compress.cpp) copies the representation's prepared width, and the
+  // reader (api/compressed_table_io.cpp) reads it from the header, or where that leaves it unknown
+  // derives it from the self-stored representation or a supported identity `keys_offsets` leaf.
+  // Consumed by
+  // reconstruct_decode_representation (plan/representation_factory.cpp), which publishes it on the
+  // decode-local representation and checks that a positive width matches the total key character
+  // size, and by the dict_codes gather specialization (plan/decompress.cpp), which declines a value
+  // <= 0.
   std::int64_t dictionary_key_width_hint = -1;
+  // Set by the reader when a positive dictionary_key_width_hint came from the header rather than
+  // the keys, so a decode that addresses the keys by it checks each key's offsets. Not serialized.
+  bool dictionary_key_width_read = false;
 
   // A `dictionary` node's longest key in bytes and the chars its decode writes, -1 when unknown.
   // Measured by the encoder and serialized, so the small-dictionary decode reads neither back.

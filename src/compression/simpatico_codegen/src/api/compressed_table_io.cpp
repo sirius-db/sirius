@@ -10,6 +10,7 @@
 #include "codegen/plan/operator_registry.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
+#include "codegen/util/cuda_check.hpp"
 #include "codegen/util/nvtx.hpp"
 #include "util/host_observation.hpp"
 #include "util/nvcomp_payload_format.hpp"
@@ -39,6 +40,15 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+// Implemented in bridge/offsets_cumsum.cu.
+extern "C" int simpatico_check_bp_offsets(const void* d_chunk_count_v,
+                                          const void* d_chunk_bits_v,
+                                          std::int32_t num_chunks,
+                                          void* d_bp_offsets_v,
+                                          std::int64_t packed_words,
+                                          std::uint64_t* mismatch,
+                                          void* stream_v);
 
 namespace simpatico {
 namespace {
@@ -309,7 +319,9 @@ class payload_slice_resource {
   [[nodiscard]] void* take(std::size_t bytes) const
   {
     if (bytes == 0) { return nullptr; }
-    if (bytes > bytes_) { throw std::bad_alloc(); }
+    // A CUDA byte buffer asks for its size rounded up to its alignment, of which it uses only
+    // its size.
+    if (bytes > rmm::align_up(bytes_, rmm::CUDA_ALLOCATION_ALIGNMENT)) { throw std::bad_alloc(); }
     return slice_;
   }
 
@@ -319,17 +331,18 @@ class payload_slice_resource {
 
 // The @p bytes of @p resident at @p offset, as a buffer over them in place, if it holds them at
 // the alignment a fresh allocation would have.
-static std::optional<rmm::device_buffer> place_in_resident(resident_payload const& resident,
-                                                           std::uint64_t offset,
-                                                           std::size_t bytes,
-                                                           ::cuda::stream_ref stream)
+template <typename Buffer = column_data_buffer>
+static std::optional<Buffer> place_in_resident(resident_payload const& resident,
+                                               std::uint64_t offset,
+                                               std::size_t bytes,
+                                               ::cuda::stream_ref stream)
 {
   if (resident.data == nullptr || bytes == 0 || offset % payload_buffer_alignment != 0 ||
       offset > resident.size || bytes > resident.size - offset) {
     return std::nullopt;
   }
   auto* const slice = static_cast<std::byte*>(resident.data) + offset;
-  return rmm::device_buffer(bytes, stream, payload_slice_resource{slice, bytes});
+  return make_column_data_buffer_from<Buffer>(bytes, stream, payload_slice_resource{slice, bytes});
 }
 
 // The device columns of @p ld's buffers, allocated from @p leaf_mr (the enumerated leaf
@@ -373,6 +386,52 @@ static std::vector<std::unique_ptr<cudf::column>> make_leaf_columns(
   return cols;
 }
 
+// Check the word offsets @p rep was read with against its chunk_count, chunk_bits and packed
+// buffers on @p stream, where its buffers are filled, setting each base that would leave the packed
+// words to 0, and record the result for each decode that uses them. Offsets it cannot check, those
+// of a rep whose metadata another node decodes, are dropped, so its decodes derive them.
+static void check_stored_word_offsets(codegen_fused_representation& rep,
+                                      ::cuda::stream_ref stream,
+                                      ::cuda::mr::device_resource_ref mr)
+{
+  auto const buffer = [&](std::string_view name) -> cudf::column const* {
+    for (auto const& [n, col] : rep.buffers)
+      if (n == name) return col.get();
+    return nullptr;
+  };
+  auto const* const counts = buffer("chunk_count");
+  auto const* const bits   = buffer("chunk_bits");
+  auto const* const packed = buffer("packed");
+  if (counts == nullptr || bits == nullptr || packed == nullptr ||
+      cudf::size_of(counts->type()) != sizeof(std::int32_t) ||
+      cudf::size_of(bits->type()) != sizeof(std::uint8_t) || bits->size() < counts->size() ||
+      rep.word_offsets.size() !=
+        (static_cast<std::size_t>(counts->size()) + 1) * sizeof(std::int32_t)) {
+    rep.word_offsets = rmm::device_buffer{0, stream, mr};
+    return;
+  }
+  auto const packed_words = static_cast<std::int64_t>(packed->size()) *
+                              cudf::size_of(packed->type()) /
+                              static_cast<std::int64_t>(sizeof(std::uint32_t)) -
+                            static_cast<std::int64_t>(kBitpackGuardWords);
+  rep.word_offsets_mismatch = rmm::device_buffer(sizeof(std::uint64_t), stream, mr);
+  throw_if_cuda_error(
+    cudaMemsetAsync(rep.word_offsets_mismatch.data(), 0, sizeof(std::uint64_t), stream.get()),
+    "read: clear the word offsets check");
+  auto const rc =
+    simpatico_check_bp_offsets(counts->view().head(),
+                               bits->view().head(),
+                               counts->size(),
+                               rep.word_offsets.data(),
+                               packed_words,
+                               static_cast<std::uint64_t*>(rep.word_offsets_mismatch.data()),
+                               stream.get());
+  if (rc != 0) {
+    throw std::runtime_error("read: word offsets check failed (cudaError=" + std::to_string(rc) +
+                             ")");
+  }
+}
+
 // The rep of @p ld over @p cols, its buffers' columns from make_leaf_columns, whose fills
 // must already be ordered before @p stream's work: a codec's rep may read its buffers while
 // it is built.
@@ -397,11 +456,12 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
       std::make_unique<codegen_fused_representation>(op_id, tag_to_dtype(ld.type_tag), node_rows);
     for (std::size_t i = 0; i < bufs.size(); ++i) {
       if (op_id == OpId::Bitpack && bufs[i].name == kWordOffsetsBuffer) {
-        rep->word_offsets = std::move(*cols[i]->release().data);
+        rep->word_offsets = to_rmm_device_buffer(std::move(*cols[i]->release().data), stream, mr);
         continue;
       }
       rep->buffers.emplace_back(bufs[i].name, std::move(cols[i]));
     }
+    if (rep->word_offsets.size() != 0) { check_stored_word_offsets(*rep, stream, mr); }
     return std::unique_ptr<compressed_representation>(std::move(rep));
   };
 
@@ -603,6 +663,7 @@ static bool read_node(Reader& r, PlanNode& node)
     if (node.dictionary_key_width_hint < -1 || node.dictionary_max_key_bytes < -1 ||
         node.dictionary_decoded_chars < -1)
       return false;
+    node.dictionary_key_width_read = node.dictionary_key_width_hint > 0;
   }
   if (op_id_from_name(node.op) == OpId::AlpRd) {
     std::uint8_t right_bw;
@@ -852,7 +913,8 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
       // among them (push_validity), and a caller placing them in its own slab hands
       // slices out by allocation order, so a mask taken from mr would shift every
       // later leaf onto the wrong slice.
-      if (auto placed = place_in_resident(resident, cr.validity.payload_offset, sz, stream)) {
+      if (auto placed = place_in_resident<rmm::device_buffer>(
+            resident, cr.validity.payload_offset, sz, stream)) {
         validity.mask = std::move(*placed);
       } else {
         validity.mask = rmm::device_buffer(sz, stream, leaf_mr);

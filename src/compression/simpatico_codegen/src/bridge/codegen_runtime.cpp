@@ -222,13 +222,7 @@ void launch_decode_kernel(cdj::DecodeKernelSpec const& spec,
                                "simpatico decode: cuLaunchKernel");
 }
 
-// Zeroed uint32 words after every dense bitpack `packed` buffer. simpatico_bitunpack_one loads
-// three consecutive words (w0/w1/w2) and its 128-bit counterpart five (a 128-bit value at an
-// arbitrary bit offset spans ceil((128+31)/32) = 5 words), so five keep the last element's
-// gather in-bounds for either. They travel as part of the stored payload, so num_rows already
-// accounts for them; sizing them unconditionally costs 20 bytes per bitpack buffer and keeps
-// one layout for every width.
-constexpr std::size_t kBitpackGuardWords = 5;
+using simpatico::kBitpackGuardWords;
 
 }  // namespace
 

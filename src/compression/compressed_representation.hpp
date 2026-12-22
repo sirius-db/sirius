@@ -28,6 +28,7 @@
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -35,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace simpatico {
@@ -106,6 +108,38 @@ void add_device_to_pinned_blocks(
   cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
   std::uint64_t dst_offset,
   std::size_t size);
+
+/// Zero, from the host, @p size bytes of the pinned payload @p dst at logical byte offset
+/// @p dst_offset.
+void zero_pinned_blocks(
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
+  std::uint64_t dst_offset,
+  std::size_t size);
+
+/// Zero the bytes of @p blocks from @p base to @p base + @p end that none of @p buffers
+/// (payload_buffer_refs at offsets from @p base) is copied to: pinned blocks are reused, and a
+/// flush writes them whole.
+template <typename Buffers>
+void zero_pinned_payload_gaps(
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& blocks,
+  std::uint64_t base,
+  Buffers const& buffers,
+  std::uint64_t end)
+{
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> copied;
+  for (auto const& buffer : buffers) {
+    if (buffer.size_bytes > 0 && buffer.device_ptr != nullptr) {
+      copied.emplace_back(buffer.offset, buffer.offset + buffer.size_bytes);
+    }
+  }
+  std::sort(copied.begin(), copied.end());
+  std::uint64_t covered = 0;
+  for (auto const& [first, last] : copied) {
+    if (first > covered) { zero_pinned_blocks(blocks, base + covered, first - covered); }
+    covered = std::max(covered, last);
+  }
+  if (end > covered) { zero_pinned_blocks(blocks, base + covered, end - covered); }
+}
 
 /// Add to @p batch the copies of @p size bytes from the pinned payload @p src at logical byte
 /// offset @p src_offset into @p dst_device, one per block they touch.

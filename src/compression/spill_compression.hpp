@@ -27,10 +27,12 @@
 #include <cucascade/data/representation_converter.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 /**
  * Spill compression: a GPU batch the downgrade executor moves to the host or disk
@@ -83,6 +85,10 @@ void apply_spill_compression_config(compression_config const& config);
 
 /// Whether a GPU batch of @p bytes should be offered to the spill compressor.
 [[nodiscard]] bool spill_compression_applies(std::size_t bytes);
+
+/// Pinned bytes a released batch whose columns hold @p column_bytes on the device claims to
+/// stage them in, before it is released.
+[[nodiscard]] std::size_t spill_staging_bytes(std::vector<std::size_t> const& column_bytes);
 
 /**
  * @brief Automatic per-column plan for spilling, chosen from type and sample.
@@ -142,21 +148,28 @@ class spill_source_released : public std::runtime_error {
  *
  * The registered converters leave their source intact, as read-only batches and clone_to rely
  * on. The holder of a batch's exclusive access grants this for the representation the batch
- * holds, for the duration of run() on the calling thread, and installs the conversion's
- * result in the batch itself: convert_to would show its probes the batch emptied by a failed
- * spill. Under the grant a spill takes the representation's table, after which released() is
- * true and the representation holds nothing. A failure after that throws, with a table rebuilt
- * from what it encoded and what it had not yet freed in restored() when it could build one,
- * which the caller installs in place of the representation.
+ * holds, for the duration of run() on the calling thread. The grant holds that access until
+ * run() returns, so no reader can take the batch while a spill may free its table, and installs
+ * the conversion's result in the batch itself through set_data(): convert_to would show its
+ * probes the batch emptied by a failed spill. Under the grant a spill takes the representation's
+ * table, after which released() is true and the representation holds nothing. A failure after that
+ * throws, with a table rebuilt from what it encoded and what it had not yet freed in restored()
+ * when it could build one, which the caller installs in place of the representation.
  */
 class scoped_spill_release {
  public:
-  /// Calls @p fn with a grant for the representation @p batch holds, which ends when @p fn
-  /// returns, so it cannot outlive the exclusive access @p batch stands for.
+  /// Calls @p fn with a grant for the representation @p batch holds. The grant takes @p batch's
+  /// exclusive access for the call and returns it to @p batch when @p fn returns or throws, so
+  /// @p fn cannot give the access up while the grant lives.
   template <typename Fn>
   static decltype(auto) run(cucascade::mutable_data_batch& batch, Fn&& fn)
   {
-    scoped_spill_release grant(batch);
+    scoped_spill_release grant(std::move(batch));
+    struct give_back {
+      cucascade::mutable_data_batch& batch;
+      scoped_spill_release& grant;
+      ~give_back() { batch = std::move(grant._batch); }
+    } const returns_access{batch, grant};
     return std::forward<Fn>(fn)(grant);
   }
 
@@ -172,6 +185,14 @@ class scoped_spill_release {
     return &source == _source;
   }
 
+  [[nodiscard]] std::uint64_t batch_id() const { return _batch.get_batch_id(); }
+
+  /// Installs @p data in the batch, in place of the granted representation.
+  void set_data(std::unique_ptr<cucascade::idata_representation> data)
+  {
+    _batch.set_data(std::move(data));
+  }
+
   /// Whether a spill took the representation's table.
   [[nodiscard]] bool released() const noexcept { return _released; }
   void set_released() noexcept { _released = true; }
@@ -181,8 +202,9 @@ class scoped_spill_release {
   void set_restored(std::unique_ptr<cudf::table> table) noexcept { _restored = std::move(table); }
 
  private:
-  explicit scoped_spill_release(cucascade::mutable_data_batch& batch) noexcept;
+  explicit scoped_spill_release(cucascade::mutable_data_batch&& batch) noexcept;
 
+  cucascade::mutable_data_batch _batch;
   cucascade::idata_representation const* _source;
   bool _released{false};
   std::unique_ptr<cudf::table> _restored;
