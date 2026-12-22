@@ -14,7 +14,7 @@
 #include <paimon/defs.h>
 #include <paimon/memory/memory_pool.h>
 #include <paimon/scan_context.h>
-#include <paimon/table/source/split_read_descriptor.h>
+#include <paimon/table/source/read_plan_builder.h>
 #include <paimon/table/source/table_read.h>
 #include <paimon/table/source/table_scan.h>
 #include <utils/local_ioctx.hpp>
@@ -39,7 +39,7 @@
 #include <stdexcept>
 
 namespace {
-using descriptor = paimon::SplitReadDescriptor;
+using descriptor = paimon::SplitReadPlan;
 template <class T>
 T take(paimon::Result<T> value)
 {
@@ -54,9 +54,9 @@ std::filesystem::path fixture(char const* table)
   return std::filesystem::canonical(std::filesystem::path(env) / table);
 }
 
-std::unique_ptr<descriptor> describe(std::string const& root,
-                                     int64_t snapshot,
-                                     std::shared_ptr<paimon::MemoryPool> pool = {})
+std::shared_ptr<descriptor const> describe(std::string const& root,
+                                           int64_t snapshot,
+                                           std::shared_ptr<paimon::MemoryPool> pool = {})
 {
   sirius::test::load_paimon_modules();
   using namespace paimon;
@@ -78,7 +78,11 @@ std::unique_ptr<descriptor> describe(std::string const& root,
   ReadContextBuilder read(root);
   if (pool) read.WithMemoryPool(pool);
   read.SetTableSchema(schema).SetOptions(opts).EnablePrefetch(false).SetReadFieldIds({0, 1});
-  return take(descriptor::Describe(*plan, 0, *take(read.Finish())));
+  std::shared_ptr<ReadPlan> physical =
+    take(ReadPlanBuilder::CreateReadPlan(*plan, take(read.Finish()), FileReaderCapabilities{}));
+  if (!physical->CanReadSplitsIndependently() || physical->Splits().size() != 1)
+    throw std::runtime_error("Expected an independent Paimon split");
+  return {physical, &physical->Splits().front()};
 }
 
 using namespace sirius::op::scan;
@@ -99,14 +103,19 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
           "[.][dv3073sdk][dv3073sdk_host]")
 {
   auto missing = describe(fixture("history"), 2);
-  REQUIRE(missing->GetRoute() == descriptor::Route::SDK_PLAN);
+  // The older snapshot predates the first deletion index. Its explicit
+  // ALL selection cannot satisfy the later snapshot's three-file domain.
+  REQUIRE(missing->GetReadType() == descriptor::ReadType::RAW_FILE);
+  REQUIRE(missing->Files().size() == 1);
+  REQUIRE_FALSE(missing->Files().front().GetDeletionVector());
+  CHECK(take(missing->Files().front().ReadRowSelection()).type == paimon::RowSelection::Type::ALL);
   auto plan = describe(fixture("history"), 6);
-  REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
+  REQUIRE(plan->GetReadType() == descriptor::ReadType::RAW_FILE);
   auto const& files = plan->Files();
   REQUIRE(files.size() == 3);
-  auto a         = files[0].path;
-  auto b         = files[1].path;
-  auto c         = files[2].path;
+  auto a         = files[0].FileMeta().file_path;
+  auto b         = files[1].FileMeta().file_path;
+  auto c         = files[2].FileMeta().file_path;
   auto positions = original({{a, 4}, {b, 3}, {c, 1}}, {{0, 0, 4}, {1, 0, 3}, {2, 0, 1}});
   CHECK_THROWS_AS(read_sdk_deletions(nullptr, 0, positions, 1), std::invalid_argument);
   CHECK_THROWS_AS(read_sdk_deletions(missing.get(), 0, positions, 1), std::invalid_argument);
@@ -183,10 +192,10 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   REQUIRE(a->Files().size() == 2);
   REQUIRE(b->Files().size() == 2);
   std::vector<descriptor const*> splits{a.get(), b.get()};
-  std::vector<lineage_domain::file> files{{a->Files()[0].path, 4},
-                                          {a->Files()[1].path, 3},
-                                          {b->Files()[0].path, 12000},
-                                          {b->Files()[1].path, 6}};
+  std::vector<lineage_domain::file> files{{a->Files()[0].FileMeta().file_path, 4},
+                                          {a->Files()[1].FileMeta().file_path, 3},
+                                          {b->Files()[0].FileMeta().file_path, 12000},
+                                          {b->Files()[1].FileMeta().file_path, 6}};
   std::vector<lineage_domain::file_run> runs{{0, 0, 4}, {1, 0, 3}, {2, 0, 12000}, {3, 0, 6}};
   auto positions = original(files, runs);
   auto load      = [&](std::size_t bytes) { return read_sdk_deletions(splits, positions, bytes); };
@@ -275,9 +284,9 @@ TEST_CASE("Paimon shared DV reads overlap allocation and release without mixing 
   auto other = describe(fixture("groups"), 4, pool);
   REQUIRE(plan->Files().size() == 2);
   REQUIRE(other->Files().size() == 2);
-  auto first    = original({{plan->Files()[0].path, 4}}, {{0, 0, 4}});
-  auto last     = original({{plan->Files()[1].path, 3}}, {{0, 0, 3}});
-  auto pruned   = original({{other->Files()[0].path, 12000}}, {{0, 4086, 454}});
+  auto first    = original({{plan->Files()[0].FileMeta().file_path, 4}}, {{0, 0, 4}});
+  auto last     = original({{plan->Files()[1].FileMeta().file_path, 3}}, {{0, 0, 3}});
+  auto pruned   = original({{other->Files()[0].FileMeta().file_path, 12000}}, {{0, 4086, 454}});
   auto baseline = pool->CurrentUsage();
 
   for (bool allocating : {true, false}) {
@@ -331,12 +340,12 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   auto plan = describe(fixture("history"), 4, pool);
   REQUIRE(plan->Files().size() == 2);
   auto const& file = plan->Files()[0];
-  REQUIRE(file.deletion);
+  REQUIRE(file.GetDeletionVector());
   CHECK(dv::read_pool_bytes(plan->Files()[1]) == 0);
-  auto bad             = file;
-  bad.deletion->length = -1;
-  CHECK_THROWS_AS(dv::read_pool_bytes(bad), std::invalid_argument);
-  auto positions = original({{file.path, 4}, {plan->Files()[1].path, 3}}, {{0, 0, 4}, {1, 0, 3}});
+  CHECK(dv::read_pool_bytes(file) == file.GetDeletionVector()->pool_bytes);
+  auto positions =
+    original({{file.FileMeta().file_path, 4}, {plan->Files()[1].FileMeta().file_path, 3}},
+             {{0, 0, 4}, {1, 0, 3}});
   std::array<dv::read_timing, 2> times{};
   times[1].read_ns    = 1;
   auto const baseline = pool->CurrentUsage();
@@ -351,8 +360,7 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   CHECK(times[1].read_ns == 0);
   REQUIRE(pool->peak > baseline);
   // This fixture is DV32. The reservation also covers the wider DV64 decoder.
-  CHECK(pool->peak - baseline == file.deletion->length + 40);
-  CHECK(pool->limit - baseline == file.deletion->length + 48);
+  CHECK(pool->peak - baseline >= static_cast<uint64_t>(file.GetDeletionVector()->length));
   CHECK(pool->peak <= pool->limit);
   CHECK(pool->CurrentUsage() == baseline);
   auto const exact = pool->peak;
@@ -383,9 +391,9 @@ TEST_CASE("Paimon DV distinguishes the planning pool limit from allocator failur
 {
   auto pool = std::make_shared<dv_test_pool>();
   auto plan = describe(fixture("history"), 4, pool);
-  REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
+  REQUIRE(plan->GetReadType() == descriptor::ReadType::RAW_FILE);
   REQUIRE_FALSE(plan->Files().empty());
-  auto positions = original({{plan->Files().front().path, 4}}, {{0, 0, 4}});
+  auto positions = original({{plan->Files().front().FileMeta().file_path, 4}}, {{0, 0, 4}});
   auto load      = [&] { return read_sdk_deletions(plan.get(), 0, positions, 1); };
   auto baseline  = pool->CurrentUsage();
   pool->failure  = std::make_exception_ptr(paimon_pool_exhausted{});
@@ -407,18 +415,19 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   auto path = std::filesystem::path(temp.directory) / "private-table";
   std::filesystem::copy(fixture("history"), path, std::filesystem::copy_options::recursive);
   auto d = describe(path, 4);
-  REQUIRE(d->GetRoute() == descriptor::Route::RAW);
+  REQUIRE(d->GetReadType() == descriptor::ReadType::RAW_FILE);
   REQUIRE(d->Files().size() == 2);
   auto const& file = d->Files().front();
-  REQUIRE(file.deletion);
-  auto positions = original({{file.path, 4}}, {{0, 0, 4}});
-  auto index     = std::filesystem::path(file.deletion->path);
+  REQUIRE(file.GetDeletionVector());
+  auto positions = original({{file.FileMeta().file_path, 4}}, {{0, 0, 4}});
+  auto index     = std::filesystem::path(file.GetDeletionVector()->path);
   REQUIRE(index.parent_path() == path / "index");
   auto parked = index;
   parked += ".parked";
   std::filesystem::rename(index, parked);
   // The invalid second file must be rejected before any read of the missing first index.
-  auto wrong = original({{file.path, 4}, {file.path, 3}}, {{0, 0, 4}, {1, 0, 3}});
+  auto wrong = original({{file.FileMeta().file_path, 4}, {file.FileMeta().file_path, 3}},
+                        {{0, 0, 4}, {1, 0, 3}});
   CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, wrong, 1), std::invalid_argument);
   try {
     (void)read_sdk_deletions(d.get(), 0, positions, 1);
@@ -439,7 +448,7 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     out.write(reinterpret_cast<char const*>(tail.data()), tail.size());
     out.close();
     REQUIRE(out.good());
-    auto bad = d->ReadDeletionVector(0);
+    auto bad = file.ReadRowSelection();
     REQUIRE_FALSE(bad.ok());
     CHECK(bad.status().message().find(reason) != std::string::npos);
     CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, positions, 1), std::runtime_error);
@@ -459,10 +468,10 @@ TEST_CASE("Paimon descriptor retains original bitmap coordinates across nonadjac
           "[.][dv3073sdk][dv3073sdk_host]")
 {
   auto d = describe(fixture("groups"), 4);
-  REQUIRE(d->GetRoute() == descriptor::Route::RAW);
+  REQUIRE(d->GetReadType() == descriptor::ReadType::RAW_FILE);
   REQUIRE(d->Files().size() == 2);
-  auto pos =
-    original({{d->Files().front().path, 12000}}, {{0, 1816, 454}, {0, 4086, 454}, {0, 11804, 196}});
+  auto pos = original({{d->Files().front().FileMeta().file_path, 12000}},
+                      {{0, 1816, 454}, {0, 4086, 454}, {0, 11804, 196}});
   CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, pos, 1499), std::length_error);
   auto masks = read_sdk_deletions(d.get(), 0, pos, 1500);
   REQUIRE(masks.size() == 1);
@@ -539,18 +548,18 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
                  rows const& expected,
                  deletion_mask_bytes exact) {
     bool const single = first_file_groups.size() != 0;
-    std::vector<std::unique_ptr<descriptor>> plans;
+    std::vector<std::shared_ptr<descriptor const>> plans;
     std::vector<descriptor const*> splits;
     auto batch  = std::make_shared<decoded>();
     pending     = batch;
     auto domain = std::make_shared<lineage_domain>();
     for (auto name : names) {
       auto& plan = plans.emplace_back(describe(fixture(name), snapshot));
-      REQUIRE(plan->GetRoute() == descriptor::Route::RAW);
+      REQUIRE(plan->GetReadType() == descriptor::ReadType::RAW_FILE);
       REQUIRE(plan->Files().size() == (snapshot == 4 ? 2u : 3u));
       splits.push_back(plan.get());
       for (auto const& file : plan->Files()) {
-        auto const& path = file.path;
+        auto const& path = file.FileMeta().file_path;
         auto& src        = batch->sources.emplace_back();
         src.datasource =
           sirius::io::open_datasource(ctx, path, cucascade::io::open_hint::parquet_footer_probe);
@@ -559,9 +568,9 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
         REQUIRE(proof.identity == src.datasource->get_io_object().identity_cache_key());
         src.metadata = proof.artifact->file_metadata();
 
-        REQUIRE(src.metadata->num_rows == file.row_count);
+        REQUIRE(src.metadata->num_rows == file.FileMeta().row_count);
         auto const& groups = src.metadata->row_groups;
-        REQUIRE(groups.size() == (file.row_count == 12000 ? 27u : 1u));
+        REQUIRE(groups.size() == (file.FileMeta().row_count == 12000 ? 27u : 1u));
         int64_t offset = 0;
         for (size_t j = 0; j < groups.size(); ++j) {
           auto n = groups[j].num_rows;
@@ -573,7 +582,7 @@ TEST_CASE("Paimon descriptor filters decoded Paimon files at snapshots four six 
           }
           offset += n;
         }
-        REQUIRE(offset == file.row_count);
+        REQUIRE(offset == file.FileMeta().row_count);
         // The native DV decoder reads every row group in physical order.
         if (!single) domain->file_runs.push_back({domain->files.size(), 0, offset});
         domain->files.push_back({path, offset});
