@@ -35,6 +35,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -53,7 +55,7 @@ std::vector<std::vector<std::size_t>> sirius_physical_sort_partition::string_byt
   cudf::table_view const& table,
   std::vector<cudf::size_type> const& cuts,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::vector<std::size_t>> bytes(cuts.empty() ? 0 : cuts.size() - 1);
   for (auto const& column : table) {
