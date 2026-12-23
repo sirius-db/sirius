@@ -106,8 +106,8 @@ TEST_CASE("hardware thread defaults round and clamp each pool", "[config][thread
        }) {
     CAPTURE(row.cpu, row.gpus);
     // The GPU count the derivation divides by: bounded by the CPU count, at least one.
-    auto const divisor = std::clamp<std::size_t>(row.gpus, 1, std::max(1U, row.cpu));
-    auto const per_gpu = [&](std::size_t total) { return (total + divisor - 1) / divisor; };
+    auto const divisor        = std::clamp<std::size_t>(row.gpus, 1, std::max(1U, row.cpu));
+    auto const per_gpu        = [&](std::size_t total) { return (total + divisor - 1) / divisor; };
     auto const check_non_rest = [&](sirius::exec::hardware_thread_defaults const& actual) {
       CHECK(actual.pipeline == row.expected.pipeline);
       CHECK(actual.task_creator == row.expected.task_creator);
