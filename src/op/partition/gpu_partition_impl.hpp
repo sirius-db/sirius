@@ -22,6 +22,7 @@
 #include <cudf/hashing.hpp>
 #include <cudf/strings/utilities.hpp>
 
+#include <absl/functional/function_ref.h>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -29,7 +30,8 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
-#include <span>
+#include <ranges>
+#include <type_traits>
 #include <vector>
 
 namespace sirius {
@@ -107,7 +109,7 @@ class gpu_partition_impl {
    * @return The output batches in partition order.
    */
   static std::vector<partitioned_batch> hash_partition(
-    std::span<const cucascade::read_only_data_batch> inputs,
+    std::ranges::random_access_range auto const& inputs,
     const std::vector<int>& partition_key_idx,
     const std::vector<cudf::data_type>& partition_key_cast_types,
     int num_partitions,
@@ -116,7 +118,25 @@ class gpu_partition_impl {
     const telemetry::batch_telemetry_info& telemetry_info = {},
     uint32_t seed                                         = cudf::DEFAULT_HASH_SEED,
     std::size_t max_string_chars =
-      static_cast<std::size_t>(cudf::strings::get_offset64_threshold() - 1));
+      static_cast<std::size_t>(cudf::strings::get_offset64_threshold() - 1))
+  {
+    // A prepared group can contain both inline and shared readers. Borrow each
+    // in place rather than copying the locks into a contiguous buffer.
+    using reader = cucascade::read_only_data_batch;
+    using ref    = decltype(inputs[0]);
+    static_assert(std::is_same_v<ref, reader const&> || std::is_same_v<ref, reader&>);
+    return hash_partition_group(
+      std::ranges::size(inputs),
+      [&](std::size_t i) -> auto const& { return inputs[i]; },
+      partition_key_idx,
+      partition_key_cast_types,
+      num_partitions,
+      stream,
+      memory_space,
+      telemetry_info,
+      seed,
+      max_string_chars);
+  }
 
   /// Overload without cast types (all keys hashed as-is). Kept for backward compatibility.
   static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition(
@@ -155,6 +175,19 @@ class gpu_partition_impl {
     ::cuda::stream_ref stream,
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {});
+
+ private:
+  static std::vector<partitioned_batch> hash_partition_group(
+    std::size_t input_count,
+    absl::FunctionRef<cucascade::read_only_data_batch const&(std::size_t)> read_at,
+    const std::vector<int>& partition_key_idx,
+    const std::vector<cudf::data_type>& partition_key_cast_types,
+    int num_partitions,
+    ::cuda::stream_ref stream,
+    cucascade::memory::memory_space& memory_space,
+    const telemetry::batch_telemetry_info& telemetry_info,
+    uint32_t seed,
+    std::size_t max_string_chars);
 };
 
 }  // namespace op

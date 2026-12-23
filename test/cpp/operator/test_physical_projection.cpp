@@ -17,6 +17,9 @@
 #include "helper/type_conversions.hpp"
 #include "operator_test_utils.hpp"
 #include "operator_type_traits.hpp"
+#include "utils/utils.hpp"
+
+#include <rmm/cuda_stream.hpp>
 
 #include <cuda/stream>
 
@@ -215,101 +218,90 @@ TEMPLATE_TEST_CASE("sirius_physical_projection can duplicate/reorder columns",
   REQUIRE(host_data == data_vals);
 }
 
-// Path 3: a mix of evaluated columns (here a constant) and zero-copy passthroughs. Exercises the
-// composite owning_table_view owner (freshly-evaluated table + input read-only lock).
+namespace {
+void check_projection_lifetime(bool mixed, bool prepared)
+{
+  auto memory_manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space         = memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  rmm::cuda_stream stream;
+  std::vector<int64_t> keys{7, 8, 9}, data{70, 80, 90};
+  auto make_input = [&] {
+    return make_two_column_batch<int64_t, int64_t>(
+      *space, keys, data, cudf::type_id::INT64, std::nullopt);
+  };
+  auto a = make_input(), b = make_input(), source = make_input();
+  CAPTURE(mixed, prepared);
+  // SELECT data, 42, key exercises the composite owner. SELECT key, data
+  // exercises the simple owner with the same lifetime checks.
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> exprs;
+  auto bigint = duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT);
+  exprs.push_back(duckdb::make_uniq<BoundReferenceExpression>(bigint, mixed ? 1 : 0));
+  if (mixed) exprs.push_back(duckdb::make_uniq<BoundConstantExpression>(duckdb::Value::BIGINT(42)));
+  exprs.push_back(duckdb::make_uniq<BoundReferenceExpression>(bigint, mixed ? 0 : 1));
+  duckdb::vector<duckdb::LogicalType> types(exprs.size(), bigint);
+  sirius_physical_projection project(
+    sirius::from_duckdb_vec(types), translate_expressions(std::move(exprs)), keys.size());
+  std::shared_ptr<cucascade::data_batch> output;
+  {
+    pipelineable_operator_data input{{a, b, source}};
+    if (prepared) input.prepare_for_processing(space, stream);
+    auto result = project.execute(input, stream);
+    auto const& batches =
+      dynamic_cast<pipelineable_operator_data const&>(*result).get_data_batches();
+    REQUIRE(batches.size() == 3);
+    output = batches.back();
+    stream.synchronize();
+    // A prepared source and its view share one lock, even while both live.
+    REQUIRE(source->get_read_only_count() == 1);
+    if (prepared) {
+      // Diagnostics can still borrow each promoted reader in input order.
+      std::size_t visited = 0;
+      input.visit_readers([&](std::size_t i, auto const& reader) {
+        CHECK(i == visited);
+        auto const& batch = input.get_data_batches().at(i);
+        CHECK(reader.get_batch_id() == batch->get_batch_id());
+        CHECK(batch->get_read_only_count() == 1);
+        return ++visited < 2;
+      });
+      CHECK(visited == 2);
+    }
+  }
+  REQUIRE(source->get_read_only_count() == 1);
+  // Only the third view survives. The first two inputs can be converted
+  // independently while the last is still protected against conversion.
+  for (auto& released : {a, b}) {
+    CHECK(released->get_read_only_count() == 0);
+    CHECK(sirius::test::another_thread_can_lock_exclusively(released));
+  }
+  std::weak_ptr<cucascade::data_batch> first = a, second = b;
+  a.reset();
+  b.reset();
+  CHECK(first.expired());
+  CHECK(second.expired());
+  CHECK_FALSE(sirius::test::another_thread_can_lock_exclusively(source));
+  std::weak_ptr<cucascade::data_batch> backing = source;
+  source.reset();
+  stream.synchronize();
+  auto view = sirius::get_cudf_table_view(*output);
+  REQUIRE(view.num_columns() == (mixed ? 3 : 2));
+  CHECK(copy_column_to_host<int64_t>(view.column(0)) == (mixed ? data : keys));
+  if (mixed)
+    CHECK(copy_column_to_host<int64_t>(view.column(1)) == std::vector<int64_t>(keys.size(), 42));
+  CHECK(copy_column_to_host<int64_t>(view.column(view.num_columns() - 1)) == (mixed ? keys : data));
+  output.reset();
+  CHECK(backing.expired());
+}
+}  // namespace
+
 TEST_CASE("sirius_physical_projection mixes evaluated and passthrough columns (path 3)",
           "[physical_projection][mixed]")
 {
-  auto memory_manager = sirius::test::operator_utils::initialize_memory_manager();
-  auto* space         = memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
-  REQUIRE(space);
-
-  std::vector<int64_t> key_vals{7, 8, 9};
-  std::vector<int64_t> data_vals{70, 80, 90};
-  auto input_batch = make_two_column_batch<int64_t, int64_t>(
-    *space, key_vals, data_vals, cudf::type_id::INT64, std::nullopt);
-
-  // SELECT data (passthrough col1), 42 (constant -> evaluated), key (passthrough col0)
-  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> exprs;
-  exprs.push_back(duckdb::make_uniq<BoundReferenceExpression>(
-    duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT), 1));
-  exprs.push_back(duckdb::make_uniq<BoundConstantExpression>(duckdb::Value::BIGINT(42)));
-  exprs.push_back(duckdb::make_uniq<BoundReferenceExpression>(
-    duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT), 0));
-
-  duckdb::vector<duckdb::LogicalType> types;
-  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
-  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
-  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
-
-  sirius_physical_projection projection(
-    sirius::from_duckdb_vec(types), translate_expressions(std::move(exprs)), key_vals.size());
-
-  std::vector<std::shared_ptr<cucascade::data_batch>> inputs{input_batch};
-  auto outputs = projection.execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
-  REQUIRE(dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches().size() == 1);
-  auto out_batch =
-    dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches().at(0);
-
-  // Drop every external handle to the input batch and sync the stream before validating. The
-  // output's composite owner (input read-only lock) must keep the passthrough columns' data
-  // alive even after the input variable disappears.
-  inputs.clear();
-  input_batch.reset();
-  ::cuda::stream_ref const stream = cudf::get_default_stream();
-  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
-
-  auto out_view = sirius::get_cudf_table_view(*out_batch);
-  REQUIRE(out_view.num_columns() == 3);
-  REQUIRE(copy_column_to_host<int64_t>(out_view.column(0)) == data_vals);
-  REQUIRE(copy_column_to_host<int64_t>(out_view.column(1)) ==
-          std::vector<int64_t>(key_vals.size(), 42));
-  REQUIRE(copy_column_to_host<int64_t>(out_view.column(2)) == key_vals);
+  check_projection_lifetime(true, GENERATE(false, true));
 }
 
-// Lifetime: a passthrough-only (path 2) output references input memory via the owning_table_view.
-// Dropping every external handle to the input batch must NOT free the data — the output batch's
-// owner (the input read-only lock) keeps it alive and pinned.
 TEST_CASE("sirius_physical_projection passthrough output outlives input batch handle",
           "[physical_projection][lifetime]")
 {
-  auto memory_manager = sirius::test::operator_utils::initialize_memory_manager();
-  auto* space         = memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
-  REQUIRE(space);
-
-  std::vector<int64_t> key_vals{1, 2, 3, 4};
-  std::vector<int64_t> data_vals{11, 22, 33, 44};
-  auto input_batch = make_two_column_batch<int64_t, int64_t>(
-    *space, key_vals, data_vals, cudf::type_id::INT64, std::nullopt);
-
-  // Pure passthrough: SELECT key, data
-  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> exprs;
-  exprs.push_back(duckdb::make_uniq<BoundReferenceExpression>(
-    duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT), 0));
-  exprs.push_back(duckdb::make_uniq<BoundReferenceExpression>(
-    duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT), 1));
-
-  duckdb::vector<duckdb::LogicalType> types;
-  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
-  types.push_back(duckdb::LogicalType(duckdb::LogicalTypeId::BIGINT));
-
-  sirius_physical_projection projection(
-    sirius::from_duckdb_vec(types), translate_expressions(std::move(exprs)), key_vals.size());
-
-  std::vector<std::shared_ptr<cucascade::data_batch>> inputs{input_batch};
-  auto outputs = projection.execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
-  auto out_batch =
-    dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches().at(0);
-
-  // Drop every external handle to the input batch and sync the stream before validating; only the
-  // output owner's read-only lock keeps the data alive.
-  inputs.clear();
-  input_batch.reset();
-  ::cuda::stream_ref const stream = cudf::get_default_stream();
-  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
-
-  auto out_view = sirius::get_cudf_table_view(*out_batch);
-  REQUIRE(out_view.num_columns() == 2);
-  REQUIRE(copy_column_to_host<int64_t>(out_view.column(0)) == key_vals);
-  REQUIRE(copy_column_to_host<int64_t>(out_view.column(1)) == data_vals);
+  check_projection_lifetime(false, GENERATE(false, true));
 }

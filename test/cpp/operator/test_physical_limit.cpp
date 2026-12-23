@@ -17,6 +17,8 @@
 #include "data/convertible_data_batch.hpp"
 #include "operator_test_utils.hpp"
 #include "operator_type_traits.hpp"
+#include "utils/allocation_sweep.hpp"
+#include "utils/utils.hpp"
 
 #include <rmm/error.hpp>
 
@@ -188,15 +190,14 @@ static std::shared_ptr<data_batch> make_range_batch(memory_space& space,
 }
 
 // Collect all int64 values from multiple output batches into a single host vector
-static std::vector<int64_t> collect_all_rows(
-  const std::vector<std::shared_ptr<data_batch>>& batches)
+static std::vector<int64_t> collect_all_rows(const pipelineable_operator_data& output)
 {
   std::vector<int64_t> all_rows;
-  for (auto const& b : batches) {
-    auto table = sirius::get_cudf_table_view(*b);
+  output.for_each_reader([&](auto const& reader) {
+    auto table = sirius::get_cudf_table_view(reader);
     auto col   = sirius::test::operator_utils::copy_column_to_host<int64_t>(table.column(0));
     all_rows.insert(all_rows.end(), col.begin(), col.end());
-  }
+  });
   return all_rows;
 }
 
@@ -220,8 +221,7 @@ TEST_CASE("streaming_limit caps total rows across multiple batches",
     sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 5}, 30, true);
 
   auto outputs = run_limit(limiter, batches);
-  auto rows =
-    collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches());
+  auto rows    = collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*outputs));
 
   // Should return exactly 5 rows: [0, 1, 2, 3, 4]
   std::vector<int64_t> expected{0, 1, 2, 3, 4};
@@ -247,8 +247,7 @@ TEST_CASE("streaming_limit spans across two batches returning correct data",
     sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 200}, 300, true);
 
   auto outputs = run_limit(limiter, batches);
-  auto rows =
-    collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches());
+  auto rows    = collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*outputs));
 
   // Should return exactly 200 rows: all 150 from batch 1, plus first 50 from batch 2
   REQUIRE(rows.size() == 200);
@@ -278,8 +277,7 @@ TEST_CASE("streaming_limit offset spans across multiple batches", "[physical_lim
     sirius::from_duckdb_vec(std::move(types)), limit_spec{.limit = 5, .offset = 15}, 30, true);
 
   auto outputs = run_limit(limiter, batches);
-  auto rows =
-    collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches());
+  auto rows    = collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*outputs));
 
   // Should return [15, 16, 17, 18, 19]
   std::vector<int64_t> expected{15, 16, 17, 18, 19};
@@ -302,15 +300,13 @@ TEST_CASE("streaming_limit with separate execute calls enforces global limit",
 
   // First call with batch [0..9]
   std::vector<std::shared_ptr<data_batch>> batch1{make_range_batch(*space, 0, 10)};
-  auto out1 = run_limit(limiter, batch1);
-  auto rows1 =
-    collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*out1).get_data_batches());
+  auto out1  = run_limit(limiter, batch1);
+  auto rows1 = collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*out1));
 
   // Second call with batch [10..19] — limit should already be exhausted
   std::vector<std::shared_ptr<data_batch>> batch2{make_range_batch(*space, 10, 10)};
-  auto out2 = run_limit(limiter, batch2);
-  auto rows2 =
-    collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*out2).get_data_batches());
+  auto out2  = run_limit(limiter, batch2);
+  auto rows2 = collect_all_rows(dynamic_cast<const pipelineable_operator_data&>(*out2));
 
   // Total across both calls should be exactly 5
   REQUIRE(rows1.size() + rows2.size() == 5);
@@ -350,7 +346,7 @@ TEST_CASE("ordered limit claims sparse positions before reverse execution",
     auto result      = limiter.execute(**it, cudf::get_default_stream());
     auto const& data = dynamic_cast<pipelineable_operator_data&>(*result);
     REQUIRE(data.get_position().has_value());
-    results[*data.get_position()] = collect_all_rows(data.get_data_batches());
+    results[*data.get_position()] = collect_all_rows(data);
   }
   REQUIRE(results[2] == std::vector<int64_t>{18, 19});
   REQUIRE(results[5] == std::vector<int64_t>{20, 21, 22, 23, 24, 25, 26, 27, 28, 29});
@@ -360,8 +356,7 @@ TEST_CASE("ordered limit claims sparse positions before reverse execution",
   auto retry  = first.with_batches_preserving_rows(first.get_data_batches());
   REQUIRE(dynamic_cast<limiting_operator_data&>(*retry).slice_begin == 8);
   auto result = limiter.execute(*retry, cudf::get_default_stream());
-  REQUIRE(collect_all_rows(dynamic_cast<pipelineable_operator_data&>(*result).get_data_batches()) ==
-          results[2]);
+  REQUIRE(collect_all_rows(dynamic_cast<pipelineable_operator_data&>(*result)) == results[2]);
 }
 
 TEST_CASE("operator input position describes a multi-batch destination",
@@ -393,7 +388,7 @@ TEST_CASE("unordered limit execution claims offset and limit and drops positions
     auto result  = limit.execute(input, cudf::get_default_stream());
     auto& output = dynamic_cast<pipelineable_operator_data&>(*result);
     CHECK_FALSE(output.get_position());
-    auto batch_rows = collect_all_rows(output.get_data_batches());
+    auto batch_rows = collect_all_rows(output);
     rows.insert(rows.end(), batch_rows.begin(), batch_rows.end());
   }
   CHECK(rows == std::vector<int64_t>{12, 13, 14, 15, 16, 17, 18});
@@ -414,12 +409,13 @@ TEST_CASE("forwarded payload retains read protection across replacement and clea
     CHECK(output->get_data_batches().front() == batch);
     CHECK(output->get_position() == 7);
     input.reset();
-    CHECK_FALSE(batch->try_to_mutable());
+    CHECK_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
     // Forwarding a protected output again must also retain protection across replacement.
     auto next = output->forward_with_read_only_locks(std::nullopt);
+    CHECK(batch->get_read_only_count() == 1);
     output.reset();
     CHECK_FALSE(next->get_position());
-    CHECK_FALSE(batch->try_to_mutable());
+    CHECK_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
     if (explicit_cleanup) {
       next->remove_read_only_lock();
       CHECK(batch->try_to_mutable().has_value());
@@ -474,14 +470,18 @@ TEST_CASE("whole-batch LIMIT protects GPU input against a previously selected sp
                     ? std::optional<std::size_t>{7}
                     : std::nullopt;
   input->prepare_for_processing(gpu, stream);
-  input        = limit->execute(*input, stream);
+  auto result = limit->execute(*input, stream);
+  CHECK(batch->get_read_only_count() == 1);
+  input        = std::move(result);
   auto& output = dynamic_cast<pipelineable_operator_data&>(*input);
   CHECK(output.get_data_batches().front() == batch);
   CHECK(output.get_position() == position);
   // Resume the saved request in the window before the next inline GPU read.
-  CHECK_FALSE(saved_spill.convert({host}, stream, *manager, false));
-  CHECK(collect_all_rows(output.get_data_batches()) ==
-        std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  CHECK_FALSE(std::async(std::launch::async, [&] {
+                rmm::cuda_set_device_raii device{rmm::cuda_device_id{gpu->get_device_id()}};
+                return saved_spill.convert({host}, stream, *manager, false).has_value();
+              }).get());
+  CHECK(collect_all_rows(output) == std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
   stream.synchronize();
   input.reset();
   REQUIRE(saved_spill.convert({host}, stream, *manager, false).has_value());
@@ -504,7 +504,7 @@ TEST_CASE("unordered limit zero produces an empty GPU batch", "[physical_limit][
   CHECK(zero.is_limit_exhausted());
   auto& output = dynamic_cast<pipelineable_operator_data&>(*result);
   REQUIRE(output.get_data_batches().size() == 1);
-  CHECK(collect_all_rows(output.get_data_batches()).empty());
+  CHECK(collect_all_rows(output).empty());
 }
 
 TEST_CASE("unordered limit execute refunds its claim when output construction fails",
@@ -761,7 +761,37 @@ TEST_CASE("full-barrier limit zero and offset past input produce one empty GPU b
     true);
   auto result =
     run_limit(limit, {make_range_batch(*space, 0, 100), make_range_batch(*space, 100, 100)});
-  const auto& batches = dynamic_cast<const pipelineable_operator_data&>(*result).get_data_batches();
-  REQUIRE(batches.size() == 1);
-  CHECK(collect_all_rows(batches).empty());
+  const auto& output = dynamic_cast<const pipelineable_operator_data&>(*result);
+  REQUIRE(output.get_data_batches().size() == 1);
+  CHECK(collect_all_rows(output).empty());
+}
+
+TEST_CASE("Multi-batch LIMIT refunds all claims if forwarding runs out of host memory",
+          "[.][host_allocation_fault][exchange_allocation_fault][limit_forward_oom]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* gpu    = manager->get_memory_space(Tier::GPU, 0);
+  rmm::cuda_stream stream;
+  auto a = make_range_batch(*gpu, 0, 2), b = make_range_batch(*gpu, 2, 2);
+  sirius::test::sweep_allocations([&](auto inject, std::size_t ordinal) {
+    sirius_physical_unordered_streaming_limit limit({}, limit_spec{.limit = 4}, 4, true);
+    pipelineable_operator_data input({a, b});
+    input.prepare_for_processing(gpu, stream);
+    std::unique_ptr<operator_data> result;
+    auto error = inject([&] { result = limit.execute(input, stream); });
+    if (ordinal) {
+      REQUIRE(error);
+      REQUIRE_THROWS_AS(std::rethrow_exception(error), std::bad_alloc);
+      CHECK_FALSE(limit.is_limit_exhausted());
+      CHECK(a->get_read_only_count() == 1);
+      CHECK(b->get_read_only_count() == 1);
+      result = limit.execute(input, stream);
+    } else {
+      REQUIRE_FALSE(error);
+    }
+    REQUIRE(result);
+    CHECK(limit.is_limit_exhausted());
+    CHECK(collect_all_rows(dynamic_cast<pipelineable_operator_data const&>(*result)) ==
+          std::vector<int64_t>{0, 1, 2, 3});
+  });
 }

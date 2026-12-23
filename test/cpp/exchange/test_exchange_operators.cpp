@@ -24,7 +24,8 @@
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
-#include "exchange/loopback_fabric.hpp"
+#include "exchange/local_exchange_runtime.hpp"
+#include "exchange/loopback_workers.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
@@ -38,6 +39,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "utils/handoff_batch.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <cudf/copying.hpp>
@@ -83,40 +85,14 @@ using mode = exchange_spec::mode;
 
 constexpr int rows_per_batch = 2'000;
 
-/// Workers in one process, each with an exchange service over the loopback fabric.
-struct workers {
-  struct one {
-    std::unique_ptr<frame_ring> send;
-    std::unique_ptr<frame_ring> recv;
-    std::unique_ptr<fabric> fab;
-    std::shared_ptr<exchange_service> service;
-  };
-  loopback_hub hub;
-  std::vector<one> all;
-
-  workers(worker_t world,
-          loopback_hub::options opts,
-          cucascade::memory::memory_space* host               = env().host,
-          sirius::exchange::transport::options transport_opts = {})
-    : hub(world, opts), all(world)
+struct workers : loopback_workers {
+  explicit workers(worker_t world,
+                   loopback_hub::options opts                          = {},
+                   cucascade::memory::memory_space* host               = env().host,
+                   sirius::exchange::transport::options transport_opts = {})
+    : loopback_workers(world, *env().gpu, host, opts, transport_opts)
   {
-    for (worker_t r = 0; r < world; ++r) {
-      auto& o   = all[r];
-      o.send    = std::make_unique<frame_ring>(4, 64 * KiB);
-      o.recv    = std::make_unique<frame_ring>(8, 64 * KiB);
-      o.fab     = hub.attach(r, *o.send, *o.recv);
-      o.service = std::make_shared<exchange_service>(
-        *o.fab, *o.send, *o.recv, *env().gpu, host, transport_opts);
-    }
   }
-  explicit workers(worker_t world) : workers(world, loopback_hub::options{}) {}
-  ~workers()
-  {
-    for (auto& o : all) {
-      o.service.reset();
-    }
-  }
-  [[nodiscard]] worker_t world() const { return static_cast<worker_t>(all.size()); }
 };
 
 duckdb::vector<sirius::logical_type> key_value_types()
@@ -127,11 +103,13 @@ duckdb::vector<sirius::logical_type> key_value_types()
 
 /// Worker @p worker's batch @p i: keys worker * 1e6 + i * rows_per_batch + [0, rows), value =
 /// worker.
-std::shared_ptr<cucascade::data_batch> key_value_batch(worker_t worker, int i)
+std::shared_ptr<cucascade::data_batch> key_value_batch(worker_t worker,
+                                                       int i,
+                                                       int count = rows_per_batch)
 {
-  std::vector<std::int64_t> keys(rows_per_batch);
-  std::vector<std::int32_t> values(rows_per_batch, static_cast<std::int32_t>(worker));
-  for (int k = 0; k < rows_per_batch; ++k) {
+  std::vector<std::int64_t> keys(count);
+  std::vector<std::int32_t> values(count, static_cast<std::int32_t>(worker));
+  for (int k = 0; k < count; ++k) {
     keys[k] = std::int64_t{worker} * 1'000'000 + i * rows_per_batch + k;
   }
   std::vector<std::unique_ptr<cudf::column>> columns;
@@ -400,6 +378,95 @@ TEST_CASE("broadcast exchange sends every row to every worker, sources attached 
   }
 }
 
+TEST_CASE("Exchange rejects sparse inputs before routing and omits empty hash destinations",
+          "[exchange][exchange_producer][operators]")
+{
+  workers c(3);
+  auto stream = env().gpu->acquire_stream();
+  exchange_spec spec{.routing = mode::hash};
+  spec.key_columns = {1};  // All rows of a batch have the same worker ID.
+  sirius_physical_exchange_sink sink(key_value_types(), rows_per_batch, c.all[0].service, 31, spec);
+  auto a = key_value_batch(0, 0), b = key_value_batch(1, 0);
+  pipelineable_operator_data sparse{{a, nullptr, b}};
+  std::vector<std::size_t> indices;
+  sparse.visit_readers([&](std::size_t index, auto const&) {
+    indices.push_back(index);
+    return true;
+  });
+  CHECK(indices == std::vector<std::size_t>{0, 2});
+  CHECK_THROWS_AS(sink.execute(sparse, stream), sirius::internal_exception);
+  CHECK_FALSE(sink.empty_like_input());
+  CHECK(a->get_read_only_count() == 0);
+  CHECK(b->get_read_only_count() == 0);
+  auto result = sink.execute(pipelineable_operator_data{{a}}, stream);
+  stream.sync();
+  auto const& batches = dynamic_cast<pipelineable_operator_data const&>(*result).get_data_batches();
+  REQUIRE(batches.size() == 1);
+  CHECK(keys_of(*batches.front()).size() == rows_per_batch);
+}
+
+TEST_CASE("Exchange seals borrowed projections once and preserves owned self delivery",
+          "[exchange][exchange_producer][operators]")
+{
+  auto routing        = GENERATE(mode::gather, mode::broadcast, mode::hash);
+  auto const count    = GENERATE(1, 2);
+  auto const borrowed = GENERATE(true, false);
+  auto const prepared = GENERATE(false, true);
+  CAPTURE(routing, count, borrowed, prepared);
+  workers c(count);
+  auto stream = env().gpu->acquire_stream();
+  exchange_spec spec{.routing = routing};
+  if (routing == mode::hash) spec.key_columns = {0};
+  spec.ordered = routing == mode::gather;
+  sirius_physical_exchange_sink sink(key_value_types(), rows_per_batch, c.all[0].service, 32, spec);
+  auto source         = key_value_batch(0, 0);
+  auto const id       = source->get_batch_id();
+  auto const* address = sirius::get_cudf_table_view(*source).column(0).head<void>();
+  std::atomic<bool> illegal{};
+  auto input        = borrowed
+                        ? sirius::test::make_thread_bound_view_batch(source, *env().gpu, stream, illegal)
+                        : source;
+  bool const splits = routing == mode::hash && count > 1;
+  std::unique_ptr<sirius::op::operator_data> routed;
+  {
+    pipelineable_operator_data data{{input},
+                                    spec.ordered ? std::optional<std::size_t>{8} : std::nullopt};
+    if (prepared) data.prepare_for_processing(env().gpu, stream);
+    routed = sink.execute(data, stream);
+    stream.sync();
+  }
+  input.reset();
+  CHECK_FALSE(illegal.load());
+  CHECK(source->get_read_only_count() == 0);
+  auto const& result = dynamic_cast<sirius::op::routed_operator_data const&>(*routed);
+  CHECK(result.get_position() == (spec.ordered ? std::optional<std::size_t>{8} : std::nullopt));
+  auto const& batches = result.get_data_batches();
+  REQUIRE(batches.size() == (routing == mode::gather ? 1 : count));
+  // A broadcast repeats the same handle. Metadata inspection must visit it one reader at a time.
+  CHECK(result.get_origin_tiers() == "GPU");
+  CHECK(result.get_estimated_size_in_bytes() > 0);
+  std::size_t rows = 0;
+  for (auto const& batch : batches) {
+    auto ro = batch->to_read_only();
+    REQUIRE(ro.get_data()->cast<cucascade::gpu_table_representation>().owns_table());
+    CHECK((batch == source) == (!borrowed && !splits));
+    if (!borrowed && !splits) {
+      CHECK(batch->get_batch_id() == id);
+      CHECK(sirius::get_cudf_table_view(ro).column(0).head<void>() == address);
+    }
+    if (routing == mode::broadcast) CHECK(batch == batches.front());
+    rows += sirius::get_cudf_table_view(ro).num_rows();
+  }
+  CHECK(rows == rows_per_batch * (routing == mode::broadcast ? count : 1));
+  sirius::exchange::local_exchange_runtime runtime;
+  auto handle  = runtime.register_attempt({66, 1}).handle;
+  auto channel = runtime.open_local(handle, handle.stream(1, 0, 0));
+  auto owner   = batches.front();
+  CHECK(channel->try_send(owner) == sirius::exchange::ingress_result::accepted);
+  CHECK_FALSE(owner);
+  runtime.shutdown();
+}
+
 TEST_CASE("a broadcast of a sliced batch sends just its rows to every worker",
           "[exchange][operators]")
 {
@@ -649,6 +716,34 @@ TEST_CASE("an exchange sink takes a partial aggregate's batches while its produc
     sink.add_port("default", std::move(port));
     auto const hint = sink.get_next_task_hint();
     REQUIRE(hint.has_value());
+    if (child.type == SiriusPhysicalOperatorType::HASH_GROUP_BY) {
+      // Consume two separate arrivals before the upstream pipeline finishes.
+      // The first arrival must be visible without waiting for the second or EOS.
+      sirius_physical_exchange_source source(
+        key_value_types(), 0, c.all[0].service, 7, std::set<worker_t>{0}, false);
+      for (int i = 0; i < 2; ++i) {
+        if (i != 0) repo.add_data_batch(key_value_batch(0, i));
+        auto input = sink.get_next_task_input_data();
+        REQUIRE(input);
+        auto& prepared    = dynamic_cast<pipelineable_operator_data&>(*input);
+        auto const& owner = prepared.get_data_batches().at(0);
+        input->prepare_for_processing(env().gpu, utils::default_stream());
+        auto output = sink.execute(*input, utils::default_stream());
+        sink.sink(*output, utils::default_stream());
+        utils::default_stream().sync();
+        prepared.remove_read_only_lock();
+        auto delivered = source.get_next_task_input_data();
+        REQUIRE(delivered);
+        auto const& batches =
+          dynamic_cast<pipelineable_operator_data&>(*delivered).get_data_batches();
+        REQUIRE(batches.size() == 1);
+        CHECK(batches.front() == owner);
+        CHECK_FALSE(source.get_next_task_input_data());
+        CHECK_FALSE(source.all_ports_empty());
+      }
+      sink.finalize_operator();
+      CHECK(source.all_ports_empty());
+    }
     return hint->hint;
   };
   CHECK(hint_behind(partial) == TaskCreationHint::READY);
@@ -1881,9 +1976,20 @@ TEST_CASE("a MARK build exchange leaves no worker empty when any worker has rows
 
   SECTION("one worker has build rows")
   {
+    auto const rows = GENERATE(1, rows_per_batch);
     for (worker_t r = c.world(); r-- > 0;) {
       sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
-      if (r == 0) { sink_batch(sink, key_value_batch(0, 0)); }
+      if (r == 0) {
+        auto batch = key_value_batch(0, 0, rows);
+        if (rows == 1) {
+          // Discard the first route as a pre-publication retry would. Only
+          // one worker hashes this row locally. All still need the build marker.
+          pipelineable_operator_data input{{batch}};
+          auto abandoned = sink.execute(input, utils::default_stream());
+          utils::default_stream().sync();
+        }
+        sink_batch(sink, batch);
+      }
       sink.finalize_operator();
     }
     std::size_t total = 0;
@@ -1892,7 +1998,7 @@ TEST_CASE("a MARK build exchange leaves no worker empty when any worker has rows
       CHECK_FALSE(got.empty());
       total += got.size();
     }
-    CHECK(total == rows_per_batch + c.world());
+    CHECK(total == rows + c.world());
   }
 
   SECTION("no worker has build rows")
