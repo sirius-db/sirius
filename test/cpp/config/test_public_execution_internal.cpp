@@ -5,6 +5,8 @@
 #include "c_api/prepare_internal.hpp"
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
+#include "exec/streaming_fragment.hpp"
+#include "from_substrait.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "sirius_context.hpp"
 #include "utils/host_allocation_fault.hpp"
@@ -17,9 +19,15 @@
 
 #include <core_functions_extension.hpp>
 #include <duckdb/common/arrow/arrow.hpp>
+#include <duckdb/execution/column_binding_resolver.hpp>
+#include <duckdb/main/relation.hpp>
+#include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/parser/statement/relation_statement.hpp>
+#include <duckdb/planner/planner.hpp>
 #include <parquet_extension.hpp>
 #include <sirius-c/arrow.h>
 #include <sirius-c/context/config_builder.h>
+#include <substrait/plan.pb.h>
 
 #include <algorithm>
 #include <array>
@@ -39,6 +47,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" int sirius_test_read_arrow_batch(sirius_batch_reader** reader);
@@ -97,11 +106,13 @@ auto make_c_context(std::string_view config_path = {})
   return own<sirius_context_destroy>(context);
 }
 
-auto make_c_scan_plan(std::string_view path, bool filter_rows = false)
+auto make_c_scan_plan(std::string_view path, bool filter_rows = false, bool include_payload = false)
 {
-  const sirius_field field{"count", 5, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
-  sirius_schema* schema = nullptr;
-  REQUIRE(sirius_schema_create(&field, 1, &schema, nullptr) == SIRIUS_SUCCESS);
+  const sirius_field fields[] = {{"count", 5, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE},
+                                 {"payload", 7, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE}};
+  sirius_schema* schema       = nullptr;
+  REQUIRE(sirius_schema_create(fields, include_payload ? 2 : 1, &schema, nullptr) ==
+          SIRIUS_SUCCESS);
   auto owned_schema       = own<sirius_schema_release>(schema);
   sirius_plan_node* input = nullptr;
   REQUIRE(sirius_plan_scan_parquet(path.data(), path.size(), schema, &input, nullptr) ==
@@ -140,9 +151,10 @@ auto make_local_bindings()
 auto prepare_c_scan(const sirius_context& context,
                     bool filter_rows                  = false,
                     const std::filesystem::path& path = parquet_fixture,
-                    sirius_output_delivery delivery   = SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW)
+                    sirius_output_delivery delivery   = SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW,
+                    bool include_payload              = false)
 {
-  auto plan                       = make_c_scan_plan(path.native(), filter_rows);
+  auto plan                       = make_c_scan_plan(path.native(), filter_rows, include_payload);
   auto bindings                   = make_local_bindings();
   sirius_prepared_plan* prepared  = nullptr;
   sirius_prepare_options* options = nullptr;
@@ -155,6 +167,138 @@ auto prepare_c_scan(const sirius_context& context,
 }
 
 }  // namespace
+
+TEST_CASE("Native and both Fragment entry points agree on a local Parquet scan and filter",
+          "[public_context][isolated_context][shared_execution_driver]")
+{
+  using row = std::pair<int64_t, std::optional<int64_t>>;
+  const std::vector<row> expected{{2, std::nullopt}, {2, 5}, {2, 5}, {3, 6}};
+  sirius::test::scoped_temp_directory temporary;
+  auto path     = std::filesystem::path(temporary.directory) / "input.parquet";
+  auto context  = make_c_context();
+  auto& runtime = *context->engine;
+  REQUIRE(runtime.get_config().max_concurrent_queries() == 1);
+  duckdb::DuckDB db(nullptr);
+  db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+  db.LoadStaticExtension<duckdb::ParquetExtension>();
+  duckdb::Connection con(db);
+  sirius::test::query(con,
+                      "COPY (SELECT * FROM (VALUES (1::BIGINT,9::BIGINT), (2,NULL), "
+                      "(2,5), (2,5), (NULL,7), (3,6)) t(count,payload)) TO '" +
+                        path.native() + "' (FORMAT PARQUET)");
+
+  auto prepared               = prepare_c_scan(*context,
+                                 true,
+                                 path,
+                                 SIRIUS_OUTPUT_MATERIALIZED_HOST_ARROW,
+                                 /*include_payload=*/true);
+  auto* slot                  = prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  auto status                 = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  started                         = execution.release();
+  sirius_execution_report* report = nullptr;
+  status                          = sirius_execution_wait(&started, &report, nullptr);
+  execution.reset(started);
+  auto owned_report = own<sirius_execution_report_destroy>(report);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_execution_report_rows(report) == expected.size());
+  std::vector<row> native;
+  while (true) {
+    ArrowArray batch{};
+    REQUIRE(sirius_batch_reader_next(reader, &batch, nullptr) == SIRIUS_SUCCESS);
+    if (!batch.release) break;
+    std::unique_ptr<ArrowArray, void (*)(ArrowArray*)> guard(&batch, batch.release);
+    REQUIRE(batch.n_children == 2);
+    auto value = [&](int column, int64_t i) -> std::optional<int64_t> {
+      const auto& field = *batch.children[column];
+      i += field.offset + batch.offset;
+      auto* valid = static_cast<const uint8_t*>(field.buffers[0]);
+      if (valid && !(valid[i / 8] & (1u << (i % 8)))) return std::nullopt;
+      return static_cast<const int64_t*>(field.buffers[1])[i];
+    };
+    for (int64_t i = 0; i < batch.length; ++i) {
+      native.emplace_back(value(0, i).value(), value(1, i));
+    }
+  }
+  std::ranges::sort(native);
+  REQUIRE(native == expected);
+
+  // Bind a Substrait Filter(1 < count) over exactly the same file and single-slot runtime.
+  auto& client = *con.context;
+  client.registered_state->Insert("sirius_state",
+                                  duckdb::shared_ptr<duckdb::SiriusContext>(context->engine));
+  client.registered_state->Insert("sirius_connection_state",
+                                  duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
+  client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
+                                  duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
+  substrait::Plan plan;
+  auto* lt = plan.add_extensions()->mutable_extension_function();
+  lt->set_function_anchor(1);
+  lt->set_name("lt");
+  auto* root = plan.add_relations()->mutable_root();
+  root->add_names("count");
+  root->add_names("payload");
+  auto* filter = root->mutable_input()->mutable_filter();
+  auto* file   = filter->mutable_input()->mutable_read()->mutable_local_files()->add_items();
+  file->set_uri_file(path.native());
+  file->mutable_parquet();
+  auto* condition = filter->mutable_condition()->mutable_scalar_function();
+  condition->set_function_reference(1);
+  condition->add_arguments()->mutable_value()->mutable_literal()->set_i64(1);
+  auto* column = condition->add_arguments()->mutable_value()->mutable_selection();
+  column->mutable_root_reference();
+  column->mutable_direct_reference()->mutable_struct_field()->set_field(0);
+
+  for (bool async : {false, true}) {
+    CAPTURE(async);
+    sirius::exec::fragment_spec spec;
+    spec.plan_source = [&](duckdb::ClientContext& ctx) {
+      duckdb::SubstraitToDuckDB transformer(con.context, plan.SerializeAsString());
+      auto relation = transformer.TransformPlan();
+      duckdb::Planner planner(ctx);
+      planner.CreatePlan(duckdb::make_uniq<duckdb::RelationStatement>(relation));
+      duckdb::Optimizer optimizer(*planner.binder, ctx);
+      auto logical = optimizer.Optimize(std::move(planner.plan));
+      logical->ResolveOperatorTypes();
+      duckdb::ColumnBindingResolver verifier(true);
+      verifier.VisitOperator(*logical);
+      return sirius::exec::bound_plan{std::move(logical), nullptr};
+    };
+    sirius::exec::streaming_fragment fragment(client, std::move(spec));
+    // Relation binding takes the client lock itself. Match the embedder's transaction boundary.
+    con.BeginTransaction();
+    fragment.build();
+    con.Commit();
+    if (async) {
+      fragment.start();
+      fragment.wait();
+    } else {
+      con.BeginTransaction();
+      fragment.run();
+      con.Commit();
+    }
+    auto result = fragment.take_result();
+    REQUIRE_FALSE(result->HasError());
+    std::vector<row> rows;
+    for (duckdb::idx_t i = 0; i < result->Collection().Count(); ++i) {
+      auto payload = result->Collection().GetValue(1, i);
+      rows.emplace_back(
+        result->Collection().GetValue(0, i).GetValue<int64_t>(),
+        payload.IsNull() ? std::nullopt : std::optional{payload.GetValue<int64_t>()});
+    }
+    std::ranges::sort(rows);
+    CHECK(rows == native);
+    CHECK(runtime.get_query_lifecycle_registry().size() == 0);
+    CHECK(runtime.admission_counts().active_queries == 0);
+    CHECK(runtime.get_scan_manager().num_active_queries() == 0);
+  }
+  CHECK(runtime.get_query_lifecycle_registry().completed_count() == 3);
+}
 
 TEST_CASE("public prepare rejects a filter expression outside the engine AST range",
           "[public_context][isolated_context][prepare]")
@@ -239,6 +383,73 @@ TEST_CASE("public start consumes a prepared handle only after argument validatio
   CHECK(slot == nullptr);
   CHECK(execution == nullptr);
   CHECK(reader.release == nullptr);
+}
+
+TEST_CASE("public schema is ready before retirement but reading a batch waits for it",
+          "[public_context][isolated_context][start]")
+{
+  using namespace std::chrono_literals;
+  auto context      = make_c_context();
+  auto& runtime     = *context->engine;
+  auto& queries     = runtime.get_query_lifecycle_registry();
+  auto const before = queries.completed_count();
+  prepare_c_scan(*context).reset();
+  CHECK(queries.completed_count() == before);
+  CHECK(runtime.admission_counts().active_queries == 0);
+
+  // Keep a borrower alive past the sink's final batch. The reader must wait for retirement.
+  std::promise<sirius::query_id_t> opened;
+  std::promise<void> resume;
+  auto resumed                               = resume.get_future();
+  auto opening                               = opened.get_future();
+  runtime.window_repository_hook_for_testing = [&](auto id) {
+    opened.set_value(id);
+    if (resumed.wait_for(10s) != std::future_status::ready)
+      throw std::runtime_error("no borrower registered");
+  };
+  auto prepared             = prepare_c_scan(*context, true);
+  auto* slot                = prepared.release();
+  sirius_execution* started = nullptr;
+  ArrowArrayStream reader{};
+  auto status = start_stream(&slot, &started, &reader, nullptr);
+  prepared.reset(slot);
+  auto execution = own<sirius_execution_destroy>(started);
+  auto stream    = own<release_reader>(&reader);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  REQUIRE(opening.wait_for(10s) == std::future_status::ready);
+  auto const id = opening.get();
+  auto lease    = queries.try_acquire_work(id);
+  resume.set_value();
+  REQUIRE(lease);
+  auto const deadline = std::chrono::steady_clock::now() + 10s;
+  while (queries.accepts_work(id) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  REQUIRE(queries.state(id) == sirius::exec::query_lifecycle_state::quiescing);
+
+  std::promise<int> schema_status;
+  auto schema_ready  = schema_status.get_future();
+  auto read          = std::async(std::launch::async, [&] {
+    ArrowSchema schema{};
+    auto result = reader.get_schema(&reader, &schema);
+    if (schema.release) schema.release(&schema);
+    schema_status.set_value(result);
+    ArrowArray batch{};
+    auto code = reader.get_next(&reader, &batch);
+    auto rows = batch.length;
+    if (batch.release) batch.release(&batch);
+    return std::pair{code, rows};
+  });
+  auto const ready   = schema_ready.wait_for(5s);
+  auto const blocked = read.wait_for(20ms);
+  lease.reset();
+  REQUIRE(ready == std::future_status::ready);
+  CHECK(schema_ready.get() == 0);
+  CHECK(blocked == std::future_status::timeout);
+  CHECK(read.get() == std::pair{0, int64_t{2}});
+  CHECK_FALSE(runtime.window_completion(id));
+  CHECK(runtime.admission_counts().active_queries == 0);
+  CHECK(queries.completed_count() == before + 1);
 }
 
 TEST_CASE("public execution can be destroyed while queued for admission",

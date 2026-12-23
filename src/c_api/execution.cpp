@@ -3,6 +3,7 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/execution_internal.hpp"
 #include "c_api/prepare_internal.hpp"
+#include "exec/execution_driver.hpp"
 #include "op/sirius_physical_arrow_result_collector.hpp"
 #include "output/arrow_result_state.hpp"
 #include "planner/prepared_plan_lowering.hpp"
@@ -270,33 +271,32 @@ sirius_status sirius::c_api::start_observing_batches(
     }
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
                                            .fuse_merges      = false};
-    execution->worker =
-      std::jthread([state = execution.get(), graph = std::move(graph), inputs = std::move(inputs)](
-                     std::stop_token stop) mutable {
-        arrow_execution_outcome outcome;
-        try {
-          auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*state->runtime, [stop] {
-                          return stop.stop_requested();
-                        }).open("public plan");
-          std::exception_ptr execution_error;
-          try {
-            sirius_engine engine(window, std::move(inputs));
+    execution->worker = exec::submit_execution(
+      [runtime = execution->runtime.get(), graph = std::move(graph), inputs = std::move(inputs)](
+        std::stop_token stop) mutable -> arrow_execution_outcome {
+        std::exception_ptr error;
+        auto retired = exec::execute_once(
+          graph,
+          [&] {
+            return duckdb::SiriusContext::AdmittedQuery::acquire(
+                     *runtime, [stop] { return stop.stop_requested(); })
+              .open("public plan");
+          },
+          [&](auto& window) {
             graph->set_stop_token(stop);
-            engine.initialize(std::move(graph));
-            engine.execute();
-          } catch (...) {
-            execution_error = std::current_exception();
-            window.report_failure(execution_error);
-          }
-          if (auto failure = std::move(window).finish().failure()) {
-            outcome = std::move(*failure);
-          } else if (execution_error) {
-            outcome = std::move(execution_error);
-          }
-        } catch (...) {
-          outcome = std::current_exception();
-        }
-        state->result->finish(std::move(outcome));
+            return sirius_engine(window, std::move(inputs));
+          },
+          [](auto&) {},  // The sink already owns the result state.
+          [&](auto& window, std::exception_ptr cause) {
+            error = cause;
+            window.report_failure(cause);
+          });
+        if (auto failure = std::move(retired).failure()) return std::move(*failure);
+        if (error) return error;
+        return {};
+      },
+      [result = execution->result](arrow_execution_outcome outcome) noexcept {
+        result->finish(std::move(outcome));
       });
     if (materialize) { *out_reader = reader.release(); }
     *out_execution = execution.release();

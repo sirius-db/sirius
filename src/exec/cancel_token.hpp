@@ -18,12 +18,15 @@ class cancel_token {
   void cancel() noexcept { source_.request_stop(); }
   [[nodiscard]] bool cancelled() const noexcept { return source_.stop_requested(); }
 
+  /// Observe host cancellation without giving the listener permission to request it.
+  [[nodiscard]] std::stop_token get_token() const noexcept { return source_.get_token(); }
+
   /// For AdmittedQuery::acquire(): admission, scan preparation and the execution owner can
   /// poll concurrently. The nonthrowing check retains its state through window retirement,
   /// even if every cancel_token is destroyed.
   [[nodiscard]] std::function<bool()> interrupt_predicate() const
   {
-    return [token = source_.get_token()]() noexcept { return token.stop_requested(); };
+    return [token = get_token()]() noexcept { return token.stop_requested(); };
   }
 
  private:
