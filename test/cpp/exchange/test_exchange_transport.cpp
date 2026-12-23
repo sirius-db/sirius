@@ -441,6 +441,61 @@ TEST_CASE("a peer that returns no credits leaves send frames for the other peers
   CHECK(took(*two, frames) == frames);
 }
 
+TEST_CASE("peers with one credit each leave send frames for a peer with all of its credits",
+          "[exchange][transport]")
+{
+  // Worker 0's transport, and workers 1 to 5 as bare endpoints. A batch is 19 frames, a peer has 8
+  // credits, and a write is up to 4 of the 16 send frames.
+  constexpr std::uint32_t credits = 8;
+  constexpr worker_t world        = 6;
+  loopback_hub hub{world};
+  frame_ring send{16, 64 * KiB};
+  frame_ring recv{credits * (world - 1), 64 * KiB};
+  frame_ring unused{1, 64 * KiB};
+  auto fab = hub.attach(0, send, recv);
+  std::vector<std::unique_ptr<frame_ring>> rings;
+  std::vector<std::unique_ptr<fabric>> peers(1);
+  for (worker_t r = 1; r < world; ++r) {
+    rings.push_back(std::make_unique<frame_ring>(credits * (world - 1), 64 * KiB));
+    peers.push_back(hub.attach(r, unused, *rings.back()));
+  }
+  // The frames of each write to worker r, until they cover the given number.
+  auto const writes = [&](worker_t r, std::uint32_t frames) {
+    std::vector<std::uint32_t> out;
+    std::uint32_t seen  = 0;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (seen < frames && std::chrono::steady_clock::now() < deadline) {
+      std::vector<fabric_notification> in;
+      peers[r]->poll(in);
+      for (auto const& n : in) {
+        out.push_back(
+          std::get<sirius::exchange::frame_message>(sirius::exchange::decode(n.body)).frames);
+        seen += out.back();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    REQUIRE(seen == frames);
+    return out;
+  };
+  received got;
+  transport t(*fab, send, recv, *env().gpu, env().host, recording(got));
+  // Worker 1 returns no credit: its next 8 frames take the half of the send ring that is not kept
+  // for peers with credits.
+  t.send(1, 1, exchange_batch(0, 1, 1, 0, 30'000));
+  static_cast<void>(writes(1, credits));
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  // Workers 2 to 4 return one credit each, which must bring one frame out of the other half, not a
+  // run of 4.
+  for (worker_t r = 2; r < world - 1; ++r) {
+    t.send(1, r, exchange_batch(0, r, 1, 0, 30'000));
+    static_cast<void>(writes(r, credits));
+    peers[r]->notify(0, sirius::exchange::encode(sirius::exchange::credit_message{{0}}));
+    static_cast<void>(writes(r, 1));
+  }
+  t.send(1, world - 1, exchange_batch(0, world - 1, 1, 0, 30'000));
+  CHECK(writes(world - 1, credits) == std::vector<std::uint32_t>{4, 4});
+}
+
 TEST_CASE("a receiver with no room holds the frames until room appears", "[exchange][transport]")
 {
   cluster c(2, 4, 4, loopback_hub::options{}, /*host=*/nullptr);

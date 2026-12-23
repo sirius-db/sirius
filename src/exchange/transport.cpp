@@ -481,8 +481,15 @@ struct transport::engine {
       while (p.next_k < p.frames && !free_send.empty() && p.unwritten < credits_per_peer &&
              (p.unwritten < p.credits.size() || free_send.size() > reserve)) {
         auto const sends = longest_run(free_send);
-        auto const n =
-          std::min({p.frames - p.next_k, run_frames, sends.length, credits_per_peer - p.unwritten});
+        // Frames ahead of its credits come only out of those above the reserve.
+        auto const covered =
+          p.credits.size() - std::min<std::size_t>(p.credits.size(), p.unwritten);
+        auto const spare = free_send.size() - std::min<std::size_t>(free_send.size(), reserve);
+        auto const n     = std::min({p.frames - p.next_k,
+                                     run_frames,
+                                     sends.length,
+                                     credits_per_peer - p.unwritten,
+                                     static_cast<std::uint32_t>(covered + spare)});
         take(free_send, {sends.first, n});
         auto const& batch = p.current->out;
         auto const at     = static_cast<std::size_t>(p.next_k) * frame_bytes();
