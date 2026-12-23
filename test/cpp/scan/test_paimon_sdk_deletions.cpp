@@ -28,6 +28,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -159,7 +160,7 @@ struct dv_test_pool final : paimon::MemoryPool {
   size_t refusals{};
   std::atomic<bool> pause_alloc{}, pause_free{};
   bool timed_out{};
-  std::mutex mutex;
+  mutable std::mutex mutex;
   uint64_t limit = std::numeric_limits<uint64_t>::max();
   uint64_t peak{};
   void pause_once(std::atomic<bool>& enabled)
@@ -173,7 +174,8 @@ struct dv_test_pool final : paimon::MemoryPool {
     pause_once(pause_alloc);
     std::lock_guard guard(mutex);
     if (failure) std::rethrow_exception(failure);
-    if (n > limit - inner->CurrentUsage()) {
+    auto const used = inner->CurrentUsage();
+    if (used > limit || n > limit - used) {
       ++refusals;
       refused.notify_one();
       throw paimon_pool_exhausted{};
@@ -184,16 +186,40 @@ struct dv_test_pool final : paimon::MemoryPool {
   }
   void* Realloc(void* ptr, size_t old, size_t n, uint64_t alignment) override
   {
-    return inner->Realloc(ptr, old, n, alignment);
+    pause_once(pause_alloc);
+    std::lock_guard guard(mutex);
+    if (failure) std::rethrow_exception(failure);
+    auto const used = inner->CurrentUsage();
+    if (used > limit || uint64_t(n) > limit - used) {
+      ++refusals;
+      refused.notify_one();
+      throw paimon_pool_exhausted{};
+    }
+    auto next = inner->Malloc(n, alignment);
+    peak      = std::max(peak, inner->CurrentUsage());
+    if (ptr) {
+      if (n && old) std::memcpy(next, ptr, std::min(old, n));
+      inner->Free(ptr, old);
+    }
+    return next;
   }
   void Free(void* ptr, uint64_t n) override
   {
+    if (!ptr) return;
     pause_once(pause_free);
     std::lock_guard guard(mutex);
     inner->Free(ptr, n);
   }
-  uint64_t CurrentUsage() const override { return inner->CurrentUsage(); }
-  uint64_t MaxMemoryUsage() const override { return inner->MaxMemoryUsage(); }
+  uint64_t CurrentUsage() const override
+  {
+    std::lock_guard guard(mutex);
+    return inner->CurrentUsage();
+  }
+  uint64_t MaxMemoryUsage() const override
+  {
+    std::lock_guard guard(mutex);
+    return inner->MaxMemoryUsage();
+  }
 };
 
 TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts file positions",
@@ -430,6 +456,33 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   CHECK(std::get<std::vector<uint8_t>>(completed.front().mask) == std::vector<uint8_t>{15});
   CHECK(pool->CurrentUsage() == baseline);
   REQUIRE(load().size() == 2);
+  CHECK(pool->CurrentUsage() == baseline);
+
+  pool->peak     = baseline;
+  pool->refusals = 0;
+  pool->limit    = std::numeric_limits<uint64_t>::max();
+  auto* block    = static_cast<unsigned char*>(pool->Malloc(64, 64));
+  REQUIRE(block != nullptr);
+  block[0]               = 0x5a;
+  auto const first_usage = pool->CurrentUsage();
+  CHECK(first_usage == baseline + 64);
+  pool->limit = first_usage + 127;
+  CHECK_THROWS_AS(pool->Realloc(block, 64, 128, 64), paimon_pool_exhausted);
+  CHECK(pool->refusals == 1);
+  CHECK(pool->CurrentUsage() == first_usage);
+  CHECK(block[0] == 0x5a);
+  pool->limit = first_usage + 128;
+  block       = static_cast<unsigned char*>(pool->Realloc(block, 64, 128, 64));
+  REQUIRE(block != nullptr);
+  CHECK(block[0] == 0x5a);
+  CHECK(pool->CurrentUsage() == first_usage + 64);
+  CHECK(pool->peak == first_usage + 128);
+  CHECK(pool->peak <= pool->limit);
+  pool->Free(block, 128);
+  pool->pause_free = true;
+  pool->Free(nullptr, 64);
+  CHECK(pool->pause_free.load());
+  pool->pause_free = false;
   CHECK(pool->CurrentUsage() == baseline);
 }
 

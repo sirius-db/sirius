@@ -55,6 +55,13 @@ inline std::optional<std::vector<uint8_t>> pack_selection(auto const& selection,
   if (selection.bitmap) {
     auto count = selection.bitmap->Cardinality();
     if (count < 0 || count > rows) throw std::invalid_argument("Invalid Paimon bitmap size");
+    if ((selection.type == type::EXCLUDE && !count) ||
+        (selection.type == type::INCLUDE && count == rows)) {
+      // Cardinality alone cannot prove that the entire domain is visible.
+      visit_positions(*selection.bitmap, rows, check_stop, [](int64_t) {});
+      check_stop();
+      return std::nullopt;
+    }
   }
   auto bytes = uint64_t(rows / 8) + (rows % 8 != 0);
   if (bytes > budget) throw std::length_error("Paimon row bitmap budget exceeded");
