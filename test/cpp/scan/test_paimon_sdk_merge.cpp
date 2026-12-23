@@ -13,7 +13,6 @@ struct input_file {
   std::string_view FileFormat() const { return format; }
 };
 struct scheduled_split {
-  enum class route { merge, raw_dv } admission = route::merge;
   struct field {
     std::string name;
   };
@@ -88,12 +87,6 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
   SECTION("external deletion vector in merge spec")
   {
     input.info.merge_spec.dv = true;
-    reject();
-  }
-  SECTION("a deferred DV route is not a whole-file admission")
-  {
-    input.route    = split_input::type::RAW_FILE;
-    plan.admission = scheduled_split::route::raw_dv;
     reject();
   }
   SECTION("empty key name")

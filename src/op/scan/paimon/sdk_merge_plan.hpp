@@ -11,13 +11,12 @@ inline merge_layout make_merge_layout(auto const& split, size_t max_runs, auto c
   // The planner has already required ReadRowSelection() == ALL for every
   // file. Repeating it here could reopen external indexes and deletion files.
   // delete_row_count below describes in-file retractions only.
-  if (planned.admission != decltype(planned.admission)::merge || planned.fields.size() < 4)
-    throw std::invalid_argument("Expected an admitted Paimon MERGE split");
-  auto info   = split.GetMergeReadInfo();
-  using route = paimon::SplitReadDescriptor::ReadType;
-  auto raw    = split.GetReadType() == route::RAW_FILE;
+  auto const& fields = planned.projection();
+  auto info          = split.GetMergeReadInfo();
+  using route        = paimon::SplitReadDescriptor::ReadType;
+  auto raw           = split.GetReadType() == route::RAW_FILE;
   if ((raw ? info != nullptr : split.GetReadType() != route::MERGE_FILE || !info) ||
-      split.Files().size() != planned.files.size() || planned.projection().size() != 4 ||
+      split.Files().size() != planned.files.size() || fields.size() != 4 ||
       (info && (info->merge_spec.HasDeletionVector() || info->sections.empty() ||
                 info->sections.size() > planned.files.size())))
     throw std::invalid_argument("Invalid Paimon MERGE split");
@@ -39,7 +38,7 @@ inline merge_layout make_merge_layout(auto const& split, size_t max_runs, auto c
   // Preserve physical ordinals and run order separately, including [2, 0].
   merge_layout layout;
   layout.decoded_bounds = true;
-  layout.names          = {planned.fields[0].name, planned.fields[3].name};
+  layout.names          = {fields[0].name, fields[3].name};
   if (layout.names[0].empty() || layout.names[1].empty() || layout.names[0] == layout.names[1])
     throw std::invalid_argument("Invalid Paimon MERGE column names");
   layout.files.reserve(planned.files.size());
