@@ -43,6 +43,8 @@ add_dependencies(sirius_unittest sirius_extension_host)
 if(SIRIUS_ENABLE_PAIMON_SDK)
   target_link_libraries(sirius_unittest Paimon::paimon_shared)
   if(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    target_compile_definitions(sirius_unittest PRIVATE SIRIUS_PAIMON_SPLIT_DESCRIPTOR=1)
+    target_link_libraries(sirius_unittest ZLIB::ZLIB)
     target_include_directories(sirius_unittest SYSTEM
                                PRIVATE "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
   endif()

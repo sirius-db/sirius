@@ -207,11 +207,10 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   } else {
     profile.dv = yyjson_obj_get(opts, "deletion-vectors.enabled") != nullptr;
     object(opts, [&](auto const& k, auto v) {
-      require(k == "file.format" || k == "manifest.format" || k == "bucket" || k == "bucket-key" ||
-                k == "merge-engine" || k == "deletion-vectors.enabled" ||
-                (k == "write-only" && text(v) == "true") ||
-                (profile.dv && k == "file.compression" && text(v) == "zstd"),
-              "Unsupported Paimon keyed option");
+      if (k == "bucket" || k == "bucket-key" || k == "merge-engine" ||
+          k == "deletion-vectors.enabled" || (k == "file.compression" && text(v) == "zstd"))
+        return;
+      table_option(k, text(v));
     });
     auto buckets      = option("bucket");
     auto end          = buckets.data() + buckets.size();
@@ -256,10 +255,9 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
       continue;
     }
     require(k.find('\0') == k.npos, "NUL in Paimon read option");
-    if (!profile.keyed()) {
-      table_option(k, v);
-      if (k == "manifest.compression") continue;
-    }
+    if (!profile.keyed()) table_option(k, v);
+    if (k == "manifest.compression" && (!profile.keyed() || yyjson_obj_get(opts, k.c_str())))
+      continue;
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     // The provider also reports table properties. Only strip identical copies.
     require(text(yyjson_obj_get(opts, k.c_str())) == v, "Conflicting Paimon read option");
@@ -332,7 +330,8 @@ class planning_pool final : public paimon::MemoryPool {
   void* Malloc(uint64_t bytes, uint64_t alignment) override
   {
     std::lock_guard lock(counters_->mutex);
-    if (bytes > limit_ - counters_->inner->CurrentUsage()) {
+    auto used = counters_->inner->CurrentUsage();
+    if (used > limit_ || bytes > limit_ - used) {
       refused = true;
       throw paimon_pool_exhausted{};
     }
@@ -342,7 +341,7 @@ class planning_pool final : public paimon::MemoryPool {
   {
     auto next = Malloc(size, alignment);
     if (p) {
-      std::memcpy(next, p, std::min(old, size));
+      if (size && old) std::memcpy(next, p, std::min(old, size));
       Free(p, old);
     }
     return next;
@@ -474,11 +473,13 @@ class planning_filesystem final : public paimon::FileSystem {
   paimon::Result<paimon::FileStatus> GetFileStatus(std::string const& name) const override
   {
     PAIMON_RETURN_NOT_OK(before_io());
+    if (!visible(name)) return unexpected();
     return local_->GetFileStatus(name);
   }
   paimon::Result<bool> Exists(std::string const& name) const override
   {
     PAIMON_RETURN_NOT_OK(before_io());
+    if (!visible(name)) return false;
     return local_->Exists(name);
   }
   // The stock SDK checks version availability even with a specified ID.
@@ -489,12 +490,9 @@ class planning_filesystem final : public paimon::FileSystem {
     path file;
     if (dir == table_ / "snapshot")
       file = table_ / "snapshot" / ("snapshot-" + std::to_string(snapshot_));
-    else if (dir == table_ / "schema") {
-      PAIMON_ASSIGN_OR_RAISE(auto evolved,
-                             local_->Exists((table_ / "schema" / "schema-1").string()));
-      if (evolved) return unexpected();
+    else if (dir == table_ / "schema")
       file = table_ / "schema" / "schema-0";
-    } else
+    else
       return unexpected();
     PAIMON_ASSIGN_OR_RAISE(auto status, GetFileStatus(file.string()));
     out->emplace_back(status.GetPath(), status.IsDir());
@@ -513,6 +511,9 @@ class planning_filesystem final : public paimon::FileSystem {
   Status Rename(std::string const&, std::string const&) const override { return unexpected(); }
   Status Delete(std::string const&, bool) const override { return unexpected(); }
 
+  // Only explicit capability decisions from the bound metadata reader may
+  // decline. Neither malformed metadata nor an SDK or storage failure can.
+  struct capability_declined {};
   // The SDK collects manifest futures in submission order. Its first failure
   // can precede a later filesystem refusal, even on an inline executor.
   void check(Status const& status) const
@@ -532,7 +533,10 @@ class planning_filesystem final : public paimon::FileSystem {
       if (error_->IsCancelled()) check_paimon_stop(stop_);
       if (error_->IsCapacityError())
         throw paimon_planning_error(paimon_refusal::limit, error_->ToString());
-      require(!error_->IsNotImplemented(), error_->ToString().c_str());
+      if (declined_ && error_->IsNotImplemented() && !pool_->refused) {
+        check_paimon_stop(stop_);
+        throw capability_declined{};
+      }
       throw std::runtime_error(error_->ToString());
     }
     if (pool_->refused)
@@ -550,8 +554,15 @@ class planning_filesystem final : public paimon::FileSystem {
   bool read_data_manifest() const { return read_data_manifest_; }
 
  private:
+  bool visible(std::string const& name) const
+  {
+    return name == table_ || name == table_ / "snapshot" || name == table_ / "schema" ||
+           name == table_ / "schema" / "schema-0" ||
+           name == table_ / "snapshot" / ("snapshot-" + std::to_string(snapshot_));
+  }
   Status check_thread() const
   {
+    if (sealed_) return Status::Invalid("Paimon metadata planning has finished");
     if (std::this_thread::get_id() != planner_thread_)
       return Status::Invalid("Unexpected Paimon planning thread");
     return Status::OK();
@@ -582,12 +593,12 @@ class planning_filesystem final : public paimon::FileSystem {
     if (next && !yyjson_is_null(next) && !number(root, "nextRowId", 0)) tracks_rows_ = true;
     auto index   = yyjson_obj_get(root, "indexManifest");
     auto changes = yyjson_obj_get(root, "changelogManifestList");
-    if (changes && !yyjson_is_null(changes))
-      return Status::NotImplemented("Unsupported Paimon changelog");
+    bool changelog = changes && !yyjson_is_null(changes);
+    if (changelog && !manifest_basename(text(changes)))
+      return Status::IOError("Invalid Paimon changelog list");
     // A DV-enabled table need not have any deletion vectors in an older snapshot.
     std::string name;
     if (index && !yyjson_is_null(index)) {
-      if (!dv_) return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
       name = text(index);
       if (!name.starts_with("index-manifest-") || name.find('/') != name.npos)
         return Status::IOError("Paimon DV index manifest identity mismatch");
@@ -600,6 +611,8 @@ class planning_filesystem final : public paimon::FileSystem {
     if (!manifest_basename(names[0]) || !manifest_basename(names[1]) || names[0] == names[1] ||
         (!lists_[0].empty() && lists_ != names))
       return Status::IOError("Invalid Paimon manifest lists");
+    if (changelog || (!dv_ && !name.empty()))
+      return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
     lists_ = std::move(names);
     return Status::OK();
   }
@@ -687,7 +700,9 @@ class planning_filesystem final : public paimon::FileSystem {
           return Status::IOError("Bound Paimon schema mismatch");
       verified_schema_ = true;
     } else if (snapshot) {
-      PAIMON_RETURN_NOT_OK(snapshot_lists(*bytes));
+      auto status = snapshot_lists(*bytes);
+      declined_   = status.IsNotImplemented();
+      PAIMON_RETURN_NOT_OK(status);
     } else {
       detail::avro_manifest_frames frames({bytes->data(), bytes->size()});
       PAIMON_ASSIGN_OR_RAISE(auto counts, frames.inspect([&] { return before_io(); }));
@@ -698,6 +713,10 @@ class planning_filesystem final : public paimon::FileSystem {
       if (counts.rows > limit - used)
         return Status::CapacityError(list ? "Paimon max_manifest_list_rows exceeded"
                                           : "Paimon max_manifest_entry_rows exceeded");
+      if (counts.unsupported_compression) {
+        declined_ = true;
+        return Status::NotImplemented("Unsupported Paimon manifest compression");
+      }
       used += counts.rows;
       if (index) index_verified_ = true;
       if (!index && !list) read_data_manifest_ = true;
@@ -721,6 +740,7 @@ class planning_filesystem final : public paimon::FileSystem {
   std::shared_ptr<planning_pool> pool_;
   token stop_;
   mutable bool verified_schema_ = false;
+  mutable bool declined_        = false;
   mutable std::optional<Status> error_;
   mutable std::array<std::string, 2> lists_;
   mutable std::array<bool, 2> opened_{};
@@ -741,7 +761,6 @@ struct paimon_plan_owner {
   mutable std::shared_mutex selection_gate;
   std::shared_ptr<void> modules;
   std::shared_ptr<planning_pool> pool;
-  std::unique_ptr<paimon::TableScan> scan;
   std::shared_ptr<paimon::Plan> plan;
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   std::vector<paimon::SplitReadDescriptor> descriptors;
@@ -794,7 +813,10 @@ std::shared_ptr<void> load_paimon_append_modules()
                         "libpaimon_parquet_file_format.so"}) {
       // Registry callbacks outlive individual queries.
       auto* handle = dlopen((dir / plugin).c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-      if (!handle) throw std::runtime_error(dlerror());
+      if (!handle) {
+        auto error = dlerror();
+        throw std::runtime_error(error ? error : "Cannot load Paimon SDK module");
+      }
       loaded->emplace_back(handle, [](void* ptr) { dlclose(ptr); });
     }
     return loaded;
@@ -915,6 +937,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   if (!claim)
     throw paimon_planning_error(paimon_refusal::pressure, "Paimon planning pool unavailable");
   auto owner        = std::make_shared<paimon_plan_owner>();
+  std::unique_ptr<paimon::TableScan> scan;
   owner->modules    = env.modules;
   auto pool         = std::make_shared<planning_pool>(env.limits.max_pool_bytes, std::move(claim));
   owner->pool       = pool;
@@ -925,6 +948,14 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   options[paimon::Options::SCAN_MANIFEST_ENTRY_CACHE_MAX_SNAPSHOTS] = "0";
   check_paimon_stop(stop);
   try {
+    // Do not rely on a particular SDK version listing the schema directory.
+    auto evolved =
+      checked(env.filesystem->Exists((path(m.path) / "schema" / "schema-1").string()), *fs);
+    check_paimon_stop(stop);
+    if (evolved) {
+      out->admission = paimon_split_decision::missing_split_eligibility;
+      return out;
+    }
     paimon::ScanContextBuilder builder(m.path);
     if (!m.partition_equals.empty()) {
       std::map<std::string, std::string> filter;
@@ -939,9 +970,12 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                              .WithExecutor(std::make_shared<inline_executor>())
                              .Finish(),
                            *fs);
-    owner->scan  = checked(paimon::TableScan::Create(std::move(context)), *fs);
+    scan         = checked(paimon::TableScan::Create(std::move(context)), *fs);
     check_paimon_stop(stop);
-    owner->plan = checked(owner->scan->CreatePlan(), *fs);
+    owner->plan = checked(scan->CreatePlan(), *fs);
+  } catch (planning_filesystem::capability_declined const&) {
+    out->admission = paimon_split_decision::missing_split_eligibility;
+    return out;
   } catch (paimon_pool_exhausted const&) {
     throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
   }
@@ -1018,7 +1052,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       if (m.partition_equals.empty()) return false;
       if (mor) return true;  // Ordinary deduplication scans retain every level.
       if (fs->read_data_manifest()) return false;
-      auto metrics = owner->scan->GetMetrics();
+      auto metrics = scan->GetMetrics();
       if (!metrics) return false;
       auto matches = [&](char const* name, uint64_t expected) {
         auto counter = metrics->GetCounter(name);
@@ -1037,6 +1071,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   }
 #endif
   out->owner = owner;
+  bool external = false;
   std::set<path> mor_buckets;
   std::set<std::string> seen;
   for (auto const& split : owner->plan->Splits()) {
@@ -1072,10 +1107,16 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     auto append = [&](std::string const& name, int64_t size, int64_t rows, int64_t schema) {
       check_paimon_stop(stop);
       path file(name);
-      require(file.parent_path() == dir && file.extension() == ".parquet" &&
+      require(file.is_absolute() && file.extension() == ".parquet" &&
                 name.find('\0') == name.npos && file.lexically_normal().native() == name &&
                 size >= 12 && rows > 0 && schema == m.schema_id && seen.insert(name).second,
               "Unsupported Paimon data file");
+      if (file.parent_path() != dir) {
+        // A different bucket inside the bound table is inconsistent metadata.
+        if (!file.lexically_relative(m.path).string().starts_with("../"))
+          throw std::runtime_error("Paimon file outside its expected bucket");
+        external = true;
+      }
       group.files.push_back({name, size, rows, schema});
     };
 #ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
@@ -1094,6 +1135,13 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     require(!group.files.empty(), "Empty Paimon data split");
     out->splits.push_back(std::move(group));
   }
+  if (external) {
+    check_paimon_stop(stop);
+    out->splits.clear();
+    out->owner.reset();
+    out->admission = paimon_split_decision::missing_split_eligibility;
+    return out;
+  }
   if (!out->splits.empty()) {
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     if (out->descriptor(0)) {
@@ -1106,6 +1154,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
 #endif
   }
   out->partition_pruned_empty = !m.partition_equals.empty() && out->splits.empty();
+  // Only the plan and its descriptors are consumed after publication.
+  scan.reset();
   owner->dv_capacity          = env.limits.max_pool_bytes - pool->CurrentUsage();
 
   check_paimon_stop(stop);

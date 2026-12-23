@@ -111,8 +111,10 @@ class paimon_query_budget {
     if (state_->backing) backing = state_->backing->lock();
     if (!backing) throw std::logic_error("Inactive Paimon reservation");
     // A pool is never retried on a group wakeup, even after the plan retires.
-    if (scan.planned) throw std::logic_error("Paimon scan slot planned twice");
-    auto claim            = std::make_shared<pool_claim>(std::move(backing));
+    if (scan.planned || scan.registered) throw std::logic_error("Paimon scan slot planned twice");
+    auto claim = std::make_shared<pool_claim>(std::move(backing));
+    // No SDK allocation can exceed the pool size actually granted to this slot.
+    state_->free_host += scan.limit.pool_bytes - bytes;
     scan.pool             = claim;
     scan.limit.pool_bytes = bytes;
     scan.planned          = true;
@@ -148,19 +150,28 @@ class paimon_query_budget {
 
   // Register once per scan, including {} for a scan with no groups. No
   // source may publish before the last plan establishes the actual floors.
-  void register_plan(size_t index, plan_limit bounds) const
+  // Once the widest unit is known, the caller may tighten the live handle
+  // limit. Running and retiring groups still own their slots.
+  void register_plan(size_t index, plan_limit bounds, size_t max_live_groups = SIZE_MAX) const
   {
     std::lock_guard lock(state_->mutex);
     state_->check_live();
     state_->cancelled = true;  // A failed registration invalidates the entire attempt.
     auto& scan        = state_->slots.at(index);
     if (scan.registered) throw std::logic_error("Duplicate Paimon plan");
+    if (!max_live_groups)
+      throw paimon_planning_error(paimon_refusal::limit, "Zero Paimon live group limit");
+    scan.limit.max_live_groups = std::min(scan.limit.max_live_groups, max_live_groups);
     if (bounds.resident_bytes > scan.layout_peak || (scan.layout_peak && !bounds.resident_bytes))
       throw std::logic_error("Paimon layout charge does not match reservation");
     // Construction temporaries are gone. Only this scan's unneeded peak
     // allowance returns to the shared balance. No physical grant is released.
     state_->free_host += scan.layout_peak - bounds.resident_bytes;
-    if (bounds.dv_capacity_bytes > scan.limit.pool_bytes)
+    // An unbound empty scan never opens a pool. Registration closes this slot
+    // to reserve_pool, so the allowance can be used by the remaining scans.
+    if (!scan.planned) { state_->free_host += scan.limit.pool_bytes; }
+    if (bounds.dv_capacity_bytes &&
+        (!scan.planned || bounds.dv_capacity_bytes > scan.limit.pool_bytes))
       throw paimon_planning_error(paimon_refusal::limit, "DV capacity exceeds Paimon pool");
     if (bounds.max_h || bounds.max_g || bounds.window_host_bytes || bounds.window ||
         bounds.resident_bytes) {
@@ -245,7 +256,9 @@ class paimon_query_budget {
   scan_statistics statistics(size_t index) const
   {
     std::lock_guard lock(state_->mutex);
-    auto stats               = state_->slots.at(index).stats;
+    auto const& scan = state_->slots.at(index);
+    auto stats       = scan.stats;
+    stats.wait_ns += scan.elapsed_wait();
     stats.peak_query_dv_jobs = state_->peak_dv_jobs;
     return stats;
   }
@@ -303,6 +316,8 @@ class paimon_query_budget {
       stats.peak_device_bytes = std::max(stats.peak_device_bytes, scan.device);
       stats.peak_dv_bytes     = std::max(stats.peak_dv_bytes, scan.dv);
     }
+    // A smaller immediate retry may succeed before any credit is returned.
+    scan.pending   = false;
     claim->charged = true;
     return result;
   }
@@ -377,11 +392,15 @@ class paimon_query_budget {
       if (bounds.trace) ++stats.wake_count;
       return true;
     }
+    uint64_t elapsed_wait() const
+    {
+      using namespace std::chrono;
+      return wait_start ? duration_cast<nanoseconds>(steady_clock::now() - *wait_start).count() : 0;
+    }
     void end_wait(bool retry)
     {
       if (!wait_start) return;
-      using namespace std::chrono;
-      stats.wait_ns += duration_cast<nanoseconds>(steady_clock::now() - *wait_start).count();
+      stats.wait_ns += elapsed_wait();
       if (retry) ++stats.retry_count;
       wait_start.reset();
     }

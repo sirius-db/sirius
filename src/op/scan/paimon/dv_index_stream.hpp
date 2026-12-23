@@ -16,7 +16,13 @@ namespace sirius::op::scan::detail {
 class dv_index_stream final : public paimon::InputStream {
  public:
   explicit dv_index_stream(std::unique_ptr<paimon::InputStream> input) : input_(std::move(input)) {}
-  paimon::Status Close() override { return input_->Close(); }
+  paimon::Status Close() override
+  {
+    PAIMON_RETURN_NOT_OK(input_->Close());
+    if (state_ != state::initial && state_ != state::done)
+      return paimon::Status::IOError("Incomplete deletion vector");
+    return paimon::Status::OK();
+  }
   paimon::Result<int64_t> GetPos() const override { return input_->GetPos(); }
   paimon::Result<int64_t> Length() const override { return input_->Length(); }
   paimon::Result<std::string> GetUri() const override { return input_->GetUri(); }
@@ -24,6 +30,7 @@ class dv_index_stream final : public paimon::InputStream {
   {
     if (origin != paimon::FS_SEEK_SET || offset < 1 || state_ != state::initial)
       return paimon::Status::Invalid("Invalid deletion vector offset");
+    PAIMON_RETURN_NOT_OK(input_->Seek(0, paimon::FS_SEEK_SET));
     char version;
     PAIMON_ASSIGN_OR_RAISE(auto n, input_->Read(&version, 1));
     if (n != 1 || version != 1) return paimon::Status::Invalid("Invalid deletion index version");
@@ -47,8 +54,12 @@ class dv_index_stream final : public paimon::InputStream {
     if (state_ == state::initial || state_ == state::done || size <= 0 ||
         (state_ == state::body ? size > remaining_ : size != 4))
       return paimon::Status::Invalid("Invalid deletion vector framing");
-    PAIMON_ASSIGN_OR_RAISE(auto n, input_->Read(data, size));
-    if (n != size) return paimon::Status::IOError("Truncated deletion vector");
+    // InputStream::Read may complete only part of a sequential request.
+    for (int64_t offset = 0; offset < size;) {
+      PAIMON_ASSIGN_OR_RAISE(auto n, input_->Read(data + offset, size - offset));
+      if (n <= 0 || n > size - offset) return paimon::Status::IOError("Truncated deletion vector");
+      offset += n;
+    }
     auto bytes = reinterpret_cast<unsigned char const*>(data);
     if (state_ == state::body) {
       crc_ = crc32(crc_, bytes, static_cast<uInt>(size));
@@ -69,7 +80,7 @@ class dv_index_stream final : public paimon::InputStream {
         state_ = state::done;
       }
     }
-    return n;
+    return size;
   }
 
  private:

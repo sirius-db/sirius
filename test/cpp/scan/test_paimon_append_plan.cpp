@@ -8,10 +8,17 @@
 #include "utils/scoped_temp_directory.hpp"
 
 #include <paimon/fs/file_system_factory.h>
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+#include "op/scan/paimon/dv_index_stream.hpp"
+#include "op/scan/paimon/sdk_read_plan.hpp"
+
+#include <paimon/io/byte_array_input_stream.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -119,6 +126,98 @@ void refuses(paimon_refusal expected, F call, char const* detail = nullptr)
 }
 
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+TEST_CASE("Paimon reads fragmented deletion frames and rejects incomplete input",
+          "[paimon_append_plan]")
+{
+  struct fragment final : paimon::ByteArrayInputStream {
+    using ByteArrayInputStream::ByteArrayInputStream;
+    using ByteArrayInputStream::Read;
+    paimon::Result<int64_t> Read(char* data, int64_t n) override
+    {
+      return ByteArrayInputStream::Read(data, std::min<int64_t>(n, 3));
+    }
+  };
+  // One V1 frame. The stream checks framing and CRC, not bitmap semantics.
+  std::string bytes(1 + 4 + 12 + 4, '\0');
+  bytes[0] = 1;
+  bytes[4] = 12;
+  auto crc = crc32(0, reinterpret_cast<Bytef const*>(bytes.data() + 5), 12);
+  for (int i = 0; i < 4; ++i)
+    bytes[17 + i] = static_cast<char>(crc >> (24 - 8 * i));
+  auto read = [](std::string const& data, bool complete = true) {
+    auto source = std::make_unique<fragment>(data.data(), data.size());
+    REQUIRE(source->Seek(1, paimon::FS_SEEK_SET).ok());
+    detail::dv_index_stream input(std::move(source));
+    if (!input.Seek(1, paimon::FS_SEEK_SET).ok()) return false;
+    std::array<char, 12> buffer{};
+    for (int n : {4, 12, 4}) {
+      auto got = input.Read(buffer.data(), n);
+      if (!got.ok() || got.value() != n) return false;
+      if (!complete && n == 12) break;
+    }
+    return input.Close().ok();
+  };
+  REQUIRE(read(bytes));
+  CHECK_FALSE(read(bytes, false));
+  CHECK_FALSE(read(bytes.substr(0, bytes.size() - 1)));
+  for (auto i : {0, 4, 17}) {
+    auto damaged = bytes;
+    damaged[i] ^= 1;
+    CHECK_FALSE(read(damaged));
+  }
+  bytes[4] = 11;
+  CHECK_FALSE(read(bytes));
+}
+
+TEST_CASE("Paimon validates positions even when the entire file is visible", "[paimon_append_plan]")
+{
+  using kind = paimon::RowSelection::Type;
+  struct positions {
+    std::vector<int64_t> values;
+    int64_t count;
+    auto Begin() const { return values.begin(); }
+    auto End() const { return values.end(); }
+    auto Cardinality() const { return count; }
+  };
+  struct selection {
+    kind type;
+    std::optional<positions> bitmap;
+  };
+  auto pack = [](kind type, std::optional<positions> bits, size_t budget = 2) {
+    return paimon_parquet::dv::pack_selection(selection{type, bits}, 13, budget, [] {});
+  };
+  CHECK_FALSE(pack(kind::ALL, {}, 0));
+  CHECK_FALSE(pack(kind::EXCLUDE, positions{{}, 0}, 0));
+  positions all{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 13};
+  CHECK_FALSE(pack(kind::INCLUDE, all, 0));
+  all.values.back() = 11;
+  CHECK_THROWS_AS(pack(kind::INCLUDE, all, 0), std::invalid_argument);
+  CHECK_THROWS_AS(pack(kind::EXCLUDE, positions{{1}, 0}, 0), std::invalid_argument);
+  CHECK_THROWS_AS(pack(kind::INCLUDE, positions{{13}, 1}), std::invalid_argument);
+  CHECK_THROWS_AS(pack(kind::NONE, {}, 1), std::length_error);
+  CHECK_THROWS_AS(pack(kind::ALL, positions{{}, 0}), std::invalid_argument);
+  CHECK_THROWS_AS(pack(kind::EXCLUDE, {}), std::invalid_argument);
+  CHECK(pack(kind::NONE, {}) == std::vector<uint8_t>{0xff, 0x1f});
+  CHECK(pack(kind::INCLUDE, positions{{0, 12}, 2}) == std::vector<uint8_t>{0xfe, 0x0f});
+  CHECK(pack(kind::EXCLUDE, positions{{0, 12}, 2}) == std::vector<uint8_t>{1, 0x10});
+}
+
+TEST_CASE("Paimon declines lookup merge before requesting a reader schema", "[paimon_append_plan]")
+{
+  struct lookup {
+    auto GetMergeEngine() const { return paimon::MergeEngine::DEDUPLICATE; }
+    bool IgnoreDelete() const { return false; }
+    bool UseLookupMerge() const { return true; }
+    bool HasDeletionVector() const { return false; }
+    paimon::Result<std::unique_ptr<ArrowSchema>> GetPrimaryKeySchema() const
+    {
+      throw std::logic_error("lookup reached schema resolution");
+    }
+    auto GetSequenceFieldSchema() const { return GetPrimaryKeySchema(); }
+  };
+  CHECK_FALSE(physical_read::supports_merge(lookup{}, "k"));
+}
+
 TEST_CASE("Paimon RAW keeps the grant and checks all writer fields for narrow projections",
           "[paimon_append_plan][paimon_descriptor]")
 {
@@ -533,7 +632,29 @@ TEST_CASE("Paimon checks empty bindings and rejects unsupported inputs before ad
     REQUIRE(pos != std::string::npos);
     keyed.schema_json.replace(pos, from.size(), to);
   };
-  for (auto bad : {R"("deletion-vectors.enabled":"true",)", R"("sequence.field":"v",)"}) {
+  for (auto const& [engine, dv] : {std::pair{"first-row", false},
+                                   std::pair{"deduplicate", true},
+                                   std::pair{"deduplicate", false}}) {
+    auto route = dv || std::string_view(engine) == "first-row" ? paimon_split_decision::raw_dv
+                                                               : paimon_split_decision::merge;
+    replace("first-row", engine);
+    auto pos = keyed.schema_json.find(R"("bucket":)");
+    REQUIRE(pos != std::string::npos);
+    if (dv) keyed.schema_json.insert(pos, R"("deletion-vectors.enabled":"true",)");
+    keyed.schema_json.insert(pos, R"("manifest.compression":"zstd","file.compression":"zstd",
+          "snapshot.num-retained.min":"10","snapshot.num-retained.max":"50",)");
+    CHECK(classify() == route);
+    keyed.options["manifest.compression"] = "zstd";
+    CHECK(classify() == route);
+    keyed.options["manifest.compression"] = "null";
+    refuses(paimon_refusal::unsupported, classify);
+    keyed.options.erase("manifest.compression");
+  }
+  for (auto bad : {R"("deletion-vectors.enabled":"true",)",
+                   R"("sequence.field":"v",)",
+                   R"("manifest.compression":"deflate",)",
+                   R"("file.compression":"bad",)",
+                   R"("snapshot.num-retained.min":"-1",)"}) {
     replace(R"("bucket":)", std::string(bad) + R"("bucket":)");
     refuses(paimon_refusal::unsupported, classify);
   }
@@ -654,7 +775,7 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     CHECK(provider.outstanding() == 1);
   };
   constexpr uint64_t scratch = 64;
-  auto bind_parallel         = [&] {
+  auto bind_parallel         = [&](size_t live = SIZE_MAX) {
     sm::preparation_ledger ledger(provider);
     std::array envelope{sm::scan_envelope{{}, {query.host_request(0)}, true}};
     REQUIRE(ledger.admit(envelope, host).deferred);
@@ -663,11 +784,57 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
     auto right = query.reserve_pool(1, pool);
     query.bind_wakeup(sm::preparation_wakeup{gate});
     for (size_t i : {0, 1})
-      query.register_plan(i, {6, 8, 12, 2, 0, scratch, true, i == 0});
+      query.register_plan(i, {6, 8, 12, 2, 0, scratch, true, i == 0}, i == 0 ? live : SIZE_MAX);
     // Release the ledger itself, not just admission. Only the leases
     // should extend the statement reservation from this point.
     return std::pair{left, right};
   };
+  SECTION("A plan may only tighten its own live limit through final retirement")
+  {
+    bool tighter_at_bind      = GENERATE(false, true);
+    limits[0].max_live_groups = tighter_at_bind ? 2 : 1;
+    query                     = budget(provider.grant_bytes, device, limits);
+    auto pools                = bind_parallel(tighter_at_bind ? 1 : 2);
+    auto first                = query.reserve_group(0, 1, 1);
+    REQUIRE(first);
+    budget::notify_started(first);
+    CHECK(query.available(0).window == 0);
+    REQUIRE_FALSE(query.reserve_group(0, 1, 1));
+    auto peer = query.reserve_group(1, 1, 1);
+    REQUIRE(peer);
+    REQUIRE(query.reserve_group(1, 1, 1));
+    budget::notify_finished(first);
+    CHECK(query.available(0).window == 0);
+    CHECK(gate->wake_generation == 0);
+    first.reset();
+    CHECK(gate->wake_generation == 1);
+    REQUIRE(query.reserve_group(0, 1, 1));
+  }
+  SECTION("Zero live slots fail before publication, including empty plans")
+  {
+    refuses(paimon_refusal::limit, [&] { query.register_plan(0, {}, 0); });
+    CHECK_THROWS_AS(query.require_ready(), std::system_error);
+  }
+  SECTION("A smaller retry consumes the pending registration without a wake")
+  {
+    auto pools = bind_parallel();
+    auto first = query.reserve_group(0, 5, 8);
+    REQUIRE(first);
+    auto room = query.available(0);
+    REQUIRE(room.device_bytes > 0);
+    REQUIRE(room.device_bytes < 8);
+    REQUIRE_FALSE(query.reserve_group(0, 1, 8));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto wait = query.statistics(0).wait_ns;
+    CHECK(wait > 0);
+    CHECK(query.statistics(0).wait_ns >= wait);
+    auto smaller = query.reserve_group(0, 1, room.device_bytes);
+    REQUIRE(smaller);
+    smaller.reset();
+    CHECK(query.statistics(0).wait_ns >= wait);
+    CHECK(query.statistics(0).wake_count == 0);
+    CHECK(gate->wake_generation == 0);
+  }
   SECTION("Simultaneous scans compete for a single query permit before GPU execution")
   {
     query      = budget(provider.grant_bytes, device, limits, 1);
@@ -1657,6 +1824,37 @@ TEST_CASE("Paimon protects progress and shares spare capacity across two scans",
   }
 }
 
+TEST_CASE("Paimon credits only unused pool allowance to the host balance", "[paimon_append_plan]")
+{
+  namespace sm     = sirius::scan_manager;
+  using budget     = paimon_query_budget;
+  bool empty       = GENERATE(false, true);
+  bool short_grant = GENERATE(false, true);
+  CAPTURE(empty, short_grant);
+  // A 5-byte floor must fit exactly after the real pools, in either case.
+  uint64_t first = empty ? 0 : 3;
+  auto host      = first + 8 + 5 - short_grant;
+  budget query(host, {4, 4, 4, 4, 4}, {{4, 4, 4}, {8, 5, 4}});
+  sm::test::test_reservation_provider provider;
+  provider.grant_bytes = host;
+  sm::preparation_ledger ledger(provider);
+  std::array envelope{sm::scan_envelope{{}, {host}, true}};
+  REQUIRE(ledger.admit(envelope, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+  query.prepare(ledger);
+  auto other = query.reserve_pool(1, 8);
+  std::shared_ptr<void> claim;
+  if (!empty) claim = query.reserve_pool(0, first);
+  query.register_plan(0, {});
+  REQUIRE_THROWS_AS(query.reserve_pool(0, 1), std::logic_error);
+  auto finish = [&] { query.register_plan(1, {5, 4, 5, 1}); };
+  if (short_grant) {
+    refuses(paimon_refusal::limit, finish);
+  } else {
+    finish();
+    CHECK(query.available(1).host_bytes == 5);
+  }
+}
+
 TEST_CASE("Paimon layout construction and execution floors fit in either binding order",
           "[paimon_append_plan]")
 {
@@ -1956,11 +2154,36 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     }
     FAIL("invalid plan accepted");
   };
+  auto declined = [&] {
+    auto result = p.run();
+    REQUIRE(result->admission == paimon_split_decision::missing_split_eligibility);
+    CHECK(result->snapshot_id == p.metadata.snapshot_id);
+    CHECK(result->fields.size() == 2);
+    CHECK_FALSE(result->partition_pruned_empty);
+    CHECK(result->raw_splits.empty());
+    CHECK(result->splits.empty());
+    CHECK_FALSE(result->owner);
+    CHECK(p.retained.expired());
+  };
   SECTION("evolved table")
   {
     fs::copy_file(copy / "schema/schema-0", copy / "schema/schema-1");
-    refuses(paimon_refusal::unsupported, [&] { p.run(); });
-    REQUIRE(p.retained.expired());
+    declined();
+  }
+  SECTION("Only well-formed unsupported side inputs decline")
+  {
+    auto key      = GENERATE("indexManifest", "changelogManifestList");
+    auto snapshot = copy / "snapshot/snapshot-2";
+    std::ifstream input(snapshot);
+    std::string original{std::istreambuf_iterator<char>(input), {}};
+    REQUIRE(original.starts_with("{"));
+    auto set = [&](std::string value) {
+      std::ofstream(snapshot) << "{\"" << key << "\":" << value << "," << original.substr(1);
+    };
+    set("17");
+    CHECK_FALSE(hard_failure().empty());
+    set(std::string_view(key) == "indexManifest" ? "\"index-manifest-a\"" : "\"manifest-list-b\"");
+    declined();
   }
   SECTION("truncated snapshot")
   {
@@ -1989,6 +2212,38 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     REQUIRE_FALSE(failure.empty());
   }
   auto const list = copy / "manifest/manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-0";
+  SECTION("A complete multi-frame Zstd block declines but a truncated tail fails")
+  {
+    using namespace std::string_literals;
+    // OCF bytes schema and a Zstd raw block with one byte of decoded data.
+    auto header =
+      "Obj\x01\x04\x14"
+      "avro.codec\x12zstandard\x16"
+      "avro.schema\x0e\"bytes\"\x00"s;
+    auto sync  = std::string(16, 's');
+    auto data  = "\x28\xb5\x2f\xfd\x20\x01\x09\x00\x00\x00"s;
+    auto skip  = "\x50\x2a\x4d\x18\x00\x00\x00\x00"s;
+    auto write = [&](std::string block) {
+      std::ofstream(list, std::ios::binary)
+        << header << sync << '\x02' << static_cast<char>(block.size() * 2) << block << sync;
+    };
+    write(skip + data);
+    auto const limit                    = p.env.limits.max_manifest_list_rows;
+    p.env.limits.max_manifest_list_rows = 0;
+    refuses(paimon_refusal::limit, [&] { p.run(); });
+    p.env.limits.max_manifest_list_rows = limit;
+    declined();
+    write(data + data);
+    declined();
+    write(data + data.substr(0, data.size() - 1));
+    CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("Zstd frame"));
+    header.replace(header.find("\x12zstandard"),
+                   10,
+                   "\x0e"
+                   "deflate"s);
+    write("\x63\x00\x00"s);
+    declined();
+  }
   SECTION("a broken Avro sync marker is a read failure")
   {
     std::fstream file(list, std::ios::binary | std::ios::in | std::ios::out);

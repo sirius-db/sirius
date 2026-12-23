@@ -23,6 +23,7 @@ namespace sirius::op::scan::detail {
 struct manifest_frame_counts {
   uint64_t rows          = 0;
   uint64_t largest_block = 0;
+  bool unsupported_compression = false;
 };
 
 // Inspect only the Avro object container framing, without allocating or decoding records.
@@ -71,10 +72,13 @@ class avro_manifest_frames {
     auto sync = take(16);
     if (!has_schema || !sync) return invalid("header");
     bool const zstd = codec == "zstandard";
-    if (codec && *codec != "null" && !zstd)
-      return paimon::Status::NotImplemented("Paimon planning manifest codec is not admitted");
+    bool const unsupported = codec && *codec != "null" && !zstd;
+    if (unsupported && *codec != "deflate" && *codec != "snappy" && *codec != "bzip2" &&
+        *codec != "xz")
+      return invalid("unknown codec");
 
     manifest_frame_counts counts;
+    counts.unsupported_compression = unsupported;
     while (!bytes_.empty()) {
       PAIMON_RETURN_NOT_OK(check_stop());
       auto rows   = read_long();
@@ -85,19 +89,32 @@ class avro_manifest_frames {
       if (static_cast<uint64_t>(*rows) > std::numeric_limits<uint64_t>::max() - counts.rows)
         return invalid("row count overflow");
 
+      counts.rows += static_cast<uint64_t>(*rows);
+      if (unsupported) continue;
       uint64_t decoded = block->size();
       if (zstd) {
-        if (!block->starts_with("\x28\xb5\x2f\xfd")) return invalid("Zstd frame");
-        auto const compressed = ZSTD_findFrameCompressedSize(block->data(), block->size());
-        if (ZSTD_isError(compressed) || compressed != block->size())
-          return invalid("Zstd block must contain one frame");
+        auto rest       = *block;
+        bool data_frame = false;
+        bool multiple   = false;
+        do {
+          PAIMON_RETURN_NOT_OK(check_stop());
+          auto compressed = ZSTD_findFrameCompressedSize(rest.data(), rest.size());
+          if (ZSTD_isError(compressed) || !compressed || compressed > rest.size())
+            return invalid("Zstd frame");
+          data_frame |= rest.starts_with("\x28\xb5\x2f\xfd");
+          rest.remove_prefix(compressed);
+          if (!rest.empty()) multiple = true;
+        } while (!rest.empty());
+        if (!data_frame) return invalid("missing Zstd data frame");
+        if (multiple) {
+          counts.unsupported_compression = true;
+          continue;
+        }
         decoded = ZSTD_getFrameContentSize(block->data(), block->size());
         if (decoded == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame");
         if (decoded == ZSTD_CONTENTSIZE_UNKNOWN) {
           // Avro can skip a zero-row block without checking its decoded bytes.
-          if (*rows == 0)
-            return paimon::Status::NotImplemented(
-              "Paimon planning cannot verify a zero-row Zstd block without a content size");
+          if (*rows == 0) return invalid("unverifiable zero-row Zstd block");
           // Java's streaming encoder can omit the output size. The same
           // library computes an upper bound by scanning the already validated
           // frame's block headers without decoding or allocating output.
@@ -108,7 +125,6 @@ class avro_manifest_frames {
       // The stock writer emits empty blocks, including for an empty manifest list.
       if ((*rows == 0) != (decoded == 0)) return invalid("empty data block");
       if (static_cast<uint64_t>(*rows) > decoded) return invalid("row count exceeds block bytes");
-      counts.rows += static_cast<uint64_t>(*rows);
       counts.largest_block = std::max(counts.largest_block, decoded);
     }
     return counts;

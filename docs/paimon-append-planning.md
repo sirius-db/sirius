@@ -7,8 +7,9 @@ The caller must authenticate a binding to a retained, immutable, managed local
 table on main with no schema evolution (current and bound schema 0). Keep the
 storage and SDK modules alive. The planner checks the stored schema against
 the binding and rejects a visible schema-1. That check alone cannot establish
-the absence of historical evolution. The SDK sees a restricted view of the
-specified snapshot and schema for its version checks. A missing snapshot
+the absence of historical evolution. The caller must also ensure that
+the managed paths contain no symbolic links outside the table. The SDK
+sees a restricted view of the specified snapshot and schema for its version checks. A missing snapshot
 fails the scan. An empty binding does no storage I/O.
 
 ## Supported planning inputs
@@ -31,8 +32,9 @@ read overrides are declined before the SDK opens metadata.
 | Read request only | `source.split.target-size` and `source.split.open-file-cost` in decimal bytes from 1 to 2147483647 |
 
 The last two options affect packing within a bucket. The Avro header
-determines the actual manifest codec. For Zstd frames without a declared
-size, admission checks a conservative bound before decode. The decoder
+determines the actual manifest codec. Only a single Zstd data frame per block
+can be admitted. Without a declared size, admission charges the conservative
+output bound before decode. This can reject small outputs with many blocks. The decoder
 must still validate the actual Parquet footer, codecs and field mappings.
 
 When using physical read plans, the request may repeat stored table options
@@ -112,7 +114,9 @@ execution failures cannot select this path.
 
 * Append requires RAW files without row exclusions. Request all fields
   needed by residual filters.
-* Keyed tables require fixed positive buckets, Parquet, Avro manifests,
+* Keyed tables accept the same manifest compression and snapshot retention
+  settings as append tables, plus Zstd data compression. They require fixed
+  positive buckets, Parquet, Avro manifests,
   a required BIGINT key at ID 0 and a nullable BIGINT value at ID 1.
   Additional columns must be required BIGINT partition keys included in
   the primary key. Request all fields in schema order.
@@ -154,9 +158,12 @@ by the SDK or observed at the filesystem and pool boundaries are visible.
 
 ## Error handling
 
-- `unsupported` declines the input. The SQL adapter decides whether the whole
-  query can fall back before execution. A missing bound snapshot or corrupt
-  metadata is a hard error.
+- Before planning, `unsupported` rejects an unsupported binding. During planning,
+  recognized capability gaps such as an unsupported manifest codec or side
+  input return `missing_split_eligibility` without publishing a reader. Only
+  the SQL adapter can choose the original CPU plan before execution. Never
+  catch all planning exceptions as fallback. Missing files, corrupt metadata,
+  permission errors and cancellations must propagate.
 - `limit` means the same request cannot fit. Report the refusal without
   waiting for a wakeup. `pressure` means a transient reservation refusal.
   A new planning attempt needs a fresh budget after rollback.
@@ -189,7 +196,12 @@ Only the remaining capacity is shared.
 
 Use each slot's `host_request` once in the statement's retained envelope.
 Slot zero includes the shared host surplus. The planner's pool request must
-fit its slot. The preparation coordinator limits concurrent metadata jobs
+fit its slot. The difference between the slot limit and the actual grant
+returns to the query budget, as does an empty slot that never opened a pool.
+An open pool keeps its full grant. Registration may tighten each scan's
+live group limit once the widest indivisible unit is known. Running and
+retiring groups keep their slots until their last owner releases them.
+The preparation coordinator limits concurrent metadata jobs
 with `max_inflight_metadata_jobs`. The query budget separately limits live
 host and device bytes, including groups held after a worker returns.
 Call `prepare` with the same ledger for all slots, then pass `reserve_pool`

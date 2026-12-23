@@ -25,7 +25,10 @@ inline void load_paimon_modules()
     for (std::filesystem::path module :
          {SIRIUS_PAIMON_LOCAL_MODULE, SIRIUS_PAIMON_AVRO_MODULE, SIRIUS_PAIMON_PARQUET_MODULE}) {
       if (dir) module = std::filesystem::path(dir) / module.filename();
-      if (!dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL)) throw std::runtime_error(dlerror());
+      if (!dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+        auto error = dlerror();
+        throw std::runtime_error(error ? error : "Cannot load Paimon SDK test module");
+      }
     }
     return true;
   }();
