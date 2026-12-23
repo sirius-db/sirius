@@ -1063,7 +1063,8 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
                                                             bind.partition_indices,
                                                             bind.virtual_columns,
                                                             allow_metadata_only,
-                                                            bind.delete_key_primary_indices));
+                                                            bind.delete_key_primary_indices,
+                                                            bind.always_null_primary_indices));
   if (allow_metadata_only && (_plan->carrier_batch_index || _plan->data_columns.empty())) {
     _read_mode = parquet_read_mode::METADATA_ONLY;
   }
@@ -1730,6 +1731,14 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     auto const names = _plan->data_column_names();
     require_read_names(names);
   }
+  for (auto const& column : _plan->partition_columns) {
+    if (!column.always_null) { continue; }
+    auto const checked = check_always_null_column(metadata, column.name);
+    if (checked.approved) { continue; }
+    if (_info->profiles->counters) _info->profiles->counters->record(checked.reason);
+    throw unsupported_physical_input(
+      _info->contract_id, file_path, checked.reason, checked.text + ": " + file_path);
+  }
   if (_source_kind == parquet_source_kind::PLAIN_PARQUET && _plan->has_user_virtual_columns()) {
     int64_t rows = 0;
     for (auto const& group : metadata.row_groups) {
@@ -2157,7 +2166,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     partition_values.reserve(_plan->partition_columns.size());
     auto parsed = duckdb::HivePartitioning::Parse(file_path);
     for (auto const& pc : _plan->partition_columns) {
-      auto it = parsed.find(pc.name);
+      auto it = pc.always_null ? parsed.end() : parsed.find(pc.name);
       partition_values.push_back(it != parsed.end() ? it->second : std::string{});
       partition_row_bytes +=
         pc.type.is_fixed_width()
