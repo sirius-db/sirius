@@ -4049,6 +4049,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetPartialAggregateMinRowsPerKey);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "early_grouped_merge_bytes",
+                    "memory that decides when a grouped aggregate merges partials while more "
+                    "arrive; 0 takes that of the GPUs and the host",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0));
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "enable_subquery_key_carry",
                     "carry a correlated subquery's keys to the tables an equality ties to them",
                     LogicalType::BOOLEAN,

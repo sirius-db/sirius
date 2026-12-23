@@ -256,3 +256,18 @@ TEST_CASE(
   REQUIRE(history.totals().ratio_records == 2);
   REQUIRE(history.totals().ratio_input_bytes == 110);
 }
+
+TEST_CASE("pipeline_memory_history leaves output that a later task consumed out of the total",
+          "[pipeline_memory_history]")
+{
+  pipeline_memory_history history;
+
+  // The consuming task can take the bytes back before the emitting task has recorded them.
+  history.take_back_output(80);
+  REQUIRE(history.totals().output_bytes == 0);
+
+  history.record({100, 200, 100});
+  history.record({80, 200, 10});
+  REQUIRE(history.totals().output_bytes == 30);
+  REQUIRE(history.totals().output_records == 2);
+}

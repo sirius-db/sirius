@@ -239,7 +239,7 @@ graph LR
     P3 --> DS["downstream"]
 ```
 
-1. `HASH_GROUP_BY` stays the sink of the input pipeline and aggregates each batch. With `enable_runtime_size_estimation`, `PARTITION` sizes from an estimate and takes partial aggregates through `PARTIAL` instead of `FULL` (`bind_partition_input`).
+1. `HASH_GROUP_BY` stays the sink of the input pipeline and aggregates each batch. With `enable_runtime_size_estimation`, `PARTITION` sizes from an estimate and takes partial aggregates through `PARTIAL` instead of `FULL` (`bind_partition_input`). So does an aggregate that can [merge early](optimizations.md#early-merge-of-grouped-partials), but its `PARTITION` still waits for its input to complete, or to reach the early-merge threshold.
 2. `PARTITION` buckets the partials by group key; `MERGE_GROUP_BY` takes them through `FULL`.
 3. `MERGE_GROUP_BY` usually does not form its own pipeline; see [Merge fusion](#merge-fusion).
 

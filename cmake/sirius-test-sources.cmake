@@ -194,6 +194,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_date_arithmetic.cpp
     test/cpp/integration/test_gpu_execution_expression_fallback.cpp
     test/cpp/integration/test_gpu_execution_filter_nulls.cpp
+    test/cpp/integration/test_gpu_execution_early_grouped_merge.cpp
     test/cpp/integration/test_gpu_execution_grouping_sets.cpp
     test/cpp/integration/test_gpu_execution_division.cpp
     test/cpp/integration/test_gpu_execution_hugeint.cpp
@@ -316,6 +317,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
     test/cpp/integration/test_gpu_execution_join_empty_sides.cpp
     test/cpp/operator/test_partition_placement.cpp
+    test/cpp/operator/test_early_merge_schedule.cpp
     test/cpp/operator/test_partition_exchange.cpp
     test/cpp/operator/test_nested_loop_join_schedule.cpp
     test/cpp/operator/test_cross_schedule.cpp

@@ -1809,6 +1809,36 @@ void replace_with_gpu_values(duckdb::unique_ptr<sirius::op::sirius_physical_oper
   slot = std::move(gpu_values);
 }
 
+//! When a grouped aggregate merges partials early, from what the GPUs and the host hold before they
+//! spill. The test-only setting replaces that size. Zero never merges early.
+sirius::op::early_merge_limits early_merge_limits(duckdb::ClientContext& context)
+{
+  auto const sirius_ctx = context.registered_state
+                            ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                            : nullptr;
+  if (!sirius_ctx) { return {}; }
+  std::uint64_t memory = 0;
+  for (auto const& space : sirius_ctx->get_config().get_memory_space_configs()) {
+    if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+      memory += gpu->downgrade_trigger_threshold();
+    } else if (auto const* host =
+                 std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+      memory += host->downgrade_trigger_threshold();
+    }
+  }
+  // A merge holds its input, their concatenation and the result.
+  sirius::op::early_merge_limits limits{
+    .memory_bytes = memory,
+    .merge_bytes  = sirius_ctx->get_config().smallest_gpu_downgrade_threshold() / 16};
+  duckdb::Value setting;
+  if (context.TryGetCurrentSetting("early_grouped_merge_bytes", setting) && !setting.IsNull()) {
+    if (auto const bytes = setting.GetValue<std::uint64_t>(); bytes > 0) {
+      limits.memory_bytes = bytes;
+    }
+  }
+  return limits;
+}
+
 //! Replace a HASH_GROUP_BY slot with `GROUPED_AGGREGATE_MERGE → PARTITION → HASH_GROUP_BY →
 //! original_input`: the original stays the per-thread sink, PARTITION buckets for the merge.
 //! The aggregate's physical sidecar (narrow group keys, native aggregate outputs) is copied onto
@@ -1816,7 +1846,8 @@ void replace_with_gpu_values(duckdb::unique_ptr<sirius::op::sirius_physical_oper
 //! re-groups with raw key views so its output carriers equal the aggregate's.
 void wrap_hash_group_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
                         const sirius::operator_params& op_params,
-                        duckdb::SiriusContext* compressed_materialization_observer)
+                        duckdb::SiriusContext* compressed_materialization_observer,
+                        sirius::op::early_merge_limits early_merge)
 {
   wrap_above(slot, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> hgb_op) {
     auto* hgb_ptr = hgb_op.get();
@@ -1863,7 +1894,7 @@ void wrap_hash_group_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
     partition->children.push_back(std::move(hgb_op));
 
     // Bind merge sizing independently of the local aggregate's explicit key description.
-    sirius::op::bind_partition_input(*merge, *partition_ptr);
+    sirius::op::bind_partition_input(*merge, *partition_ptr, early_merge);
     merge->children.push_back(std::move(partition));
     return merge;
   });
@@ -2239,7 +2270,8 @@ void insert_gpu_pipeline_operators_recursive(
       break;
     }
     case sirius::op::SiriusPhysicalOperatorType::HASH_GROUP_BY:
-      wrap_hash_group_by(slot, op_params, compressed_materialization_observer);
+      wrap_hash_group_by(
+        slot, op_params, compressed_materialization_observer, early_merge_limits(context));
       break;
     case sirius::op::SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE:
       wrap_ungrouped_aggregate(slot);
