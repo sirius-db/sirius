@@ -76,8 +76,10 @@ struct Owner {
 enum FragmentState {
     Reserved(Arc<Owner>),
     Pending(Arc<Owner>, Box<TResultBatch>),
-    /// Rows taken by fetch, not necessarily written to the socket yet.
+    Delivering(Arc<Owner>),
+    /// The local write finished. The protocol has no FE acknowledgement.
     Drained,
+    DeliveryFailed,
 }
 
 impl FragmentState {
@@ -130,15 +132,38 @@ impl Drop for RootReservation<'_> {
     }
 }
 
-/// What a single `fetch_data` poll should return to the FE.
-#[derive(Debug)]
-pub(crate) struct FetchOutcome {
-    /// Result rows to ship as the response attachment, when present.
-    pub(crate) batch: Option<TResultBatch>,
-    /// Monotonic packet sequence the FE uses to detect lost packets.
-    pub(crate) packet_seq: i64,
-    /// End-of-stream marker; the FE stops polling once true.
-    pub(crate) eos: bool,
+pub(crate) enum FetchOutcome {
+    Rows(Box<TResultBatch>, DeliveryTicket),
+    Eos,
+}
+
+/// Moves with the one response carrying packet 0. Dropping an unfinished
+/// response cannot replay the rows: fetch requests have no expected sequence.
+pub(crate) struct DeliveryTicket {
+    store: Arc<ResultStore>,
+    owner: Arc<Owner>,
+    written: bool,
+}
+
+impl DeliveryTicket {
+    pub(crate) fn written(mut self) {
+        self.written = true;
+    }
+}
+
+impl Drop for DeliveryTicket {
+    fn drop(&mut self) {
+        let mut entries = self.store.lock();
+        if let Some(slot) = entries.get_mut(&self.owner.key.instance)
+            && matches!(slot, FragmentState::Delivering(owner) if Arc::ptr_eq(owner, &self.owner))
+        {
+            *slot = if self.written {
+                FragmentState::Drained
+            } else {
+                FragmentState::DeliveryFailed
+            };
+        }
+    }
 }
 
 /// Process-wide store of fragment results keyed by fragment instance id.
@@ -175,6 +200,8 @@ impl ResultStore {
             }
             Entry::Occupied(slot) => match slot.get() {
                 FragmentState::Drained => Err("root result already taken"),
+                FragmentState::Delivering(_) => Err("root result delivery in progress"),
+                FragmentState::DeliveryFailed => Err("root result delivery failed"),
                 FragmentState::Reserved(owner) | FragmentState::Pending(owner, _)
                     if owner.key.attempt != key.attempt =>
                 {
@@ -191,37 +218,34 @@ impl ResultStore {
         }
     }
 
-    /// Advances the `fetch_data` state machine for one fragment: deliver rows once, then EOS.
-    /// Returns `None` for an id with no published rows yet, which the caller reports as an error
-    /// (StarRocks treats a missing result buffer as a failure, not an empty result). A drained
-    /// fragment stays in the map so a repeat poll still reports EOS rather than reading as unknown.
-    ///
-    /// TODO(starrocks-execute): this is a single-batch, single-poller model. The real executor
-    /// needs (a) chunked/streamed delivery of many batches, (b) safety against duplicate or
-    /// concurrent polls (advance state only after the response is written; keep a per-fragment
-    /// in-flight guard), and (c) eviction of drained entries on `cancel_plan_fragment`/timeout so
-    /// the map does not grow for the process lifetime.
-    pub(crate) fn take_next(&self, id: FragmentInstanceId) -> Option<FetchOutcome> {
-        let mut guard = self.lock();
-        match guard.get_mut(&id) {
-            None | Some(FragmentState::Reserved(_)) => None,
-            Some(state @ FragmentState::Pending(..)) => {
-                let FragmentState::Pending(_, batch) =
-                    std::mem::replace(state, FragmentState::Drained)
+    /// Hand off the single batch without waiting for another connection's write.
+    /// TODO(starrocks-execute): stream multiple batches and evict terminal slots on cancel/timeout.
+    pub(crate) fn begin_fetch(
+        self: &Arc<Self>,
+        id: FragmentInstanceId,
+    ) -> Result<FetchOutcome, &'static str> {
+        let mut entries = self.lock();
+        let state = entries.get_mut(&id).ok_or("no buffered result")?;
+        match state {
+            FragmentState::Reserved(_) => Err("no buffered result"),
+            FragmentState::Delivering(_) => Err("result delivery in progress"),
+            FragmentState::DeliveryFailed => Err("result delivery failed"),
+            FragmentState::Drained => Ok(FetchOutcome::Eos),
+            FragmentState::Pending(owner, _) => {
+                let delivering = FragmentState::Delivering(owner.clone());
+                let FragmentState::Pending(owner, batch) = std::mem::replace(state, delivering)
                 else {
                     unreachable!("state matched Pending")
                 };
-                Some(FetchOutcome {
-                    batch: Some(*batch),
-                    packet_seq: 0,
-                    eos: false,
-                })
+                Ok(FetchOutcome::Rows(
+                    batch,
+                    DeliveryTicket {
+                        store: self.clone(),
+                        owner,
+                        written: false,
+                    },
+                ))
             }
-            Some(FragmentState::Drained) => Some(FetchOutcome {
-                batch: None,
-                packet_seq: 1,
-                eos: true,
-            }),
         }
     }
 
@@ -248,7 +272,7 @@ mod tests {
 
     #[test]
     fn delivers_rows_once_then_reports_eos_on_repeat_polls() {
-        let store = ResultStore::default();
+        let store = Arc::new(ResultStore::default());
         let id = FragmentInstanceId::from_halves(1, 2);
         let key = RootKey {
             attempt: Uuid::nil(),
@@ -257,25 +281,25 @@ mod tests {
         let RootClaim::Owner(reservation) = store.reserve_root(key, None).unwrap() else {
             panic!("expected a new reservation");
         };
-        assert!(store.take_next(id).is_none());
+        assert!(store.begin_fetch(id).is_err());
         reservation.publish(batch(&["a", "b"])).unwrap();
 
-        let first = store.take_next(id).expect("known fragment");
-        assert!(!first.eos);
-        assert_eq!(first.batch.unwrap().rows.len(), 2);
+        let FetchOutcome::Rows(batch, ticket) = store.begin_fetch(id).unwrap() else {
+            panic!("expected rows");
+        };
+        assert_eq!(batch.rows.len(), 2);
+        assert!(store.begin_fetch(id).is_err());
+        ticket.written();
 
         // A drained fragment keeps reporting EOS, never reverting to "unknown".
-        let second = store.take_next(id).expect("drained fragment still known");
-        assert!(second.eos);
-        assert!(second.batch.is_none());
-
-        let third = store.take_next(id).expect("drained fragment still known");
-        assert!(third.eos);
+        for _ in 0..2 {
+            assert!(matches!(store.begin_fetch(id), Ok(FetchOutcome::Eos)));
+        }
     }
 
     #[test]
     fn batch_root_cannot_replay_an_entire_dispatch() {
-        let store = ResultStore::default();
+        let store = Arc::new(ResultStore::default());
         let key = || RootKey {
             attempt: Uuid::nil(),
             instance: FragmentInstanceId::from_halves(1, 2),
@@ -286,17 +310,20 @@ mod tests {
         reservation.publish(batch(&["original"])).unwrap();
         assert!(store.reserve_root(key(), None).is_err());
         assert!(store.reserve_root(key(), Some([1; 32])).is_err());
-        let rows = store.take_next(key().instance).unwrap().batch.unwrap().rows;
-        assert_eq!(rows, vec![b"original".to_vec()]);
+        let FetchOutcome::Rows(batch, ticket) = store.begin_fetch(key().instance).unwrap() else {
+            panic!("expected original rows");
+        };
+        assert_eq!(batch.rows, vec![b"original".to_vec()]);
+        ticket.written();
     }
 
     #[test]
-    fn unknown_fragment_is_none() {
-        let store = ResultStore::default();
+    fn unknown_fragment_is_an_error() {
+        let store = Arc::new(ResultStore::default());
         assert!(
             store
-                .take_next(FragmentInstanceId::from_halves(9, 9))
-                .is_none()
+                .begin_fetch(FragmentInstanceId::from_halves(9, 9))
+                .is_err()
         );
     }
 }

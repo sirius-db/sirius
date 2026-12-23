@@ -10,7 +10,10 @@ use crate::proto::starrocks::{
     PGetFileSchemaResult, PSlotDescriptor, StatusPb, p_internal_service_brpc::PInternalService,
 };
 use crate::result_encoder::{self, ThriftBinary};
-use crate::result_store::{FragmentInstanceId, ResultStore, RootClaim, RootKey, RootReservation};
+use crate::result_store::{
+    DeliveryTicket, FetchOutcome, FragmentInstanceId, ResultStore, RootClaim, RootKey,
+    RootReservation,
+};
 use sha2::{Digest, Sha256};
 use starrocks_plan_translator::{PlanTranslator, TranslatedPlan};
 use starrocks_thrift::{
@@ -133,34 +136,19 @@ impl PInternalService for SiriusComputeNodeService {
         _attachment: Vec<u8>,
     ) -> Result<crate::prpc::Reply<PFetchDataResult>, crate::prpc::Error> {
         let id = FragmentInstanceId::from(&request.finst_id);
-        // An unknown id is an error, not EOS: it means this CN never buffered a result for the
-        // fragment the FE is polling (wrong id, or a dispatch/result-sink path that did not run),
-        // and StarRocks treats a missing result buffer as a failure rather than an empty result.
-        let Some(outcome) = self.results.take_next(id) else {
-            return Ok(Self::fetch_data_result(
-                Self::internal_error(format!("no buffered result for fragment instance {id}")),
-                0,
-                true,
-            )
-            .into());
+        let reply = match self.results.begin_fetch(id) {
+            Ok(FetchOutcome::Rows(batch, ticket)) => Self::encode_rows(&*batch, ticket),
+            Ok(FetchOutcome::Eos) => Ok(Self::fetch_data_result(1, true).into()),
+            Err(reason) => Err(format!("{reason} for fragment instance {id}")),
         };
-        match outcome.batch {
-            Some(batch) => match batch.to_binary() {
-                Ok(bytes) => Ok(crate::prpc::Reply::with_attachment(
-                    Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos),
-                    bytes,
-                )),
-                Err(err) => Ok(Self::fetch_data_result(
-                    Self::internal_error(err),
-                    outcome.packet_seq,
-                    true,
-                )
-                .into()),
-            },
-            None => Ok(
-                Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos).into(),
-            ),
-        }
+        // Packet sequence and EOS are only meaningful on a successful fetch.
+        Ok(reply.unwrap_or_else(|error| {
+            PFetchDataResult {
+                status: Self::internal_error(error),
+                ..Default::default()
+            }
+            .into()
+        }))
     }
 
     /// Infers the schema of the FILES() target so the FE can resolve the table function.
@@ -502,10 +490,20 @@ impl SiriusComputeNodeService {
         }
     }
 
-    /// Builds a `fetch_data` response carrying the FE's packet-sequence and end-of-stream markers.
-    fn fetch_data_result(status: StatusPb, packet_seq: i64, eos: bool) -> PFetchDataResult {
+    fn encode_rows(
+        batch: &impl ThriftBinary,
+        ticket: DeliveryTicket,
+    ) -> Result<crate::prpc::Reply<PFetchDataResult>, String> {
+        let bytes = batch.to_binary()?;
+        Ok(
+            crate::prpc::Reply::with_attachment(Self::fetch_data_result(0, false), bytes)
+                .on_written(move || ticket.written()),
+        )
+    }
+
+    fn fetch_data_result(packet_seq: i64, eos: bool) -> PFetchDataResult {
         PFetchDataResult {
-            status,
+            status: Self::ok_status(),
             packet_seq: Some(packet_seq),
             eos: Some(eos),
             query_statistics: None,
@@ -532,8 +530,11 @@ impl SiriusComputeNodeService {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int32Array, RecordBatch, UInt32Array};
@@ -551,6 +552,7 @@ mod tests {
         },
     };
     use thrift::{protocol::TBinaryOutputProtocol, transport::TIoChannel};
+    use tokio::io::AsyncWrite;
     use tower::{Service, ServiceExt};
 
     use super::*;
@@ -720,6 +722,7 @@ mod tests {
             batch.rows[0],
             vec![0x04, b's', b't', b'u', b'b', 0x04, b's', b't', b'u', b'b']
         );
+        write_reply(first);
 
         // Second fetch reports end-of-stream with no attachment.
         let second = route(
@@ -785,16 +788,240 @@ mod tests {
         )
     }
 
-    fn fetch_row(service: &SiriusComputeNodeService, hi: i64) -> Vec<u8> {
-        let response = route(service, methods::FETCH_DATA, fetch_request(hi, 7), vec![]);
-        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+    fn write_reply(response: prpc::Response) {
+        let frame = prpc::Frame::response_frame(Some(42), Ok(response));
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(frame.write_async(&mut tokio::io::sink()))
+            .unwrap();
+    }
+
+    fn decode_single_row(body: &[u8], attachment: &[u8]) -> Vec<u8> {
+        let result = PFetchDataResult::decode(body).unwrap();
         assert_eq!(result.status.status_code, TStatusCode::OK.0);
         assert_eq!((result.packet_seq, result.eos), (Some(0), Some(false)));
         let batch =
-            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&response.attachment)
-                .unwrap();
+            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(attachment).unwrap();
         assert_eq!(batch.rows.len(), 1);
         batch.rows.into_iter().next().unwrap()
+    }
+
+    fn fetch_row(service: &SiriusComputeNodeService, hi: i64) -> Vec<u8> {
+        let response = route(service, methods::FETCH_DATA, fetch_request(hi, 7), vec![]);
+        let row = decode_single_row(&response.body, &response.attachment);
+        write_reply(response);
+        row
+    }
+
+    fn fetch_frame(service: &SiriusComputeNodeService) -> prpc::Frame {
+        let response = route(service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+        assert_eq!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (Some(0), Some(false)));
+        assert!(!response.attachment.is_empty());
+        prpc::Frame::response_frame(Some(42), Ok(response))
+    }
+
+    fn assert_fetch_error(service: &SiriusComputeNodeService, reason: &str) {
+        let response = route(service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+        assert_ne!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (None, None));
+        assert!(result.status.error_msgs[0].contains(reason), "{result:?}");
+        assert!(response.attachment.is_empty());
+    }
+
+    #[test]
+    fn fetch_delivery_serialization_error_fails_the_slot() {
+        struct BrokenBatch;
+        impl ThriftBinary for BrokenBatch {
+            fn to_binary(&self) -> Result<Vec<u8>, String> {
+                Err("serialization failed".into())
+            }
+        }
+
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
+        let id = FragmentInstanceId::from_halves(0, 7);
+        let FetchOutcome::Rows(_, ticket) = service.results.begin_fetch(id).unwrap() else {
+            panic!("expected rows");
+        };
+        let err = SiriusComputeNodeService::encode_rows(&BrokenBatch, ticket).unwrap_err();
+        assert_eq!(err, "serialization failed");
+        assert_fetch_error(&service, "delivery failed");
+    }
+
+    #[test]
+    fn fetch_delivery_dropped_response_does_not_report_eos() {
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
+        drop(fetch_frame(&service));
+        assert_fetch_error(&service, "delivery failed");
+    }
+
+    #[test]
+    fn fetch_delivery_cancelled_during_write_does_not_report_eos() {
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        {
+            // A full one-byte pipe suspends write_all. Dropping the future models
+            // the shutdown branch of the connection's select!.
+            let frame = fetch_frame(&service);
+            let mut write = std::pin::pin!(frame.write_async(&mut writer));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_fetch_error(&service, "in progress");
+        }
+        assert_fetch_error(&service, "delivery failed");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum WriteMode {
+        FailAfter(usize),
+        FailFlush,
+        Chunked(usize),
+    }
+
+    struct TestWriter {
+        mode: WriteMode,
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl TestWriter {
+        fn new(mode: WriteMode) -> Self {
+            Self {
+                mode,
+                bytes: Vec::new(),
+                flushes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for TestWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let limit = match self.mode {
+                WriteMode::FailAfter(n) if self.bytes.len() == n => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                WriteMode::FailAfter(n) => n - self.bytes.len(),
+                WriteMode::FailFlush => usize::MAX,
+                WriteMode::Chunked(n) => n,
+            };
+            let n = limit.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            if matches!(self.mode, WriteMode::FailFlush) {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn fetch_delivery_write_or_flush_failure_never_replays_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for mode in [
+            WriteMode::FailAfter(0),
+            WriteMode::FailAfter(1),
+            WriteMode::FailFlush,
+            WriteMode::Chunked(0),
+        ] {
+            let service = SiriusComputeNodeService::new();
+            assert_eq!(
+                dispatch(&service, &root_params()).status_code,
+                TStatusCode::OK.0
+            );
+            let frame = fetch_frame(&service);
+            let frame_len = frame.encode().unwrap().len();
+            let mut writer = TestWriter::new(mode);
+            let err = runtime
+                .block_on(frame.write_async(&mut writer))
+                .unwrap_err();
+            let (written, flushes, kind) = match mode {
+                WriteMode::FailAfter(n) => (n, 0, io::ErrorKind::BrokenPipe),
+                WriteMode::FailFlush => (frame_len, 1, io::ErrorKind::BrokenPipe),
+                WriteMode::Chunked(_) => (0, 0, io::ErrorKind::WriteZero),
+            };
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                kind,
+                "{mode:?}"
+            );
+            assert_eq!(
+                (writer.bytes.len(), writer.flushes),
+                (written, flushes),
+                "{mode:?}"
+            );
+            assert_fetch_error(&service, "delivery failed");
+            assert_ne!(
+                dispatch(&service, &root_params()).status_code,
+                TStatusCode::OK.0
+            );
+            assert_fetch_error(&service, "delivery failed");
+        }
+    }
+
+    #[test]
+    fn fetch_delivery_only_reports_eos_after_write() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let root = root_params();
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        let frame = fetch_frame(&service);
+        assert_fetch_error(&service, "in progress");
+        assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        let mut other = root.clone();
+        other.params.as_mut().unwrap().fragment_instance_id.hi = 1;
+        assert_eq!(dispatch(&service, &other).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 1), [1, b'2']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+
+        // Force write_all to finish the frame through repeated short writes.
+        let mut writer = TestWriter::new(WriteMode::Chunked(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(frame.write_async(&mut writer)).unwrap();
+        assert_eq!(writer.flushes, 1);
+        let mut bytes = writer.bytes.as_slice();
+        let written = prpc::Frame::read(&mut bytes).unwrap().unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(written.correlation_id(), Some(42));
+        let (body, attachment) = written.response_payload();
+        assert_eq!(decode_single_row(body, attachment), [1, b'1']);
+        let response = route(&service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+        assert_eq!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (Some(1), Some(true)));
     }
 
     #[test]
@@ -1169,6 +1396,7 @@ mod tests {
             SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&fetched.attachment)
                 .unwrap();
         assert_eq!(result_batch.rows.len(), 1);
+        write_reply(fetched);
     }
 
     #[test]
