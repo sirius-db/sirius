@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -154,7 +155,8 @@ struct dv_test_pool final : paimon::MemoryPool {
   std::unique_ptr<paimon::MemoryPool> inner = paimon::GetMemoryPool();
   std::exception_ptr failure;
   std::binary_semaphore entered{0}, resume{0};
-  std::counting_semaphore<> refused{0};
+  std::condition_variable refused;
+  size_t refusals{};
   std::atomic<bool> pause_alloc{}, pause_free{};
   bool timed_out{};
   std::mutex mutex;
@@ -172,7 +174,8 @@ struct dv_test_pool final : paimon::MemoryPool {
     std::lock_guard guard(mutex);
     if (failure) std::rethrow_exception(failure);
     if (n > limit - inner->CurrentUsage()) {
-      refused.release();
+      ++refusals;
+      refused.notify_one();
       throw paimon_pool_exhausted{};
     }
     auto ptr = inner->Malloc(n, alignment);
@@ -381,8 +384,8 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   pool->limit = exact - 1;
   CHECK_THROWS_AS(gated(), std::length_error);
   // One shared attempt and exactly one exclusive retry.
-  REQUIRE(pool->refused.try_acquire_for(std::chrono::seconds(5)));
-  REQUIRE(pool->refused.try_acquire_for(std::chrono::seconds(5)));
+  REQUIRE(pool->refusals == 2);
+  pool->refusals = 0;
   CHECK(pool->CurrentUsage() == baseline);
 
   pool->limit      = exact;
@@ -393,7 +396,10 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   for (size_t i = 1; i < readers.size(); ++i)
     readers[i] = std::async(std::launch::async, gated);
   // A pending writer can block later shared readers. Wait for one refusal only.
-  bool contended = pool->refused.try_acquire_for(std::chrono::seconds(5));
+  std::unique_lock lock(pool->mutex);
+  bool contended =
+    pool->refused.wait_for(lock, std::chrono::seconds(5), [&] { return pool->refusals != 0; });
+  lock.unlock();
   pool->resume.release();
   REQUIRE(contended);
   for (auto& reader : readers) {
