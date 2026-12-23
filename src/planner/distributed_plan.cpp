@@ -132,6 +132,19 @@ std::vector<cudf::data_type> physical_types_of(duckdb::vector<sirius::logical_ty
   return out;
 }
 
+/// The cuDF types of the batches @p node emits.
+std::vector<cudf::data_type> batch_types(op::sirius_physical_operator const& node)
+{
+  return node.has_physical_overrides() ? node.get_physical_types() : physical_types_of(node.types);
+}
+
+/// Whether an exchange carries what @p node emits: a partial COUNT(DISTINCT) is a LIST column and a
+/// partial STDDEV_SAMP a STRUCT column, which the wire does not carry.
+bool crosses_exchange(op::sirius_physical_operator const& node)
+{
+  return std::ranges::all_of(batch_types(node), exchange::sendable);
+}
+
 /// The scan output column that column @p column of @p node is, through projections and filters.
 std::optional<std::pair<op::scan::sirius_gpu_scan_operator const*, std::size_t>> scan_column(
   op::sirius_physical_operator const& node, std::size_t column)
@@ -358,11 +371,9 @@ struct rewriter {
                                             exchange_spec spec,
                                             bool ordered)
   {
-    // Refused before any worker runs: the wire would refuse the first batch. Grouped STDDEV_SAMP
-    // partials are STRUCT columns, an ungrouped COUNT(DISTINCT) partial a LIST. A distributed plan
-    // has no dictionary carrier (see dictionary_carrier_enabled).
-    for (auto const& type : slot->has_physical_overrides() ? slot->get_physical_types()
-                                                           : physical_types_of(slot->types)) {
+    // Refused before any worker runs: the wire would refuse the first batch. A distributed plan has
+    // no dictionary carrier (see dictionary_carrier_enabled).
+    for (auto const& type : batch_types(*slot)) {
       if (!exchange::sendable(type)) {
         throw sirius::not_implemented_exception(
           "distributed execution: an exchange of a column of cuDF type id {}",
@@ -653,12 +664,13 @@ struct rewriter {
         auto& partition = *node.children[0];
         auto& grouped   = expect(*partition.children[0], T::HASH_GROUP_BY)
                           .Cast<op::sirius_physical_grouped_aggregate>();
-        if (grouped.has_count_distinct) {
-          // Partial distinct sets are LIST columns, which the exchange does not carry: the input
-          // rows meet by group key instead, and each worker's partials hold whole groups.
+        if (grouped.has_count_distinct || !crosses_exchange(grouped)) {
+          // The partials cannot be sent: the input rows meet by group key instead, and each
+          // worker's partials hold whole groups.
           if (grouped.has_grouping_sets()) {
             throw sirius::not_implemented_exception(
-              "distributed execution: COUNT(DISTINCT) with grouping sets");
+              "distributed execution: {} with grouping sets",
+              grouped.has_count_distinct ? "COUNT(DISTINCT)" : "an aggregate with nested partials");
           }
           visit(grouped.children[0]);
           exchange_spec spec;
@@ -670,15 +682,16 @@ struct rewriter {
       }
 
       case T::MERGE_AGGREGATE: {
-        // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0. The other
-        // workers' merges emit no row.
+        // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0, or the input
+        // rows where the partials cannot be sent. The other workers' merges emit no row.
         auto& partial   = expect(*node.children[0], T::UNGROUPED_AGGREGATE);
+        auto& gathered  = crosses_exchange(partial) ? node.children[0] : partial.children[0];
         auto const rows = visit(partial.children[0]);
         if (!describing() && service->worker() != 0) {
           node.Cast<op::sirius_physical_ungrouped_aggregate_merge>().suppress_result();
         }
         if (rows != placement::worker0) {
-          insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
+          insert(gathered, exchange_spec{.routing = exchange_spec::mode::gather}, false);
         }
         return placement::worker0;
       }

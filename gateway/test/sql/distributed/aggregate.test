@@ -130,6 +130,42 @@ query II rowsort group_of_scalar
 SELECT m % 7 AS r, count(*) FROM (SELECT max(k) AS m FROM fact) x GROUP BY r;
 ----
 
+# The distinct sets of an ungrouped COUNT(DISTINCT) are not sent: its input rows are gathered.
+query IIII nosort distinct
+FROM sirius_gateway_run('SELECT count(DISTINCT d), count(DISTINCT g), count(*), sum(v) FROM fact WHERE k > 10');
+----
+
+query IIII nosort distinct
+SELECT count(DISTINCT d), count(DISTINCT g), count(*), sum(v) FROM fact WHERE k > 10;
+----
+
+# Only one worker has rows.
+query I nosort distinct_one_file
+FROM sirius_gateway_run('SELECT count(DISTINCT d) FROM fact WHERE k < 500');
+----
+
+query I nosort distinct_one_file
+SELECT count(DISTINCT d) FROM fact WHERE k < 500;
+----
+
+# A grouped STDDEV_SAMP's rows meet by group key, so no worker sends a partial variance.
+query III rowsort stddev
+FROM sirius_gateway_run('SELECT g, count(*), round(stddev_samp(v), 3) FROM fact GROUP BY g');
+----
+
+query III rowsort stddev
+SELECT g, count(*), round(stddev_samp(v), 3) FROM fact GROUP BY g;
+----
+
+# One row per group: NULL, on whichever worker the group is.
+query II rowsort stddev_one_row
+FROM sirius_gateway_run('SELECT k, stddev_samp(v) FROM fact WHERE k < 5 GROUP BY k');
+----
+
+query II rowsort stddev_one_row
+SELECT k, stddev_samp(v) FROM fact WHERE k < 5 GROUP BY k;
+----
+
 # The schema hides the stored 99 and the scan generates row numbers 0, 1 and 2 in its place.
 # Each worker reads one copy, so each group passes HAVING only after the counts are merged.
 query II rowsort row_numbers

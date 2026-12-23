@@ -1102,6 +1102,41 @@ TEST_CASE("instantiate_plan gives a range-exchanged sort the description's sampl
   CHECK(sample_bytes(mine) == 4096);
 }
 
+TEST_CASE("distribute_plan exchanges the input rows of aggregates whose partials cannot be sent",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+
+  SECTION("a grouped STDDEV_SAMP's rows meet by group key, below the partial")
+  {
+    auto plans = plan_on_every_worker(f, "SELECT v, stddev_samp(k) FROM big GROUP BY v", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    auto* partial = find(*plans[0], T::HASH_GROUP_BY);
+    REQUIRE(partial);
+    auto const* sink = sink_below(*partial);
+    REQUIRE(sink);
+    CHECK(sink->spec().routing == exchange_spec::mode::hash);
+    CHECK(sink->spec().key_columns ==
+          partial->Cast<sirius::op::sirius_physical_grouped_aggregate>().group_idx);
+  }
+
+  SECTION("an ungrouped COUNT(DISTINCT)'s rows are gathered, below the partial")
+  {
+    auto plans = plan_on_every_worker(f, "SELECT count(DISTINCT k), sum(v) FROM big", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    auto* partial = find(*plans[0], T::UNGROUPED_AGGREGATE);
+    REQUIRE(partial);
+    auto const* sink = sink_below(*partial);
+    REQUIRE(sink);
+    CHECK(sink->spec().routing == exchange_spec::mode::gather);
+  }
+}
+
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
@@ -1123,13 +1158,16 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
                Catch::Matchers::ContainsSubstring("COUNT(DISTINCT) with grouping sets"));
   }
 
+  SECTION("STDDEV_SAMP with grouping sets")
+  {
+    auto p = f.lowered("SELECT v, stddev_samp(k) FROM big GROUP BY GROUPING SETS ((v), ())");
+    CHECK_THAT(refused(std::move(p)), Catch::Matchers::ContainsSubstring("with grouping sets"));
+  }
+
   SECTION("a nested column crossing an exchange")
   {
-    // An ungrouped COUNT(DISTINCT)'s partial is a LIST; a grouped STDDEV_SAMP's a STRUCT.
-    auto const sql = GENERATE(as<std::string>{},
-                              "SELECT count(DISTINCT k) FROM big",
-                              "SELECT v, stddev_samp(k) FROM big GROUP BY v");
-    CHECK_THAT(refused(f.lowered(sql)),
+    CHECK_THAT(refused(f.lowered("SELECT a.k, b.l FROM big a JOIN (SELECT v, list(k) AS l FROM "
+                                 "big2 GROUP BY v) b ON a.k = b.v")),
                Catch::Matchers::ContainsSubstring("an exchange of a column"));
   }
 
