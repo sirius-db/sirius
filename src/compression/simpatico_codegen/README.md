@@ -290,9 +290,10 @@ As a result the runtime JIT needs **no CCCL/CUDA headers on disk** — only the 
 `SIMPATICO_CODEGEN_BACKEND=meld` compiles plain decoders of bitpack, FOR, zigzag and raw
 trees with Meld instead of NVRTC; everything else stays with NVRTC. `shadow` runs both and
 compares them on the decode's stream without waiting; the session's `finish()` throws where they
-differ. Build with Meld beside Sirius:
+differ. Build with [Meld](https://github.com/NVIDIA/meld), Sirius's `meld` submodule:
 
 ```bash
+git submodule update --init --depth=1 meld
 pixi run make release-meld
 ```
 

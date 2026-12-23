@@ -163,22 +163,39 @@ set(SIRIUS_NVTX_DOMAIN_NAME "${PROJECT_NAME}")
 # MLIR and Arrow it needs.
 option(SIRIUS_ENABLE_MELD_UNITS "Run pipelines through Meld's execution units"
        OFF)
-# The Meld commit Sirius is built and tested against. A checkout that does not
-# contain it is refused; a later one is built with a warning.
-set(SIRIUS_MELD_COMMIT af95eb3489de64f6685dee4b80adca15298519a1)
-option(SIRIUS_MELD_COMMIT_CHECK
-       "Refuse a Meld checkout that does not contain SIRIUS_MELD_COMMIT" ON)
+# Meld's source tree, by default the meld submodule; name another checkout to
+# build against it.
+set(SIMPATICO_MELD_SOURCE_DIR
+    "${PROJECT_SOURCE_DIR}/meld"
+    CACHE PATH "Meld's source tree, for SIMPATICO_ENABLE_MELD")
+# Sirius is built and tested against the Meld commit the meld submodule names. A
+# checkout that does not contain it is refused; a later one is built with a
+# warning.
+option(
+  SIRIUS_MELD_COMMIT_CHECK
+  "Refuse a Meld checkout that does not contain the meld submodule's commit" ON)
 if(SIRIUS_ENABLE_MELD_UNITS)
   if(NOT EXISTS "${SIMPATICO_MELD_SOURCE_DIR}/CMakeLists.txt")
     message(
       FATAL_ERROR
         "SIRIUS_ENABLE_MELD_UNITS needs SIMPATICO_MELD_SOURCE_DIR to name Meld's "
-        "source tree; '${SIMPATICO_MELD_SOURCE_DIR}' is not one")
+        "source tree; '${SIMPATICO_MELD_SOURCE_DIR}' is not one. Check out the "
+        "meld submodule: git submodule update --init --depth=1 meld")
   endif()
   if(SIRIUS_MELD_COMMIT_CHECK)
     find_package(Git QUIET)
+    set(SIRIUS_MELD_COMMIT "")
     set(_meld_head "")
     if(Git_FOUND)
+      # The submodule's entry in the index: "160000 <commit> 0<TAB>meld".
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${PROJECT_SOURCE_DIR}" ls-files --stage
+                -- meld
+        OUTPUT_VARIABLE _meld_entry
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(_meld_entry MATCHES "^160000 ([0-9a-f]+) ")
+        set(SIRIUS_MELD_COMMIT "${CMAKE_MATCH_1}")
+      endif()
       execute_process(
         COMMAND "${GIT_EXECUTABLE}" -C "${SIMPATICO_MELD_SOURCE_DIR}" rev-parse
                 HEAD
@@ -190,7 +207,12 @@ if(SIRIUS_ENABLE_MELD_UNITS)
         set(_meld_head "")
       endif()
     endif()
-    if(_meld_head STREQUAL "")
+    if(SIRIUS_MELD_COMMIT STREQUAL "")
+      message(
+        WARNING
+          "Sirius: cannot tell which Meld commit the meld submodule names, so "
+          "${SIMPATICO_MELD_SOURCE_DIR} is not checked against it")
+    elseif(_meld_head STREQUAL "")
       message(
         WARNING
           "Sirius: cannot tell which Meld commit ${SIMPATICO_MELD_SOURCE_DIR} "
@@ -206,8 +228,8 @@ if(SIRIUS_ENABLE_MELD_UNITS)
           FATAL_ERROR
             "Sirius is pinned to Meld ${SIRIUS_MELD_COMMIT}, which the checkout "
             "in ${SIMPATICO_MELD_SOURCE_DIR}, at ${_meld_head}, does not contain. "
-            "Check it out there, or configure with -DSIRIUS_MELD_COMMIT_CHECK=OFF."
-        )
+            "Check it out there (git submodule update meld, for the submodule), "
+            "or configure with -DSIRIUS_MELD_COMMIT_CHECK=OFF.")
       endif()
       message(
         WARNING
