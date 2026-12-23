@@ -59,7 +59,10 @@ class validated_local_batch {
  public:
   validated_local_batch(validated_local_batch&&) noexcept = default;
   [[nodiscard]] prepared_local_batch const& view() const noexcept { return _payload; }
-  /// Validate the owner and raise understated byte counts to the measured bounds.
+  /// Validate the owner and raise understated byte counts to the computed estimates.
+  /// The resident estimate bounds the buffer sizes reported by cudf::table::alloc_size()
+  /// after per-buffer alignment. A shrunk rmm::device_buffer can retain additional
+  /// capacity that validation cannot observe (see #3245).
   [[nodiscard]] static validated_local_batch validate(prepared_local_batch payload);
   [[nodiscard]] prepared_local_batch take() &&;
 
@@ -68,8 +71,11 @@ class validated_local_batch {
   prepared_local_batch _payload;
 };
 
-/// Conservative resident GPU byte charge for an owned GPU table batch, accounting for per-buffer
-/// CUDA allocation alignment. A borrowed table does not identify its backing buffers.
+/// Upper bound on the buffer sizes reported by cudf::table::alloc_size() for an owned
+/// GPU table, accounting for per-buffer CUDA allocation alignment.
+/// A shrunk rmm::device_buffer can retain capacity beyond its reported size, so this
+/// estimate can understate the actual retained GPU memory (see #3245).
+/// A borrowed table does not identify its backing buffers.
 ///
 /// The data_batch overload acquires a shared read lock via to_read_only(); callers that already
 /// hold read_only_data_batch (or a thread-bound view owning one on the current thread) must use
