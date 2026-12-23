@@ -21,6 +21,7 @@
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
+#include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -56,6 +57,37 @@ constexpr bool producer_requires_full_partition_input(SiriusPhysicalOperatorType
     default: return false;
   }
 }
+
+/// The most rows one early merge takes, half of cuDF's row limit.
+constexpr std::uint64_t max_early_merge_rows = std::uint64_t{1} << 30;
+
+/// The result of an early merge, on its way back to the partition it came from.
+class early_merged_data : public routed_operator_data {
+ public:
+  early_merged_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
+                    std::vector<std::size_t> destinations,
+                    std::uint64_t rows_in,
+                    std::uint64_t bytes_in)
+    : routed_operator_data(std::move(batches), std::move(destinations)),
+      _rows_in(rows_in),
+      _bytes_in(bytes_in)
+  {
+  }
+  [[nodiscard]] std::uint64_t rows_in() const { return _rows_in; }
+  [[nodiscard]] std::uint64_t bytes_in() const { return _bytes_in; }
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
+  {
+    auto replacement =
+      std::make_unique<early_merged_data>(std::move(batches), destinations(), _rows_in, _bytes_in);
+    replacement->adopt_row_identity(*this);
+    return replacement;
+  }
+
+ private:
+  std::uint64_t _rows_in;
+  std::uint64_t _bytes_in;
+};
 
 }  // namespace
 
@@ -138,6 +170,20 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   if (input_batches.empty()) {
     throw std::runtime_error("No input batch for partition operator " +
                              std::to_string(this->get_operator_id()));
+  }
+  if (auto const* waiting = dynamic_cast<partitioned_operator_data const*>(&input);
+      _early_merges && waiting && waiting->get_partition_idx()) {
+    std::uint64_t rows  = 0;
+    std::uint64_t bytes = 0;
+    for (auto const& batch : input_batches) {
+      rows += static_cast<std::uint64_t>(get_cudf_table_view(batch).num_rows());
+      bytes += batch.get_data()->get_size_in_bytes();
+    }
+    return std::make_unique<early_merged_data>(
+      std::vector{_early_merge->merge_partials(input_batches, stream)},
+      std::vector{*waiting->get_partition_idx()},
+      rows,
+      bytes);
   }
   auto const routing = layout();
   if (!routing) {
@@ -306,16 +352,75 @@ void sirius_physical_partition::sink(operator_data const& input_data, ::cuda::st
   auto const routing = layout();
   if (!routing) { throw std::logic_error("partition sink has no layout"); }
   auto const& batches = output.get_data_batches();
+  auto const* merged  = dynamic_cast<early_merged_data const*>(&output);
   for (std::size_t i = 0; i < batches.size(); ++i) {
     auto const destination = output.destinations()[i];
     if (destination >= routing->placement->num_partitions()) {
       throw std::out_of_range("partition output destination is outside the layout");
     }
+    // Read before the push: afterwards a spill can hold the batch.
+    auto const stats =
+      _early_merges ? get_batch_rows_and_bytes(*batches[i]) : batch_rows_and_bytes{};
     for (auto const& next : next_port_after_sink) {
       next.next_operator->push_data_batch_partitioned(
         next.next_operator_port_name, batches[i], destination);
     }
+    if (merged) {
+      _early_merges->on_merged(destination, merged->rows_in(), stats.rows.value_or(0), stats.bytes);
+      if (auto const own_pipeline = get_pipeline()) {
+        own_pipeline->get_memory_history().take_back_output(merged->bytes_in());
+      }
+    } else if (_early_merges) {
+      _early_merges->on_arrival(destination, stats.rows.value_or(0), stats.bytes);
+    }
   }
+}
+
+void sirius_physical_partition::start_early_merges(std::size_t num_partitions)
+{
+  _early_merges =
+    std::make_unique<early_merge_schedule>(num_partitions, _early_merge_limits.held_bytes());
+}
+
+std::unique_ptr<operator_data> sirius_physical_partition::claim_early_merge()
+{
+  if (!_early_merges) { return nullptr; }
+  auto const& next = next_port_after_sink.front();
+  auto& repo       = *next.next_operator->get_port(next.next_operator_port_name)->repo;
+  while (auto const partition = _early_merges->claim()) {
+    // Only this operator's tasks touch the queue until its pipeline ends. A retry after an
+    // out-of-memory holds the same batches again, so one merge stays within what a GPU can hold
+    // several times over.
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+    uint64_t rows  = 0;
+    uint64_t bytes = 0;
+    for (auto const id : repo.get_batch_ids(*partition)) {
+      auto const batch = repo.get_data_batch_by_id(id, *partition);
+      if (!batch) { continue; }
+      // This runs under the pipeline's task creation lock: pass over a batch that a spill holds.
+      auto const locked = batch->try_to_read_only();
+      if (!locked || !locked->get_data()) { continue; }
+      auto const batch_rows  = representation_num_rows(*locked->get_data());
+      auto const batch_bytes = locked->get_data()->get_uncompressed_data_size_in_bytes();
+      if (!batch_rows || rows + *batch_rows > max_early_merge_rows ||
+          (!batches.empty() && bytes + batch_bytes > _early_merge_limits.merge_bytes)) {
+        break;
+      }
+      rows += *batch_rows;
+      bytes += batch_bytes;
+      batches.push_back(repo.pop_data_batch_by_id(id, *partition));
+    }
+    if (batches.size() > 1) {
+      _early_merges->on_taken(bytes);
+      return std::make_unique<partitioned_operator_data>(
+        std::move(batches), *partition, *layout()->placement);
+    }
+    for (auto& batch : batches) {
+      repo.add_data_batch(batch, *partition);
+    }
+    _early_merges->release(*partition);
+  }
+  return nullptr;
 }
 
 namespace {
@@ -449,7 +554,11 @@ bool sirius_physical_partition::input_empty() const
 std::optional<task_creation_hint> sirius_physical_partition::sizing_hint()
 {
   std::lock_guard guard(lock);
-  if (_enable_size_estimation && !estimated_total_input_bytes() && !input_complete()) {
+  bool const waits_for_early_start =
+    may_merge_early() &&
+    _arrived_bytes.load(std::memory_order_relaxed) < _early_merge_limits.start_bytes();
+  if ((waits_for_early_start || (_enable_size_estimation && !estimated_total_input_bytes())) &&
+      !input_complete()) {
     auto* source = ports.begin()->second->src_pipeline.get();
     if (source != nullptr) {
       return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA,
@@ -509,9 +618,24 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
     }
     set_layout(*fixed);
   }
+  if (auto merge = claim_early_merge()) { return merge; }
+  if (waits_for_input_group()) { return nullptr; }
   if (_input_observer && !_input_observer->before_claim()) { return nullptr; }
   if (auto group = claim_input_group()) { return group; }
   return sirius_physical_operator::get_next_task_input_data();
+}
+
+bool sirius_physical_partition::waits_for_input_group() const
+{
+  if (!_early_merges || input_complete()) { return false; }
+  // Every arrival, and the end of the input, asks for a task again.
+  auto const batches = _arrived_batches.load(std::memory_order_relaxed);
+  if (batches == 0) { return false; }
+  auto const waiting =
+    memory::saturating_mul(ports.begin()->second->repo->total_size(),
+                           _arrived_bytes.load(std::memory_order_relaxed) / batches);
+  return waiting < std::min<uint64_t>(operator_options().concat_batch_bytes,
+                                      _early_merge_limits.start_bytes());
 }
 
 std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
@@ -525,9 +649,14 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   // moves a strings column to 64-bit offsets. A batch's size can be an estimate (a projection's
   // view), so hash_partition() checks the characters again. Neither bounds a dictionary carrier
   // that concatenate_carriers() decodes: its strings can be larger than the group.
-  auto group_bytes =
-    std::min<uint64_t>(operator_options().concat_batch_bytes,
-                       static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()));
+  // An early start has more partitions than the input may need. It leaves the characters to that
+  // check, so that a group is large enough for its output batches not to get small: small ones are
+  // slow to move to host memory and back.
+  auto group_bytes = operator_options().concat_batch_bytes;
+  if (!_early_merges) {
+    group_bytes = std::min<uint64_t>(
+      group_bytes, static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()));
+  }
   if (!routing || routing->mode != partition_mode::hash ||
       routing->placement->num_partitions() < 2 || group_bytes == 0 || ports.size() != 1) {
     return nullptr;
@@ -608,12 +737,27 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
 void sirius_physical_partition::on_input_batch_pushed(std::string_view port,
                                                       cucascade::data_batch& batch)
 {
+  if (may_merge_early()) {
+    _arrived_bytes.fetch_add(get_batch_rows_and_bytes(batch).bytes, std::memory_order_relaxed);
+    _arrived_batches.fetch_add(1, std::memory_order_relaxed);
+  }
   if (_input_observer) { _input_observer->on_arrival(port, batch); }
 }
 
 void sirius_physical_partition::on_finalize_operator()
 {
   if (_input_observer) { _input_observer->finalize_input(); }
+  if (_early_merges) {
+    auto const merged = _early_merges->merged();
+    SIRIUS_LOG_INFO(
+      "sirius_physical_partition id {}: merged grouped partials early in {} tasks, {} rows in, {} "
+      "rows out, {} bytes arrived",
+      this->get_operator_id(),
+      merged.merges,
+      merged.rows_in,
+      merged.rows_out,
+      _arrived_bytes.load(std::memory_order_relaxed));
+  }
   if (auto const tasks = _hash_tasks.load(std::memory_order_relaxed); tasks > 0) {
     SIRIUS_LOG_INFO(
       "sirius_physical_partition id {}: hashed {} input batches in {} tasks into {} output "
