@@ -9,9 +9,11 @@ struct input_file {
   int64_t file_size = 256, row_count = 2, schema_id = 0;
   std::optional<int64_t> delete_row_count{0};
   auto const& FileMeta() const { return *this; }
-  std::string_view FileFormat() const { return "parquet"; }
+  std::string_view format = "parquet";
+  std::string_view FileFormat() const { return format; }
 };
 struct scheduled_split {
+  enum class route { merge, raw_dv } admission = route::merge;
   struct field {
     std::string name;
   };
@@ -31,6 +33,10 @@ struct scheduled_split {
 struct split_input {
   using type = paimon::SplitReadDescriptor::ReadType;
   struct merge {
+    struct spec {
+      bool dv{};
+      bool HasDeletionVector() const { return dv; }
+    } merge_spec;
     std::vector<paimon::Section> sections;
   } info;
   std::vector<paimon::PartitionValue> parts;
@@ -70,6 +76,45 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
     CHECK(layout.names[1] == "value");
     CHECK(layout.files[2].path == "/early");
     CHECK(layout.decoded_bounds);
+  }
+  SECTION("separate ordered sections preserve their own ordinals")
+  {
+    input.info.sections = {{{{{2, 0}}}}, {{{{1}}}}};
+    auto result         = build();
+    REQUIRE(result.groups.size() == 2);
+    CHECK(result.groups[0].runs == std::vector<std::vector<size_t>>{{2, 0}});
+    CHECK(result.groups[1].runs == std::vector<std::vector<size_t>>{{1}});
+  }
+  SECTION("external deletion vector in merge spec")
+  {
+    input.info.merge_spec.dv = true;
+    reject();
+  }
+  SECTION("a deferred DV route is not a whole-file admission")
+  {
+    input.route    = split_input::type::RAW_FILE;
+    plan.admission = scheduled_split::route::raw_dv;
+    reject();
+  }
+  SECTION("empty key name")
+  {
+    plan.fields[0].name.clear();
+    reject();
+  }
+  SECTION("empty value name")
+  {
+    plan.fields[3].name.clear();
+    reject();
+  }
+  SECTION("duplicate name")
+  {
+    plan.fields[3].name = plan.fields[0].name;
+    reject();
+  }
+  SECTION("different format")
+  {
+    input.files[0].format = "orc";
+    reject();
   }
   SECTION("missing projected value")
   {
@@ -133,6 +178,8 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
     REQUIRE(layout.groups.size() == 1);
     CHECK(layout.groups[0].runs == std::vector<std::vector<size_t>>{{0}, {1}, {2}});
     CHECK_THROWS_AS(build(), std::length_error);
+    input.files[0].delete_row_count = 1;
+    reject();
     input.files[0].delete_row_count.reset();
     reject();
   }

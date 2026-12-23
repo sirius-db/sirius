@@ -26,13 +26,23 @@
 
 namespace sirius::op::scan::paimon_parquet {
 namespace {
-std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
-  merge_layout const& plan,
-  std::vector<decoded_merge_file> const& files,
-  ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  scan_manager::preparation_stop_token stop,
-  merge_stats* stats);
+// Owners of borrowed table views must survive unwinding into the stream
+// retirement boundary. Normal phase transitions use ordered frees on stream.
+struct reduction_state {
+  std::vector<std::unique_ptr<cudf::table>> outputs;
+  std::unique_ptr<cudf::table> packed, merged, winners;
+  std::vector<int64_t> endpoints;
+  std::optional<rmm::device_uvector<int64_t>> keys;
+};
+
+void reduce_validated_groups(reduction_state& state,
+                             auto join,
+                             merge_layout const& plan,
+                             std::vector<decoded_merge_file> const& files,
+                             ::cuda::stream_ref stream,
+                             rmm::device_async_resource_ref mr,
+                             scan_manager::preparation_stop_token stop,
+                             merge_stats* stats);
 
 void require(bool ok, char const* reason)
 {
@@ -65,7 +75,9 @@ std::optional<cudf::table_view> borrow_run(std::span<cudf::table_view const> par
 
 // Pack the endpoints on the submitting stream. Read them back together
 // instead of constructing and synchronizing a GPU scalar for each key.
-void check_endpoints(merge_layout const& plan,
+void check_endpoints(reduction_state& state,
+                     auto join,
+                     merge_layout const& plan,
                      std::optional<int64_t>& previous_section,
                      merge_group const& group,
                      std::vector<decoded_merge_file> const& files,
@@ -73,9 +85,8 @@ void check_endpoints(merge_layout const& plan,
                      ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr)
 {
-  auto host = std::make_unique<std::vector<int64_t>>(2 * chunks.size());
-  rmm::device_uvector<int64_t> keys(host->size(), stream, mr);
-  auto unjoined = detail::prepare_unjoined_failure();
+  state.endpoints.resize(2 * chunks.size());
+  auto& keys = state.keys.emplace(state.endpoints.size(), stream, mr);
   for (std::size_t i = 0; i < chunks.size(); ++i) {
     auto col   = chunks[i].column(0);
     auto first = col.data<int64_t>();
@@ -85,14 +96,18 @@ void check_endpoints(merge_layout const& plan,
     CUDF_CUDA_TRY(cudaMemcpyAsync(
       keys.data() + 2 * i + 1, last, sizeof(int64_t), cudaMemcpyDeviceToDevice, stream.get()));
   }
-  CUDF_CUDA_TRY(cudaMemcpyAsync(host->data(),
+  CUDF_CUDA_TRY(cudaMemcpyAsync(state.endpoints.data(),
                                 keys.data(),
-                                host->size() * sizeof(int64_t),
+                                state.endpoints.size() * sizeof(int64_t),
                                 cudaMemcpyDeviceToHost,
                                 stream.get()));
-  detail::retire_reads(host, stream, unjoined);
-  previous_section = merge_detail::validate_endpoints(
-    plan, previous_section, group, *host, [&](size_t i) { return files[i].batches.size(); });
+  detail::check_read_checkpoint(detail::read_checkpoint::COUNTS_COPY);
+  join();
+  state.keys.reset();
+  previous_section =
+    merge_detail::validate_endpoints(plan, previous_section, group, state.endpoints, [&](size_t i) {
+      return files[i].batches.size();
+    });
 }
 }  // namespace
 
@@ -161,6 +176,7 @@ owning_table_view merge_owned(merge_layout const& layout,
   struct pending {
     owning_table_view input;
     rmm::mr::limiting_resource_adaptor device;
+    reduction_state reduction;
     std::unique_ptr<cudf::table> output;
     pending(owning_table_view owner, rmm::device_async_resource_ref upstream, uint64_t bytes)
       : input(std::move(owner)),
@@ -175,8 +191,16 @@ owning_table_view merge_owned(merge_layout const& layout,
     auto files = split_merge_input(layout, domain, work->input.view(), stream);
     // Admission sized this complete group before decode. Consume that grant
     // directly, independently of completion order and other groups' lifetimes.
-    auto outputs = reduce_validated_groups(
-      layout, files, stream, rmm::device_async_resource_ref{work->device}, stop, &completed);
+    auto& outputs = work->reduction.outputs;
+    reduce_validated_groups(
+      work->reduction,
+      [&] { detail::retire_reads(work, stream, unjoined); },
+      layout,
+      files,
+      stream,
+      rmm::device_async_resource_ref{work->device},
+      stop,
+      &completed);
     if (outputs.size() == 1) {
       work->output = std::move(outputs.front());
     } else {
@@ -189,10 +213,11 @@ owning_table_view merge_owned(merge_layout const& layout,
     }
     detail::check_read_checkpoint(detail::read_checkpoint::PAYLOAD);
   } catch (...) {
-    detail::retire_reads(work, stream, unjoined);
+    if (work) detail::retire_reads(work, stream, unjoined);
     throw;
   }
   detail::retire_reads(work, stream, unjoined);
+  work->reduction = {};
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   auto view   = work->output->view();
@@ -210,13 +235,14 @@ owning_table_view merge_owned(merge_layout const& layout,
 }
 
 namespace {
-std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
-  merge_layout const& plan,
-  std::vector<decoded_merge_file> const& files,
-  ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  scan_manager::preparation_stop_token stop,
-  merge_stats* stats)
+void reduce_validated_groups(reduction_state& state,
+                             auto join,
+                             merge_layout const& plan,
+                             std::vector<decoded_merge_file> const& files,
+                             ::cuda::stream_ref stream,
+                             rmm::device_async_resource_ref mr,
+                             scan_manager::preparation_stop_token stop,
+                             merge_stats* stats)
 {
   using op   = cudf::binary_operator;
   using cv   = cudf::column_view;
@@ -253,7 +279,8 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
   cudf::numeric_scalar<int8_t> insert_kind(0, true, stream, resources),
     max_kind(3, true, stream, resources), update_after_kind(2, true, stream, resources);
   merge_stats completed;
-  std::vector<std::unique_ptr<cudf::table>> outputs;
+  auto& outputs = state.outputs;
+  outputs.reserve(plan.groups.size());
   std::optional<int64_t> previous_section;
   for (auto const& group : plan.groups) {
     std::vector<tv> chunks;
@@ -277,9 +304,6 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
             require(col.type() == types[i] && (i >= 3 || !col.has_nulls()),
                     "Paimon MERGE type or null");
           }
-          if (batch.num_rows() > 1)
-            require(!any(adjacent(batch.column(0), op::GREATER_EQUAL)->view()),
-                    "Paimon MERGE unordered run");
           remaining -= batch.num_rows();
           rows += batch.num_rows();
           chunks.push_back(batch);
@@ -288,8 +312,6 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
       }
       run_ends.push_back(chunks.size());
     }
-    check();
-    check_endpoints(plan, previous_section, group, files, chunks, stream, mr);
     check();
     // Pack only fragmented runs. One allocation per column across all
     // such runs avoids paying alignment and mask padding per small run.
@@ -312,7 +334,8 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
       }
       begin = end;
     }
-    std::unique_ptr<cudf::table> packed, merged;
+    auto& packed = state.packed;
+    auto& merged = state.merged;
     if (!fragments.empty()) {
       packed = cudf::concatenate(fragments, stream, resources);
       check();
@@ -321,6 +344,16 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
       completed.packed_rows += packed->num_rows();
     }
     require(inputs.size() == group.runs.size(), "Paimon MERGE run count");
+    check();
+    // Validate once per assembled run, including its internal boundaries,
+    // instead of synchronizing the device for every individual batch.
+    for (auto const& input : inputs) {
+      check();
+      if (input.num_rows() > 1)
+        require(!any(adjacent(input.column(0), op::GREATER_EQUAL)->view()),
+                "Paimon MERGE unordered run");
+    }
+    check_endpoints(state, join, plan, previous_section, group, files, chunks, stream, mr);
     check();
     if (inputs.size() > 1) {
       merged = cudf::merge(
@@ -350,7 +383,7 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
     std::vector<cv> selected{t.column(0)};
     selected.insert(selected.end(), t.begin() + 2, t.end());
     // A single validated run already has one version per key.
-    std::unique_ptr<cudf::table> winners;
+    auto& winners = state.winners;
     if (merged) {
       winners = cudf::unique(tv{selected},
                              {0},
@@ -373,13 +406,14 @@ std::vector<std::unique_ptr<cudf::table>> reduce_validated_groups(
     values.insert(values.end(), w.begin() + 2, w.end());
     outputs.push_back(cudf::apply_retention_mask(tv{values}, visible->view(), stream, resources));
     check();
+    winners.reset();
+    packed.reset();
     completed.runs += inputs.size();
     ++completed.groups;
     completed.input_rows += rows;
     completed.output_rows += outputs.back()->num_rows();
   }
   if (stats) *stats = completed;
-  return outputs;
 }
 }  // namespace
 
@@ -397,6 +431,22 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   if (deduplicate_workspace(plan, max_runs, merge_storage::independent_batches) > workspace_bytes)
     throw std::length_error("Paimon MERGE workspace limit");
-  return reduce_validated_groups(plan, files, stream, mr, stop, stats);
+  auto state    = std::make_unique<reduction_state>();
+  auto unjoined = detail::prepare_unjoined_failure();
+  try {
+    reduce_validated_groups(
+      *state,
+      [&] { detail::retire_reads(state, stream, unjoined); },
+      plan,
+      files,
+      stream,
+      mr,
+      stop,
+      stats);
+  } catch (...) {
+    if (state) detail::retire_reads(state, stream, unjoined);
+    throw;
+  }
+  return std::move(state->outputs);
 }
 }  // namespace sirius::op::scan::paimon_parquet

@@ -113,7 +113,7 @@ inline uint64_t merge_layout_host_bound(Split const& split)
   size.add(n, sizeof(std::vector<std::size_t>) + sizeof(std::size_t));
   for (auto const& f : split.files)
     size.text(std::max(f.path.size(), sizeof(std::string)));
-  // FieldNames reserves two strings. Move their storage into the layout.
+  // Include temporary storage for the two projected names.
   size.add(2, sizeof(std::string));
   size.text(std::max(fields[0].name.size(), sizeof(std::string)));
   size.text(std::max(fields[3].name.size(), sizeof(std::string)));
@@ -229,10 +229,28 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
   uint64_t const wide_fields = 1 + plan.payload.size() - dates;  // Include the key.
   // validate_merge_groups bounds the sum of positive row counts by INT32_MAX.
   // Even 8 * n and the additional alignment padding therefore fit uint64_t.
-  auto round     = [](uint64_t n) { return (n + 255) / 256 * 256; };
-  uint64_t bytes = 8 * 256;  // Scalar data and validity buffers.
+  auto round = [](uint64_t n) { return (n + 255) / 256 * 256; };
+  // All fixed-width buffers are charged in RMM allocation units. Accumulate
+  // products before adding them to the live set, including for hostile schemas.
+  auto add = [](uint64_t a, uint64_t count, uint64_t width = 1) {
+    if (width && count > (UINT64_MAX - a) / width)
+      throw std::length_error("Paimon merge workspace overflow");
+    return a + count * width;
+  };
+  auto output = [&](uint64_t rows) {
+    auto mask = round((rows + 7) / 8);
+    return add(add(0, wide_fields, round(8 * rows) + mask), dates, round(4 * rows) + mask);
+  };
+  auto table = [&](uint64_t rows) {
+    return add(output(rows), round(8 * rows) + round(rows) + 2 * round((rows + 7) / 8));
+  };
+  // One allocation unit per fixed-width input view covers its device
+  // descriptor and offsets. Only nonempty batches are admitted, so row
+  // count bounds fragmentation when the physical batches are not yet known.
+  auto concat   = [&](uint64_t pieces, uint64_t columns) { return add(0, pieces, columns * 256); };
+  uint64_t peak = 0, retained = 0, total_rows = 0;
   for (auto const& group : plan.groups) {
-    uint64_t n = 0, packed = 0;
+    uint64_t n = 0, packed = 0, pieces = 0;
     for (auto const& run : group.runs) {
       auto next       = run.front();
       bool contiguous = true;
@@ -242,41 +260,35 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
         rows += plan.files[i].row_count;
       }
       n += rows;
-      if (!contiguous || (storage == merge_storage::independent_batches && rows > 1))
+      if (!contiguous || (storage == merge_storage::independent_batches && rows > 1)) {
         packed += rows;
+        pieces += storage == merge_storage::independent_batches ? rows : run.size();
+      }
     }
-    auto mask = round((n + 7) / 8);
-    auto wide = round(8 * n) + mask;
-    // Check multiplication as well as addition, even for hostile schema sizes.
-    auto available = std::numeric_limits<uint64_t>::max() - bytes;
-    if (wide_fields + dates + 2 > available / 4 / wide)
-      throw std::length_error("Paimon merge workspace overflow");
-    auto table_bytes = [&](uint64_t rows) {
-      auto validity = round((rows + 7) / 8);
-      return (wide_fields + 1) * (round(8 * rows) + validity) +
-             dates * (round(4 * rows) + validity) + round(rows) + validity;
-    };
-    auto full    = table_bytes(n);
-    auto winners = full - wide;
-    // For two inputs the packed table and merge result fit in two full
-    // tables. A wider merge may also hold intermediate results while
-    // reading the packed rows. Only charge that overlap during merge.
-    auto merge_scratch = 2 * round(8 * n);
-    if (group.runs.size() > 2) merge_scratch += table_bytes(packed);
-    // The packed copy is gone before unique. A single run skips unique
-    // and retains at most one full table alongside predicates and output.
-    bytes += 2 * full + std::max(winners, merge_scratch);
+    total_rows += n;
+    auto full    = table(n);
+    auto winners = full - round(8 * n) - round((n + 7) / 8);
+    auto columns = wide_fields + dates + 2;
+    auto runs    = group.runs.size();
+    // At most floor(runs/2) disjoint intermediate tables feed a pairwise
+    // merge. Their rows fit in one full table, but each additional table
+    // rounds its own data and mask buffers independently.
+    auto scratch = 2 * round(8 * n);
+    if (runs > 2) {
+      scratch = add(scratch, table(packed));
+      scratch = add(scratch, runs / 2 - 1, columns * 2 * 256);
+    }
+    auto reduction = add(std::max(winners, scratch), 2, full);
+    if (pieces) reduction = std::max(reduction, add(table(packed), concat(pieces, columns)));
+    // Previous sections retain only key and payload. The three kind
+    // scalars and one reduction scalar each own data and validity.
+    peak     = std::max(peak, add(retained, add(reduction, 8 * 256)));
+    retained = add(retained, output(n));
   }
-  if (plan.groups.size() > 1 && plan.decoded_bounds) {
-    // The scan delivers a single table after all section results are validated.
-    uint64_t rows = 0;
-    for (auto const& f : plan.files)
-      rows += f.row_count;
-    auto width = round(8 * rows) + round((rows + 7) / 8);
-    if (wide_fields + dates > (UINT64_MAX - bytes) / width)
-      throw std::length_error("Paimon section output overflow");
-    bytes += (wide_fields + dates) * width;
+  if (plan.groups.size() > 1 && plan.decoded_bounds && storage == merge_storage::decoded_table) {
+    auto joined = add(retained, output(total_rows));
+    peak        = std::max(peak, add(joined, concat(plan.groups.size(), wide_fields + dates)));
   }
-  return bytes;
+  return peak;
 }
 }  // namespace sirius::op::scan::paimon_parquet

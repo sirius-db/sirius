@@ -8,12 +8,18 @@
 namespace sirius::op::scan::paimon_parquet {
 inline merge_layout make_merge_layout(auto const& split, size_t max_runs, auto const& planned)
 {
+  // The planner has already required ReadRowSelection() == ALL for every
+  // file. Repeating it here could reopen external indexes and deletion files.
+  // delete_row_count below describes in-file retractions only.
+  if (planned.admission != decltype(planned.admission)::merge || planned.fields.size() < 4)
+    throw std::invalid_argument("Expected an admitted Paimon MERGE split");
   auto info   = split.GetMergeReadInfo();
   using route = paimon::SplitReadDescriptor::ReadType;
   auto raw    = split.GetReadType() == route::RAW_FILE;
   if ((raw ? info != nullptr : split.GetReadType() != route::MERGE_FILE || !info) ||
       split.Files().size() != planned.files.size() || planned.projection().size() != 4 ||
-      (info && (info->sections.empty() || info->sections.size() > planned.files.size())))
+      (info && (info->merge_spec.HasDeletionVector() || info->sections.empty() ||
+                info->sections.size() > planned.files.size())))
     throw std::invalid_argument("Invalid Paimon MERGE split");
   // Check the exact tuple and ordinal binding before charging or decoding a
   // reducer. Equal values do not make two partition field IDs interchangeable.

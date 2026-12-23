@@ -508,11 +508,11 @@ set(TEST_SOURCES
     test/cpp/scan_manager/test_describe_parquet_overwrite_s3.cpp
     test/cpp/integration/test_s3_sql_surface.cpp
     test/cpp/integration/test_s3_tpch.cpp)
+list(APPEND TEST_SOURCES
+     test/cpp/scan/test_paimon_merge_group.cpp
+     test/cpp/scan/test_paimon_deduplicate.cpp)
 if(SIRIUS_PAIMON_MOR)
-  list(APPEND TEST_SOURCES
-       test/cpp/scan/test_paimon_merge_group.cpp
-       test/cpp/scan/test_paimon_deduplicate.cpp
-       test/cpp/scan/test_paimon_sdk_merge.cpp)
+  list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_sdk_merge.cpp)
   set_property(
     SOURCE test/cpp/scan/test_paimon_sdk_merge.cpp
     APPEND

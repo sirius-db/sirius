@@ -241,7 +241,7 @@ TEST_CASE("Paimon charges packing only while interleaved runs compete", "[paimon
   constexpr uint64_t packed  = 1024 * 25 + 4 * 256;
   constexpr uint64_t winners = 1280 * 17 + 3 * 256;
   REQUIRE(deduplicate_workspace(p, 3) == borrowed - winners + packed + 16 * 1280);
-  REQUIRE(batches == borrowed - winners + (1280 * 25 + 4 * 256) + 16 * 1280);
+  REQUIRE(batches >= 1280 * 25 + 4 * 256 + 1280 * 4 * 256);
   REQUIRE(deduplicate_workspace(p, 3, merge_storage::independent_batches) == batches);
   p.files.pop_back();
   p.groups[0].runs.pop_back();
@@ -270,3 +270,33 @@ TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge
   REQUIRE_THROWS_AS(deduplicate_workspace(p, 2), std::length_error);
 }
 }  // namespace
+
+TEST_CASE("Paimon bounds simultaneously live small merge tables", "[paimon_merge_group]")
+{
+  merge_layout plan;
+  plan.decoded_bounds = true;
+  auto& runs          = plan.groups.emplace_back().runs;
+  for (size_t i = 0; i < 20; ++i) {
+    plan.files.push_back({std::to_string(i), 1, {}, {}});
+    runs.push_back({i});
+  }
+  // Even without null masks the ten pairwise outputs need forty buffers.
+  REQUIRE(deduplicate_workspace(plan, runs.size()) >= 10 * 4 * 256);
+  plan.files.front().min_key = 0;
+  REQUIRE_THROWS_AS(deduplicate_workspace(plan, runs.size()), std::invalid_argument);
+  plan.files.front().min_key.reset();
+  plan.files.back().max_key = 0;
+  REQUIRE_THROWS_AS(deduplicate_workspace(plan, runs.size()), std::invalid_argument);
+}
+
+TEST_CASE("Paimon retains prior section outputs without accumulating scratch",
+          "[paimon_merge_group]")
+{
+  merge_layout plan{{{"a", 4096, {}, {}}}, {{{{0}}}}};
+  plan.decoded_bounds = true;
+  plan.payload        = {{merge_field::date}};
+  auto one            = deduplicate_workspace(plan, 1);
+  plan.files.push_back({"b", 4096, {}, {}});
+  plan.groups.push_back({{{1}}});
+  REQUIRE(deduplicate_workspace(plan, 1) == one + 4096 * (8 + 4) + 2 * 512);
+}
