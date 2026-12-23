@@ -170,41 +170,61 @@ class FixtureTests(unittest.TestCase):
             def manifest():
                 return run("sha256sum", *sorted(fixtures), *configs)
 
-            def check(expected=None, *, native=False):
+            def check(
+                expected=None, *, native=False, symlink_root=False, fresh_report=False
+            ):
                 subprocess.run(["tar", "-cf", bundle, "-C", package, "."], check=True)
                 with tempfile.TemporaryDirectory(dir=root) as job:
                     (Path(job) / bundle.name).hardlink_to(bundle)
-                    result = subprocess.run(
-                        ["bash", script, "test"],
-                        cwd=source,
-                        capture_output=True,
-                        text=True,
-                        env={
-                            **os.environ,
-                            "PATH": f"{root}:{os.environ['PATH']}",
-                            "PAIMON_CI_ROOT": job,
-                            "REPORT_DIR": job,
-                            "CONDA_PREFIX": job,
-                            "PAIMON_REVISION": "sdk",
-                            "PAIMON_NATIVE": str(int(native)),
-                            "RUNTIME_SHA": run("sha256sum", bundle).decode().split()[0],
-                        },
+                    ci_root = Path(job)
+                    if symlink_root:
+                        ci_root = root / "ci-root-link"
+                        ci_root.symlink_to(job)
+                    report_dir = (
+                        ci_root / "nested" / "reports" if fresh_report else ci_root
                     )
+                    report_real = (
+                        Path(job) / "nested" / "reports" if fresh_report else Path(job)
+                    )
+                    try:
+                        result = subprocess.run(
+                            ["bash", script, "test"],
+                            cwd=source,
+                            capture_output=True,
+                            text=True,
+                            env={
+                                **os.environ,
+                                "PATH": f"{root}:{os.environ['PATH']}",
+                                "PAIMON_CI_ROOT": str(ci_root),
+                                "REPORT_DIR": str(report_dir),
+                                "CONDA_PREFIX": str(ci_root),
+                                "PAIMON_REVISION": "sdk",
+                                "PAIMON_NATIVE": str(int(native)),
+                                "RUNTIME_SHA": run("sha256sum", bundle)
+                                .decode()
+                                .split()[0],
+                            },
+                        )
+                    finally:
+                        if symlink_root:
+                            ci_root.unlink(missing_ok=True)
                     if expected is None:
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertFalse((Path(job) / "tests.log").exists())
+                        self.assertFalse((report_real / "tests.log").exists())
                     else:
                         self.assertEqual(
                             result.returncode, 0, result.stdout + result.stderr
                         )
                         self.assertEqual(
-                            (Path(job) / "tests.log").read_text().strip(), str(expected)
+                            (report_real / "tests.log").read_text().strip(),
+                            str(expected),
                         )
 
             commit()
             inventory = package / "fixtures.sha256"
             inventory.write_bytes(manifest())
             check(["--stock-controls"])
+            check(["--stock-controls"], symlink_root=True, fresh_report=True)
             markers = (
                 "cmake/sirius-paimon.cmake",
                 "src/op/scan/paimon/paimon_append_plan.cpp",

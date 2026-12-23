@@ -335,7 +335,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 if mode == "physical-omit":
                     names["[paimon_read_plan]"][0] = "unrelated replacement"
             extra_env = {}
-            if mode == "physical-session":
+            if mode in ("physical-session", "physical-leaf-symlink"):
                 policy = "session"
                 names["[paimon_signed_capabilities]"] = [
                     "Paimon native SQL requires the selected keyed reader before admission"
@@ -355,10 +355,16 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     *SHARED_NATIVE_MODULES.values(),
                 ]:
                     (root / file).write_bytes(b"not an ELF")
+                if mode == "physical-leaf-symlink":
+                    (root / "libpaimon.so").unlink()
+                    (root / "libpaimon.so.0.5").write_bytes(b"not an ELF")
+                    (root / "libpaimon.so").symlink_to(root / "libpaimon.so.0.5")
+                alias = root / "parent-link"
+                alias.symlink_to(root)
                 extra_env = dict(
                     SIRIUS_PAIMON_KEYED_DB=str(root),
-                    SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(root.resolve()),
-                    SIRIUS_PAIMON_TEST_EXTENSION=str(root.resolve() / "provider"),
+                    SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(alias),
+                    SIRIUS_PAIMON_TEST_EXTENSION=str(alias / "provider"),
                 )
             if policy == "session":
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
@@ -411,6 +417,18 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertEqual(
                     report["inputs"]["runtime_images"]["sdk"], "paimon_sdk"
                 )
+                self.assertEqual(
+                    report["inputs"]["artifacts"]["paimon_sdk"]["path"],
+                    str(root.resolve() / "libpaimon.so"),
+                )
+                self.assertEqual(
+                    report["inputs"]["artifacts"]["paimon_provider"]["path"],
+                    str(root.resolve() / "provider"),
+                )
+                self.assertFalse((root / "summary").exists())
+            elif mode == "physical-leaf-symlink":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any((reports / "pair").glob("run-*/report.json")))
                 self.assertFalse((root / "summary").exists())
             elif mode == "physical-omit":
                 self.assertNotEqual(result.returncode, 0)
@@ -452,6 +470,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "ok",
             "physical-full",
             "physical-session",
+            "physical-leaf-symlink",
             "physical-omit",
             "physical-planner",
             "hidden-empty",

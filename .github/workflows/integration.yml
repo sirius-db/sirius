@@ -91,7 +91,7 @@ jobs:
 
       - name: Initialize build paths
         run: |
-          ci_root=$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")
+          ci_root=$(realpath "$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")")
           REPORT_DIR="$ci_root/results"
           mkdir "$REPORT_DIR"
           {
@@ -166,7 +166,7 @@ jobs:
 
       - name: Initialize runtime paths
         run: |
-          ci_root=$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")
+          ci_root=$(realpath "$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")")
           mkdir "$ci_root/results"
           {
             echo "PAIMON_CI_ROOT=$ci_root"

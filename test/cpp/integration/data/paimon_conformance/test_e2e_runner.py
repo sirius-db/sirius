@@ -23,7 +23,7 @@ from run_e2e import (
 )
 
 
-RUNNER = Path(__file__).with_name("run_e2e.py")
+RUNNER = Path(__file__).resolve().with_name("run_e2e.py")
 SOURCE = "<ClassName/><SourceInfo><File>test.cpp</File><Line>4</Line></SourceInfo>"
 XML = """<Catch2TestRun catch2-version="3.16.1" xml-format-version="3" filters="[paimon_e2e]">
 <TestCase name="Paimon E2E append snapshot GPU" filename="test.cpp" line="4" tags="[.][isolated_context][paimon_e2e]"><OverallResult success="true" skips="0"/></TestCase>

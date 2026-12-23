@@ -127,7 +127,11 @@ class RouteReplay(unittest.TestCase):
                 self.replay(gpu, 1, diagnostic)
 
     def test_batch_lifetimes(self):
-        for mode in ("missing", "duplicate", "early"):
+        finished = max(
+            json.loads(row)["timestamp"]
+            for row in self.fixtures["gpu"]["streams"]["Query"]
+        )
+        for mode in ("missing", "duplicate", "early", "late"):
             gpu = copy.deepcopy(self.fixtures["gpu"])
             stream = gpu["streams"]["DataBatch"]
             death = next(row for row in stream if "Destructed" in row)
@@ -135,9 +139,13 @@ class RouteReplay(unittest.TestCase):
                 stream.remove(death)
             elif mode == "duplicate":
                 stream.append(death)
-            else:
+            elif mode == "early":
                 stream[stream.index(death)] = json.dumps(
                     dict(json.loads(death), timestamp=0)
+                )
+            else:
+                stream[stream.index(death)] = json.dumps(
+                    dict(json.loads(death), timestamp=finished + 1)
                 )
             self.replay(gpu, 1, "batch")
 
@@ -162,6 +170,14 @@ class RouteReplay(unittest.TestCase):
                 for line in gpu["log"]
             ]
             self.replay(gpu, 1, "Unreleased GPU pool")
+
+    def test_pool_zero_peak_rejected(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        gpu["log"] = [
+            line.replace("peak=1600 ", "peak=0 ") if "QueryEnd " in line else line
+            for line in gpu["log"]
+        ]
+        self.replay(gpu, 1, "Zero GPU pool peak")
 
     def test_foreign_or_duplicate_query_records_rejected(self):
         gpu = copy.deepcopy(self.fixtures["gpu"])

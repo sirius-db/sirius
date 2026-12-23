@@ -3,20 +3,29 @@
 # CPU build and GPU execution run in separate Integration jobs using the same checkout.
 set -euo pipefail
 phase=$1
+case "$phase" in
+  build|test|signed-cpu) ;;
+  *) exit 2 ;;
+esac
+: "${PAIMON_CI_ROOT:?}" "${REPORT_DIR:?}" "${PAIMON_REVISION:?}"
+[[ "$phase" == build ]] && mkdir -p -- "$PAIMON_CI_ROOT"
+[[ -d "$PAIMON_CI_ROOT" ]]
+mkdir -p -- "$REPORT_DIR"
+PAIMON_CI_ROOT=$(realpath "$PAIMON_CI_ROOT")
+REPORT_DIR=$(realpath "$REPORT_DIR")
 bundle="$PAIMON_CI_ROOT/paimon-sdk-runtime.tar"
-: "${REPORT_DIR:?}" "${PAIMON_REVISION:?}"
 
 # Use a fresh Community installation on each runner. A user cache must not
 # satisfy the test or affect which signed extension LOAD resolves.
 provider_sha=79e70c45fd422c9ce859c6e30797dde739c0c08f2a19fe77950b46cf509e8eed
 install_provider() {
-  provider_home=$(mktemp -d "$PAIMON_CI_ROOT/provider.XXXXXXXX")
+  provider_home=$(realpath "$(mktemp -d "$PAIMON_CI_ROOT/provider.XXXXXXXX")")
   export HOME="$provider_home"
   trap 'rm -rf -- "$provider_home"' EXIT
   timeout 180s python -I -c 'import duckdb; duckdb.sql("INSTALL paimon FROM community")'
   local installed=("$HOME"/.duckdb/extensions/*/*/paimon.duckdb_extension)
   [[ ${#installed[@]} == 1 && -f "${installed[0]}" ]]
-  export SIRIUS_PAIMON_TEST_EXTENSION="${installed[0]}"
+  export SIRIUS_PAIMON_TEST_EXTENSION="$(realpath "$(dirname "${installed[0]}")")/$(basename "${installed[0]}")"
   echo "$provider_sha  $SIRIUS_PAIMON_TEST_EXTENSION" | sha256sum --check -
   sha256sum "$SIRIUS_PAIMON_TEST_EXTENSION"{,.info} > "$REPORT_DIR/provider.sha256"
 }

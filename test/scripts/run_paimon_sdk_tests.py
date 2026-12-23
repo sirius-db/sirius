@@ -85,15 +85,35 @@ GROUPS = {
 }
 
 
+def canonical_directory(raw, variable):
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError(f"Expected an absolute directory path in {variable}")
+    return path.resolve(strict=True)
+
+
+def canonical_parent(raw, variable):
+    path = Path(raw)
+    if not path.is_absolute() or not path.name:
+        raise ValueError(f"Expected an absolute file path in {variable}")
+    return path.parent.resolve(strict=True) / path.name
+
+
 def descriptor_receipt(binary, config, revisions, env):
-    lib = Path(env["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"])
+    lib = canonical_directory(
+        env["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"], "SIRIUS_TEST_PAIMON_SDK_LIB_DIR"
+    )
+    provider = canonical_parent(
+        env["SIRIUS_PAIMON_TEST_EXTENSION"], "SIRIUS_PAIMON_TEST_EXTENSION"
+    )
+    corpus = CORPUS.resolve(strict=True)
     paths = {
         "duckdb_host": binary,
         "sirius": binary,
-        "paimon_provider": Path(env["SIRIUS_PAIMON_TEST_EXTENSION"]),
+        "paimon_provider": provider,
         "paimon_sdk": lib / "libpaimon.so",
         "config": config,
-        "fixture_manifest": CORPUS / "manifest.json",
+        "fixture_manifest": corpus / "manifest.json",
         **{role: lib / name for role, name in SHARED_NATIVE_MODULES.items()},
     }
     receipt = {
@@ -119,24 +139,37 @@ def run_direct(binary, reports, revisions):
     """Use the same installed binary and provider as the signed SQL controls."""
     with binary.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    corpus = CORPUS.resolve(strict=True)
+    provider = canonical_parent(
+        os.environ["SIRIUS_PAIMON_TEST_EXTENSION"], "SIRIUS_PAIMON_TEST_EXTENSION"
+    )
+    sdk_lib = None
+    if revisions is not None or os.environ.get("SIRIUS_TEST_PAIMON_SDK_LIB_DIR"):
+        sdk_lib = canonical_directory(
+            os.environ["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"],
+            "SIRIUS_TEST_PAIMON_SDK_LIB_DIR",
+        )
     for group in ("pair", "history"):
         root = reports.resolve() / group
         telemetry = root / "telemetry"
         telemetry.mkdir(parents=True)
         config = root / "integration.yaml"
         config.write_text(
-            (CORPUS.parents[1] / "integration.yaml").read_text()
+            (corpus.parents[1] / "integration.yaml").read_text()
             + "\n  telemetry:\n    enable_quent: true\n    enable_nvtx: false\n"
             + f"    output_directory: {json.dumps(str(telemetry))}\n"
         )
         env = dict(
             os.environ,
             SIRIUS_PAIMON_E2E_ARTIFACTS=str(root),
-            SIRIUS_METADATA_TEST_WAREHOUSE=str(CORPUS / "warehouse"),
+            SIRIUS_METADATA_TEST_WAREHOUSE=str(corpus / "warehouse"),
+            SIRIUS_PAIMON_TEST_EXTENSION=str(provider),
             SIRIUS_TEST_INTEGRATION_CONFIG=str(config),
             SIRIUS_TEST_LOG_DIR=str(root),
             SIRIUS_TEST_SINGLE_GPU="1",
         )
+        if sdk_lib is not None:
+            env["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"] = str(sdk_lib)
         flags = []
         if revisions is not None:
             receipt = descriptor_receipt(binary, config, revisions, env)

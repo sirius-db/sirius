@@ -38,7 +38,10 @@ inline void load_paimon_modules()
       if (!std::filesystem::equivalent(module, linked / module.filename()))
         throw std::runtime_error("Paimon module differs from the linked SDK");
 #endif
-      if (!dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL)) throw std::runtime_error(dlerror());
+      if (!dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+        auto error = dlerror();
+        throw std::runtime_error(error ? error : "Cannot load Paimon SDK test module");
+      }
     }
     return true;
   }();

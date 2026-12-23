@@ -141,7 +141,7 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
     throw std::runtime_error("Unbalanced batch lifetime");
   for (auto const& [id, birth] : batch_births) {
     auto death = batch_deaths.find(id);
-    if (death == batch_deaths.end() || death->second < birth)
+    if (death == batch_deaths.end() || death->second < birth || death->second > finished)
       throw std::runtime_error("Invalid batch lifetime");
   }
   std::size_t observed_tasks = 0;
@@ -360,6 +360,7 @@ gpu_window require_gpu(std::string const& log,
           throw std::runtime_error("GPU pool end lacks a matching begin");
         if (match[7] != "0" || match[9] != "0")
           throw std::runtime_error("Unreleased GPU pool bytes at QueryEnd");
+        if (match[8] == "0") throw std::runtime_error("Zero GPU pool peak bytes at QueryEnd");
         pool_end = true;
       }
     } else if (std::regex_match(line, match, physical_pipeline)) {
