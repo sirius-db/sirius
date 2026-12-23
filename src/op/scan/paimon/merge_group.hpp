@@ -76,14 +76,16 @@ inline std::optional<int64_t> validate_endpoints(merge_layout const& plan,
   return section_end;
 }
 
+inline uint64_t add_bytes(uint64_t bytes, uint64_t count, uint64_t width = 1)
+{
+  if (width && count > (UINT64_MAX - bytes) / width)
+    throw std::length_error("Paimon MERGE size overflow");
+  return bytes + count * width;
+}
+
 struct layout_size {
   uint64_t bytes = sizeof(merge_layout);
-  void add(uint64_t count, uint64_t width)
-  {
-    if (count > (std::numeric_limits<uint64_t>::max() - bytes) / width)
-      throw std::length_error("Paimon MERGE layout size overflow");
-    bytes += count * width;
-  }
+  void add(uint64_t count, uint64_t width) { bytes = add_bytes(bytes, count, width); }
   void text(uint64_t capacity)
   {
     add(capacity, 1);
@@ -230,24 +232,21 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
   // validate_merge_groups bounds the sum of positive row counts by INT32_MAX.
   // Even 8 * n and the additional alignment padding therefore fit uint64_t.
   auto round = [](uint64_t n) { return (n + 255) / 256 * 256; };
-  // All fixed-width buffers are charged in RMM allocation units. Accumulate
-  // products before adding them to the live set, including for hostile schemas.
-  auto add = [](uint64_t a, uint64_t count, uint64_t width = 1) {
-    if (width && count > (UINT64_MAX - a) / width)
-      throw std::length_error("Paimon merge workspace overflow");
-    return a + count * width;
-  };
+  using merge_detail::add_bytes;
   auto output = [&](uint64_t rows) {
     auto mask = round((rows + 7) / 8);
-    return add(add(0, wide_fields, round(8 * rows) + mask), dates, round(4 * rows) + mask);
+    return add_bytes(
+      add_bytes(0, wide_fields, round(8 * rows) + mask), dates, round(4 * rows) + mask);
   };
   auto table = [&](uint64_t rows) {
-    return add(output(rows), round(8 * rows) + round(rows) + 2 * round((rows + 7) / 8));
+    return add_bytes(output(rows), round(8 * rows) + round(rows) + 2 * round((rows + 7) / 8));
   };
   // One allocation unit per fixed-width input view covers its device
   // descriptor and offsets. Only nonempty batches are admitted, so row
   // count bounds fragmentation when the physical batches are not yet known.
-  auto concat   = [&](uint64_t pieces, uint64_t columns) { return add(0, pieces, columns * 256); };
+  auto concat = [&](uint64_t pieces, uint64_t columns) {
+    return add_bytes(0, pieces, columns * 256);
+  };
   uint64_t peak = 0, retained = 0, total_rows = 0;
   for (auto const& group : plan.groups) {
     uint64_t n = 0, packed = 0, pieces = 0;
@@ -275,19 +274,19 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
     // rounds its own data and mask buffers independently.
     auto scratch = 2 * round(8 * n);
     if (runs > 2) {
-      scratch = add(scratch, table(packed));
-      scratch = add(scratch, runs / 2 - 1, columns * 2 * 256);
+      scratch = add_bytes(scratch, table(packed));
+      scratch = add_bytes(scratch, runs / 2 - 1, columns * 2 * 256);
     }
-    auto reduction = add(std::max(winners, scratch), 2, full);
-    if (pieces) reduction = std::max(reduction, add(table(packed), concat(pieces, columns)));
+    auto reduction = add_bytes(std::max(winners, scratch), 2, full);
+    if (pieces) reduction = std::max(reduction, add_bytes(table(packed), concat(pieces, columns)));
     // Previous sections retain only key and payload. The three kind
     // scalars and one reduction scalar each own data and validity.
-    peak     = std::max(peak, add(retained, add(reduction, 8 * 256)));
-    retained = add(retained, output(n));
+    peak     = std::max(peak, add_bytes(retained, add_bytes(reduction, 8 * 256)));
+    retained = add_bytes(retained, output(n));
   }
   if (plan.groups.size() > 1 && plan.decoded_bounds && storage == merge_storage::decoded_table) {
-    auto joined = add(retained, output(total_rows));
-    peak        = std::max(peak, add(joined, concat(plan.groups.size(), wide_fields + dates)));
+    auto joined = add_bytes(retained, output(total_rows));
+    peak = std::max(peak, add_bytes(joined, concat(plan.groups.size(), wide_fields + dates)));
   }
   return peak;
 }

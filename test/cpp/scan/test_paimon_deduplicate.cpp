@@ -1286,7 +1286,7 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
   REQUIRE(stats.packed_rows == 4);
   files[1].batches[0] = c;
   std::swap(files[1].batches[0], files[1].batches[1]);
-  REQUIRE_THROWS_WITH(run(), "Paimon MERGE key bounds");
+  REQUIRE_THROWS_WITH(run(), "Paimon MERGE unordered run");
   std::swap(files[1].batches[0], files[1].batches[1]);
   std::swap(plan.groups.front().runs.front()[0], plan.groups.front().runs.front()[1]);
   REQUIRE_THROWS_AS(run(), std::invalid_argument);

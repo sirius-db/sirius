@@ -300,3 +300,21 @@ TEST_CASE("Paimon retains prior section outputs without accumulating scratch",
   plan.groups.push_back({{{1}}});
   REQUIRE(deduplicate_workspace(plan, 1) == one + 4096 * (8 + 4) + 2 * 512);
 }
+
+TEST_CASE("Paimon checks the final section concatenation and byte arithmetic",
+          "[paimon_merge_group]")
+{
+  merge_layout plan;
+  plan.decoded_bounds = true;
+  for (size_t i = 0; i < 32; ++i) {
+    plan.files.push_back({std::to_string(i), 1, {}, {}});
+    plan.groups.push_back({{{i}}});
+  }
+  // Each singleton output retains two data and two validity buffers.
+  // The final table adds four more buffers plus descriptors for both columns.
+  REQUIRE(deduplicate_workspace(plan, 1) == (32 * 4 + 4 + 32 * 2) * 256);
+  REQUIRE(merge_detail::add_bytes(1, UINT64_MAX, 0) == 1);
+  REQUIRE(merge_detail::add_bytes(1, UINT64_MAX - 1) == UINT64_MAX);
+  REQUIRE_THROWS_AS(merge_detail::add_bytes(1, UINT64_MAX), std::length_error);
+  REQUIRE_THROWS_AS(merge_detail::add_bytes(0, UINT64_MAX / 2 + 1, 2), std::length_error);
+}
