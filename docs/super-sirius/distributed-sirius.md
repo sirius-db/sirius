@@ -487,8 +487,9 @@ single-process plan already partitions:
 | `NESTED_LOOP_JOIN`, each side `CONCAT → PARTITION → input` | `broadcast` of the build side; the probe side stays where it is |
 | `DENSE_COUNT_JOIN`, each side `PARTITION → input` | `hash` on the join key, both sides |
 | `MERGE_GROUP_BY → PARTITION → HASH_GROUP_BY` | `hash` on the group keys, between `PARTITION` and `HASH_GROUP_BY` |
-| the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
-| `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them |
+| the same, with `COUNT(DISTINCT)` or `STDDEV_SAMP` | `hash` on the group keys, below `HASH_GROUP_BY`: the partials are LIST or STRUCT columns, which the wire does not carry |
+| `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them; the other workers' merges emit no row |
+| the same, with a `COUNT(DISTINCT)` that is not split (see below) or `STDDEV_SAMP` | `gather` to worker 0, below `UNGROUPED_AGGREGATE`: worker 0 aggregates every input row |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to worker 0; after a distributed sort, ordered by worker and by `MERGE_SORT`'s positions within a worker |
@@ -501,6 +502,20 @@ take the materialization's placement. A hash exchange may start from an input on
 gathered scalar): worker 0 sends its rows by key, and the other workers' copies of it hold none.
 A `GPU_VALUES` (a `VALUES` list, or a `count(*)` DuckDB answered from Parquet metadata) is on
 worker 0 the same way: every worker planned the same rows, so the other workers' copies emit none.
+
+An ungrouped `COUNT(DISTINCT d)` is planned in two steps when several workers share the query
+(`split_ungrouped_distinct()`, `src/planner/ungrouped_distinct_split.cpp`): a `GROUP BY d` that
+holds partial counts, sums, minima and maxima of the aggregates beside it, then an ungrouped count
+of the groups and sums of the partials. The two rows of the table for `MERGE_GROUP_BY` and
+`MERGE_AGGREGATE` then apply: groups meet by `d`, and worker 0 receives its share of them and one
+row from each worker. A split `AVG` divides in `DOUBLE`, so its last bit can differ from the single
+step's. One process keeps the single step. So does a distributed plan where:
+
+- the `COUNT(DISTINCT)`s count different expressions, or one has a `FILTER`;
+- an aggregate beside them is not `COUNT`, `SUM`, `AVG`, `MIN` or `MAX`;
+- a `SUM` or `AVG` reads anything but integers of up to 64 bits or decimals of up to 18 digits. A
+  floating-point sum by value could overflow, or round a value away, before another group cancels
+  it (`sum_blocker()`).
 
 A hash join's build side is broadcast when its estimated size is at most 1 GiB and at most the
 probe side's divided by workers − 1, and when its join type emits build rows only with a probe match.
@@ -532,10 +547,9 @@ widen the span and make the estimate too low. An integer column wider than 64 bi
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 
-Refused with `not_implemented_exception`: `COUNT(DISTINCT)` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
+Refused with `not_implemented_exception`: `COUNT(DISTINCT)` or `STDDEV_SAMP` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
 `read_parquet` of one remote URI (#2377), `filename` or `file_index` of a split table, byte
-ranges carried by the plan itself, a nested column crossing an exchange (grouped `STDDEV_SAMP`
-and ungrouped `COUNT(DISTINCT)` partials), and any other operator. Only Parquet tables read through
+ranges carried by the plan itself, a nested column crossing an exchange, and any other operator. Only Parquet tables read through
 `read_parquet`'s file list are split across workers.
 Running such an operator on each worker's share would return a wrong answer.
 
@@ -702,6 +716,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 
 - **Joins:** a nested-loop join that emits unmatched build rows is refused rather than run per
   worker.
+- **Work on one worker:** an ungrouped `STDDEV_SAMP`, or a `COUNT(DISTINCT)` that is not split (of
+  two columns, or beside a floating-point `SUM`), brings every input row to worker 0.
 - **Remote files:** an S3 table needs at least as many files as there are workers; local files
   split by byte range have no such limit (#2377).
 - **Query start:** every worker must run the same statements in the same order, which is what
