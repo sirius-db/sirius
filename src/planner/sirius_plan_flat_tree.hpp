@@ -115,12 +115,31 @@ bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
 
-/// Whether @p a and @p b are the same expression. Unlike `Expression::Equals`, a floating-point
-/// zero is not taken for its negation: an expression that reads a floating-point zero constant
-/// other than as an operand of a comparison (where `-0.0 = 0.0`) is never proven the same.
+/// Whether @p a and @p b are the same expression: equal (`Expression::Equals`) and holding no
+/// declined constant:
+///   - a float `-0.0`,
+///   - NaN,
+///   - a float `0.0` other than as a direct operand of a comparison,
+///   - a NULL nested constant whose type holds floats, other than as a direct operand of a
+///     comparison,
+///   - an interval inside a nested constant,
+///   - (conservatively) any non-NULL VARIANT constant or non-NULL nested constant whose type
+///     contains FLOAT, DOUBLE, INTERVAL or VARIANT.
+///
+/// DuckDB's expression equality treats `0.0` and `-0.0` as equal, and any two NaNs, though dividing
+/// by `0.0` and by `-0.0` gives infinities of opposite sign, so the two expressions differ. Inside
+/// a nested constant it also treats an interval of 1 month as equal to one of 30 days; a top-level
+/// interval compares exactly. Positive `0.0` and nested float NULLs outside direct comparisons
+/// stay declined so that such expressions are not newly paired across other `Expression::Equals`
+/// equivalences.
+///
+/// Constants are found among the expression's children, inside lambda bodies and inside optional
+/// filter wrappers. A constant a function keeps only in other bind data, which DuckDB's equality
+/// compares by the function's own rules, goes unchecked.
 [[nodiscard]] bool same_expression(duckdb::Expression const& a, duckdb::Expression const& b);
 
-/// The same expression (`same_expression`), or the same comparison with its operands swapped.
+/// The same expression (`same_expression`), or the same comparison with its operands swapped (each
+/// swapped pair matching under `same_expression`).
 bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 
 /// `x = y` between two plain columns.
