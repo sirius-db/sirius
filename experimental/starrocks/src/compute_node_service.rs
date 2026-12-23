@@ -10,7 +10,11 @@ use crate::proto::starrocks::{
     PGetFileSchemaResult, PSlotDescriptor, StatusPb, p_internal_service_brpc::PInternalService,
 };
 use crate::result_encoder::{self, ThriftBinary};
-use crate::result_store::{FragmentInstanceId, ResultStore};
+use crate::result_store::{
+    DeliveryTicket, FetchOutcome, FragmentInstanceId, ResultStore, RootClaim, RootKey,
+    RootReservation,
+};
+use sha2::{Digest, Sha256};
 use starrocks_plan_translator::{PlanTranslator, TranslatedPlan};
 use starrocks_thrift::{
     data_sinks::{TDataSinkType, TResultSinkType},
@@ -132,34 +136,19 @@ impl PInternalService for SiriusComputeNodeService {
         _attachment: Vec<u8>,
     ) -> Result<crate::prpc::Reply<PFetchDataResult>, crate::prpc::Error> {
         let id = FragmentInstanceId::from(&request.finst_id);
-        // An unknown id is an error, not EOS: it means this CN never buffered a result for the
-        // fragment the FE is polling (wrong id, or a dispatch/result-sink path that did not run),
-        // and StarRocks treats a missing result buffer as a failure rather than an empty result.
-        let Some(outcome) = self.results.take_next(id) else {
-            return Ok(Self::fetch_data_result(
-                Self::internal_error(format!("no buffered result for fragment instance {id}")),
-                0,
-                true,
-            )
-            .into());
+        let reply = match self.results.begin_fetch(id) {
+            Ok(FetchOutcome::Rows(batch, ticket)) => Self::encode_rows(&*batch, ticket),
+            Ok(FetchOutcome::Eos) => Ok(Self::fetch_data_result(1, true).into()),
+            Err(reason) => Err(format!("{reason} for fragment instance {id}")),
         };
-        match outcome.batch {
-            Some(batch) => match batch.to_binary() {
-                Ok(bytes) => Ok(crate::prpc::Reply::with_attachment(
-                    Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos),
-                    bytes,
-                )),
-                Err(err) => Ok(Self::fetch_data_result(
-                    Self::internal_error(err),
-                    outcome.packet_seq,
-                    true,
-                )
-                .into()),
-            },
-            None => Ok(
-                Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos).into(),
-            ),
-        }
+        // Packet sequence and EOS are only meaningful on a successful fetch.
+        Ok(reply.unwrap_or_else(|error| {
+            PFetchDataResult {
+                status: Self::internal_error(error),
+                ..Default::default()
+            }
+            .into()
+        }))
     }
 
     /// Infers the schema of the FILES() target so the FE can resolve the table function.
@@ -193,7 +182,7 @@ impl SiriusComputeNodeService {
         Self::ensure_binary_protocol(protocol)?;
         let params = Self::deserialize_binary::<TExecPlanFragmentParams>(attachment)
             .map_err(|err| format!("failed to deserialize TExecPlanFragmentParams: {err}"))?;
-        self.process_fragment(&params)
+        self.process_fragment(&params, Some(attachment))
     }
 
     /// Translates one fragment and, when it is a supported RESULT_SINK root, executes it and
@@ -202,56 +191,102 @@ impl SiriusComputeNodeService {
     fn process_fragment(
         &self,
         params: &TExecPlanFragmentParams,
+        single_attachment: Option<&[u8]>,
     ) -> std::result::Result<(), String> {
-        let params = self.resolve_descriptor_table(params)?;
-        let dump_seq = Self::dump_fragment(&params);
+        let survey = std::env::var_os("SIRIUS_CN_TRANSLATE_ONLY").is_some();
+        // Claim before descriptor resolution: a conflicting root must not replace
+        // the query's cached table either. Keep the guard on the blocking worker.
+        let reservation = if !survey && Self::is_mysql_result_sink(params)? {
+            let key = params.params.as_ref().map(RootKey::from).ok_or_else(|| {
+                "RESULT_SINK fragment is missing a fragment_instance_id".to_string()
+            })?;
+            let digest = single_attachment.map(|bytes| Sha256::digest(bytes).into());
+            match self.results.reserve_root(key, digest)? {
+                RootClaim::ReplayOk => return Ok(()),
+                RootClaim::Owner(reservation) => Some(reservation),
+            }
+        } else {
+            None
+        };
+        let resolved = self.resolve_descriptor_table(params)?;
+        let dump_seq = Self::dump_fragment(&resolved);
         // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
         // plan even when translation fails. Queries still fail at fetch_data.
-        if std::env::var_os("SIRIUS_CN_TRANSLATE_ONLY").is_some() {
-            if let Err(err) = self.translate_fragment_logged(&params, dump_seq) {
+        if survey {
+            self.cache_descriptor_table(params)?;
+            if let Err(err) = self.translate_fragment_logged(&resolved, dump_seq) {
                 tracing::warn!(error = %err, "translate-only mode: accepting untranslatable fragment");
             }
             return Ok(());
         }
-        let translated = self.translate_fragment_logged(&params, dump_seq)?;
-        self.execute_and_buffer(&params, &translated)
+        let translated = self.translate_fragment_logged(&resolved, dump_seq)?;
+        self.cache_descriptor_table(params)?;
+        if let Some(reservation) = reservation {
+            self.execute_and_buffer(reservation, &translated)?;
+        }
+        Ok(())
     }
 
-    /// Restores descriptor tables omitted by StarRocks's per-query cache protocol.
+    /// Resolve references without publishing an unvalidated first table.
     fn resolve_descriptor_table(
         &self,
         params: &TExecPlanFragmentParams,
     ) -> std::result::Result<TExecPlanFragmentParams, String> {
         let mut resolved = params.clone();
-        let Some(query_id) = params
-            .params
-            .as_ref()
-            .map(|exec| FragmentInstanceId::from(&exec.query_id))
-        else {
-            return Ok(resolved);
-        };
-        let Some(desc) = params.desc_tbl.as_ref() else {
-            return Ok(resolved);
-        };
-        let is_cached_reference = desc.is_cached == Some(true)
-            && desc.slot_descriptors.as_ref().is_none_or(Vec::is_empty)
-            && desc.tuple_descriptors.is_empty()
-            && desc.table_descriptors.as_ref().is_none_or(Vec::is_empty);
-        let mut cache = self
-            .descriptor_tables
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if is_cached_reference {
+        if let (Some(exec), Some(_), Some(desc)) =
+            (&params.params, &params.fragment, &params.desc_tbl)
+            && desc.is_cached == Some(true)
+        {
+            let query_id = FragmentInstanceId::from(&exec.query_id);
             resolved.desc_tbl = Some(
-                cache
+                self.descriptor_tables
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&query_id)
                     .cloned()
                     .ok_or_else(|| format!("descriptor table cache miss for query {query_id}"))?,
             );
-        } else {
-            cache.insert(query_id, desc.clone());
         }
         Ok(resolved)
+    }
+
+    /// Only an explicit false publishes a query table. True references it;
+    /// an unset flag keeps the table local to this fragment.
+    fn cache_descriptor_table(&self, params: &TExecPlanFragmentParams) -> Result<(), String> {
+        // Incremental ranges reuse the instance id but carry no fragment.
+        let (Some(exec), Some(fragment), Some(desc)) =
+            (&params.params, &params.fragment, &params.desc_tbl)
+        else {
+            return Ok(());
+        };
+        // Order the role check with shared writes, but enforce it for all scopes.
+        let cache = (desc.is_cached == Some(false)).then(|| {
+            self.descriptor_tables
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        if fragment
+            .output_sink
+            .as_ref()
+            .is_none_or(|sink| sink.type_ != TDataSinkType::RESULT_SINK)
+            && self
+                .results
+                .has_root(FragmentInstanceId::from(&exec.fragment_instance_id))
+        {
+            return Err("non-result fragment conflicts with a root instance".into());
+        }
+        let Some(mut cache) = cache else {
+            return Ok(());
+        };
+        let query_id = FragmentInstanceId::from(&exec.query_id);
+        let Some(current) = cache.get(&query_id) else {
+            cache.insert(query_id, desc.clone());
+            return Ok(());
+        };
+        if current != desc {
+            return Err(format!("conflicting descriptor table for query {query_id}"));
+        }
+        Ok(())
     }
 
     /// Writes the received fragment params to `$SIRIUS_CN_DUMP_FRAGMENTS/fragment-<seq>.txt`
@@ -270,23 +305,15 @@ impl SiriusComputeNodeService {
         Some(seq)
     }
 
-    /// Executes a RESULT_SINK fragment and buffers its rows. Non-result-sink fragments (e.g. a
-    /// DATA_STREAM_SINK feeding another fragment) are translate-only. An unsupported result-sink
-    /// format or a missing fragment instance id fails loudly so integration gaps surface as an
-    /// error rather than as a silent empty result at `fetch_data`.
+    /// Publish only after both execution and encoding succeed.
     fn execute_and_buffer(
         &self,
-        params: &TExecPlanFragmentParams,
+        reservation: RootReservation<'_>,
         translated: &TranslatedPlan,
     ) -> std::result::Result<(), String> {
-        if !Self::is_mysql_result_sink(params)? {
-            return Ok(());
-        }
-        let id = Self::fragment_instance_id(params)
-            .ok_or_else(|| "RESULT_SINK fragment is missing a fragment_instance_id".to_string())?;
         let result = self.executor.execute(translated)?;
         let batch = result_encoder::MysqlResultEncoder::encode(&result.batches, 0)?;
-        self.results.insert(id, batch);
+        reservation.publish(batch)?;
         Ok(())
     }
 
@@ -328,7 +355,7 @@ impl SiriusComputeNodeService {
                 params.resource_info = common.resource_info.clone();
             }
 
-            self.process_fragment(&params)
+            self.process_fragment(&params, None)
                 .map_err(|err| format!("fragment {idx}: {err}"))?;
         }
 
@@ -400,14 +427,6 @@ impl SiriusComputeNodeService {
         }
     }
 
-    /// Extracts the fragment instance id the FE later passes to `fetch_data`.
-    fn fragment_instance_id(params: &TExecPlanFragmentParams) -> Option<FragmentInstanceId> {
-        params
-            .params
-            .as_ref()
-            .map(|exec| FragmentInstanceId::from(&exec.fragment_instance_id))
-    }
-
     /// Extracts every parquet path from the binary-thrift attachment and infers one schema they all share.
     async fn file_schema_from_attachment(
         attachment: &[u8],
@@ -471,18 +490,27 @@ impl SiriusComputeNodeService {
         }
     }
 
-    /// Builds a `fetch_data` response carrying the FE's packet-sequence and end-of-stream markers.
-    fn fetch_data_result(status: StatusPb, packet_seq: i64, eos: bool) -> PFetchDataResult {
+    fn encode_rows(
+        batch: &impl ThriftBinary,
+        ticket: DeliveryTicket,
+    ) -> Result<crate::prpc::Reply<PFetchDataResult>, String> {
+        let bytes = batch.to_binary()?;
+        Ok(
+            crate::prpc::Reply::with_attachment(Self::fetch_data_result(0, false), bytes)
+                .on_written(move || ticket.written()),
+        )
+    }
+
+    fn fetch_data_result(packet_seq: i64, eos: bool) -> PFetchDataResult {
         PFetchDataResult {
-            status,
+            status: Self::ok_status(),
             packet_seq: Some(packet_seq),
             eos: Some(eos),
             query_statistics: None,
         }
     }
 
-    /// StarRocks OK status. For these RPCs OK means "fragment accepted and translated", not
-    /// "fragment executed" — execution and result delivery are not implemented yet.
+    /// StarRocks OK status for a successful RPC.
     fn ok_status() -> StatusPb {
         StatusPb {
             status_code: TStatusCode::OK.0,
@@ -502,7 +530,14 @@ impl SiriusComputeNodeService {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
 
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch, UInt32Array};
     use prost::Message;
     use starrocks_thrift::{
         data::TResultBatch,
@@ -517,10 +552,12 @@ mod tests {
         },
     };
     use thrift::{protocol::TBinaryOutputProtocol, transport::TIoChannel};
+    use tokio::io::AsyncWrite;
     use tower::{Service, ServiceExt};
 
     use super::*;
     use crate::{
+        fragment_executor::FragmentResult,
         proto::starrocks::{
             PFetchDataRequest, PUniqueId,
             p_internal_service_brpc::{PInternalServiceRouter, SERVICE_NAME, methods},
@@ -618,28 +655,53 @@ mod tests {
         assert!(err.to_string().contains("service name"));
     }
 
-    #[test]
-    fn exec_plan_fragment_executes_result_sink_and_fetch_data_drains_it() {
-        // A root RESULT_SINK fragment is executed (stub) and buffered; fetch_data returns the
-        // rows once, then reports end-of-stream. exec and fetch share one service so they share
-        // the result store.
-        let service = SiriusComputeNodeService::new();
-
+    fn root_params() -> TExecPlanFragmentParams {
         let mut params = supported_fragment();
         params.fragment.as_mut().unwrap().output_sink = Some(result_sink());
         params.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 7)));
+        params
+    }
 
+    fn dispatch(service: &SiriusComputeNodeService, params: &TExecPlanFragmentParams) -> StatusPb {
         let exec = route(
-            &service,
+            service,
             methods::EXEC_PLAN_FRAGMENT,
             PExecPlanFragmentRequest {
                 attachment_protocol: Some("binary".to_string()),
             }
             .encode_to_vec(),
-            serialize_binary(&params),
+            serialize_binary(params),
         );
-        let exec = PExecPlanFragmentResult::decode(exec.body.as_slice()).unwrap();
-        assert_eq!(exec.status.status_code, TStatusCode::OK.0);
+        PExecPlanFragmentResult::decode(exec.body.as_slice())
+            .unwrap()
+            .status
+    }
+
+    fn dispatch_batch(
+        service: &SiriusComputeNodeService,
+        instances: Vec<TExecPlanFragmentParams>,
+    ) -> StatusPb {
+        // Synthetic unique entries carry resolved tables, not FE cached placeholders.
+        let batch = TExecBatchPlanFragmentsParams::new(Some(supported_fragment()), Some(instances));
+        let reply = route(
+            service,
+            methods::EXEC_BATCH_PLAN_FRAGMENTS,
+            PExecBatchPlanFragmentsRequest::default().encode_to_vec(),
+            serialize_binary(&batch),
+        );
+        PExecBatchPlanFragmentsResult::decode(reply.body.as_slice())
+            .unwrap()
+            .status
+            .unwrap()
+    }
+
+    #[test]
+    fn exec_plan_fragment_executes_result_sink_and_fetch_data_drains_it() {
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
 
         // First fetch returns the buffered rows in the attachment, eos = false.
         let first = route(
@@ -660,6 +722,7 @@ mod tests {
             batch.rows[0],
             vec![0x04, b's', b't', b'u', b'b', 0x04, b's', b't', b'u', b'b']
         );
+        write_reply(first);
 
         // Second fetch reports end-of-stream with no attachment.
         let second = route(
@@ -671,6 +734,608 @@ mod tests {
         let second_result = PFetchDataResult::decode(second.body.as_slice()).unwrap();
         assert_eq!(second_result.eos, Some(true));
         assert!(second.attachment.is_empty());
+    }
+
+    #[derive(Debug)]
+    enum FirstCall {
+        Run,
+        Pause(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>),
+        Fail,
+        Panic,
+        Unencodable,
+    }
+
+    #[derive(Debug)]
+    struct CountingExecutor {
+        calls: AtomicUsize,
+        first: FirstCall,
+    }
+
+    impl FragmentExecutor for CountingExecutor {
+        fn execute(&self, _: &TranslatedPlan) -> Result<FragmentResult, String> {
+            // Return the call number so replacing rows is visible even for identical plans.
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut column: ArrayRef = Arc::new(Int32Array::from(vec![n as i32]));
+            if n == 1 {
+                match &self.first {
+                    FirstCall::Run => {}
+                    FirstCall::Pause(entered, release) => {
+                        entered.send(()).unwrap();
+                        release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                    FirstCall::Fail => return Err("execution failed".into()),
+                    FirstCall::Panic => panic!("executor unwound"),
+                    FirstCall::Unencodable => column = Arc::new(UInt32Array::from(vec![1])),
+                }
+            }
+            let batch = RecordBatch::try_from_iter([("n", column)]).unwrap();
+            Ok(FragmentResult::new(vec![batch]))
+        }
+    }
+
+    fn counting_service(first: FirstCall) -> (SiriusComputeNodeService, Arc<CountingExecutor>) {
+        let executor = Arc::new(CountingExecutor {
+            calls: AtomicUsize::new(0),
+            first,
+        });
+        (
+            SiriusComputeNodeService::with_executor(executor.clone()),
+            executor,
+        )
+    }
+
+    fn write_reply(response: prpc::Response) {
+        let frame = prpc::Frame::response_frame(Some(42), Ok(response));
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(frame.write_async(&mut tokio::io::sink()))
+            .unwrap();
+    }
+
+    fn decode_single_row(body: &[u8], attachment: &[u8]) -> Vec<u8> {
+        let result = PFetchDataResult::decode(body).unwrap();
+        assert_eq!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (Some(0), Some(false)));
+        let batch =
+            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(attachment).unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        batch.rows.into_iter().next().unwrap()
+    }
+
+    fn fetch_row(service: &SiriusComputeNodeService, hi: i64) -> Vec<u8> {
+        let response = route(service, methods::FETCH_DATA, fetch_request(hi, 7), vec![]);
+        let row = decode_single_row(&response.body, &response.attachment);
+        write_reply(response);
+        row
+    }
+
+    fn fetch_frame(service: &SiriusComputeNodeService) -> prpc::Frame {
+        let response = route(service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+        assert_eq!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (Some(0), Some(false)));
+        assert!(!response.attachment.is_empty());
+        prpc::Frame::response_frame(Some(42), Ok(response))
+    }
+
+    fn assert_fetch_error(service: &SiriusComputeNodeService, reason: &str) {
+        let response = route(service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+        assert_ne!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (None, None));
+        assert!(result.status.error_msgs[0].contains(reason), "{result:?}");
+        assert!(response.attachment.is_empty());
+    }
+
+    #[test]
+    fn fetch_delivery_serialization_error_fails_the_slot() {
+        struct BrokenBatch;
+        impl ThriftBinary for BrokenBatch {
+            fn to_binary(&self) -> Result<Vec<u8>, String> {
+                Err("serialization failed".into())
+            }
+        }
+
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
+        let id = FragmentInstanceId::from_halves(0, 7);
+        let FetchOutcome::Rows(_, ticket) = service.results.begin_fetch(id).unwrap() else {
+            panic!("expected rows");
+        };
+        let err = SiriusComputeNodeService::encode_rows(&BrokenBatch, ticket).unwrap_err();
+        assert_eq!(err, "serialization failed");
+        assert_fetch_error(&service, "delivery failed");
+    }
+
+    #[test]
+    fn fetch_delivery_dropped_response_does_not_report_eos() {
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
+        drop(fetch_frame(&service));
+        assert_fetch_error(&service, "delivery failed");
+    }
+
+    #[test]
+    fn fetch_delivery_cancelled_during_write_does_not_report_eos() {
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(
+            dispatch(&service, &root_params()).status_code,
+            TStatusCode::OK.0
+        );
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        {
+            // A full one-byte pipe suspends write_all. Dropping the future models
+            // the shutdown branch of the connection's select!.
+            let frame = fetch_frame(&service);
+            let mut write = std::pin::pin!(frame.write_async(&mut writer));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_fetch_error(&service, "in progress");
+        }
+        assert_fetch_error(&service, "delivery failed");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum WriteMode {
+        FailAfter(usize),
+        FailFlush,
+        Chunked(usize),
+    }
+
+    struct TestWriter {
+        mode: WriteMode,
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl TestWriter {
+        fn new(mode: WriteMode) -> Self {
+            Self {
+                mode,
+                bytes: Vec::new(),
+                flushes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for TestWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let limit = match self.mode {
+                WriteMode::FailAfter(n) if self.bytes.len() == n => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                WriteMode::FailAfter(n) => n - self.bytes.len(),
+                WriteMode::FailFlush => usize::MAX,
+                WriteMode::Chunked(n) => n,
+            };
+            let n = limit.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            if matches!(self.mode, WriteMode::FailFlush) {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn fetch_delivery_write_or_flush_failure_never_replays_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for mode in [
+            WriteMode::FailAfter(0),
+            WriteMode::FailAfter(1),
+            WriteMode::FailFlush,
+            WriteMode::Chunked(0),
+        ] {
+            let service = SiriusComputeNodeService::new();
+            assert_eq!(
+                dispatch(&service, &root_params()).status_code,
+                TStatusCode::OK.0
+            );
+            let frame = fetch_frame(&service);
+            let frame_len = frame.encode().unwrap().len();
+            let mut writer = TestWriter::new(mode);
+            let err = runtime
+                .block_on(frame.write_async(&mut writer))
+                .unwrap_err();
+            let (written, flushes, kind) = match mode {
+                WriteMode::FailAfter(n) => (n, 0, io::ErrorKind::BrokenPipe),
+                WriteMode::FailFlush => (frame_len, 1, io::ErrorKind::BrokenPipe),
+                WriteMode::Chunked(_) => (0, 0, io::ErrorKind::WriteZero),
+            };
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                kind,
+                "{mode:?}"
+            );
+            assert_eq!(
+                (writer.bytes.len(), writer.flushes),
+                (written, flushes),
+                "{mode:?}"
+            );
+            assert_fetch_error(&service, "delivery failed");
+            assert_ne!(
+                dispatch(&service, &root_params()).status_code,
+                TStatusCode::OK.0
+            );
+            assert_fetch_error(&service, "delivery failed");
+        }
+    }
+
+    #[test]
+    fn fetch_delivery_only_reports_eos_after_write() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let root = root_params();
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        let frame = fetch_frame(&service);
+        assert_fetch_error(&service, "in progress");
+        assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        let mut other = root.clone();
+        other.params.as_mut().unwrap().fragment_instance_id.hi = 1;
+        assert_eq!(dispatch(&service, &other).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 1), [1, b'2']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+
+        // Force write_all to finish the frame through repeated short writes.
+        let mut writer = TestWriter::new(WriteMode::Chunked(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(frame.write_async(&mut writer)).unwrap();
+        assert_eq!(writer.flushes, 1);
+        let mut bytes = writer.bytes.as_slice();
+        let written = prpc::Frame::read(&mut bytes).unwrap().unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(written.correlation_id(), Some(42));
+        let (body, attachment) = written.response_payload();
+        assert_eq!(decode_single_row(body, attachment), [1, b'1']);
+        let response = route(&service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+        let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+        assert_eq!(result.status.status_code, TStatusCode::OK.0);
+        assert_eq!((result.packet_seq, result.eos), (Some(1), Some(true)));
+    }
+
+    #[test]
+    fn duplicate_root_preserves_unfetched_rows() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let root = root_params();
+        for _ in 0..2 {
+            assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        }
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn duplicate_root_does_not_restart_after_fetch_or_eos() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let root = root_params();
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        for _ in 0..2 {
+            assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+            let response = route(&service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+            let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+            assert_eq!(result.status.status_code, TStatusCode::OK.0);
+            assert_eq!((result.packet_seq, result.eos), (Some(1), Some(true)));
+            assert!(response.attachment.is_empty());
+        }
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn duplicate_root_cannot_change_descriptor_or_take_another_attempts_rows() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let mut root = root_params();
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        let mut changed = root.clone();
+        changed.desc_tbl = Some(tpch_desc_table());
+        assert_ne!(dispatch(&service, &changed).status_code, TStatusCode::OK.0);
+        changed.desc_tbl = Some(TDescriptorTable::new(None, vec![], None, Some(true)));
+        assert_eq!(
+            service.resolve_descriptor_table(&changed).unwrap().desc_tbl,
+            root.desc_tbl
+        );
+
+        root.params.as_mut().unwrap().query_id.hi = 1;
+        assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        root.params.as_mut().unwrap().fragment_instance_id.hi = 1;
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 1), [1, b'2']);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn duplicate_root_cannot_execute_while_owner_runs_even_via_batch() {
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (service, executor) = counting_service(FirstCall::Pause(entered, Mutex::new(resume)));
+        let owner = service.clone();
+        let thread = std::thread::spawn(move || dispatch(&owner, &root_params()));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let root = root_params();
+        let single = dispatch(&service, &root);
+        let batch = dispatch_batch(&service, vec![root]);
+        release.send(()).unwrap();
+        assert_eq!(thread.join().unwrap().status_code, TStatusCode::OK.0);
+        assert_ne!(single.status_code, TStatusCode::OK.0);
+        assert_ne!(batch.status_code, TStatusCode::OK.0);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+    }
+
+    #[test]
+    fn duplicate_root_can_retry_after_execution_or_encoding_error() {
+        for failure in [FirstCall::Fail, FirstCall::Unencodable] {
+            let (service, executor) = counting_service(failure);
+            let root = root_params();
+            assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+            let response = route(&service, methods::FETCH_DATA, fetch_request(0, 7), vec![]);
+            let result = PFetchDataResult::decode(response.body.as_slice()).unwrap();
+            assert_ne!(result.status.status_code, TStatusCode::OK.0);
+
+            // Check the shared table before the root retry can repopulate it.
+            let mut sibling = fragment_params(
+                Some(scan_plan(0, 0)),
+                Some(TDescriptorTable::new(None, vec![], None, Some(true))),
+            );
+            sibling.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 8)));
+            assert_eq!(dispatch(&service, &sibling).status_code, TStatusCode::OK.0);
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+
+            assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+            assert_eq!(fetch_row(&service, 0), [1, b'2']);
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn duplicate_root_role_change_cannot_replace_a_siblings_descriptors() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let mut root = root_params();
+        root.desc_tbl = Some(tpch_desc_table());
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+
+        let mut changed = supported_fragment();
+        changed.params = root.params.clone();
+        let conflict = dispatch(&service, &changed);
+        let mut sibling = fragment_params(
+            Some(scan_plan(1, 1)),
+            Some(TDescriptorTable::new(None, vec![], None, Some(true))),
+        );
+        sibling.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 8)));
+        let dependent = dispatch(&service, &sibling);
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dependent.status_code,
+            TStatusCode::OK.0,
+            "conflict={conflict:?}, sibling={dependent:?}"
+        );
+        assert_ne!(conflict.status_code, TStatusCode::OK.0);
+        assert_eq!(
+            service.resolve_descriptor_table(&sibling).unwrap().desc_tbl,
+            root.desc_tbl
+        );
+    }
+
+    #[test]
+    fn duplicate_root_replay_preserves_descriptors_after_another_instance_fails() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let mut root = root_params();
+        root.desc_tbl = Some(tpch_desc_table());
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+
+        let mut bad = root_params();
+        bad.params.as_mut().unwrap().fragment_instance_id.lo = 8;
+        bad.fragment.as_mut().unwrap().plan = None;
+        assert_ne!(dispatch(&service, &bad).status_code, TStatusCode::OK.0);
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+
+        let mut sibling = fragment_params(
+            Some(scan_plan(1, 1)),
+            Some(TDescriptorTable::new(None, vec![], None, Some(true))),
+        );
+        sibling.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 9)));
+        let status = dispatch(&service, &sibling);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(status.status_code, TStatusCode::OK.0, "{status:?}");
+    }
+
+    #[test]
+    fn duplicate_root_invalid_first_plan_does_not_seed_the_query_cache() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let mut invalid = root_params();
+        invalid.fragment.as_mut().unwrap().plan = None;
+        assert_ne!(dispatch(&service, &invalid).status_code, TStatusCode::OK.0);
+        let mut root = root_params();
+        root.desc_tbl = Some(TDescriptorTable::new(None, vec![], None, Some(true)));
+        let miss = dispatch(&service, &root);
+        assert_ne!(miss.status_code, TStatusCode::OK.0);
+        assert!(miss.error_msgs[0].contains("descriptor table cache miss"));
+        root.desc_tbl = Some(tpch_desc_table());
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn duplicate_root_conflicting_table_cannot_execute_while_a_sibling_runs() {
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (service, executor) = counting_service(FirstCall::Pause(entered, Mutex::new(resume)));
+        let owner = service.clone();
+        let thread = std::thread::spawn(move || dispatch(&owner, &root_params()));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut other = root_params();
+        other.params.as_mut().unwrap().fragment_instance_id.hi = 1;
+        other.desc_tbl = Some(tpch_desc_table());
+        let conflict = dispatch(&service, &other);
+        release.send(()).unwrap();
+        assert_eq!(thread.join().unwrap().status_code, TStatusCode::OK.0);
+        assert_ne!(conflict.status_code, TStatusCode::OK.0);
+        assert!(conflict.error_msgs[0].contains("conflicting descriptor table"));
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+        // A matching full table must still be accepted after the conflicting claim rolls back.
+        other.desc_tbl = Some(desc_table());
+        assert_eq!(dispatch(&service, &other).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 1), [1, b'2']);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+    }
+
+    #[test]
+    fn duplicate_root_does_not_classify_incremental_ranges_as_an_initial_dispatch() {
+        let service = SiriusComputeNodeService::new();
+        let mut update = root_params();
+        assert_eq!(dispatch(&service, &update).status_code, TStatusCode::OK.0);
+        update.fragment = None;
+        update.desc_tbl = None;
+        let status = dispatch(&service, &update);
+        assert_ne!(status.status_code, TStatusCode::OK.0);
+        assert!(
+            status.error_msgs[0].contains("missing required field fragment"),
+            "{status:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_root_can_retry_after_cache_miss_or_translation_failure() {
+        let root = root_params();
+        let mut miss = root.clone();
+        miss.desc_tbl = Some(TDescriptorTable::new(None, vec![], None, Some(true)));
+        let mut invalid = root.clone();
+        invalid.fragment.as_mut().unwrap().plan = None;
+        for (request, reason) in [
+            (miss, "descriptor table cache miss"),
+            (invalid, "missing required field plan"),
+        ] {
+            let (service, executor) = counting_service(FirstCall::Run);
+            let error = dispatch(&service, &request);
+            assert_ne!(error.status_code, TStatusCode::OK.0);
+            assert!(error.error_msgs[0].contains(reason), "{error:?}");
+            assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+            assert_eq!(fetch_row(&service, 0), [1, b'1']);
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn duplicate_root_can_retry_after_worker_unwinds() {
+        let (service, executor) = counting_service(FirstCall::Panic);
+        let root = root_params();
+        let error = dispatch(&service, &root);
+        assert_ne!(error.status_code, TStatusCode::OK.0);
+        assert!(error.error_msgs[0].contains("task panicked"), "{error:?}");
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 0), [1, b'2']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn duplicate_root_cannot_take_over_when_the_caller_stops_waiting() {
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (service, executor) = counting_service(FirstCall::Pause(entered, Mutex::new(resume)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut router = PInternalServiceRouter::new(service.clone());
+        let root = root_params();
+        let request = prpc::Request::new(
+            SERVICE_NAME,
+            methods::EXEC_PLAN_FRAGMENT,
+            PExecPlanFragmentRequest::default().encode_to_vec(),
+            serialize_binary(&root),
+        );
+        let mut caller = router.call(request);
+        runtime.block_on(std::future::poll_fn(|cx| {
+            assert!(caller.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(caller);
+        let duplicate = dispatch(&service, &root);
+        release.send(()).unwrap();
+        drop(runtime); // Wait for the detached blocking worker to finish publishing.
+        assert_ne!(duplicate.status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn duplicate_root_preserves_published_rows_after_partial_batch_failure() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let mut root = root_params();
+        let mut bad = root.clone();
+        bad.params.as_mut().unwrap().fragment_instance_id.lo = 8;
+        bad.fragment.as_mut().unwrap().plan = None;
+        let batch = vec![root.clone(), bad];
+        let first = dispatch_batch(&service, batch.clone());
+        assert_ne!(first.status_code, TStatusCode::OK.0);
+        assert!(
+            first.error_msgs[0].contains("fragment 1:")
+                && first.error_msgs[0].contains("missing required field plan"),
+            "{first:?}"
+        );
+        let replay = dispatch_batch(&service, batch);
+        assert_ne!(replay.status_code, TStatusCode::OK.0);
+        assert!(replay.error_msgs[0].contains("fragment 0:"), "{replay:?}");
+        assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        root.params = Some(exec_params(TUniqueId::new(1, 1), TUniqueId::new(1, 7)));
+        assert_eq!(
+            dispatch_batch(&service, vec![root.clone()]).status_code,
+            TStatusCode::OK.0
+        );
+        assert_ne!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 1), [1, b'2']);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn duplicate_root_single_cannot_vouch_for_a_batch() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let root = root_params();
+        assert_eq!(dispatch(&service, &root).status_code, TStatusCode::OK.0);
+        assert_ne!(
+            dispatch_batch(&service, vec![root]).status_code,
+            TStatusCode::OK.0
+        );
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -731,6 +1396,76 @@ mod tests {
             SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&fetched.attachment)
                 .unwrap();
         assert_eq!(result_batch.rows.len(), 1);
+        write_reply(fetched);
+    }
+
+    #[test]
+    fn fragment_local_descriptors_are_independent_within_a_query() {
+        let (service, executor) = counting_service(FirstCall::Run);
+        let mut first = root_params();
+        first.desc_tbl.as_mut().unwrap().is_cached = None;
+        let mut second = first.clone();
+        second.params.as_mut().unwrap().fragment_instance_id.hi = 1;
+        second.desc_tbl = Some(tpch_desc_table());
+        second.desc_tbl.as_mut().unwrap().is_cached = None;
+        second.fragment.as_mut().unwrap().plan = Some(scan_plan(1, 1));
+
+        assert_eq!(dispatch(&service, &first).status_code, TStatusCode::OK.0);
+        let status = dispatch(&service, &second);
+        assert_eq!(status.status_code, TStatusCode::OK.0, "{status:?}");
+        let mut changed = first.clone();
+        changed.fragment.as_mut().unwrap().output_sink = None;
+        assert_ne!(dispatch(&service, &changed).status_code, TStatusCode::OK.0);
+        assert_eq!(dispatch(&service, &first).status_code, TStatusCode::OK.0);
+        assert_eq!(fetch_row(&service, 0), [1, b'1']);
+        assert_eq!(fetch_row(&service, 1), [1, b'2']);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fragment_local_descriptors_neither_seed_nor_replace_the_query_cache() {
+        let service = SiriusComputeNodeService::new();
+        let mut local = supported_fragment();
+        local.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 8)));
+        local.desc_tbl.as_mut().unwrap().is_cached = None;
+        assert_eq!(dispatch(&service, &local).status_code, TStatusCode::OK.0);
+        let mut reference = root_params();
+        reference.desc_tbl = Some(TDescriptorTable::new(None, vec![], None, Some(true)));
+        let miss = dispatch(&service, &reference);
+        assert_ne!(miss.status_code, TStatusCode::OK.0);
+        assert!(miss.error_msgs[0].contains("descriptor table cache miss"));
+
+        let mut shared = supported_fragment();
+        shared.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 9)));
+        shared.desc_tbl = Some(tpch_desc_table());
+        assert_eq!(dispatch(&service, &shared).status_code, TStatusCode::OK.0);
+        local.params.as_mut().unwrap().fragment_instance_id.lo = 10;
+        assert_eq!(dispatch(&service, &local).status_code, TStatusCode::OK.0);
+        reference.fragment.as_mut().unwrap().plan = Some(scan_plan(1, 1));
+        assert_eq!(
+            dispatch(&service, &reference).status_code,
+            TStatusCode::OK.0
+        );
+    }
+
+    #[test]
+    fn cached_descriptor_reference_uses_the_query_table_even_with_inline_fields() {
+        let service = SiriusComputeNodeService::new();
+        let mut reference = root_params();
+        reference.desc_tbl.as_mut().unwrap().is_cached = Some(true);
+        let miss = dispatch(&service, &reference);
+        assert_ne!(miss.status_code, TStatusCode::OK.0);
+        assert!(miss.error_msgs[0].contains("descriptor table cache miss"));
+
+        let mut shared = supported_fragment();
+        shared.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 8)));
+        shared.desc_tbl = Some(tpch_desc_table());
+        assert_eq!(dispatch(&service, &shared).status_code, TStatusCode::OK.0);
+        reference.fragment.as_mut().unwrap().plan = Some(scan_plan(1, 1));
+        assert_eq!(
+            dispatch(&service, &reference).status_code,
+            TStatusCode::OK.0
+        );
     }
 
     #[test]
@@ -738,11 +1473,9 @@ mod tests {
         let service = SiriusComputeNodeService::new();
         let query_id = TUniqueId::new(4, 2);
 
-        let mut initial = fragment_params(None, Some(desc_table()));
+        let mut initial = supported_fragment();
         initial.params = Some(exec_params(query_id.clone(), TUniqueId::new(4, 3)));
-        service
-            .resolve_descriptor_table(&initial)
-            .expect("cache initial descriptor table");
+        assert_eq!(dispatch(&service, &initial).status_code, TStatusCode::OK.0);
 
         let cached = TDescriptorTable::new(None, Vec::new(), None, Some(true));
         let mut reference = fragment_params(None, Some(cached));
@@ -1062,7 +1795,7 @@ mod tests {
     }
 
     fn desc_table() -> TDescriptorTable {
-        // Generic descriptor table for the single-fragment smoke test.
+        // JobSpec explicitly marks full query-scoped tables as not yet cached.
         TDescriptorTable::new(
             Some(vec![
                 slot(1, 0, 0, "id", scalar_type(TPrimitiveType::BIGINT)),
@@ -1070,7 +1803,7 @@ mod tests {
             ]),
             vec![TTupleDescriptor::new(Some(0), None, None, Some(100), None)],
             Some(vec![table_descriptor(100, "tpch", "users", 2)]),
-            None,
+            Some(false),
         )
     }
 
@@ -1091,7 +1824,7 @@ mod tests {
                 table_descriptor(100, "tpch", "lineitem", 2),
                 table_descriptor(101, "tpch", "orders", 2),
             ]),
-            None,
+            Some(false),
         )
     }
 

@@ -301,6 +301,10 @@ work is exposed by task hints and completion-driven downstream scheduling — pl
 [empty-queue look-ahead](optimizations.md#task-creator-look-ahead-pr-1174).
 There is no `schedule_next_scan_tasks()` or `_priority_scans` walk.
 
+An `EXCHANGE_SOURCE` without a child is a startup candidate: all batches and the end of
+stream may have arrived before the query starts. A paired exchange instead starts from
+the local producer below its `EXCHANGE_SINK`.
+
 ### Dynamic-filter independence
 
 The scheduler is filter-agnostic: it does not inspect hash joins or reorder queued work to advance
@@ -368,7 +372,9 @@ The reservation request size comes from the task's memory-history estimate (`pea
 
 After a task completes:
 
-1. Check whether `pipeline->is_query_terminal()` (RESULT_COLLECTOR, STREAMING_SINK, or COPY_TO_FILE) and the pipeline is finished
+1. Check whether `pipeline->is_query_terminal()` and the pipeline is finished. Terminal sinks
+   are `RESULT_COLLECTOR`, `STREAMING_SINK`, `ARROW_RESULT_COLLECTOR`, `COPY_TO_FILE`, and a
+   plan-root `EXCHANGE_SINK`. A sink under an `EXCHANGE_SOURCE` must still notify its consumer.
 2. If complete: `completion_handler->mark_completed()`
 3. Otherwise, retrieve `output_consumers` — first operators of parent pipelines — and call `task_creator->schedule(consumer)` for each
 
@@ -394,6 +400,8 @@ If `finalize_operator()` throws, the pipeline records the failure under `_status
 rethrows to its caller, which reports the error. The pipeline then stays unfinished: it is not
 finalized again, it never signals completion, and no downstream pipeline can treat its input as
 complete and finish the query in its place.
+
+A plan-root `EXCHANGE_SINK` has no paired source to report a failed stream. If `close()` throws, the sink attempts to abort the exchange and close the remaining targets, then rethrows the first close error to fail the sender's execution. Successful completion ends only that execution; it does not mean remote transfers have drained or the query attempt has ended.
 
 An exhausted LIMIT is the one case where a terminal pipeline finishes without waiting for its
 upstream pipelines, so success can be signalled while an upstream finalize is still running. The

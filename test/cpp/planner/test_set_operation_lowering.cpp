@@ -213,15 +213,12 @@ replicate_plan require_replicate_plan(sirius_physical_operator& plan,
   return {replicate, count_projection, aggregate, union_op};
 }
 
-//! Requires full-row deduplication over a @p join_type join with the declared output and input
-//! types.
-sirius_physical_hash_join& require_distinct_set_operation_plan(
-  sirius_physical_operator& plan,
-  duckdb::JoinType join_type,
-  duckdb::vector<sirius::logical_type> const& types)
+//! Requires @p input to be a full-row deduplication, and returns what it deduplicates.
+sirius_physical_operator& require_full_row_dedup(sirius_physical_operator& input,
+                                                 duckdb::vector<sirius::logical_type> const& types)
 {
-  REQUIRE(plan.type == SiriusPhysicalOperatorType::HASH_GROUP_BY);
-  auto& dedup = plan.Cast<sirius::op::sirius_physical_grouped_aggregate>();
+  REQUIRE(input.type == SiriusPhysicalOperatorType::HASH_GROUP_BY);
+  auto& dedup = input.Cast<sirius::op::sirius_physical_grouped_aggregate>();
   CHECK(dedup.types == types);
   std::vector<int> key_columns(types.size());
   std::iota(key_columns.begin(), key_columns.end(), 0);
@@ -231,13 +228,34 @@ sirius_physical_hash_join& require_distinct_set_operation_plan(
   CHECK(dedup.aggregate_slots.empty());
   CHECK(dedup.local_types == types);
   REQUIRE(dedup.children.size() == 1);
-  REQUIRE(dedup.children[0]->type == SiriusPhysicalOperatorType::HASH_JOIN);
-  auto& join = dedup.children[0]->Cast<sirius_physical_hash_join>();
+  return *dedup.children[0];
+}
+
+//! Requires a @p join_type join with the declared output and input types and nothing above it.
+sirius_physical_hash_join& require_set_operation_join(
+  sirius_physical_operator& plan,
+  duckdb::JoinType join_type,
+  duckdb::vector<sirius::logical_type> const& types)
+{
+  REQUIRE(plan.type == SiriusPhysicalOperatorType::HASH_JOIN);
+  auto& join = plan.Cast<sirius_physical_hash_join>();
   CHECK(join.join_type == join_type);
   REQUIRE(join.children.size() == 2);
   CHECK(join.types == types);
   CHECK(join.children[0]->types == types);
   CHECK(join.children[1]->types == types);
+  return join;
+}
+
+//! `require_set_operation_join` with a full-row deduplication on both inputs.
+sirius_physical_hash_join& require_distinct_set_operation_plan(
+  sirius_physical_operator& plan,
+  duckdb::JoinType join_type,
+  duckdb::vector<sirius::logical_type> const& types)
+{
+  auto& join = require_set_operation_join(plan, join_type, types);
+  require_full_row_dedup(*join.children[0], types);
+  require_full_row_dedup(*join.children[1], types);
   return join;
 }
 
@@ -546,7 +564,7 @@ TEST_CASE_METHOD(set_operation_lowering_fixture,
 
 TEST_CASE_METHOD(
   set_operation_lowering_fixture,
-  "set_operation - INTERSECT lowers to deduplication over a null-safe SEMI hash join",
+  "set_operation - INTERSECT lowers to a null-safe SEMI hash join over deduplicated inputs",
   "[planner][set_operation][isolated_context]")
 {
   auto const types = sirius::from_duckdb_vec({duckdb::LogicalType::INTEGER});
@@ -593,7 +611,7 @@ TEST_CASE_METHOD(set_operation_lowering_fixture,
                                  "SELECT m1.k FROM m m1 JOIN m m2 ON m1.v = m2.v)");
     auto const join_type = keyword == "EXCEPT" ? duckdb::JoinType::ANTI : duckdb::JoinType::SEMI;
     auto& join           = require_distinct_set_operation_plan(*plan, join_type, types);
-    CHECK(join.children[1]->type == SiriusPhysicalOperatorType::CTE);
+    CHECK(join.children[1]->children[0]->type == SiriusPhysicalOperatorType::CTE);
   }
 }
 
@@ -608,7 +626,7 @@ TEST_CASE_METHOD(set_operation_lowering_fixture,
     "INTERSECT "
     "(WITH m AS MATERIALIZED (SELECT k, v FROM ib) SELECT k, v FROM m)");
   auto& join = require_distinct_set_operation_plan(*plan, duckdb::JoinType::SEMI, types);
-  CHECK(join.children[1]->type == SiriusPhysicalOperatorType::CTE);
+  CHECK(join.children[1]->children[0]->type == SiriusPhysicalOperatorType::CTE);
 }
 
 TEST_CASE_METHOD(set_operation_lowering_fixture,
@@ -675,14 +693,30 @@ TEST_CASE_METHOD(set_operation_lowering_fixture,
 {
   auto const types     = sirius::from_duckdb_vec({duckdb::LogicalType::HUGEINT});
   auto const intersect = lower("SELECT sum(k) FROM ia INTERSECT SELECT sum(k) FROM ib");
-  require_distinct_set_operation_plan(*intersect, duckdb::JoinType::SEMI, types);
+  require_set_operation_join(*intersect, duckdb::JoinType::SEMI, types);
   auto const except = lower("SELECT sum(k) FROM ia EXCEPT SELECT sum(k) FROM ib");
-  require_distinct_set_operation_plan(*except, duckdb::JoinType::ANTI, types);
+  require_set_operation_join(*except, duckdb::JoinType::ANTI, types);
 }
 
 TEST_CASE_METHOD(set_operation_lowering_fixture,
-                 "set_operation - EXCEPT lowers to deduplication over a null-safe ANTI hash join",
+                 "set_operation - a distinct input is not deduplicated again",
                  "[planner][set_operation][isolated_context]")
+{
+  auto const types = sirius::from_duckdb_vec({duckdb::LogicalType::INTEGER});
+  for (std::string const distinct : {"SELECT DISTINCT k FROM ia", "SELECT k FROM ia GROUP BY k"}) {
+    INFO(distinct);
+    auto const plan = lower(distinct + " INTERSECT SELECT k FROM ib");
+    auto& join      = require_set_operation_join(*plan, duckdb::JoinType::SEMI, types);
+    CHECK_FALSE(subtree_contains(require_full_row_dedup(*join.children[0], types),
+                                 SiriusPhysicalOperatorType::HASH_GROUP_BY));
+    require_full_row_dedup(*join.children[1], types);
+  }
+}
+
+TEST_CASE_METHOD(
+  set_operation_lowering_fixture,
+  "set_operation - EXCEPT lowers to a null-safe ANTI hash join over deduplicated inputs",
+  "[planner][set_operation][isolated_context]")
 {
   auto const types = sirius::from_duckdb_vec({duckdb::LogicalType::INTEGER});
   auto const plan  = lower("SELECT k FROM ia EXCEPT SELECT k FROM ib");

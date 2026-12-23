@@ -20,7 +20,9 @@
 
 #include <catch.hpp>
 #include <duckdb/main/database_manager.hpp>
+#include <duckdb/planner/operator/logical_dummy_scan.hpp>
 #include <duckdb/transaction/duck_transaction_manager.hpp>
+#include <exec/streaming_fragment.hpp>
 #include <sirius_context.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/scoped_sirius_setting.hpp>
@@ -95,6 +97,23 @@ TEST_CASE_METHOD(PinMvccUpdateFixture,
 
   bool cancel_maintenance = false;
   SECTION("writer GPU execution passes pending maintenance") {}
+  SECTION("the writer can build a fragment without letting pending maintenance in")
+  {
+    // Supply a bound leaf without issuing another statement on the writer's connection.
+    sirius::exec::fragment_spec spec;
+    spec.plan_source = [](duckdb::ClientContext&) {
+      return sirius::exec::bound_plan{
+        duckdb::make_uniq<duckdb::LogicalDummyScan>(duckdb::TableIndex{0}), nullptr};
+    };
+    spec.outputs = {0};
+    sirius::exec::streaming_fragment fragment(*con->context, std::move(spec));
+    CHECK_NOTHROW(fragment.build());
+    auto const after = runtime->admission_counts();
+    CHECK(after.writers == 1);
+    CHECK(after.planners == 0);
+    CHECK(after.maintenance_waiters == 1);
+    CHECK_FALSE(after.maintenance_active);
+  }
   SECTION("waiting maintenance can be interrupted before the writer finishes")
   {
     cancel_maintenance = true;

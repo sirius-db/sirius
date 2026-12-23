@@ -17,7 +17,9 @@
 #include "exec/streaming_fragment.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "exec/execution_driver.hpp"
 #include "helper/type_conversions.hpp"
+#include "log/logging.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -267,10 +269,10 @@ void streaming_fragment::build()
 
     duckdb::unique_ptr<op::sirius_physical_operator> subtree;
     {
-      // create_plan reads the pinned-table registry, which only the slot keeps stable. run()
-      // opens the window and compares this epoch to detect a stale plan.
+      // Shared planning excludes pin changes without draining unrelated execution windows.
+      // run() rechecks the epoch for changes between planning and execution.
       duckdb::SiriusContext::SlotGuard plan_slot(
-        sirius_ctx, _context, sirius::exec::query_admission::access::maintenance);
+        sirius_ctx, _context, sirius::exec::query_admission::access::planning);
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
@@ -291,9 +293,9 @@ void streaming_fragment::build()
   _phase = phase::built;
 }
 
-void streaming_fragment::run()
+duckdb::SiriusContext& streaming_fragment::claim_execution(const char* operation)
 {
-  require_built("run()");
+  require_built(operation);
   switch (_phase.load()) {
     case phase::built: break;
     case phase::run_failed:
@@ -303,13 +305,12 @@ void streaming_fragment::run()
       throw sirius::invalid_input_exception("streaming_fragment: already running");
     default: throw sirius::invalid_input_exception("streaming_fragment: already run");
   }
-  // Waiting on an open input would hold the query window, and so every other query on this
-  // engine, until another thread closed it.
+  // Waiting on an open input could hold the last query slot needed by its producer.
   for (auto id : _session.input_streams()) {
     if (!_session.input_closed(id)) {
-      throw sirius::invalid_input_exception(
-        "streaming_fragment: run() needs every input closed first; input stream " +
-        std::to_string(id) + " is still open");
+      throw sirius::invalid_input_exception(std::string("streaming_fragment: ") + operation +
+                                            " needs every input closed first; input stream " +
+                                            std::to_string(id) + " is still open");
     }
   }
 
@@ -319,34 +320,127 @@ void streaming_fragment::run()
   if (!_phase.compare_exchange_strong(expected, phase::running)) {
     throw sirius::invalid_input_exception("streaming_fragment: already running");
   }
-  std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
+  return sirius_ctx;
+}
+
+void streaming_fragment::run()
+{
+  execute(claim_execution("run()"), std::nullopt);
+  _phase = phase::ran;
+}
+
+void streaming_fragment::start(std::function<void(std::exception_ptr)> on_complete,
+                               cancel_token token)
+{
+  auto& runtime = claim_execution("start()");
+  if (_context.transaction.HasActiveTransaction() || !_context.transaction.IsAutoCommit()) {
+    _phase = phase::built;
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: start() needs an idle connection without a transaction");
+  }
+
+  // Start a fresh query while the caller still owns the idle connection. DuckDB can
+  // leave interrupts suppressed after COMMIT or set after a previous cancellation.
+  // Resetting on the worker could erase an interrupt sent just after submission.
+  auto const previous_interrupt =
+    _context.interrupt_state.exchange(duckdb::ClientInterruptState::NOT_INTERRUPTED);
   try {
-    window.emplace(sirius_ctx, _context, kFragmentQueryLabel);
-    if (sirius_ctx.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
-      throw sirius::invalid_input_exception(
-        "streaming_fragment: a table was pinned or unpinned between build() and run(); "
-        "create a new fragment");
-    }
-    _engine =
-      std::make_unique<sirius::sirius_engine>(_context, window->query_id(), kFragmentQueryLabel);
-    _engine->initialize(std::move(_plan_root));
-    _engine->execute();
-    if (is_result()) { _result = _engine->get_result(); }
-    std::move(*window).finish();
+    _worker = submit_execution(
+      [this, &runtime, host = token.get_token(), local = cancel_token{}](
+        std::stop_token stop) mutable -> std::exception_ptr {
+        // Both signals stop this execution. Only the host may cancel its other listeners.
+        auto cancel = [&local]() noexcept { local.cancel(); };
+        std::stop_callback on_host_cancel(host, cancel);
+        std::stop_callback on_drop(stop, cancel);
+        // Unlike RunFunctionInTransaction, BeginTransaction preserves pending interrupts.
+        auto& transaction = _context.transaction;
+        try {
+          transaction.BeginTransaction();
+          execute(runtime, local);
+          transaction.Commit();
+        } catch (...) {
+          if (transaction.HasActiveTransaction()) {
+            try {
+              transaction.Rollback(nullptr);
+            } catch (...) {
+              log::log_noexcept([] { SIRIUS_LOG_WARN("Fragment rollback failed"); });
+            }
+          }
+          throw;
+        }
+        return {};
+      },
+      [this, notify = std::move(on_complete)](std::exception_ptr error) noexcept {
+        _error = error;
+        if (!error) {
+          _phase = phase::ran;
+        } else if (_phase != phase::run_failed) {
+          // A transaction boundary failed outside the execution window.
+          fail(error);
+        }
+        if (notify) {
+          try {
+            notify(error);
+          } catch (...) {
+            log::log_noexcept([] { SIRIUS_LOG_WARN("Fragment completion callback failed"); });
+          }
+        }
+      });
   } catch (...) {
-    // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
-    poison_outputs(std::current_exception());
-    _result.reset();
-    _phase = phase::run_failed;
-    window.reset();
+    // No worker took ownership. Restore the caller's state before allowing a retry.
+    _context.interrupt_state = previous_interrupt;
+    _phase                   = phase::built;
     throw;
   }
-  if (_result && _result->HasError()) {
-    _phase      = phase::run_failed;
-    auto failed = std::move(_result);
-    failed->ThrowError();
+}
+
+void streaming_fragment::wait()
+{
+  if (!_worker.joinable()) {
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: wait() needs an outstanding start()");
   }
-  _phase = phase::ran;
+  _worker.join();
+  if (_error) { std::rethrow_exception(_error); }
+}
+
+void streaming_fragment::fail(std::exception_ptr error) noexcept
+{
+  poison_outputs(error);
+  _result.reset();
+  _phase = phase::run_failed;
+}
+
+void streaming_fragment::execute(duckdb::SiriusContext& runtime, std::optional<cancel_token> token)
+{
+  // Keep the window alive through the catch so outputs are poisoned before RAII retirement.
+  std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
+  try {
+    execute_once(
+      _plan_root,
+      [&]() -> auto& {
+        return window.emplace(
+          runtime, _context, kFragmentQueryLabel, query_admission::access::query, token);
+      },
+      [&](auto& active) -> sirius::sirius_engine& {
+        if (runtime.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
+          throw sirius::invalid_input_exception(
+            "streaming_fragment: a table was pinned or unpinned between build() and run(); "
+            "create a new fragment");
+        }
+        _engine =
+          std::make_unique<sirius::sirius_engine>(_context, active.query_id(), kFragmentQueryLabel);
+        return *_engine;
+      },
+      [&](auto& engine) {
+        if (is_result()) { _result = engine.get_result(); }
+      },
+      [](auto&, std::exception_ptr) { throw; });
+    if (_result && _result->HasError()) { _result->ThrowError(); }
+  } catch (...) {
+    fail(std::current_exception());
+    throw;
+  }
 }
 
 std::size_t streaming_fragment::relay_from(streaming_fragment& source,
@@ -451,7 +545,10 @@ std::optional<std::shared_ptr<cucascade::data_batch>> streaming_fragment::pull(s
 bool streaming_fragment::drained(stream_id_t id) const
 {
   require_built("drained()");
-  return _session.drained(id);
+  // The sink can close before the worker's transaction finishes. Always validate the id.
+  auto const completed = _phase.load() == phase::ran;
+  auto const drained   = _session.drained(id);
+  return completed && drained;
 }
 
 duckdb::unique_ptr<duckdb::QueryResult> streaming_fragment::take_result()

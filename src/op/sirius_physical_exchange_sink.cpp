@@ -35,6 +35,7 @@
 #include <cucascade/data/data_batch.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -367,28 +368,45 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
 
 void sirius_physical_exchange_sink::on_finalize_operator()
 {
-  // Every worker is told, even after a close to another fails. A failed close aborts the query on
-  // every worker, so no receiver waits for an end that will not come; rethrowing instead would
-  // leave this pipeline half finalized.
-  auto const end_to = [this](exchange::worker_t r) {
+  // A pre-closed streaming source can finalize this sink before set_pipeline() reaches it.
+  // The plan already has parent links, and only a root sink lacks a paired source to report errors.
+  bool const standalone = get_parent_op() == nullptr;
+  std::exception_ptr first_error;
+  auto const close_failed = [&](exchange::worker_t r, char const* reason) {
+    if (standalone && !first_error) { first_error = std::current_exception(); }
+    log::log_noexcept([&] {
+      SIRIUS_LOG_WARN("exchange sink: stream {} not closed to worker {}: {}", _stream, r, reason);
+    });
+    try {
+      _service->abort(exchange::query_of(_stream), reason);
+    } catch (std::exception const& e) {
+      log::log_noexcept(
+        [&] { SIRIUS_LOG_WARN("exchange sink: stream {} not aborted: {}", _stream, e.what()); });
+    } catch (...) {
+      log::log_noexcept(
+        [&] { SIRIUS_LOG_WARN("exchange sink: stream {} not aborted: unknown error", _stream); });
+      if (!standalone) { throw; }
+    }
+  };
+  auto const end_to = [&](exchange::worker_t r) {
     try {
       _service->close(_stream, r);
     } catch (std::exception const& e) {
-      SIRIUS_LOG_WARN("exchange sink: stream {} not closed to worker {}: {}", _stream, r, e.what());
-      try {
-        _service->abort(exchange::query_of(_stream), e.what());
-      } catch (std::exception const& abort_error) {
-        SIRIUS_LOG_WARN("exchange sink: stream {} not aborted: {}", _stream, abort_error.what());
-      }
+      close_failed(r, e.what());
+    } catch (...) {
+      // A paired sink must not replace a non-standard exception with a generic abort.
+      if (!standalone) { throw; }
+      close_failed(r, "unknown error");
     }
   };
   if (_spec.routing == exchange_spec::mode::gather) {
     end_to(_spec.target);
-    return;
+  } else {
+    for (exchange::worker_t r = 0; r < _service->world_size(); ++r) {
+      end_to(r);
+    }
   }
-  for (exchange::worker_t r = 0; r < _service->world_size(); ++r) {
-    end_to(r);
-  }
+  if (first_error) { std::rethrow_exception(first_error); }
 }
 
 }  // namespace sirius::op

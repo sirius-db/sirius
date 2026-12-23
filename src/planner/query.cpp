@@ -52,10 +52,14 @@ void query::build_indices()
       // It may return WAITING on that first hint (no batch has arrived yet); the
       // on_data hook wired in set_pipeline() re-schedules it when the first push lands.
       // GENERATOR (sirius_generate) is input-free like GPU_VALUES and needs the same kickoff.
+      // A childless exchange has no local producer to start it, and even EOS may already
+      // have arrived before the scheduler starts.
       if (source->type == op::SiriusPhysicalOperatorType::GPU_SCAN ||
           source->type == op::SiriusPhysicalOperatorType::GPU_VALUES ||
           source->type == op::SiriusPhysicalOperatorType::GENERATOR ||
-          source->type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
+          source->type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE ||
+          (source->type == op::SiriusPhysicalOperatorType::EXCHANGE_SOURCE &&
+           source->children.empty())) {
         _scan_operators.push_back(source.get());
       }
     }
