@@ -170,7 +170,7 @@ class FixtureTests(unittest.TestCase):
             def manifest():
                 return run("sha256sum", *sorted(fixtures), *configs)
 
-            def check(expected=None):
+            def check(expected=None, *, native=False):
                 subprocess.run(["tar", "-cf", bundle, "-C", package, "."], check=True)
                 with tempfile.TemporaryDirectory(dir=root) as job:
                     (Path(job) / bundle.name).hardlink_to(bundle)
@@ -186,6 +186,7 @@ class FixtureTests(unittest.TestCase):
                             "REPORT_DIR": job,
                             "CONDA_PREFIX": job,
                             "PAIMON_REVISION": "sdk",
+                            "PAIMON_NATIVE": str(int(native)),
                             "RUNTIME_SHA": run("sha256sum", bundle).decode().split()[0],
                         },
                     )
@@ -237,6 +238,7 @@ class FixtureTests(unittest.TestCase):
             marker = package / "physical-read-plan"
             marker.touch()
             check(["--planner-read-plan"])
+            check(native=True)  # Missing SQL routing must not select planner-only.
             marker.unlink()
             # A corrupt checkout and a matching bad inventory must still fail.
             write(fixtures[-1], "wrong")

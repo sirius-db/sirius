@@ -6,7 +6,6 @@ from collections import Counter
 import json
 from pathlib import Path
 
-import duckdb
 
 from corpus_checks import digest
 from direct_decode import check, number, require, unique_object
@@ -116,6 +115,8 @@ def check_first_writes(table, flat):
     # conflicting insert in the original level-zero file before compaction.
     files = [str(p) for p in table.rglob("*.parquet")]
     partition = "10" if flat else "p"
+    import duckdb
+
     with duckdb.connect(config={"threads": 1}) as db:
         rows = db.execute(
             f"SELECT {partition}, _SEQUENCE_NUMBER, _VALUE_KIND, k, v "
@@ -142,6 +143,39 @@ def check_inputs(root, inventory):
         files and sorted(expected) == sorted([v, k] for k, v in files.items()),
         "warehouse differs from writer inventory",
     )
+
+
+def projections_for(name, names, rows, latest):
+    projections = [("full", names[::-1], "", rows)]
+    if latest and "p" in names:
+        key = "q" if name == "append_multi" else "p"
+        selected = [r for r in rows if r[-1] == 10]
+        projections.extend(
+            [
+                ("partial", "vk", f"{key} = 10", selected),
+                ("miss", "kv", f"{key} = 999", []),
+                ("outside", "kv", f"{key} NOT BETWEEN 11 AND 20", selected),
+                ("unknown", "kv", f"{key} NOT IN (20, NULL)", []),
+                ("distinct", "kv", f"{key} IS DISTINCT FROM 20", selected),
+                (
+                    "either",
+                    "kv",
+                    f"{key} = 10 OR v = 209",
+                    [r for r in rows if r[-1] == 10 or r[1] == 209],
+                ),
+                (
+                    "residual",
+                    "k",
+                    f"{key} = 10 AND v = 102",
+                    [r for r in selected if r[1] == 102],
+                ),
+            ]
+        )
+        if name == "append_multi":
+            projections.append(("null_partition", "kv", "p IS NULL", selected))
+        if name.startswith("append"):
+            projections.append(("partition_only", names[2:], "", rows))
+    return projections
 
 
 def cases(root):
@@ -189,24 +223,7 @@ def cases(root):
             if not rows:
                 continue  # No visible files before lookup. This cannot prove pruning.
             source = scan_sql(table, snapshot)
-            projections = [("full", names[::-1], "", rows)]
-            if snapshot == last and "p" in names:
-                key = "q" if name == "append_multi" else "p"
-                selected = [r for r in rows if r[-1] == 10]
-                projections.extend(
-                    [
-                        ("partial", "vk", f"{key} = 10", selected),
-                        ("miss", "kv", f"{key} = 999", []),
-                        (
-                            "residual",
-                            "k",
-                            f"{key} = 10 AND v = 102",
-                            [r for r in selected if r[1] == 102],
-                        ),
-                    ]
-                )
-                if name.startswith("append"):
-                    projections.append(("partition_only", names[2:], "", rows))
+            projections = projections_for(name, names, rows, snapshot == last)
             for label, fields, predicate, answer in projections:
                 sql = f"SELECT {', '.join(fields)} FROM {source}"
                 if predicate:

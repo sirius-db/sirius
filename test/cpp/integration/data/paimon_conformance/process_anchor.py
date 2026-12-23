@@ -2,6 +2,7 @@
 
 import os
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -11,7 +12,7 @@ LAUNCH_FAILED = b"L"
 CHILD_STATUS = struct.Struct("!Ii")
 
 
-def main():
+def run():
     control, status = int(sys.argv[1]), int(sys.argv[2])
     # This helper is the session/group leader. The C++ command stays in that
     # group, but cannot inherit either private channel.
@@ -23,7 +24,8 @@ def main():
     else:
         while child.poll() is None:
             if select.select([control], [], [], 0.02)[0]:
-                os.read(control, 1)
+                if not os.read(control, 1):
+                    return
                 # Single reaper: an unreaped direct child still reserves its PID.
                 child.kill()
                 break
@@ -37,6 +39,20 @@ def main():
     # the anchor's eventual SIGKILL into a C++ result.
     while os.read(control, 1):
         pass
+
+
+def main():
+    # Only the private session leader can safely tear down its own group.
+    if os.getsid(0) != os.getpid() or os.getpgrp() != os.getpid():
+        raise RuntimeError("Expected a dedicated session")
+    try:
+        run()
+    except BrokenPipeError:
+        pass
+    finally:
+        # EOF, lost result pipe or a fatal helper error. The parent normally
+        # kills the group itself while this anchor is still waiting.
+        os.killpg(0, signal.SIGKILL)
 
 
 if __name__ == "__main__":

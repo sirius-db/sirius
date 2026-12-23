@@ -255,18 +255,35 @@ generated case list qualifies a GPU route.
 
 ### Direct SQL and forced-CPU pair
 
-The stock SDK job discovers both hidden groups and reports their execution
-as `NOT RUN`. Direct execution requires physical planning, native scan and
-the SQL connector. By default the launcher also requires an instrumented SDK
-that observes row reads through `SIRIUS_PAIMON_TRACE` and writes the adjacent
-`.sdk` counters.
-Use the same SDK runner with the installed library directory on the loader
-path and a signed provider installed in the current home.
+The stock SDK job discovers the two hidden groups and reports execution as
+`NOT RUN`. On a checkout with native scan, DV, MOR, physical planning and
+SQL routing, select **Integration → Run workflow → native** to require
+both groups using the pinned shared descriptor SDK. A missing prerequisite
+fails this profile. Normal pull request and scheduled jobs retain the
+stock SDK. The two direct groups check the committed nonempty append
+snapshots on a single GPU with a direct scan-to-collector plan. They do
+not qualify empty plans, filters, joins, retries or keyed scans.
+
+For a local descriptor build, use the same signed provider installation
+and canonical paths as below. Put the full source commit IDs for `base`,
+`head`, `sirius`, `duckdb` and `paimon_sdk` in a JSON object. The driver
+uses this build record and hashes the binary, signed provider, shared
+runtime, fixtures and each generated config before execution. Local
+hashes alone do not establish build provenance.
 
 ```bash
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_tests.py \
-  build/release/test/cpp/sirius_unittest build/paimon-direct --read-plan --sql-policy session
+  build/release/test/cpp/sirius_unittest build/paimon-direct --read-plan --sql-policy session \
+  --descriptor-revisions "$REVISIONS_JSON"
 ```
+
+Set `SIRIUS_PAIMON_TEST_EXTENSION` to the signed extension and
+`SIRIUS_TEST_PAIMON_SDK_LIB_DIR` to the shared library directory on the
+loader path. Set `SIRIUS_PAIMON_KEYED_DB` to the absolute database directory
+containing the history and mor fixtures to require the separate signed
+capability case. Without these keyed inputs that case is reported as
+`NOT RUN`. Omit `--descriptor-revisions` only for an instrumented SDK that
+writes the adjacent `.sdk` reader counters at normal exit.
 
 Enable `SIRIUS_PAIMON_NATIVE_SCAN`, `SIRIUS_PAIMON_DV`, and `SIRIUS_PAIMON_MOR`
 for this command. It requires physical planning, file mapping and merge

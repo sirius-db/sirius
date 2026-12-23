@@ -12,6 +12,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from run_paimon_sdk_tests import (
+    SHARED_NATIVE_MODULES,
     GROUPS,
     CASES,
     HISTORY_CASES,
@@ -253,7 +254,7 @@ if not listing:
     doc.set("xml-format-version", "3")
     doc.set("filters", tag if mode != "wrong-filter" else "[other]")
 tags = "[other]" + tag + "[more]"
-if tag == "[paimon_signed_sql]" and mode != "signed-visible":
+if tag in ("[paimon_signed_sql]", "[paimon_signed_capabilities]") and mode != "signed-visible":
     tags = "[.]" + tag
 if tag in ("[paimon_e2e]", "[paimon_e2e_history]"):
     assert listing
@@ -311,7 +312,11 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             if mode.startswith("physical-"):
                 policy = "bound"
                 options = [
-                    "--planner-read-plan" if mode == "physical-planner" else "--read-plan"
+                    (
+                        "--planner-read-plan"
+                        if mode == "physical-planner"
+                        else "--read-plan"
+                    )
                 ]
                 plan = names["[paimon_append_plan]"]
                 plan.remove(
@@ -329,6 +334,32 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 ]
                 if mode == "physical-omit":
                     names["[paimon_read_plan]"][0] = "unrelated replacement"
+            extra_env = {}
+            if mode == "physical-session":
+                policy = "session"
+                names["[paimon_signed_capabilities]"] = [
+                    "Paimon native SQL requires the selected keyed reader before admission"
+                ]
+                revisions = root / "revisions.json"
+                revisions.write_text(
+                    json.dumps(
+                        dict.fromkeys(
+                            ("base", "head", "duckdb", "sirius", "paimon_sdk"), "a" * 40
+                        )
+                    )
+                )
+                options.extend(["--descriptor-revisions", str(revisions)])
+                for file in [
+                    "libpaimon.so",
+                    "provider",
+                    *SHARED_NATIVE_MODULES.values(),
+                ]:
+                    (root / file).write_bytes(b"not an ELF")
+                extra_env = dict(
+                    SIRIUS_PAIMON_KEYED_DB=str(root),
+                    SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(root.resolve()),
+                    SIRIUS_PAIMON_TEST_EXTENSION=str(root.resolve() / "provider"),
+                )
             if policy == "session":
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
             names["[paimon_e2e]"] = sorted(CASES)
@@ -346,6 +377,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 ],
                 env={
                     **os.environ,
+                    **extra_env,
                     "MODE": mode,
                     "CASE_NAMES": json.dumps(names),
                     "GITHUB_STEP_SUMMARY": str(root / "summary"),
@@ -367,9 +399,24 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 self.assertTrue((reports / group / "discover.xml").exists())
                 self.assertFalse((reports / group / "run.xml").exists())
                 self.assertFalse((root / "summary").exists())
+            elif mode == "physical-session":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(
+                    (reports / "capabilities/run.xml").is_file(), result.stderr
+                )
+                (attempt,) = (reports / "pair").glob("run-*/report.json")
+                report = json.loads(attempt.read_text())
+                self.assertEqual(report["sdk_mode"], "descriptor")
+                self.assertEqual(report["state"], "FAIL")
+                self.assertEqual(
+                    report["inputs"]["runtime_images"]["sdk"], "paimon_sdk"
+                )
+                self.assertFalse((root / "summary").exists())
             elif mode == "physical-omit":
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("required Catch2 cases were not discovered", result.stderr)
+                self.assertIn(
+                    "required Catch2 cases were not discovered", result.stderr
+                )
                 self.assertFalse((reports / "read-plan/run.xml").exists())
                 self.assertFalse((root / "summary").exists())
             elif mode.startswith("physical-"):
@@ -404,6 +451,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
         for mode in (
             "ok",
             "physical-full",
+            "physical-session",
             "physical-omit",
             "physical-planner",
             "hidden-empty",

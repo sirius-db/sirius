@@ -119,15 +119,31 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
   std::map<std::string, std::vector<quent_event const*>> tasks;
   for (auto const& e : events)
     if (e.entity == "Task") tasks[e.id].push_back(&e);
+  std::map<std::string, std::uint64_t> batch_births, batch_deaths;
   std::map<std::uint64_t, std::uint64_t> constructed_batches;
   for (auto const& event : events) {
-    if (event.entity != "DataBatch" || event.kind != "Constructed") continue;
+    if (event.entity != "DataBatch") continue;
+    if (event.kind == "Destructed") {
+      if (!batch_deaths.emplace(event.id, event.timestamp).second)
+        throw std::runtime_error("Duplicate batch destruction");
+      continue;
+    }
+    if (event.kind != "Constructed") continue;
+    if (!batch_births.emplace(event.id, event.timestamp).second)
+      throw std::runtime_error("Duplicate batch creation");
     if (qref(qfield(event.body, "producer_pipeline_id")) != pipeline)
       throw std::runtime_error("Another data batch producer in isolated telemetry");
     auto const id = quint(qfield(event.body, "data_batch_id"));
     if (quint(qfield(event.body, "seq")) != 0 ||
         !constructed_batches.emplace(id, event.timestamp).second)
       throw std::runtime_error("Ambiguous measured pipeline data batch");
+  }
+  if (batch_births.size() != batch_deaths.size())
+    throw std::runtime_error("Unbalanced batch lifetime");
+  for (auto const& [id, birth] : batch_births) {
+    auto death = batch_deaths.find(id);
+    if (death == batch_deaths.end() || death->second < birth)
+      throw std::runtime_error("Invalid batch lifetime");
   }
   std::size_t observed_tasks = 0;
   std::set<std::uint64_t> scan_devices, collected_batches;
@@ -342,6 +358,8 @@ gpu_window require_gpu(std::string const& log,
       } else {
         if (query.empty() || pool_end || pool_device != device)
           throw std::runtime_error("GPU pool end lacks a matching begin");
+        if (match[7] != "0" || match[9] != "0")
+          throw std::runtime_error("Unreleased GPU pool bytes at QueryEnd");
         pool_end = true;
       }
     } else if (std::regex_match(line, match, physical_pipeline)) {

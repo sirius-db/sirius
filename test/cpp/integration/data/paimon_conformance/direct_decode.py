@@ -165,6 +165,8 @@ def check_execution(
     check_positions(physical)
     check_positions(origins[pos][0] for pos in physical)
     require([origins[pos][1] for pos in physical] == inventory, "wrong source files")
+    (budget,) = end["budgets"]
+    check(budget, scan_id=scan, sdk_current_bytes=0)
     if descriptor:
         require(explicit, "missing descriptor source coordinates")
         check(
@@ -179,8 +181,6 @@ def check_execution(
             <= number(bind, "sdk_pool_bytes", 1),
             "invalid SDK planning pool",
         )
-        (budget,) = end["budgets"]
-        check(budget, scan_id=scan, sdk_current_bytes=0)
         require(
             peak <= number(budget, "sdk_peak_bytes") <= bind["sdk_pool_bytes"],
             "invalid SDK peak",

@@ -35,19 +35,20 @@ class recorded_sql_log {
     sirius::log::set_sink(current_, sirius::log::level::debug);
   }
 
-  ~recorded_sql_log() { sirius::log::set_sink(std::move(previous_)); }
+  ~recorded_sql_log() { restore(); }
   recorded_sql_log(recorded_sql_log const&)            = delete;
   recorded_sql_log& operator=(recorded_sql_log const&) = delete;
 
   std::string retain()
   {
+    restore();
     auto const records = current_->records();
     for (auto const& record : records) {
       // Only analysis selects production records. Keep every message, with site.
       output_ << '[' << record.file << ':' << record.line << "] " << record.message << '\n';
     }
     output_.close();
-    REQUIRE(output_);
+    if (!output_) throw std::runtime_error("Cannot retain measured SQL log");
     std::string messages;
     for (auto const& record : records) {
       messages += record.message;
@@ -57,6 +58,10 @@ class recorded_sql_log {
   }
 
  private:
+  void restore()
+  {
+    if (previous_) sirius::log::set_sink(std::move(previous_));
+  }
   std::ofstream output_;
   std::shared_ptr<sirius::log::sink> previous_;
   std::shared_ptr<sirius::test::recording_log_sink> current_;
@@ -184,7 +189,12 @@ void qualify_append_snapshot(bool gpu,
       } catch (...) {
         query_error = std::current_exception();
       }
-      messages = capture.retain();
+      try {
+        messages = capture.retain();
+      } catch (...) {
+        if (!query_error) throw;
+        WARN("SQL log retention also failed");
+      }
       if (query_error) std::rethrow_exception(query_error);
     }
     auto const end = trace_size();

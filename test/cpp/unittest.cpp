@@ -209,12 +209,14 @@ int main(int argc, char* argv[])
   auto log_sink = sirius::log::make_spdlog_owning_sink({Config::LOG_DIR, flush});
   sirius::log::set_sink(std::move(log_sink), lvl);
 
+  Catch::Session session;
+  if (auto result = session.applyCommandLine(argc, argv)) { return result; }
+  if (session.configData().listTests) { return session.run(); }
+
   // This child must register a replacement before the first Sirius load. Even creating a
   // paused shared_test_env below would initialize the process-wide callback cache too early.
   auto const* preload_child = std::getenv("SIRIUS_REGISTRY_PRELOAD_CHILD");
   if (preload_child && std::string(preload_child) == "1") {
-    Catch::Session session;
-    session.applyCommandLine(argc, argv);
     return exit_code_after_compile_failures(session.run());
   }
 
@@ -264,8 +266,6 @@ int main(int argc, char* argv[])
     return EXIT_FAILURE;
   }
 
-  Catch::Session session;
-  session.applyCommandLine(argc, argv);
   int result = exit_code_after_compile_failures(session.run());
 
   sirius::test::shutdown_s3_test_env();
@@ -278,7 +278,8 @@ int main(int argc, char* argv[])
   std::fflush(stderr);
   // The SDK closes its process trace in a static destructor. Only the isolated
   // Paimon qualification runs need normal teardown to collect that evidence.
-  if (auto const* trace = std::getenv("SIRIUS_PAIMON_TRACE"); trace && *trace) {
+  if (auto const* counters = std::getenv("SIRIUS_TEST_SDK_EXIT_COUNTERS");
+      counters && std::string(counters) == "1") {
     auto const& filters = session.config().getTestsOrTags();
     if (filters.size() == 1 &&
         (filters.front() == "[paimon_e2e]" || filters.front() == "[paimon_e2e_history]")) {

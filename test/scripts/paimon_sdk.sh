@@ -82,8 +82,15 @@ elif [[ "$phase" == build ]]; then
   git -C "$sdk_source" fetch --depth=1 https://github.com/apache/paimon-cpp.git "$PAIMON_REVISION"
   git -C "$sdk_source" checkout --detach FETCH_HEAD
   test "$(git -C "$sdk_source" rev-parse HEAD)" = "$PAIMON_REVISION"
-  # The stock dependency recipes verify the archives against versions.txt.
-  grep -Fx 'PAIMON_ARROW_BUILD_VERSION=17.0.0' "$sdk_source/third_party/versions.txt"
+  arrow=17.0.0
+  features=()
+  if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
+    test -n "$native" && test -n "$session" || exit 1
+    arrow=26.0.1
+    features=(-DSIRIUS_PAIMON_NATIVE_SCAN=ON -DSIRIUS_PAIMON_DV=ON -DSIRIUS_PAIMON_MOR=ON
+              -DSIRIUS_PAIMON_ARROW_INCLUDE_DIR="$sdk_build/arrow_ep-install/include")
+  fi
+  grep -Fx "PAIMON_ARROW_BUILD_VERSION=$arrow" "$sdk_source/third_party/versions.txt"
   cp "$sdk_source/third_party/versions.txt" "$REPORT_DIR/sdk-versions.txt"
   # Allow the pinned pre-CMake-4 dependency recipes to configure under Pixi's CMake.
   export CMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -102,7 +109,7 @@ elif [[ "$phase" == build ]]; then
   export LD_LIBRARY_PATH="$sdk_prefix/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   sirius_build="$PAIMON_CI_ROOT/sirius-build"
   sdk_lib="$PAIMON_CI_ROOT/install/lib"
-  cmake --preset release -B "$sirius_build" \
+  cmake --preset release -B "$sirius_build" "${features[@]}" \
     -DSIRIUS_DUCKDB_SOURCE_DIR="$PWD/duckdb" -DSIRIUS_TPCH_HAVOC=OFF \
     -DCMAKE_CUDA_ARCHITECTURES:STRING=75 \
     -DSIRIUS_BUILD_TESTS=ON -DSIRIUS_ENABLE_PAIMON_SDK:BOOL=ON -DPaimon_DIR="$sdk_lib/cmake/Paimon" \
@@ -126,6 +133,20 @@ elif [[ "$phase" == build ]]; then
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
     if [[ -f physical-read-plan ]]; then
       sha256sum physical-read-plan >> runtime.sha256
+    fi
+    if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
+      test -f physical-read-plan
+      for flag in NATIVE_SCAN DV MOR; do
+        grep -Fx "SIRIUS_PAIMON_$flag:BOOL=ON" "$sirius_build/CMakeCache.txt"
+      done
+      checkout=$(cat sirius-revision.txt)
+      duckdb=$(git -C "$GITHUB_WORKSPACE/duckdb" rev-parse HEAD)
+      test "$duckdb" = "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD:duckdb)"
+      # Manual dispatch tests the checked-out commit, not a PR merge ref.
+      test "$GITHUB_EVENT_NAME" = workflow_dispatch
+      printf '{"base":"%s","head":"%s","sirius":"%s","duckdb":"%s","paimon_sdk":"%s"}\n' \
+        "$checkout" "$checkout" "$checkout" "$duckdb" "$PAIMON_REVISION" > descriptor-revisions.json
+      sha256sum descriptor-revisions.json >> runtime.sha256
     fi
     cp runtime.sha256 "$REPORT_DIR/"
     tar -cf "$bundle" .
@@ -167,15 +188,18 @@ elif [[ "$phase" == test ]]; then
     git ls-files --error-unmatch -- "${sql[@]}" >/dev/null
     args+=(--sql-policy session)
     install_provider
-  elif grep -F contains_paimon_scan src/transparent/plan_source_policy.hpp >/dev/null; then
+  elif git grep -q -F '[paimon_sql_policy]' HEAD -- test/cpp/transparent/test_plan_source_policy.cpp; then
     args+=(--sql-policy bound)
     install_provider
   else
     test "$?" = 1
     echo "SQL policy and signed joins: NOT RUN (no bound-scan veto)"
   fi
-  if [[ -f "$runtime/physical-read-plan" ]]; then
-    # This CI build enables the planner only. Native scans require a separate build.
+  if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
+    test -n "$session"
+    test -f "$runtime/physical-read-plan"
+    args+=(--read-plan --descriptor-revisions "$runtime/descriptor-revisions.json")
+  elif [[ -f "$runtime/physical-read-plan" ]]; then
     args+=(--planner-read-plan)
   fi
   python test/scripts/run_paimon_sdk_tests.py "${args[@]}" \

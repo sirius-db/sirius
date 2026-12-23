@@ -118,12 +118,9 @@ jobs:
           set -eo pipefail
           corpus=test/cpp/integration/data/paimon_conformance
           python3 "$corpus/build_extension.py" --check-only --duckdb sirius-duckdb/build/release/duckdb
-          build/release/test/cpp/sirius_extension_host '[paimon_signed_cpu]' --list-tests --reporter xml |
-            tee build/release/paimon-signed-discovery.xml |
-            PYTHONPATH="$corpus" python3 -c '
-          import sys
-          from run_e2e import SIGNED_CPU_CASES, SIGNED_CPU_SELECTOR, verify_discovery
-          print(verify_discovery(sys.stdin.buffer.read(), SIGNED_CPU_CASES, SIGNED_CPU_SELECTOR))'
+          xml=build/release/paimon-signed-discovery.xml
+          build/release/test/cpp/sirius_extension_host '[paimon_signed_cpu]' --list-tests --reporter xml --out "$xml"
+          python3 "$corpus/run_e2e.py" --check-signed-discovery "$xml"
 
       - name: Test NVRTC device runtime compilation without a GPU
         run: |

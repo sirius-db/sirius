@@ -280,7 +280,10 @@ def validate_descriptor_abi(backend, sdk):
     )
     symbols = {}
     for role, kind, table in (("backend", "U", backend), ("sdk", "T", sdk)):
-        if "paimon::ReadPlanBuilder" in table or "paimon::SplitReadDescriptor::Create(" in table:
+        if (
+            "paimon::ReadPlanBuilder" in table
+            or "paimon::SplitReadDescriptor::Create(" in table
+        ):
             raise ValueError(f"Obsolete or private Paimon descriptor ABI in {role}")
         symbols[role] = []
         for name in names:
@@ -754,6 +757,7 @@ def main(argv=None):
                 )
         env = os.environ.copy()
         env.pop("SIRIUS_PAIMON_TRACE", None)
+        env.pop("SIRIUS_TEST_SDK_EXIT_COUNTERS", None)
         env.pop("SIRIUS_PAIMON_RUNTIME_IDENTITY", None)
         if not signed_cpu:
             if "SIRIUS_PAIMON_E2E_ARTIFACTS" not in os.environ:
@@ -852,6 +856,8 @@ def main(argv=None):
             if os.path.lexists(trace) or os.path.lexists(sdk):
                 raise ValueError("existing trace before execution")
             env["SIRIUS_PAIMON_TRACE"] = str(trace)
+            if not args.descriptor_sdk:
+                env["SIRIUS_TEST_SDK_EXIT_COUNTERS"] = "1"
             report["direct_decode"] = "FAIL"
         report["argv"] = command
         if require_identity:
@@ -991,5 +997,17 @@ def main(argv=None):
     return status
 
 
+def check_signed_discovery(path):
+    found = read_discovery(
+        path, SIGNED_CPU_SELECTOR, len(SIGNED_CPU_CASES), SIGNED_CPU_CASES
+    )
+    if found.keys() != SIGNED_CPU_CASES:
+        raise ValueError("Unexpected signed CPU cases")
+    print(f"Signed CPU discovery: {len(found)}")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-signed-discovery":
+        check_signed_discovery(sys.argv[2])
+        sys.exit(0)
     raise SystemExit(main())

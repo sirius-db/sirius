@@ -29,12 +29,15 @@ struct response {
 
 using columns = std::vector<column>;
 struct arrow_fields {
+  columns owned;
   std::vector<std::string> metadata;
   std::vector<ArrowSchema> fields;
   std::vector<ArrowSchema*> children;
   static inline int live = 0;
-  explicit arrow_fields(columns const& cols) : metadata(cols.size()), fields(cols.size())
+  explicit arrow_fields(columns const& source)
+    : owned(source), metadata(source.size()), fields(source.size())
   {
+    auto const& cols = owned;
     for (size_t i = 0; i < cols.size(); ++i) {
       auto& f     = fields[i];
       auto& data  = metadata[i];
@@ -49,7 +52,7 @@ struct arrow_fields {
       f.format   = cols[i].format.c_str();
       f.flags    = cols[i].nullable ? ARROW_FLAG_NULLABLE : 0;
       f.metadata = data.data();
-      f.release  = [](ArrowSchema*) {};
+      f.release  = [](ArrowSchema* child) { child->release = nullptr; };
       children.push_back(&f);
     }
     ++live;
@@ -66,10 +69,25 @@ response<std::unique_ptr<ArrowSchema>> export_schema(columns const& cols, bool f
   root->n_children   = cols.size();
   root->children     = owner->children.data();
   root->release      = [](ArrowSchema* schema) {
+    for (int64_t i = 0; i < schema->n_children; ++i) {
+      auto* child = schema->children[i];
+      if (child->release) child->release(child);
+    }
     delete static_cast<arrow_fields*>(schema->private_data);
     schema->release = nullptr;
   };
   return {std::move(root)};
+}
+TEST_CASE("Exported schema owns temporary column metadata", "[paimon_read_plan]")
+{
+  auto schema = export_schema(columns{{0, "long temporary column outside SSO", "l", false}}).data;
+  auto* child = schema->children[0];
+  CHECK(std::string(child->name) == "long temporary column outside SSO");
+  CHECK(std::string(child->format) == "l");
+  child->release(child);
+  CHECK(child->release == nullptr);
+  schema->release(schema.get());
+  CHECK(schema->release == nullptr);
 }
 struct bitmap {
   std::vector<int64_t> values;
@@ -520,7 +538,7 @@ TEST_CASE("Physical plan checks independence and every file before dispatch", "[
   }
   SECTION("RAW selection is deferred only with the mask decoder")
   {
-    second.rows.data.type          = kind::INCLUDE;
+    second.rows.data.type                    = kind::INCLUDE;
     second.rows.data.bitmap.emplace().values = {2};
     CHECK_FALSE(plan.accepted());
     second.rows.failed = true;

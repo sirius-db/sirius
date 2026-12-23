@@ -83,7 +83,7 @@ void append_rows(ArrowSchema const& schema, ArrowArray const& array, std::vector
     auto& [key, value] = rows.emplace_back();
     std::memcpy(
       &key, static_cast<uint8_t const*>(id.buffers[1]) + i * sizeof(int64_t), sizeof(int64_t));
-    if (!bits || (bits[0] & (1u << i))) {
+    if (!bits || (bits[i / 8] & (1u << (i % 8)))) {
       std::memcpy(&value.emplace(),
                   static_cast<uint8_t const*>(amount.buffers[1]) + i * sizeof(__int128),
                   sizeof(__int128));

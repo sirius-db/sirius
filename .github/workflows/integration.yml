@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/integration.yml"
+      - "CMakeLists.txt"
       - "cmake/*paimon*"
       - "cmake/sirius-tests.cmake"
       - "cmake/sirius-test-sources.cmake"
@@ -32,6 +33,11 @@ on:
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
+    inputs:
+      native:
+        description: Require descriptor SDK, native scan, DV, MOR and signed SQL
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,7 +51,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  PAIMON_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
+  PAIMON_NATIVE: ${{ inputs.native && '1' || '0' }}
+  PAIMON_REVISION: ${{ inputs.native && '7208be66c293ae66908d4c8262137dfb33ac076b' || '9520864cb8b222a671eda24cf6c56b48231d63e5' }}
   GIT_LFS_SKIP_SMUDGE: "1"
 
 jobs:

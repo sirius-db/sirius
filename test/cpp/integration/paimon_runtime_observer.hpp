@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -90,6 +91,7 @@ inline image read_image(std::filesystem::path const& path, file const& input)
     throw std::runtime_error("Cannot initialize observer image digest");
   for (off_t offset = 0; offset < status.st_size;) {
     auto count = ::pread(input.get(), buffer.data(), buffer.size(), offset);
+    if (count == -1 && errno == EINTR) continue;
     if (count <= 0 || count > status.st_size - offset ||
         EVP_DigestUpdate(context.get(), buffer.data(), count) != 1)
       throw std::runtime_error("Cannot hash observer image: " + path.string());

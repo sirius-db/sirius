@@ -13,7 +13,13 @@ import sys
 CORPUS = Path(__file__).resolve().parents[1] / "cpp/integration/data/paimon_conformance"
 sys.path.insert(0, str(CORPUS))
 from catch_reports import read_discovery, verify_execution  # noqa: E402
-from run_e2e import CASES, HISTORY_CASES  # noqa: E402
+from run_e2e import (
+    CASES,
+    HISTORY_CASES,
+    SHARED_NATIVE_MODULES,
+    digest,
+    unique_object,
+)  # noqa: E402
 
 
 PLAN_CASES = {
@@ -30,6 +36,7 @@ PLAN_CASES = {
 }
 
 READ_PLAN_CASES = {
+    "Exported schema owns temporary column metadata",
     "One snapshot maps two writer schemas before visibility and residual projection",
     "Admitted RAW layouts preserve partition values, grants and cancellation",
     "A zero-column physical projection preserves the verified row domain",
@@ -78,7 +85,37 @@ GROUPS = {
 }
 
 
-def run_direct(binary, reports):
+def descriptor_receipt(binary, config, revisions, env):
+    lib = Path(env["SIRIUS_TEST_PAIMON_SDK_LIB_DIR"])
+    paths = {
+        "duckdb_host": binary,
+        "sirius": binary,
+        "paimon_provider": Path(env["SIRIUS_PAIMON_TEST_EXTENSION"]),
+        "paimon_sdk": lib / "libpaimon.so",
+        "config": config,
+        "fixture_manifest": CORPUS / "manifest.json",
+        **{role: lib / name for role, name in SHARED_NATIVE_MODULES.items()},
+    }
+    receipt = {
+        "revisions": revisions,
+        "runtime_images": {
+            "host": "duckdb_host",
+            "backend": "duckdb_host",
+            "provider": "paimon_provider",
+            "sdk": "paimon_sdk",
+            **{role: role for role in SHARED_NATIVE_MODULES},
+        },
+        "artifacts": {
+            role: {"path": str(path), "sha256": digest(path)}
+            for role, path in paths.items()
+        },
+    }
+    path = config.with_name("descriptor-inputs.json")
+    path.write_text(json.dumps(receipt, indent=2))
+    return path
+
+
+def run_direct(binary, reports, revisions):
     """Use the same installed binary and provider as the signed SQL controls."""
     with binary.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -100,10 +137,15 @@ def run_direct(binary, reports):
             SIRIUS_TEST_LOG_DIR=str(root),
             SIRIUS_TEST_SINGLE_GPU="1",
         )
+        flags = []
+        if revisions is not None:
+            receipt = descriptor_receipt(binary, config, revisions, env)
+            flags = ["--descriptor-sdk", "--input-receipt", str(receipt)]
         subprocess.run(
             [
                 sys.executable,
                 str(CORPUS / "run_e2e.py"),
+                *flags,
                 "--group",
                 group,
                 "--binary",
@@ -140,7 +182,23 @@ def main():
         help="Require the physical read plan, native scan, DV and MOR build",
     )
     parser.add_argument("--sql-policy", choices=("bound", "session"))
+    parser.add_argument(
+        "--descriptor-revisions",
+        type=Path,
+        help="Shared SDK source revisions for both native SQL groups",
+    )
     args = parser.parse_args()
+    revisions = None
+    if args.descriptor_revisions:
+        if not args.read_plan or args.sql_policy != "session":
+            parser.error(
+                "--descriptor-revisions requires --read-plan --sql-policy session"
+            )
+        revisions = json.loads(
+            args.descriptor_revisions.read_bytes(), object_pairs_hook=unique_object
+        )
+        if not isinstance(revisions, dict):
+            parser.error("Expected a revision object")
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
     if args.read_plan or args.planner_read_plan:
@@ -163,7 +221,9 @@ def main():
         groups["merge"] = (
             "[paimon_sdk_merge]",
             1,
-            {"Paimon MERGE binds the physical plan to the scheduled files and partition"},
+            {
+                "Paimon MERGE binds the physical plan to the scheduled files and partition"
+            },
         )
     else:
         print("Native read plan and merge: NOT RUN", flush=True)
@@ -173,6 +233,20 @@ def main():
             policy.update(SESSION_REQUIRED)
         groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
         groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
+    if args.read_plan and args.sql_policy == "session":
+        if os.environ.get("SIRIUS_PAIMON_KEYED_DB"):
+            groups["capabilities"] = (
+                "[paimon_signed_capabilities]",
+                1,
+                {
+                    "Paimon native SQL requires the selected keyed reader before admission"
+                },
+            )
+        else:
+            print(
+                "Signed keyed capabilities NOT RUN (no SIRIUS_PAIMON_KEYED_DB)",
+                flush=True,
+            )
     for group, (selector, minimum, required) in groups.items():
         if group == "plan" and args.stock_controls:
             print("plan: NOT RUN (stock controls only)", flush=True)
@@ -200,7 +274,7 @@ def main():
         count = verify_execution(execution, selector, locations)
         print(f"{group}: {count} cases passed", flush=True)
     if args.read_plan and args.sql_policy == "session":
-        run_direct(binary, args.reports)
+        run_direct(binary, args.reports, revisions)
         direct = "Direct pair and history passed"
     else:
         for key, selector, required in (
@@ -228,9 +302,7 @@ def main():
                 != required
             ):
                 raise ValueError(f"Unexpected hidden cases for {selector}")
-        direct = (
-            "Direct pair and history NOT RUN (requires a physical read plan and SQL routing)"
-        )
+        direct = "Direct pair and history NOT RUN (requires a physical read plan and SQL routing)"
     print(direct, flush=True)
     message = (
         "Stock SDK and Arrow passed. Native planning NOT RUN."

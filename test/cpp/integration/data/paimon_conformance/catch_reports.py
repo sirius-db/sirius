@@ -36,7 +36,7 @@ def matches_group(tags, selector):
         return "".join(tokens) == tags and sorted(tokens) == sorted(
             ("[.]", "[isolated_context]", selector)
         )
-    if selector == "[paimon_signed_sql]":
+    if selector in ("[paimon_signed_sql]", "[paimon_signed_capabilities]"):
         return tags == "[.]" + selector
     tokens = re.findall(r"\[[^\[\]]+\]", tags)
     return (

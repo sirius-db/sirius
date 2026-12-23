@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -38,6 +39,67 @@ class E2ERunnerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.binary = self.root / "test-binary"
+
+    def test_signed_discovery_command(self):
+        xml = self.root / "discovery.xml"
+        case = (
+            "<TestCase><Name>Signed Paimon CPU scan delegates the bound snapshot</Name>"
+            "<Tags>[.][isolated_context][paimon_signed_cpu]</Tags>"
+            + SOURCE
+            + "</TestCase>"
+        )
+        for body in (case, "", case + case, case.replace("isolated_context", "wrong")):
+            xml.write_text(f"<MatchingTests>{body}</MatchingTests>")
+            proc = subprocess.run(
+                [sys.executable, RUNNER, "--check-signed-discovery", xml],
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode == 0, body == case, proc.stderr)
+
+    def test_anchor_parent_loss(self):
+        # Grandchild holds stdout open, even after the direct child exits.
+        for lose_status in (False, True):
+            control, writer = os.pipe()
+            reader, status = os.pipe()
+            code = (
+                "import subprocess, sys, time; "
+                "subprocess.Popen([sys.executable, '-c', "
+                "'import time; print(1, flush=True); time.sleep(30)']); "
+                + ("" if lose_status else "time.sleep(30)")
+            )
+            if lose_status:
+                os.close(reader)
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    RUNNER.with_name("process_anchor.py"),
+                    str(control),
+                    str(status),
+                    sys.executable,
+                    "-c",
+                    code,
+                ],
+                start_new_session=True,
+                pass_fds=(control, status),
+                stdout=subprocess.PIPE,
+            ) as anchor:
+                os.close(control)
+                os.close(status)
+                try:
+                    if not lose_status:
+                        self.assertTrue(select.select([anchor.stdout], [], [], 5)[0])
+                        self.assertEqual(anchor.stdout.readline(), b"1\n")
+                        os.close(writer)
+                        writer = None
+                    self.assertEqual(anchor.wait(timeout=5), -signal.SIGKILL)
+                    self.assertIn(anchor.communicate(timeout=5)[0].strip(), (b"", b"1"))
+                finally:
+                    if writer is not None:
+                        os.close(writer)
+                    if not lose_status:
+                        os.close(reader)
+                    if anchor.returncode is None:
+                        os.killpg(anchor.pid, signal.SIGKILL)
 
     def invoke(
         self,
@@ -908,11 +970,36 @@ class E2ERunnerTests(unittest.TestCase):
         for abi, plugins_in, descriptor, diagnostic in (
             ("int", ("gpu",), True, None),
             ("long", ("gpu",), True, "ABI mismatch"),
-            ("missing", ("gpu",), True, "Expected one SplitReadDescriptorBuilder::Create in backend"),
-            ("mixed", ("gpu",), True, "Obsolete or private Paimon descriptor ABI in backend"),
-            ("old", ("gpu",), True, "Obsolete or private Paimon descriptor ABI in backend"),
-            ("no_build", ("gpu",), True, "Expected one SplitReadDescriptorBuilder::Build in sdk"),
-            ("duplicate", ("gpu",), True, "Expected one MergeSpec::UseLookupMerge in sdk"),
+            (
+                "missing",
+                ("gpu",),
+                True,
+                "Expected one SplitReadDescriptorBuilder::Create in backend",
+            ),
+            (
+                "mixed",
+                ("gpu",),
+                True,
+                "Obsolete or private Paimon descriptor ABI in backend",
+            ),
+            (
+                "old",
+                ("gpu",),
+                True,
+                "Obsolete or private Paimon descriptor ABI in backend",
+            ),
+            (
+                "no_build",
+                ("gpu",),
+                True,
+                "Expected one SplitReadDescriptorBuilder::Build in sdk",
+            ),
+            (
+                "duplicate",
+                ("gpu",),
+                True,
+                "Expected one MergeSpec::UseLookupMerge in sdk",
+            ),
             ("int", (), True, "Missing SDK module"),
             ("int", ("gpu",), False, "Unexpected route.sdk"),
         ):
