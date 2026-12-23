@@ -422,7 +422,8 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
 
   // Takes ownership of the worst-case-sized device_buffer and wraps it as a
   // UINT8 column of exactly comp_sz elements (logical size may be < buffer size;
-  // cudf allows that).
+  // cudf allows that). A payload over 2^31 - 1 bytes does not fit one column: a wrapped
+  // size would store only the start of it, and decode would read past its end.
   nvcomp_payload_rep(cudf::data_type t,
                      cudf::size_type n,
                      std::unique_ptr<column_data_buffer> data,
@@ -430,6 +431,10 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
                      size_t uncomp_sz)
     : standalone_compressed_representation(t, n), uncompressed_size(uncomp_sz)
   {
+    if (comp_sz > static_cast<size_t>(std::numeric_limits<cudf::size_type>::max())) {
+      throw std::length_error("nvcomp payload of " + std::to_string(comp_sz) +
+                              " bytes exceeds the size of a column");
+    }
     channels_.push_back(std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::UINT8},
       static_cast<cudf::size_type>(comp_sz),

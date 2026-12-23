@@ -194,7 +194,7 @@ std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_byt
 
 void batched_decompress_bytes(batched_codec_ops const& ops,
                               void const* frame,
-                              std::size_t /*frame_size*/,
+                              std::size_t frame_size,
                               void* dst,
                               std::size_t out_bytes,
                               decode_frame& owner)
@@ -246,6 +246,11 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
     cursor            = align_up(cursor + h_comp_bytes[i], kFrameAlign);
     h_uncomp_bytes[i] = std::min(chunk, out_bytes - i * chunk);
     h_uncomp_ptrs[i]  = d + i * chunk;
+  }
+
+  auto const* const last = static_cast<std::uint8_t const*>(h_comp_ptrs[num_chunks - 1]);
+  if (static_cast<std::size_t>(last - fbase) + h_comp_bytes[num_chunks - 1] > frame_size) {
+    throw std::runtime_error("nvcomp batched: the frame is longer than its payload");
   }
 
   rmm::device_buffer meta(off_statuses + sz_stat, owner.stream(), owner.mr());
