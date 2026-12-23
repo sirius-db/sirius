@@ -45,6 +45,7 @@
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/substrait_scan_ranges.hpp"
@@ -703,6 +704,27 @@ struct rewriter {
         if (visit(partial.children[0]) == placement::worker0) { return placement::worker0; }
         insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
         return placement::worker0;
+      }
+
+      case T::WINDOW: {
+        // WINDOW → the PARTITION or the sort that groups one process's rows → input. The exchange
+        // goes below that: each PARTITION BY group is then whole on one worker, whose window runs
+        // as in one process. Without a PARTITION BY every row goes to worker 0.
+        auto* grouping = &node.children[0];
+        while ((*grouping)->type != T::PARTITION && (*grouping)->type != T::ORDER_BY) {
+          grouping = &(*grouping)->children.at(0);
+        }
+        auto& input = (*grouping)->children[0];
+        if (visit(input) == placement::worker0) { return placement::worker0; }
+        exchange_spec spec;
+        spec.key_columns = node.Cast<op::sirius_physical_window>().partition_columns();
+        if (spec.key_columns.empty()) {
+          spec.routing = exchange_spec::mode::gather;
+          insert(input, std::move(spec), false);
+          return placement::worker0;
+        }
+        insert(input, std::move(spec), false);
+        return placement::spread;
       }
 
       case T::MERGE_SORT: {

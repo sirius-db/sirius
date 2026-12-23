@@ -684,6 +684,7 @@ above and `pixi run test-gateway` skip these files):
 | `distributed/join.test` | A small build side, a join of a table with itself, a filtered build side, a full outer join; `shared_plan` is true |
 | `distributed/union.test` | `UNION` over arms on every worker and on worker 0, through a CTE and under a join |
 | `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate; `shared_plan` is true |
+| `distributed/window.test` | Ranking, running and framed windows, with and without a `PARTITION BY`; a worker with no rows; windows under a join and above a `ROLLUP` |
 | `distributed/pin_byte_range.test` | A pin of a one-file table that both workers split by byte range: each row once, with and without the coordinator |
 | `distributed/untyped_null.test` | A Parquet column stored without a type, selected, grouped, joined and sorted; a file with values in it is refused |
 | `distributed/cancel.test` | A read cancelled while its plan is made, with and without a shared plan; the workers keep serving |
