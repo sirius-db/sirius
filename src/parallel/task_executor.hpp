@@ -37,6 +37,11 @@ class telemetry_context;
 
 namespace parallel {
 
+/// Drain a stopped dispatch queue. Dropping open GPU work must fail its
+/// query before the last task destructor can finalize its pipeline.
+void drain_stopped_tasks(exec::multi_index_priority_queue<itask>& queue,
+                         exec::query_lifecycle_registry& lifecycle);
+
 /**
  * @brief Abstract base class for all task executors.
  *

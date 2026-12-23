@@ -524,6 +524,31 @@ gpu_pipeline_task::~gpu_pipeline_task()
   }
 }
 
+bool gpu_pipeline_task::redirect_append_scan(int current, std::vector<int> const& admitted)
+{
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  if (admitted.size() < 2) return false;
+  auto& local      = _local_state->cast<gpu_pipeline_task_local_state>();
+  auto const* scan = dynamic_cast<op::scan::scan_operator_input const*>(local._input_data.get());
+  // Only the metadata worker's round-robin preference is soft. The original
+  // stamp stays on the input, so a second miss cannot bounce the task back.
+  if (!scan || local.retry_count || local.paimon_ticket || local._start_operator_index ||
+      _global_state->cast<gpu_pipeline_task_global_state>().get_preferred_device_id() ||
+      local.get_preferred_device_id() != scan->get_preferred_device_id() ||
+      !op::scan::paimon_parquet::append_input_identity(scan) ||
+      op::scan::paimon_parquet::append_input_consumed(scan) ||
+      scan->get_scan_info().required_device_id())
+    return false;
+  auto here = std::find(admitted.begin(), admitted.end(), current);
+  if (here == admitted.end()) return false;
+  if (++here == admitted.end()) here = admitted.begin();
+  local.set_preferred_device_id(*here);
+  return true;
+#else
+  return false;
+#endif
+}
+
 const sirius_pipeline* gpu_pipeline_task::get_pipeline() const
 {
   return _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();

@@ -2071,7 +2071,10 @@ TEST_CASE("Paimon admission follows producer wiring to a join source",
   bridge->add_dependency(scan);
   CHECK_FALSE(scan->feeds_join());
   {
-    auto consumer = pipeline(join);
+    auto consumer = pipeline(input);
+    pl::sirius_pipeline_build_state build;
+    build.set_pipeline_source(*consumer, join);
+    REQUIRE(consumer->get_sink()->type != join.type);
     consumer->add_dependency(bridge);
     CHECK(scan->feeds_join());
   }
@@ -2130,7 +2133,17 @@ void check_retry(bool launch,
   {
     auto local  = std::make_unique<pipe::gpu_pipeline_task_local_state>(std::move(input));
     auto* prior = local.get();
+    // Mirror the metadata worker and task creator's soft round-robin stamp.
+    original->set_preferred_device_id(0);
+    prior->set_preferred_device_id(0);
     pipe::gpu_pipeline_task first(1, {}, std::move(local), global);
+    CHECK_FALSE(first.redirect_append_scan(0, {0}));
+    CHECK_FALSE(first.redirect_append_scan(0, {1, 3}));
+    REQUIRE(first.redirect_append_scan(0, {3, 0}));
+    CHECK(first.get_preferred_device_id() == 3);
+    CHECK_FALSE(first.redirect_append_scan(3, {3, 0}));
+    // These are logical device IDs only. Exercise the retry on the fixture device.
+    prior->set_preferred_device_id(0);
     auto cold = first.get_estimated_reservation_size_info(nullptr);
     REQUIRE(cold.paimon_scan_floor == run.requested_device.load());
     REQUIRE(cold.reservation_size >= cold.paimon_scan_floor);

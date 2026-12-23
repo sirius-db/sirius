@@ -382,16 +382,15 @@ void gpu_pipeline_executor::process_task(
     // achievable; any per-batch overflow during execution is still handled by
     // the OOM-reschedule + tiering path. (Telemetry above intentionally reports
     // the pre-clamp estimate so the estimator can still be analyzed.)
-    if (auto const space_max = _memory_space->get_max_memory();
-        space_max > 0 && bytes_needs > space_max) {
+    if (capacity > 0 && bytes_needs > capacity) {
       SIRIUS_LOG_DEBUG(
         "GPU Pipeline Executor: clamping reservation request {} -> {} bytes (space max) for "
         "pipeline {} task {}",
         bytes_needs,
-        space_max,
+        capacity,
         gpu_task->get_pipeline_id(),
         gpu_task->get_task_id());
-      bytes_needs = space_max;
+      bytes_needs = capacity;
     }
     SIRIUS_LOG_TRACE(
       "[GPU:{}] GPU Pipeline Executor: Acquiring memory reservation for pipeline {} of {} bytes "
@@ -437,12 +436,9 @@ void gpu_pipeline_executor::process_task(
           .preferred_device_id = _memory_space->get_device_id(),
           .manager_thread      = {manager_thread_handle.id()},
         });
-        // Give a ready peer one opportunity before parking. Never unpin
-        // device-local work or bypass a restricted query's admission clamp.
-        if (!yield && !local.paimon_ticket && !local.paimon_rematched &&
-            !gpu_task->get_preferred_device_id() &&
-            _task_creator->get_active_gpu_ids(query_id).size() > 1) {
-          local.paimon_rematched = true;
+        if (!yield && !local.paimon_ticket &&
+            gpu_task->redirect_append_scan(_memory_space->get_device_id(),
+                                           _task_creator->get_active_gpu_ids(query_id))) {
           memory_wait_activity.reset();
           _task_creator->reschedule(std::move(pipeline_task));
           return;

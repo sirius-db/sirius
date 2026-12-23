@@ -131,7 +131,21 @@ void itask_executor::wait_all()
   if (_bounded_pool) { _bounded_pool->wait_all(); }
 }
 
-void itask_executor::drain_leftover_tasks() { _task_queue.drain(); }
+void drain_stopped_tasks(exec::multi_index_priority_queue<itask>& queue,
+                         exec::query_lifecycle_registry& lifecycle)
+{
+  while (auto item = queue.try_pop()) {
+    auto* task = dynamic_cast<pipeline::gpu_pipeline_task*>(item->get());
+    if (!task) continue;
+    if (auto completion = task->get_completion_handler()) {
+      auto* pipe = task->get_pipeline();
+      if (lifecycle.accepts_work(pipe ? pipe->get_query_id() : make_query_id(0)))
+        completion->report_error("GPU dispatch stopped with queued work");
+    }
+  }
+}
+
+void itask_executor::drain_leftover_tasks() { drain_stopped_tasks(_task_queue, _query_lifecycle); }
 
 void itask_executor::drain_and_wait()
 {
@@ -148,7 +162,7 @@ void itask_executor::drain_and_wait()
   }
 
   quiesce_manager();
-  _task_queue.drain();
+  drain_leftover_tasks();
   resume_manager();
 }
 

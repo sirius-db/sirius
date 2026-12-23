@@ -98,7 +98,6 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
     std::chrono::steady_clock::time_point since;
   };
   std::shared_ptr<admission_ticket const> paimon_ticket;
-  bool paimon_rematched{};
   /// Task ID of the original (non-retried) task; only meaningful when retry_count > 0.
   std::optional<uint64_t> original_task_id = std::nullopt;
 
@@ -199,6 +198,9 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    * @param stream CUDA stream used for device memory operations and kernel launches
    */
   void execute(::cuda::stream_ref stream) override;
+
+  /// On the first miss only, redirect a fresh round-robin scan to an admitted peer.
+  bool redirect_append_scan(int current, std::vector<int> const& admitted);
 
   /**
    * @brief Get the preferred GPU device ID for this task.

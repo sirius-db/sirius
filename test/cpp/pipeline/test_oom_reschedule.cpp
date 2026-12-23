@@ -1060,12 +1060,23 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
 {
   using namespace std::chrono_literals;
   namespace pl = sirius::pipeline;
-  enum class scenario { full, release, cancel, stop, drain, estimate, impossible, materialize };
+  enum class scenario {
+    full,
+    release,
+    cancel,
+    stop,
+    drain,
+    queued,
+    estimate,
+    impossible,
+    materialize
+  };
   auto const mode = GENERATE(scenario::full,
                              scenario::release,
                              scenario::cancel,
                              scenario::stop,
                              scenario::drain,
+                             scenario::queued,
                              scenario::estimate,
                              scenario::impossible,
                              scenario::materialize);
@@ -1081,7 +1092,8 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
     ~scan_task() override
     {
       // Emulate a final pipeline task committing success during destruction.
-      if ((mode == scenario::stop || mode == scenario::drain) && get_task_id() == 71)
+      if ((mode == scenario::stop || mode == scenario::drain || mode == scenario::queued) &&
+          get_task_id() == 71)
         get_completion_handler()->mark_completed();
     }
     std::shared_ptr<observations> seen;
@@ -1145,6 +1157,19 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
     return condition();
   };
   auto const id    = sirius::make_query_id(0);
+  if (mode == scenario::queued) {
+    // Freeze the handoff between scheduler acceptance and manager pickup.
+    schedule(71, kReservationSize);
+    auto& queue = *f.executor->get_pipeline_task_queue();
+    REQUIRE_FALSE(queue.empty());
+    queue.interrupt();
+    sirius::parallel::drain_stopped_tasks(queue, f.lifecycle);
+    REQUIRE(queue.empty());
+    REQUIRE(done.wait_for(0s) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(done.get(), "GPU dispatch stopped with queued work");
+    sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, id);
+    return;
+  }
   auto const limit = f.mem_space->get_max_memory();
   REQUIRE(limit > kReservationSize);
   auto const blocked = mode == scenario::release || mode == scenario::cancel ||
