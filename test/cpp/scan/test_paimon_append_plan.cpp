@@ -2169,7 +2169,8 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
   {
     fs::copy_file(copy / "schema/schema-0", copy / "schema/schema-1");
     declined();
-    p.metadata.snapshot_id = 42;
+    auto snapshot = copy / "snapshot/snapshot-2";
+    fs::rename(snapshot, copy / "snapshot/expired");
     CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("snapshot"));
   }
   SECTION("Only well-formed unsupported side inputs decline")
