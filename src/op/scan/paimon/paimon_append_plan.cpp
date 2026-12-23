@@ -600,12 +600,12 @@ class planning_filesystem final : public paimon::FileSystem {
     std::string name;
     if (index && !yyjson_is_null(index)) {
       name = text(index);
-      if (!name.starts_with("index-manifest-") || name.find('/') != name.npos)
+      constexpr std::string_view prefix = "index-manifest-";
+      if (!name.starts_with(prefix) || name.size() == prefix.size() || name.find('/') != name.npos)
         return Status::IOError("Paimon DV index manifest identity mismatch");
     }
     if (!lists_[0].empty() && name != index_name_)
       return Status::IOError("Bound Paimon DV index changed");
-    index_name_ = std::move(name);
     std::array names{text(yyjson_obj_get(root, "baseManifestList")),
                      text(yyjson_obj_get(root, "deltaManifestList"))};
     if (!manifest_basename(names[0]) || !manifest_basename(names[1]) || names[0] == names[1] ||
@@ -613,6 +613,7 @@ class planning_filesystem final : public paimon::FileSystem {
       return Status::IOError("Invalid Paimon manifest lists");
     if (changelog || (!dv_ && !name.empty()))
       return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
+    index_name_ = std::move(name);
     lists_ = std::move(names);
     return Status::OK();
   }

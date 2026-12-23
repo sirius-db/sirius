@@ -2182,6 +2182,8 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     };
     set("17");
     CHECK_FALSE(hard_failure().empty());
+    set(std::string_view(key) == "indexManifest" ? "\"index-manifest-\"" : "\"manifest-\"");
+    CHECK_FALSE(hard_failure().empty());
     set(std::string_view(key) == "indexManifest" ? "\"index-manifest-a\"" : "\"manifest-list-b\"");
     declined();
   }
@@ -2223,9 +2225,9 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     auto sync  = std::string(16, 's');
     auto data  = "\x28\xb5\x2f\xfd\x20\x01\x09\x00\x00\x00"s;
     auto skip  = "\x50\x2a\x4d\x18\x00\x00\x00\x00"s;
-    auto write = [&](std::string block) {
+    auto write = [&](std::string block, char count = 2) {
       std::ofstream(list, std::ios::binary)
-        << header << sync << '\x02' << static_cast<char>(block.size() * 2) << block << sync;
+        << header << sync << count << static_cast<char>(block.size() * 2) << block << sync;
     };
     write(skip + data);
     auto const limit                    = p.env.limits.max_manifest_list_rows;
@@ -2233,7 +2235,13 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     refuses(paimon_refusal::limit, [&] { p.run(); });
     p.env.limits.max_manifest_list_rows = limit;
     declined();
+    write(skip + data, 0);
+    CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("empty data block"));
     write(data + data);
+    auto const capacity                       = p.env.limits.max_block_decompressed_bytes;
+    p.env.limits.max_block_decompressed_bytes = 1;
+    refuses(paimon_refusal::limit, [&] { p.run(); });
+    p.env.limits.max_block_decompressed_bytes = capacity;
     declined();
     write(data + data.substr(0, data.size() - 1));
     CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("Zstd frame"));

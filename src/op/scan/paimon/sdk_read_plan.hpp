@@ -305,6 +305,9 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
       auto rows  = unwrap(std::move(selection));
       using kind = paimon::RowSelection::Type;
       paimon_parquet::dv::validate_selection(rows);
+      if (rows.bitmap)
+        paimon_parquet::dv::visit_positions(
+          *rows.bitmap, file.FileMeta().row_count, check_stop, [](int64_t) {});
       supported &= rows.type == kind::ALL;
     }
   }

@@ -93,34 +93,35 @@ class avro_manifest_frames {
       if (unsupported) continue;
       uint64_t decoded = block->size();
       if (zstd) {
+        // Check every frame, even when only a single data frame can be admitted.
+        // An unsupported layout must not hide truncation or bypass the block cap.
         auto rest       = *block;
         bool data_frame = false;
-        bool multiple   = false;
+        decoded         = 0;
         do {
           PAIMON_RETURN_NOT_OK(check_stop());
           auto compressed = ZSTD_findFrameCompressedSize(rest.data(), rest.size());
           if (ZSTD_isError(compressed) || !compressed || compressed > rest.size())
             return invalid("Zstd frame");
-          data_frame |= rest.starts_with("\x28\xb5\x2f\xfd");
+          auto frame = rest.substr(0, compressed);
           rest.remove_prefix(compressed);
-          if (!rest.empty()) multiple = true;
+          if (!rest.empty()) counts.unsupported_compression = true;
+          if (!frame.starts_with("\x28\xb5\x2f\xfd")) continue;  // Skippable frame.
+          data_frame = true;
+          auto size  = ZSTD_getFrameContentSize(frame.data(), frame.size());
+          if (size == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame");
+          if (size == ZSTD_CONTENTSIZE_UNKNOWN) {
+            if (*rows == 0) return invalid("unverifiable zero-row Zstd block");
+            // Streaming Java frames can omit their output size. Bound them
+            // from their block headers without allocating or decoding.
+            size = ZSTD_decompressBound(frame.data(), frame.size());
+            if (size == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame output bound");
+          }
+          if (size > std::numeric_limits<uint64_t>::max() - decoded)
+            return invalid("Zstd block size overflow");
+          decoded += size;
         } while (!rest.empty());
         if (!data_frame) return invalid("missing Zstd data frame");
-        if (multiple) {
-          counts.unsupported_compression = true;
-          continue;
-        }
-        decoded = ZSTD_getFrameContentSize(block->data(), block->size());
-        if (decoded == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame");
-        if (decoded == ZSTD_CONTENTSIZE_UNKNOWN) {
-          // Avro can skip a zero-row block without checking its decoded bytes.
-          if (*rows == 0) return invalid("unverifiable zero-row Zstd block");
-          // Java's streaming encoder can omit the output size. The same
-          // library computes an upper bound by scanning the already validated
-          // frame's block headers without decoding or allocating output.
-          decoded = ZSTD_decompressBound(block->data(), block->size());
-          if (decoded == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame output bound");
-        }
       }
       // The stock writer emits empty blocks, including for an empty manifest list.
       if ((*rows == 0) != (decoded == 0)) return invalid("empty data block");
