@@ -11,6 +11,7 @@
 
 #include <catch.hpp>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <memory>
@@ -131,6 +132,16 @@ TEST_CASE("Paimon charges only selected deletion bytes across disjoint batches",
   }
   CHECK(total == 100 * (1000000 + 125000 + 16));
 
+  auto& sparse = std::get<bitmap>(files.front().mask);
+  std::fill(sparse.begin(), sparse.end(), 0);
+  auto ends      = original(files, {{0, 0, 1000}, {0, 99999000, 1000}});
+  sparse.front() = 1;
+  auto one       = measure_deletion_masks(ends, 2000, files);
+  CHECK(one.host == sparse.size());
+  CHECK(one.device == 2000 + 32 + 125);
+  sparse.back() = 0x80;
+  CHECK(measure_deletion_masks(ends, 2000, files).device == 2000 + 32 + 250);
+
   // Pruned bits in the first and last byte must not force an upload.
   files          = {{{"a", 32}, bitmap{0x07, 0xc0, 0xff, 0x80}}};
   auto positions = original(files, {{0, 3, 11}, {0, 25, 6}});
@@ -235,6 +246,36 @@ TEST_CASE("Paimon deletion vectors preserve the schema of empty and fully delete
     CHECK(visible.num_rows() == 0);
     REQUIRE(visible.n_columns() == 1);
     CHECK(visible.column(0).type().id() == cudf::type_id::INT64);
+  }
+
+  for (uint8_t bits : {0, 2, 7}) {
+    CAPTURE(bits);
+    std::vector<file_deletions> files{{{"decimal", 3}, bitmap{bits}}};
+    auto positions = original(files, {{0, 0, 3}});
+    auto budget    = measure_deletion_masks(positions, 3, files);
+    values raw{-123, 456, 789};
+    auto decimal = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                                                 3,
+                                                 rmm::device_buffer{},
+                                                 0,
+                                                 gpu.stream,
+                                                 gpu.mr);
+    RMM_CUDA_TRY(cudaMemcpyAsync(decimal->mutable_view().data<int64_t>(),
+                                 raw.data(),
+                                 raw.size() * sizeof(int64_t),
+                                 cudaMemcpyHostToDevice,
+                                 gpu.stream.value()));
+    gpu.stream.synchronize();
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(decimal));
+    owning_table_view input{std::make_unique<cudf::table>(std::move(columns))};
+    auto visible =
+      apply_deletion_vectors(std::move(input), positions, files, budget, gpu.stream, gpu.mr);
+    REQUIRE(visible.n_columns() == 1);
+    CHECK(visible.column(0).type().id() == cudf::type_id::DECIMAL64);
+    CHECK(visible.column(0).type().scale() == -2);
+    values expected = bits == 0 ? values{-123, 456, 789} : bits == 2 ? values{-123, 789} : values{};
+    CHECK(gpu.download(visible) == expected);
   }
 }
 

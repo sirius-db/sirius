@@ -37,6 +37,7 @@
 #include <map>
 #include <mutex>
 #include <semaphore>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -132,9 +133,13 @@ TEST_CASE("Paimon descriptor distinguishes missing decisions from a file with no
   CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, stop.get_token()),
                   sirius::query_interrupted);
   auto last = original({{c, 1}}, {{0, 0, 1}});
-  auto none = read_sdk_deletions(plan.get(), 2, last, 0);
+  std::array<dv::read_timing, 1> timing{};
+  timing.front().read_ns = 1;
+  auto none              = read_sdk_deletions(plan.get(), 2, last, 0, {}, timing);
+  CHECK(timing.front().read_ns == 0);
   REQUIRE(none.size() == 1);
   CHECK(std::holds_alternative<no_deletions>(none[0].mask));
+  CHECK(measure_deletion_masks(last, 1, none).host == 0);
   CHECK(measure_deletion_masks(last, 1, none).device == 0);
   auto masks = read_sdk_deletions(plan.get(), 0, positions, 1);
   plan.reset();
@@ -149,6 +154,7 @@ struct dv_test_pool final : paimon::MemoryPool {
   std::unique_ptr<paimon::MemoryPool> inner = paimon::GetMemoryPool();
   std::exception_ptr failure;
   std::binary_semaphore entered{0}, resume{0};
+  std::counting_semaphore<> refused{0};
   std::atomic<bool> pause_alloc{}, pause_free{};
   bool timed_out{};
   std::mutex mutex;
@@ -165,7 +171,10 @@ struct dv_test_pool final : paimon::MemoryPool {
     pause_once(pause_alloc);
     std::lock_guard guard(mutex);
     if (failure) std::rethrow_exception(failure);
-    if (n > limit - inner->CurrentUsage()) throw paimon_pool_exhausted{};
+    if (n > limit - inner->CurrentUsage()) {
+      refused.release();
+      throw paimon_pool_exhausted{};
+    }
     auto ptr = inner->Malloc(n, alignment);
     peak     = std::max(peak, inner->CurrentUsage());
     return ptr;
@@ -203,7 +212,9 @@ TEST_CASE("Paimon packed DV checks all descriptors before reading and restarts f
   auto positions = original(files, runs);
   auto load      = [&](std::size_t bytes) { return read_sdk_deletions(splits, positions, bytes); };
   // Any premature index read fails with bad_alloc, even for a bad last file.
+  std::shared_mutex gate;
   pool->failure = std::make_exception_ptr(std::bad_alloc{});
+  CHECK_THROWS_AS(read_sdk_deletions(splits, positions, 1501, {}, {}, &gate), std::bad_alloc);
   CHECK_THROWS_AS(load(1501), std::bad_alloc);
   auto missing = describe(fixture("history"), 2);
   splits[1]    = missing.get();
@@ -293,6 +304,7 @@ TEST_CASE("Paimon shared DV reads overlap allocation and release without mixing 
   auto pruned   = original({{other->Files()[0].FileMeta().file_path, 12000}}, {{0, 4086, 454}});
   auto baseline = pool->CurrentUsage();
 
+  std::shared_mutex gate;
   for (bool allocating : {true, false}) {
     CAPTURE(allocating);
     pool->pause_alloc = allocating;
@@ -300,12 +312,12 @@ TEST_CASE("Paimon shared DV reads overlap allocation and release without mixing 
     std::stop_source stop;
     std::array<dv::read_timing, 1> slow{}, fast{};
     auto pending = std::async(std::launch::async, [&] {
-      return read_sdk_deletions(plan.get(), 0, first, 1, stop.get_token(), slow);
+      return read_sdk_deletions(plan.get(), 0, first, 1, stop.get_token(), slow, &gate);
     });
     REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
     // Same descriptor, same pool, independent stream. An operation-wide lock
     // would hit the bounded pause timeout before this call can return.
-    auto same   = read_sdk_deletions(plan.get(), 0, first, 1, {}, fast);
+    auto same   = read_sdk_deletions(plan.get(), 0, first, 1, {}, fast, &gate);
     auto loaded = read_sdk_deletions(other.get(), 0, pruned, 1500);
     auto later  = read_sdk_deletions(plan.get(), 1, last, 0);
     if (allocating) stop.request_stop();
@@ -364,7 +376,36 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   REQUIRE(pool->peak > baseline);
   CHECK(pool->CurrentUsage() == baseline);
   auto const exact = pool->peak;
-  pool->limit      = exact - 1;
+  std::shared_mutex gate;
+  auto gated  = [&] { return read_sdk_deletions(plan.get(), 0, positions, 1, {}, {}, &gate); };
+  pool->limit = exact - 1;
+  CHECK_THROWS_AS(gated(), std::length_error);
+  // One shared attempt and exactly one exclusive retry.
+  REQUIRE(pool->refused.try_acquire_for(std::chrono::seconds(5)));
+  REQUIRE(pool->refused.try_acquire_for(std::chrono::seconds(5)));
+  CHECK(pool->CurrentUsage() == baseline);
+
+  pool->limit      = exact;
+  pool->pause_free = true;
+  std::array<std::future<std::vector<file_deletions>>, 4> readers;
+  readers.front() = std::async(std::launch::async, gated);
+  REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
+  for (size_t i = 1; i < readers.size(); ++i)
+    readers[i] = std::async(std::launch::async, gated);
+  // A pending writer can block later shared readers. Wait for one refusal only.
+  bool contended = pool->refused.try_acquire_for(std::chrono::seconds(5));
+  pool->resume.release();
+  REQUIRE(contended);
+  for (auto& reader : readers) {
+    auto masks = reader.get();
+    REQUIRE(masks.size() == 2);
+    CHECK(std::get<std::vector<uint8_t>>(masks.front().mask) == std::vector<uint8_t>{15});
+    CHECK(std::holds_alternative<no_deletions>(masks.back().mask));
+  }
+  REQUIRE_FALSE(pool->timed_out);
+  CHECK(pool->CurrentUsage() == baseline);
+
+  pool->limit = exact - 1;
   CHECK_THROWS_AS(load(), std::length_error);
   CHECK(pool->CurrentUsage() == baseline);
   // One reader can finish on the exact peak while a second cannot take
@@ -399,7 +440,9 @@ TEST_CASE("Paimon DV distinguishes the planning pool limit from allocator failur
   pool->failure  = std::make_exception_ptr(paimon_pool_exhausted{});
   CHECK_THROWS_AS(load(), std::length_error);
   CHECK(pool->CurrentUsage() == baseline);
+  std::shared_mutex gate;
   pool->failure = std::make_exception_ptr(std::bad_alloc{});
+  CHECK_THROWS_AS(read_sdk_deletions(plan.get(), 0, positions, 1, {}, {}, &gate), std::bad_alloc);
   CHECK_THROWS_AS(load(), std::bad_alloc);
   CHECK(pool->CurrentUsage() == baseline);
   pool->failure = nullptr;
@@ -439,10 +482,10 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   std::ifstream source(index, std::ios::binary);
   std::string bytes{std::istreambuf_iterator<char>{source}, {}};
   REQUIRE(bytes.size() == 28);
-  auto valid = [](std::string data) {
+  auto valid = [](std::string const& data, int64_t offset = 1) {
     sirius::op::scan::detail::dv_index_stream input(
       std::make_unique<paimon::ByteArrayInputStream>(data.data(), data.size()));
-    if (!input.Seek(1, paimon::FS_SEEK_SET).ok()) return false;
+    if (!input.Seek(offset, paimon::FS_SEEK_SET).ok()) return false;
     std::array<char, 15> buffer;
     for (int n : {4, 4, 15, 4}) {
       auto got = input.Read(buffer.data(), n);
@@ -451,6 +494,18 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     return true;
   };
   REQUIRE(valid(bytes));
+  // Eight frames in one V1 container. Corrupt only the second checksum:
+  // reading the first frame instead of seeking would silently pass that case.
+  auto container    = bytes;
+  auto const stride = bytes.size() - 1;
+  for (int i = 1; i < 8; ++i)
+    container.append(bytes, 1);
+  container[2 * stride] ^= 1;
+  std::array<std::future<bool>, 8> reads;
+  for (size_t i = 0; i < reads.size(); ++i)
+    reads[i] = std::async(std::launch::async, [&, i] { return valid(container, 1 + i * stride); });
+  for (size_t i = 0; i < reads.size(); ++i)
+    CHECK(reads[i].get() == (i != 1));
   auto damaged = bytes;
   damaged.back() ^= 1;
   CHECK_FALSE(valid(damaged));
@@ -461,6 +516,16 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   auto parked = index;
   parked += ".parked";
   std::filesystem::rename(index, parked);
+  // The index is absent. Bad slice coordinates must fail before even attempting SDK I/O.
+  auto reject_slice = [&](std::vector<lineage_domain::file_run> runs) {
+    auto bad = original({{file.FileMeta().file_path, 4}}, std::move(runs));
+    std::array<dv::read_timing, 1> times{};
+    CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, bad, 1, {}, times), std::invalid_argument);
+    CHECK(times.front().begin_ns == 0);
+  };
+  reject_slice({{1, 0, 1}});
+  reject_slice({{0, 3, 2}});
+  reject_slice({{0, 2, 2}, {0, 1, 2}});
   // The invalid second file must be rejected before any read of the missing first index.
   auto wrong = original({{file.FileMeta().file_path, 4}, {file.FileMeta().file_path, 3}},
                         {{0, 0, 4}, {1, 0, 3}});

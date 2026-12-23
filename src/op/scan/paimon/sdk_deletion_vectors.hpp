@@ -1,7 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "op/scan/paimon/deletion_visibility.hpp"
+#include "op/scan/paimon/deletion_mask_plan.hpp"
 #include "op/scan/paimon/paimon_pool_exhausted.hpp"
 #include "op/scan/paimon/sdk_row_selection.hpp"
 #include "sirius/exception.hpp"
@@ -75,10 +75,12 @@ struct read_timing {
     throw std::invalid_argument("Paimon DV timing count mismatch");
   for (auto& timing : timings)
     timing = {};
-  if (!first_file) {
+  positions.validate(positions.input_domain_length());
+  if (first_file) {
+    validate_disjoint_runs(*positions.domain());
+  } else {
     if (runs.size() != group.size())
       throw std::invalid_argument("Packed Paimon DV requires complete files");
-    positions.validate(positions.input_domain_length());
   }
 
   // Validate every binding before opening any index. Dense masks are charged

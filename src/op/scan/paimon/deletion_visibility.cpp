@@ -18,7 +18,37 @@ bool has_deletion(std::span<uint8_t const> bytes, int64_t first, int64_t end)
   return (bytes.front() & left) || (bytes.back() & right) ||
          std::any_of(bytes.begin() + 1, bytes.end() - 1, [](auto b) { return b != 0; });
 }
+
+// The caller has validated file bounds, so first + count cannot overflow.
+auto ordered_runs(lineage_domain const& domain)
+{
+  // Sort only the lookup order. Output offsets must still follow the decoder.
+  struct selection {
+    lineage_domain::file_run const* run;
+    std::size_t index;
+  };
+  std::vector<selection> order;
+  for (auto const& run : domain.file_runs) {
+    if (!run.count) continue;
+    order.push_back({&run, order.size()});
+  }
+  std::sort(order.begin(), order.end(), [](auto a, auto b) {
+    return std::tie(a.run->file, a.run->first) < std::tie(b.run->file, b.run->first);
+  });
+  for (std::size_t i = 1; i < order.size(); ++i) {
+    auto const& prev = *order[i - 1].run;
+    auto const& curr = *order[i].run;
+    if (curr.file == prev.file && curr.first < prev.first + prev.count)
+      throw std::invalid_argument("Overlapping Paimon deletion vector ranges");
+  }
+  return order;
+}
 }  // namespace
+
+void dv::validate_disjoint_runs(lineage_domain const& domain)
+{
+  if (domain.file_runs.size() > 1) (void)ordered_runs(domain);
+}
 
 dv::mask_plan dv::plan_masks(row_lineage const& positions,
                              cudf::size_type rows,
@@ -49,35 +79,22 @@ dv::mask_plan dv::plan_masks(row_lineage const& positions,
     plan.charge.host += bits.size();
   }
 
-  // Sort only the lookup order. Output offsets must still follow the decoder.
-  struct selection {
-    lineage_domain::file_run const* run;
-    std::size_t index;
-  };
-  std::vector<selection> order;
+  auto order    = ordered_runs(domain);
   int64_t begin = 0;
   for (auto const& run : domain.file_runs) {
     if (!run.count) continue;
-    order.push_back({&run, plan.runs.size()});
     plan.runs.push_back({-1, begin});
     begin += run.count;
   }
-  std::sort(order.begin(), order.end(), [](auto a, auto b) {
-    return std::tie(a.run->file, a.run->first) < std::tie(b.run->file, b.run->first);
-  });
-
   std::size_t file = files.size(), uploaded = 0, window_end = 0;
-  int64_t next = 0;
   for (auto [run, index] : order) {
     if (stop.stop_requested()) throw query_interrupted{};
     if (file != run->file) {
       file       = run->file;
-      next       = 0;
       window_end = 0;
     }
-    if (run->first < next) throw std::invalid_argument("Overlapping Paimon deletion vector ranges");
-    next      = run->first + run->count;
-    auto bits = std::get_if<std::vector<uint8_t>>(&files[file].mask);
+    auto const next = run->first + run->count;
+    auto bits       = std::get_if<std::vector<uint8_t>>(&files[file].mask);
     if (!bits) continue;
 
     auto const start = static_cast<std::size_t>(run->first / 8);

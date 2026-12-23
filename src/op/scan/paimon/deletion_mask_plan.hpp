@@ -18,6 +18,9 @@ struct mask_plan {
   std::vector<std::span<uint8_t const>> windows;
 };
 
+// Check for overlap after row_lineage has validated file bounds.
+void validate_disjoint_runs(lineage_domain const& domain);
+
 mask_plan plan_masks(row_lineage const& positions,
                      cudf::size_type rows,
                      std::span<file_deletions const> files,
