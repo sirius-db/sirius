@@ -1603,12 +1603,13 @@ The specialized path applies only to eligible batches and otherwise uses cuDF's 
 
 ### Meld Execution Units
 
-Only in a build with `SIRIUS_ENABLE_MELD_UNITS`, which needs Meld's source tree in
-`SIMPATICO_MELD_SOURCE_DIR` and turns on `SIMPATICO_ENABLE_MELD`, Simpatico's Meld decoders, with
-it; the `release-meld` preset sets both (`pixi run make release-meld`, with Meld checked out beside
-Sirius). Sirius is pinned to the Meld commit `SIRIUS_MELD_COMMIT` in
-`cmake/sirius-dependencies.cmake`: configuring refuses a checkout that does not contain it, unless
-`SIRIUS_MELD_COMMIT_CHECK` is off, and warns about one past it.
+Only in a build with `SIRIUS_ENABLE_MELD_UNITS`, which turns on `SIMPATICO_ENABLE_MELD`,
+Simpatico's Meld decoders, with it. [Meld](https://github.com/NVIDIA/meld) is the `meld` submodule
+(`git submodule update --init --depth=1 meld`), which `SIMPATICO_MELD_SOURCE_DIR` names by
+default; name another checkout there to build against it. The `release-meld` preset turns the
+units on (`pixi run make release-meld`). Sirius is pinned to the Meld commit the submodule names:
+configuring refuses a checkout that does not contain it, unless `SIRIUS_MELD_COMMIT_CHECK` is off,
+and warns about one past it.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
