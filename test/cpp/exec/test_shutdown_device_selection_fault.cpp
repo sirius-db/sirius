@@ -128,7 +128,12 @@ TEST_CASE("shutdown reports a failed device switch instead of crediting the prev
     }
   }
 
-  rmm::cuda_set_device_raii caller_device{rmm::cuda_device_id{first}};
+  // The injected restore failure can leave the second GPU current even when we entered
+  // on the first. A conditional device guard would skip restoration in that case.
+  int caller_device = -1;
+  REQUIRE(cudaGetDevice(&caller_device) == cudaSuccess);
+  absl::Cleanup restore_device = [caller_device] { (void)cudaSetDevice(caller_device); };
+  REQUIRE(cudaSetDevice(first) == cudaSuccess);
   constexpr auto injected = cudaErrorDevicesUnavailable;
   std::optional<sirius::test::scoped_cuda_status_fault> fault;
   std::vector<int> waited_devices;
