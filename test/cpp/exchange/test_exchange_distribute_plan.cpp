@@ -1138,6 +1138,63 @@ TEST_CASE("distribute_plan exchanges the input rows of aggregates whose partials
   }
 }
 
+TEST_CASE("an ungrouped COUNT(DISTINCT) is grouped by its value when workers share the query",
+          "[exchange][planner]")
+{
+  using mode = exchange_spec::mode;
+  fixture f;
+  // The routing of each exchange that @p sql needs, in the order the plan's walk makes them.
+  auto const routings = [&](std::string const& sql) {
+    sirius::planner::plan_description description;
+    std::ignore = f.lowered(sql, true, &description);
+    std::vector<mode> found;
+    for (auto const& exchange : description.exchanges) {
+      found.push_back(exchange.spec.routing);
+    }
+    return found;
+  };
+  auto const share = [&] {
+    REQUIRE_FALSE(f.con->Query("SET sirius_exchange_worker = 0")->HasError());
+    REQUIRE_FALSE(
+      f.con->Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
+  };
+
+  SECTION("groups meet by value, and each worker sends one row of counts and sums")
+  {
+    share();
+    auto const beside = GENERATE(as<std::string>{},
+                                 "",
+                                 ", count(DISTINCT k)",
+                                 ", count(*), count(v), count(*) FILTER (WHERE v > 1)",
+                                 ", sum(v), sum(v::INTEGER), sum(v::DECIMAL(7, 2))",
+                                 ", avg(v), avg(k) FILTER (WHERE v > 1), min(v), max(v)");
+    CAPTURE(beside);
+    CHECK(routings("SELECT count(DISTINCT k)" + beside + " FROM big") ==
+          std::vector{mode::hash, mode::gather});
+  }
+
+  SECTION("the input rows are gathered where the aggregate is not split")
+  {
+    share();
+    auto const aggregates = GENERATE(as<std::string>{},
+                                     "count(DISTINCT k), count(DISTINCT v)",
+                                     "count(DISTINCT k) FILTER (WHERE v > 1)",
+                                     "count(DISTINCT k), stddev_samp(v)",
+                                     "count(DISTINCT k), sum(v::HUGEINT)",
+                                     "count(DISTINCT k), sum(v::DOUBLE)",
+                                     "count(DISTINCT k), avg(v::FLOAT)",
+                                     "count(DISTINCT k), sum(v > 1)");
+    CAPTURE(aggregates);
+    CHECK(routings("SELECT " + aggregates + " FROM big") == std::vector{mode::gather});
+  }
+
+  SECTION("one process keeps its set of values")
+  {
+    auto p = f.lowered("SELECT count(DISTINCT k) FROM big");
+    CHECK(find(*p, T::HASH_GROUP_BY) == nullptr);
+  }
+}
+
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
