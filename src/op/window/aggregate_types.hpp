@@ -24,6 +24,7 @@
 #include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
+#include <string_view>
 #include <vector>
 
 namespace sirius::op {
@@ -103,6 +104,20 @@ cudf::data_type window_result_type(aggregate_id function, cudf::data_type input)
  * `count_star`, `min` and `max`.
  */
 aggregate_id normalize_window_aggregate(aggregate_id function);
+
+/// The most rows cudf::scatter can write to. It normalizes each index as `(i % n + n) % n` in 32
+/// bits, which overflows above 2^30 rows and writes to wrong places
+/// (https://github.com/NVIDIA/cudf/issues/26419).
+inline constexpr cudf::size_type max_scatter_rows = 1 << 30;
+
+/**
+ * @brief Check that the results of a window over @p rows rows can be scattered back to the input
+ * row order.
+ *
+ * @throws std::overflow_error if @p rows exceeds `max_scatter_rows`. The message starts with
+ * @p window and names both numbers.
+ */
+void check_scatter_rows(cudf::size_type rows, std::string_view window);
 
 /**
  * @brief Check that every value of a DECIMAL128 sum column is below 10^38 in magnitude.
