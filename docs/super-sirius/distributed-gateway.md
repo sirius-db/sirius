@@ -680,7 +680,7 @@ above and `pixi run test-gateway` skip these files):
 
 | File | Covers |
 |---|---|
-| `distributed/aggregate.test` | Grouped, global and filtered aggregates |
+| `distributed/aggregate.test` | Grouped, global and filtered aggregates; joined scalars |
 | `distributed/join.test` | A small build side, a join of a table with itself, a filtered build side, a full outer join; `shared_plan` is true |
 | `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate; `shared_plan` is true |
 | `distributed/pin_byte_range.test` | A pin of a one-file table that both workers split by byte range: each row once, with and without the coordinator |
