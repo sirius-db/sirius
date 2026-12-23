@@ -144,6 +144,7 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
   ::cuda::mr::device_resource_ref mr)
 {
   auto const aggregates = normalize_aggregates(input, partition_columns, order, requested);
+  check_scatter_rows(input.num_rows(), "Running");
   if (input.num_rows() == 0) {
     std::vector<std::unique_ptr<cudf::column>> empty;
     for (auto const& aggregate : aggregates) {
