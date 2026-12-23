@@ -256,8 +256,7 @@ TEST_CASE("Paimon deletion vectors preserve the schema of empty and fully delete
     values raw{-123, 456, 789};
     auto decimal = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -2},
                                                  3,
-                                                 rmm::device_buffer{},
-                                                 0,
+                                                 cudf::mask_state::UNALLOCATED,
                                                  gpu.stream,
                                                  gpu.mr);
     RMM_CUDA_TRY(cudaMemcpyAsync(decimal->mutable_view().data<int64_t>(),
