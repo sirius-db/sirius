@@ -244,6 +244,17 @@ two nodes of a Slurm partition, one worker per GPU paired with the same GPU on t
 and four pairs, one and both directions, 1 GB and 128 MB batches, then smaller batches, then a
 check of every value. It writes `summary.md` with GB/s per phase next to raw NIXL's.
 
+`scripts/exchange_tune.py <host>,<host>[,...]` helps to set the TCP lanes for a new kind of host.
+It needs ssh without a password, free GPUs and this repository, built, at the same path on every
+host. It prints the CPUs, GPUs and network interface of each host, times plain TCP between the
+first two with 1 to 64 connections, and runs `[nixl_bandwidth]` over all of them with the default
+settings and with 2, 4, 8 and 16 lanes, three times each in turn. With one or two remote workers it
+also tries 16 receive frames per peer. It then prints the `exchange:` lines for `sirius.yaml` with
+the fewest frames and lanes within 5% of the fastest, or that the defaults need no change: they are
+as fast, and take at most 1.2 times the CPU. On EC2 it also says whether the instance's bandwidth
+allowance held traffic back. `local,local` imitates two hosts on one, which shows what the CPUs
+allow and nothing about a network.
+
 ### Operators (`src/op/sirius_physical_exchange_{sink,source}.*`)
 
 `EXCHANGE_SINK` routes by an `exchange_spec`:
