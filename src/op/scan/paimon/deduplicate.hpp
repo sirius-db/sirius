@@ -59,11 +59,22 @@ owning_table_view merge_owned(merge_layout const& layout,
 // The caller retains input buffers through stream completion even on error.
 // The resource and deallocation stream must outlive the returned tables.
 //
-// Reserve with deduplicate_workspace(plan, max_runs, merge_storage::independent_batches).
-// Submit independently reserved groups separately for parallel execution.
-// For one grant spanning disjoint groups, retain one result per group in
-// descriptor order. Throws leave stats unchanged. Publish outputs and stats
-// only after the caller verifies successful stream completion.
+// Reserve with deduplicate_workspace(plan, files, max_runs) (or the static
+// merge_storage::independent_batches upper bound when batch counts are not yet
+// known). Returned tables allocate directly from mr, so mr and its deallocation
+// stream must outlive them; use merge_owned when a retained limiting adaptor is
+// required. Joins stream before publishing outputs and stats; throws leave stats
+// unchanged.
+inline uint64_t deduplicate_workspace(merge_layout const& plan,
+                                      std::vector<decoded_merge_file> const& files,
+                                      std::size_t max_runs)
+{
+  validate_merge_groups(plan, max_runs);
+  if (files.size() != plan.files.size()) throw std::runtime_error("Paimon MERGE file count");
+  return deduplicate_workspace(
+    plan, max_runs, [&](std::size_t i) { return files[i].batches.size(); });
+}
+
 std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
   merge_layout const& plan,
   std::vector<decoded_merge_file> const& files,

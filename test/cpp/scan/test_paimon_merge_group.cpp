@@ -249,6 +249,12 @@ TEST_CASE("Paimon charges packing only while interleaved runs compete", "[paimon
   std::swap(p.files[1], p.files[2]);
   p.groups[0].runs = {{0, 1}, {2, 3}};
   REQUIRE(deduplicate_workspace(p, 2) == two);
+
+  merge_layout large{{{"base", 524288, 1, 524288}, {"delta", 524288, 1, 524288}}, {{{{0}, {1}}}}};
+  REQUIRE(deduplicate_workspace(large, 2, [](std::size_t) { return 1; }) ==
+          deduplicate_workspace(large, 2));
+  REQUIRE(deduplicate_workspace(large, 2, [](std::size_t) { return 2; }) < (96ULL << 20));
+  REQUIRE(deduplicate_workspace(large, 2, merge_storage::independent_batches) > (1ULL << 30));
 }
 
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")

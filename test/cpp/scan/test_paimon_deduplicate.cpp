@@ -142,7 +142,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
 {
   merge_layout p{{{"a", 3, 1, 3}, {"b", 2, 1, 2}, {"c", 1, 1, 1}, {"d", 1, 4, 4}, {"e", 1, 5, 5}},
                  {{{{1, 3}, {0}, {2}}}, {{{4}}}}};
-  auto budget    = deduplicate_workspace(p, 3, merge_storage::independent_batches);
+  auto budget    = deduplicate_workspace(p, 3, [](std::size_t i) { return i == 0 ? 2 : 1; });
   auto stream    = cudf::get_default_stream();
   using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
   rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
@@ -336,7 +336,7 @@ TEST_CASE("Paimon GPU merges signed versions before filtering or dropping retrac
   {
     p.files[0].row_count++;
     p.files[0].max_key = 4;
-    budget             = deduplicate_workspace(p, 3, merge_storage::independent_batches);
+    budget             = deduplicate_workspace(p, 3, [](std::size_t i) { return i == 0 ? 2 : 1; });
     REQUIRE_THROWS_WITH(run(), "Paimon MERGE incomplete file");
   }
   SECTION("all deleted")
@@ -406,7 +406,7 @@ TEST_CASE("Paimon applies a stale-value filter after version resolution", "[paim
     auto out    = deduplicate(plan,
                            files,
                            3,
-                           deduplicate_workspace(plan, 3, merge_storage::independent_batches),
+                           deduplicate_workspace(plan, files, 3),
                            stream,
                            cudf::get_current_device_resource_ref(),
                               {});
@@ -428,9 +428,10 @@ TEST_CASE("Paimon releases partial merge allocations while retaining decoded inp
   // The decoder retains both fragmented runs throughout failure and retry.
   constexpr int n = 65536;
   merge_layout plan{{{"base", n, 0, n - 1}, {"delta", n, 0, n - 1}}, {{{{0}, {1}}}}};
-  auto const workspace = deduplicate_workspace(plan, 2, merge_storage::independent_batches);
-  auto stream          = cudf::get_default_stream();
-  using resource       = cuda::mr::any_resource<cuda::mr::device_accessible>;
+  auto const workspace = deduplicate_workspace(plan, 2, [](std::size_t) { return 2; });
+  REQUIRE(workspace < (16ULL << 20));
+  auto stream    = cudf::get_default_stream();
+  using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
   rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
   auto mr = rmm::device_async_resource_ref{tracker};
   std::vector<version> data;
@@ -543,8 +544,9 @@ TEST_CASE("Paimon admits independent batches under the full four-run packing gra
       file.batches.push_back(owners.emplace_back(upload(batch))->view());
     }
   }
-  auto grant = deduplicate_workspace(plan, 4, merge_storage::independent_batches);
+  auto grant = deduplicate_workspace(plan, files, 4);
   REQUIRE(grant > deduplicate_workspace(plan, 4));
+  REQUIRE(grant < (8ULL << 20));
   using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
   rmm::mr::limiting_resource_adaptor cap{resource{cudf::get_current_device_resource_ref()}, grant};
   merge_stats stats{};
@@ -607,7 +609,7 @@ TEST_CASE("Paimon keeps every winning column and its own validity across sorted 
     }
   }
   merge_stats stats{};
-  auto grant     = deduplicate_workspace(plan, 4, merge_storage::independent_batches);
+  auto grant     = deduplicate_workspace(plan, files, 4);
   using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
   rmm::mr::limiting_resource_adaptor cap{resource{mr}, grant};
   auto resolve = [&] {
@@ -638,9 +640,10 @@ TEST_CASE("Paimon keeps every winning column and its own validity across sorted 
     REQUIRE(t.column(2).type() == cudf::data_type{cudf::type_id::DECIMAL64, -2});
     REQUIRE(t.column(3).type().id() == cudf::type_id::TIMESTAMP_DAYS);
     auto host = [&]<class T>(int column, T) {
+      auto col = t.column(column);
       std::vector<T> values(t.num_rows());
       REQUIRE(cudaMemcpy(values.data(),
-                         t.column(column).head(),
+                         col.head<T>() + col.offset(),
                          values.size() * sizeof(T),
                          cudaMemcpyDeviceToHost) == cudaSuccess);
       return values;
@@ -691,7 +694,7 @@ TEST_CASE("Paimon slices complete physical files before following merge runs",
     auto result = deduplicate(layout,
                               files,
                               2,
-                              deduplicate_workspace(layout, 2, merge_storage::independent_batches),
+                              deduplicate_workspace(layout, files, 2),
                               stream,
                               cudf::get_current_device_resource_ref(),
                               {});
@@ -746,39 +749,95 @@ sirius::op::scan::owning_table_view leased_input(std::weak_ptr<int>& grant,
 TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted limit",
           "[paimon_deduplicate]")
 {
-  int const count = GENERATE(8, 20, 32);
-  merge_layout plan;
-  plan.decoded_bounds = true;
-  auto& runs          = plan.groups.emplace_back().runs;
-  sirius::op::scan::lineage_domain domain;
-  std::vector<version> data;
-  rows expected;
-  for (int i = 0; i < count; ++i) {
-    auto path = std::to_string(i);
-    runs.push_back({plan.files.size()});
-    domain.file_runs.push_back({plan.files.size(), 0, 1});
-    domain.files.push_back({path, 1});
-    plan.files.push_back({path, 1, {}, {}});
-    data.push_back({count - i, i, 0, count - i});
-    expected.emplace_back(i + 1, i + 1);
+  int const count = GENERATE(8, 20, 32, 50);
+  SECTION("singleton runs")
+  {
+    merge_layout plan;
+    plan.decoded_bounds = true;
+    auto& runs          = plan.groups.emplace_back().runs;
+    sirius::op::scan::lineage_domain domain;
+    std::vector<version> data;
+    rows expected;
+    for (int i = 0; i < count; ++i) {
+      auto path = std::to_string(i);
+      runs.push_back({plan.files.size()});
+      domain.file_runs.push_back({plan.files.size(), 0, 1});
+      domain.files.push_back({path, 1});
+      plan.files.push_back({path, 1, {}, {}});
+      data.push_back({count - i, i, 0, count - i});
+      expected.emplace_back(i + 1, i + 1);
+    }
+    rmm::cuda_stream stream;
+    std::weak_ptr<int> lease;
+    merge_stats stats{};
+    auto grant  = deduplicate_workspace(plan, count);
+    auto result = merge_owned(plan,
+                              domain,
+                              leased_input(lease, data),
+                              count,
+                              grant,
+                              grant,
+                              ::cuda::stream_ref{stream},
+                              cudf::get_current_device_resource_ref(),
+                              {},
+                              stats);
+    REQUIRE(stats.merge_inputs == runs.size());
+    REQUIRE(stats.packed_rows == 0);
+    REQUIRE(download(result.view()) == expected);
   }
-  rmm::cuda_stream stream;
-  std::weak_ptr<int> lease;
-  merge_stats stats{};
-  auto grant  = deduplicate_workspace(plan, count);
-  auto result = merge_owned(plan,
-                            domain,
-                            leased_input(lease, data),
-                            count,
-                            grant,
-                            grant,
-                            ::cuda::stream_ref{stream},
-                            cudf::get_current_device_resource_ref(),
-                            {},
-                            stats);
-  REQUIRE(stats.merge_inputs == runs.size());
-  REQUIRE(stats.packed_rows == 0);
-  REQUIRE(download(result.view()) == expected);
+  SECTION("fragmented multi-file runs with nullable wide payloads")
+  {
+    merge_layout plan;
+    plan.decoded_bounds = true;
+    plan.payload = {{merge_field::bigint}, {merge_field::decimal64, -2}, {merge_field::date}};
+    auto& runs   = plan.groups.emplace_back().runs;
+    runs.resize(count);
+    sirius::op::scan::lineage_domain domain;
+    std::vector<version> data;
+    for (int half = 0; half < 2; ++half) {
+      for (int i = 0; i < count; ++i) {
+        auto const ordinal = plan.files.size();
+        auto const path    = std::to_string(ordinal);
+        runs[i].push_back(ordinal);
+        domain.file_runs.push_back({ordinal, 0, 2});
+        domain.files.push_back({path, 2});
+        plan.files.push_back({path, 2, {}, {}});
+        int64_t const base_key = half * 4 + 1;
+        data.push_back({base_key, i, 0, i * 10 + 1, -i * 100 - 1, i + 1});
+        data.push_back({base_key + 1,
+                        i,
+                        static_cast<int8_t>(i == count - 1 && half == 1 ? 3 : 2),
+                        i * 10 + 2,
+                        -i * 100 - 2,
+                        i + 2});
+      }
+    }
+    struct wide_owner {
+      std::shared_ptr<int> lease;
+      std::unique_ptr<cudf::table> table;
+    };
+    wide_owner input{std::make_shared<int>(0),
+                     upload(data, 4, cudf::get_current_device_resource_ref(), true)};
+    auto view = input.table->view();
+    rmm::cuda_stream stream;
+    merge_stats stats{};
+    auto const grant = deduplicate_workspace(plan, count);
+    auto result      = merge_owned(plan,
+                              domain,
+                              sirius::op::scan::owning_table_view{std::move(input), view},
+                              count,
+                              grant,
+                              grant,
+                              ::cuda::stream_ref{stream},
+                              cudf::get_current_device_resource_ref(),
+                                   {},
+                              stats);
+    REQUIRE(stats.merge_inputs == static_cast<uint64_t>(count));
+    REQUIRE(stats.packed_rows == static_cast<uint64_t>(data.size()));
+    REQUIRE(stats.output_rows == 3);
+    REQUIRE(result.view().num_columns() == 4);
+    REQUIRE(result.view().column(2).null_count() == 3);
+  }
 }
 
 TEST_CASE("Paimon packs hundreds of nonadjacent batches under the workspace cap",
@@ -800,7 +859,8 @@ TEST_CASE("Paimon packs hundreds of nonadjacent batches under the workspace cap"
   rmm::cuda_stream stream;
   std::vector<decoded_merge_file> files{
     {"a", cudf::slice(table->view(), ranges, ::cuda::stream_ref{stream})}};
-  auto grant     = deduplicate_workspace(plan, 1, merge_storage::independent_batches);
+  auto grant = deduplicate_workspace(plan, files, 1);
+  REQUIRE(grant == deduplicate_workspace(plan, 1, merge_storage::independent_batches));
   using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
   rmm::mr::limiting_resource_adaptor cap{resource{cudf::get_current_device_resource_ref()}, grant};
   merge_stats stats{};
@@ -936,6 +996,20 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
         Catch::Matchers::Message("Paimon MERGE workspace does not match reservation"));
       REQUIRE(grant.expired());
     }
+    REQUIRE_THROWS_MATCHES(
+      merge_owned(layout,
+                  domain,
+                  leased_input(grant, {{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}}),
+                  2,
+                  reserved - 1,
+                  reserved - 1,
+                  stream,
+                  mr,
+                  {},
+                  stats),
+      std::length_error,
+      Catch::Matchers::Message("Paimon MERGE workspace limit"));
+    REQUIRE(grant.expired());
   }
   SECTION("late failure drains and returns the grant")
   {
@@ -1267,11 +1341,12 @@ TEST_CASE("Paimon single-row merge keeps an insert in its own group", "[paimon_d
 {
   auto stream = cudf::get_default_stream();
   merge_layout layout{{{"only", 1, 7, 7}}, {{{{0}}}}};
-  auto table  = upload({{7, 0, 0, 17}});
+  auto table = upload({{7, 0, 0, 17}});
+  std::vector<decoded_merge_file> files{{"only", {table->view()}}};
   auto result = deduplicate(layout,
-                            {{"only", {table->view()}}},
+                            files,
                             1,
-                            deduplicate_workspace(layout, 1, merge_storage::independent_batches),
+                            deduplicate_workspace(layout, files, 1),
                             stream,
                             cudf::get_current_device_resource_ref(),
                             {});
@@ -1310,7 +1385,7 @@ TEST_CASE("Paimon merges touching endpoints across interleaved multi-file runs",
   auto result = deduplicate(plan,
                             files,
                             2,
-                            deduplicate_workspace(plan, 2, merge_storage::independent_batches),
+                            deduplicate_workspace(plan, files, 2),
                             stream,
                             cudf::get_current_device_resource_ref(),
                             {},
@@ -1334,7 +1409,7 @@ TEST_CASE("Paimon one run preserves file and batch boundaries", "[paimon_dedupli
     return deduplicate(plan,
                        files,
                        1,
-                       deduplicate_workspace(plan, 1, merge_storage::independent_batches),
+                       deduplicate_workspace(plan, files, 1),
                        stream,
                        cudf::get_current_device_resource_ref(),
                        {},

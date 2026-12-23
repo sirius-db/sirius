@@ -71,6 +71,7 @@ std::optional<cudf::table_view> borrow_run(std::span<cudf::table_view const> par
           col.offset() != int64_t{base.offset()} + rows)
         return std::nullopt;
       rows += col.size();
+      // In libcudf 26.12, column_view::null_count() is an inline host getter (_null_count).
       nulls += col.null_count();
     }
     columns.emplace_back(base.type(), rows, base.head(), base.null_mask(), nulls, base.offset());
@@ -176,7 +177,8 @@ owning_table_view merge_owned(merge_layout const& layout,
     throw std::length_error("Paimon MERGE workspace does not match reservation");
   if (!layout.decoded_bounds && layout.groups.size() != 1)
     throw std::invalid_argument("Expected one Paimon merge group");
-  validate_merge_groups(layout, max_runs);
+  if (deduplicate_workspace(layout, max_runs) > workspace_bytes)
+    throw std::length_error("Paimon MERGE workspace limit");
   auto const rows = decoded.view().num_rows();
   struct pending {
     owning_table_view input;
@@ -467,10 +469,11 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
 {
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-  if (deduplicate_workspace(plan, max_runs, merge_storage::independent_batches) > workspace_bytes)
+  if (deduplicate_workspace(plan, files, max_runs) > workspace_bytes)
     throw std::length_error("Paimon MERGE workspace limit");
   auto state    = std::make_unique<reduction_state>();
   auto unjoined = detail::prepare_unjoined_failure();
+  merge_stats completed{};
   try {
     reduce_validated_groups(
       *state,
@@ -480,11 +483,15 @@ std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(
       stream,
       mr,
       stop,
-      stats);
+      &completed);
   } catch (...) {
     if (state) detail::retire_reads(state, stream, unjoined);
     throw;
   }
+  detail::retire_reads(state, stream, unjoined);
+  if (stop.stop_requested())
+    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  if (stats) *stats = completed;
   return std::move(state->outputs);
 }
 }  // namespace sirius::op::scan::paimon_parquet

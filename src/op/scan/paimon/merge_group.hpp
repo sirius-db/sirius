@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -27,6 +28,9 @@ struct merge_group {
 };
 // Physical payload types in projection order. Decimal scale is the cuDF
 // exponent (e.g. -2 for cents). Every payload column may contain nulls.
+// The standalone reducer and workspace model accept multiple fixed-width
+// payload columns for component tests and future wide-table milestones; M2
+// physical scan admission currently binds a single BIGINT payload column.
 struct merge_field {
   enum kind : uint8_t { bigint, decimal64, date } type;
   int32_t scale{};
@@ -217,12 +221,12 @@ inline void validate_merge_groups(merge_layout const& plan, std::size_t max_runs
 // table. Independent batches can fragment even a single file.
 enum class merge_storage { decoded_table, independent_batches };
 
-// The reduction grant includes the retained winners. The decoder and the
-// final delivery copy have separate grants. Library scratch routed through
-// the supplied resource must fit the same cap as the explicit allocations.
-inline uint64_t deduplicate_workspace(merge_layout const& plan,
-                                      std::size_t max_runs,
-                                      merge_storage storage = merge_storage::decoded_table)
+namespace merge_detail {
+template <std::invocable<std::size_t> BatchCount>
+inline uint64_t workspace_bytes(merge_layout const& plan,
+                                std::size_t max_runs,
+                                bool independent,
+                                BatchCount&& batch_count)
 {
   validate_merge_groups(plan, max_runs);
   uint64_t const dates = std::count_if(plan.payload.begin(), plan.payload.end(), [](auto field) {
@@ -231,8 +235,7 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
   uint64_t const wide_fields = 1 + plan.payload.size() - dates;  // Include the key.
   // validate_merge_groups bounds the sum of positive row counts by INT32_MAX.
   // Even 8 * n and the additional alignment padding therefore fit uint64_t.
-  auto round = [](uint64_t n) { return (n + 255) / 256 * 256; };
-  using merge_detail::add_bytes;
+  auto round  = [](uint64_t n) { return (n + 255) / 256 * 256; };
   auto output = [&](uint64_t rows) {
     auto mask = round((rows + 7) / 8);
     return add_bytes(
@@ -242,8 +245,8 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
     return add_bytes(output(rows), round(8 * rows) + round(rows) + 2 * round((rows + 7) / 8));
   };
   // One allocation unit per fixed-width input view covers its device
-  // descriptor and offsets. Only nonempty batches are admitted, so row
-  // count bounds fragmentation when the physical batches are not yet known.
+  // descriptor and offsets. Use actual batch counts when known; otherwise row
+  // count bounds nonempty batch fragmentation.
   auto concat = [&](uint64_t pieces, uint64_t columns) {
     return add_bytes(0, pieces, columns * 256);
   };
@@ -253,15 +256,16 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
     for (auto const& run : group.runs) {
       auto next       = run.front();
       bool contiguous = true;
-      uint64_t rows   = 0;
+      uint64_t rows = 0, batches = 0;
       for (auto i : run) {
         if (i != next++) contiguous = false;
         rows += plan.files[i].row_count;
+        batches = add_bytes(batches, static_cast<uint64_t>(batch_count(i)));
       }
       n += rows;
-      if (!contiguous || (storage == merge_storage::independent_batches && rows > 1)) {
+      if (!contiguous || (independent && batches > 1)) {
         packed += rows;
-        pieces += storage == merge_storage::independent_batches ? rows : run.size();
+        pieces = add_bytes(pieces, batches);
       }
     }
     total_rows += n;
@@ -284,10 +288,32 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
     peak     = std::max(peak, add_bytes(retained, add_bytes(reduction, 8 * 256)));
     retained = add_bytes(retained, output(n));
   }
-  if (plan.groups.size() > 1 && plan.decoded_bounds && storage == merge_storage::decoded_table) {
+  if (plan.groups.size() > 1 && plan.decoded_bounds && !independent) {
     auto joined = add_bytes(retained, output(total_rows));
     peak = std::max(peak, add_bytes(joined, concat(plan.groups.size(), wide_fields + dates)));
   }
   return peak;
+}
+}  // namespace merge_detail
+
+// The reduction grant includes the retained winners. The decoder and the
+// final delivery copy have separate grants. Library scratch routed through
+// the supplied resource must fit the same cap as the explicit allocations.
+template <std::invocable<std::size_t> BatchCount>
+inline uint64_t deduplicate_workspace(merge_layout const& plan,
+                                      std::size_t max_runs,
+                                      BatchCount&& batch_count)
+{
+  return merge_detail::workspace_bytes(plan, max_runs, true, std::forward<BatchCount>(batch_count));
+}
+
+inline uint64_t deduplicate_workspace(merge_layout const& plan,
+                                      std::size_t max_runs,
+                                      merge_storage storage = merge_storage::decoded_table)
+{
+  if (storage == merge_storage::independent_batches)
+    return merge_detail::workspace_bytes(
+      plan, max_runs, true, [&](std::size_t i) { return uint64_t(plan.files[i].row_count); });
+  return merge_detail::workspace_bytes(plan, max_runs, false, [](std::size_t) { return 1ULL; });
 }
 }  // namespace sirius::op::scan::paimon_parquet

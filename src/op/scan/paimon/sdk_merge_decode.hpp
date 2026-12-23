@@ -5,9 +5,19 @@
 #include "op/scan/paimon/append_decoder.hpp"
 #include "op/scan/paimon/deduplicate.hpp"
 
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+#include <paimon/utils/special_field_ids.h>
+#endif
+
 #include <system_error>
 
 namespace sirius::op::scan::paimon_parquet {
+inline constexpr int32_t sequence_number_field_id = 2147483646;
+inline constexpr int32_t value_kind_field_id      = 2147483645;
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+static_assert(sequence_number_field_id == paimon::SpecialFieldIds::SEQUENCE_NUMBER);
+static_assert(value_kind_field_id == paimon::SpecialFieldIds::VALUE_KIND);
+#endif
 // The decoder retains the whole split grant. Only the reduction partition
 // travels with the winners. Delivery cannot lend it any unused bytes.
 inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
@@ -36,9 +46,9 @@ inline owning_table_view merge_decoded(std::unique_ptr<decoded_group> decoded,
   auto const fields = source.split->projection();
   auto const& names = layout.names;
   if (fields.size() != 4 || fields[0].name != names[0] || fields[0].id != 0 ||
-      fields[1].name != "_SEQUENCE_NUMBER" || fields[1].id != 2147483646 ||
-      fields[2].name != "_VALUE_KIND" || fields[2].id != 2147483645 || fields[3].name != names[1] ||
-      fields[3].id != 1)
+      fields[1].name != "_SEQUENCE_NUMBER" || fields[1].id != sequence_number_field_id ||
+      fields[2].name != "_VALUE_KIND" || fields[2].id != value_kind_field_id ||
+      fields[3].name != names[1] || fields[3].id != 1)
     throw std::invalid_argument("Paimon MERGE projection mismatch");
   for (std::size_t i = 0; i < n; ++i) {
     auto const& f     = source.split->files[i];
