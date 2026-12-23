@@ -232,6 +232,7 @@ attempt_directory::attempt_guard attempt_directory::begin_draining(
   auto guard = pin_attempt(it->second);
   guard.attempt()->pins.close();
   if (id) guard.attempt()->mark_forgotten();
+  if (capacity) capacity->withdraw(guard.attempt()->slot);
   ++draining_attempts;
   active_attempts.erase(it);
   return guard;
