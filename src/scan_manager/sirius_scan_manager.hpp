@@ -858,6 +858,10 @@ class sirius_scan_manager {
     return _pin_registry_epoch.load(std::memory_order_acquire);
   }
 
+  /// TEST-ONLY: observes ordinary I/O requests, never bound routes. An in-flight callback
+  /// can outlive removal.
+  void observe_io_context_requests_for_testing(std::function<void(std::string_view path)> observer);
+
   /// TEST-ONLY: move the epoch without touching the registry, to simulate a pin or unpin
   /// landing in the gap between a plan's finalize window and its execution window (a real but
   /// microsecond-wide race that a single-threaded test cannot schedule).
@@ -1342,6 +1346,9 @@ class sirius_scan_manager {
   /// `_routed_io_ctxs_mtx` guards only map lookup/insert; drained + torn down
   /// in the dtor.
   std::mutex _routed_io_ctxs_build_mtx;
+  std::atomic<bool> _has_io_context_request_observer{false};
+  std::mutex _io_context_request_observer_mtx;
+  std::shared_ptr<std::function<void(std::string_view)> const> _io_context_request_observer;
   mutable std::mutex _routed_io_ctxs_mtx;
   sirius::io::scoped_object_store_configs _s3_configs;
   struct routed_ioctx_key {

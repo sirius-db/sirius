@@ -2413,7 +2413,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
     auto source = duckdb::make_uniq<sirius::op::sirius_physical_gpu_values>(
       scan.types, 0, duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(std::move(schema)));
     if (scan.has_physical_overrides()) { source->set_physical_types(scan.get_physical_types()); }
-    source->set_scan_occurrence(scan.read_views, scan.contract_id);
+    source->set_scan_occurrence(scan.read_views, scan.contract_id, bind->declaration);
     report->mark_lowered();
     return source;
   }

@@ -6,8 +6,9 @@ files that apply to each data file. Resolving the table again could select a dif
 
 The engine can install a batch of requests on a connection and read Parquet files on the GPU
 by scan ID. A single request can mix local files and S3 objects. The host supplies the stores
-separately from the request. No SQL statement can declare a request, and no FFI or public
-plan API accepts one. The SQL marker `sirius_lake_scan(BIGINT)` names an installed scan.
+separately from the request. An embedder can [declare scans on a Fragment](#declaring-scans-on-a-fragment)
+in C++ or Rust. Neither SQL nor the public C plan API can declare one. The SQL marker
+`sirius_lake_scan(BIGINT)` names an installed scan.
 
 ## The request
 
@@ -93,6 +94,78 @@ assignment on the same connection. A null, negative, unknown or retired ID fails
 Binding in `PREPARE` mode is unsupported. DuckDB can defer binding until execution: a
 parameterized marker can be refused then, and a deferred batch that binds as ordinary
 statements still needs live IDs.
+
+## Declaring scans on a Fragment
+
+Enable `sirius.lake_scan.enabled` in the engine YAML. The default is `false`: declaring a
+scan or binding a store set fails with `unsupported / lake_disabled / construction`.
+The C++ [`Fragment`](../../include/sirius/ffi.hpp) borrows its `Context`; destroy the
+fragment first. The [Rust wrapper](../../rust/README.md) keeps an `Arc<Engine>` and can
+outlive the Rust context handle. It destroys the native fragment under the engine lock.
+
+**Before build.** Choose an ID in `0..INT64_MAX` (inclusive) for each scan. Call `scan_begin`,
+add columns, delete files and data files in dependency order, then call `scan_end`. In Rust
+use `Fragment::declare_scan` with a `LakeScan`. This constructs a version 1 Parquet request;
+the Rust `lake_scan_shape` helper checks construction and normalization, not whether the
+engine can execute it. A failed declaration cannot be built, even as a prefix. Start a new
+fragment after a declaration error.
+
+Presence is explicit. A whole file has no ranges; a ranged file has equally many starts and
+lengths, at least one. An absent version has an empty value. A present field ID is positive;
+an advisory row count of zero is distinct from an absent count. Both bindings check tags,
+texts, counts, sizes and range ends before copying the file's ranges. The request builder
+also checks for overlap after sorting.
+
+For S3, make an immutable checked set with `make_object_store_set` (`ObjectStoreSet::new`
+in Rust). `bind_object_stores` designates it once for the **next build attempt**. Only this
+set can serve a declared scan. Changing the stores published on the context does not change
+these routes, and a missing binding never falls back to that registry.
+
+**Plan.** Read each declared scan exactly once as the single-part Substrait named table
+`lake_scan_name(id)`, for example `sirius_lake_scan_7`. The marker itself and names starting
+with `sirius_lake_scan_` are reserved, ignoring case, in every component. Qualified names,
+alternate spellings and direct marker calls are not shortcuts. `Context::execute_substrait`
+cannot declare scans and rejects reserved names.
+
+The base schema must list all declared names and types in order. The supported spellings
+are `bool`, `i8`, `i16`, `i32`, `i64`, `fp32`, `fp64`, and `string` or `varchar`.
+Substrait has no matching unsigned integer type. This check does not compare nullability.
+Put projections and filters above the source. The consumer cannot honor `common.emit` on
+a read or enhancements on the read, its common part or its named table; these fail validation.
+
+**Build.** The [fragment build](streaming-fragments.md#embedder-api-siriusfficontext-plus-fragment)
+checks the raw reads and installs one batch under fresh connection IDs. Two fragments can
+reuse a host ID. Each generated view calls the system function by its full name; an existing
+object with the reserved view name fails the build with `lake_namespace_collision`.
+
+After optimization there must still be one source per declaration. A Parquet scan and a
+typed empty source both retain the exact installed binding, not the host's original request.
+The planner checks the generation, connection ID, source kind, binary provider key, selected
+slots, types and absence of a source predicate. Equal keys do not prove store ownership.
+A missing, duplicated or substituted source fails with `lake_occurrence`.
+
+Build drops its views and detaches its generation before commit. On failure it detaches
+before rollback. No protected view or live declaration survives a failed attempt, including
+a failed commit. Complete declarations remain retryable; designate the stores again.
+
+**Run and results.** `prepare` is optional and does no work for this profile. `run` is
+synchronous. Until its transaction commits, export and relay from the fragment fail and
+valid output counts are zero, even inside a commit callback. An unmet precondition
+(`lake_call_order`) starts nothing. A second run cannot retire a committed result.
+An input rejecting a batch after the relay pulled it is a transfer error, not a precondition
+failure; the batch is not put back.
+
+An entered run failure or failed run commit is terminal. Later export, relay and counts
+report the same cause. A commit failure is `lake_commit` in validation for build and in
+execution for run. After a successful commit, export failure is `lake_export`; the Rust
+wrapper distinguishes `lake_arrow_import` and `lake_arrow_drain` for declared scans.
+
+`LakeStatus` is cleared on entry and carries class, reason and phase even without diagnostic
+text. A marker refusal that escapes plan binding keeps its outcome; a handled notification
+does not classify a later error. Host errors, including participant errors in `CREATE VIEW`
+or `DROP VIEW`, leave the status clear. The typed Rust calls distinguish `Outcome` from
+`Other` and preserve unknown numbers. `lake_reason_catalog` lists the compiled reasons;
+`sirius_lake_abi_version_v1` returns 1.
 
 ## Reading the assignment
 

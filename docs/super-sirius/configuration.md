@@ -92,6 +92,12 @@ connections to one DatabaseInstance. It bounds initialization through retirement
 queries wait in a cancellable FIFO queue. See [Concurrent queries](concurrent-queries.md) for
 the maintenance, error and multi-GPU contracts.
 
+### Declared scans (`sirius.lake_scan`)
+
+Set `sirius.lake_scan.enabled` to `true` to let C++ and Rust callers
+[declare scans on a Fragment](lake-scan.md#declaring-scans-on-a-fragment). The default is
+`false`. This setting does not enable remote reads through ordinary Substrait `LocalFiles`.
+
 ### Distributed launch section (`sirius.distributed`)
 
 Sirius accepts a `sirius.distributed` section and ignores it. The distributed launch scripts

@@ -77,7 +77,7 @@ function_range load_range(char const* variable)
 
 bool matches_scope() noexcept
 {
-  if (fault.scope == 2) { return true; }
+  if (fault.scope == 2 || fault.scope == 3) { return true; }
   static auto const range = load_range("SIRIUS_HOST_FAULT_SHELL_RANGE");
   void* frames[32];
   auto const count = backtrace(frames, 32);
@@ -208,9 +208,14 @@ void* operator new(std::size_t bytes)
     if (matches) {
       if (bytes > fault.largest) { fault.largest = bytes; }
       if (++fault.observed == fault.fail_at) {
-        fault.scope     = 0;
-        fault.min_bytes = 0;
-        fault.fired     = true;
+        if (fault.scope == 3) {
+          fault.scope = 2;
+          ++fault.fail_at;
+        } else {
+          fault.scope     = 0;
+          fault.min_bytes = 0;
+        }
+        fault.fired = true;
         throw std::bad_alloc{};
       }
     }

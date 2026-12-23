@@ -1053,12 +1053,22 @@ TEST_CASE("lake reason catalog gives every stable name exactly one class", "[lak
                             LAKE_REASON(lake_object_changed, failed),
                             LAKE_REASON(lake_credentials, failed),
                             LAKE_REASON(lake_io, failed),
-                            LAKE_REASON(lake_cancelled, cancelled)};
+                            LAKE_REASON(lake_cancelled, cancelled),
+                            LAKE_REASON(lake_disabled, unsupported),
+                            LAKE_REASON(lake_reserved_read, invalid),
+                            LAKE_REASON(lake_occurrence, invalid),
+                            LAKE_REASON(lake_call_order, invalid),
+                            LAKE_REASON(lake_namespace_collision, failed),
+                            LAKE_REASON(lake_commit, failed),
+                            LAKE_REASON(lake_export, failed),
+                            LAKE_REASON(lake_arrow_import, failed),
+                            LAKE_REASON(lake_arrow_drain, failed),
+                            LAKE_REASON(lake_runtime_unavailable, failed)};
 #undef LAKE_REASON
   auto catalog = lake::all_reasons();
-  REQUIRE(catalog.size() == 44);
+  REQUIRE(catalog.size() == 54);
   REQUIRE(catalog.size() == std::size(expected));
-  CHECK(catalog.back() == R::lake_cancelled);
+  CHECK(catalog.back() == R::lake_runtime_unavailable);
   std::size_t invalid_n = 0, unsupported_n = 0, failed_n = 0, cancelled_n = 0;
   std::set<std::string_view> names;
   for (std::size_t i = 0; i < std::size(expected); ++i) {
@@ -1080,9 +1090,9 @@ TEST_CASE("lake reason catalog gives every stable name exactly one class", "[lak
     CHECK(error.reason() == e.reason);
     CHECK(error.phase() == P::preparation);
   }
-  CHECK(invalid_n == 9);
-  CHECK(unsupported_n == 21);
-  CHECK(failed_n == 13);
+  CHECK(invalid_n == 12);
+  CHECK(unsupported_n == 22);
+  CHECK(failed_n == 19);
   CHECK(cancelled_n == 1);
 }
 

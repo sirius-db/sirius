@@ -8,6 +8,7 @@ publish = false
 
 [features]
 static = ["sirius-sys/static"]
+testing = []
 
 [dependencies]
 sirius-sys.workspace = true

@@ -209,3 +209,5 @@ sirius:
     avg_variable_column_bytes: 48
     enable_runtime_size_estimation: true
     use_hw_decompression: true
+  lake_scan:
+    enabled: true

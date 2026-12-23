@@ -23,6 +23,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+
+namespace sirius::op::scan::lake {
+struct bound_declaration;
+}  // namespace sirius::op::scan::lake
 
 namespace sirius::op {
 
@@ -67,11 +72,19 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   bool is_source() const override { return true; }
 
   /// An empty assignment still represents a scan in the plan, even without a split.
-  void set_scan_occurrence(std::shared_ptr<sirius::transparent::read_view_registry> const& registry,
-                           scan::scan_contract_id id) noexcept
+  void set_scan_occurrence(
+    std::shared_ptr<sirius::transparent::read_view_registry> const& registry,
+    scan::scan_contract_id id,
+    std::shared_ptr<scan::lake::bound_declaration const> const& binding) noexcept
   {
-    _read_views  = registry;
-    _contract_id = id;
+    _read_views       = registry;
+    _contract_id      = id;
+    _lake_declaration = binding;
+  }
+  [[nodiscard]] std::shared_ptr<scan::lake::bound_declaration const> const& lake_declaration()
+    const noexcept
+  {
+    return _lake_declaration;
   }
   [[nodiscard]] scan::scan_contract_id contract_id() const noexcept { return _contract_id; }
   [[nodiscard]] std::shared_ptr<sirius::transparent::read_view_registry> const& read_views()
@@ -145,6 +158,7 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   bool _produce_single_row{false};
   std::shared_ptr<sirius::transparent::read_view_registry> _read_views;
   scan::scan_contract_id _contract_id = 0;
+  std::shared_ptr<scan::lake::bound_declaration const> _lake_declaration;
   //! Latched by the first successful get_next_task_hint. The source is
   //! single-shot: one task converts everything, so concurrent scheduling
   //! requests from the task creator must not both see READY.

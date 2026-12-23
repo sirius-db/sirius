@@ -23,7 +23,9 @@
 #include <duckdb/main/client_context_state.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <limits>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -42,6 +44,12 @@ namespace {
 
 using refusal_report = std::function<void(outcome const&)>;
 
+struct live_capture {
+  std::uint64_t token         = 0;
+  std::uint64_t queries_begun = 0;
+  bool idle                   = false;
+};
+
 class scan_catalog : public duckdb::ClientContextState {
  public:
   static constexpr char const* state_key = "sirius_lake_scan_catalog";
@@ -56,6 +64,17 @@ class scan_catalog : public duckdb::ClientContextState {
   std::shared_ptr<statement_report> report;
   std::vector<std::shared_ptr<scan_observer>> watching;
   bool in_statement = false;
+  live_capture capture;
+  std::uint64_t queries_begun = 0;
+
+  void QueryBegin(duckdb::ClientContext&) override
+  {
+    try {
+      std::lock_guard lock(mutex);
+      ++queries_begun;
+    } catch (...) {
+    }
+  }
 
   void StatementBegin(duckdb::ClientContext&) override
   {
@@ -196,7 +215,15 @@ std::string local_path_of(std::string const& location)
   return decoded_uri_path(rest);
 }
 
-std::uint64_t declare_scans(duckdb::ClientContext& context,
+namespace {
+
+struct declared_generation {
+  duckdb::shared_ptr<scan_catalog> catalog;
+  std::uint64_t generation = 0;
+  std::vector<std::shared_ptr<bound_declaration const>> declarations;
+};
+
+declared_generation declare(duckdb::ClientContext& context,
                             std::span<declared_scan const> scans,
                             lake_limits const& limits,
                             declare_options const& options)
@@ -237,31 +264,113 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
       {0, scan.scan_id, copies.at(scan.value.get())}, options.observer, routes, options.stop}));
   }
 
-  auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
-  std::lock_guard lock(catalog->mutex);
-  auto highest = catalog->highest_declared;
+  declared_generation made;
+  made.declarations.reserve(scans.size());
+  made.catalog  = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  auto& catalog = *made.catalog;
+  std::lock_guard lock(catalog.mutex);
+  auto highest = catalog.highest_declared;
   for (auto const& scan : scans) {
-    if (scan.scan_id <= catalog->highest_declared)
+    if (scan.scan_id <= catalog.highest_declared)
       refuse(reason::lake_duplicate_scan,
              "a scan id is repeated, or not above every id declared on this connection");
     highest = std::max(highest, scan.scan_id);
   }
-  auto const generation = catalog->next_generation;
+  made.generation = catalog.next_generation;
+  for (auto& declaration : prepared) {
+    declaration->entry.generation = made.generation;
+    made.declarations.emplace_back(std::move(declaration));
+  }
   std::size_t installed = 0;
   try {
-    for (std::size_t i = 0; i < scans.size(); ++i) {
-      prepared[i]->entry.generation = generation;
-      catalog->scans.emplace(scans[i].scan_id, std::move(prepared[i]));
+    for (auto const& declaration : made.declarations) {
+      if (!catalog.scans.emplace(declaration->entry.scan_id, declaration).second) {
+        refuse(reason::lake_duplicate_scan, "a scan id is already installed");
+      }
       ++installed;
     }
   } catch (...) {
     for (std::size_t i = 0; i < installed; ++i)
-      catalog->scans.erase(scans[i].scan_id);
+      catalog.scans.erase(made.declarations[i]->entry.scan_id);
     throw;
   }
-  catalog->highest_declared = highest;
-  ++catalog->next_generation;
-  return generation;
+  catalog.highest_declared = highest;
+  ++catalog.next_generation;
+  return made;
+}
+
+}  // namespace
+
+std::uint64_t declare_scans(duckdb::ClientContext& context,
+                            std::span<declared_scan const> scans,
+                            lake_limits const& limits,
+                            declare_options const& options)
+{
+  return declare(context, scans, limits, options).generation;
+}
+
+struct scan_generation::state {
+  declared_generation made;
+  bool detached = false;
+};
+
+scan_generation::scan_generation() noexcept                  = default;
+scan_generation::scan_generation(scan_generation&&) noexcept = default;
+
+scan_generation& scan_generation::operator=(scan_generation&& other) noexcept
+{
+  if (this != &other) {
+    detach();
+    _state = std::move(other._state);
+  }
+  return *this;
+}
+
+scan_generation::~scan_generation() { detach(); }
+
+std::uint64_t scan_generation::id() const noexcept { return _state ? _state->made.generation : 0; }
+
+std::span<std::shared_ptr<bound_declaration const> const> scan_generation::declarations()
+  const noexcept
+{
+  if (!_state) return {};
+  return _state->made.declarations;
+}
+
+void scan_generation::detach() noexcept
+{
+  if (!_state || _state->detached || !_state->made.catalog) return;
+  auto& catalog = *_state->made.catalog;
+  std::lock_guard lock(catalog.mutex);
+  for (auto const& declaration : _state->made.declarations) {
+    auto const found = catalog.scans.find(declaration->entry.scan_id);
+    if (found != catalog.scans.end() && found->second == declaration) catalog.scans.erase(found);
+  }
+  _state->detached = true;
+}
+
+scan_generation declare_scan_generation(duckdb::ClientContext& context,
+                                        std::span<declared_scan const> scans,
+                                        lake_limits const& limits,
+                                        declare_options const& options)
+{
+  // Acquiring the generation must not allocate after publication.
+  auto state  = std::make_unique<scan_generation::state>();
+  state->made = declare(context, scans, limits, options);
+  scan_generation held;
+  held._state = std::move(state);
+  return held;
+}
+
+std::int64_t next_scan_id(duckdb::ClientContext& context)
+{
+  auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  std::lock_guard lock(catalog->mutex);
+  if (catalog->highest_declared == std::numeric_limits<std::int64_t>::max()) {
+    throw lake_scan_error(
+      reason::lake_duplicate_scan, phase::validation, "every scan id of the connection is used");
+  }
+  return catalog->highest_declared + 1;
 }
 
 void retire_scans(duckdb::ClientContext& context, std::uint64_t generation) noexcept
@@ -302,19 +411,62 @@ std::shared_ptr<bound_declaration const> bind_declared_scan(duckdb::ClientContex
   refuse_bind(context, reason::lake_scan_undeclared, "no declared scan has this id");
 }
 
+namespace {
+
+std::atomic<std::uint64_t> next_capture_token{1};
+
+class captured_refusal final : public lake_scan_error {
+ public:
+  captured_refusal(lake::reason why, char const* what, std::uint64_t capture) noexcept
+    : lake_scan_error(why, lake::phase::validation, what), capture(capture)
+  {
+  }
+
+  std::uint64_t capture;
+};
+
+// The active query ID is visible before the first QueryBegin callback.
+bool query_running(duckdb::ClientContext& context) noexcept
+{
+  try {
+    return context.transaction.HasActiveTransaction() &&
+           context.transaction.GetActiveQuery() != duckdb::MAXIMUM_QUERY_ID;
+  } catch (...) {
+    return true;
+  }
+}
+
+}  // namespace
+
 void refuse_bind(duckdb::ClientContext& context, reason why, char const* what)
 {
   std::shared_ptr<refusal_report const> report;
-  if (auto catalog = existing_catalog(context)) {
+  live_capture capture;
+  std::uint64_t queries_begun = 0;
+  auto const catalog          = existing_catalog(context);
+  if (catalog) {
     std::lock_guard lock(catalog->mutex);
-    report = catalog->bind_refusal;
+    report        = catalog->bind_refusal;
+    capture       = catalog->capture;
+    queries_begun = catalog->queries_begun;
   }
-  lake_scan_error const refusal(why, phase::validation, what);
+  captured_refusal const refusal(why, what, capture.token);
   if (report) {
     try {
       (*report)({refusal.cls(), refusal.reason(), refusal.phase(), {}});
     } catch (...) {
     }
+    // A notifier may start a query or end this capture.
+    std::lock_guard lock(catalog->mutex);
+    if (catalog->capture.token != capture.token) capture = live_capture{};
+    queries_begun = catalog->queries_begun;
+  }
+  // Bypass DuckDB's text conversion only between host queries in a caller-owned transaction.
+  // Query-end callbacks can run after the active ID is cleared, hence the serial check too.
+  if (capture.token != 0 && capture.idle && capture.queries_begun == queries_begun &&
+      !context.transaction.IsAutoCommit() && context.transaction.HasActiveTransaction() &&
+      !query_running(context)) {
+    throw bind_refusal_signal{refusal.reason(), refusal.phase()};
   }
   throw refusal;
 }
@@ -327,13 +479,22 @@ std::shared_ptr<statement_report> statement_report_of(duckdb::ClientContext& con
   return catalog->report;
 }
 
+std::shared_ptr<statement_report> begin_statement_report(duckdb::ClientContext& context)
+{
+  auto fresh   = std::make_shared<statement_report>();
+  auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  std::lock_guard lock(catalog->mutex);
+  catalog->report = fresh;
+  return fresh;
+}
+
 void on_bind_refusal(duckdb::ClientContext& context, std::function<void(outcome const&)> report)
 {
   // Kept as one object, so that a report with state sees every refusal.
   auto installed = report ? std::make_shared<refusal_report const>(std::move(report)) : nullptr;
   auto catalog   = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
   std::lock_guard lock(catalog->mutex);
-  catalog->bind_refusal = std::move(installed);
+  catalog->bind_refusal.swap(installed);
 }
 
 void note_statement_cause(duckdb::ClientContext& context, reason why) noexcept
@@ -359,6 +520,40 @@ void check_statement_stop(duckdb::ClientContext& context)
   if (!report || !report->stop_requested()) return;
   report->note(reason::lake_cancelled, phase::execution);
   throw lake_scan_error(reason::lake_cancelled, phase::execution, "the caller stopped the scan");
+}
+
+struct bind_refusal_capture::state {
+  duckdb::shared_ptr<scan_catalog> catalog;
+  live_capture held;
+  live_capture outer;
+};
+
+bind_refusal_capture::bind_refusal_capture(duckdb::ClientContext& context)
+  : _state(std::make_unique<state>())
+{
+  _state->catalog    = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  _state->held.token = next_capture_token.fetch_add(1, std::memory_order_relaxed);
+  _state->held.idle  = !query_running(context);
+  std::lock_guard lock(_state->catalog->mutex);
+  _state->held.queries_begun = _state->catalog->queries_begun;
+  _state->outer              = _state->catalog->capture;
+  _state->catalog->capture   = _state->held;
+}
+
+bind_refusal_capture::~bind_refusal_capture()
+{
+  std::lock_guard lock(_state->catalog->mutex);
+  if (_state->catalog->capture.token == _state->held.token) {
+    _state->catalog->capture = _state->outer;
+  }
+}
+
+std::optional<bind_refusal_capture::refusal> bind_refusal_capture::refusal_of(
+  std::exception const& failure) const noexcept
+{
+  auto const* raised = dynamic_cast<captured_refusal const*>(&failure);
+  if (!raised || raised->capture != _state->held.token) return std::nullopt;
+  return refusal{raised->reason(), raised->phase()};
 }
 
 void observe_statement(duckdb::ClientContext& context,

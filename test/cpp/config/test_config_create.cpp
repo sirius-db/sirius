@@ -274,6 +274,7 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
   auto const& tel = c.get_telemetry_config();
   d("tel.quent", tel.enable_quent)("tel.nvtx", tel.enable_nvtx)("tel.dir", tel.output_directory)(
     "tel.engine", tel.engine_name)("tel.lib", tel.nvtx_injection_lib);
+  d("lake_scan.enabled", c.get_lake_scan_config().enabled);
   auto const& z = c.get_compression_config();
   d("z.pin", z.enable_pin_table_compression)("z.min", z.min_batch_size_bytes)(
     "z.max", z.max_compressed_fraction)("z.plans", z.input_plan_dir)(
@@ -650,6 +651,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.avg_variable_column_bytes == 48);
   CHECK(o.enable_runtime_size_estimation);
   CHECK(o.use_hw_decompression);
+  CHECK(c.get_lake_scan_config().enabled);
 }
 
 TEST_CASE("explicit REST values gate what is derived from the NIC and kernel TLS",
@@ -696,9 +698,13 @@ TEST_CASE("an empty or never-read configuration resolves as the default one",
           "[config][config_create]")
 {
   auto const& topology = this_machine();
-  auto const expected  = describe(sirius::parsed_sirius_config{}.resolve(topology, no_nic));
-  REQUIRE(describe(sirius::create_sirius_config(
-            sirius::config::default_user_config(), topology, no_nic)) == expected);
+  auto const defaults  = sirius::parsed_sirius_config{}.resolve(topology, no_nic);
+  CHECK_FALSE(defaults.get_lake_scan_config().enabled);
+  auto const expected = describe(defaults);
+  auto const from_default_user =
+    sirius::create_sirius_config(sirius::config::default_user_config(), topology, no_nic);
+  CHECK_FALSE(from_default_user.get_lake_scan_config().enabled);
+  REQUIRE(describe(from_default_user) == expected);
   REQUIRE(describe(sirius::create_sirius_config(sirius::config::user_config{}, topology, no_nic)) ==
           expected);
 }
@@ -857,8 +863,27 @@ sirius:
     REQUIRE_FALSE(written.operator_params.enable_late_materialization.get());
     // Developer-only settings the file did not name are written in developer mode only.
     REQUIRE(written.operator_params.enable_fused_scan_filter.user_defined() == developer);
+    REQUIRE(written.lake_scan.enabled.user_defined() == developer);
+    if (developer) { CHECK_FALSE(written.lake_scan.enabled.get()); }
     REQUIRE(describe(sirius::create_sirius_config(written, this_machine(), no_nic),
                      /*in_effect=*/true) == describe(resolved, /*in_effect=*/true));
+  }
+  auto const lake_file = sirius::parsed_sirius_config::from_document(sirius::config::parse_yaml(R"(
+sirius:
+  lake_scan:
+    enabled: true
+)"));
+  auto const& lake_user    = lake_file.get_user_config();
+  auto const lake_resolved = sirius::create_sirius_config(lake_user, this_machine(), no_nic);
+  REQUIRE(lake_resolved.get_lake_scan_config().enabled);
+  for (bool const developer : {false, true}) {
+    INFO((developer ? "lake_scan developer mode" : "lake_scan production"));
+    auto const text    = sirius::effective_config_text(lake_resolved, lake_user, developer);
+    auto const written = sirius::config::read_user_config(text);
+    REQUIRE(written.lake_scan.enabled.user_defined());
+    REQUIRE(written.lake_scan.enabled.get());
+    REQUIRE(describe(sirius::create_sirius_config(written, this_machine(), no_nic),
+                     /*in_effect=*/true) == describe(lake_resolved, /*in_effect=*/true));
   }
 }
 

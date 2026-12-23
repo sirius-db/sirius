@@ -34,16 +34,14 @@ using scan_byte_range = std::pair<std::uint64_t, std::uint64_t>;
  *
  * A distributed split scan encodes each split as `FileOrFiles.start/length` in the plan's
  * LocalFiles read. DuckDB's Substrait consumer and its `parquet_scan` binding have no byte-range
- * parameter, so the range cannot ride the relation tree: `lower_substrait` extracts every range
- * from the plan bytes into this state, and `build_parquet_table_info` claims them when it lifts
- * the scan's bind data into the GPU ingestible.
+ * parameter. The embedding pre-pass extracts the ranges and `lower_substrait` installs them
+ * here for `lower_parquet_scan` to claim when it builds the GPU ingestible.
  *
  * The failure mode this state's discipline prevents is silent: a range that is emitted but not
  * applied degrades to a whole-file read, and N splits of one file then read every row N times.
  * Hence claims are per-file and single-shot (a second claim throws — two scans sharing a ranged
  * file would double-read), and `assert_all_consumed` runs after plan generation so an unclaimed
- * range is a loud error. `lower_substrait` replaces the state on every plan, so a stale registry
- * can never leak ranges into the next statement.
+ * range is a loud error. Admission clears the previous plan's state even if this plan fails.
  */
 class scan_byte_ranges_state : public duckdb::ClientContextState {
  public:
@@ -86,8 +84,29 @@ class scan_byte_ranges_state : public duckdb::ClientContextState {
 [[nodiscard]] std::map<std::string, std::vector<scan_byte_range>> extract_scan_byte_ranges(
   const std::string& plan_bytes);
 
-/// LocalFiles and Iceberg inputs needed by an embedding context before DuckDB binding,
-/// gathered in one parse.
+/// Unsupported scalar types and type variations map to `other`.
+enum class named_column_type : std::uint8_t {
+  other,
+  boolean,
+  i8,
+  i16,
+  i32,
+  i64,
+  fp32,
+  fp64,
+  string
+};
+
+struct named_table_read {
+  std::vector<std::string> names;
+  bool has_schema = false;
+  std::vector<std::string> columns;
+  std::vector<named_column_type> types;
+  /// The consumer ignores common.emit on a read, unlike on a projection.
+  bool has_emit        = false;
+  bool has_enhancement = false;
+};
+
 struct scan_plan_inputs {
   /// Local byte-range attribution; remote ranges are never returned here.
   std::map<std::string, std::vector<scan_byte_range>> byte_ranges;
@@ -97,12 +116,12 @@ struct scan_plan_inputs {
   /// are left to the consumer's validation. A nonempty inventory must be refused before
   /// binding or using byte_ranges; the direct extractor retains its range-validation policy.
   std::vector<std::string> remote_paths;
+  /// In plan order, with duplicates, even when there are remote reads.
+  std::vector<named_table_read> named_tables;
 };
 
-/// Parse LocalFiles and Iceberg inputs once for the embedding pre-pass. A nonempty remote_paths
-/// inventory must be refused by the caller before binding or using byte_ranges.
-/// Local-only plans retain extract_scan_byte_ranges validation; the direct extractor
-/// separately retains its remote-range refusal.
+/// Inspect named, LocalFiles and Iceberg reads in one plan walk. Validate ranges only on
+/// local-only plans so a remote input takes precedence over a range error.
 [[nodiscard]] scan_plan_inputs inspect_scan_plan_inputs(const std::string& plan_bytes);
 
 }  // namespace sirius::planner

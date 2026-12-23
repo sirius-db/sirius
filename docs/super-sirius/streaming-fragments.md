@@ -136,6 +136,7 @@ struct fragment_spec {
   std::map<stream_id_t, stream_input_spec> inputs;    // schema + expected senders per input
   std::vector<stream_id_t> outputs;                   // outputs[i] = partition i; empty = result
   std::optional<op::partition_spec> partitioning;     // illegal when outputs.size() < 2
+  std::function<void(duckdb::unique_ptr<op::sirius_physical_operator>&)> finished_plan;
 };
 ```
 
@@ -204,17 +205,20 @@ use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` referen
 
 `Context` owns one engine (`duckdb::SiriusContext`), an embedded `duckdb::DuckDB` plus
 `Connection`, and a `stream_bind_catalog`, shared by every `Fragment` from `make_fragment()`.
-`Fragment` is a PIMPL around one `streaming_fragment` and keeps only its declarations; built, run,
-and result state, the relay checks, and output poisoning all live in `streaming_fragment`. No
-declared output means a result fragment, drained with `result_to_arrow()`.
+`Fragment` borrows the context and owns one `streaming_fragment` after a successful build.
+No declared output means a result fragment, drained with `result_to_arrow()`. For
+[declared lake scans](lake-scan.md#declaring-scans-on-a-fragment), the wrapper also retains
+the checked stores and scan report. It validates the sources in `finished_plan` before
+terminal wrapping and withholds the output until the run transaction commits.
 
 ```
 build():  ┌─ in_transaction ──────────────────────────────────────────────────┐
           │ resolve_inputs()           type-name parsing needs a catalog lookup
           │ streaming_fragment ctor    validates outputs and partition mode
           │ streaming_fragment::build()
-          │   declare inputs; plan source: create_stream_views(), lower_substrait()
-          │   create_plan under the slot; erase the declared ids
+          │   declare inputs; inspect reads, install lake scans, create views, lower
+          │   create_plan under the slot; check sources; wrap and register
+          │   erase stream IDs; drop lake views and detach lake declarations
           └───────────────────────────────────────────────────────────────────┘
 run():    ┌─ in_transaction ─ streaming_fragment::run() ───────────────────────┐
           └───────────────────────────────────────────────────────────────────┘
@@ -244,6 +248,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
+| `test/cpp/exec/test_sirius_ffi_lake_scan.cpp` | `[ffi_lake]`, `[lake_allocation_witness]` | Declared sources, store binding, rollback, commit and result visibility. Run `[ffi_lake][s3]` with the local S3 service. |
 
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in
 `test/cpp/unittest.cpp` pauses the shared test environments around them.
