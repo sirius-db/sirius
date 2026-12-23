@@ -141,6 +141,19 @@ class RouteReplay(unittest.TestCase):
                 )
             self.replay(gpu, 1, "batch")
 
+    def test_batch_destroyed_before_collector(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        stream = gpu["streams"]["DataBatch"]
+        # Batch 0 exists at 545128469 and is consumed at 545176981.
+        index = next(i for i, line in enumerate(stream) if "545304644" in line)
+        stream[index] = stream[index].replace("545304644", "545128470")
+        self.replay(gpu, 1, "batch")
+
+    def test_cpu_with_batch_evidence(self):
+        cpu = copy.deepcopy(self.fixtures["forced-cpu"])
+        cpu["streams"]["DataBatch"] = self.fixtures["gpu"]["streams"]["DataBatch"]
+        self.replay(cpu, 1, "CPU delegation conflicts")
+
     def test_pool_residue(self):
         for key in ("allocated", "reserved"):
             gpu = copy.deepcopy(self.fixtures["gpu"])

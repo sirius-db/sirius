@@ -342,6 +342,19 @@ class DecodeTests(unittest.TestCase):
         )
         check_run(trace, sdk, receipts, root, 1)
 
+    def test_torn_records_cannot_qualify(self):
+        root = Path("/warehouse")
+        trace, sdk, receipts = fixture(root, 1)
+        first = trace.index(b"\n")
+        # Preserve the receipt length. A size mismatch alone must not catch this.
+        for corrupted in (
+            trace[:first] + b" " + trace[first + 1 :],
+            trace[:-1] + b" ",
+            trace[:16] + b"\n" + trace[17:],
+        ):
+            with self.assertRaises(ValueError):
+                check_run(corrupted, sdk, receipts, root, 1)
+
     def test_process_and_receipt_integrity(self):
         root = Path("/warehouse")
         trace, sdk, receipts = fixture(root, 1)

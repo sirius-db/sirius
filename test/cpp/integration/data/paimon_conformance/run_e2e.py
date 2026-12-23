@@ -453,7 +453,7 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
         if telemetry in seen_contexts:
             raise ValueError("Cases share a telemetry context")
         seen_contexts.add(telemetry)
-        entities = ["Query", "Task"]
+        entities = ["Query", "Task", "DataBatch"]
         if name != "forced-cpu":
             entities += [
                 "Plan",
@@ -464,7 +464,6 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
                 "QueryGroup",
                 "Worker",
                 "Engine",
-                "DataBatch",
             ]
         for entity in entities:
             streams = list((telemetry / entity).iterdir())
@@ -479,6 +478,8 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
             observed = digest(stream)
             if digest(case / checked) != observed:
                 raise ValueError(f"Changed checked {entity} telemetry for {name}")
+            if name == "forced-cpu" and observed != hashlib.sha256(b"").hexdigest():
+                raise ValueError(f"Nonempty forced CPU {entity} telemetry")
             files[str(checked)] = observed
             files[str(stream.relative_to(root))] = observed
         evidence[name] = files

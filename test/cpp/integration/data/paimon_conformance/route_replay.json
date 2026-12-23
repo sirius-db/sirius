@@ -14,7 +14,8 @@
     "sql": "SELECT id, amount FROM paimon_scan('reference.db/append_basic', snapshot_from_id=2)",
     "streams": {
       "Query": [],
-      "Task": []
+      "Task": [],
+      "DataBatch": []
     }
   },
   "gpu": {

@@ -725,10 +725,10 @@ class E2ERunnerTests(unittest.TestCase):
             "    (root / role / 'telemetry-directory.txt').write_text(str(telemetry))\n"
             "    checked = root / role / 'checked-streams'\n"
             "    checked.mkdir()\n"
-            "    entities = ('Query', 'Task')\n"
+            "    entities = ('Query', 'Task', 'DataBatch')\n"
             "    if role == 'gpu':\n"
             "        entities += ('Plan', 'Operator', 'ExecutorThread', 'ThreadGroup', "
-            "'GpuDevice', 'QueryGroup', 'Worker', 'Engine', 'DataBatch')\n"
+            "'GpuDevice', 'QueryGroup', 'Worker', 'Engine')\n"
             "    for entity in entities:\n"
             "        measured = '{}\\n' if role == 'gpu' else ''\n"
             "        (root / telemetry / entity).mkdir(parents=True)\n"
@@ -737,6 +737,11 @@ class E2ERunnerTests(unittest.TestCase):
         )
         for change, diagnostic in [
             ("(root / 'telemetry/forced-cpu/Task/observed.ndjson').unlink()", "Task"),
+            (
+                "(root / 'telemetry/forced-cpu/DataBatch/observed.ndjson').write_text('x')\n"
+                "(root / 'forced-cpu/checked-streams/DataBatch.ndjson').write_text('x')",
+                "Nonempty forced CPU DataBatch",
+            ),
             (
                 "(root / 'forced-cpu/telemetry-directory.txt').write_text('telemetry/gpu')",
                 "Cases share a telemetry context",

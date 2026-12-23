@@ -120,7 +120,7 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
   for (auto const& e : events)
     if (e.entity == "Task") tasks[e.id].push_back(&e);
   std::map<std::string, std::uint64_t> batch_births, batch_deaths;
-  std::map<std::uint64_t, std::uint64_t> constructed_batches;
+  std::map<std::uint64_t, quent_event const*> constructed_batches;
   for (auto const& event : events) {
     if (event.entity != "DataBatch") continue;
     if (event.kind == "Destructed") {
@@ -134,8 +134,7 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
     if (qref(qfield(event.body, "producer_pipeline_id")) != pipeline)
       throw std::runtime_error("Another data batch producer in isolated telemetry");
     auto const id = quint(qfield(event.body, "data_batch_id"));
-    if (quint(qfield(event.body, "seq")) != 0 ||
-        !constructed_batches.emplace(id, event.timestamp).second)
+    if (quint(qfield(event.body, "seq")) != 0 || !constructed_batches.emplace(id, &event).second)
       throw std::runtime_error("Ambiguous measured pipeline data batch");
   }
   if (batch_births.size() != batch_deaths.size())
@@ -208,8 +207,9 @@ std::set<std::uint64_t> require_successful_gpu_work(std::vector<quent_event> con
           auto const batch = quint(qjson::yyjson_arr_get(batches, i));
           if (operator_id == result_collector) {
             auto const source = constructed_batches.find(batch);
-            if (source == constructed_batches.end() || source->second > e->timestamp ||
-                source->second < *scan_computing)
+            if (source == constructed_batches.end() || source->second->timestamp > e->timestamp ||
+                source->second->timestamp < *scan_computing ||
+                batch_deaths.at(source->second->id) < e->timestamp)
               throw std::runtime_error("Result-collector batch lacks measured pipeline provenance");
             if (!collected_batches.emplace(batch).second)
               throw std::runtime_error("Duplicate result-collector input batch");
@@ -382,7 +382,7 @@ gpu_window require_gpu(std::string const& log,
   if (observation.authenticated_cpu_delegation) {
     if (ordinal.empty()) throw std::runtime_error("Missing measured SQL for CPU delegation");
     if (!window.empty() || observation.task_starts != 0 || !read("Query").empty() ||
-        !read("Task").empty())
+        !read("Task").empty() || !read("DataBatch").empty())
       throw std::runtime_error("CPU delegation conflicts with GPU evidence");
     throw cpu_route_rejection();
   }
