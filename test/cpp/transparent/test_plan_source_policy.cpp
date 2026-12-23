@@ -2785,6 +2785,11 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
   CHECK_NOTHROW(check("WITH t AS (SELECT * FROM paimon_scan()) SELECT (SELECT count(*) FROM t)"));
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE id BETWEEN 0 AND amount%2"));
   CHECK_NOTHROW(check("SELECT NOT (id>0) AS flag FROM paimon_scan() WHERE id BETWEEN 1 AND 9"));
+  CHECK_NOTHROW(
+    check("SELECT NOT(id>0) AS flag FROM paimon_scan() WHERE id BETWEEN 1 AND 9 OR id=12"));
+  CHECK_THROWS_WITH(
+    check("SELECT id FROM paimon_scan() WHERE id=12 OR NOT (id BETWEEN 0 AND amount%2)"),
+    Catch::Matchers::ContainsSubstring("negated conjunction"));
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE 5 NOT BETWEEN amount+10 AND id"));
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE (id>0 AND amount%2=0) IS FALSE"));
   CHECK_THROWS_WITH(check("SELECT id FROM paimon_scan() WHERE id NOT BETWEEN 0 AND amount%2"),

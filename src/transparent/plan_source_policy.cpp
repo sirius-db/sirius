@@ -76,47 +76,53 @@ struct paimon_syntax {
       return inspect(*statement.Cast<PrepareStatement>().statement);
     if (!root) return;
     scope local{*root, parent};
-    // A positive WHERE root cannot be referenced as a SELECT alias.
+    // A positive WHERE expression cannot be referenced as a SELECT alias.
+    // Track negation locally in this filter. Other expressions can be
+    // substituted below NOT by alias expansion during binding.
     auto const* where = root->type == QueryNodeType::SELECT_NODE
                           ? root->Cast<SelectNode>().where_clause.get()
                           : nullptr;
-    std::function<void(unique_ptr<ParsedExpression>&)> visit =
-      [&](unique_ptr<ParsedExpression>& expr) {
-        if (!expr) return;
-        if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
-          auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
-          if (subquery) inspect(*subquery, &local);
-        }
-        // Operators and ordinary functions can both resolve to macros.
-        // Resolve catalog kinds, without invoking the binder or the scan.
-        if (context && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
-          auto& fn         = expr->Cast<FunctionExpression>();
-          auto const& name = fn.GetQualifiedName();
-          if (!name.Schema().empty() || !name.Catalog().empty()) {
+    auto inspect_expression =
+      [&](auto const& self, unique_ptr<ParsedExpression>& expr, bool positive_filter) -> void {
+      if (!expr) return;
+      if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+        auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
+        if (subquery) inspect(*subquery, &local);
+      }
+      // Operators and ordinary functions can both resolve to macros.
+      // Resolve catalog kinds, without invoking the binder or the scan.
+      if (context && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+        auto& fn         = expr->Cast<FunctionExpression>();
+        auto const& name = fn.GetQualifiedName();
+        if (!name.Schema().empty() || !name.Catalog().empty()) {
+          unknown = true;
+        } else if (fn.FunctionName() == "paimon_scan") {
+          ++calls;
+        } else {
+          auto entry = Catalog::GetEntry(*context,
+                                         EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+                                         OnEntryNotFound::RETURN_NULL);
+          if (!entry || (entry->type != CatalogType::SCALAR_FUNCTION_ENTRY &&
+                         entry->type != CatalogType::AGGREGATE_FUNCTION_ENTRY))
             unknown = true;
-          } else if (fn.FunctionName() == "paimon_scan") {
-            ++calls;
-          } else {
-            auto entry =
-              Catalog::GetEntry(*context,
-                                EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
-                                OnEntryNotFound::RETURN_NULL);
-            if (!entry || (entry->type != CatalogType::SCALAR_FUNCTION_ENTRY &&
-                           entry->type != CatalogType::AGGREGATE_FUNCTION_ENTRY))
-              unknown = true;
-          }
         }
-        // SELECT aliases can move an AND under a NOT during binding.
-        // Once the scan is opaque their original locations prove nothing.
-        has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
-        // DuckDB expands BETWEEN with a column input into an AND at bind time.
-        // Even an alias can resolve to a column, so include it before binding.
-        has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
-                   (expr.get() != where && expr->GetExpressionClass() == ExpressionClass::BETWEEN &&
-                    expr->Cast<BetweenExpression>().Input().GetExpressionClass() !=
-                      ExpressionClass::CONSTANT);
-        ParsedExpressionIterator::EnumerateChildren(*expr, visit);
-      };
+      }
+      // SELECT aliases can move an AND under a NOT during binding.
+      // Once the scan is opaque their original locations prove nothing.
+      has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
+      // DuckDB expands BETWEEN with a column input into an AND at bind time.
+      // Even an alias can resolve to a column, so include it before binding.
+      has_and |=
+        expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+        (!positive_filter && expr->GetExpressionClass() == ExpressionClass::BETWEEN &&
+         expr->Cast<BetweenExpression>().Input().GetExpressionClass() != ExpressionClass::CONSTANT);
+      positive_filter &= expr->GetExpressionType() != ExpressionType::OPERATOR_NOT;
+      ParsedExpressionIterator::EnumerateChildren(
+        *expr, [&](unique_ptr<ParsedExpression>& child) { self(self, child, positive_filter); });
+    };
+    auto visit = [&](unique_ptr<ParsedExpression>& expr) {
+      inspect_expression(inspect_expression, expr, expr.get() == where);
+    };
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
         auto& table      = ref.Cast<BaseTableRef>();
