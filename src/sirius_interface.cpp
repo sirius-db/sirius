@@ -21,6 +21,7 @@
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
+#include "op/scan/lake/lake_scan_catalog.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_parquet_sink.hpp"
 #include "op/sirius_physical_streaming_source.hpp"
@@ -115,6 +116,7 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
         sink->prepare();
         engine.execute();  // Returns only after all asynchronous plan users retire.
         if (context.IsInterrupted()) throw duckdb::InterruptException();
+        op::scan::lake::check_statement_stop(context);
         auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
         auto gpu_spaces =
           runtime->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
@@ -150,6 +152,7 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
     D_ASSERT(collector->result_column_types == prepared.prepared->types);
     engine.initialize(std::move(collector));
     engine.execute();
+    op::scan::lake::check_statement_stop(context);
     // Detach the materialized result before releasing the plan and executor.
     return engine.get_result();
   } catch (duckdb::SiriusBeginWindowFailureException&) {
