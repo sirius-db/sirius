@@ -2189,7 +2189,8 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
                  " AS pm (TYPE paimon)");
   fixture.run_ok("CREATE SCHEMA pm.d");
   fixture.run_ok("CREATE TABLE pm.d.same_types (id BIGINT, amount BIGINT)");
-  fixture.run_ok("INSERT INTO pm.d.same_types VALUES (1,10),(2,20),(8,2)");
+  fixture.run_ok("INSERT INTO pm.d.same_types VALUES (1,10),(2,20)");
+  fixture.run_ok("INSERT INTO pm.d.same_types VALUES (8,2)");
   fixture.run_ok("DETACH pm");
   fixture.run_ok("SET gpu_execution=true");
   fixture.run_ok("SET enable_duckdb_fallback=true");
@@ -2237,7 +2238,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
        "x");
   auto source = " FROM paimon_scan(" +
                 duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
-                ", snapshot_from_id=1";
+                ", snapshot_from_id=2";
   auto same = source + ") AS t(amount,id)";
   rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
   rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
@@ -2246,6 +2247,8 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   rows("SELECT id" + source + ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)",
        {{"1"}});
   rows("SELECT id" + source + ") WHERE id NOT BETWEEN (amount+10) AND 99 ORDER BY id",
+       {{"1"}, {"2"}, {"8"}});
+  rows("SELECT id" + source + ") WHERE 5 NOT BETWEEN (amount+10) AND id ORDER BY id",
        {{"1"}, {"2"}, {"8"}});
   auto boolean_checks = [&] {
     for (auto suffix : {"= FALSE", "<> TRUE", "IS FALSE", "IS NOT TRUE"})
@@ -2286,6 +2289,10 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
                          ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)")
             .find("negated conjunction") != std::string::npos);
     CHECK(fixture.query_error("SELECT id" + source + ") WHERE id NOT BETWEEN (amount+10) AND 99")
+            .find("negated conjunction") != std::string::npos);
+    CHECK(fixture.query_error("SELECT id" + source + ") WHERE 5 NOT BETWEEN (amount+10) AND id")
+            .find("negated conjunction") != std::string::npos);
+    CHECK(fixture.query_error("SELECT (5 BETWEEN amount+10 AND id) AS p" + source + ") WHERE NOT p")
             .find("negated conjunction") != std::string::npos);
     boolean_checks();
     fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
@@ -2790,7 +2797,11 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
   CHECK_THROWS_WITH(
     check("SELECT id FROM paimon_scan() WHERE id=12 OR NOT (id BETWEEN 0 AND amount%2)"),
     Catch::Matchers::ContainsSubstring("negated conjunction"));
-  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE 5 NOT BETWEEN amount+10 AND id"));
+  CHECK_THROWS_WITH(check("SELECT id FROM paimon_scan() WHERE 5 NOT BETWEEN amount+10 AND id"),
+                    Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_THROWS_WITH(
+    check("SELECT (5 BETWEEN amount+10 AND id) AS p FROM paimon_scan() WHERE NOT p"),
+    Catch::Matchers::ContainsSubstring("negated conjunction"));
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE (id>0 AND amount%2=0) IS FALSE"));
   CHECK_THROWS_WITH(check("SELECT id FROM paimon_scan() WHERE id NOT BETWEEN 0 AND amount%2"),
                     Catch::Matchers::ContainsSubstring("negated conjunction"));

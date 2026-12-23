@@ -30,7 +30,6 @@
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
-#include <duckdb/parser/expression/between_expression.hpp>
 #include <duckdb/parser/expression/function_expression.hpp>
 #include <duckdb/parser/expression/subquery_expression.hpp>
 #include <duckdb/parser/parsed_expression_iterator.hpp>
@@ -110,12 +109,10 @@ struct paimon_syntax {
       // SELECT aliases can move an AND under a NOT during binding.
       // Once the scan is opaque their original locations prove nothing.
       has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
-      // DuckDB expands BETWEEN with a column input into an AND at bind time.
-      // Even an alias can resolve to a column, so include it before binding.
-      has_and |=
-        expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
-        (!positive_filter && expr->GetExpressionClass() == ExpressionClass::BETWEEN &&
-         expr->Cast<BetweenExpression>().Input().GetExpressionClass() != ExpressionClass::CONSTANT);
+      // DuckDB expands BETWEEN into an AND of two comparisons at bind time.
+      // Include every negated or aliased BETWEEN before binding.
+      has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+                 (!positive_filter && expr->GetExpressionClass() == ExpressionClass::BETWEEN);
       positive_filter &= expr->GetExpressionType() != ExpressionType::OPERATOR_NOT;
       ParsedExpressionIterator::EnumerateChildren(
         *expr, [&](unique_ptr<ParsedExpression>& child) { self(self, child, positive_filter); });

@@ -65,8 +65,8 @@ names on the bound scan by ordinal before predicate pushdown. SQL output
 names and the complete filter remain in place. The check supports at most
 64 fields. When the provider cannot be authenticated, Sirius leaves its
 callbacks untouched. Filtered aliases, potentially negated conjunctions
-(including a column BETWEEN that binds as an AND) and opaque predicates
-that cannot be checked are rejected. A safe scan
+(including a negated or aliased BETWEEN, which binds as an AND) and opaque
+predicates that cannot be checked are rejected. A safe scan
 may use the original CPU plan when fallback is enabled.
 The signed provider also [partially converts negated conjunctions](https://github.com/polardb/duckdb-paimon/issues/158).
 For the verified scan, Sirius withholds filters containing an AND under
