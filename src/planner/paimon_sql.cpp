@@ -215,6 +215,8 @@ std::map<int32_t, int64_t> paimon_sql_request::input::partition_equals(
     if (index >= field_ids.size()) mismatch();
     auto id = field_ids[index];
     for (auto const& f : schema)
+      // paimon_read_metadata carries one constant per partition field; the
+      // complete LogicalFilter remains above the scan to eliminate conflicts.
       if (f.partition && f.id == id && f.type == field::kind::bigint)
         result.emplace(id, BigIntValue::Get(value));
   };

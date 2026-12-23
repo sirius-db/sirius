@@ -29,6 +29,8 @@ struct paimon_trace {
   // Installed before execution. Observers retain counters, never a plan or grant.
   std::vector<std::function<bool(duckdb_yyjson::yyjson_mut_doc*, duckdb_yyjson::yyjson_mut_val*)>>
     budgets;
+  std::vector<std::string> pending_binds;
+  void flush_binds();
   void consume(op::scan::gpu_ingestible const&,
                op::scan::scan_info const*,
                uint64_t rows,

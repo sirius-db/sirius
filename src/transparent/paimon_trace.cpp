@@ -55,6 +55,16 @@ void paimon_trace::append(char const* path, char const* line)
   if (::close(fd) || written < 0 || static_cast<size_t>(written) != size + 1)
     throw std::runtime_error("Cannot write Paimon execution trace");
 }
+void paimon_trace::flush_binds()
+{
+  if (pending_binds.empty()) return;
+  auto path = std::getenv("SIRIUS_PAIMON_TRACE");
+  if (path && *path) {
+    for (auto const& line : pending_binds)
+      append(path, line.c_str());
+  }
+  pending_binds.clear();
+}
 std::shared_ptr<paimon_trace> trace_of(op::sirius_physical_operator const& root)
 {
   if (auto scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&root)) {

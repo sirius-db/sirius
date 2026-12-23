@@ -51,7 +51,10 @@ second bind or whole-query replay.
 The supported provider is the signed Linux amd64 Community build for
 DuckDB 8d78114e90, paimon v0.1.4-cyanoptera (587ede24). On first request
 the connection checks the loaded image against its pinned digest, ABI
-and callback addresses. It retries an absent provider after a later load.
+and callback addresses; later connections recheck the security settings,
+installation provenance, live mapped inode and callback offsets before
+reusing the verified file digest while its stat identity is unchanged.
+It retries an absent provider after a later load.
 Every capture checks the live binding and callbacks before calling
 `get_bind_info`. Keep the loaded image immutable. In-process code that
 can overwrite memory is outside this trust boundary.
@@ -163,6 +166,9 @@ together the runs must cover all files. The decoder still enforces the
 64 MiB compressed input limit and a 1440 MiB device limit including
 224 MiB for decode workspace, output and the layout-dependent merge
 workspace. The actual device grant and shared HOST budget can be tighter.
+When a merge split exceeds the file-handle share or whole-split capacity
+limits during planning, Sirius declines the native plan before execution
+and keeps the original bound DuckDB plan if fallback is enabled.
 Independent reads retain the 2 MiB serialized footer check. The per-file allowance
 is capped by the file's possible footer extent and does not measure parser
 memory.

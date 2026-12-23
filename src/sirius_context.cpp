@@ -1449,6 +1449,10 @@ void SiriusContext::release_resources() noexcept
     admission_.close();
     mark_runtime_unavailable();
     admission_.wait_until_idle();
+    // Drains every active and waiting prepare_paimon stack frame before
+    // tearing down runtime members; statement_permit_ owners attached to
+    // retained HOST grants drain below once scan_manager_ and repositories reset.
+    if (paimon_grant_) paimon_grant_->wait_until_idle();
     query_lifecycle_.quiesce_all();
   }
   // Keep independent cleanup stages running if one reports an error.
@@ -1524,6 +1528,7 @@ void SiriusContext::release_resources() noexcept
   // downgrade executors (the only other holders of a manager reference) were stopped above, so
   // no borrower can outlive this.
   data_repository_registry_.clear();
+  if (paimon_admission_) paimon_admission_->wait_until_idle();
 
   // Restore the previous cuDF pinned memory resource and threshold before destroying the
   // slab allocator — cuDF holds a non-owning reference and would dangle after reset().
@@ -2486,7 +2491,11 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
     check_cancel();
   };
   using admission = sirius::exec::query_admission;
-  auto permit     = paimon_admission_->acquire(admission::access::query, check_wait);
+  // Track the full prepare_paimon stack frame on paimon_grant_ without
+  // limiting concurrency, so release_resources() drains threads waiting on
+  // paimon_admission_ before destroying SiriusContext members.
+  auto prepare_scope = paimon_grant_->acquire(admission::access::planning, check_wait);
+  auto permit        = paimon_admission_->acquire(admission::access::query, check_wait);
   // This permit also excludes maintenance. A second planning or query
   // acquire could deadlock behind maintenance waiting for this very permit.
   auto execution_slot = admission_.acquire(admission::access::query, check_wait);
@@ -2678,7 +2687,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   // EXECUTE only names the statement. Before a SQL replan, check the saved syntax
   // too, in case DuckDB eliminated the scan with extension hooks disabled.
   auto const physical_paimon = sirius::transparent::contains_paimon_scan(source_policy);
-  if (declined_attempt && !physical_paimon && !conn_state->has_bound_paimon())
+  if (declined_attempt && !physical_paimon && (!conn_state || !conn_state->has_bound_paimon()))
     return leave_to_duckdb();
   bool retained_paimon = false;
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
@@ -2864,7 +2873,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     record_transparent_rebind_success();
 
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
-  } catch (std::exception& error) {
+  } catch (std::exception&) {
     apply_plan_decline_policy(std::current_exception(),
                               plan_decline_stage::validation,
                               source_policy,

@@ -95,6 +95,7 @@ struct paimon_syntax {
         auto const& name = fn.GetQualifiedName();
         if (!name.Schema().empty() || !name.Catalog().empty()) {
           unknown = true;
+          // duckdb::Identifier::operator== carries case-insensitive SQL identifier semantics.
         } else if (fn.FunctionName() == "paimon_scan") {
           ++calls;
         } else {

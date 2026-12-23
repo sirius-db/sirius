@@ -22,6 +22,9 @@
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "planner/connector_registry.hpp"
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "planner/paimon_connector.hpp"
+#endif
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
 #include "op/scan/paimon/merge_admission.hpp"
 #include "op/scan/paimon/paimon_query_budget.hpp"
@@ -68,6 +71,8 @@
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
 #include <duckdb/planner/operator/logical_filter.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/planner/operator/logical_projection.hpp>
+#include <duckdb/planner/planner.hpp>
 #include <parquet_extension.hpp>
 
 #include <chrono>
@@ -1401,6 +1406,66 @@ TEST_CASE("Paimon copy diagnostics retain input refusals without guessing split 
   CHECK_THROWS_AS(request.decline_copy("Paimon requires a scan leaf"),
                   duckdb::NotImplementedException);
   CHECK(request.diagnostic() == " [Paimon requires a scan leaf] [input 1: partitioned table]");
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.BeginTransaction();
+  duckdb::Planner planner(*con.context);
+  duckdb::TableFunction other(duckdb::Identifier("seq_scan"), {}, nullptr);
+  duckdb::unique_ptr<duckdb::LogicalOperator> non_paimon = duckdb::make_uniq<duckdb::LogicalGet>(
+    duckdb::TableIndex(1),
+    duckdb::BoundTableFunction(other),
+    nullptr,
+    duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT},
+    duckdb::vector<duckdb::Identifier>{"id"});
+  sirius::planner::paimon_sql_request mixed_request;
+  mixed_request.inputs.push_back({1, {}, {}, {0}, nullptr});
+  CHECK_THROWS_AS(
+    sirius::planner::copy_paimon_query(non_paimon, mixed_request, *con.context, *planner.binder),
+    duckdb::NotImplementedException);
+  CHECK(mixed_request.diagnostic() == " [Paimon requires all scans to be paimon_scan]");
+#ifdef SIRIUS_PAIMON_MOR
+  using kind = sirius::planner::paimon_sql_request::field::kind;
+  sirius::planner::paimon_binding keyed_binding{
+    "/warehouse/mor",
+    "main",
+    R"({"version":3,"id":0,"highestFieldId":1,"partitionKeys":[],"primaryKeys":["key"],)"
+    R"("fields":[{"id":0,"name":"key","type":"BIGINT NOT NULL"},)"
+    R"({"id":1,"name":"payload","type":"BIGINT"}],)"
+    R"("options":{"file.format":"parquet","manifest.format":"avro",)"
+    R"("bucket":"3","merge-engine":"deduplicate"}})",
+    0,
+    1,
+    {}};
+  duckdb::TableFunction paimon_fn(duckdb::Identifier("paimon_scan"), {}, nullptr);
+  paimon_fn.projection_pushdown                          = true;
+  duckdb::unique_ptr<duckdb::LogicalOperator> keyed_leaf = duckdb::make_uniq<duckdb::LogicalGet>(
+    duckdb::TableIndex(4),
+    duckdb::BoundTableFunction(paimon_fn),
+    nullptr,
+    duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT},
+    duckdb::vector<duckdb::Identifier>{"key", "payload"});
+  keyed_leaf->Cast<duckdb::LogicalGet>().SetColumnIds({duckdb::ColumnIndex(1)});
+  keyed_leaf->types.clear();
+  sirius::planner::paimon_sql_request keyed_request;
+  keyed_request.inputs.push_back(
+    {4,
+     keyed_binding,
+     {{0, "key", false, kind::bigint}, {1, "payload", true, kind::bigint}},
+     {1},
+     nullptr});
+  auto copied =
+    sirius::planner::copy_paimon_query(keyed_leaf, keyed_request, *con.context, *planner.binder);
+  REQUIRE(copied);
+  REQUIRE(copied->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION);
+  CHECK(copied->expressions.size() == 1);
+  REQUIRE(copied->children.size() == 1);
+  auto& restored = copied->children.front()->Cast<duckdb::LogicalGet>();
+  CHECK(restored.GetColumnIds().size() == 2);
+  CHECK(restored.types.size() == 2);
+  CHECK(keyed_leaf->types.empty());
+#endif
+#endif
 }
 
 TEST_CASE("Paimon partition equality uses the optimized scan binding and keeps the residual",
@@ -1447,6 +1512,10 @@ TEST_CASE("Paimon partition equality uses the optimized scan binding and keeps t
   CHECK(selected.at(3) == 0);
   CHECK(filter.expressions.size() == 6);
   CHECK(residual->Equals(*filter.expressions.back()));
+  filter.expressions.push_back(equality(2, Value::BIGINT(111)));
+  auto conflicted = scan.partition_equals(&filter);
+  CHECK(conflicted.at(2) == 999);
+  CHECK(filter.expressions.size() == 7);
   CHECK(scan.partition_equals(nullptr).empty());
 }
 
@@ -1532,11 +1601,11 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
                                                      queries,
                                                      4,
                                                      2,
-                                                     {},
+                                                                        {},
                                                      64,
                                                      workers,
                                                      [](int) { return 64; },
-                                                     {host.numa_id, host.memory_capacity})
+                                                                        {host.numa_id, host.memory_capacity})
       .host;
   };
   CHECK(resolve(0, 1) == 768);
@@ -1894,9 +1963,10 @@ TEST_CASE("Paimon dynamic planning slot follows the last HOST reservation owner"
   // The first check runs before enqueue. Cancel only after the caller
   // really blocked on the outstanding grant.
   struct cancelled {};
-  CHECK_THROWS_AS(queue.acquire(admission::access::query, [&] {
-                    if (queue.snapshot().queued_queries) throw cancelled{};
-                  }),
+  CHECK_THROWS_AS(queue.acquire(admission::access::query,
+                                [&] {
+                                  if (queue.snapshot().queued_queries) throw cancelled{};
+                                }),
                   cancelled);
   CHECK(queue.snapshot().queued_queries == 0);
   CHECK(queue.snapshot().active_queries == 1);
@@ -1904,7 +1974,36 @@ TEST_CASE("Paimon dynamic planning slot follows the last HOST reservation owner"
   CHECK(provider.outstanding() == 0);
   CHECK(queue.snapshot().active_queries == 0);
   CHECK(queue.snapshot().completed_queries == 1);
-  CHECK(queue.acquire(admission::access::query, [] {}));
+  {
+    admission grant_queue;
+    auto held         = queue.acquire(admission::access::query, [] {});
+    bool closed_error = false;
+    std::atomic<bool> scope_live{false};
+    std::jthread waiter([&] {
+      auto scope = grant_queue.acquire(admission::access::planning, [] {});
+      scope_live.store(true);
+      try {
+        (void)queue.acquire(admission::access::query, [] {});
+      } catch (std::runtime_error const&) {
+        closed_error = true;
+      }
+      scope_live.store(false);
+    });
+    while (!queue.snapshot().queued_queries)
+      std::this_thread::yield();
+    queue.close();
+    grant_queue.close();
+    // Drains the blocked prepare frame even while an existing HOST grant still retains its slot.
+    grant_queue.wait_until_idle();
+    CHECK_FALSE(scope_live.load());
+    waiter.join();
+    CHECK(closed_error);
+    CHECK(queue.snapshot().queued_queries == 0);
+    CHECK(queue.snapshot().active_queries == 1);
+    held.reset();
+    queue.wait_until_idle();
+    CHECK(queue.snapshot().active_queries == 0);
+  }
 }
 
 TEST_CASE("Paimon dynamic Q10 rounds once and rejects a one-byte short grant",
@@ -1970,6 +2069,8 @@ TEST_CASE("The replan veto only matches explicit Paimon table functions",
     return contains_paimon_scan(*parser.statements.front());
   };
   CHECK(contains("SELECT * FROM main.\"PaImOn_ScAn\"() WHERE FALSE"));
+  CHECK(contains("SELECT * FROM PAIMON_SCAN() WHERE FALSE"));
+  CHECK(contains("PREPARE p AS SELECT * FROM PAIMON_SCAN() WHERE FALSE"));
   CHECK(contains("SELECT 1 WHERE EXISTS (SELECT * FROM paimon_scan())"));
   CHECK(contains("WITH x AS (SELECT * FROM paimon_scan()) SELECT * FROM x"));
   CHECK(contains("COPY (SELECT * FROM paimon_scan()) TO '/dev/null' (FORMAT sirius_discard)"));
@@ -2183,6 +2284,11 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   REQUIRE_FALSE(provider->HasError());
   REQUIRE(provider->RowCount() == 1);
   REQUIRE(provider->Collection().GetValue(0, 0).ToString() == "community");
+  for (int pass = 0; pass < 2; ++pass) {
+    reason = "stale";
+    CHECK(sirius::planner::paimon_metadata_provider::from_loaded(*con.context->db, reason));
+    CHECK(reason == nullptr);
+  }
   // Equal physical types make a predicate on the wrong field silently discard real rows.
   auto warehouse = std::filesystem::path(temp.directory) / "warehouse";
   fixture.run_ok("ATTACH " + duckdb::Value(warehouse.string()).ToSQLString() +
@@ -2444,7 +2550,7 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   fixture.run_ok("RESET threads");
   fixture.run_ok("SET enable_duckdb_fallback=true");
 #else
-  auto denied      = con.Query(join);
+  auto denied = con.Query(join);
   REQUIRE(denied->HasError());
   CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
   CHECK(denied->GetError().find("Paimon scan declined before execution") != std::string::npos);
@@ -2670,7 +2776,7 @@ TEST_CASE("A Paimon planning decline returns the snapshot bound before publicati
           std::string::npos);
     CHECK(probe->binds == 2);
     fixture.run_ok("SET enable_duckdb_fallback=true");
-    read("SELECT count(*) FROM paimon_scan()", 1);
+    read("SELECT count(*) FROM PAIMON_SCAN()", 1);
     CHECK(probe->binds == 3);
   }
   SECTION("Classification failure cannot bypass opaque predicate checks")
@@ -2785,6 +2891,8 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
     require_safe_paimon_predicates(*con.context, nullptr, sql, 1);
   };
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount + id > 0"));
+  CHECK_NOTHROW(check("SELECT id FROM PAIMON_SCAN() WHERE amount IS NULL"));
+  CHECK_NOTHROW(check("PREPARE held AS SELECT count(*) FROM PAIMON_SCAN() WHERE FALSE"));
   CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE amount IS NULL"));
   CHECK_NOTHROW(check("SELECT id AS amount FROM paimon_scan() WHERE NOT (id = 1)"));
   CHECK_NOTHROW(check("SELECT x FROM paimon_scan() AS t(x,y)"));

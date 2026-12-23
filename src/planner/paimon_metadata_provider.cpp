@@ -260,6 +260,28 @@ bool compatible_artifact(std::string const& path,
   if (::fstat(descriptor, &before) != 0 || !S_ISREG(before.st_mode) ||
       before.st_size < static_cast<off_t>(size) || !mapped_file_matches(initialize, before))
     return false;
+  struct verified_digest {
+    void const* initialize = nullptr;
+    dev_t dev              = 0;
+    ino_t ino              = 0;
+    off_t size             = 0;
+    timespec mtim{};
+    timespec ctim{};
+  };
+  auto const same_stat = [](struct stat const& s, verified_digest const& v) {
+    return s.st_dev == v.dev && s.st_ino == v.ino && s.st_size == v.size &&
+           s.st_mtim.tv_sec == v.mtim.tv_sec && s.st_mtim.tv_nsec == v.mtim.tv_nsec &&
+           s.st_ctim.tv_sec == v.ctim.tv_sec && s.st_ctim.tv_nsec == v.ctim.tv_nsec;
+  };
+  // Settings, provenance, live /proc/self/maps (dev, ino) and ELF callback
+  // offsets are still checked on every call; only the 121 MB SHA-256 read is
+  // reused while the mapped DSO file metadata remains unchanged.
+  static std::mutex cache_mutex;
+  static verified_digest cached;
+  {
+    std::lock_guard lock(cache_mutex);
+    if (cached.initialize == initialize && same_stat(before, cached)) return true;
+  }
   std::array<char, size> footer{};
   if (::pread(descriptor, footer.data(), footer.size(), before.st_size - size) !=
       static_cast<ssize_t>(footer.size()))
@@ -276,6 +298,10 @@ bool compatible_artifact(std::string const& path,
       before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
       before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)
     return false;
+  {
+    std::lock_guard lock(cache_mutex);
+    cached = {initialize, after.st_dev, after.st_ino, after.st_size, after.st_mtim, after.st_ctim};
+  }
   return true;
 }
 
