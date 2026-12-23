@@ -24,7 +24,6 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -33,10 +32,13 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "log/logging.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
+#include "planner/sirius_plan_rewrite_utils.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sirius::planner {
@@ -45,7 +47,6 @@ namespace {
 
 using duckdb::ColumnBinding;
 using duckdb::Expression;
-using duckdb::ExpressionClass;
 using duckdb::ExpressionType;
 using duckdb::LogicalOperator;
 using duckdb::LogicalOperatorType;
@@ -53,7 +54,11 @@ using duckdb::LogicalType;
 using duckdb::ProjectionIndex;
 using duckdb::TableIndex;
 using duckdb::unique_ptr;
-using namespace sirius::planner::flat;  // NOLINT(google-build-using-namespace)
+using namespace sirius::planner::flat;     // NOLINT(google-build-using-namespace)
+using namespace sirius::planner::rewrite;  // NOLINT(google-build-using-namespace)
+
+/// Column names of the outer rows' CTE scan use this prefix followed by the column's position.
+constexpr std::string_view delim_rows_prefix = "__sirius_delim_rows_";
 
 // ---------------------------------------------------------------------------------------------
 // Matching
@@ -69,16 +74,12 @@ using namespace sirius::planner::flat;  // NOLINT(google-build-using-namespace)
 /// can overflow on repeated rows where the original aggregate does not.
 bool reusable_aggregate(Expression const& expression)
 {
-  if (expression.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) { return false; }
-  auto const& aggregate = expression.Cast<duckdb::BoundAggregateExpression>();
-  if (aggregate.IsDistinct() || aggregate.GetFilter() || aggregate.GetOrderBys() ||
-      aggregate.GetChildren().size() != 1) {
-    return false;
-  }
-  auto const name = aggregate.Function().GetName().GetIdentifierName();
+  auto const* const aggregate = plain_aggregate(expression);
+  if (!aggregate || aggregate->GetChildren().size() != 1) { return false; }
+  auto const name = aggregate->Function().GetName().GetIdentifierName();
   if (name == "min" || name == "max") { return true; }
   if (name != "avg") { return false; }
-  auto const& type = aggregate.GetChildren()[0]->GetReturnType();
+  auto const& type = aggregate->GetChildren()[0]->GetReturnType();
   if (!type.IsIntegral() && type.id() != duckdb::LogicalTypeId::DECIMAL) { return false; }
   auto const physical = type.InternalType();
   return physical == duckdb::PhysicalType::INT32 || physical == duckdb::PhysicalType::INT64;
@@ -143,18 +144,10 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
     // The outer rows supply the aggregate's rows, so they may lack none the subquery needs.
     if (!image[i] || !optional_filters_covered(rows, *image[i], sub, i)) { return std::nullopt; }
   }
-  auto const onto_rows = [&](unique_ptr<Expression> expression) -> unique_ptr<Expression> {
-    bool mapped = true;
-    duckdb::ExpressionIterator::VisitExpressionClassMutable(
-      expression, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
-        auto const binding = binding_of(*ref);
-        auto const target  = image[binding.table_index.index];
-        mapped             = mapped && target;
-        if (target) {
-          ref = column(ref->GetReturnType(), canonical(*target, binding.column_index));
-        }
-      });
-    return mapped ? std::move(expression) : nullptr;
+  auto const onto_row = [&](ColumnBinding binding) -> std::optional<ColumnBinding> {
+    auto const target = image[binding.table_index.index];
+    if (!target) { return std::nullopt; }
+    return canonical(*target, binding.column_index);
   };
   auto const reads_keys = [&](Expression const& expression) {
     return std::ranges::any_of(columns_read(expression), [&](ColumnBinding binding) {
@@ -168,7 +161,7 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
   std::vector<unique_ptr<Expression>> sub_predicates;
   for (auto const& predicate : sub.predicates) {
     if (!reads_keys(*predicate)) {
-      auto mapped = onto_rows(predicate->Copy());
+      auto mapped = rebind_columns(predicate->Copy(), onto_row);
       if (!mapped) { return std::nullopt; }
       sub_predicates.push_back(std::move(mapped));
       continue;
@@ -181,14 +174,14 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
     if (sub_key->table_index.index == *keys.leaf) { return std::nullopt; }
   }
   if (!sub_key) { return std::nullopt; }
-  auto const mapped_key = onto_rows(column(LogicalType::SQLNULL, *sub_key));
+  auto const mapped_key = onto_row(*sub_key);
   if (!mapped_key) { return std::nullopt; }
-  ColumnBinding const row_key = binding_of(*mapped_key);
+  ColumnBinding const row_key = *mapped_key;
 
   // The outer rows' predicates over S' alone must be S's; any across S' and P may read only a'.
-  std::vector<bool> matched(sub_predicates.size(), false);
+  std::vector<unique_ptr<Expression>> subquery_leaf_predicates;
   std::vector<ColumnBinding> equated_with_key;
-  for (auto const& predicate : rows.predicates) {
+  for (auto& predicate : rows.predicates) {
     auto const read = columns_read(*predicate);
     bool const reads_s =
       std::ranges::any_of(read, [&](auto b) { return in_image[b.table_index.index]; });
@@ -205,15 +198,10 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       }
       continue;
     }
-    bool found = false;
-    for (std::size_t i = 0; i < sub_predicates.size() && !found; ++i) {
-      if (!matched[i] && same_predicate(*predicate, *sub_predicates[i])) {
-        matched[i] = found = true;
-      }
-    }
-    if (!found) { return std::nullopt; }
+    subquery_leaf_predicates.push_back(std::move(predicate));
   }
-  if (!std::ranges::all_of(matched, [](bool m) { return m; })) { return std::nullopt; }
+  auto const matched = match_predicates(subquery_leaf_predicates, sub_predicates);
+  if (!matched || !std::ranges::all_of(*matched, std::identity{})) { return std::nullopt; }
 
   // The outer rows' key column is a', or a column of P equated with it.
   auto const outputs = outer.GetColumnBindings();
@@ -248,20 +236,15 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
     for (auto const& child : expression->Cast<duckdb::BoundAggregateExpression>().GetChildren()) {
       auto argument = resolve(*child, sub);
       if (!argument || reads_keys(*argument)) { return std::nullopt; }
-      argument      = onto_rows(std::move(argument));
-      bool readable = argument != nullptr;
-      if (readable) {
-        duckdb::ExpressionIterator::VisitExpressionClassMutable(
-          argument, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
-            auto const found = output_of.find(binding_of(*ref));
-            readable         = readable && found != output_of.end();
-            if (found != output_of.end()) {
-              ref = column(ref->GetReturnType(),
-                           ColumnBinding(scan_index, ProjectionIndex(found->second)));
-            }
-          });
-      }
-      if (!readable) { return std::nullopt; }
+      argument = rebind_columns(std::move(argument),
+                                [&](ColumnBinding binding) -> std::optional<ColumnBinding> {
+                                  auto const row = onto_row(binding);
+                                  if (!row) { return std::nullopt; }
+                                  auto const found = output_of.find(*row);
+                                  if (found == output_of.end()) { return std::nullopt; }
+                                  return ColumnBinding(scan_index, ProjectionIndex(found->second));
+                                });
+      if (!argument) { return std::nullopt; }
       arguments.push_back(std::move(argument));
     }
   }
@@ -271,19 +254,6 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
 // ---------------------------------------------------------------------------------------------
 // Rewriting
 // ---------------------------------------------------------------------------------------------
-
-unique_ptr<LogicalOperator> scan_rows(TableIndex scan_index,
-                                      TableIndex cte_index,
-                                      LogicalOperator const& outer)
-{
-  duckdb::vector<duckdb::Identifier> names;
-  for (std::size_t i = 0; i < outer.types.size(); ++i) {
-    names.emplace_back("__sirius_delim_rows_" + std::to_string(i));
-  }
-  auto scan = duckdb::make_uniq<duckdb::LogicalCTERef>(scan_index, cte_index, outer.types, names);
-  scan->SetEstimatedCardinality(outer.estimated_cardinality);
-  return scan;
-}
 
 /// Point @p aggregate at the outer rows through @p scan, per @p plan.
 void reuse_rows(duckdb::LogicalAggregate& aggregate, unique_ptr<LogicalOperator> scan, reuse& plan)
@@ -335,7 +305,7 @@ struct rewriter {
     auto const scan_index = binder.GenerateTableIndex();
     auto plan             = match_aggregate(context, aggregate, outer, sub, keys, scan_index);
     if (!plan) { return; }
-    reuse_rows(aggregate, scan_rows(scan_index, *keys.cte_index, outer), *plan);
+    reuse_rows(aggregate, cte_scan(scan_index, *keys.cte_index, outer, delim_rows_prefix), *plan);
     ++rewrites;
   }
 
