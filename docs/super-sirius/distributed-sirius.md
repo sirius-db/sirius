@@ -487,8 +487,9 @@ single-process plan already partitions:
 | `NESTED_LOOP_JOIN`, each side `CONCAT → PARTITION → input` | `broadcast` of the build side; the probe side stays where it is |
 | `DENSE_COUNT_JOIN`, each side `PARTITION → input` | `hash` on the join key, both sides |
 | `MERGE_GROUP_BY → PARTITION → HASH_GROUP_BY` | `hash` on the group keys, between `PARTITION` and `HASH_GROUP_BY` |
-| the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
+| the same, with `COUNT(DISTINCT)` or `STDDEV_SAMP` | `hash` on the group keys, below `HASH_GROUP_BY`: the partials are LIST or STRUCT columns, which the wire does not carry |
 | `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them; the other workers' merges emit no row |
+| the same, with `COUNT(DISTINCT)` or `STDDEV_SAMP` | `gather` to worker 0, below `UNGROUPED_AGGREGATE`: worker 0 aggregates every input row |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to worker 0; after a distributed sort, ordered by worker and by `MERGE_SORT`'s positions within a worker |
@@ -532,10 +533,9 @@ widen the span and make the estimate too low. An integer column wider than 64 bi
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 
-Refused with `not_implemented_exception`: `COUNT(DISTINCT)` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
+Refused with `not_implemented_exception`: `COUNT(DISTINCT)` or `STDDEV_SAMP` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
 `read_parquet` of one remote URI (#2377), `filename` or `file_index` of a split table, byte
-ranges carried by the plan itself, a nested column crossing an exchange (grouped `STDDEV_SAMP`
-and ungrouped `COUNT(DISTINCT)` partials), and any other operator. Only Parquet tables read through
+ranges carried by the plan itself, a nested column crossing an exchange, and any other operator. Only Parquet tables read through
 `read_parquet`'s file list are split across workers.
 Running such an operator on each worker's share would return a wrong answer.
 
@@ -702,6 +702,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 
 - **Joins:** a nested-loop join that emits unmatched build rows is refused rather than run per
   worker.
+- **Work on one worker:** an ungrouped `COUNT(DISTINCT)` or `STDDEV_SAMP` brings every input row to
+  worker 0.
 - **Remote files:** an S3 table needs at least as many files as there are workers; local files
   split by byte range have no such limit (#2377).
 - **Query start:** every worker must run the same statements in the same order, which is what
