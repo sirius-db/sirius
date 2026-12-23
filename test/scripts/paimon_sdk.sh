@@ -77,15 +77,17 @@ elif [[ "$phase" == build ]]; then
   sdk_build="$PAIMON_CI_ROOT/sdk-build"
   sdk_prefix="$PAIMON_CI_ROOT/install"
   # Paimon's bundled dependency patch checks run lsdiff during configure.
-  sdk_tools="$PAIMON_CI_ROOT/tools"
-  patchutils="$PAIMON_CI_ROOT/patchutils.deb"
-  curl --fail --silent --show-error --location --retry 3 --max-time 60 \
-    https://archive.ubuntu.com/ubuntu/pool/main/p/patchutils/patchutils_0.4.2-1build3_amd64.deb \
-    --output "$patchutils"
-  printf '%s  %s\n' 412c012d534db9c654bca7858f28962c58e9e8210062dfd0e429ea6f66b61339 "$patchutils" \
-    | sha256sum --check -
-  dpkg-deb --extract "$patchutils" "$sdk_tools"
-  export PATH="$sdk_tools/usr/bin:$PATH"
+  if ! command -v lsdiff >/dev/null 2>&1; then
+    sdk_tools="$PAIMON_CI_ROOT/tools"
+    patchutils="$PAIMON_CI_ROOT/patchutils.deb"
+    curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+      https://archive.ubuntu.com/ubuntu/pool/main/p/patchutils/patchutils_0.4.2-1build3_amd64.deb \
+      --output "$patchutils"
+    printf '%s  %s\n' 412c012d534db9c654bca7858f28962c58e9e8210062dfd0e429ea6f66b61339 "$patchutils" \
+      | sha256sum --check -
+    dpkg-deb --extract "$patchutils" "$sdk_tools"
+    export PATH="$sdk_tools/usr/bin:$PATH"
+  fi
   lsdiff --version | tee "$REPORT_DIR/lsdiff-version.txt"
   git init "$sdk_source"
   git -C "$sdk_source" fetch --depth=1 https://github.com/apache/paimon-cpp.git "$PAIMON_REVISION"
@@ -136,7 +138,11 @@ elif [[ "$phase" == build ]]; then
     cd "$runtime"
     git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
     printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
-    if [[ -n "$native" && -f "$sdk_prefix/include/paimon/table/source/split_read_descriptor.h" ]]; then
+    descriptor_header="$sdk_prefix/include/paimon/table/source/split_read_descriptor.h"
+    if [[ -n "$native" && -f "$descriptor_header" ]] &&
+       grep -Fq 'class PAIMON_EXPORT SplitReadDescriptorBuilder' "$descriptor_header" &&
+       grep -Fq 'std::optional<RoaringBitmap64> bitmap;' "$descriptor_header" &&
+       grep -Fq 'Result<RowSelection> ReadRowSelection() const;' "$descriptor_header"; then
       touch physical-read-plan
     fi
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
@@ -145,17 +151,47 @@ elif [[ "$phase" == build ]]; then
     fi
     if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
       test -f physical-read-plan
+      test -f "$REPORT_DIR/build-revisions.txt"
+      cp "$REPORT_DIR/build-revisions.txt" build-revisions.txt
       for flag in NATIVE_SCAN DV MOR; do
         grep -Fx "SIRIUS_PAIMON_$flag:BOOL=ON" "$sirius_build/CMakeCache.txt"
       done
       checkout=$(cat sirius-revision.txt)
       duckdb=$(git -C "$GITHUB_WORKSPACE/duckdb" rev-parse HEAD)
       test "$duckdb" = "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD:duckdb)"
-      # Manual dispatch tests the checked-out commit, not a PR merge ref.
-      test "$GITHUB_EVENT_NAME" = workflow_dispatch
-      printf '{"base":"%s","head":"%s","sirius":"%s","duckdb":"%s","paimon_sdk":"%s"}\n' \
-        "$checkout" "$checkout" "$checkout" "$duckdb" "$PAIMON_REVISION" > descriptor-revisions.json
-      sha256sum descriptor-revisions.json >> runtime.sha256
+      python - "$checkout" "$duckdb" "$PAIMON_REVISION" > descriptor-revisions.json <<'PY'
+import json
+import os
+import sys
+
+checkout, duckdb, paimon_sdk = sys.argv[1:4]
+event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+if event_name == "workflow_dispatch":
+    base = head = checkout
+elif event_name in ("pull_request", "push"):
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+        event = json.load(stream)
+    if event_name == "pull_request":
+        base = event["pull_request"]["base"]["sha"]
+        head = event["pull_request"]["head"]["sha"]
+    else:
+        base, head = event["before"], checkout
+else:
+    raise SystemExit(f"Unsupported CI qualification event: {event_name}")
+print(
+    json.dumps(
+        {
+            "base": base,
+            "head": head,
+            "checkout": checkout,
+            "sirius": checkout,
+            "duckdb": duckdb,
+            "paimon_sdk": paimon_sdk,
+        }
+    )
+)
+PY
+      sha256sum build-revisions.txt descriptor-revisions.json >> runtime.sha256
     fi
     cp runtime.sha256 "$REPORT_DIR/"
     tar -cf "$bundle" .
@@ -208,6 +244,9 @@ elif [[ "$phase" == test ]]; then
     test -n "$session"
     test -f "$runtime/physical-read-plan"
     args+=(--read-plan --descriptor-revisions "$runtime/descriptor-revisions.json")
+    if [[ -f "$runtime/build-revisions.txt" ]]; then
+      args+=(--ci-build-revisions "$runtime/build-revisions.txt")
+    fi
   elif [[ -f "$runtime/physical-read-plan" ]]; then
     args+=(--planner-read-plan)
   fi

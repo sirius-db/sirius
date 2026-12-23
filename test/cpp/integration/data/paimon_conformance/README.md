@@ -280,12 +280,16 @@ SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 test/scripts/run_paimon_sdk_t
 Set `SIRIUS_PAIMON_TEST_EXTENSION` to the signed extension and
 `SIRIUS_TEST_PAIMON_SDK_LIB_DIR` to a directory on the loader path containing
 regular-file copies (`cp -L`) of `libpaimon.so` and the format and filesystem
-plug-in shared libraries (`O_NOFOLLOW` rejects CMake `SOVERSION` symlinks). Set
-`SIRIUS_PAIMON_KEYED_DB` to the absolute database directory containing the
-history and mor fixtures to require the separate signed capability case.
-Without these keyed inputs that case is reported as `NOT RUN`. Omit
-`--descriptor-revisions` only for an instrumented SDK that writes the adjacent
-`.sdk` reader counters at normal exit.
+plug-in shared libraries (`O_NOFOLLOW` rejects CMake `SOVERSION` symlinks).
+Ensure the binary uses `DT_RUNPATH` (modern Linux default `-Wl,--enable-new-dtags`,
+where `LD_LIBRARY_PATH` overrides the build-tree runpath) and verify with `ldd`
+that `libpaimon.so` resolves to `SIRIUS_TEST_PAIMON_SDK_LIB_DIR/libpaimon.so`,
+because `load_paimon_modules()` requires the plug-ins to reside alongside the
+linked `libpaimon.so`. Set `SIRIUS_PAIMON_KEYED_DB` to the absolute database
+directory containing the history and mor fixtures to require the separate signed
+capability case. Without these keyed inputs that case is reported as `NOT RUN`.
+Omit `--descriptor-revisions` only for an instrumented SDK that writes the
+adjacent `.sdk` reader counters at normal exit.
 
 Enable `SIRIUS_PAIMON_NATIVE_SCAN`, `SIRIUS_PAIMON_DV`, and `SIRIUS_PAIMON_MOR`
 for this command. It requires physical planning, file mapping and merge
@@ -321,8 +325,9 @@ and enforces runtime identity automatically. Pin the SDK core and all three
 shared modules described below. A binary-only signed provider may omit its
 source revision in this mode. Its artifact path and SHA-256 remain required.
 The launcher uses GNU `nm -D -C` to match the backend imports of
-`SplitReadDescriptorBuilder::Create`, `SplitReadDescriptorBuilder::Build`
-and `MergeSpec::UseLookupMerge` to the SDK exports. It rejects the obsolete
+`SplitReadDescriptorBuilder::Create`, `SplitReadDescriptorBuilder::Build`,
+`MergeSpec::UseLookupMerge` and `FileReadDescriptor::ReadRowSelection` to the
+SDK exports. It rejects the obsolete
 `SplitReadDescriptor::Create`, private `ReadPlanBuilder`, `LD_PRELOAD`,
 `LD_AUDIT` and unexpected `route.sdk` files.
 

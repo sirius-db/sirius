@@ -135,7 +135,7 @@ def descriptor_receipt(binary, config, revisions, env):
     return path
 
 
-def run_direct(binary, reports, revisions):
+def run_direct(binary, reports, revisions, ci_revisions=None):
     """Use the same installed binary and provider as the signed SQL controls."""
     with binary.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -174,6 +174,8 @@ def run_direct(binary, reports, revisions):
         if revisions is not None:
             receipt = descriptor_receipt(binary, config, revisions, env)
             flags = ["--descriptor-sdk", "--input-receipt", str(receipt)]
+            if ci_revisions is not None:
+                flags.extend(["--ci-build-revisions", str(ci_revisions)])
         subprocess.run(
             [
                 sys.executable,
@@ -220,8 +222,16 @@ def main():
         type=Path,
         help="Shared SDK source revisions for both native SQL groups",
     )
+    parser.add_argument(
+        "--ci-build-revisions",
+        type=Path,
+        help="Optional CI build-revisions.txt record for checkout verification",
+    )
     args = parser.parse_args()
     revisions = None
+    ci_revisions = None
+    if args.ci_build_revisions and not args.descriptor_revisions:
+        parser.error("--ci-build-revisions requires --descriptor-revisions")
     if args.descriptor_revisions:
         if not args.read_plan or args.sql_policy != "session":
             parser.error(
@@ -232,6 +242,11 @@ def main():
         )
         if not isinstance(revisions, dict):
             parser.error("Expected a revision object")
+        if args.ci_build_revisions:
+            raw_ci = args.ci_build_revisions
+            if not raw_ci.is_absolute():
+                raw_ci = Path.cwd() / raw_ci
+            ci_revisions = canonical_parent(str(raw_ci), "--ci-build-revisions")
     binary = args.binary.resolve(strict=True)
     groups = GROUPS.copy()
     if args.read_plan or args.planner_read_plan:
@@ -307,7 +322,7 @@ def main():
         count = verify_execution(execution, selector, locations)
         print(f"{group}: {count} cases passed", flush=True)
     if args.read_plan and args.sql_policy == "session":
-        run_direct(binary, args.reports, revisions)
+        run_direct(binary, args.reports, revisions, ci_revisions)
         direct = "Direct pair and history passed"
     else:
         for key, selector, required in (

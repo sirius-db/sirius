@@ -65,6 +65,13 @@ std::vector<append_row> read_append_rows(duckdb::QueryResult& result)
   REQUIRE(result.GetNames()[1].GetIdentifierName() == "amount");
   REQUIRE(result.GetTypes()[0] == duckdb::LogicalType::BIGINT);
   REQUIRE(result.GetTypes()[1] == duckdb::LogicalType::DECIMAL(12, 2));
+  auto scaled_cents = [](std::string const& text) {
+    std::string digits;
+    digits.reserve(text.size());
+    for (char ch : text)
+      if (ch != '.') digits.push_back(ch);
+    return std::stoll(digits);
+  };
   std::vector<append_row> actual;
   for (duckdb::idx_t row = 0; row < result.RowCount(); ++row) {
     auto id     = result.Collection().GetValue(0, row);
@@ -73,7 +80,13 @@ std::vector<append_row> read_append_rows(duckdb::QueryResult& result)
     actual.emplace_back(id.GetValue<std::int64_t>(),
                         amount.IsNull() ? std::nullopt : std::optional{amount.ToString()});
   }
-  std::sort(actual.begin(), actual.end());
+  std::sort(actual.begin(), actual.end(), [&](append_row const& lhs, append_row const& rhs) {
+    if (std::get<0>(lhs) != std::get<0>(rhs)) return std::get<0>(lhs) < std::get<0>(rhs);
+    auto const& a = std::get<1>(lhs);
+    auto const& b = std::get<1>(rhs);
+    if (!a || !b) return !a && bool(b);
+    return scaled_cents(*a) < scaled_cents(*b);
+  });
   return actual;
 }
 

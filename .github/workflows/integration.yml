@@ -12,9 +12,12 @@ on:
       - "src/transparent/sirius_optimizer_extension.cpp"
       - "src/op/scan/arrow/**"
       - "src/cuda/scan/arrow_import.cu"
+      - "src/op/CMakeLists.txt"
       - "src/op/scan/arrow_materializer.*"
+      - "src/op/scan/detail/**"
       - "src/op/scan/paimon/**"
       - "src/scan_manager/**"
+      - "src/planner/CMakeLists.txt"
       - "src/planner/paimon_*"
       - "src/transparent/plan_source_policy.*"
       - "test/cpp/transparent/test_plan_source_policy.cpp"
@@ -163,6 +166,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Initialize DuckDB gitlink for native revision checks
+        if: env.PAIMON_NATIVE == '1'
+        run: git submodule update --init --depth=1 duckdb
 
       - name: Initialize runtime paths
         run: |

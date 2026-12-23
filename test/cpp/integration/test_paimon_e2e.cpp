@@ -226,7 +226,8 @@ void qualify_append_snapshot(bool gpu,
             << result->ToString() << '\n';
     receipt.flush();
     auto const actual = read_append_rows(*result);
-    if (std::getenv("SIRIUS_PAIMON_RUNTIME_IDENTITY")) {
+    if (auto const* id = std::getenv("SIRIUS_PAIMON_RUNTIME_IDENTITY");
+        id && std::string_view(id) == "1") {
       sirius::test::paimon_runtime::observe(
         directory,
         {{"host", reinterpret_cast<void const*>(&duckdb::DuckDB::SourceID)},
@@ -315,6 +316,10 @@ void qualify_append_snapshot(bool gpu,
 // Run the CPU control before the GPU scan loads process-lifetime SDK plug-ins.
 TEST_CASE("Paimon E2E forced CPU rejects GPU qualification", "[.][paimon_e2e][isolated_context]")
 {
+  if (auto const* dir = std::getenv("SIRIUS_PAIMON_E2E_ARTIFACTS")) {
+    INFO("Run [paimon_e2e] with --order decl so forced-cpu precedes SDK module loading");
+    REQUIRE_FALSE(fs::exists(fs::path(dir) / "gpu"));
+  }
   qualify_append_snapshot(false, 2, "forced-cpu");
 }
 

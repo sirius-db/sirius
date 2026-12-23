@@ -335,7 +335,11 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 if mode == "physical-omit":
                     names["[paimon_read_plan]"][0] = "unrelated replacement"
             extra_env = {}
-            if mode in ("physical-session", "physical-leaf-symlink"):
+            if mode in (
+                "physical-session",
+                "physical-ci-revisions",
+                "physical-leaf-symlink",
+            ):
                 policy = "session"
                 names["[paimon_signed_capabilities]"] = [
                     "Paimon native SQL requires the selected keyed reader before admission"
@@ -366,6 +370,15 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(alias),
                     SIRIUS_PAIMON_TEST_EXTENSION=str(alias / "provider"),
                 )
+                if mode == "physical-ci-revisions":
+                    build_revs = root / "build-revisions.txt"
+                    build_revs.write_text(
+                        f"Sirius {'a' * 40}\nPaimon {'a' * 40}\nc++\n"
+                    )
+                    options.extend(
+                        ["--ci-build-revisions", str(alias / "build-revisions.txt")]
+                    )
+                    extra_env["GITHUB_WORKSPACE"] = str(root.resolve())
             if policy == "session":
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
             names["[paimon_e2e]"] = sorted(CASES)
@@ -426,6 +439,13 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     str(root.resolve() / "provider"),
                 )
                 self.assertFalse((root / "summary").exists())
+            elif mode == "physical-ci-revisions":
+                self.assertNotEqual(result.returncode, 0)
+                (attempt,) = (reports / "pair").glob("run-*/report.json")
+                self.assertTrue((attempt.parent / "build-revisions.txt").is_file())
+                report = json.loads(attempt.read_text())
+                self.assertEqual(report["state"], "FAIL")
+                self.assertFalse((root / "summary").exists())
             elif mode == "physical-leaf-symlink":
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(any((reports / "pair").glob("run-*/report.json")))
@@ -470,6 +490,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "ok",
             "physical-full",
             "physical-session",
+            "physical-ci-revisions",
             "physical-leaf-symlink",
             "physical-omit",
             "physical-planner",

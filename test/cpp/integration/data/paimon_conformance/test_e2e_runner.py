@@ -955,25 +955,31 @@ class E2ERunnerTests(unittest.TestCase):
         nm = self.root / "nm"
         nm.write_text(
             "#!/bin/sh\n"
+            "suffix=''\n"
             'case "$ABI" in\n'
             "missing) exit 0;;\n"
             "mixed) echo '    U paimon::ReadPlanBuilder::Build()'; ABI=int;;\n"
             "old) echo '    U paimon::SplitReadDescriptor::Create(int)'; ABI=int;;\n"
             "duplicate) echo '000b T paimon::MergeSpec::UseLookupMerge() const'; ABI=int;;\n"
+            "versioned) ABI=int; suffix=1;;\n"
             "esac\n"
             'case "$3" in\n'
-            "*/libpaimon.so) prefix='000a T';;\n"
-            "*) prefix='    U'; ABI=int;;\n"
+            "*/libpaimon.so) prefix='000a T'; ver=${suffix:+@@PAIMON_1.0};;\n"
+            "*) prefix='    U'\n"
+            '   case "$ABI" in no_*|long) ABI=int;; esac\n'
+            "   ver=${suffix:+@PAIMON_1.0};;\n"
             "esac\n"
-            'echo "$prefix paimon::SplitReadDescriptorBuilder::Create($ABI)"\n'
-            '[ "$ABI" = no_build ] || echo "$prefix paimon::SplitReadDescriptorBuilder::Build(int) const"\n'
-            'echo "$prefix paimon::MergeSpec::UseLookupMerge() const"\n'
+            'echo "$prefix paimon::SplitReadDescriptorBuilder::Create($ABI)$ver"\n'
+            '[ "$ABI" = no_build ] || echo "$prefix paimon::SplitReadDescriptorBuilder::Build(int) const$ver"\n'
+            'echo "$prefix paimon::MergeSpec::UseLookupMerge() const$ver"\n'
+            '[ "$ABI" = no_selection ] || echo "$prefix paimon::FileReadDescriptor::ReadRowSelection() const$ver"\n'
         )
         nm.chmod(0o755)
         provider_revision = pins["revisions"].pop("paimon_provider")
         pin_file.write_text(json.dumps(pins))
         for abi, plugins_in, descriptor, diagnostic in (
             ("int", ("gpu",), True, None),
+            ("versioned", ("gpu",), True, None),
             ("long", ("gpu",), True, "ABI mismatch"),
             (
                 "missing",
@@ -998,6 +1004,12 @@ class E2ERunnerTests(unittest.TestCase):
                 ("gpu",),
                 True,
                 "Expected one SplitReadDescriptorBuilder::Build in sdk",
+            ),
+            (
+                "no_selection",
+                ("gpu",),
+                True,
+                "Expected one FileReadDescriptor::ReadRowSelection in sdk",
             ),
             (
                 "duplicate",

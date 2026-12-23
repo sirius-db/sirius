@@ -277,6 +277,7 @@ def validate_descriptor_abi(backend, sdk):
         "SplitReadDescriptorBuilder::Create",
         "SplitReadDescriptorBuilder::Build",
         "MergeSpec::UseLookupMerge",
+        "FileReadDescriptor::ReadRowSelection",
     )
     symbols = {}
     for role, kind, table in (("backend", "U", backend), ("sdk", "T", sdk)):
@@ -288,7 +289,7 @@ def validate_descriptor_abi(backend, sdk):
         symbols[role] = []
         for name in names:
             matches = re.findall(
-                rf"^[0-9a-fA-F ]*{kind} (paimon::{re.escape(name)}\([^\n]*\)(?: const)?)$",
+                rf"^[0-9a-fA-F ]*{kind} (paimon::{re.escape(name)}\([^\n]*\)(?: const)?)(?:@@?[^\s]+)?$",
                 table,
                 re.MULTILINE,
             )
