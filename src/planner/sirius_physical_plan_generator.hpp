@@ -92,6 +92,15 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
                                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
                                                  std::uint64_t gpu_memory_budget = 0);
 
+/// Rewrite `t a JOIN t b ON a.k = b.k AND a.x <> b.x` below a SEMI or ANTI join, as in
+/// `outer.k IN (SELECT a.k FROM t a, t b WHERE ...)`, into one scan of `t` with
+/// `GROUP BY k HAVING min(x) <> max(x)`, in the optimized, unresolved plan. The subquery may join
+/// further tables on the key and may read nothing else of `t`. Returns the number of self-joins
+/// rewritten.
+std::size_t rewrite_self_joins_below_semi_joins(duckdb::ClientContext& context,
+                                                duckdb::Binder& binder,
+                                                duckdb::LogicalOperator& plan);
+
 /// Attribution attached to every scan contract created by one plan build.
 /// Execution-time plans carry a window id; plans built before an execution
 /// window carry a non-zero planning/finalize generation instead.

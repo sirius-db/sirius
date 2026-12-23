@@ -240,6 +240,33 @@ Because the merged plan reads one view fewer times than the original, `compare_r
 
 **Config:** `enable_exists_minmax_rewrite` (default `true`, see [Configuration](configuration.md)).
 
+### Self-Join Below a SEMI or ANTI Join → MIN/MAX per Key
+
+**Motivation:** `outer.k IN (SELECT a.k FROM t a, t b WHERE a.k = b.k AND a.x <> b.x)` asks which keys have two different values. The self-join answers with one row per pair of rows. TPC-DS q95 asks this twice over `web_sales`, where an order has 12 rows.
+
+**Mechanism:** The subquery side of a SEMI or ANTI join only decides whether a match is there, so repeated rows do not count. `rewrite_self_joins_below_semi_joins` flattens that side into its scans and predicates (`flat::flatten`), and replaces one of the two scans with
+
+```
+PROJECTION k
+ └─ FILTER min(x) <> max(x) AND k IS NOT NULL
+     └─ AGGREGATE(GROUP BY k: MIN(x), MAX(x))
+         └─ SCAN t
+```
+
+The other scan and its join go away. The keys are the same: `=` never matches a NULL key, `<>` never matches a NULL value, and `MIN` and `MAX` skip NULLs. Further tables can be joined on the key in the same subquery.
+
+A SEMI join in place of the self-join is not an alternative: on one GB200 node it made q95 slower, from 40 s to 318 s at SF30000. The aggregate took 7 s.
+
+DuckDB has the same rewrite (`self_join_aggregate`), which runs first. It applies to DuckDB tables, but not to Parquet: its Parquet scan has neither `is_repeatable` nor a comparison of its bind data. Sirius compares scans with `flat::same_source`.
+
+**Limits:**
+- Exactly one `=` key, `INTEGER` or `BIGINT`, and one `<>` between the same column of both scans. The value types are those of the rewrite above.
+- Nothing else may read either scan, except its key: a filter on another column of one scan keeps the self-join.
+
+**Code path:** `src/planner/sirius_plan_exists_rewrite.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp`
+
+**Config:** `enable_exists_minmax_rewrite`, as for the rewrite above.
+
 ### Partial Aggregate Below a Payload Join
 
 **Motivation:** TPC-H q10 sums `lineitem ⋈ orders` revenue and groups by seven keys, four of them `customer` strings. The join with `customer` repeats those strings for every matching lineitem row (0.7 GB becomes 9.7 GB at SF500), and every operator up to the group-by carries them. Summing each customer's rows first lets the join bring in each customer's strings once.
