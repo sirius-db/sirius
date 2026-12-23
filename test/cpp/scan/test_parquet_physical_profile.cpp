@@ -189,6 +189,20 @@ void check_root_profile(pq::FileMetaData const& meta,
 }
 }  // namespace
 
+TEST_CASE("Parquet column bound as always NULL needs a file that marks it so",
+          "[scan][parquet][profile]")
+{
+  auto meta          = one_group_footer({{"n", pq::Type::INT32}, {"v", pq::Type::INT32}});
+  auto& logical_type = meta.schema[1].logical_type;
+  CHECK_FALSE(check_always_null_column(meta, "n").approved);
+  logical_type = pq::LogicalType{pq::LogicalType::TIME};
+  CHECK_FALSE(check_always_null_column(meta, "n").approved);
+  logical_type = pq::LogicalType{pq::LogicalType::UNKNOWN};
+  CHECK(check_always_null_column(meta, "n").approved);
+  CHECK_FALSE(check_always_null_column(meta, "v").approved);
+  CHECK_FALSE(check_always_null_column(meta, "missing").approved);
+}
+
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Parquet prepare checks every bound file and raw field repetition",
                  "[prepare][scan][parquet][profile][integration]")

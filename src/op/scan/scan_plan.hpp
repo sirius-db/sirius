@@ -119,11 +119,13 @@ struct scan_plan {
     std::string name;         ///< parquet column name
   };
 
-  /// A column synthesized from the file path, injected after read.
+  /// A column that is constant over a file and is injected after read: from the file path, or NULL
+  /// for a column that the file marks as always NULL.
   struct partition_column {
     std::size_t primary_idx;    ///< P — index into the DuckDB schema
     std::string name;           ///< partition key name (e.g. "year")
     sirius::logical_type type;  ///< DuckDB type for the cudf scalar factory
+    bool always_null = false;   ///< NULL in every row; has no value in the file path
   };
 
   /// One entry per final output column, in the order DuckDB expects.
@@ -299,6 +301,9 @@ struct bound_virtual_column {
 /// @param partition_indices   Hive partition indices advertised by the bind data.
 ///                            TODO: other partition indices may need to be supported for other
 ///                            formats.
+/// @param always_null_primary_indices  Schema indices of columns that the files mark as always
+///                            NULL (logical type UNKNOWN). They are not read: cuDF decodes one to
+///                            a string column whose offsets it leaves uninitialized.
 scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
                           duckdb::vector<duckdb::idx_t> const& projection_ids,
                           duckdb::vector<std::string> const& names,
@@ -307,7 +312,8 @@ scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
                           duckdb::vector<duckdb::HivePartitioningIndex> const& partition_indices,
                           std::vector<bound_virtual_column> const& virtual_columns = {},
                           bool allow_metadata_only                                 = false,
-                          std::span<std::size_t const> delete_key_primary_indices  = {});
+                          std::span<std::size_t const> delete_key_primary_indices  = {},
+                          std::span<std::size_t const> always_null_primary_indices = {});
 
 /// True when @p column_ids is a pruned or reordered subset of the full schema (of
 /// size @p full_schema_size) — a non-identity projection the cuDF reader must
