@@ -17,9 +17,9 @@
 #pragma once
 
 #include "data/gpu_batch_handoff.hpp"
+#include "exchange/local_channel.hpp"
 #include "exchange/local_exchange_options.hpp"
 #include "exchange/local_inbound.hpp"
-#include "exchange/retirement_capacity.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -92,6 +92,10 @@ class local_exchange_runtime {
 
   local_exchange_runtime(local_exchange_runtime const&)            = delete;
   local_exchange_runtime& operator=(local_exchange_runtime const&) = delete;
+
+  /// Open once per stream. The handle cannot address a subsequent generation of this ID.
+  [[nodiscard]] std::unique_ptr<local_channel> open_local(attempt_handle const& handle,
+                                                          stream_key key);
 
   /// Binds @p consumer to inbox @p key with its expected logical sender set. Replays buffered
   /// events in arrival order outside all exchange locks. If a replay callback throws,
@@ -176,6 +180,7 @@ class local_exchange_runtime {
 
  private:
   friend class consumer_binding;
+  friend class local_channel;
   struct core;
   std::once_flag _shutdown;
   std::shared_ptr<exchange_background> _background;

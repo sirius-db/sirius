@@ -96,6 +96,12 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_service_behavior.cpp
     test/cpp/exchange/test_exchange_transport.cpp
     test/cpp/exchange/test_exchange_wire.cpp
+    test/cpp/exchange/test_local_channel.cpp
+    test/cpp/exchange/test_local_channel_allocation_fault.cpp
+    test/cpp/exchange/test_local_channel_handoff.cpp
+    test/cpp/exchange/test_local_channel_lifetime.cpp
+    test/cpp/exchange/test_local_channel_ownership.cpp
+    test/cpp/exchange/test_local_channel_producer.cpp
     test/cpp/exchange/test_local_exchange_allocation_fault.cpp
     test/cpp/exchange/test_local_exchange_expiry.cpp
     test/cpp/exchange/test_local_exchange_lifetime.cpp
