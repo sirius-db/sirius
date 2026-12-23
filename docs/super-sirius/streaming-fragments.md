@@ -52,7 +52,7 @@ fragment_spec spec;
 spec.plan_source = my_plan_source;     // ClientContext& -> bound_plan
 spec.outputs     = {0};                // omit for a result fragment
 streaming_fragment frag(client, std::move(spec));
-frag.build();                          // plans; holds the slot only for create_plan
+frag.build();                          // shared planning access during create_plan
 frag.run();                            // opens the query window, blocks, closes it
 drain(frag, 0);                        // pull() until drained
 ```
@@ -148,10 +148,19 @@ on 0 or 1 outputs fails at `build()` instead of silently routing every row to on
 physical plan, and roots it in a `sirius_physical_streaming_sink` or
 `sirius_physical_materialized_collector`. The root waits in `_plan_root` until `run()`.
 
-- **No query window.** It holds the query-lifecycle slot (`SlotGuard`) only around
-  `create_plan()`, which reads the pinned-table registry, and records that registry's epoch. The
-  transparent path usually plans this way too, but re-plans inside the window when the epoch
-  changed or a prepared statement executes again. Any number of fragments can be built before any runs.
+- **No query window.** `build()` takes shared planning access while it records the pinned-table
+  registry's epoch and calls `create_plan()`. This excludes pin changes but allows execution on
+  another connection to continue. `plan_source` runs before this guard; callers that write the
+  same catalog view must coordinate those transactions through commit or rollback.
+- **Queued maintenance blocks new planning.** Even with a spare query slot, ordinary planning
+  waits behind pending exclusive maintenance. An existing guarded writer can continue planning
+  so it can finish and release its writer permit. See [Admission, planning and
+  maintenance](concurrent-queries.md#admission-planning-and-maintenance).
+- **Planning resource limitation.** The [fragment planning target (#2987)](https://github.com/sirius-db/sirius/issues/2987)
+  is to require neither remote reads nor GPU allocations. Shared access alone does not meet that
+  target. Iceberg equality deletes can require remote reads and GPU tables, and distributed
+  planning allocates GPU buffers to compare plan descriptions across workers. These allocations
+  can compete with an active execution for GPU memory.
 - **A failed `build()` cannot be retried.** The session keeps partial registrations; create a new
   fragment.
 - **Every declared input must be read by the plan.** An unread input throws; nothing would ever
@@ -168,11 +177,11 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
 **`run()`**
 
 - Requires every input closed; otherwise it throws and the fragment stays runnable. Waiting inside
-  the window would block every other query on the engine.
+  the window could occupy the last slot needed by a producer.
 - Opens a `StandaloneQueryScope`, rejects the plan if a table was pinned or unpinned since
   `build()`, builds the `sirius_engine` on the window's query id, executes, and calls `finish()`
-  before returning. Another fragment's concurrent `run()` waits for the slot; a second `run()` of
-  the same fragment throws.
+  before returning. Runs on separate connections obey the configured query limit; a second
+  `run()` of the same fragment throws.
 - On an exception it poisons every output, then closes the window and rethrows; otherwise a peer
   in `wait()` would block forever (the S2/S3 hazard in
   [Streaming Sessions](streaming-sessions.md#execbatch_stream)). A result whose `QueryResult`
@@ -180,8 +189,8 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
 - After `run()` the engine owns the plan and the fragment owns the engine, so outputs stay
   pullable; query-window cleanup does not destroy them.
 
-Do not open a `StandaloneQueryScope` around `build()` or `run()`: on the same thread both fail
-with "nested execution window"; on another thread they wait for the slot.
+Do not open a `StandaloneQueryScope` around `build()` or `run()`: both reject an active
+execution window on the same connection. Moving the call to another thread is not sufficient.
 
 **`relay_from(source, source_stream, input_stream, sender)`** moves every batch parked on
 `source`'s output into this fragment's input, then closes `sender`. Before anything moves it
@@ -214,7 +223,7 @@ build():  ┌─ in_transaction ────────────────
           │ streaming_fragment ctor    validates outputs and partition mode
           │ streaming_fragment::build()
           │   declare inputs; plan source: create_stream_views(), lower_substrait()
-          │   create_plan under the slot; erase the declared ids
+          │   create_plan under shared planning access; erase the declared ids
           └───────────────────────────────────────────────────────────────────┘
 run():    ┌─ in_transaction ─ streaming_fragment::run() ───────────────────────┐
           └───────────────────────────────────────────────────────────────────┘
@@ -228,9 +237,9 @@ run():    ┌─ in_transaction ─ streaming_fragment::run() ──────
   rolls back and rethrows the original error, even if the rollback fails. Rolling back discards
   views a failed `build()` already created. The `streaming_fragment` is handed to `Fragment` only
   after the commit, so a failed FFI `build()` leaves the `Fragment` unbuilt and retryable.
-- **One transaction at a time per `Context`.** Fragments share the connection, and a second
-  `BEGIN` would fail and invalidate the open transaction. `in_transaction` holds the `Context`'s
-  `conn_mutex`, so concurrent `build()`, `run()`, and `execute_substrait` calls wait for each other.
+- **One transaction at a time per `Context`.** `conn_mutex` serializes the transactions for
+  `build()`, `run()`, and `execute_substrait` on the shared connection. This does not make
+  concurrent mutation of the same `Fragment` safe.
 
 `run()` holds a query admission permit through execution and retirement. `build()` does not
 retain one. The FFI Context still serializes its connection; concurrent SQL admission does not
@@ -242,6 +251,8 @@ establish a concurrent streaming producer/consumer contract.
 |---|---|---|
 | `test/cpp/exec/test_stream_bind_catalog.cpp` | `[stream_bind_catalog]` | Catalog verbs |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
+| `test/cpp/exec/test_streaming_fragment.cpp` | `[isolated_context][streaming_fragment]` | Build during execution on another connection with the same input stream ID and different data (FRAG-19); unpin waits for planning, invalidates the plan, and a rebuilt fragment returns the expected rows (FRAG-20) |
+| `test/cpp/integration/test_pin_table_mvcc_update.cpp` | `[pin_table_mvcc_update]` | A guarded writer builds a fragment while maintenance waits for the writer to finish |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
