@@ -280,9 +280,11 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
       check_stop();
       auto mapping =
         map_file(file, logical, split.Partition(), merge && logical.size() == expected);
+      if (file.FileMeta().row_count < 0) throw std::runtime_error("Invalid Paimon file row count");
       // The storage binding still authenticates only schema 0. Never use
       // synthetic history or a renamed field to bypass that qualification.
-      supported &= mapping.has_value() && file.FileMeta().schema_id == 0;
+      supported &=
+        mapping.has_value() && file.FileMeta().schema_id == 0 && file.FileMeta().row_count > 0;
       if (mapping) {
         for (auto const& m : *mapping) {
           auto writer = std::get_if<paimon_parquet::field>(&m.from);

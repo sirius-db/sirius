@@ -132,7 +132,7 @@ void refuses(paimon_refusal expected, F call, char const* detail = nullptr)
 TEST_CASE("Paimon reads fragmented deletion frames and rejects incomplete input",
           "[paimon_append_plan]")
 {
-  struct fragment final : paimon::ByteArrayInputStream {
+  struct fragment : paimon::ByteArrayInputStream {
     using ByteArrayInputStream::ByteArrayInputStream;
     using ByteArrayInputStream::Read;
     paimon::Result<int64_t> Read(char* data, int64_t n) override
@@ -170,6 +170,38 @@ TEST_CASE("Paimon reads fragmented deletion frames and rejects incomplete input"
   }
   bytes[4] = 11;
   CHECK_FALSE(read(bytes));
+  bytes[4] = 12;
+  struct flaky_seek final : fragment {
+    using fragment::fragment;
+    bool fail_once = true;
+    paimon::Status Seek(int64_t offset, paimon::SeekOrigin origin) override
+    {
+      if (offset == 1 && fail_once) {
+        fail_once = false;
+        return paimon::Status::IOError("transient seek error");
+      }
+      return fragment::Seek(offset, origin);
+    }
+  };
+  {
+    detail::dv_index_stream unpositioned(std::make_unique<flaky_seek>(bytes.data(), bytes.size()));
+    CHECK_FALSE(unpositioned.Seek(1, paimon::FS_SEEK_SET).ok());
+    std::array<char, 4> header{};
+    CHECK_FALSE(unpositioned.Read(header.data(), 4).ok());
+    CHECK(unpositioned.Close().ok());
+  }
+  {
+    detail::dv_index_stream retryable(std::make_unique<flaky_seek>(bytes.data(), bytes.size()));
+    REQUIRE_FALSE(retryable.Seek(1, paimon::FS_SEEK_SET).ok());
+    REQUIRE(retryable.Seek(1, paimon::FS_SEEK_SET).ok());
+    std::array<char, 12> buffer{};
+    for (int n : {4, 12, 4}) {
+      auto got = retryable.Read(buffer.data(), n);
+      REQUIRE(got.ok());
+      REQUIRE(got.value() == n);
+    }
+    CHECK(retryable.Close().ok());
+  }
 }
 
 TEST_CASE("Paimon validates positions even when the entire file is visible", "[paimon_append_plan]")
@@ -484,7 +516,8 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
     fs::copy(p.root, copy, fs::copy_options::recursive);
     auto manifest = copy / "manifest/manifest-207290e4-9726-4e9c-a8e4-8a9f5786f7e2-0";
     std::ifstream in(manifest, std::ios::binary);
-    std::string bytes{std::istreambuf_iterator<char>(in), {}};
+    std::string const original_bytes{std::istreambuf_iterator<char>(in), {}};
+    auto bytes  = original_bytes;
     auto suffix = bytes.find(".parquet");
     REQUIRE(suffix != std::string::npos);
     bytes.replace(suffix, 8, ".unknown");
@@ -493,6 +526,44 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
     REQUIRE_THROWS_MATCHES(
       p.run({0}), paimon_planning_error, Catch::Matchers::Message("Unsupported Paimon data file"));
     REQUIRE(p.retained.expired());
+
+    // A 12-byte Parquet envelope has no footer metadata and must be rejected; 13 bytes passes.
+    using namespace std::string_literals;
+    auto block_size = original_bytes.rfind("\x02\x84\x03"s, suffix);
+    REQUIRE(block_size != std::string::npos);
+    REQUIRE(original_bytes.substr(suffix + 8, 3) == "\x94\x05\x02"s);
+    auto rewrite_size = [&](char zigzag_file_size) {
+      auto edited = original_bytes;
+      edited.replace(suffix + 8, 2, 1, zigzag_file_size);
+      edited[block_size + 1] = '\x82';  // 194 -> 193 bytes after 2-byte -> 1-byte varint.
+      std::ofstream(manifest, std::ios::binary) << edited;
+    };
+    rewrite_size('\x18');  // file_size = 12
+    REQUIRE_THROWS_MATCHES(
+      p.run({0}), paimon_planning_error, Catch::Matchers::Message("Unsupported Paimon data file"));
+    REQUIRE(p.retained.expired());
+    rewrite_size('\x1a');  // file_size = 13
+    {
+      auto min_valid = p.run({0});
+      REQUIRE(min_valid->admission == option_route);
+      REQUIRE(min_valid->splits.size() == 1);
+      CHECK(min_valid->splits.front().files.front().file_size == 13);
+    }
+    REQUIRE(p.retained.expired());
+#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
+    {
+      auto zero_rows            = original_bytes;
+      zero_rows[suffix + 8 + 2] = '\x00';  // row_count = 0
+      std::ofstream(manifest, std::ios::binary) << zero_rows;
+      auto declined_zero = p.run({0});
+      CHECK(declined_zero->admission == paimon_split_decision::missing_split_eligibility);
+      CHECK(declined_zero->splits.empty());
+      CHECK(declined_zero->raw_splits.empty());
+      CHECK_FALSE(declined_zero->owner);
+      REQUIRE(p.retained.expired());
+    }
+#endif
+
     fs::copy_file(
       p.root / "manifest" / manifest.filename(), manifest, fs::copy_options::overwrite_existing);
     REQUIRE(p.run({0})->admission == option_route);
@@ -2218,6 +2289,11 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     std::ofstream(copy / "schema/schema-0") << "{";
     auto failure = hard_failure();
     REQUIRE_FALSE(failure.empty());
+    // Stored schema-0 is also bounded independently of a larger planning pool.
+    std::ofstream(copy / "schema/schema-0", std::ios::binary)
+      << p.metadata.schema_json << std::string((1 << 20) + 1, ' ');
+    refuses(paimon_refusal::limit, [&] { p.run(); });
+    CHECK(p.retained.expired());
   }
   auto const list = copy / "manifest/manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-0";
   SECTION("A complete multi-frame Zstd block declines but a truncated tail fails")

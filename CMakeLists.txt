@@ -62,8 +62,20 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
   get_target_property(_paimon_headers Paimon::paimon_shared
                       INTERFACE_INCLUDE_DIRECTORIES)
   foreach(dir IN LISTS _paimon_headers)
-    set(_source "${dir}/paimon/table/source")
-    if(EXISTS "${_source}/split_read_descriptor.h")
+    set(_descriptor_header "${dir}/paimon/table/source/split_read_descriptor.h")
+    if(EXISTS "${_descriptor_header}")
+      file(READ "${_descriptor_header}" _descriptor_contents)
+      foreach(_required_symbol IN ITEMS "SplitReadDescriptorBuilder"
+                                        "UseLookupMerge()"
+                                        "std::optional<RoaringBitmap64>")
+        string(FIND "${_descriptor_contents}" "${_required_symbol}" _symbol_pos)
+        if(_symbol_pos EQUAL -1)
+          message(
+            FATAL_ERROR
+              "Incompatible Paimon split_read_descriptor.h at ${_descriptor_header}: missing '${_required_symbol}'"
+          )
+        endif()
+      endforeach()
       set(SIRIUS_PAIMON_SPLIT_DESCRIPTOR ON)
       break()
     endif()

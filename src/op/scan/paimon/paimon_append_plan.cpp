@@ -332,7 +332,7 @@ class planning_pool final : public paimon::MemoryPool {
     std::lock_guard lock(counters_->mutex);
     auto used = counters_->inner->CurrentUsage();
     if (used > limit_ || bytes > limit_ - used) {
-      refused = true;
+      if (latch_refusal.load(std::memory_order_relaxed)) refused = true;
       throw paimon_pool_exhausted{};
     }
     return counters_->inner->Malloc(bytes, alignment);
@@ -370,7 +370,9 @@ class planning_pool final : public paimon::MemoryPool {
   {
     return [c = counters_] { return c->usage(); };
   }
+  void seal() { latch_refusal.store(false, std::memory_order_relaxed); }
   std::atomic<bool> refused{false};
+  std::atomic<bool> latch_refusal{true};
 
  private:
   uint64_t limit_;
@@ -431,8 +433,9 @@ class planning_filesystem final : public paimon::FileSystem {
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& name) const override
   {
 #ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
-    // Descriptors keep this filesystem alive. Once sealed, only lazy
-    // index reads are allowed, each worker gets its own validated stream.
+    // Descriptors keep this filesystem alive. Once sealed, only lazy index
+    // reads are allowed; each execution worker checks its own stop token and
+    // retries transient pool contention under selection_gate.
     if (sealed_) {
       path index(name);
       if (!index_verified_ || index.parent_path() != table_ / "index" ||
@@ -549,7 +552,11 @@ class planning_filesystem final : public paimon::FileSystem {
   }
 
   bool tracks_rows() const { return tracks_rows_; }
-  void seal() { sealed_ = true; }
+  void seal()
+  {
+    sealed_ = true;
+    pool_->seal();
+  }
   bool has_index() const { return index_verified_; }
   bool read_data_manifest() const { return read_data_manifest_; }
 
@@ -655,8 +662,11 @@ class planning_filesystem final : public paimon::FileSystem {
     PAIMON_RETURN_NOT_OK(before_io());
     auto size = uint64_t(length);
     if (schema) {
+      constexpr uint64_t max_schema_bytes = 1024 * 1024;
       if (size > limits_.max_pool_bytes)
         return Status::CapacityError("Paimon schema exceeds planning pool");
+      if (size > max_schema_bytes)
+        return Status::CapacityError("Paimon schema exceeds maximum size");
     } else if (snapshot) {
       if (size > limits_.max_snapshot_bytes)
         return Status::CapacityError("Paimon max_snapshot_bytes exceeded");
@@ -810,7 +820,7 @@ std::shared_ptr<void> load_paimon_append_modules()
     if (!dladdr(reinterpret_cast<void const*>(&paimon::GetMemoryPool), &core) || !core.dli_fname)
       throw std::runtime_error("Cannot locate the linked Paimon SDK");
     auto dir    = std::filesystem::canonical(core.dli_fname).parent_path();
-    auto loaded = std::make_shared<std::vector<std::shared_ptr<void>>>();
+    auto loaded = std::make_shared<std::vector<void*>>();
     for (auto plugin : {"libpaimon_local_file_system.so",
                         "libpaimon_avro_file_format.so",
                         "libpaimon_parquet_file_format.so"}) {
@@ -820,7 +830,7 @@ std::shared_ptr<void> load_paimon_append_modules()
         auto error = dlerror();
         throw std::runtime_error(error ? error : "Cannot load Paimon SDK module");
       }
-      loaded->emplace_back(handle, [](void* ptr) { dlclose(ptr); });
+      loaded->push_back(handle);
     }
     return loaded;
   }();
@@ -854,13 +864,18 @@ void bind_raw(paimon_append_plan& out,
     if (!selected[f.id] && (mapped_append || !profile.is_partition(f.id))) add(f);
 
   if (profile.keyed()) {
-    fields.push_back({2147483646, "_SEQUENCE_NUMBER", 0, 0, false});
-    fields.push_back({2147483645, "_VALUE_KIND", 0, 0, false, true});
+    using special = paimon::SpecialFieldIds;
+    fields.push_back({special::SEQUENCE_NUMBER, "_SEQUENCE_NUMBER", 0, 0, false});
+    fields.push_back({special::VALUE_KIND, "_VALUE_KIND", 0, 0, false, true});
     if (mor) {
       std::rotate(fields.begin() + 1, fields.begin() + 2, fields.end());
       projection = 4;
     }
-    fields.push_back({1073741823, "_KEY_" + writer.front().name, 0, 0, false});
+    fields.push_back({special::SYSTEM_FIELD_ID_START + writer.front().id,
+                      "_KEY_" + writer.front().name,
+                      0,
+                      0,
+                      false});
   }
   if (!mapped_append)
     for (auto id : profile.partitions)
@@ -1114,7 +1129,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       path file(name);
       require(file.is_absolute() && file.extension() == ".parquet" &&
                 name.find('\0') == name.npos && file.lexically_normal().native() == name &&
-                size >= 12 && rows > 0 && schema == m.schema_id && seen.insert(name).second,
+                size > 12 && rows > 0 && schema == m.schema_id && seen.insert(name).second,
               "Unsupported Paimon data file");
       if (file.parent_path() != dir) {
         // A different bucket inside the bound table is inconsistent metadata.
@@ -1162,7 +1177,9 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   // Retire TableScan scratch before publishing the remaining DV capacity.
   owner->storage = env.filesystem;
   scan.reset();
-  owner->dv_capacity = env.limits.max_pool_bytes - pool->CurrentUsage();
+  auto const pool_used = pool->CurrentUsage();
+  owner->dv_capacity =
+    pool_used >= env.limits.max_pool_bytes ? 0 : env.limits.max_pool_bytes - pool_used;
 
   check_paimon_stop(stop);
   return out;

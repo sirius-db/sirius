@@ -58,8 +58,9 @@ for planning tests and cannot authorize a read.
 ### Split read descriptors
 
 Physical planning uses the public
-[split descriptor API](https://github.com/apache/paimon-cpp/blob/7208be66c293ae66908d4c8262137dfb33ac076b/include/paimon/table/source/split_read_descriptor.h).
-CMake detects `paimon/table/source/split_read_descriptor.h` and enables
+[split descriptor API](https://github.com/apache/paimon-cpp/blob/f26b10234824425c667794bc1876246a64e2e3d5/include/paimon/table/source/split_read_descriptor.h).
+CMake verifies `paimon/table/source/split_read_descriptor.h` for the required
+builder, lookup-merge and optional-bitmap declarations before enabling
 `SIRIUS_PAIMON_SPLIT_DESCRIPTOR`. Use the headers and shared libraries
 from the same installation. The planner runs one bound `TableScan`. For a
 nonempty scan, it creates one `SplitReadDescriptorBuilder` with a read
@@ -128,7 +129,8 @@ execution failures cannot select this path.
 * Deduplicate without deletion vectors requests sequence number and row
   kind explicitly. Preserve the SDK's MERGE sections and sorted runs. If
   the SDK certifies RAW, pass each sorted file as a separate run to the
-  same reducer. Keep bucket identity within each partition. Every file
+  same reducer. Keep bucket identity within each partition. Multiple splits
+  for the same partition and bucket decline the native scan. Every file
   must occur exactly once.
 
 For partitioned inputs, pass BIGINT equality hints by field ID before
@@ -236,7 +238,8 @@ with shared libraries, C++11 ABI, LocalFS, Avro and Parquet.
 
 - [9520864c](https://github.com/apache/paimon-cpp/tree/9520864cb8b222a671eda24cf6c56b48231d63e5)
   exercises planning without split descriptors.
-- [7208be66](https://github.com/apache/paimon-cpp/tree/7208be66c293ae66908d4c8262137dfb33ac076b)
+- [f26b1023](https://github.com/apache/paimon-cpp/tree/f26b10234824425c667794bc1876246a64e2e3d5)
+  (and compatible `apache/paimon-cpp#672` revisions such as `7208be66`)
   exercises physical planning with descriptors. This build also needs Zlib and
   Arrow C headers. Set `SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if necessary.
 

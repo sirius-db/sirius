@@ -11,7 +11,7 @@
 
 namespace sirius::op::scan::detail {
 // Each Open has its own cursor. Seek checks the V1 version and file bounds.
-// Verify framing and CRC on the SDK's sequential reads. The SDK at 7208be66
+// Verify framing and CRC on the SDK's sequential reads. The SDK (f26b1023)
 // also checks the CRC before deserializing the bitmap.
 class dv_index_stream final : public paimon::InputStream {
  public:
@@ -37,9 +37,10 @@ class dv_index_stream final : public paimon::InputStream {
     PAIMON_ASSIGN_OR_RAISE(auto length, Length());
     if (length < offset || length - offset < 8)
       return paimon::Status::Invalid("Truncated deletion index");
+    PAIMON_RETURN_NOT_OK(input_->Seek(offset, origin));
     available_ = length - offset - 8;  // big-endian length and checksum words
     state_     = state::length;
-    return input_->Seek(offset, origin);
+    return paimon::Status::OK();
   }
   void ReadAsync(char*, int64_t, int64_t, std::function<void(paimon::Status)>&& callback) override
   {
