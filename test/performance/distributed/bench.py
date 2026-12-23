@@ -211,7 +211,7 @@ COUNT_SUPPLIERS = """
 import sys
 import duckdb
 data = sys.argv[1].replace("'", "''")
-print("SUPPLIERS=%d" % duckdb.sql(f"SELECT count(*) FROM read_parquet('{data}/supplier/*.parquet')").fetchone()[0])
+print("SUPPLIERS=%d" % duckdb.sql(f"SELECT count(*) FROM read_parquet('{data}/supplier/*.parquet')").fetchall()[0][0])
 """
 
 
@@ -543,7 +543,9 @@ def local_session_script(plan, run_dir):
             "  echo 'ports in use: an old gateway or rank still runs'; exit 1",
             "fi",
             *spill,
+            "set +u    # the activation scripts read unset variables",
             f"cd {c} && eval \"$(pixi shell-hook)\" || {{ echo 'no pixi environment'; exit 1; }}",
+            "set -u",
             f"scripts/sirius_gateway.sh --serve > {r}/gateway.out 2>&1 &",
             "gateway_pid=$!",
             'until (. "$state/gateway.conf" && exec 3<> "/dev/tcp/${gateway%:*}/${gateway##*:}") 2> /dev/null; do',
