@@ -912,6 +912,9 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
   namespace scan = sirius::op::scan;
   using scan::detail::read_checkpoint;
   using scan::detail::read_retirement_test_hooks;
+  using resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
+  rmm::mr::statistics_resource_adaptor tracker{resource{cudf::get_current_device_resource_ref()}};
+  auto mr     = rmm::device_async_resource_ref{tracker};
   auto stream = cudf::get_default_stream();
   merge_layout layout{{{"a", 2, 1, 2}, {"b", 1, 2, 2}}, {{{{0}, {1}}}}};
   scan::lineage_domain domain{{{"a", 2}, {"b", 1}}, {{0, 0, 2}, {1, 0, 1}}};
@@ -921,16 +924,8 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
 
   auto run = [&](uint64_t budget) {
     auto input = leased_input(grant, {{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}});
-    return merge_owned(layout,
-                       domain,
-                       std::move(input),
-                       2,
-                       reserved,
-                       budget,
-                       stream,
-                       cudf::get_current_device_resource_ref(),
-                       {},
-                       stats);
+    return merge_owned(
+      layout, domain, std::move(input), 2, reserved, budget, stream, mr, {}, stats);
   };
   SECTION("workspace refusal returns the grant")
   {
@@ -956,6 +951,85 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
     REQUIRE(fault.checkpoint_reached);
     REQUIRE(fault.retained.has_value());
     REQUIRE_FALSE(grant.expired());
+    // Both the endpoint scratch and the three kind scalars stay retained until retired.
+    REQUIRE(tracker.get_allocations_counter().value >= 7);
+    REQUIRE(tracker.get_bytes_counter().value > 0);
+  }
+  SECTION("unconfirmed completion during compaction retains live mask and kind buffers")
+  {
+    constexpr int n = 4096;
+    merge_layout single{{{"a", n, {}, {}}}, {{{{0}}}}};
+    single.decoded_bounds = true;
+    scan::lineage_domain single_domain{{{"a", n}}, {{0, 0, n}}};
+    std::vector<version> data;
+    data.reserve(n);
+    for (int i = 0; i < n; ++i)
+      data.push_back({i, 1, 0, i});
+    auto const budget = deduplicate_workspace(single, 1);
+    std::stop_source stop;
+    interrupt_state interrupt_cfg{mr, stop, static_cast<std::size_t>(n) * sizeof(int64_t)};
+    auto interrupt = interrupt_resource(interrupt_cfg);
+    {
+      read_retirement_test_hooks fault{std::nullopt, true};
+      REQUIRE_THROWS_AS(merge_owned(single,
+                                    single_domain,
+                                    leased_input(grant, data),
+                                    1,
+                                    budget,
+                                    budget,
+                                    stream,
+                                    rmm::device_async_resource_ref{interrupt},
+                                    sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                                    stats),
+                        sirius::unjoined_gpu_work);
+      REQUIRE(stop.stop_requested());
+      REQUIRE(fault.retained.has_value());
+      REQUIRE_FALSE(grant.expired());
+      REQUIRE(tracker.get_allocations_counter().value >= 9);
+      REQUIRE(tracker.get_bytes_counter().value >=
+              static_cast<int64_t>(n + 2 * n * sizeof(int64_t)));
+    }
+    REQUIRE(grant.expired());
+    REQUIRE(tracker.get_bytes_counter().value == 0);
+  }
+  SECTION("single decoded section skips endpoint copy while enforcing run order")
+  {
+    auto single_layout           = layout;
+    single_layout.files          = {{"a", 2, {}, {}}, {"b", 1, {}, {}}};
+    single_layout.decoded_bounds = true;
+    read_retirement_test_hooks skip{read_checkpoint::COUNTS_COPY};
+    auto const single = deduplicate_workspace(single_layout, 2);
+    {
+      merge_stats local{};
+      auto result = merge_owned(single_layout,
+                                domain,
+                                leased_input(grant, {{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}}),
+                                2,
+                                single,
+                                single,
+                                stream,
+                                mr,
+                                {},
+                                local);
+      REQUIRE_FALSE(skip.checkpoint_reached);
+      REQUIRE(download(result.view()) == rows{{1, 10}});
+    }
+    REQUIRE(grant.expired());
+    single_layout.groups = {{{{0, 1}}}};
+    auto const one_run   = deduplicate_workspace(single_layout, 1);
+    REQUIRE_THROWS_WITH(
+      merge_owned(single_layout,
+                  domain,
+                  leased_input(grant, {{1, 1, 0, 10}, {2, 1, 0, 20}, {2, 2, 3, 0}}),
+                  1,
+                  one_run,
+                  one_run,
+                  stream,
+                  mr,
+                  {},
+                  stats),
+      "Paimon MERGE unordered run");
+    REQUIRE_FALSE(skip.checkpoint_reached);
   }
   SECTION("unconfirmed completion retains the grant")
   {
@@ -966,6 +1040,8 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
     REQUIRE_FALSE(grant.expired());
   }
   REQUIRE(grant.expired());
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  REQUIRE(tracker.get_bytes_counter().value == 0);
   REQUIRE(stats.runs == 99);
   REQUIRE(stats.output_rows == 0);
   {
@@ -979,6 +1055,8 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
     REQUIRE(download(result.view()) == expected);
   }
   REQUIRE(grant.expired());
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+  REQUIRE(tracker.get_bytes_counter().value == 0);
 }
 
 #ifdef SIRIUS_PAIMON_MOR

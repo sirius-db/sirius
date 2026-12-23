@@ -6,6 +6,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
+#include <cudf/column/column.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/merge.hpp>
@@ -26,11 +27,15 @@
 
 namespace sirius::op::scan::paimon_parquet {
 namespace {
-// Owners of borrowed table views must survive unwinding into the stream
-// retirement boundary. Normal phase transitions use ordered frees on stream.
+// Owners of borrowed table views, scalars and transient predicates must survive
+// unwinding into the stream retirement boundary. Normal phase transitions use
+// ordered frees on stream.
 struct reduction_state {
   std::vector<std::unique_ptr<cudf::table>> outputs;
   std::unique_ptr<cudf::table> packed, merged, winners;
+  std::unique_ptr<cudf::column> lhs, rhs, mask;
+  std::unique_ptr<cudf::scalar> flag;
+  std::vector<cudf::numeric_scalar<int8_t>> kinds;
   std::vector<int64_t> endpoints;
   std::optional<rmm::device_uvector<int64_t>> keys;
 };
@@ -264,8 +269,12 @@ void reduce_validated_groups(reduction_state& state,
   };
   auto any_agg = cudf::make_any_aggregation<cudf::reduce_aggregation>();
   auto any     = [&](cv c) {
-    auto flag = cudf::reduce(c, *any_agg, cudf::data_type{cudf::type_id::BOOL8}, stream, resources);
-    return static_cast<cudf::numeric_scalar<bool> const&>(*flag).value(stream);
+    state.flag.reset();
+    state.flag =
+      cudf::reduce(c, *any_agg, cudf::data_type{cudf::type_id::BOOL8}, stream, resources);
+    auto const hit = static_cast<cudf::numeric_scalar<bool> const&>(*state.flag).value(stream);
+    state.flag.reset();
+    return hit;
   };
   using id = cudf::type_id;
   std::vector<cudf::data_type> types{
@@ -276,8 +285,11 @@ void reduce_validated_groups(reduction_state& state,
     else
       types.emplace_back(field.type == merge_field::date ? id::TIMESTAMP_DAYS : id::INT64);
   }
-  cudf::numeric_scalar<int8_t> insert_kind(0, true, stream, resources),
-    max_kind(3, true, stream, resources), update_after_kind(2, true, stream, resources);
+  state.kinds.clear();
+  state.kinds.reserve(3);
+  auto const& insert_kind       = state.kinds.emplace_back(int8_t{0}, true, stream, resources);
+  auto const& max_kind          = state.kinds.emplace_back(int8_t{3}, true, stream, resources);
+  auto const& update_after_kind = state.kinds.emplace_back(int8_t{2}, true, stream, resources);
   merge_stats completed;
   auto& outputs = state.outputs;
   outputs.reserve(plan.groups.size());
@@ -336,6 +348,8 @@ void reduce_validated_groups(reduction_state& state,
     }
     auto& packed = state.packed;
     auto& merged = state.merged;
+    packed.reset();
+    merged.reset();
     if (!fragments.empty()) {
       packed = cudf::concatenate(fragments, stream, resources);
       check();
@@ -349,11 +363,16 @@ void reduce_validated_groups(reduction_state& state,
     // instead of synchronizing the device for every individual batch.
     for (auto const& input : inputs) {
       check();
-      if (input.num_rows() > 1)
-        require(!any(adjacent(input.column(0), op::GREATER_EQUAL)->view()),
-                "Paimon MERGE unordered run");
+      if (input.num_rows() > 1) {
+        state.mask.reset();
+        state.mask           = adjacent(input.column(0), op::GREATER_EQUAL);
+        auto const unordered = any(state.mask->view());
+        state.mask.reset();
+        require(!unordered, "Paimon MERGE unordered run");
+      }
     }
-    check_endpoints(state, join, plan, previous_section, group, files, chunks, stream, mr);
+    if (!plan.decoded_bounds || plan.groups.size() > 1)
+      check_endpoints(state, join, plan, previous_section, group, files, chunks, stream, mr);
     check();
     if (inputs.size() > 1) {
       merged = cudf::merge(
@@ -365,17 +384,29 @@ void reduce_validated_groups(reduction_state& state,
     auto t = merged ? merged->view() : inputs.front();
     require(t.num_rows() == rows, "Paimon MERGE lost versions");
     // Check losing versions as well. One reduction covers every chunk.
-    {
-      auto low  = pred(t.column(2), insert_kind, op::LESS);
-      auto high = pred(t.column(2), max_kind, op::GREATER);
-      require(!any(pred(low->view(), high->view(), op::LOGICAL_OR)->view()),
-              "Paimon MERGE unknown kind");
-    }
+    state.lhs.reset();
+    state.lhs = pred(t.column(2), insert_kind, op::LESS);
+    state.rhs.reset();
+    state.rhs = pred(t.column(2), max_kind, op::GREATER);
+    state.mask.reset();
+    state.mask              = pred(state.lhs->view(), state.rhs->view(), op::LOGICAL_OR);
+    auto const unknown_kind = any(state.mask->view());
+    state.mask.reset();
+    state.rhs.reset();
+    state.lhs.reset();
+    require(!unknown_kind, "Paimon MERGE unknown kind");
     if (merged) {
-      auto keys     = adjacent(t.column(0), op::EQUAL);
-      auto versions = adjacent(t.column(1), op::EQUAL);
-      require(!any(pred(keys->view(), versions->view(), op::LOGICAL_AND)->view()),
-              "Paimon MERGE ambiguous sequence");
+      state.lhs.reset();
+      state.lhs = adjacent(t.column(0), op::EQUAL);
+      state.rhs.reset();
+      state.rhs = adjacent(t.column(1), op::EQUAL);
+      state.mask.reset();
+      state.mask           = pred(state.lhs->view(), state.rhs->view(), op::LOGICAL_AND);
+      auto const ambiguous = any(state.mask->view());
+      state.mask.reset();
+      state.rhs.reset();
+      state.lhs.reset();
+      require(!ambiguous, "Paimon MERGE ambiguous sequence");
     }
     check();
     // Detect ties even among losers before collapsing a key. Suppress a
@@ -384,6 +415,7 @@ void reduce_validated_groups(reduction_state& state,
     selected.insert(selected.end(), t.begin() + 2, t.end());
     // A single validated run already has one version per key.
     auto& winners = state.winners;
+    winners.reset();
     if (merged) {
       winners = cudf::unique(tv{selected},
                              {0},
@@ -396,16 +428,21 @@ void reduce_validated_groups(reduction_state& state,
     }
     auto w = winners ? winners->view() : tv{selected};
 
-    auto inserted = pred(w.column(1), insert_kind, op::EQUAL);
-    auto updated  = pred(w.column(1), update_after_kind, op::EQUAL);
-    auto visible  = pred(inserted->view(), updated->view(), op::LOGICAL_OR);
-    inserted.reset();
-    updated.reset();
+    state.lhs.reset();
+    state.lhs = pred(w.column(1), insert_kind, op::EQUAL);
+    state.rhs.reset();
+    state.rhs = pred(w.column(1), update_after_kind, op::EQUAL);
+    state.mask.reset();
+    state.mask = pred(state.lhs->view(), state.rhs->view(), op::LOGICAL_OR);
+    state.lhs.reset();
+    state.rhs.reset();
     check();
     std::vector<cv> values{w.column(0)};
     values.insert(values.end(), w.begin() + 2, w.end());
-    outputs.push_back(cudf::apply_retention_mask(tv{values}, visible->view(), stream, resources));
+    outputs.push_back(
+      cudf::apply_retention_mask(tv{values}, state.mask->view(), stream, resources));
     check();
+    state.mask.reset();
     winners.reset();
     packed.reset();
     completed.runs += inputs.size();
@@ -413,6 +450,7 @@ void reduce_validated_groups(reduction_state& state,
     completed.input_rows += rows;
     completed.output_rows += outputs.back()->num_rows();
   }
+  state.kinds.clear();
   if (stats) *stats = completed;
 }
 }  // namespace
