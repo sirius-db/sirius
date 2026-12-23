@@ -527,23 +527,31 @@ gpu_pipeline_task::~gpu_pipeline_task()
 bool gpu_pipeline_task::redirect_append_scan(int current, std::vector<int> const& admitted)
 {
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
-  if (admitted.size() < 2) return false;
+  if (admitted.size() < 2 || current < 0 || current >= 64) return false;
   auto& local      = _local_state->cast<gpu_pipeline_task_local_state>();
   auto const* scan = dynamic_cast<op::scan::scan_operator_input const*>(local._input_data.get());
-  // Only the metadata worker's round-robin preference is soft. The original
-  // stamp stays on the input, so a second miss cannot bounce the task back.
+  // Only the metadata worker's round-robin preference is soft. Probe each
+  // admitted sibling GPU at most once before acquiring a parking ticket.
   if (!scan || local.retry_count || local.paimon_ticket || local._start_operator_index ||
       _global_state->cast<gpu_pipeline_task_global_state>().get_preferred_device_id() ||
-      local.get_preferred_device_id() != scan->get_preferred_device_id() ||
+      (!local.paimon_tried_devices &&
+       local.get_preferred_device_id() != scan->get_preferred_device_id()) ||
+      (local.paimon_tried_devices && local.get_preferred_device_id() != current) ||
       !op::scan::paimon_parquet::append_input_identity(scan) ||
       op::scan::paimon_parquet::append_input_consumed(scan) ||
       scan->get_scan_info().required_device_id())
     return false;
   auto here = std::find(admitted.begin(), admitted.end(), current);
   if (here == admitted.end()) return false;
-  if (++here == admitted.end()) here = admitted.begin();
-  local.set_preferred_device_id(*here);
-  return true;
+  auto const tried = local.paimon_tried_devices | (uint64_t{1} << current);
+  for (std::size_t step = 1; step < admitted.size(); ++step) {
+    if (++here == admitted.end()) here = admitted.begin();
+    if (*here < 0 || *here >= 64 || (tried & (uint64_t{1} << *here))) continue;
+    local.paimon_tried_devices = tried;
+    local.set_preferred_device_id(*here);
+    return true;
+  }
+  return false;
 #else
   return false;
 #endif

@@ -132,6 +132,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
    */
   void set_task_creator(creator::task_creator* task_creator);
   void validate_query_empty(query_id_t query) override;
+  void discard_query_tasks(query_id_t query) override;
 
   /**
    * @brief Check if the internal task queue is empty.

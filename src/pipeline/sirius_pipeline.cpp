@@ -162,22 +162,186 @@ std::vector<sirius_pipeline*> sirius_pipeline::get_parents() const
   return result;
 }
 
+namespace {
+
+bool is_join_operator(op::sirius_physical_operator const* node) noexcept
+{
+  if (!node) return false;
+  using type = op::SiriusPhysicalOperatorType;
+  switch (node->type) {
+    case type::HASH_JOIN:
+    case type::NESTED_LOOP_JOIN:
+    case type::DENSE_COUNT_JOIN:
+    case type::BLOCKWISE_NL_JOIN:
+    case type::CROSS_PRODUCT:
+    case type::PIECEWISE_MERGE_JOIN:
+    case type::IE_JOIN:
+    case type::POSITIONAL_JOIN:
+    case type::ASOF_JOIN: return true;
+    default: return false;
+  }
+}
+
+bool exchange_partition_has_full_barrier(sirius_pipeline const& concat_pipeline)
+{
+  if (!concat_pipeline.get_sink() ||
+      concat_pipeline.get_sink()->type != op::SiriusPhysicalOperatorType::CONCAT ||
+      concat_pipeline.dependencies.size() != 1 || !concat_pipeline.dependencies.front()) {
+    return false;
+  }
+  auto const& part_pipe = *concat_pipeline.dependencies.front();
+  auto const* part_op   = part_pipe.get_source().get();
+  if (!part_op || part_op->type != op::SiriusPhysicalOperatorType::PARTITION ||
+      part_pipe.dependencies.empty() || !part_pipe.dependencies.front()) {
+    return false;
+  }
+  return part_op->has_full_barrier_from(part_pipe.dependencies.front().get());
+}
+
+struct join_edge_decision {
+  bool matched{false};
+  bool blocking_build{false};
+  bool build_finished{false};
+};
+
+bool join_blocking_inputs_finished(op::sirius_physical_operator const& join_op)
+{
+  bool saw_blocking = false;
+  if (auto const* build_port = join_op.try_get_port("build");
+      build_port && build_port->src_pipeline) {
+    saw_blocking = true;
+    if (!build_port->src_pipeline->is_pipeline_finished()) return false;
+  }
+  for (auto const& pt : join_op.get_ports()) {
+    if (pt && pt->type == op::MemoryBarrierType::FULL && pt->src_pipeline) {
+      saw_blocking = true;
+      if (!pt->src_pipeline->is_pipeline_finished()) return false;
+    }
+  }
+  return saw_blocking;
+}
+
+join_edge_decision classify_join_edge(sirius_pipeline const& producer,
+                                      sirius_pipeline const& consumer,
+                                      op::sirius_physical_operator const& join_op)
+{
+  auto const build_done    = [&]() { return join_blocking_inputs_finished(join_op); };
+  auto const full_exchange = exchange_partition_has_full_barrier(producer);
+  auto const* prod_sink    = producer.get_sink().get();
+  if (prod_sink) {
+    for (auto const& info : prod_sink->get_next_ports_after_sink()) {
+      if (info.next_operator != &join_op) continue;
+      auto const* port    = join_op.try_get_port(info.next_operator_port_name);
+      bool const blocking = info.next_operator_port_name != "default" ||
+                            (port && port->type == op::MemoryBarrierType::FULL) || full_exchange;
+      return {true, blocking, build_done()};
+    }
+  }
+  if (!join_op.get_ports().empty()) {
+    if (auto const* build_port = join_op.try_get_port("build");
+        build_port && build_port->src_pipeline.get() == &producer) {
+      return {true, true, build_done()};
+    }
+    if (join_op.has_full_barrier_from(&producer)) { return {true, true, build_done()}; }
+    if (auto const* def_port = join_op.try_get_port("default");
+        def_port && def_port->src_pipeline.get() == &producer) {
+      return {true, full_exchange, build_done()};
+    }
+  }
+  if (prod_sink) {
+    bool const direct_child =
+      std::any_of(join_op.children.begin(), join_op.children.end(), [prod_sink](auto const& child) {
+        return child.get() == prod_sink;
+      });
+    if (direct_child) {
+      auto const port_name = join_op.input_port_for(*prod_sink);
+      bool const blocking  = port_name != "default" ||
+                            join_op.input_barrier_for(*prod_sink) == op::MemoryBarrierType::FULL ||
+                            full_exchange;
+      return {true, blocking, build_done()};
+    }
+  }
+  // Positional dependency fallback applies only to synthetic unwired test pipelines.
+  if ((prod_sink && !prod_sink->get_next_ports_after_sink().empty()) ||
+      !join_op.get_ports().empty() || !join_op.children.empty()) {
+    return {};
+  }
+  for (std::size_t i = 0; i < consumer.dependencies.size(); ++i) {
+    if (consumer.dependencies[i].get() == &producer) {
+      bool const first_slot = (i == 0);
+      bool const slot0_done =
+        !first_slot && consumer.dependencies[0] && consumer.dependencies[0]->is_pipeline_finished();
+      return {true, first_slot || full_exchange, build_done() || slot0_done};
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 bool sirius_pipeline::feeds_join() const
 {
-  using type = op::SiriusPhysicalOperatorType;
-  auto join  = [](auto node) {
-    return node && (node->type == type::HASH_JOIN || node->type == type::NESTED_LOOP_JOIN);
-  };
-  if (join(sink)) return true;
+  if (is_join_operator(sink.get())) return true;
   // Repository wiring points from a producer to its consuming parents.
-  // A scan can feed either join port through PARTITION, CONCAT or other stages.
+  // Only blocking join build / full-barrier edges bypass an aged parked scan;
+  // streaming probe edges yield so probe inputs cannot starve the build side.
+  std::vector<std::pair<sirius_pipeline const*, std::weak_ptr<sirius_pipeline>>> work;
+  work.reserve(parents.size());
+  for (auto const& parent : parents) {
+    work.emplace_back(this, parent);
+  }
+  std::unordered_set<sirius_pipeline const*> seen{this};
+  while (!work.empty()) {
+    auto [curr, next_weak] = std::move(work.back());
+    work.pop_back();
+    auto p = next_weak.lock();
+    if (!p) continue;
+
+    bool hit_join       = false;
+    bool allow_continue = true;
+    auto check_node     = [&](op::sirius_physical_operator const* node) {
+      if (!is_join_operator(node)) return false;
+      auto const decision = classify_join_edge(*curr, *p, *node);
+      if (!decision.matched) {
+        if (!node->get_ports().empty() && !join_blocking_inputs_finished(*node)) {
+          allow_continue = false;
+        }
+        return false;
+      }
+      hit_join = true;
+      if (decision.blocking_build) return true;
+      if (!decision.build_finished) allow_continue = false;
+      return false;
+    };
+
+    if (check_node(p->source.get())) return true;
+    for (auto const& op_ref : p->operators) {
+      if (&op_ref.get() == p->source.get() || &op_ref.get() == p->sink.get()) continue;
+      if (check_node(&op_ref.get())) return true;
+    }
+    if (p->sink.get() != p->source.get() && check_node(p->sink.get())) return true;
+    if (!hit_join && p->sink.get() != p->source.get() && is_join_operator(p->sink.get())) {
+      return true;
+    }
+
+    if (!allow_continue || !seen.insert(p.get()).second) continue;
+    for (auto const& parent : p->parents) {
+      work.emplace_back(p.get(), parent);
+    }
+  }
+  return false;
+}
+
+bool sirius_pipeline::feeds_exhausted_limit() const
+{
+  if (is_limit_exhausted()) return true;
   auto work = parents;
-  std::unordered_set<sirius_pipeline const*> seen;
+  std::unordered_set<sirius_pipeline const*> seen{this};
   while (!work.empty()) {
     auto p = work.back().lock();
     work.pop_back();
     if (!p || !seen.insert(p.get()).second) continue;
-    if (join(p->source) || join(p->sink)) return true;
+    if (p->is_limit_exhausted()) return true;
     work.insert(work.end(), p->parents.begin(), p->parents.end());
   }
   return false;

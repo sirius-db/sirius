@@ -56,22 +56,54 @@ struct validator final : split_validator {
   }
 };
 
-void write_event(char const* path, std::ostringstream& line)
+void finish_event(std::ostringstream& line)
 {
   line << R"(,"pid":)" << ::getpid() << "}\n";
   if (!line) throw std::runtime_error("Cannot format Paimon trace");
-  auto record = std::move(line).str();
-  // Other scan and SQL workers append to the same local file. A buffered
-  // stream may split a record. Never append a short write's suffix later.
-  int fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+}
+
+void write_records(char const* path, std::string_view remaining)
+{
+  if (remaining.empty()) return;
+  // Other scan and SQL workers append to the same local file. Retry EINTR,
+  // and only continue partial writes that ended cleanly on a record newline.
+  int fd;
+  do {
+    fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) throw std::system_error(errno, std::generic_category(), "Open Paimon trace");
-  auto bytes = ::write(fd, record.data(), record.size());
-  auto error = errno;
-  int closed = ::close(fd);
-  if (bytes < 0) throw std::system_error(error, std::generic_category(), "Write Paimon trace");
-  if (static_cast<size_t>(bytes) != record.size())
-    throw std::runtime_error("Short Paimon trace write");
-  if (closed < 0) throw std::system_error(errno, std::generic_category(), "Close Paimon trace");
+  int write_errno  = 0;
+  bool short_write = false;
+  while (!remaining.empty()) {
+    ssize_t bytes;
+    do {
+      bytes = ::write(fd, remaining.data(), remaining.size());
+    } while (bytes < 0 && errno == EINTR);
+    if (bytes < 0) {
+      write_errno = errno;
+      break;
+    }
+    auto const count = static_cast<size_t>(bytes);
+    if (count == 0 || (count < remaining.size() && remaining[count - 1] != '\n')) {
+      short_write = true;
+      break;
+    }
+    remaining.remove_prefix(count);
+  }
+  int const closed      = ::close(fd);
+  int const close_errno = closed < 0 ? errno : 0;
+  if (write_errno)
+    throw std::system_error(write_errno, std::generic_category(), "Write Paimon trace");
+  if (short_write) throw std::runtime_error("Short Paimon trace write");
+  if (closed < 0)
+    throw std::system_error(close_errno, std::generic_category(), "Close Paimon trace");
+}
+
+void write_event(char const* path, std::ostringstream& line)
+{
+  finish_event(line);
+  auto record = std::move(line).str();
+  write_records(path, record);
 }
 
 void trace_path(std::ostringstream& line, std::string const& path)
@@ -104,9 +136,10 @@ void trace_decode(prepared_group const& g,
     g.charge.reduction_bytes,
     g.charge.delivery_bytes,
     g.charge.partition_bytes);
+  std::ostringstream batch;
   for (size_t i = 0; i < g.charge.files; ++i) {
     auto const& f = split.files.at(g.first_file + i);
-    std::ostringstream line;
+    auto& line    = batch;
     line << R"({"event":"decode","backend":"cudf","scan_id":)" << scan_id << R"(,"snapshot_id":)"
          << split.snapshot_id << R"(,"split_index":)" << split.split_index << R"(,"file_index":)"
          << g.first_file + i << R"(,"rows":)" << g.file_rows(i) << R"(,"file_rows":)"
@@ -193,8 +226,10 @@ void trace_decode(prepared_group const& g,
       line << R"(],"deleted_rows":)" << count;
     }
 #endif
-    write_event(path, line);
+    finish_event(line);
   }
+  auto records = std::move(batch).str();
+  write_records(path, records);
 }
 
 #ifdef SIRIUS_PAIMON_DV

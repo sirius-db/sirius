@@ -139,7 +139,8 @@ void drain_stopped_tasks(exec::multi_index_priority_queue<itask>& queue,
     if (!task) continue;
     if (auto completion = task->get_completion_handler()) {
       auto* pipe = task->get_pipeline();
-      if (lifecycle.accepts_work(pipe ? pipe->get_query_id() : make_query_id(0)))
+      if (!lifecycle.runtime_failed() &&
+          lifecycle.accepts_work(pipe ? pipe->get_query_id() : make_query_id(0)))
         completion->report_error("GPU dispatch stopped with queued work");
     }
   }

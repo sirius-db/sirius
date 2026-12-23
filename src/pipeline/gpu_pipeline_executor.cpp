@@ -171,17 +171,46 @@ bool gpu_pipeline_executor::yield_to_older_scan(gpu_pipeline_task_local_state co
 void gpu_pipeline_executor::validate_query_empty(query_id_t query)
 {
   itask_executor::validate_query_empty(query);
-  std::lock_guard lock(_release_mutex);
-  for (auto const& entry : _pending) {
-    if (entry->query == query)
-      throw std::runtime_error("Paimon scan still waiting at query completion");
+  bool const retiring = !_query_lifecycle.accepts_work(query);
+  bool wake           = false;
+  {
+    std::lock_guard lock(_release_mutex);
+    for (auto const& entry : _pending) {
+      if (entry->query != query) continue;
+      auto const* gpu_task = cast_to_gpu_pipeline_task(entry->task.get());
+      auto const* pipe     = gpu_task ? gpu_task->get_pipeline() : nullptr;
+      // An exhausted downstream LIMIT completes the query without draining upstream scans
+      // or requesting execution_stop. Wake admission_loop to retire the unstarted lease.
+      if (!retiring || !pipe || !pipe->feeds_exhausted_limit())
+        throw std::runtime_error("Paimon scan still waiting at query completion");
+      wake = true;
+    }
+    if (wake) ++_release_epoch;
   }
+  if (wake) _released.notify_one();
+}
+
+void gpu_pipeline_executor::discard_query_tasks(query_id_t query)
+{
+  itask_executor::discard_query_tasks(query);
+  bool wake = false;
+  {
+    std::lock_guard lock(_release_mutex);
+    for (auto const& entry : _pending) {
+      if (entry->query == query) {
+        wake = true;
+        break;
+      }
+    }
+    if (wake) ++_release_epoch;
+  }
+  if (wake) _released.notify_one();
 }
 
 void gpu_pipeline_executor::fail_unsubmitted(pending_scan const& entry)
 {
-  if (!entry.stop.stop_requested() && _query_lifecycle.accepts_work(entry.query) &&
-      entry.completion)
+  if (!entry.stop.stop_requested() && !_query_lifecycle.runtime_failed() &&
+      _query_lifecycle.accepts_work(entry.query) && entry.completion)
     entry.completion->report_error("GPU executor stopped before Paimon scan admission");
 }
 
@@ -255,11 +284,19 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
     bool dispatched     = false;
     auto remaining      = _pending.size();
     while (it != _pending.end() && remaining-- && !shutdown.stop_requested()) {
-      auto& entry         = **it;
-      auto const eligible = !dispatched && (!priority || owner == entry.order || entry.join_input);
+      auto& entry = **it;
       lock.unlock();
-      bool drop  = entry.stop.stop_requested() || !_query_lifecycle.accepts_work(entry.query);
-      bool ready = false;
+      auto const* gpu_task  = cast_to_gpu_pipeline_task(entry.task.get());
+      auto const* pipe      = gpu_task ? gpu_task->get_pipeline() : nullptr;
+      bool const limit_done = pipe && pipe->feeds_exhausted_limit();
+      bool drop =
+        entry.stop.stop_requested() || !_query_lifecycle.accepts_work(entry.query) || limit_done;
+      if (!drop && !entry.join_input && priority && !dispatched && owner != entry.order && pipe &&
+          pipe->feeds_join()) {
+        entry.join_input = true;
+      }
+      auto const eligible = !dispatched && (!priority || owner == entry.order || entry.join_input);
+      bool ready          = false;
       if (!drop) {
         try {
           // Do not transfer a task with an outstanding request. Poll all
@@ -289,7 +326,8 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
       _waiting_for_release = !_pending.empty();
       lock.unlock();
       selected->activity.reset();
-      if (!drop && !shutdown.stop_requested() && _running.load() &&
+      bool const limit_exhausted = limit_done || (pipe && pipe->feeds_exhausted_limit());
+      if (!drop && !limit_exhausted && !shutdown.stop_requested() && _running.load() &&
           !selected->stop.stop_requested() && _query_lifecycle.accepts_work(selected->query)) {
         try {
           _task_creator->reschedule(std::move(selected->task));
@@ -298,7 +336,7 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
           _query_lifecycle.report_failure(std::current_exception(), selected->query);
           if (selected->completion) selected->completion->report_error(std::current_exception());
         }
-      } else if (!drop) {
+      } else if (!drop && !limit_exhausted) {
         fail_unsubmitted(*selected);
       }
       selected.reset();
@@ -424,7 +462,10 @@ void gpu_pipeline_executor::process_task(
       auto& local = gpu_task->local_state()->cast<gpu_pipeline_task_local_state>();
       auto const stop =
         iteration_completion ? iteration_completion->execution_stop_token() : std::stop_token{};
-      if (stop.stop_requested() || !_query_lifecycle.accepts_work(query_id)) return;
+      if (stop.stop_requested() || !_query_lifecycle.accepts_work(query_id) ||
+          (pipe && pipe->feeds_exhausted_limit())) {
+        return;
+      }
       if (!reservation || reservation->size() < bytes_needs) {
         auto const actual = reservation ? reservation->size() : 0;
         reservation.reset();
@@ -436,7 +477,7 @@ void gpu_pipeline_executor::process_task(
           .preferred_device_id = _memory_space->get_device_id(),
           .manager_thread      = {manager_thread_handle.id()},
         });
-        if (!yield && !local.paimon_ticket &&
+        if (!local.paimon_ticket &&
             gpu_task->redirect_append_scan(_memory_space->get_device_id(),
                                            _task_creator->get_active_gpu_ids(query_id))) {
           memory_wait_activity.reset();
@@ -484,6 +525,7 @@ void gpu_pipeline_executor::process_task(
         return;
       }
       local.paimon_ticket.reset();
+      local.paimon_tried_devices = 0;
       reserving();
     }
     if (!reservation) {

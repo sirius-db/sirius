@@ -2077,6 +2077,15 @@ TEST_CASE("Paimon admission follows producer wiring to a join source",
     REQUIRE(consumer->get_sink()->type != join.type);
     consumer->add_dependency(bridge);
     CHECK(scan->feeds_join());
+    failing_append_reader probe_input(nullptr, false), probe_concat(nullptr, false);
+    probe_input.type  = type::PARTITION;
+    probe_concat.type = type::CONCAT;
+    auto probe_scan   = pipeline(probe_input);
+    auto probe_bridge = pipeline(probe_concat);
+    probe_bridge->add_dependency(probe_scan);
+    consumer->add_dependency(probe_bridge);
+    CHECK(scan->feeds_join());
+    CHECK_FALSE(probe_scan->feeds_join());
   }
   CHECK_FALSE(scan->feeds_join());
 }
@@ -2142,7 +2151,15 @@ void check_retry(bool launch,
     REQUIRE(first.redirect_append_scan(0, {3, 0}));
     CHECK(first.get_preferred_device_id() == 3);
     CHECK_FALSE(first.redirect_append_scan(3, {3, 0}));
+    prior->paimon_tried_devices = 0;
+    prior->set_preferred_device_id(0);
+    REQUIRE(first.redirect_append_scan(0, {0, 2, 3}));
+    CHECK(first.get_preferred_device_id() == 2);
+    REQUIRE(first.redirect_append_scan(2, {0, 2, 3}));
+    CHECK(first.get_preferred_device_id() == 3);
+    CHECK_FALSE(first.redirect_append_scan(3, {0, 2, 3}));
     // These are logical device IDs only. Exercise the retry on the fixture device.
+    prior->paimon_tried_devices = 0;
     prior->set_preferred_device_id(0);
     auto cold = first.get_estimated_reservation_size_info(nullptr);
     REQUIRE(cold.paimon_scan_floor == run.requested_device.load());

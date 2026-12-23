@@ -127,7 +127,7 @@ class itask_executor {
   /// Discard this query's queued pool callables after publication settles, without waiting.
   /// Accepted staging tasks stay queued for their manager to preserve readiness handoffs.
   /// The owner must wait for work leases before releasing query resources.
-  void discard_query_tasks(sirius::query_id_t query_id);
+  virtual void discard_query_tasks(sirius::query_id_t query_id);
 
  protected:
   /**
