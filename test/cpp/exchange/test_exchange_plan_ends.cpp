@@ -224,14 +224,15 @@ struct exchange_plans {
       duckdb::StatementType::SELECT_STATEMENT);
     prepared->types = types;
     prepared->names.emplace_back("v");
-    sirius::sirius_prepared_statement_data statement(std::move(prepared), std::move(input));
+    auto statement = duckdb::make_shared_ptr<sirius::sirius_prepared_statement_data>(
+      std::move(prepared), std::move(input));
     auto collector = duckdb::make_uniq<gated_collector>(statement, context);
     std::atomic<bool> outcome_pending{false};
     std::atomic<bool> waiter_blocked{false};
     if (paired_tasks.has_value()) {
-      REQUIRE(statement.sirius_physical_plan->children.size() == 1);
+      REQUIRE(statement->sirius_physical_plan->children.size() == 1);
       collector->before_collect = [&] {
-        auto producer = statement.sirius_physical_plan->children.front()->get_pipeline();
+        auto producer = statement->sirius_physical_plan->children.front()->get_pipeline();
         if (!producer) { throw std::runtime_error("paired exchange producer has no pipeline"); }
         auto const id   = producer->get_query_id();
         auto& lifecycle = runtime.get_query_lifecycle_registry();
@@ -251,7 +252,7 @@ struct exchange_plans {
     }
     std::vector<std::int32_t> rows;
     run(std::move(collector), [&](sirius::sirius_engine& engine) {
-      auto& receiver = *statement.sirius_physical_plan;
+      auto& receiver = *statement->sirius_physical_plan;
       REQUIRE(receiver.get_pipeline());
       CHECK(receiver.get_pipeline()->get_tasks_completed() == 1);
       if (paired_tasks.has_value()) {
