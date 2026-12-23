@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 if [[ -z "${CONDA_PREFIX:-}" ]]; then
   exit 0

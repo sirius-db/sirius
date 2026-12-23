@@ -11,6 +11,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -337,7 +338,7 @@ class SessionScriptTest(unittest.TestCase):
         ):
             self.slurm_session(Path(tmp), self.kill_runner)
 
-    def local_session(self, tmp, stop):
+    def start_local_session(self, tmp, pixi):
         run_dir, home, bin_dir = tmp / "s1", tmp / "home", tmp / "bin"
         checkout = tmp / "checkout"
         for folder in (run_dir, home, bin_dir, checkout / "scripts"):
@@ -355,11 +356,13 @@ class SessionScriptTest(unittest.TestCase):
         fakes = {
             scripts / "sirius_gateway.sh": f"exec python3 -c {shlex.quote(gateway)}",
             scripts / "sirius_node.sh": f"echo $$ > {tmp}/node.pid; exec sleep 60",
-            bin_dir / "pixi": '[ "$1" = shell-hook ] || exec sleep 60',
+            bin_dir / "pixi": pixi,
         }
         for path, body in fakes.items():
             path.write_text(f"#!/bin/sh\n{body}\n")
             path.chmod(0o755)
+        for name in ("run.sql", "status.sql", "client2.sh"):
+            (run_dir / name).touch()
         plan = make_plan(tmp)
         plan.update(
             checkout=str(checkout),
@@ -368,17 +371,37 @@ class SessionScriptTest(unittest.TestCase):
             env={},
             statement_timeout=None,
         )
-        session, runner = self.start_session(
-            tmp, plan, run_dir, home, bin_dir, tmp / "node.pid"
-        )
-        stop(session, runner)
-        self.assertEqual(session.wait(timeout=20), 143)
+        return self.start_session(tmp, plan, run_dir, home, bin_dir, tmp / "node.pid")
+
+    def check_local_session_ended(self, tmp, session, code):
+        self.assertEqual(session.wait(timeout=20), code)
         self.assertTrue((tmp / "spill").is_dir())
         for name in ("gateway.pid", "node.pid"):
             pid = int((tmp / name).read_text())
             with self.assertRaises(ProcessLookupError, msg=name):
                 os.kill(pid, 0)
-        self.assertEqual(list((home / ".sirius" / "gateways").iterdir()), [])
+        gateways = tmp / "home" / ".sirius" / "gateways"
+        self.assertEqual(list(gateways.iterdir()), [])
+
+    def local_session(self, tmp, stop):
+        session, runner = self.start_local_session(
+            tmp, '[ "$1" = shell-hook ] || exec sleep 60'
+        )
+        stop(session, runner)
+        self.check_local_session_ended(tmp, session, 143)
+
+    def test_a_local_session_ends_with_the_exit_code_of_the_clients(self):
+        """The activation scripts read unset variables, and the hook sources pixi_activate.sh
+        into the session: neither may end it or change its exit code."""
+        activate = HERE.parents[2] / "scripts" / "pixi_activate.sh"
+        for code in (0, 3):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                hook = f'export CONDA_PREFIX={tmp}; : "$UNSET_1"; . {activate}; : "$UNSET_2"'
+                session, _ = self.start_local_session(
+                    Path(tmp),
+                    f'[ "$1" = shell-hook ] || exit {code}\necho {shlex.quote(hook)}',
+                )
+                self.check_local_session_ended(Path(tmp), session, code)
 
     def test_a_stopped_local_session_stops_its_gateway_and_ranks(self):
         """--launcher local: SIGTERM while the queries run stops the gateway and the ranks
@@ -557,6 +580,24 @@ class CompareAnswersTest(unittest.TestCase):
                 sorted(p.name for p in answers.iterdir()),
                 ["Q3-run2.parquet", "Q5-run1.parquet", "Q7-run1.parquet"],
             )
+
+
+@unittest.skipUnless(importlib.util.find_spec("duckdb"), "needs duckdb")
+class CountSuppliersTest(unittest.TestCase):
+    def test_the_suppliers_of_a_dataset_are_counted(self):
+        import duckdb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "scale 1's"
+            (data / "supplier").mkdir(parents=True)
+            target = str(data / "supplier" / "1.parquet").replace("'", "''")
+            duckdb.connect().execute(f"COPY (FROM range(7)) TO '{target}'")
+            count = subprocess.run(
+                [sys.executable, "-c", bench.COUNT_SUPPLIERS, str(data)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(count.stdout, "SUPPLIERS=7\n", count.stderr)
 
 
 class ReferenceTest(unittest.TestCase):
