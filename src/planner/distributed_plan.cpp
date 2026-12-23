@@ -741,6 +741,18 @@ struct rewriter {
         return placement::ranged;
       }
 
+      case T::UNION: {
+        // UNION → PASSTHROUGH_SINK → arm, two or more arms: each worker concatenates what it holds
+        // of every arm. An arm on worker 0 has no rows elsewhere.
+        auto where = placement::worker0;
+        for (auto& arm : node.children) {
+          if (visit(expect(*arm, T::PASSTHROUGH_SINK).children[0]) != placement::worker0) {
+            where = placement::spread;
+          }
+        }
+        return where;
+      }
+
       default:
         throw sirius::not_implemented_exception("distributed execution does not support {}",
                                                 op::SiriusPhysicalOperatorToString(node.type));

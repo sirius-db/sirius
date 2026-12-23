@@ -491,6 +491,7 @@ single-process plan already partitions:
 | `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them; the other workers' merges emit no row |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
+| `UNION → PASSTHROUGH_SINK → arm`, two or more arms | none: each worker concatenates what it holds of every arm. The result is on worker 0 when every arm is |
 | the result | `gather` to worker 0; after a distributed sort, ordered by worker and by `MERGE_SORT`'s positions within a worker |
 
 `GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement, and so does
