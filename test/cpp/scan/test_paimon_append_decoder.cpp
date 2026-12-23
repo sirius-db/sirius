@@ -489,6 +489,14 @@ TEST_CASE(
     REQUIRE(input->fadvise_hints().size() == 1);
     REQUIRE(input->fadvise_hints().front().ranges.empty());
   }
+  SECTION("chunk overlapping leading PAR1 magic falls back to full range check")
+  {
+    first.dictionary_page_offset = 0;
+    first.data_page_offset       = 2;
+    first.total_compressed_size  = bytes;
+    publish();
+    REQUIRE_THROWS_WITH(f.open(0, ctx), "Paimon byte range outside file");
+  }
   SECTION("missing projection links must not bypass the reader")
   {
     meta->schema.front().children_idx.clear();
@@ -1412,38 +1420,109 @@ TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or 
 TEST_CASE("Paimon append retries the unconsumed packed file after a workspace split",
           "[scan][paimon_append][paimon_append_schedule]")
 {
-  fixture f;
-  f.write(5000);
-  f.write(5017);
-  uint64_t workspace = 0;
+  SECTION("workspace split rolls back unconsumed footer bytes")
   {
-    auto group = f.open();
-    for (auto const& src : group->sources) {
-      REQUIRE(src.row_group_indices.size() > 1);
-      for (auto const& rg : src.metadata->row_groups)
-        for (auto const& c : rg.columns)
-          if (c.meta_data.path_in_schema.front() != "unused")
-            workspace += c.meta_data.total_uncompressed_size;
+    fixture f;
+    f.write(5000);
+    f.write(5017);
+    uint64_t workspace     = 0;
+    uint64_t total_footers = 0;
+    {
+      auto group    = f.open();
+      total_footers = group->footer_bytes;
+      for (auto const& src : group->sources) {
+        REQUIRE(src.row_group_indices.size() > 1);
+        for (auto const& rg : src.metadata->row_groups)
+          for (auto const& c : rg.columns)
+            if (c.meta_data.path_in_schema.front() != "unused")
+              workspace += c.meta_data.total_uncompressed_size;
+      }
     }
+    f.limits.workspace_bytes = workspace - 1;
+    scheduled_scan run;
+    run.start(f.limits, {f.split}, {}, false, {}, true);
+    rmm::cuda_stream stream;
+    uint64_t retained_footers = 0;
+    for (size_t first = 0; first < 2; ++first) {
+      auto input = run.next();
+      auto batch = decode_scheduled(metadata(*input),
+                                    42,
+                                    17,
+                                    stream,
+                                    cudf::get_current_device_resource_ref(),
+                                    {},
+                                    f.split.get());
+      REQUIRE(batch->source().charge.files == 1);
+      REQUIRE(batch->source().first_file == first);
+      REQUIRE(batch->source().unit == first);
+      REQUIRE(std::string_view{batch->source().shrink} == (first == 0 ? "workspace" : "none"));
+      REQUIRE(batch->source().footer_bytes > 0);
+      REQUIRE(batch->source().footer_bytes < total_footers);
+      retained_footers += batch->source().footer_bytes;
+      check_output(*batch, *f.split, first);
+      if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
+    }
+    REQUIRE(retained_footers == total_footers);
+    run.runner.finish();
+    REQUIRE_FALSE(run.runner.completion.has_error());
+    REQUIRE(run.opened.load() == 3);
+    REQUIRE(run.live.load() == 0);
   }
-  f.limits.workspace_bytes = workspace - 1;
-  scheduled_scan run;
-  run.start(f.limits, {f.split}, {}, false, {}, true);
-  rmm::cuda_stream stream;
-  for (size_t first = 0; first < 2; ++first) {
-    auto input = run.next();
-    auto batch = decode_scheduled(
-      metadata(*input), 42, 17, stream, cudf::get_current_device_resource_ref(), {}, f.split.get());
-    REQUIRE(batch->source().charge.files == 1);
-    REQUIRE(batch->source().first_file == first);
-    REQUIRE(batch->source().unit == first);
-    check_output(*batch, *f.split, first);
-    if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
+  SECTION("schema split shortens before row-group pruning and rolls back footer bytes")
+  {
+    fixture f;
+    f.write(5000);
+    auto const& fields = f.split->fields;
+    auto const same_mapping =
+      std::vector<mapped_field>{{fields[0], fields[0]}, {fields[1], fields[1]}};
+    f.split->files[0].schema_id = 2;
+    f.split->files[0].mapping   = same_mapping;
+    auto const first_footer     = f.open(0)->footer_bytes;
+    auto const path             = (fs::path(f.dir) / "1_reordered.parquet").string();
+    auto res                    = f.con.Query(
+      "COPY (SELECT CASE WHEN i%5!=0 THEN (i%17-6)::DECIMAL(15,2) END AS v, i%13 AS k "
+                         "FROM range(2051) t(i)) TO " +
+      duckdb::Value(path).ToSQLString() +
+      " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 2048, FIELD_IDS {v:11,k:41})");
+    if (res->HasError()) { FAIL(res->GetError()); }
+    f.split->files.push_back(
+      {path, static_cast<int64_t>(fs::file_size(path)), 2051, 2, same_mapping});
+    auto const second_footer = f.open(1)->footer_bytes;
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {1, 2};
+    group_hooks hooks{};
+    hooks.window    = 2;
+    hooks.range     = append_range{41, 0, 12};
+    hooks.available = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 2}; };
+    hooks.register_bounds = [](uint64_t, uint64_t, uint64_t, uint64_t) {};
+    hooks.start_group = hooks.finish_group = [](auto const&) {};
+    auto source                            = make_packed_append_source(
+      {f.split},
+      42,
+      17,
+      f.limits,
+      [](auto const&) { return std::make_shared<int>(1); },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      {},
+      layout);
+    rmm::cuda_stream stream;
+    for (size_t first = 0; first < 2; ++first) {
+      auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+      size_t cursor = 0;
+      auto step     = source.coalescer->advance(*prepared, cursor, 1);
+      REQUIRE(step.batch);
+      auto batch = decode_scheduled(
+        *step.batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {}, f.split.get());
+      REQUIRE(batch->source().first_file == first);
+      REQUIRE(batch->source().charge.files == 1);
+      REQUIRE(std::string_view{batch->source().shrink} == (first == 0 ? "schema" : "none"));
+      REQUIRE(batch->source().footer_bytes == (first == 0 ? first_footer : second_footer));
+      check_output(*batch, *f.split, first);
+    }
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
   }
-  run.runner.finish();
-  REQUIRE_FALSE(run.runner.completion.has_error());
-  REQUIRE(run.opened.load() == 3);
-  REQUIRE(run.live.load() == 0);
 }
 
 TEST_CASE("Paimon independent reads finish in reverse order without losing a shortened tail",
@@ -2542,6 +2621,7 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     auto layout     = std::make_shared<read_layout>();
     layout->ends    = {2, 3};
     uint64_t chunks = 0;
+    uint64_t footer = 0;
     std::vector<size_t> seen;
     auto build = [&] {
       return make_packed_append_source(
@@ -2559,9 +2639,11 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
              if (limits.handle_share == 6 && !g.first_file) {
                REQUIRE(g.attempted_files == 3);
                REQUIRE(std::string_view{g.shrink} == "workspace");
+               REQUIRE(g.footer_bytes == footer);
              }
              seen.push_back(g.first_file);
              chunks = g.projected_chunks;
+             footer = g.footer_bytes;
              return std::vector<file_deletions>{
                {g.positions.domain()->files.at(0), no_deletions{}}};
            }},
@@ -2588,6 +2670,62 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
       advance(source);
     REQUIRE(seen == std::vector<size_t>{0, 1, 2});
     REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  }
+  SECTION("reserve_prefix recheck refreshes DV scratch snapshot before re-claiming")
+  {
+    fixture tmp;
+    auto third = split->files.back();
+    third.path = (fs::path(tmp.dir) / "dv-c.parquet").string();
+    fs::copy_file(split->files.back().path, third.path);
+    split->files.push_back(std::move(third));
+    limits.execution_slots   = 1;
+    limits.preparation_depth = 1;
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {1, 2, 3};
+    uint64_t live_dv         = 30;
+    std::vector<uint64_t> tried_dv;
+    group_hooks hooks{};
+    hooks.dv_capacity_bytes = 30;
+    hooks.available         = [&] {
+      return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1, live_dv};
+    };
+    keyed_read keyed{};
+    keyed.scratch = [](size_t segment, size_t offset) -> uint64_t {
+      REQUIRE(offset == 0);
+      return segment == 0 ? 10 : (segment == 1 ? 12 : 25);
+    };
+    keyed.read = [](prepared_group const& g, sm::preparation_stop_token) {
+      REQUIRE(g.charge.files == 1);
+      REQUIRE(g.reserve_attempts == 2);
+      REQUIRE(g.available.dv_bytes == 11);
+      return std::vector<file_deletions>{{g.positions.domain()->files.at(0), no_deletions{}}};
+    };
+    auto source = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [&](group_size const& g) -> std::shared_ptr<void const> {
+        tried_dv.push_back(g.dv_bytes);
+        if (tried_dv.size() == 1) {
+          // Concurrent DV contention reduces available scratch before recheck runs.
+          live_dv = 11;
+          return {};
+        }
+        if (g.dv_bytes > live_dv) return {};
+        return std::make_shared<uint64_t>(g.dv_bytes);
+      },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      keyed,
+      layout);
+    auto claim    = source.try_claim();
+    auto prepared = std::get<sm::preparation_job>(claim).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*prepared, cursor, 1);
+    REQUIRE(step.batch);
+    REQUIRE(tried_dv == std::vector<uint64_t>{25, 10});
   }
   SECTION("fixed DV files have independent jobs and physical coordinates")
   {

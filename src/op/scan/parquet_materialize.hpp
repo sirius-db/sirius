@@ -19,10 +19,9 @@
 // Turning a set of parquet row-group slices into a cudf table, by whichever
 // route the backend serving them prefers.
 //
-// Kept in a neutral header (like row_group_metadata.hpp) so the scan operator
-// and the io benchmarks can share it without either depending on the other's
-// headers -- parquet_gpu_ingestible.hpp pulls in DuckDB, which a benchmark has
-// no business including.
+// Kept in a neutral header (like row_group_metadata.hpp) so the table scan
+// operator, native Paimon GPU scan, and the I/O benchmarks can share it without
+// pulling in DuckDB headers via parquet_gpu_ingestible.hpp.
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>

@@ -742,7 +742,8 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       auto err = static_cast<cudaError_t>(cuda_err.code().value());
       if (is_retryable_launch_error(err)) {
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
-        if (op::scan::paimon_parquet::append_input_consumed(operator_input_output_data.get())) throw;
+        if (op::scan::paimon_parquet::append_input_consumed(operator_input_output_data.get()))
+          throw;
 #endif
         SIRIUS_LOG_WARN(
           "Pipeline {}: CUDA launch error [{}] {} at operator {} (id={}, index {}/{}), "
@@ -857,7 +858,9 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   if (!reservation) { throw std::runtime_error("GPU pipeline task requires a memory reservation"); }
   auto reservation_bytes = reservation->size();
   if (auto const& info = local_state.get_reservation_size_info(); info && info->paimon_scan_floor) {
-    if (reservation_bytes < info->reservation_size)
+    auto const required_floor =
+      memory::saturating_add(info->paimon_scan_floor, info->bytes_to_materialize_input);
+    if (reservation_bytes < info->reservation_size || reservation_bytes < required_floor)
       throw std::length_error("Partial Paimon reservation before input preparation");
     if (auto completion = get_completion_handler();
         completion && completion->execution_stop_token().stop_requested())

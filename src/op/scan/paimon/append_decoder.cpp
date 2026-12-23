@@ -1,4 +1,12 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+//
+// Paimon Parquet preparation and GPU decode pipeline:
+//   1. Bounded footer verification, schema/field-ID checking, and physical
+//      row-lineage construction (`prepare_reserved`).
+//   2. Fixed and descriptor-packed adaptive `preparation_source` reservation,
+//      prefix shortening, and one-shot scheduled handoff (`make_source`).
+//   3. Stream-retired GPU Parquet materialization and mapped constant/null
+//      column assembly (`decode` / `decode_scheduled`).
 #include "op/scan/paimon/append_decoder.hpp"
 
 #include "io/path_utils.hpp"
@@ -236,17 +244,22 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
   auto options = cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
   if (!names.empty()) options.set_column_names(names);
   // Bound the sum across all projected chunks, files and row groups.
-  // This is a footer admission check, not a cap on cuDF's internal scratch.
+  // This is a footer admission check; during GPU execution, cuDF's transient
+  // scratch on the default resource is bounded by the stream-attached task
+  // reservation (`paimon_scan_floor`), while `decoded_group::device` bounds
+  // explicit bulk-read and retained output buffers (`buffer_limit`).
   auto workspace_left = limits.workspace_bytes;
   std::vector<parquet_source> sources;
   std::vector<scan_info::fadvise_entry> hints;
+  sources.reserve(charge.files);
+  hints.reserve(charge.files);
   std::vector<file_timing> timings;
   if (auto trace = std::getenv("SIRIUS_PAIMON_TRACE"); trace && *trace)
     timings.resize(charge.files);
   auto const attempted = charge.files;
   auto const dv        = split->admission == append_split::eligibility::raw_dv;
   size_t keep = 0, runs_before = 0, opened = 0, fds = 0;
-  uint64_t footers = 0, accepted_chunks = 0;
+  uint64_t footers = 0, accepted_footers = 0, accepted_chunks = 0;
   char const* shrink = "none";
   open_pressure pressure;
   auto shorten = [&](char const* reason) {
@@ -255,6 +268,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     sources.resize(keep);
     domain->files.resize(keep);
     domain->file_runs.resize(runs_before);
+    footers        = accepted_footers;
     charge         = next_group(files.first(keep), split->projection().size(), limits, dv);
     workspace_left = limits.workspace_bytes - accepted_chunks;
   };
@@ -262,9 +276,10 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     // A partial first descriptor can stand alone. Later descriptors
     // must roll back in full so the packed DV reader sees whole inputs.
     if (!dv || !layout || layout->can_cut(first_file, first_file + sources.size())) {
-      keep            = sources.size();
-      runs_before     = domain->file_runs.size();
-      accepted_chunks = limits.workspace_bytes - workspace_left;
+      keep             = sources.size();
+      runs_before      = domain->file_runs.size();
+      accepted_footers = footers;
+      accepted_chunks  = limits.workspace_bytes - workspace_left;
     }
     check_stop(stop);
     auto* t    = timings.empty() ? nullptr : &timings[sources.size()];
@@ -335,6 +350,10 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       t->schema = now_ns() - start;
       start     = now_ns();
     }
+    if (!fits) {
+      shorten("schema");
+      break;
+    }
     // uring discards hints to keep prefetch from pinning descriptors. For our flat,
     // case-sensitive projection, check the same ranges while walking the chunks.
     auto const uring   = src.datasource->io_ctx()->type() == cucascade::io::io_context_type::uring;
@@ -379,7 +398,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                                  ? std::min(col.data_page_offset, col.dictionary_page_offset)
                                  : col.data_page_offset;
             auto const size  = col.total_compressed_size;
-            direct = start > 0 && size > 0 && size <= remaining && start <= f.file_size - size;
+            direct = start >= 4 && size > 0 && size <= remaining && start <= f.file_size - size;
             if (direct) remaining -= size;
           }
           if (col.total_uncompressed_size <= 0)
@@ -817,13 +836,14 @@ static gpu_ingestible::preparation_source make_source(
       charge = planned.at(unit);
     size_t requested = charge.files, attempts = 1;
     auto recheck = [&](size_t count) {
+      snapshot   = available();
       auto files = std::span<file const>{split->files}.subspan(first, count);
       if (count == 1)
         return next_group(files,
                           split->projection().size(),
                           limits,
                           split->admission == append_split::eligibility::raw_dv);
-      return choose_group(*split, files, first, limits, available(), *layout, *progress);
+      return choose_group(*split, files, first, limits, snapshot, *layout, *progress);
     };
     auto claim = [&](group_size& g) {
 #ifdef SIRIUS_PAIMON_DV
@@ -1076,12 +1096,14 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   auto result      = std::unique_ptr<decoded_group>(new decoded_group(std::move(group), mr));
   auto const& data = *result->input;
   std::vector<std::vector<cudf::io::text::byte_range_info>> ranges;
+  ranges.reserve(data.sources.size());
   // An empty selection must never reach a reader as "all row groups".
   // Keep original owners and file indices intact through stream retirement.
   std::vector<parquet_source> active;
   bool const mixed =
     data.selected_rows && data.selected_rows != data.charge.rows &&
     std::ranges::any_of(data.sources, [](auto const& s) { return s.row_group_indices.empty(); });
+  if (mixed) active.reserve(data.sources.size());
   for (size_t i = 0; i < data.sources.size(); ++i) {
     if (mixed) {
       if (data.sources[i].row_group_indices.empty()) continue;

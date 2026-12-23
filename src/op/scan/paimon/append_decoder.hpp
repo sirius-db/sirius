@@ -68,8 +68,9 @@ struct prepared_group final : group_owner, scan_info {
   std::shared_ptr<merge_layout const> merge_plan;
 #endif
   std::function<void()> confirm_pack;
-  // Read and output allocations share a cap until the synchronous read
-  // retires. Only output can remain charged to this resource afterwards.
+  // Explicit reader I/O and output allocations share this cap until the read
+  // retires; cuDF's transient decompression scratch uses the stream-attached
+  // task reservation (`workspace_bytes`). Only output remains charged afterwards.
   uint64_t buffer_limit{};
   row_lineage positions;
   parquet_read_metrics metrics;

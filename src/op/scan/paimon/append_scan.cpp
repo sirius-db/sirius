@@ -235,6 +235,10 @@ void trace_decode(prepared_group const& g,
 #ifdef SIRIUS_PAIMON_DV
 // Failed stream retirement can retain the input inside apply_deletion_vectors.
 // Anchor its allocator there too, and keep it until the filtered table is gone.
+// Explicit `mr` allocations (run-window descriptors, compacted bitmap windows,
+// the BOOL8 keep mask, and compacted output columns) are bounded by
+// `reduction_bytes`, while cuDF's transient stream-compaction scratch uses the
+// stream-attached task reservation (after Parquet decode workspace has retired).
 struct visibility_input {
   std::unique_ptr<decoded_group> decoded;
   rmm::mr::limiting_resource_adaptor device;
@@ -256,7 +260,8 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                           ::cuda::mr::device_resource_ref mr,
                           std::stop_token stop)
 {
-  auto const& g  = data->source();
+  auto const& g = data->source();
+  if (g.selected_rows != g.charge.rows) throw std::logic_error("Pruned Paimon DV group");
   auto remaining = g.charge.reduction_bytes;
   if (remaining < g.charge.delivery_bytes) throw std::length_error("No Paimon DV output budget");
   visible_group work{std::make_shared<visibility_input>(std::move(data), mr, remaining), {}};
@@ -466,8 +471,9 @@ class append_source final : public gpu_ingestible {
 #ifdef SIRIUS_PAIMON_DV
     if (dv) {
       auto const share = plan_->has_deletion_index()
-        ? dv::selection_share(hooks.dv_capacity_bytes, hooks.window) : uint64_t{0};
-      keyed.scratch = [share](size_t, size_t) { return share; };
+                           ? dv::selection_share(hooks.dv_capacity_bytes, hooks.window)
+                           : uint64_t{0};
+      keyed.scratch    = [share](size_t, size_t) { return share; };
     }
 #endif
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -548,8 +554,12 @@ class append_source final : public gpu_ingestible {
               descriptors.reserve(last - index + 1);
               for (auto i = index; i <= last; ++i)
                 descriptors.push_back(plan->descriptor(i));
-              return read_sdk_deletions(
-                descriptors, g.positions, g.charge.bitmap_bytes, stop.token(), timings, &plan->selection_gate());
+              return read_sdk_deletions(descriptors,
+                                        g.positions,
+                                        g.charge.bitmap_bytes,
+                                        stop.token(),
+                                        timings,
+                                        &plan->selection_gate());
             }
             first -= layout->start(index);
           }
@@ -558,7 +568,8 @@ class append_source final : public gpu_ingestible {
                                     g.positions,
                                     g.charge.bitmap_bytes,
                                     stop.token(),
-                                    timings, &plan->selection_gate());
+                                    timings,
+                                    &plan->selection_gate());
         };
         auto masks = read();
         for (size_t i = 0; i < timings.size(); ++i) {

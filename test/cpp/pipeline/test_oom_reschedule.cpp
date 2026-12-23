@@ -1123,8 +1123,25 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
       }
       return info;
     }
-    void execute(::cuda::stream_ref) override
+    std::unique_ptr<sirius::op::operator_data> compute_task(::cuda::stream_ref) override
     {
+      auto& local      = _local_state->cast<pl::gpu_pipeline_task_local_state>();
+      auto const& info = local.get_reservation_size_info();
+      if (!info || info->reservation_size != bytes || info->original_request != bytes + 1 ||
+          local.retry_count)
+        throw std::logic_error("invalid clamped Paimon startup");
+      if (seen->large_started.exchange(true)) throw std::logic_error("duplicate scan");
+      ++_global_state->cast<oom_test_global_state>().completed_count;
+      get_completion_handler()->mark_completed();
+      return nullptr;
+    }
+    void execute(::cuda::stream_ref stream) override
+    {
+      if (mode == scenario::estimate) {
+        // Exercise the real gpu_pipeline_task::execute() reservation guard on a clamped request.
+        gpu_pipeline_task::execute(stream);
+        return;
+      }
       auto& local      = _local_state->cast<pl::gpu_pipeline_task_local_state>();
       auto reservation = local.release_reservation();
       if (!reservation || reservation->size() < bytes || local.retry_count)
@@ -1159,6 +1176,9 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
     duckdb::vector<sirius::logical_type>{},
     0};
   inline_limit_op limit_op;
+  upstream_op.operator_id   = 1;
+  terminal_sink.operator_id = 2;
+  limit_op.operator_id      = 3;
 
   oom_test_fixture f;
   REQUIRE(f.setup(1, "paimon-reserve"));
@@ -1166,25 +1186,32 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
   bool const limit_mode = mode == scenario::limit_complete || mode == scenario::limit_release;
   auto upstream = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
   auto terminal = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
-  if (limit_mode) {
+  if (limit_mode || mode == scenario::estimate) {
     upstream->set_query_id(id);
-    terminal->set_query_id(id);
     pl::sirius_pipeline_build_state build;
     build.add_pipeline_operator(*upstream, upstream_op);
     upstream->is_ready();
-    build.set_pipeline_sink(*terminal, &terminal_sink, 0);
-    build.add_pipeline_operator(*terminal, limit_op);
-    terminal->add_dependency(upstream);
-    terminal->set_completion_handler(f.completion);
+    if (limit_mode) {
+      terminal->set_query_id(id);
+      build.set_pipeline_sink(*terminal, &terminal_sink, 0);
+      build.add_pipeline_operator(*terminal, limit_op);
+      terminal->add_dependency(upstream);
+      terminal->set_completion_handler(f.completion);
+    }
   }
   auto state = std::make_shared<oom_test_global_state>();
-  if (limit_mode) state->set_pipeline(upstream);
+  if (limit_mode || mode == scenario::estimate) state->set_pipeline(upstream);
   state->set_completion_handler(f.completion);
   auto done     = f.completion->get_awaitable();
   auto seen     = std::make_shared<observations>();
   auto schedule = [&](uint64_t task_id, size_t bytes) {
+    std::unique_ptr<sirius::op::operator_data> input;
+    if (mode == scenario::estimate) {
+      input = std::make_unique<sirius::op::pipelineable_operator_data>(
+        std::vector<std::shared_ptr<cucascade::data_batch>>{});
+    }
     auto task = std::make_unique<scan_task>(
-      task_id, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), state);
+      task_id, std::make_unique<pl::gpu_pipeline_task_local_state>(std::move(input)), state);
     task->mode  = mode;
     task->seen  = seen;
     task->bytes = bytes;
@@ -1211,6 +1238,26 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
   }
   auto const limit = f.mem_space->get_max_memory();
   REQUIRE(limit > kReservationSize);
+  if (mode == scenario::estimate) {
+    // Verify the real execute() guard still rejects genuinely under-granted reservations.
+    rmm::cuda_stream check_stream;
+    for (bool below_floor : {false, true}) {
+      auto local = std::make_unique<pl::gpu_pipeline_task_local_state>(
+        std::make_unique<sirius::op::pipelineable_operator_data>(
+          std::vector<std::shared_ptr<cucascade::data_batch>>{}));
+      auto partial = f.mem_space->make_reservation_or_null(kReservationSize / 2);
+      REQUIRE(partial);
+      pl::reservation_size_info bad;
+      bad.paimon_scan_floor          = below_floor ? kReservationSize / 2 : kReservationSize;
+      bad.bytes_to_materialize_input = below_floor ? kReservationSize / 2 : 0;
+      bad.reservation_size           = below_floor ? kReservationSize / 2 : kReservationSize;
+      local->set_reservation(std::move(partial), bad);
+      scan_task bad_task(99, std::move(local), state);
+      bad_task.mode = mode;
+      REQUIRE_THROWS_WITH(bad_task.execute(check_stream),
+                          "Partial Paimon reservation before input preparation");
+    }
+  }
   auto const blocked = mode == scenario::release || mode == scenario::cancel || limit_mode ||
                        mode == scenario::stop || mode == scenario::drain;
   auto hold =

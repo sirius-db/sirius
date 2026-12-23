@@ -381,15 +381,18 @@ void gpu_pipeline_executor::process_task(
     // Pass this executor's memory space so cross-space inputs (host/disk tiers and GPU data on
     // another device, which prepare clones into this space) are counted in the reservation.
     auto reservation_info = gpu_task->get_estimated_reservation_size_info(_memory_space);
-    auto bytes_needs      = reservation_info.reservation_size;
-    auto const paimon     = reservation_info.paimon_scan_floor != 0;
-    auto reserving = [&] {
+    if (!reservation_info.original_request) {
+      reservation_info.original_request = reservation_info.reservation_size;
+    }
+    auto bytes_needs  = reservation_info.reservation_size;
+    auto const paimon = reservation_info.paimon_scan_floor != 0;
+    auto reserving    = [&] {
       gpu_task->telemetry_fsm().reserving({
-        .requested_bytes      = reservation_info.reservation_size,
-        .input_basis          = reservation_info.input_basis,
-        .peak_estimate        = reservation_info.peak_memory_estimate,
-        .bytes_to_materialize = reservation_info.bytes_to_materialize_input,
-        .manager_thread       = {.target = manager_thread_handle.id(), .data = {}},
+           .requested_bytes      = reservation_info.original_request,
+           .input_basis          = reservation_info.input_basis,
+           .peak_estimate        = reservation_info.peak_memory_estimate,
+           .bytes_to_materialize = reservation_info.bytes_to_materialize_input,
+           .manager_thread       = {.target = manager_thread_handle.id(), .data = {}},
       });
     };
     if (!paimon) reserving();
@@ -428,7 +431,8 @@ void gpu_pipeline_executor::process_task(
         capacity,
         gpu_task->get_pipeline_id(),
         gpu_task->get_task_id());
-      bytes_needs = capacity;
+      bytes_needs                       = capacity;
+      reservation_info.reservation_size = capacity;
     }
     SIRIUS_LOG_TRACE(
       "[GPU:{}] GPU Pipeline Executor: Acquiring memory reservation for pipeline {} of {} bytes "
