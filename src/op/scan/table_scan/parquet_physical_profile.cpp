@@ -771,6 +771,28 @@ physical_profile_result check_parquet_read_names(cudf::io::parquet::FileMetaData
   return result;
 }
 
+physical_profile_result check_always_null_column(cudf::io::parquet::FileMetaData const& metadata,
+                                                 std::string const& name)
+{
+  std::size_t fields = 0;
+  std::size_t marked = 0;
+  for (auto const root : io::parquet_helpers::root_children(metadata)) {
+    auto const& field = metadata.schema[root];
+    if (field.name != name) continue;
+    ++fields;
+    marked +=
+      field.logical_type && field.logical_type->type == cudf::io::parquet::LogicalType::UNKNOWN;
+  }
+  physical_profile_result result;
+  result.approved = fields == 1 && marked == 1;
+  if (!result.approved) {
+    result.reason = verdict_reason::parquet_type_unqualified;
+    result.text =
+      "Parquet column '" + name + "' is bound as always NULL, but this file does not mark it so";
+  }
+  return result;
+}
+
 physical_profile_result check_iceberg_file_schema(cudf::io::parquet::FileMetaData const& metadata,
                                                   iceberg_table_schema const& table,
                                                   std::string_view probe_path,
