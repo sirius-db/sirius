@@ -12,7 +12,10 @@
 #include "op/scan/paimon/dv_index_stream.hpp"
 #include "op/scan/paimon/sdk_read_plan.hpp"
 
+#include <paimon/api.h>
+#include <paimon/catalog/catalog.h>
 #include <paimon/io/byte_array_input_stream.h>
+#include <paimon/table/source/data_split.h>
 #endif
 
 #include <algorithm>
@@ -2240,8 +2243,20 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     declined();
     write(skip + data, 0);
     CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("empty data block"));
+    auto streaming_empty                     = "\x28\xb5\x2f\xfd\x00\x48\x01\x00\x00"s;
+    auto const capacity                      = p.env.limits.max_block_decompressed_bytes;
+    constexpr uint64_t streaming_block_bound = 128 * 1024;
+    write(streaming_empty, 0);
+    p.env.limits.max_block_decompressed_bytes = streaming_block_bound - 1;
+    refuses(paimon_refusal::limit, [&] { p.run(); });
+    p.env.limits.max_block_decompressed_bytes = streaming_block_bound;
+    declined();
+    write(streaming_empty.substr(0, streaming_empty.size() - 1), 0);
+    CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("Zstd frame"));
+    write(data + streaming_empty, 0);
+    CHECK_THAT(hard_failure(), Catch::Matchers::ContainsSubstring("empty data block"));
+    p.env.limits.max_block_decompressed_bytes = capacity;
     write(data + data);
-    auto const capacity                       = p.env.limits.max_block_decompressed_bytes;
     p.env.limits.max_block_decompressed_bytes = 1;
     refuses(paimon_refusal::limit, [&] { p.run(); });
     p.env.limits.max_block_decompressed_bytes = capacity;
@@ -2343,6 +2358,154 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     auto second                     = hard_failure();
     REQUIRE(second == first);
   }
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+  SECTION("A repeated MOR bucket across multiple splits declines without failing")
+  {
+    auto const warehouse                             = fs::path(temp.directory) / "mor_warehouse";
+    std::map<std::string, std::string> const fs_opts = {{"file-system", "local"}};
+    auto catalog = paimon::Catalog::Create(warehouse.string(), fs_opts);
+    REQUIRE(catalog.ok());
+    REQUIRE(catalog.value()->CreateDatabase("mor", fs_opts, true).ok());
+
+    struct schema_holder {
+      ArrowSchema fields[2]{};
+      ArrowSchema* ptrs[2]{&fields[0], &fields[1]};
+    };
+    auto* holder = new schema_holder{};
+    for (int i = 0; i < 2; ++i) {
+      holder->fields[i].format  = "l";
+      holder->fields[i].name    = i == 0 ? "k" : "v";
+      holder->fields[i].flags   = i == 0 ? 0 : ARROW_FLAG_NULLABLE;
+      holder->fields[i].release = +[](ArrowSchema* s) { s->release = nullptr; };
+    }
+    ArrowSchema c_schema{};
+    c_schema.format       = "+s";
+    c_schema.name         = "";
+    c_schema.n_children   = 2;
+    c_schema.children     = holder->ptrs;
+    c_schema.private_data = holder;
+    c_schema.release      = +[](ArrowSchema* s) {
+      for (int64_t i = 0; i < s->n_children; ++i)
+        if (s->children[i]->release) s->children[i]->release(s->children[i]);
+      delete static_cast<schema_holder*>(s->private_data);
+      s->release = nullptr;
+    };
+    auto created = catalog.value()->CreateTable(paimon::Identifier("mor", "multi_split"),
+                                                &c_schema,
+                                                {},
+                                                {"k"},
+                                                {{"bucket", "1"},
+                                                 {"file.format", "parquet"},
+                                                 {"manifest.format", "avro"},
+                                                 {"manifest.compression", "null"},
+                                                 {"merge-engine", "deduplicate"},
+                                                 {"write-only", "true"}},
+                                                false);
+    if (c_schema.release) c_schema.release(&c_schema);
+    REQUIRE(created.ok());
+
+    auto const table_path = warehouse / "mor.db" / "multi_split";
+    paimon::WriteContextBuilder write_ctx(table_path.string(), "sirius-test-mor");
+    auto built_write = write_ctx.SetOptions(fs_opts).WithStreamingMode(true).Finish();
+    REQUIRE(built_write.ok());
+    auto writer = paimon::FileStoreWrite::Create(std::move(built_write).value());
+    REQUIRE(writer.ok());
+
+    struct row_holder {
+      alignas(64) uint8_t valid[64]{1};
+      alignas(64) int64_t k[8]{};
+      alignas(64) int64_t v[8]{};
+      void const* struct_bufs[1]{nullptr};
+      void const* k_bufs[2]{nullptr, k};
+      void const* v_bufs[2]{valid, v};
+      ArrowArray cols[2]{};
+      ArrowArray* ptrs[2]{&cols[0], &cols[1]};
+    };
+    std::vector<std::shared_ptr<paimon::CommitMessage>> all_messages;
+    // 34 non-overlapping 1-row files exceed the 128 MiB target split size at 4 MiB open-file cost.
+    for (int64_t i = 0; i < 34; ++i) {
+      auto row           = std::make_shared<row_holder>();
+      row->k[0]          = i;
+      row->v[0]          = i * 10;
+      auto release_array = +[](ArrowArray* a) {
+        for (int64_t c = 0; c < a->n_children; ++c)
+          if (a->children[c] && a->children[c]->release) a->children[c]->release(a->children[c]);
+        delete static_cast<std::shared_ptr<row_holder>*>(a->private_data);
+        a->private_data = nullptr;
+        a->release      = nullptr;
+      };
+      for (int c = 0; c < 2; ++c) {
+        row->cols[c].length       = 1;
+        row->cols[c].null_count   = 0;
+        row->cols[c].n_buffers    = 2;
+        row->cols[c].buffers      = c == 0 ? row->k_bufs : row->v_bufs;
+        row->cols[c].private_data = new std::shared_ptr<row_holder>(row);
+        row->cols[c].release      = release_array;
+      }
+      ArrowArray batch_array{};
+      batch_array.length       = 1;
+      batch_array.null_count   = 0;
+      batch_array.n_buffers    = 1;
+      batch_array.n_children   = 2;
+      batch_array.buffers      = row->struct_bufs;
+      batch_array.children     = row->ptrs;
+      batch_array.private_data = new std::shared_ptr<row_holder>(row);
+      batch_array.release      = release_array;
+
+      paimon::RecordBatchBuilder rb(&batch_array);
+      rb.SetBucket(0);
+      rb.SetRowKinds({paimon::RecordBatch::RowKind::INSERT});
+      auto built_batch = rb.Finish();
+      if (!built_batch.ok()) {
+        if (batch_array.release) batch_array.release(&batch_array);
+        FAIL(built_batch.status().ToString());
+      }
+      auto wrote = writer.value()->Write(std::move(built_batch).value());
+      if (batch_array.release) batch_array.release(&batch_array);
+      REQUIRE(wrote.ok());
+      auto msgs = writer.value()->PrepareCommit(false, i);
+      REQUIRE(msgs.ok());
+      REQUIRE(msgs.value().size() == 1);
+      all_messages.push_back(std::move(msgs.value().front()));
+    }
+    paimon::CommitContextBuilder commit_ctx(table_path.string(), "sirius-test-mor");
+    auto built_commit = commit_ctx.SetOptions(fs_opts).Finish();
+    REQUIRE(built_commit.ok());
+    auto committer = paimon::FileStoreCommit::Create(std::move(built_commit).value());
+    REQUIRE(committer.ok());
+    REQUIRE(committer.value()->Commit(all_messages).ok());
+    REQUIRE(writer.value()->Close().ok());
+
+    paimon::ScanContextBuilder scan_ctx(table_path.string());
+    scan_ctx.SetOptions(
+      {{"file-system", "local"}, {"scan.mode", "from-snapshot-full"}, {"scan.snapshot-id", "1"}});
+    auto built_scan = scan_ctx.Finish();
+    REQUIRE(built_scan.ok());
+    auto scanner = paimon::TableScan::Create(std::move(built_scan).value());
+    REQUIRE(scanner.ok());
+    auto sdk_plan = scanner.value()->CreatePlan();
+    REQUIRE(sdk_plan.ok());
+    REQUIRE(sdk_plan.value()->Splits().size() >= 2);
+    for (auto const& s : sdk_plan.value()->Splits()) {
+      auto const* ds = dynamic_cast<paimon::DataSplit const*>(s.get());
+      REQUIRE(ds != nullptr);
+      CHECK(ds->Bucket() == 0);
+    }
+
+    planner mor_plan(table_path);
+    mor_plan.metadata.snapshot_id = 1;
+    mor_plan.env.limits           = {256, 256, 4 << 20, 1 << 20, 1 << 20, 1 << 20, 32 << 20};
+    REQUIRE(classify_paimon_read(mor_plan.metadata, {0, 1}) == paimon_split_decision::merge);
+    auto result = mor_plan.run({0, 1});
+    REQUIRE(result->admission == paimon_split_decision::missing_split_eligibility);
+    CHECK(result->snapshot_id == 1);
+    CHECK_FALSE(result->partition_pruned_empty);
+    CHECK(result->raw_splits.empty());
+    CHECK(result->splits.empty());
+    CHECK_FALSE(result->owner);
+    CHECK(mor_plan.retained.expired());
+  }
+#endif
   p.metadata.path                 = p.root.string();
   p.env.limits.max_manifest_bytes = 16384;
   REQUIRE(p.run()->snapshot_id == 2);

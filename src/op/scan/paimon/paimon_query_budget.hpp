@@ -235,7 +235,7 @@ class paimon_query_budget {
       state_->cancelled = true;
       for (auto& scan : state_->slots)
         scan.end_wait(false);
-      wake = state_->take_wake();
+      wake = state_->take_wake(nullptr, false, false, true, true);
     }
     wake();
   }
@@ -288,7 +288,11 @@ class paimon_query_budget {
         ++scan.stats.pending_count;
         scan.wait_start = std::chrono::steady_clock::now();
       }
-      scan.pending = true;
+      if (host > room.host_bytes || device > room.device_bytes) {
+        scan.pending = true;
+      } else {
+        scan.pending_dv = true;
+      }
       return {};
     }
     auto h = shared_bytes(scan.host, host, b.max_h);
@@ -317,7 +321,9 @@ class paimon_query_budget {
       stats.peak_dv_bytes     = std::max(stats.peak_dv_bytes, scan.dv);
     }
     // A smaller immediate retry may succeed before any credit is returned.
-    scan.pending   = false;
+    // An unmasked group does not satisfy an earlier DV wait on the same scan.
+    scan.pending = false;
+    if (dv_bytes) scan.pending_dv = false;
     claim->charged = true;
     return result;
   }
@@ -332,8 +338,9 @@ class paimon_query_budget {
     {
       std::lock_guard lock(claim->owner->mutex);
       if (!claim->dv) return;
-      auto& scan = claim->owner->slots[claim->index];
-      wake = claim->release_dv(scan) ? claim->owner->take_wake() : claim->owner->take_wake(scan);
+      auto& scan        = claim->owner->slots[claim->index];
+      auto const shared = claim->release_dv(scan);
+      wake              = claim->owner->take_wake(&scan, false, true, false, shared);
     }
     wake();
   }
@@ -349,13 +356,14 @@ class paimon_query_budget {
     {
       std::lock_guard lock(claim.owner->mutex);
       if (claim.owner->cancelled || claim.stage != execution::queued) return;
-      claim.stage = execution::running;
-      auto& scan  = claim.owner->slots[claim.index];
-      auto shared = claim.release_dv(scan);
+      claim.stage       = execution::running;
+      auto& scan        = claim.owner->slots[claim.index];
+      bool const had_dv = claim.dv != 0;
+      auto const shared = claim.release_dv(scan);
       --scan.queued;
       scan.queued_host -= claim.host;
       ++scan.running;
-      wake = shared ? claim.owner->take_wake() : claim.owner->take_wake(scan);
+      wake = claim.owner->take_wake(&scan, true, had_dv, false, shared);
     }
     wake();
   }
@@ -380,15 +388,17 @@ class paimon_query_budget {
   struct slot {
     scan_limit limit;
     std::weak_ptr<pool_claim> pool{};
-    bool planned = false, registered = false, pending = false;
+    bool planned = false, registered = false, pending = false, pending_dv = false;
     plan_limit bounds{};
     size_t queued{}, running{}, live{};
     uint64_t layout_peak{}, queued_host{}, host{}, device{}, dv{};
     scan_statistics stats{};
     std::optional<std::chrono::steady_clock::time_point> wait_start{};
-    bool take_pending()
+    bool take_pending(bool non_dv, bool dv_ready)
     {
-      if (!std::exchange(pending, false)) return false;
+      bool const woke_non_dv = non_dv && std::exchange(pending, false);
+      bool const woke_dv     = dv_ready && std::exchange(pending_dv, false);
+      if (!woke_non_dv && !woke_dv) return false;
       if (bounds.trace) ++stats.wake_count;
       return true;
     }
@@ -454,15 +464,16 @@ class paimon_query_budget {
     // Pending registration and notification share the claim mutex. A start
     // only frees this slot. Shared credit can unblock any scan on the same
     // coordinator, whose generation covers notifications before it parks.
-    scan_manager::preparation_wakeup take_wake(slot& scan)
-    {
-      return scan.take_pending() ? *wake : scan_manager::preparation_wakeup{};
-    }
-    scan_manager::preparation_wakeup take_wake()
+    scan_manager::preparation_wakeup take_wake(
+      slot* origin, bool local_non_dv, bool local_dv, bool shared_non_dv, bool shared_dv)
     {
       bool waiting = false;
-      for (auto& scan : slots)
-        waiting |= scan.take_pending();
+      for (auto& scan : slots) {
+        bool const is_origin = (&scan == origin);
+        bool const non_dv    = shared_non_dv || (is_origin && local_non_dv);
+        bool const dv_ready  = shared_dv || (is_origin && local_dv);
+        if (non_dv || dv_ready) waiting |= scan.take_pending(non_dv, dv_ready);
+      }
       return waiting ? *wake : scan_manager::preparation_wakeup{};
     }
   };
@@ -504,7 +515,8 @@ class paimon_query_budget {
           --scan.queued;
           scan.queued_host -= host;
         }
-        auto shared = release_dv(scan);
+        bool const had_dv = dv != 0;
+        auto const shared = release_dv(scan);
         --scan.live;
         scan.host -= host;
         scan.device -= device;
@@ -512,7 +524,7 @@ class paimon_query_budget {
         auto g = shared_bytes(scan.device, device, scan.bounds.max_g);
         owner->free_host += h;
         owner->free_device += g;
-        wake = h || g || shared ? owner->take_wake() : owner->take_wake(scan);
+        wake = owner->take_wake(&scan, true, had_dv, (h || g), shared);
       }
       wake();
     }

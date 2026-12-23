@@ -21,8 +21,8 @@
 
 namespace sirius::op::scan::detail {
 struct manifest_frame_counts {
-  uint64_t rows          = 0;
-  uint64_t largest_block = 0;
+  uint64_t rows                = 0;
+  uint64_t largest_block       = 0;
   bool unsupported_compression = false;
 };
 
@@ -71,7 +71,7 @@ class avro_manifest_frames {
     }
     auto sync = take(16);
     if (!has_schema || !sync) return invalid("header");
-    bool const zstd = codec == "zstandard";
+    bool const zstd        = codec == "zstandard";
     bool const unsupported = codec && *codec != "null" && !zstd;
     if (unsupported && *codec != "deflate" && *codec != "snappy" && *codec != "bzip2" &&
         *codec != "xz")
@@ -91,13 +91,15 @@ class avro_manifest_frames {
 
       counts.rows += static_cast<uint64_t>(*rows);
       if (unsupported) continue;
-      uint64_t decoded = block->size();
+      uint64_t decoded       = block->size();
+      uint64_t known_decoded = decoded;
       if (zstd) {
         // Check every frame, even when only a single data frame can be admitted.
         // An unsupported layout must not hide truncation or bypass the block cap.
         auto rest       = *block;
         bool data_frame = false;
         decoded         = 0;
+        known_decoded   = 0;
         do {
           PAIMON_RETURN_NOT_OK(check_stop());
           auto compressed = ZSTD_findFrameCompressedSize(rest.data(), rest.size());
@@ -107,24 +109,27 @@ class avro_manifest_frames {
           rest.remove_prefix(compressed);
           if (!rest.empty()) counts.unsupported_compression = true;
           if (!frame.starts_with("\x28\xb5\x2f\xfd")) continue;  // Skippable frame.
-          data_frame = true;
-          auto size  = ZSTD_getFrameContentSize(frame.data(), frame.size());
+          data_frame     = true;
+          auto size      = ZSTD_getFrameContentSize(frame.data(), frame.size());
+          bool has_known = size != ZSTD_CONTENTSIZE_UNKNOWN;
           if (size == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame");
-          if (size == ZSTD_CONTENTSIZE_UNKNOWN) {
-            if (*rows == 0) return invalid("unverifiable zero-row Zstd block");
+          if (!has_known) {
             // Streaming Java frames can omit their output size. Bound them
-            // from their block headers without allocating or decoding.
+            // from their block headers without allocating or decoding, and
+            // decline unverifiable zero-row blocks after checking limits.
+            if (*rows == 0) counts.unsupported_compression = true;
             size = ZSTD_decompressBound(frame.data(), frame.size());
             if (size == ZSTD_CONTENTSIZE_ERROR) return invalid("Zstd frame output bound");
           }
           if (size > std::numeric_limits<uint64_t>::max() - decoded)
             return invalid("Zstd block size overflow");
           decoded += size;
+          if (has_known) known_decoded += size;
         } while (!rest.empty());
         if (!data_frame) return invalid("missing Zstd data frame");
       }
       // The stock writer emits empty blocks, including for an empty manifest list.
-      if ((*rows == 0) != (decoded == 0)) return invalid("empty data block");
+      if (*rows == 0 ? known_decoded != 0 : decoded == 0) return invalid("empty data block");
       if (static_cast<uint64_t>(*rows) > decoded) return invalid("row count exceeds block bytes");
       counts.largest_block = std::max(counts.largest_block, decoded);
     }

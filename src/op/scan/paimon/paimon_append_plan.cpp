@@ -18,6 +18,7 @@
 
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
 
+#include "op/scan/paimon/dv_index_stream.hpp"
 #include "op/scan/paimon/sdk_read_plan.hpp"
 
 #include <arrow/c/abi.h>
@@ -25,7 +26,6 @@
 #include <paimon/memory/memory_pool.h>
 #include <paimon/metrics.h>
 #include <paimon/read_context.h>
-#include "op/scan/paimon/dv_index_stream.hpp"
 #include <paimon/table/source/scan_metrics.h>
 #endif
 
@@ -591,15 +591,15 @@ class planning_filesystem final : public paimon::FileSystem {
       return Status::IOError("Bound Paimon snapshot identity changed");
     auto next = yyjson_obj_get(root, "nextRowId");
     if (next && !yyjson_is_null(next) && !number(root, "nextRowId", 0)) tracks_rows_ = true;
-    auto index   = yyjson_obj_get(root, "indexManifest");
-    auto changes = yyjson_obj_get(root, "changelogManifestList");
+    auto index     = yyjson_obj_get(root, "indexManifest");
+    auto changes   = yyjson_obj_get(root, "changelogManifestList");
     bool changelog = changes && !yyjson_is_null(changes);
     if (changelog && !manifest_basename(text(changes)))
       return Status::IOError("Invalid Paimon changelog list");
     // A DV-enabled table need not have any deletion vectors in an older snapshot.
     std::string name;
     if (index && !yyjson_is_null(index)) {
-      name = text(index);
+      name                              = text(index);
       constexpr std::string_view prefix = "index-manifest-";
       if (!name.starts_with(prefix) || name.size() == prefix.size() || name.find('/') != name.npos)
         return Status::IOError("Paimon DV index manifest identity mismatch");
@@ -614,7 +614,7 @@ class planning_filesystem final : public paimon::FileSystem {
     if (changelog || (!dv_ && !name.empty()))
       return Status::NotImplemented("Unsupported Paimon snapshot side inputs");
     index_name_ = std::move(name);
-    lists_ = std::move(names);
+    lists_      = std::move(names);
     return Status::OK();
   }
 
@@ -939,7 +939,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   check_paimon_stop(stop);
   if (!claim)
     throw paimon_planning_error(paimon_refusal::pressure, "Paimon planning pool unavailable");
-  auto owner        = std::make_shared<paimon_plan_owner>();
+  auto owner = std::make_shared<paimon_plan_owner>();
   std::unique_ptr<paimon::TableScan> scan;
   owner->modules    = env.modules;
   auto pool         = std::make_shared<planning_pool>(env.limits.max_pool_bytes, std::move(claim));
@@ -1006,7 +1006,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
 #else
     physical_read::capabilities caps(false, profile.fields.front().name);
 #endif
-    auto executor = std::make_shared<inline_executor>();
+    auto executor      = std::make_shared<inline_executor>();
     auto const& splits = owner->plan->Splits();
     owner->descriptors.reserve(splits.size());
     owner->has_index = fs->has_index();
@@ -1021,7 +1021,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                             .WithMemoryPool(pool)
                             .WithExecutor(executor)
                             .EnablePrefetch(false)
-                            .Finish(), *fs);
+                            .Finish(),
+                          *fs);
       if (!read || read->GetReadFieldIds() != read_ids)
         throw std::runtime_error("Paimon read context changed the projection");
       auto builder = checked(paimon::SplitReadDescriptorBuilder::Create(std::move(read)), *fs);
@@ -1074,8 +1075,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     }
   }
 #endif
-  out->owner = owner;
-  bool external = false;
+  out->owner    = owner;
+  bool declined = false;
   std::set<path> mor_buckets;
   std::set<std::string> seen;
   for (auto const& split : owner->plan->Splits()) {
@@ -1105,7 +1106,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     }
 #endif
     dir /= "bucket-" + std::to_string(data->Bucket());
-    if (mor) require(mor_buckets.insert(dir).second, "Repeated Paimon MOR partition and bucket");
+    if (mor && !mor_buckets.insert(dir).second) declined = true;
     paimon_plan_split group{
       data->Bucket(), {}, paimon_split_decision::missing_split_eligibility, out->splits.size()};
     auto append = [&](std::string const& name, int64_t size, int64_t rows, int64_t schema) {
@@ -1119,7 +1120,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
         // A different bucket inside the bound table is inconsistent metadata.
         if (!file.lexically_relative(m.path).string().starts_with("../"))
           throw std::runtime_error("Paimon file outside its expected bucket");
-        external = true;
+        declined = true;
       }
       group.files.push_back({name, size, rows, schema});
     };
@@ -1139,7 +1140,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     require(!group.files.empty(), "Empty Paimon data split");
     out->splits.push_back(std::move(group));
   }
-  if (external) {
+  if (declined) {
     check_paimon_stop(stop);
     out->splits.clear();
     out->owner.reset();
@@ -1161,7 +1162,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   // Retire TableScan scratch before publishing the remaining DV capacity.
   owner->storage = env.filesystem;
   scan.reset();
-  owner->dv_capacity          = env.limits.max_pool_bytes - pool->CurrentUsage();
+  owner->dv_capacity = env.limits.max_pool_bytes - pool->CurrentUsage();
 
   check_paimon_stop(stop);
   return out;
