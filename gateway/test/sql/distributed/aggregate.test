@@ -94,6 +94,42 @@ query III rowsort filtered
 SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d;
 ----
 
+# Two ungrouped aggregates joined are one row: each is on worker 0 alone.
+query II nosort two_scalars
+FROM sirius_gateway_run('SELECT * FROM (SELECT count(*) AS a FROM fact) x, (SELECT sum(v) AS b FROM fact WHERE g = 3) y');
+----
+
+query II nosort two_scalars
+SELECT * FROM (SELECT count(*) AS a FROM fact) x, (SELECT sum(v) AS b FROM fact WHERE g = 3) y;
+----
+
+# So are two over an empty input, whose row only worker 0 makes.
+query II nosort empty_scalars
+FROM sirius_gateway_run('SELECT * FROM (SELECT count(*) AS a FROM fact WHERE k < 0) x, (SELECT max(v) AS b FROM fact WHERE k < 0) y');
+----
+
+query II nosort empty_scalars
+SELECT * FROM (SELECT count(*) AS a FROM fact WHERE k < 0) x, (SELECT max(v) AS b FROM fact WHERE k < 0) y;
+----
+
+# An aggregate of an aggregate counts one row.
+query I nosort scalar_of_scalar
+FROM sirius_gateway_run('SELECT count(*) FROM (SELECT max(k) AS m FROM fact) x');
+----
+
+query I nosort scalar_of_scalar
+SELECT count(*) FROM (SELECT max(k) AS m FROM fact) x;
+----
+
+# A group of an aggregate's row holds one row: the hash exchange starts from worker 0 alone.
+query II rowsort group_of_scalar
+FROM sirius_gateway_run('SELECT m % 7 AS r, count(*) FROM (SELECT max(k) AS m FROM fact) x GROUP BY r');
+----
+
+query II rowsort group_of_scalar
+SELECT m % 7 AS r, count(*) FROM (SELECT max(k) AS m FROM fact) x GROUP BY r;
+----
+
 # The schema hides the stored 99 and the scan generates row numbers 0, 1 and 2 in its place.
 # Each worker reads one copy, so each group passes HAVING only after the counts are merged.
 query II rowsort row_numbers
