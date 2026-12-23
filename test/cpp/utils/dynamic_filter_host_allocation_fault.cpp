@@ -17,12 +17,16 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <link.h>
+#include <pthread.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <string_view>
 
 namespace {
 
@@ -38,6 +42,14 @@ struct fault_state {
 };
 
 thread_local fault_state fault;
+thread_local std::size_t capture_size{};
+thread_local bool inspecting_start = false;
+std::atomic<void*> lookup_site{};
+std::atomic<bool> lookup_enabled{false};
+std::atomic<unsigned> lookup_count{}, lookup_target{};
+std::atomic<std::size_t> lookup_size{};
+std::atomic<bool> fail_rest_start{false};
+std::atomic<unsigned> failed_starts{0};
 
 struct function_range {
   std::uintptr_t begin;
@@ -78,6 +90,68 @@ bool matches_scope() noexcept
 
 }  // namespace
 
+// Capture the allocating instruction with a direct manager lookup, then target that
+// same instruction on any worker. A zero ordinal counts matching calls without throwing.
+extern "C" void sirius_test_lookup_capture(std::size_t bytes) noexcept
+{
+  lookup_enabled.store(false, std::memory_order_relaxed);
+  lookup_target.store(0, std::memory_order_relaxed);
+  lookup_site.store(nullptr, std::memory_order_relaxed);
+  capture_size = bytes;
+}
+
+extern "C" bool sirius_test_lookup_arm(std::size_t bytes, unsigned ordinal) noexcept
+{
+  capture_size = 0;
+  lookup_count.store(0, std::memory_order_relaxed);
+  lookup_size.store(bytes, std::memory_order_relaxed);
+  lookup_target.store(ordinal, std::memory_order_relaxed);
+  bool const ready = lookup_site.load(std::memory_order_acquire) != nullptr;
+  lookup_enabled.store(ready, std::memory_order_release);
+  return ready;
+}
+
+extern "C" unsigned sirius_test_lookup_disarm() noexcept
+{
+  lookup_enabled.store(false, std::memory_order_release);
+  lookup_target.store(0, std::memory_order_relaxed);
+  return lookup_count.load(std::memory_order_acquire);
+}
+
+// Route contexts use a fresh registry, not the manager's replaceable SQL factory.
+// Fail only worker creation inside the real REST reactor during a scoped test.
+extern "C" unsigned sirius_test_rest_start_fault(bool arm) noexcept
+{
+  fail_rest_start.store(arm, std::memory_order_release);
+  return failed_starts.exchange(0, std::memory_order_acq_rel);
+}
+
+extern "C" int pthread_create(pthread_t* thread,
+                              pthread_attr_t const* attr,
+                              void* (*fn)(void*),
+                              void* arg) noexcept
+{
+  static auto const next =
+    reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"));
+  if (next == nullptr) { std::abort(); }
+  if (fail_rest_start.load(std::memory_order_acquire) && !inspecting_start) {
+    inspecting_start = true;
+    void* frames[32];
+    auto const n = backtrace(frames, 32);
+    for (int i = 0; i < n; ++i) {
+      Dl_info symbol{};
+      if (dladdr(frames[i], &symbol) != 0 && symbol.dli_sname != nullptr &&
+          std::string_view{symbol.dli_sname} == "_ZN9cucascade2io4rest12rest_reactor5startEv") {
+        failed_starts.fetch_add(1, std::memory_order_acq_rel);
+        inspecting_start = false;
+        return EAGAIN;
+      }
+    }
+    inspecting_start = false;
+  }
+  return next(thread, attr, fn, arg);
+}
+
 /**
  * @brief Arms one publisher thread: scope 1 selects filter shells and 2 selects every allocation. A
  * zero ordinal only counts matching allocations.
@@ -109,6 +183,20 @@ extern "C" std::size_t sirius_test_host_fault_bytes() noexcept { return fault.by
 
 void* operator new(std::size_t bytes)
 {
+  if (capture_size != 0 && capture_size == bytes) {
+    lookup_site.store(__builtin_return_address(0), std::memory_order_release);
+    capture_size = 0;
+  } else if (lookup_enabled.load(std::memory_order_acquire) &&
+             bytes == lookup_size.load(std::memory_order_relaxed) &&
+             __builtin_return_address(0) == lookup_site.load(std::memory_order_relaxed)) {
+    auto const seen    = lookup_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto const ordinal = lookup_target.load(std::memory_order_relaxed);
+    if (ordinal != 0 && seen == ordinal) {
+      lookup_enabled.store(false, std::memory_order_release);
+      lookup_target.store(0, std::memory_order_relaxed);
+      throw std::bad_alloc{};
+    }
+  }
   using allocator            = void* (*)(std::size_t);
   static auto const upstream = reinterpret_cast<allocator>(dlsym(RTLD_NEXT, "_Znwm"));
   if (upstream == nullptr) { std::abort(); }

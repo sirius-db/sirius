@@ -16,9 +16,11 @@
 
 #pragma once
 
+#include "op/scan/lake/lake_scan_outcome.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/mapping_rules.hpp"
 #include "op/scan/table_scan/materializer_capabilities.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/common/column_index.hpp>
 
@@ -481,6 +483,19 @@ struct certificate_incomplete : std::runtime_error {
   scan_contract_id contract;
   later_check_set missing;
 };
+
+struct declared_read_error : lake::lake_scan_error {
+  declared_read_error(lake::reason why,
+                      char const* what,
+                      std::optional<transparent::late_failure_cause> cause) noexcept
+    : lake::lake_scan_error(why, lake::phase::execution, what), engine_cause(cause)
+  {
+  }
+  std::optional<transparent::late_failure_cause> engine_cause;
+};
+
+/// The executor supplies the terminal cause for redacted RMM failures.
+struct remote_allocation {};
 
 struct pre_decline {
   eligibility_verdict verdict;

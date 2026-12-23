@@ -1043,16 +1043,35 @@ TEST_CASE("lake reason catalog gives every stable name exactly one class", "[lak
                             LAKE_REASON(lake_certificate_mismatch, failed),
                             LAKE_REASON(lake_opened_identity, failed),
                             LAKE_REASON(lake_executor, failed),
-                            LAKE_REASON(lake_prepared_statement, unsupported)};
+                            LAKE_REASON(lake_prepared_statement, unsupported),
+                            LAKE_REASON(lake_location_out_of_scope, unsupported),
+                            LAKE_REASON(lake_location_unmatchable, unsupported),
+                            LAKE_REASON(lake_route_unavailable, unsupported),
+                            LAKE_REASON(lake_version_weak_validator, unsupported),
+                            LAKE_REASON(lake_version_id_unserved, unsupported),
+                            LAKE_REASON(lake_object_version, failed),
+                            LAKE_REASON(lake_object_changed, failed),
+                            LAKE_REASON(lake_credentials, failed),
+                            LAKE_REASON(lake_io, failed),
+                            LAKE_REASON(lake_cancelled, cancelled)};
 #undef LAKE_REASON
   auto catalog = lake::all_reasons();
+  REQUIRE(catalog.size() == 44);
   REQUIRE(catalog.size() == std::size(expected));
-  CHECK(catalog.back() == R::lake_prepared_statement);
+  CHECK(catalog.back() == R::lake_cancelled);
+  std::size_t invalid_n = 0, unsupported_n = 0, failed_n = 0, cancelled_n = 0;
   std::set<std::string_view> names;
-  for (auto const& e : expected) {
+  for (std::size_t i = 0; i < std::size(expected); ++i) {
+    auto const& e = expected[i];
     CAPTURE(e.name);
+    CHECK(catalog[i] == e.reason);
     CHECK(std::count(catalog.begin(), catalog.end(), e.reason) == 1);
-    CHECK(lake::class_of(e.reason) == e.cls);
+    auto const cls = lake::class_of(e.reason);
+    CHECK(cls == e.cls);
+    invalid_n += cls == C::invalid;
+    unsupported_n += cls == C::unsupported;
+    failed_n += cls == C::failed;
+    cancelled_n += cls == C::cancelled;
     auto name = lake::reason_name(e.reason);
     CHECK(name == e.name);
     CHECK(names.insert(name).second);
@@ -1061,6 +1080,10 @@ TEST_CASE("lake reason catalog gives every stable name exactly one class", "[lak
     CHECK(error.reason() == e.reason);
     CHECK(error.phase() == P::preparation);
   }
+  CHECK(invalid_n == 9);
+  CHECK(unsupported_n == 21);
+  CHECK(failed_n == 13);
+  CHECK(cancelled_n == 1);
 }
 
 TEST_CASE("lake identity normalizes order adjacent ranges advisory fields and default keys",
