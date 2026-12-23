@@ -398,6 +398,20 @@ def _sql_literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+def query_telemetry_label(qnum: int, iteration: int, benchmark: str = "tpch") -> str:
+    """Quent label for one harness run: `<benchmark>_q<num>_iter<n>`.
+
+    `iteration` is 0-based in this runner; the label is 1-based to match
+    `test/tpch_performance/run_tpch_parquet_and_generate_telemetry.sh`.
+    """
+    return f"{benchmark}_{query_name(qnum)}_iter{iteration + 1}"
+
+
+def set_query_label(con: duckdb.DuckDBPyConnection, label: str) -> None:
+    """Set the pending Quent label for the next Sirius-intercepted query."""
+    con.execute(f"CALL sirius_set_query_label({_sql_literal(label)})").fetchall()
+
+
 class S3Input:
     """Resolve an S3 TPC-H dataset and refresh its temporary DuckDB secrets.
 
@@ -945,13 +959,27 @@ def time_query(
     profile_path=None,
     workload=None,
     result_format="rows",
+    iteration=0,
+    benchmark="tpch",
 ):
     engine_label = "GPU/sirius" if use_gpu else "CPU/duckdb"
+    graph_query = False
+    if workload is not None:
+        from scale_bench import GRAPH_QUERIES
+
+        graph_query = qnum in GRAPH_QUERIES
     if use_gpu:
         log("  SET gpu_execution = true (GPU/sirius)")
         con.execute("SET gpu_execution = true;")
         if workload is not None:
             con.execute("SET enable_duckdb_fallback = false")
+        # Label the query after GPU setup and before the timer, so Quent
+        # telemetry names it (not `unnamed`) and the CALL is not part of
+        # runtime_s. `sirius_set_query_label` applies to the next query, so it
+        # must sit immediately before the timed `con.execute` below. Graph
+        # queries run intermediate statements first, so skip their label.
+        if not graph_query:
+            set_query_label(con, query_telemetry_label(qnum, iteration, benchmark))
     elif profile_path is not None:
         # DuckDB CPU profiling: emit a per-operator JSON profile for the next
         # query. 'detailed' mode includes the physical operator tree (with
@@ -969,12 +997,9 @@ def time_query(
     # executing the query and is not engine time. Both the DuckDB 1.5 and the v2 Python clients
     # support execute() + fetchall(); the v2 client has no Arrow export on execute() results.
     start = time.perf_counter()
-    if workload is not None:
-        from scale_bench import GRAPH_QUERIES
-
-        if qnum in GRAPH_QUERIES:
-            source_sql = workload.run_graph(con, qnum, use_gpu)
-            query_sql = workload.result_sql(qnum, result_format, source_sql)
+    if graph_query:
+        source_sql = workload.run_graph(con, qnum, use_gpu)
+        query_sql = workload.result_sql(qnum, result_format, source_sql)
     result = con.execute(query_sql)
     elapsed = time.perf_counter() - start
     rows = result.fetchall()
@@ -1046,6 +1071,7 @@ def _run_one(
 ):
     workload = getattr(writer, "workload", None)
     result_format = getattr(writer, "result_format", "rows")
+    benchmark = getattr(writer, "benchmark", "tpch")
     query_sql = query_texts[query_name(qnum)]
     if workload is not None and qnum in workload.query_metadata:
         query_sql = workload.result_sql(qnum, result_format, query_sql)
@@ -1076,7 +1102,13 @@ def _run_one(
                 # Never label a CPU fallback as a GPU Parquet benchmark.
                 con.execute("SET enable_duckdb_fallback = false")
             elapsed, rows = time_query(
-                con, qnum, copy_sql, use_gpu, profile_path=profile_path
+                con,
+                qnum,
+                copy_sql,
+                use_gpu,
+                profile_path=profile_path,
+                iteration=it,
+                benchmark=benchmark,
             )
         finally:
             for statement in cleanup:
@@ -1096,6 +1128,8 @@ def _run_one(
         query_sql,
         use_gpu,
         profile_path=profile_path,
+        iteration=it,
+        benchmark=benchmark,
         **({"workload": workload, "result_format": result_format} if workload else {}),
     )
     writer.record(name, qnum, it, elapsed)
@@ -2840,6 +2874,7 @@ def _main(args, workload=None):
         writer.result_format = args.result_format
         writer.parquet_compression = args.parquet_compression
         writer.workload = workload
+        writer.benchmark = args.benchmark
         writer.writerow(["engine", "query", "iteration", "runtime_s"])
         f.flush()
         if precmd == "nsys":
