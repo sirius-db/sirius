@@ -14,6 +14,7 @@
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace sirius::op::scan::paimon_parquet {
@@ -27,6 +28,9 @@ inline uint64_t selection_share(uint64_t capacity, size_t window)
   return std::max<uint64_t>(1, capacity / std::max<size_t>(1, window));
 }
 
+// Synchronous SDK index reads and lock waits are non-preemptible; check_stop
+// bounds entry, exclusive retry and completion. CRoaring bitmap storage uses
+// its own C heap outside the SDK MemoryPool.
 inline auto read_selection(auto const& file, std::shared_mutex* gate, auto check_stop)
 {
   if (!gate) return file.ReadRowSelection();
@@ -42,6 +46,22 @@ inline auto read_selection(auto const& file, std::shared_mutex* gate, auto check
     check_stop();
     return file.ReadRowSelection();
   }
+}
+
+// Classify known corruption diagnostics into static labels without echoing paths.
+inline char const* failure_detail(paimon::Status const& status)
+{
+  auto const text = status.message();
+  if (text.find("CRC") != std::string::npos || text.find("crc") != std::string::npos)
+    return " (CRC mismatch)";
+  if (text.find("cardinality mismatch") != std::string::npos) return " (cardinality mismatch)";
+  if (text.find("Invalid deletion vector positions") != std::string::npos ||
+      text.find("invalid deletion vector positions") != std::string::npos)
+    return " (invalid positions)";
+  if (text.find("Truncated deletion") != std::string::npos ||
+      text.find("Incomplete deletion vector") != std::string::npos)
+    return " (truncated index)";
+  return "";
 }
 
 // Optional per-file steady-clock timestamps. Only completed reads have an
@@ -132,7 +152,8 @@ struct read_timing {
         if (timing) timing->bitmap_ns = now();
         if (!mask.ok()) {
           if (mask.status().IsCancelled()) check_stop();
-          throw std::runtime_error("Paimon DV read failed: " + mask.status().CodeAsString());
+          throw std::runtime_error("Paimon DV read failed: " + mask.status().CodeAsString() +
+                                   failure_detail(mask.status()));
         }
         check_stop();
         auto bits = pack_selection(mask.value(), source.rows, max_bitmap_bytes, check_stop);

@@ -28,8 +28,12 @@ struct deletion_mask_bytes {
 
 // One entry per file in lineage order. Host counts the full packed payload.
 // Device counts selected bitmap byte windows, 16 bytes per nonempty run and
-// one BOOL8 per row, or zero when no selected row is deleted. The caller also
-// budgets host metadata, live input/output, allocator rounding and cuDF scratch.
+// one BOOL8 per row, or zero when no selected row is deleted. When device > 0,
+// apply_deletion_vectors makes two mask allocations on mr (windows + runs, and
+// the BOOL8 column) plus the compacted output columns; cuDF allocates internal
+// stream-compaction scratch from cudf::get_current_device_resource_ref(). The
+// caller budgets host metadata, live input/output, per-allocation rounding on
+// mr and device-pool scratch.
 [[nodiscard]] deletion_mask_bytes measure_deletion_masks(row_lineage const& positions,
                                                          cudf::size_type rows,
                                                          std::span<file_deletions const> files,

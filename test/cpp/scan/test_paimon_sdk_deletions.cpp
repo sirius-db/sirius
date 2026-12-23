@@ -159,7 +159,7 @@ struct dv_test_pool final : paimon::MemoryPool {
   std::condition_variable refused;
   size_t refusals{};
   std::atomic<bool> pause_alloc{}, pause_free{};
-  bool timed_out{};
+  std::atomic<bool> timed_out{false};
   mutable std::mutex mutex;
   uint64_t limit = std::numeric_limits<uint64_t>::max();
   uint64_t peak{};
@@ -167,7 +167,7 @@ struct dv_test_pool final : paimon::MemoryPool {
   {
     if (!enabled.exchange(false)) return;
     entered.release();
-    timed_out = !resume.try_acquire_for(std::chrono::seconds(5));
+    if (!resume.try_acquire_for(std::chrono::seconds(5))) timed_out.store(true);
   }
   void* Malloc(uint64_t n, uint64_t alignment) override
   {
@@ -437,6 +437,30 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   REQUIRE_FALSE(pool->timed_out);
   CHECK(pool->CurrentUsage() == baseline);
 
+  // Cancellation queued behind the exclusive retry gate must abort before rereading.
+  pool->refusals   = 0;
+  pool->limit      = exact;
+  pool->pause_free = true;
+  std::stop_source cancel_retry;
+  auto holder = std::async(std::launch::async, gated);
+  REQUIRE(pool->entered.try_acquire_for(std::chrono::seconds(5)));
+  auto waiter = std::async(std::launch::async, [&] {
+    return read_sdk_deletions(plan.get(), 0, positions, 1, cancel_retry.get_token(), {}, &gate);
+  });
+  {
+    std::unique_lock retry_lock(pool->mutex);
+    REQUIRE(pool->refused.wait_for(
+      retry_lock, std::chrono::seconds(5), [&] { return pool->refusals == 1; }));
+  }
+  cancel_retry.request_stop();
+  pool->resume.release();
+  CHECK_THROWS_AS(waiter.get(), sirius::query_interrupted);
+  REQUIRE(holder.get().size() == 2);
+  CHECK(pool->refusals == 1);
+  pool->refusals = 0;
+  REQUIRE_FALSE(pool->timed_out);
+  CHECK(pool->CurrentUsage() == baseline);
+
   pool->limit = exact - 1;
   CHECK_THROWS_AS(load(), std::length_error);
   CHECK(pool->CurrentUsage() == baseline);
@@ -600,24 +624,41 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   // This pinned history index encodes a single Roaring32 run [0, 4).
   // Replace only the run container and its CRC32 in a private copy. A stale
   // checksum would exercise the CRC guard instead of the intended checks.
-  auto reject = [&](std::array<unsigned char, 12> tail, std::string_view reason) {
-    std::filesystem::copy_file(parked, index);
-    REQUIRE(std::filesystem::file_size(index) == 28);
-    std::ofstream out(index, std::ios::binary | std::ios::in | std::ios::out);
-    out.seekp(16);
-    out.write(reinterpret_cast<char const*>(tail.data()), tail.size());
-    out.close();
-    REQUIRE(out.good());
-    auto bad = file.ReadRowSelection();
-    REQUIRE_FALSE(bad.ok());
-    CHECK(bad.status().message().find(reason) != std::string::npos);
-    CHECK_THROWS_AS(read_sdk_deletions(d.get(), 0, positions, 1), std::runtime_error);
-    std::filesystem::remove(index);
-  };
+  auto reject =
+    [&](std::array<unsigned char, 12> tail, std::string_view reason, std::string_view classified) {
+      std::filesystem::copy_file(parked, index);
+      REQUIRE(std::filesystem::file_size(index) == 28);
+      std::ofstream out(index, std::ios::binary | std::ios::in | std::ios::out);
+      out.seekp(16);
+      out.write(reinterpret_cast<char const*>(tail.data()), tail.size());
+      out.close();
+      REQUIRE(out.good());
+      auto bad = file.ReadRowSelection();
+      REQUIRE_FALSE(bad.ok());
+      auto const raw = bad.status().message();
+      CHECK((raw.find(reason) != std::string::npos ||
+             (reason == "CRC" && raw.find("crc") != std::string::npos)));
+      try {
+        (void)read_sdk_deletions(d.get(), 0, positions, 1);
+        FAIL("corrupt DV index became visible");
+      } catch (std::runtime_error const& error) {
+        auto const msg = std::string_view(error.what());
+        CHECK(msg.starts_with("Paimon DV read failed: "));
+        CHECK(msg.find(classified) != std::string_view::npos);
+        CHECK(msg.find("private-table") == std::string_view::npos);
+      }
+      std::filesystem::remove(index);
+    };
   // [1, 5) contains the first position outside this four-row file.
-  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae}, "Invalid deletion vector positions");
+  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae},
+         "Invalid deletion vector positions",
+         "(invalid positions)");
   // [0, 3) is in bounds but disagrees with the declared cardinality of four.
-  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14}, "Deletion vector cardinality mismatch");
+  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14},
+         "Deletion vector cardinality mismatch",
+         "(cardinality mismatch)");
+  // A flipped checksum byte must report a static CRC label without leaking paths.
+  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xaf}, "CRC", "(CRC mismatch)");
   std::filesystem::rename(parked, index);
   auto recovered = read_sdk_deletions(d.get(), 0, positions, 1);
   REQUIRE(recovered.size() == 1);

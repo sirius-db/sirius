@@ -1,6 +1,9 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/paimon/deletion_visibility.hpp"
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+#include "op/scan/paimon/sdk_row_selection.hpp"
+#endif
 #include "sirius/exception.hpp"
 
 #include <cudf/column/column_factories.hpp>
@@ -8,6 +11,7 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
 
 #include <catch.hpp>
 
@@ -118,6 +122,81 @@ TEST_CASE("Paimon deletion vectors require a decision for each original file",
     CHECK(measure().host == 0);
     CHECK(measure().device == 0);
   }
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+  SECTION("row selection packing and 64-bit bounds")
+  {
+    using type = paimon::RowSelection::Type;
+    struct mock_bitmap {
+      std::vector<int64_t> values;
+      int64_t count{};
+      auto Begin() const { return values.begin(); }
+      auto End() const { return values.end(); }
+      int64_t Cardinality() const { return count; }
+    };
+    struct selection_input {
+      paimon::RowSelection::Type type;
+      std::optional<mock_bitmap> bitmap;
+    };
+    auto noop = [] {};
+    auto make = [](type kind, std::initializer_list<int64_t> pos, int64_t count = -2) {
+      mock_bitmap bm{pos, count == -2 ? static_cast<int64_t>(pos.size()) : count};
+      return selection_input{kind, std::move(bm)};
+    };
+
+    CHECK_FALSE(dv::pack_selection(selection_input{type::ALL, std::nullopt}, 10, 0, noop));
+    CHECK_THROWS_AS(dv::pack_selection(make(type::ALL, {}), 10, 2, noop), std::invalid_argument);
+    CHECK_THROWS_AS(dv::pack_selection(make(type::NONE, {}), 10, 2, noop), std::invalid_argument);
+    CHECK_THROWS_AS(dv::pack_selection(selection_input{type::NONE, std::nullopt}, 11, 1, noop),
+                    std::length_error);
+    CHECK(dv::pack_selection(selection_input{type::NONE, std::nullopt}, 11, 2, noop) ==
+          bitmap{0xff, 0x07});
+
+    CHECK_FALSE(dv::pack_selection(make(type::EXCLUDE, {}), 10, 0, noop));
+    CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {0}, 0), 10, 2, noop),
+                    std::invalid_argument);
+    CHECK_FALSE(dv::pack_selection(make(type::INCLUDE, {0, 1, 2, 3, 4}), 5, 0, noop));
+    CHECK_THROWS_AS(dv::pack_selection(make(type::INCLUDE, {0, 1, 2, 3, 5}, 5), 5, 1, noop),
+                    std::invalid_argument);
+
+    CHECK(dv::pack_selection(make(type::EXCLUDE, {1, 8}), 10, 2, noop) == bitmap{0x02, 0x01});
+    CHECK(dv::pack_selection(make(type::INCLUDE, {1, 8}), 10, 2, noop) == bitmap{0xfd, 0x02});
+    CHECK_THROWS_AS(dv::pack_selection(selection_input{type::INCLUDE, std::nullopt}, 10, 2, noop),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(dv::pack_selection(selection_input{type::EXCLUDE, std::nullopt}, 10, 2, noop),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(
+      dv::pack_selection(selection_input{static_cast<type>(99), std::nullopt}, 10, 2, noop),
+      std::invalid_argument);
+    for (int64_t bad_rows : {int64_t{0}, int64_t{-3}}) {
+      CHECK_THROWS_AS(
+        dv::pack_selection(selection_input{type::ALL, std::nullopt}, bad_rows, 2, noop),
+        std::invalid_argument);
+    }
+    CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {}, -1), 10, 2, noop),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(dv::pack_selection(make(type::EXCLUDE, {}, 11), 10, 2, noop),
+                    std::invalid_argument);
+    for (auto const& bad : {make(type::EXCLUDE, {-1}),
+                            make(type::EXCLUDE, {2, 2}),
+                            make(type::EXCLUDE, {3, 1}),
+                            make(type::EXCLUDE, {10}),
+                            make(type::EXCLUDE, {int64_t{1} << 33})}) {
+      CHECK_THROWS_AS(dv::pack_selection(bad, 10, 2, noop), std::invalid_argument);
+    }
+
+    std::vector<int64_t> large(4097);
+    std::iota(large.begin(), large.end(), int64_t{0});
+    selection_input cancellable{type::EXCLUDE, mock_bitmap{std::move(large), 4097}};
+    int checks = 0;
+    CHECK_THROWS_AS(dv::pack_selection(cancellable,
+                                       5000,
+                                       625,
+                                       [&] {
+                                         if (++checks == 3) throw sirius::query_interrupted{};
+                                       }),
+                    sirius::query_interrupted);
+  }
+#endif
 }
 
 TEST_CASE("Paimon charges only selected deletion bytes across disjoint batches",
@@ -318,6 +397,47 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
   CHECK(actual[0] == 1000);
   CHECK(actual[1] == 1255);
   CHECK(actual[3] == 1257);
+
+  // Verify high-survival 1M-row compaction under a tight limiting_resource_adaptor
+  // capped strictly to rounded mask + output column bytes (zero CUB scratch margin on mr).
+  constexpr int64_t large_rows = 1 << 20;
+  auto const round256          = [](std::size_t n) { return ((n + 255) / 256) * 256; };
+  values large_host(large_rows);
+  std::iota(large_host.begin(), large_host.end(), int64_t{0});
+  for (uint8_t pattern : {uint8_t{0x01}, uint8_t{0x00}}) {
+    CAPTURE(pattern);
+    bitmap large_bits(large_rows / 8, pattern);
+    large_bits.front() = 0x01;
+    std::vector<file_deletions> large_files{
+      {{"large_nullable", large_rows}, std::move(large_bits)}};
+    auto large_pos    = original(large_files, {{0, 0, large_rows}});
+    auto large_budget = measure_deletion_masks(large_pos, large_rows, large_files);
+    auto const mask_cap =
+      round256(large_budget.device - large_rows) + round256(static_cast<std::size_t>(large_rows));
+    auto const out_cap = round256(static_cast<std::size_t>(large_rows) * sizeof(int64_t)) +
+                         round256(static_cast<std::size_t>((large_rows + 7) / 8));
+    auto col = gpu.upload_column(large_host);
+    col->set_null_mask(
+      cudf::create_null_mask(large_rows, cudf::mask_state::ALL_VALID, gpu.stream, gpu.mr), 1);
+    cudf::set_null_mask(col->mutable_view().null_mask(), 1, 2, false, gpu.stream);
+    gpu.stream.synchronize();
+    std::vector<std::unique_ptr<cudf::column>> large_cols;
+    large_cols.push_back(std::move(col));
+    owning_table_view large_in{std::make_unique<cudf::table>(std::move(large_cols))};
+
+    rmm::mr::limiting_resource_adaptor cap{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{gpu.mr}, mask_cap + out_cap};
+    {
+      rmm::device_async_resource_ref capped_mr{cap};
+      auto compacted = apply_deletion_vectors(
+        std::move(large_in), large_pos, large_files, large_budget, gpu.stream, capped_mr);
+      auto const expected_rows = pattern == 0x01 ? (large_rows / 8) * 7 : (large_rows - 1);
+      REQUIRE(compacted.num_rows() == expected_rows);
+      CHECK(compacted.column(0).null_count() == 1);
+    }
+    gpu.stream.synchronize();
+    CHECK(cap.get_allocated_bytes() == 0);
+  }
 }
 
 TEST_CASE("Paimon deletion vectors use file positions across skipped groups and mixed files",
