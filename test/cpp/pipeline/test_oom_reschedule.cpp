@@ -1060,9 +1060,15 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
 {
   using namespace std::chrono_literals;
   namespace pl = sirius::pipeline;
-  enum class scenario { full, release, cancel, impossible };
-  auto const mode =
-    GENERATE(scenario::full, scenario::release, scenario::cancel, scenario::impossible);
+  enum class scenario { full, release, cancel, stop, drain, estimate, impossible, materialize };
+  auto const mode = GENERATE(scenario::full,
+                             scenario::release,
+                             scenario::cancel,
+                             scenario::stop,
+                             scenario::drain,
+                             scenario::estimate,
+                             scenario::impossible,
+                             scenario::materialize);
   CAPTURE(mode);
   struct observations {
     std::atomic<size_t> bypass{}, followers{}, early{}, requeues{};
@@ -1071,6 +1077,13 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
   struct scan_task final : oom_test_task_base {
     using oom_test_task_base::oom_test_task_base;
     size_t bytes{kReservationSize};
+    scenario mode{};
+    ~scan_task() override
+    {
+      // Emulate a final pipeline task committing success during destruction.
+      if ((mode == scenario::stop || mode == scenario::drain) && get_task_id() == 71)
+        get_completion_handler()->mark_completed();
+    }
     std::shared_ptr<observations> seen;
     pl::reservation_size_info get_estimated_reservation_size_info(
       cucascade::memory::memory_space const*) const override
@@ -1081,6 +1094,15 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
       pl::reservation_size_info info;
       info.reservation_size = bytes;
       if (get_task_id() != 70) info.paimon_scan_floor = bytes;
+      if (mode == scenario::estimate) {
+        info.retry_reservation_floor = bytes + 1;
+        info.reservation_size        = info.retry_reservation_floor;
+        info.paimon_scan_floor       = kReservationSize;
+      }
+      if (mode == scenario::materialize) {
+        info.bytes_to_materialize_input = 1;
+        ++info.reservation_size;
+      }
       return info;
     }
     void execute(::cuda::stream_ref) override
@@ -1111,6 +1133,7 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
   auto schedule = [&](uint64_t id, size_t bytes) {
     auto task = std::make_unique<scan_task>(
       id, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), state);
+    task->mode  = mode;
     task->seen  = seen;
     task->bytes = bytes;
     f.executor->schedule(std::move(task));
@@ -1124,12 +1147,15 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
   auto const id    = sirius::make_query_id(0);
   auto const limit = f.mem_space->get_max_memory();
   REQUIRE(limit > kReservationSize);
-  auto const blocked = mode == scenario::release || mode == scenario::cancel;
+  auto const blocked = mode == scenario::release || mode == scenario::cancel ||
+                       mode == scenario::stop || mode == scenario::drain;
   auto hold =
     blocked ? f.mem_space->make_reservation_or_null(limit - kReservationSize / 2) : nullptr;
   if (blocked) REQUIRE(hold);
   f.executor->start();
-  schedule(71, mode == scenario::impossible ? limit + 1 : kReservationSize);
+  auto bytes =
+    mode == scenario::estimate || mode == scenario::materialize ? limit : kReservationSize;
+  schedule(71, mode == scenario::impossible ? limit + 1 : bytes);
   constexpr size_t competitors = 20;
   if (blocked) {
     REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 1; }));
@@ -1138,7 +1164,14 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
     // larger scan waits. A timer must not repeatedly dispatch the blocked task.
     schedule(70, kReservationSize / 8);
     REQUIRE(until([&] { return seen->bypass.load() == 1; }));
-    if (mode == scenario::cancel) {
+    REQUIRE_NOTHROW(f.executor->validate_query_complete(sirius::make_query_id(1)));
+    REQUIRE_THROWS_WITH(f.executor->validate_query_complete(id),
+                        "Paimon scan still waiting at query completion");
+    if (mode == scenario::stop) {
+      f.executor->stop();
+    } else if (mode == scenario::drain) {
+      f.executor->visit_executors([](int, auto& executor) { executor.drain_and_wait(); });
+    } else if (mode == scenario::cancel) {
       f.completion->report_error("cancel while waiting");
       REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
     } else {
@@ -1158,7 +1191,10 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
     hold.reset();
   }
   REQUIRE(done.wait_for(10s) == std::future_status::ready);
-  if (mode == scenario::impossible) {
+  if (mode == scenario::stop || mode == scenario::drain) {
+    REQUIRE_THROWS_WITH(done.get(), "GPU executor stopped before Paimon scan admission");
+    REQUIRE_NOTHROW(f.executor->validate_query_complete(id));
+  } else if (mode == scenario::impossible || mode == scenario::materialize) {
     REQUIRE_THROWS_AS(done.get(), std::length_error);
   } else if (mode == scenario::cancel) {
     REQUIRE_THROWS_WITH(done.get(), "cancel while waiting");
@@ -1172,7 +1208,8 @@ TEST_CASE("Paimon scan admission returns the same task to the scheduler before e
   }
   sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, id);
   f.executor->stop();
-  REQUIRE(state->completed_count.load() ==
-          (mode == scenario::full || mode == scenario::release ? 1 : 0));
+  REQUIRE(
+    state->completed_count.load() ==
+    (mode == scenario::full || mode == scenario::release || mode == scenario::estimate ? 1 : 0));
   REQUIRE(f.mem_space->get_total_reserved_memory() == 0);
 }

@@ -1138,7 +1138,7 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
   // A scan_operator_input holds one split, including through composite wrappers.
   if (auto group = op::scan::paimon_parquet::append_input_identity(ls._input_data.get())) {
-    info.paimon_scan_floor = group->granted_device;
+    info.paimon_scan_floor = group->execution_bytes;
     info.paimon_scan_id    = group->scan_id;
     info.paimon_unit       = group->unit;
   }

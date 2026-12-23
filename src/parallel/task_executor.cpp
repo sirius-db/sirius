@@ -163,6 +163,7 @@ void itask_executor::quiesce_manager()
   _task_queue.interrupt();
   if (_manager_thread.joinable()) { _manager_thread.join(); }
   _bounded_pool->wait_all();
+  on_stopped();
 }
 
 void itask_executor::resume_manager()

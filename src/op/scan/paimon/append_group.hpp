@@ -134,7 +134,7 @@ inline void validate(append_split const& split,
     }
     if (f.schema_id < 0 || f.schema_id > split.schema_id ||
         (f.schema_id != split.schema_id && !split.mapped_append()) || f.row_count <= 0 ||
-        f.file_size < 12 || !f.path.starts_with('/') || f.path.find('\0') != std::string::npos ||
+        f.file_size <= 12 || !f.path.starts_with('/') || f.path.find('\0') != std::string::npos ||
         !paths.insert(f.path).second)
       throw std::invalid_argument("Unsupported Paimon append file");
   }
@@ -185,7 +185,7 @@ inline uint64_t partition_column_bytes(uint64_t rows)
 // for small files. Keep that upper bound through retirement, even on a cut.
 inline uint64_t footer_allowance(file const& f, group_limits limits)
 {
-  if (f.file_size < 12) throw std::invalid_argument("Invalid Parquet envelope");
+  if (f.file_size <= 12) throw std::invalid_argument("Invalid Parquet envelope");
   // Serialized metadata excludes the leading magic and the eight-byte trailer.
   return std::min<uint64_t>(f.file_size - 12, limits.footer_bytes_per_file);
 }
@@ -216,7 +216,8 @@ inline group_size next_group(std::span<file const> files,
       throw std::invalid_argument("Invalid file dimensions");
     // Never apply the first file's projection or typed constants to a
     // different layout. A shortened MERGE is rejected by whole_merge_group.
-    if (f.mapping != files.front().mapping) break;
+    // The same projected fields can hide a different unprojected schema.
+    if (f.schema_id != files.front().schema_id || f.mapping != files.front().mapping) break;
     if ((merge && g.files >= limits.files) ||
         (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
         uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||

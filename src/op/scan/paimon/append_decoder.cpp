@@ -276,9 +276,7 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       src.datasource =
         io::open_datasource(ctx, f.path, cucascade::io::open_hint::parquet_footer_probe);
     };
-    if (!layout) {
-      open();
-    } else if (!open_with_pressure(open, keep != 0, pressure)) {
+    if (!open_with_pressure(open, layout && keep != 0, pressure)) {
       check_stop(stop);
       shorten("fd");
       break;
@@ -487,7 +485,7 @@ class scheduled_group final : public scan_info {
                 value->split->snapshot_id,
                 value->split->admission == append_split::eligibility::raw_dv,
                 value->split->admission == append_split::eligibility::merge,
-                value->granted_device},
+                value->charge.device_bytes},
       value_(std::move(value))
   {
     set_contract_payload(identity_.contract, {}, {});
@@ -775,7 +773,6 @@ static gpu_ingestible::preparation_source make_source(
                       range       = hooks.range,
                       dv_capacity = hooks.dv_capacity_bytes,
                       available   = std::move(hooks.available),
-                      pending     = std::optional<append_progress::cursor>{},
                       start       = std::move(hooks.start_group),
                       finish      = std::move(hooks.finish_group),
 #ifdef SIRIUS_PAIMON_MOR
@@ -788,8 +785,11 @@ static gpu_ingestible::preparation_source make_source(
                       index   = size_t{},
                       first   = size_t{},
                       unit    = uint64_t{}]() mutable -> gpu_ingestible::metadata_claim {
+    // next() only peeks. A denied reservation must not pin the choice
+    // past a concurrently returned tail.
+    std::optional<append_progress::cursor> pending;
     if (progress) {
-      if (!pending) pending = progress->next(splits);
+      pending = progress->next(splits);
       if (!pending) {
         if (progress->finished(splits.size())) return {};
         return scan_manager::preparation_pending{};
@@ -935,9 +935,8 @@ static gpu_ingestible::preparation_source make_source(
                                  first,
                                  end = first + charge.files,
                                  tail,
-                                 chunks = group->projected_chunks,
-                                 runs   = group->row_groups] {
-            progress->publish({index, first, end}, tail, chunks, runs);
+                                 chunks = group->projected_chunks] {
+            progress->publish({index, first, end}, tail, chunks);
           };
         }
         if (!group->timings.empty()) {
@@ -952,7 +951,6 @@ static gpu_ingestible::preparation_source make_source(
     ++unit;
     if (progress) {
       progress->claimed(*pending, workload::of(charge));
-      pending.reset();
       return job;
     }
     first += charge.files;

@@ -19,13 +19,15 @@
 #include <rmm/cuda_device.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstdlib>
-#include <fstream>
 #include <sstream>
+#include <system_error>
 
 namespace sirius::op::scan::paimon_parquet {
 namespace {
@@ -57,10 +59,19 @@ struct validator final : split_validator {
 void write_event(char const* path, std::ostringstream& line)
 {
   line << R"(,"pid":)" << ::getpid() << "}\n";
-  std::ofstream sink(path, std::ios::app);
-  sink.exceptions(std::ios::failbit | std::ios::badbit);
-  sink << line.str();
-  sink.close();
+  if (!line) throw std::runtime_error("Cannot format Paimon trace");
+  auto record = std::move(line).str();
+  // Other scan and SQL workers append to the same local file. A buffered
+  // stream may split a record. Never append a short write's suffix later.
+  int fd = ::open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+  if (fd < 0) throw std::system_error(errno, std::generic_category(), "Open Paimon trace");
+  auto bytes = ::write(fd, record.data(), record.size());
+  auto error = errno;
+  int closed = ::close(fd);
+  if (bytes < 0) throw std::system_error(error, std::generic_category(), "Write Paimon trace");
+  if (static_cast<size_t>(bytes) != record.size())
+    throw std::runtime_error("Short Paimon trace write");
+  if (closed < 0) throw std::system_error(errno, std::generic_category(), "Close Paimon trace");
 }
 
 void trace_path(std::ostringstream& line, std::string const& path)

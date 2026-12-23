@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <format>
+#include <unordered_set>
 
 namespace sirius {
 namespace pipeline {
@@ -159,6 +160,27 @@ std::vector<sirius_pipeline*> sirius_pipeline::get_parents() const
     if (auto parent = weak_parent.lock()) { result.push_back(parent.get()); }
   }
   return result;
+}
+
+bool sirius_pipeline::feeds_join() const
+{
+  using type = op::SiriusPhysicalOperatorType;
+  auto join  = [](auto node) {
+    return node && (node->type == type::HASH_JOIN || node->type == type::NESTED_LOOP_JOIN);
+  };
+  if (join(sink)) return true;
+  // Repository wiring points from a producer to its consuming parents.
+  // A scan can feed either join port through PARTITION, CONCAT or other stages.
+  auto work = parents;
+  std::unordered_set<sirius_pipeline const*> seen;
+  while (!work.empty()) {
+    auto p = work.back().lock();
+    work.pop_back();
+    if (!p || !seen.insert(p.get()).second) continue;
+    if (join(p->source) || join(p->sink)) return true;
+    work.insert(work.end(), p->parents.begin(), p->parents.end());
+  }
+  return false;
 }
 
 void sirius_pipeline::clear_source() { batch_indexes.clear(); }

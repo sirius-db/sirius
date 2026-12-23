@@ -184,6 +184,8 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   [[nodiscard]] sirius::query_id_t get_query_id() const noexcept { return query_id_; }
   //! Returns the parent pipelines (pipelines that depend on this pipeline)
   std::vector<sirius_pipeline*> get_parents() const;
+  //! Whether work from this producer can unblock a downstream join.
+  [[nodiscard]] bool feeds_join() const;
 
   std::vector<op::sirius_physical_operator*> get_output_consumers() const;
 

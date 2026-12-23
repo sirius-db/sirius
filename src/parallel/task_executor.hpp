@@ -117,7 +117,7 @@ class itask_executor {
 
   /// Validate successful completion after publication settles. Never drops queued execution
   /// tasks or waits for workers; the owner uses the lifecycle work barrier afterward.
-  void validate_query_empty(sirius::query_id_t query_id);
+  virtual void validate_query_empty(sirius::query_id_t query_id);
 
   /// Discard this query's queued pool callables after publication settles, without waiting.
   /// Accepted staging tasks stay queued for their manager to preserve readiness handoffs.
@@ -176,10 +176,8 @@ class itask_executor {
   virtual void on_stop() {}
 
   /**
-   * @brief Called from stop() after the thread pool has been stopped.
-   *
-   * Override for any final cleanup (e.g. destroying a CUDA stream in
-   * downgrade_executor).
+   * @brief Called after the manager has joined and workers are idle, both
+   * on stop and on whole-executor drain. A drain may restart the manager.
    */
   virtual void on_stopped() {}
 

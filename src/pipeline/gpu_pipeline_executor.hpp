@@ -131,6 +131,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
    * @param task_creator Pointer to the task creator
    */
   void set_task_creator(creator::task_creator* task_creator);
+  void validate_query_empty(query_id_t query) override;
 
   /**
    * @brief Check if the internal task queue is empty.
@@ -217,6 +218,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
     std::unique_ptr<parallel::itask> task;
     scan_downgrade spill{};
   };
+  void fail_unsubmitted(pending_scan const& entry);
   void admission_loop(std::stop_token stop);
   void on_stopped() override;
   bool yield_to_older_scan(gpu_pipeline_task_local_state const& local);

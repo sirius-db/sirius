@@ -13,6 +13,7 @@
 #include <deque>
 #include <mutex>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace sirius::op::scan::paimon_parquet {
@@ -187,7 +188,7 @@ class append_progress {
     ++pending_;
   }
 
-  void publish(cursor from, workload tail, uint64_t chunks, uint64_t row_groups)
+  void publish(cursor from, workload tail, uint64_t chunks)
   {
     auto accepted = from.end - from.first - tail.files;
     std::lock_guard lock(mutex_);
@@ -202,9 +203,8 @@ class append_progress {
       remaining_.files += tail.files;
     }
     --pending_;
-    // Observed projected bytes and row-group fanout only affect future choices.
+    // Projected bytes already sum all row groups. Budget files against bytes per file.
     chunks_     = std::max<uint64_t>(1, chunks / accepted + (chunks % accepted != 0));
-    row_groups_ = std::max<uint64_t>(1, row_groups / accepted + (row_groups % accepted != 0));
     shortened_  = from.first < from.end ? accepted : SIZE_MAX;
   }
 
@@ -218,7 +218,7 @@ class append_progress {
   {
     std::lock_guard lock(mutex_);
     return std::max<uint64_t>(
-      1, std::min({workspace / chunks_, files / row_groups_, uint64_t(shortened_)}));
+      1, std::min({workspace / chunks_, uint64_t(files), uint64_t(shortened_)}));
   }
 
  private:
@@ -227,7 +227,7 @@ class append_progress {
   std::deque<cursor> tails_;
   size_t next_{}, first_{}, pending_{};
   size_t shortened_{SIZE_MAX};
-  uint64_t chunks_{1}, row_groups_{1};
+  uint64_t chunks_{1};
 };
 
 // Equal shares of projected fixed-width rows (including the DV pass),
@@ -350,6 +350,9 @@ bool open_with_pressure(Open open, bool can_cut, open_pressure& pressure)
       if (can_cut) return false;
       if (pressure.retries) throw;
       ++pressure.retries;
+      // Give a retiring owner a chance to close. Never sleep holding a
+      // partial descriptor or wait for a release that may depend on us.
+      std::this_thread::yield();
     }
   }
 }

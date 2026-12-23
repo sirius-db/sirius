@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "op/scan/paimon/append_packing.hpp"
+#include "op/scan/paimon/field_mapping.hpp"
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
 #endif
@@ -18,6 +19,51 @@ append_split example()
           {{7, "price", 12, 2, true}, {1, "key", 0, 0, false}},
           {{"/p/a", 90, 17, 4}, {"/p/b", 110, 11, 4}, {"/p/c", 95, 19, 4}},
           append_split::eligibility::independent_append};
+}
+
+TEST_CASE("Paimon admission separates historical schemas with equal projections",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto s             = example();
+  s.projection_count = 1;
+  for (auto& f : s.files)
+    f.mapping = {{s.fields.front(), s.fields.front()}};
+  s.files.front().schema_id = 3;
+  group_limits limits{8, 4096, 4096, 1 << 20, 256, 512};
+  REQUIRE_NOTHROW(validate(s));
+  REQUIRE(next_group(s.files, 1, limits).files == 1);
+  REQUIRE(next_group(std::span{s.files}.subspan(1), 1, limits).files == 2);
+}
+
+TEST_CASE("Paimon rejects empty footer envelopes at admission",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto s                    = example();
+  s.files.front().file_size = 12;
+  CHECK_THROWS_AS(validate(s), std::invalid_argument);
+  CHECK_THROWS_AS(footer_allowance(s.files.front(), {}), std::invalid_argument);
+  s.files.front().file_size = 13;
+  group_limits limits{};
+  limits.footer_bytes_per_file = 1;
+  CHECK(footer_allowance(s.files.front(), limits) == 1);
+}
+
+TEST_CASE("Paimon NULL mappings require unambiguous footer evidence",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  struct column {
+    std::string name;
+    std::optional<int32_t> field_id;
+  };
+  file_mapping mapping{{example().fields.front(), null_value{}}};
+  std::vector<column> footer{{"price", 5}};
+  CHECK(decode_order(mapping, footer, true).empty());
+  footer.front().field_id = 7;
+  CHECK_THROWS_AS(decode_order(mapping, footer, true), std::invalid_argument);
+  footer.front().field_id.reset();
+  CHECK_THROWS_AS(decode_order(mapping, footer, false), std::invalid_argument);
+  footer.front().name = "other";
+  CHECK(decode_order(mapping, footer, false).empty());
 }
 
 #ifdef SIRIUS_PAIMON_DV
@@ -570,8 +616,8 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
   REQUIRE(last.first == 8);
   b.end = 8;
   a.end = 4;
-  progress.publish(b, work(0), 512, 4);
-  progress.publish(a, work(2), 256, 2);
+  progress.publish(b, work(0), 512);
+  progress.publish(a, work(2), 256);
   REQUIRE(progress.remaining().files == 3);
   REQUIRE(progress.remaining().bytes == 270);
   progress.claimed(last, work(1));
@@ -581,10 +627,10 @@ TEST_CASE("Paimon packs independent splits and resumes exactly once at a chunk b
   REQUIRE(reads[tail.index]->files[tail.first].path == "/p/2");
   progress.claimed(tail, work(2));
   REQUIRE_FALSE(progress.next(reads));
-  progress.publish(last, work(0), 128, 1);
+  progress.publish(last, work(0), 128);
   REQUIRE_FALSE(progress.finished(1));
-  REQUIRE_THROWS_AS(progress.publish(tail, work(2), 0, 0), std::logic_error);
-  progress.publish(tail, work(0), 256, 2);
+  REQUIRE_THROWS_AS(progress.publish(tail, work(2), 0), std::logic_error);
+  progress.publish(tail, work(0), 256);
   REQUIRE(progress.finished(1));
   REQUIRE(progress.remaining().rows == 0);
   for (auto route : {append_split::eligibility::merge, append_split::eligibility::raw_dv}) {
@@ -700,7 +746,7 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
       auto group = pick(progress, first);
       REQUIRE(group.files == width);
       progress.claimed({0, first, 60}, workload::of(group));
-      progress.publish({0, first, first + width}, {}, 128 * width, width);
+      progress.publish({0, first, first + width}, {}, 128 * width);
       first += width;
     }
     REQUIRE(progress.finished(1));
@@ -708,13 +754,21 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     limits.workspace_bytes = 256;
     REQUIRE(choose(48).files == 6);
   }
+  SECTION("file shares are limited by projected bytes, not row group count")
+  {
+    append_progress progress({60 * 1024, 6000, 0, 60});
+    progress.claimed({0, 0, 60}, workload::of(before));
+    progress.publish({0, 0, 30}, {}, 30 * 128);
+    CHECK(progress.forecast(15 * 128, 15) == 15);
+    CHECK(progress.forecast(3 * 128, 15) == 3);
+  }
   SECTION("completion changes only unclaimed widths")
   {
     append_progress progress({60 * 1024, 6000, 0, 60});
     progress.claimed({0, 0, 60}, workload::of(before));
     free.positions = 2;
     REQUIRE(pick(progress, 30).files == 15);
-    progress.publish({0, 0, 30}, {24 * 1024, 2400, 0, 24}, limits.workspace_bytes, 12);
+    progress.publish({0, 0, 30}, {24 * 1024, 2400, 0, 24}, limits.workspace_bytes);
     REQUIRE(progress.remaining().files == 54);
     REQUIRE(pick(progress, 30).files == 5);
     REQUIRE(before.files == 30);

@@ -14,7 +14,9 @@ struct append_group_identity {
   int64_t snapshot_id;
   bool raw_dv{};
   bool merge{};
-  uint64_t granted_device{};
+  // Final prefix including workspace, reduction, delivery and partitions.
+  // The separate query lease still owns the original, possibly larger grant.
+  uint64_t execution_bytes{};
 };
 std::optional<append_group_identity> append_identity(scan_info const&) noexcept;
 std::unique_ptr<batch_coalescer> make_append_coalescer(size_t bytes);

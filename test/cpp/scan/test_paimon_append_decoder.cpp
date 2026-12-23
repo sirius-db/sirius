@@ -1501,7 +1501,7 @@ TEST_CASE("Paimon independent reads finish in reverse order without losing a sho
   auto const& info = metadata(*first);
   REQUIRE(append_identity(info)->unit == 0);
   REQUIRE(info.preparation_bytes() == grant.host_bytes);
-  REQUIRE(append_identity(info)->granted_device == grant.device_bytes);
+  REQUIRE(append_identity(info)->execution_bytes <= grant.device_bytes);
   if (packed) REQUIRE(run.pressure.try_acquire_for(10s));
   rmm::cuda_stream stream;
   auto mr = cudf::get_current_device_resource_ref();
@@ -1511,7 +1511,9 @@ TEST_CASE("Paimon independent reads finish in reverse order without losing a sho
     auto a = decode_scheduled(info, 42, 17, stream, mr, {}, left.get());
     REQUIRE(a->source().charge.files == (packed ? 1 : 2));
     REQUIRE(a->source().granted_device == grant.device_bytes);
-    REQUIRE(append_identity(info)->granted_device == grant.device_bytes);
+    REQUIRE(append_identity(info)->execution_bytes == a->source().charge.device_bytes);
+    REQUIRE((append_identity(info)->execution_bytes < grant.device_bytes) == packed);
+    REQUIRE(a->source().charge.decode_bytes() >= f.limits.workspace_bytes);
     check_output(*a, *f.split, 0);
   }
   if (packed) {
@@ -2047,6 +2049,34 @@ struct failing_append_reader final : sirius::op::sirius_physical_operator {
     throw std::logic_error("missed append copy fault");
   }
 };
+
+TEST_CASE("Paimon admission follows producer wiring to a join source",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  namespace pl = sirius::pipeline;
+  using type   = sirius::op::SiriusPhysicalOperatorType;
+  failing_append_reader input(nullptr, false), concat(nullptr, false), join(nullptr, false);
+  input.type    = type::PARTITION;
+  concat.type   = type::CONCAT;
+  join.type     = GENERATE(type::HASH_JOIN, type::NESTED_LOOP_JOIN);
+  auto pipeline = [](auto& op) {
+    auto p = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
+    pl::sirius_pipeline_build_state build;
+    build.add_pipeline_operator(*p, op);
+    p->is_ready();
+    return p;
+  };
+  auto scan   = pipeline(input);
+  auto bridge = pipeline(concat);
+  bridge->add_dependency(scan);
+  CHECK_FALSE(scan->feeds_join());
+  {
+    auto consumer = pipeline(join);
+    consumer->add_dependency(bridge);
+    CHECK(scan->feeds_join());
+  }
+  CHECK_FALSE(scan->feeds_join());
+}
 
 void check_retry(bool launch,
                  group_limits limits,

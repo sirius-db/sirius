@@ -168,6 +168,23 @@ bool gpu_pipeline_executor::yield_to_older_scan(gpu_pipeline_task_local_state co
          std::chrono::steady_clock::now() - first->since >= std::chrono::milliseconds{50};
 }
 
+void gpu_pipeline_executor::validate_query_empty(query_id_t query)
+{
+  itask_executor::validate_query_empty(query);
+  std::lock_guard lock(_release_mutex);
+  for (auto const& entry : _pending) {
+    if (entry->query == query)
+      throw std::runtime_error("Paimon scan still waiting at query completion");
+  }
+}
+
+void gpu_pipeline_executor::fail_unsubmitted(pending_scan const& entry)
+{
+  if (!entry.stop.stop_requested() && _query_lifecycle.accepts_work(entry.query) &&
+      entry.completion)
+    entry.completion->report_error("GPU executor stopped before Paimon scan admission");
+}
+
 void gpu_pipeline_executor::on_stopped()
 {
   // The manager has joined. Destroy callbacks and query leases outside the lock.
@@ -175,9 +192,16 @@ void gpu_pipeline_executor::on_stopped()
     _admission_thread.request_stop();
     _admission_thread.join();
   }
-  _pending.clear();
-  _oldest.reset();
-  _waiting_for_release = false;
+  decltype(_pending) abandoned;
+  {
+    std::lock_guard lock(_release_mutex);
+    abandoned.swap(_pending);
+    _oldest.reset();
+    _waiting_for_release = false;
+  }
+  // Task destruction can finalize the last pipeline and signal success.
+  for (auto const& entry : abandoned)
+    fail_unsubmitted(*entry);
 }
 
 bool scan_downgrade::settled(clock::time_point now)
@@ -265,8 +289,8 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
       _waiting_for_release = !_pending.empty();
       lock.unlock();
       selected->activity.reset();
-      if (!drop && _running.load() && !selected->stop.stop_requested() &&
-          _query_lifecycle.accepts_work(selected->query)) {
+      if (!drop && !shutdown.stop_requested() && _running.load() &&
+          !selected->stop.stop_requested() && _query_lifecycle.accepts_work(selected->query)) {
         try {
           _task_creator->reschedule(std::move(selected->task));
           dispatched = true;
@@ -274,6 +298,8 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
           _query_lifecycle.report_failure(std::current_exception(), selected->query);
           if (selected->completion) selected->completion->report_error(std::current_exception());
         }
+      } else if (!drop) {
+        fail_unsubmitted(*selected);
       }
       selected.reset();
       lock.lock();
@@ -329,7 +355,12 @@ void gpu_pipeline_executor::process_task(
       });
     };
     if (!paimon) reserving();
-    if (paimon && bytes_needs > _memory_space->get_max_memory())
+    // Only the accepted scan and its materialization are mandatory. A
+    // cold estimate or exponential pre-take retry can exceed capacity.
+    auto const capacity = _memory_space->get_max_memory();
+    if (paimon && (reservation_info.paimon_scan_floor > capacity ||
+                   reservation_info.bytes_to_materialize_input >
+                     capacity - reservation_info.paimon_scan_floor))
       throw std::length_error(std::format(
         "Paimon scan {} unit {} needs {} bytes, capacity {} (scan {}, materialize {}, retry {})",
         reservation_info.paimon_scan_id,
@@ -380,13 +411,10 @@ void gpu_pipeline_executor::process_task(
     auto const epoch = paimon ? _release_epoch.load() : 0;
     // A join build/probe can be the only way to release retained data.
     // Downstream non-scan tasks and the downgrade executor bypass this path.
-    auto const join_input =
-      paimon && pipe && pipe->get_sink() &&
-      (pipe->get_sink()->type == op::SiriusPhysicalOperatorType::HASH_JOIN ||
-       pipe->get_sink()->type == op::SiriusPhysicalOperatorType::NESTED_LOOP_JOIN);
-    auto const yield =
-      paimon && !join_input &&
-      yield_to_older_scan(gpu_task->local_state()->cast<gpu_pipeline_task_local_state>());
+    auto const older =
+      paimon && yield_to_older_scan(gpu_task->local_state()->cast<gpu_pipeline_task_local_state>());
+    // Walk the graph only on contention. Save the result for parked work too.
+    auto const yield = older && !(pipe && pipe->feeds_join());
     auto reservation = yield ? nullptr : _memory_space->make_reservation_or_null(bytes_needs);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
     if (!reservation || reservation->size() < bytes_needs) {
@@ -409,6 +437,17 @@ void gpu_pipeline_executor::process_task(
           .preferred_device_id = _memory_space->get_device_id(),
           .manager_thread      = {manager_thread_handle.id()},
         });
+        // Give a ready peer one opportunity before parking. Never unpin
+        // device-local work or bypass a restricted query's admission clamp.
+        if (!yield && !local.paimon_ticket && !local.paimon_rematched &&
+            !gpu_task->get_preferred_device_id() &&
+            _task_creator->get_active_gpu_ids(query_id).size() > 1) {
+          local.paimon_rematched = true;
+          memory_wait_activity.reset();
+          _task_creator->reschedule(std::move(pipeline_task));
+          return;
+        }
+        auto const join_input = older ? !yield : pipe && pipe->feeds_join();
         if (!local.paimon_ticket) {
           local.paimon_ticket = std::make_shared<ticket const>(
             ticket{++_next_ticket, std::chrono::steady_clock::now()});

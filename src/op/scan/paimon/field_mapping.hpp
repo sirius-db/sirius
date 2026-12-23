@@ -8,7 +8,8 @@
 namespace sirius::op::scan::paimon_parquet {
 // Select in footer order so readers preserving either file order or request
 // order return the same array. Each element identifies its logical slot.
-// A retired column with the same name as a NULL_VALUE is never selected.
+// An explicit different ID distinguishes a retired namesake from the
+// NULL_VALUE target. Without IDs an ambiguous namesake must be refused.
 inline std::vector<size_t> decode_order(file_mapping const& mapping,
                                         auto const& footer,
                                         bool require_ids)
@@ -22,7 +23,7 @@ inline std::vector<size_t> decode_order(file_mapping const& mapping,
       auto writer = std::get_if<field>(&mapping[i].from);
       if (!writer) {
         if (std::holds_alternative<null_value>(mapping[i].from) &&
-            c.field_id == mapping[i].target.id)
+            (require_ids ? c.field_id == mapping[i].target.id : c.name == mapping[i].target.name))
           throw std::invalid_argument("Paimon NULL field present in footer");
         continue;
       }
