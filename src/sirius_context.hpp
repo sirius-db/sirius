@@ -651,10 +651,6 @@ class SiriusContext : public ClientContextState {
                                     PreparedStatementData& prepared_statement,
                                     PreparedStatementMode mode) final;
 
-  // Called only by the first source task. False selects the original bound CPU plan.
-  bool prepare_paimon(ExecutionContext& execution,
-                      const sirius::transparent::PhysicalSiriusExecution& op);
-
   /// \brief Called on each execute of a reusable prepared statement. Requests a
   /// rebind for Sirius-backed plans so GPU eligibility is re-decided with current
   /// stats.
@@ -855,6 +851,7 @@ class SiriusContext : public ClientContextState {
 
    private:
     friend class StandaloneQueryScope;
+    friend class SiriusContext;
     AdmittedQuery(SiriusContext& runtime,
                   sirius::exec::query_admission::permit permit,
                   std::function<bool()> interrupted)
@@ -866,6 +863,10 @@ class SiriusContext : public ClientContextState {
     sirius::exec::query_admission::permit permit_;
     std::function<bool()> interrupted_;
   };
+
+  // First pull only. An empty result selects the original bound CPU plan.
+  std::optional<AdmittedQuery> prepare_paimon(
+    ExecutionContext& execution, const sirius::transparent::PhysicalSiriusExecution& op);
 
   /// Owns a registered execution until finish or the noexcept unwind backstop. Workers can
   /// call query_id and report_failure concurrently while ownership is stable. Synchronize
@@ -899,6 +900,7 @@ class SiriusContext : public ClientContextState {
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
       std::optional<sirius::exec::cancel_token> token = std::nullopt);
+    StandaloneQueryScope(AdmittedQuery&& admitted, ClientContext& context, std::string_view label);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;
@@ -1205,6 +1207,8 @@ class SiriusContext : public ClientContextState {
   sirius::exec::query_admission admission_;
   // Separate from execution permits. Only native Paimon uses a HOST planning queue.
   std::unique_ptr<sirius::exec::query_admission> paimon_admission_;
+  // Serialize the HOST snapshot through the grant check, never SDK planning.
+  std::unique_ptr<sirius::exec::query_admission> paimon_grant_;
   // See runtime_health: latched when a mandatory cleanup step fails.
   std::atomic<bool> runtime_unavailable_{false};
   void release_resources() noexcept;

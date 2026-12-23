@@ -23,6 +23,7 @@ namespace sirius::transparent {
 // Exists only for an instrumented statement. Scan tasks publish their own
 // actual input kind, after which the settled result supplies the output count.
 struct paimon_trace {
+  static void append(char const* path, char const* line);
   uint64_t query{}, execution{};
   std::atomic<uint64_t> raw{}, other{}, native{}, arrow{};
   // Installed before execution. Observers retain counters, never a plan or grant.

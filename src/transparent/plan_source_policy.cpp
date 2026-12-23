@@ -30,6 +30,7 @@
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/operator/scan/physical_table_scan.hpp>
+#include <duckdb/parser/expression/between_expression.hpp>
 #include <duckdb/parser/expression/function_expression.hpp>
 #include <duckdb/parser/expression/subquery_expression.hpp>
 #include <duckdb/parser/parsed_expression_iterator.hpp>
@@ -58,7 +59,12 @@ struct paimon_syntax {
   bool has_and                   = false;
   bool unknown                   = false;
 
-  void inspect(duckdb::SQLStatement& statement)
+  struct scope {
+    duckdb::QueryNode& node;
+    scope const* parent;
+  };
+
+  void inspect(duckdb::SQLStatement& statement, scope const* parent = nullptr)
   {
     using namespace duckdb;
     QueryNode* root = nullptr;
@@ -69,12 +75,17 @@ struct paimon_syntax {
     else if (statement.type == StatementType::PREPARE_STATEMENT)
       return inspect(*statement.Cast<PrepareStatement>().statement);
     if (!root) return;
+    scope local{*root, parent};
+    // A positive WHERE root cannot be referenced as a SELECT alias.
+    auto const* where = root->type == QueryNodeType::SELECT_NODE
+                          ? root->Cast<SelectNode>().where_clause.get()
+                          : nullptr;
     std::function<void(unique_ptr<ParsedExpression>&)> visit =
       [&](unique_ptr<ParsedExpression>& expr) {
         if (!expr) return;
         if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
           auto& subquery = expr->Cast<SubqueryExpression>().SubqueryMutable();
-          if (subquery) inspect(*subquery);
+          if (subquery) inspect(*subquery, &local);
         }
         // Operators and ordinary functions can both resolve to macros.
         // Resolve catalog kinds, without invoking the binder or the scan.
@@ -98,15 +109,31 @@ struct paimon_syntax {
         // SELECT aliases can move an AND under a NOT during binding.
         // Once the scan is opaque their original locations prove nothing.
         has_not |= expr->GetExpressionType() == ExpressionType::OPERATOR_NOT;
-        has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+        // DuckDB expands BETWEEN with a column input into an AND at bind time.
+        // Even an alias can resolve to a column, so include it before binding.
+        has_and |= expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+                   (expr.get() != where && expr->GetExpressionClass() == ExpressionClass::BETWEEN &&
+                    expr->Cast<BetweenExpression>().Input().GetExpressionClass() !=
+                      ExpressionClass::CONSTANT);
         ParsedExpressionIterator::EnumerateChildren(*expr, visit);
       };
     ParsedExpressionIterator::EnumerateQueryNodeChildren(*root, visit, [&](TableRef& ref) {
       if (ref.type == TableReferenceType::BASE_TABLE) {
-        auto& table = ref.Cast<BaseTableRef>();
-        if (!table.GetQualifiedName().Schema().empty() ||
-            !table.GetQualifiedName().Catalog().empty() ||
-            !root->cte_map.map.contains(table.Table()))
+        auto& table      = ref.Cast<BaseTableRef>();
+        auto const& name = table.GetQualifiedName();
+        if (!name.Schema().empty() || !name.Catalog().empty()) {
+          unknown = true;
+          return;
+        }
+        if (root->cte_map.map.contains(table.Table())) return;
+        auto outer = parent;
+        while (outer && !outer->node.cte_map.map.contains(table.Table()))
+          outer = outer->parent;
+        // A name in an enclosing WITH may also resolve to a view inside
+        // its own definition. Syntax alone cannot distinguish that case.
+        if (!outer || (context && Catalog::GetEntry(*context,
+                                                    EntryLookupInfo(CatalogType::TABLE_ENTRY, name),
+                                                    OnEntryNotFound::RETURN_NULL)))
           unknown = true;
       }
       if (ref.type != TableReferenceType::TABLE_FUNCTION) return;

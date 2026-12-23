@@ -15,6 +15,8 @@ struct paimon_sql_request;
 void admit_paimon_query(duckdb::LogicalOperator&,
                         size_t,
                         duckdb::ClientContext&,
+                        bool buffered,
+                        std::shared_ptr<void>,
                         std::shared_ptr<void>);
 connector const* lookup_paimon(duckdb::BoundTableFunction const&,
                                duckdb::FunctionData const*,

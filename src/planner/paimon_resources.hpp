@@ -51,6 +51,16 @@ struct paimon_resources {
   struct file_budget {
     size_t live_groups;
     uint64_t handles;
+
+    // MERGE starts with the scan's entire allowance. Only the SDK knows
+    // the widest indivisible split. Running and retiring groups also own FDs.
+    file_budget for_merge(size_t width) const
+    {
+      if (!width || !live_groups || width > handles / 2)
+        throw std::invalid_argument("Invalid Paimon MERGE handle demand");
+      auto live = std::min<uint64_t>(live_groups, handles / 2 / width);
+      return {live, handles / live};
+    }
   };
 
   struct statement_files {
@@ -110,14 +120,12 @@ struct paimon_resources {
     auto total         = result.query_limit - dv;
     auto raw           = scans - merges;
     auto positions     = memory::saturating_add(execution_slots, window);
-    // Divide each scan's own share into live positions. Do not split a
-    // position further if a legal group could need all of its handles.
+    // Each nonempty group opens at least one file. Defer dividing the
+    // MERGE allowance until the complete split widths are available.
     if (merges) {
       auto each =
         std::max(total / scans, std::min<uint64_t>(protected_opens, (total - 2 * raw) / merges));
-      constexpr auto peak = 2 * (merge_host / (merge_footer + 1));
-      auto live           = std::min(positions, std::max<size_t>(1, each / peak));
-      result.merge        = {live, each / live};
+      result.merge = {std::min(positions, each / 2), each};
       total -= each * merges;
     }
     if (raw) {

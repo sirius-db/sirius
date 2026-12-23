@@ -305,20 +305,30 @@ void paimon_sql_request::check_optimized(duckdb::LogicalOperator& plan,
     try {
       found->field_ids = project(scan, found->schema);
       // No SDK calls until physical correspondence and statement admission.
-      if (!found->refusal)
-        found->refusal = current->snapshot_id ? "missing split eligibility" : "empty at bind";
+      if (!found->refusal && !current->snapshot_id) found->refusal = "empty at bind";
     } catch (unsupported_field const&) {
       if (!found->refusal) found->refusal = "unsupported projection or field type";
     }
   });
 }
 
+[[noreturn]] void paimon_sql_request::decline_copy(char const* reason)
+{
+  copy_refusal = reason;
+  throw duckdb::NotImplementedException(reason);
+}
+
 std::string paimon_sql_request::diagnostic() const
 {
   std::string result;
-  for (size_t i = 0; i < inputs.size(); ++i)
-    result += " [input " + std::to_string(i) + ": " +
-              (inputs[i].refusal ? inputs[i].refusal : "no optimized binding") + "]";
+  if (!copy_refusal.empty()) result = " [" + copy_refusal + "]";
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto const& in = inputs[i];
+    auto reason    = in.refusal;
+    if (!reason && in.field_ids.empty()) reason = "no optimized binding";
+    if (!reason && copy_refusal.empty()) reason = "missing split eligibility";
+    if (reason) result += " [input " + std::to_string(i) + ": " + reason + "]";
+  }
   return result;
 }
 }  // namespace sirius::planner

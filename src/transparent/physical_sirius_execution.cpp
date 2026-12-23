@@ -277,11 +277,13 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
   // A failed BEGIN can leave the physical operator alive in an unpolled
   // Submit result. Own the one-shot native plan on this task's stack.
+  std::optional<duckdb::SiriusContext::AdmittedQuery> admitted;
   decltype(validated_sirius_plan_) native;
   if (!state.result && contains_paimon_scan(source_policy_)) {
-    if (!state.sirius_context)
-      throw duckdb::InvalidInputException("Missing Paimon runtime");
-    if (state.sirius_context->prepare_paimon(context, *this)) {
+    if (!state.sirius_context) throw duckdb::InvalidInputException("Missing Paimon runtime");
+    auto prepared = state.sirius_context->prepare_paimon(context, *this);
+    if (prepared) {
+      admitted.emplace(std::move(*prepared));
       native = std::move(validated_sirius_plan_);
     } else {
       duckdb::SiriusContext::CpuFallbackGuard guard(context.client);
@@ -334,7 +336,14 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
             !mark_unavailable.IsNull() && mark_unavailable.GetValue<bool>()) {
           state.sirius_context->mark_runtime_unavailable();
         }
-        window.emplace(*state.sirius_context, context.client, "transparent_execution");
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+        if (admitted) {
+          window.emplace(std::move(*admitted), context.client, "transparent_execution");
+        } else
+#endif
+        {
+          window.emplace(*state.sirius_context, context.client, "transparent_execution");
+        }
       }
       if (!validated && !logical_plan_ && query_sql_.empty()) {
         throw duckdb::ExecutorException(

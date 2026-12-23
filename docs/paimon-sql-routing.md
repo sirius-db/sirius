@@ -65,7 +65,8 @@ names on the bound scan by ordinal before predicate pushdown. SQL output
 names and the complete filter remain in place. The check supports at most
 64 fields. When the provider cannot be authenticated, Sirius leaves its
 callbacks untouched. Filtered aliases, potentially negated conjunctions
-and opaque predicates that cannot be checked are rejected. A safe scan
+(including a column BETWEEN that binds as an AND) and opaque predicates
+that cannot be checked are rejected. A safe scan
 may use the original CPU plan when fallback is enabled.
 The signed provider also [partially converts negated conjunctions](https://github.com/polardb/duckdb-paimon/issues/158).
 For the verified scan, Sirius withholds filters containing an AND under
@@ -100,9 +101,17 @@ An undriven DuckDB submission keeps the bound logical plan without reserving
 HOST memory. The first source task waits in a cancellable FIFO before
 sizing its HOST reservation. At most `max_concurrent_queries` such statements
 per runtime can size or hold a reservation. The scans in a statement share
-one place until the last reference releases the reservation. Waiting takes
-neither a GPU execution slot nor a planning permit. Other sources do not
-enter this queue. The queue does not guarantee memory availability.
+one place until the last reference releases the reservation. Only Paimon
+enters this FIFO. Its next step is to acquire the normal execution slot
+before requesting HOST memory. The same slot excludes maintenance and
+opens the execution window without a second wait. SDK planning occupies
+that slot, which can delay other queries. No window opens on a refusal.
+
+Within a runtime, only one Paimon statement at a time may size its grant
+and check the allocator's response. This turn ends before SDK planning.
+Other HOST consumers may still change the balance. Admission and SDK
+planning check for a closed DuckDB result buffer as well as interruption.
+A blocking SDK call must return before cooperative cancellation can finish.
 
 Sirius requests one HOST reservation before the SDK returns the file plan.
 It limits each HOST space by its stop and trigger thresholds and leaves at
@@ -141,13 +150,14 @@ need both buffered and direct descriptors. When a query includes deletion
 vectors, each live independent group also has room for an index open.
 Other processes or threads can still cause a later open to fail.
 
-Merge-on-read admits only complete groups. Before planning, each file
-accounts for a 2 MiB footer allowance and positive input bytes within an
-80 MiB HOST budget. When dividing handles, Sirius first protects room for the
-footers that can accompany the full 64 MiB compressed input. It shares
-the remaining handles across scans. Within a merge scan, each concurrent
-group needs room for the widest possible split or takes the scan's entire
-share. After planning, the widest actual split must fit two handles per file.
+Merge-on-read admits only complete groups. The per-file footer allowance
+is bounded by both 2 MiB and the possible footer extent. The HOST limit
+is the smaller of 80 MiB and the statement input budget. Before planning,
+Sirius protects a share for the full 64 MiB compressed input with maximum
+footer allowances and distributes remaining handles among scans. For each
+merge scan it then divides the scan's share by twice the widest actual
+split's file count to bound live groups. Running and retiring groups keep
+their slots until their final leases are released.
 Each nonempty ordered run must use distinct files from its split, and
 together the runs must cover all files. The decoder still enforces the
 64 MiB compressed input limit and a 1440 MiB device limit including
@@ -157,7 +167,7 @@ Independent reads retain the 2 MiB serialized footer check. The per-file allowan
 is capped by the file's possible footer extent and does not measure parser
 memory.
 
-Independent preparation shares the metadata pool's permitted CPUs, SQL
+Preparation shares the metadata pool's permitted CPUs, SQL
 threads and workers among concurrent queries and scans. The configured
 lookahead, metadata job limit, execution slots and file handles also bound
 the window. Each nonempty scan has at least one queue position. After

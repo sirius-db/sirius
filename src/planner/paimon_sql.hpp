@@ -42,6 +42,9 @@ struct paimon_sql_request {
     std::map<int32_t, int64_t> partition_equals(duckdb::LogicalOperator const* parent) const;
   };
   std::vector<input> inputs;
+  // Only adapter-owned diagnostics. Never expose SQL, paths or SDK errors.
+  std::string copy_refusal;
+  [[noreturn]] void decline_copy(char const* reason);
   // Set on the planner thread before the first native preparation request.
   bool preparation_started = false;
 

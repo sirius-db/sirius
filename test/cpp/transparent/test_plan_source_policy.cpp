@@ -24,6 +24,7 @@
 #include "planner/connector_registry.hpp"
 #if defined(SIRIUS_PAIMON_NATIVE_SCAN) && defined(SIRIUS_PAIMON_MOR)
 #include "op/scan/paimon/merge_admission.hpp"
+#include "op/scan/paimon/paimon_query_budget.hpp"
 #include "planner/paimon_merge_limits.hpp"
 #endif
 #include "planner/paimon_resources.hpp"
@@ -1389,6 +1390,19 @@ TEST_CASE("Runtime failure during lifecycle registration preserves CPU fallback"
 }
 #endif
 
+TEST_CASE("Paimon copy diagnostics retain input refusals without guessing split eligibility",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  sirius::planner::paimon_sql_request request;
+  request.inputs.push_back({0, {}, {}, {0}, nullptr});
+  request.inputs.push_back({1, {}, {}, {}, "partitioned table"});
+  CHECK(request.diagnostic() ==
+        " [input 0: missing split eligibility] [input 1: partitioned table]");
+  CHECK_THROWS_AS(request.decline_copy("Paimon requires a scan leaf"),
+                  duckdb::NotImplementedException);
+  CHECK(request.diagnostic() == " [Paimon requires a scan leaf] [input 1: partitioned table]");
+}
+
 TEST_CASE("Paimon partition equality uses the optimized scan binding and keeps the residual",
           "[transparent][policy][paimon_sql_policy]")
 {
@@ -1688,7 +1702,7 @@ TEST_CASE("Paimon dynamic FD shares retain spare opens beside DV indexes and mer
   CHECK(shared.independent.live_groups == 12);
   CHECK(shared.merge.handles == 25);
   auto mixed = r.source_handles(19, 1, 2, 0, 1);
-  CHECK(mixed.merge.live_groups == 1);
+  CHECK(mixed.merge.for_merge(8).live_groups == 1);
   CHECK(mixed.merge.handles == 16);
   CHECK(mixed.independent.handles == 2);
   CHECK(r.source_handles(18, 1, 2, 0, 1).merge.handles == 15);
@@ -1705,7 +1719,8 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   using namespace sirius::planner;
   using namespace sirius::op::scan::paimon_parquet;
   // Cross the former eight-file cutoff with one run and with one run per file.
-  constexpr size_t count  = 9;
+  constexpr size_t count  = 50;
+  constexpr size_t bytes  = 50 * 1024;
   auto split              = std::make_shared<append_split>();
   split->snapshot_id      = 1;
   split->schema_id        = 0;
@@ -1723,8 +1738,8 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   for (size_t i = 0; i < count; ++i) {
     auto path = "/data/" + std::to_string(i);
     auto key  = static_cast<int64_t>(i);
-    layout.files.push_back({path, 1, key, key, 1698});
-    split->files.push_back({path, 1698, 1, 0});
+    layout.files.push_back({path, 1, key, key, bytes});
+    split->files.push_back({path, bytes, 1, 0});
     runs.front().push_back(i);
   }
   auto small         = std::make_shared<append_split>(*split);
@@ -1745,6 +1760,23 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   CHECK_THROWS_AS(merge_width(plan, handles(enough - 1)), sirius::op::scan::paimon_planning_error);
   limits.files = merge_width(plan, handles(enough));
   REQUIRE(limits.files == count);
+  // Both boundaries must be computed from the scan share, excluding
+  // sibling scans, the second query and non-source descriptors.
+  for (auto queries : {1U, 2U}) {
+    for (auto scans : {1U, 2U}) {
+      auto const free =
+        resources.execution_slots + resources.metadata_workers + queries * scans * 4 * count;
+      auto fd    = resources.source_handles(free, queries, scans, 0, scans);
+      auto exact = fd.merge.for_merge(count);
+      CHECK(exact.live_groups == 2);
+      CHECK(exact.handles == 2 * count);
+      CHECK(resources.source_handles(free - 1, queries, scans, 0, scans)
+              .merge.for_merge(count)
+              .live_groups == 1);
+      CHECK_THROWS_AS(fd.merge.for_merge(0), std::invalid_argument);
+      CHECK_THROWS_AS(fd.merge.for_merge(SIZE_MAX), std::invalid_argument);
+    }
+  }
   CHECK(whole_merge_group(split->files, layout, limits).files == count);
   runs.clear();
   for (size_t i = count; i > 0; --i)
@@ -1761,6 +1793,44 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   }
   runs.back() = runs.front();
   CHECK_THROWS_AS(whole_merge_group(split->files, layout, limits), std::invalid_argument);
+}
+
+TEST_CASE("Paimon MERGE handle shares cover running and retiring groups",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using namespace sirius::planner;
+  using namespace sirius::op::scan;
+  namespace sm = sirius::scan_manager;
+  sm::test::test_reservation_provider provider;
+  sm::preparation_ledger ledger(provider);
+  std::vector<sm::scan_envelope> scans{{{}, {64}, true}, {{}, {0}, true}};
+  REQUIRE(ledger.admit(scans, sm::memory_space_id{cucascade::memory::Tier::HOST, 0}).deferred);
+  paimon_resources r{4096, 2400, 1001, 2000, 2400, 16, 8, 1, 18, 64, 0, 0};
+  constexpr size_t width = 50;
+  auto fd =
+    r.source_handles(r.execution_slots + r.metadata_workers + 2 * 2 * 2 * width, 1, 2, 0, 2).merge;
+  auto narrowed = fd.for_merge(width);
+  REQUIRE(narrowed.live_groups == 2);
+  paimon_query_budget b(
+    64, {64, 48, 64, UINT64_MAX, 64}, {{1, 50, 50, fd.live_groups}, {1, 50, 50, fd.live_groups}});
+  b.prepare(ledger);
+  auto pool     = b.reserve_pool(0, 1);
+  auto resident = b.reserve_resident(0, 2);
+  b.bind_wakeup({});
+  b.register_plan(1, {});
+  b.register_plan(0, {4, 4, 8, 2, 1, 0, false, true}, narrowed.live_groups);
+  auto first = b.reserve_group(0, 4, 4);
+  REQUIRE(first);
+  b.notify_started(first);
+  auto second = b.reserve_group(0, 4, 4);
+  REQUIRE(second);
+  b.notify_started(second);
+  CHECK_FALSE(b.reserve_group(0, 4, 4));
+  b.notify_finished(first);
+  CHECK_FALSE(b.reserve_group(0, 4, 4));
+  first.reset();
+  CHECK(b.reserve_group(0, 4, 4));
+  b.notify_finished(second);
 }
 #endif
 
@@ -2175,6 +2245,13 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   rows("SELECT amount" + same + " WHERE NOT (id > 0 AND amount % 2 = 0)", {{"1"}}, "amount");
   rows("SELECT id" + source + ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)",
        {{"1"}});
+  rows("SELECT id" + source + ") WHERE id NOT BETWEEN (amount+10) AND 99 ORDER BY id",
+       {{"1"}, {"2"}, {"8"}});
+  auto boolean_checks = [&] {
+    for (auto suffix : {"= FALSE", "<> TRUE", "IS FALSE", "IS NOT TRUE"})
+      rows("SELECT id" + source + ") WHERE (id%2=0 AND amount>0) " + suffix, {{"1"}});
+  };
+  boolean_checks();
   // A safe sibling must still prune the file even when the negation cannot.
   rows("SELECT amount" + source +
          ", debug_expected_splits=0) AS t(amount,id)"
@@ -2208,6 +2285,9 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
             .query_error("SELECT id" + source +
                          ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)")
             .find("negated conjunction") != std::string::npos);
+    CHECK(fixture.query_error("SELECT id" + source + ") WHERE id NOT BETWEEN (amount+10) AND 99")
+            .find("negated conjunction") != std::string::npos);
+    boolean_checks();
     fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
     fixture.run_ok("SET enable_duckdb_fallback=false");
     CHECK(fixture.query_error("EXECUTE removed_scan")
@@ -2702,6 +2782,17 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
   CHECK_NOTHROW(check("SELECT id AS amount FROM paimon_scan() WHERE NOT (id = 1)"));
   CHECK_NOTHROW(check("SELECT x FROM paimon_scan() AS t(x,y)"));
   CHECK_NOTHROW(check("WITH t AS (SELECT * FROM paimon_scan()) SELECT count(*) FROM t"));
+  CHECK_NOTHROW(check("WITH t AS (SELECT * FROM paimon_scan()) SELECT (SELECT count(*) FROM t)"));
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE id BETWEEN 0 AND amount%2"));
+  CHECK_NOTHROW(check("SELECT NOT (id>0) AS flag FROM paimon_scan() WHERE id BETWEEN 1 AND 9"));
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE 5 NOT BETWEEN amount+10 AND id"));
+  CHECK_NOTHROW(check("SELECT id FROM paimon_scan() WHERE (id>0 AND amount%2=0) IS FALSE"));
+  CHECK_THROWS_WITH(check("SELECT id FROM paimon_scan() WHERE id NOT BETWEEN 0 AND amount%2"),
+                    Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_THROWS_WITH(check("SELECT id BETWEEN amount+10 AND 99 AS p FROM paimon_scan() WHERE NOT p"),
+                    Catch::Matchers::ContainsSubstring("negated conjunction"));
+  CHECK_THROWS_AS(check("WITH t AS (SELECT * FROM paimon_scan()) SELECT (SELECT * FROM hidden)"),
+                  duckdb::InvalidInputException);
   CHECK_THROWS_WITH(check("SELECT amount FROM paimon_scan() AS t(amount,id) WHERE id=10"),
                     Catch::Matchers::ContainsSubstring("column aliases"));
   CHECK_THROWS_WITH(

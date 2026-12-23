@@ -9,9 +9,13 @@
 #include "transparent/read_view_registry.hpp"
 #include "yyjson.hpp"
 
+#include <fcntl.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
-#include <fstream>
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
 
 namespace sirius::transparent {
 namespace {
@@ -31,11 +35,26 @@ void write(char const* event, uint64_t query, Add add)
       !yyjson_mut_obj_add_uint(d, root, "query_id", query) || !add(d, root))
     throw std::bad_alloc();
   std::unique_ptr<char, decltype(&std::free)> line(yyjson_mut_write(d, 0, nullptr), std::free);
-  std::ofstream output(path, std::ios::app);
-  if (!line || !(output << line.get() << '\n').flush())
-    throw std::runtime_error("Cannot write Paimon execution trace");
+  paimon_trace::append(path, line.get());
 }
 }  // namespace
+void paimon_trace::append(char const* path, char const* line)
+{
+  if (!line) throw std::bad_alloc();
+  // Append JSON and its delimiter together, including for records larger
+  // than an iostream buffer. Retrying a short write could split a record.
+  auto size     = std::strlen(line);
+  char newline  = '\n';
+  iovec parts[] = {{const_cast<char*>(line), size}, {&newline, 1}};
+  auto fd       = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd < 0) throw std::runtime_error("Cannot open Paimon execution trace");
+  ssize_t written;
+  do {
+    written = ::writev(fd, parts, 2);
+  } while (written < 0 && errno == EINTR);
+  if (::close(fd) || written < 0 || static_cast<size_t>(written) != size + 1)
+    throw std::runtime_error("Cannot write Paimon execution trace");
+}
 std::shared_ptr<paimon_trace> trace_of(op::sirius_physical_operator const& root)
 {
   if (auto scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&root)) {

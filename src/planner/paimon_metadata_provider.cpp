@@ -435,6 +435,11 @@ std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_l
   {
     // FinishLoad sets is_loaded before the non-atomic installation metadata.
     // Do not wait for a concurrent loader or hold its lock while inspecting the DSO.
+    // Serialize only our own readers of the installation snapshot. Otherwise
+    // simultaneous first queries spuriously look like a concurrent LOAD.
+    // The loader never takes this mutex. Never block on its lock here.
+    static std::mutex readers;
+    std::lock_guard snapshot(readers);
     std::unique_lock guard(info->lock, std::try_to_lock);
     if (!guard) {
       refusal = "provider loader busy";
