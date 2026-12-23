@@ -43,6 +43,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <fstream>
 #include <iterator>
@@ -485,6 +486,8 @@ struct nixl_fabric::lane {
   struct flying {
     nixlXferReqH* req;
     std::uint32_t slot;
+    std::size_t bytes;
+    lane_meter::clock::time_point posted;
   };
 
   std::uint32_t index{0};
@@ -501,6 +504,8 @@ struct nixl_fabric::lane {
   std::vector<std::uint32_t> free_slots;
   std::deque<job> jobs;
   std::vector<std::pair<std::string, std::string>> inbox;
+  /// Writes that ended, for the fabric's meter.
+  std::vector<lane_write_end> ended;
   std::string error;
   /// The lane thread's alone while it runs. Once it has ended: the writes it gave up on, which
   /// may still read their slots (see release()).
@@ -522,14 +527,16 @@ struct nixl_fabric::lane {
       }
       static_cast<void>(agent->releaseXferReq(it->req));
       auto const slot = it->slot;
-      it              = in_flight.erase(it);
-      any             = true;
+      lane_write_end const end{it->bytes, lane_meter::clock::now() - it->posted};
+      it  = in_flight.erase(it);
+      any = true;
       if (s != NIXL_SUCCESS) {
         if (first_error == NIXL_SUCCESS) { first_error = s; }
         continue;
       }
       std::lock_guard lock{mutex};
       free_slots.push_back(slot);
+      ended.push_back(end);
     }
     return {any, first_error};
   }
@@ -565,12 +572,13 @@ struct nixl_fabric::lane {
           nixlXferReqH* req = nullptr;
           check(agent->createXferReq(NIXL_WRITE, local, remote, j.agent, req, &extra),
                 "createXferReq(lane)");
+          auto const now    = lane_meter::clock::now();
           auto const posted = agent->postXferReq(req);
           if (posted != NIXL_SUCCESS && posted != NIXL_IN_PROG) {
             static_cast<void>(agent->releaseXferReq(req));
             check(posted, "postXferReq(lane)");
           }
-          in_flight.push_back({req, j.slot});
+          in_flight.push_back({req, j.slot, j.bytes, now});
           progress = true;
         }
         taken.clear();
@@ -959,6 +967,35 @@ void nixl_fabric::check_lanes() const
   }
 }
 
+void nixl_fabric::measure_lanes(std::vector<lane_write_end> const& ended)
+{
+  _lane_writes_under_way -= ended.size();
+  auto const r = _lane_meter.add(lane_meter::clock::now(), _lane_writes_under_way > 0, ended);
+  if (!r) { return; }
+  double cpu = 0;
+  for (auto& l : _lanes) {
+    clockid_t id{};
+    timespec used{};
+    if (pthread_getcpuclockid(l->thread.native_handle(), &id) == 0 &&
+        clock_gettime(id, &used) == 0) {
+      cpu += static_cast<double>(used.tv_sec) + static_cast<double>(used.tv_nsec) * 1e-9;
+    }
+  }
+  SIRIUS_LOG_INFO(
+    "exchange: worker {} sent {:.2f} GB/s over {} TCP lanes in {:.1f} busy seconds; half-second "
+    "rates differ by {:.1f}%; a write took {:.1f} ms, 95% of them at most {:.1f}; the lanes used "
+    "{:.1f} s of CPU",
+    _worker,
+    r->gb_per_second,
+    _lane_count,
+    r->busy_seconds,
+    r->rate_error * 100,
+    r->write_ms,
+    r->write_ms_p95,
+    cpu - _lane_cpu_seconds);
+  _lane_cpu_seconds = cpu;
+}
+
 bool nixl_fabric::start_lane_write(lane_write& w)
 {
   auto& p = _peers[w.peer];
@@ -972,6 +1009,7 @@ bool nixl_fabric::start_lane_write(lane_write& w)
       slot = l.free_slots.back();
       l.free_slots.pop_back();
     }
+    ++_lane_writes_under_way;
     p.next_lane = i + 1;
     w.lane      = i;
     w.slot      = slot;
@@ -1333,6 +1371,7 @@ fabric::write_status nixl_fabric::status(std::uint64_t id)
         std::lock_guard lock{l.mutex};
         l.free_slots.push_back(w.slot);
       }
+      --_lane_writes_under_way;
       _lane_writes.erase(it);
       return write_status::failed;
     }
@@ -1400,10 +1439,13 @@ void nixl_fabric::poll(std::vector<fabric_notification>& out)
   check_lanes();
   receive();
   std::vector<std::pair<std::string, std::string>> heard;
+  std::vector<lane_write_end> ended;
   for (auto& l : _lanes) {
     {
       std::lock_guard lock{l->mutex};
       heard.swap(l->inbox);
+      ended.insert(ended.end(), l->ended.begin(), l->ended.end());
+      l->ended.clear();
     }
     for (auto& [agent, body] : heard) {
       auto const it = _worker_of.find(agent);
@@ -1415,6 +1457,7 @@ void nixl_fabric::poll(std::vector<fabric_notification>& out)
     }
     heard.clear();
   }
+  if (!_lanes.empty()) { measure_lanes(ended); }
   // A host-staged write's notification goes on only once its bytes are in the receive ring.
   std::erase_if(_landings, [&](landing& l) {
     auto const copied = cudaEventQuery(l.copied);
