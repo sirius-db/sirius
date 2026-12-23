@@ -98,6 +98,22 @@ class event_recorder : public local_inbound {
     return take_front(kind);
   }
 
+  // Only a streaming consumer may wait. Synchronous replay assertions
+  // fail immediately, including a missing EOS.
+  recorded_event wait_expected(event_kind kind)
+  {
+    auto status = signal();
+    for (;;) {
+      auto version = status.snapshot();
+      {
+        std::lock_guard lock{_mutex};
+        if (!_events.empty()) return take_front(kind);
+      }
+      if (status.stopped()) throw std::runtime_error("exchange stopped before expected event");
+      status.wait(version);
+    }
+  }
+
   void clear()
   {
     std::vector<recorded_event> dropped;
