@@ -31,44 +31,64 @@ namespace sirius::op {
  * counts that one publication attempt adds to them (`dynamic_filter_publication_outcome`).
  * `dynamic_filter_counter_fields` lists every field once for both conversions.
  *
- * `producers_enabled` counts plan construction, not execution. `expected_targets_unbound` counts
- * scans that a join took as its only build evidence because a join above was expected to filter
- * them, and to which no join then bound a filter. `keys_skipped_unreduced_build` counts keys such a
- * join did not publish because its build arrived about as large as that scan. Each claim increments
- * `publication_attempts` and exactly one of `publications_finished`, `publications_failed`, or
- * `publications_skipped_source_not_resident`; a source skip may reopen the claim window.
- * `publications_skipped_build_not_whole` is counted once per join rather than once per delivery.
- * `bindings_skipped_incompatible_probe` counts bindings whose recorded probe type no membership
- * adapter can read, which would decline every batch. `applications_skipped_other_device` counts
- * batches a `sirius::op::scan::dynamic_filter_consumer` passed through unfiltered because the batch
- * or its prepared program belongs to a device other than the current one.
+ * Planning, publication, and application counters:
+ *   - @c producers_enabled counts plan construction, not execution.
+ *   - @c expected_targets_unbound counts scans that a join took as its only build evidence because
+ *     a join above was expected to filter them, and to which no join then bound a filter.
+ *   - @c keys_skipped_unreduced_build counts keys such a join did not publish because its build
+ *     arrived about as large as that scan.
+ *   - @c publication_attempts is incremented on each claim along with exactly one of
+ *     `publications_finished`, `publications_failed`, or
+ *     `publications_skipped_source_not_resident`; a source skip may reopen the claim window.
+ *   - @c publications_skipped_build_not_whole is counted once per join rather than once per
+ *     delivery.
+ *   - @c bindings_skipped_incompatible_probe counts bindings whose recorded probe type no
+ *     membership adapter can read, which would decline every batch.
+ *   - @c applications_skipped_other_device counts batches a
+ *     `sirius::op::scan::dynamic_filter_consumer` passed through unfiltered because the batch or
+ *     its prepared program belongs to a device other than the current one.
  *
  * Cached placement counters describe successful complete scan payloads, not attempted invocations.
- * Each such scan counts at most one of `cached_placements`, a decline or
- * `cached_bypassed_transfer`. `cached_declined_no_membership` counts scans whose checkpoint ran no
- * membership step: the batch was empty, the gate was inactive, no published filter could probe it,
- * or every probe declined, even when a static residual still selected the rows.
- * `cached_payload_bytes` counts a placement's selected table before normalization, excluding its
- * separately counted position selection.
+ * Each such scan counts at most one of `cached_placements`, a decline, or
+ * `cached_bypassed_transfer`:
+ *   - @c cached_declined_no_membership counts scans whose checkpoint ran no membership step: the
+ *     batch was empty, the gate was inactive, no published filter could probe it, or every probe
+ *     declined, even when a static residual still selected the rows.
+ *   - @c cached_payload_bytes counts a placement's selected table before normalization, excluding
+ *     its separately counted position selection.
  *
- * Accumulation counters: `accumulations_started` counts attempts that allocated their partial
- * arrays. `accumulations_skipped_inventory` counts builds whose input could not be certified and
- * attempts ended because a task input could not be matched to exactly one certified batch.
- * `accumulations_skipped_admission` counts allocation or admission refusals before any filter is
- * published, including initialization leases, publication workspace, and a contribution or
- * publication GPU without an admitted partial. `accumulations_skipped_error` counts unexpected or
- * fatal failures before they propagate, and `accumulations_skipped_transient` counts retryable
- * kernel-launch errors. `accumulations_incomplete` counts inputs that closed before every batch
- * contributed, `accumulations_abandoned` publications owed by a task that never ran them before
- * input closed in an uncancelled session, and `accumulation_publications_finished` fan-outs that
- * pushed at least one filter; `accumulation_publications_host_staged` counts those whose Bloom
- * arrays crossed pinned HOST memory (across separate islands or after refused device scratch
- * degraded an island onto the host), and `accumulation_publications_degraded` those whose Bloom
- * transfer was refused workspace and used the host in place of device-to-device copies, or fewer
- * chunks in flight.
- * `accumulation_storage_leaks` counts partial storage deliberately leaked because GPU work might
- * still use it after a failed host join. `accumulation_publication_latency_ns` sums the time from
- * final contribution to first push for every attempt that published a filter.
+ * Accumulation counters:
+ *   - @c accumulations_started counts attempts that allocated their partial arrays.
+ *   - @c accumulations_skipped_inventory counts builds declined for invalid input shape, empty
+ *     ledger, or inconsistent inventory, plus attempts ended during contribution because a task
+ *     input could not be matched to exactly one certified batch.
+ *   - @c accumulations_declined_pipeline_barrier counts builds declined because the input port uses
+ *     a `PIPELINE` barrier (including direct `ORDER BY` input).
+ *   - @c accumulations_declined_port_directive counts builds declined because the operator carries
+ *     a late-materialization port directive.
+ *   - @c accumulations_declined_unreadable_arrival counts builds declined because an arriving batch
+ *     could not be read immediately, was not a plain GPU table (including ordinary host or disk
+ *     arrivals), carried invalid metadata, or failed metadata capture.
+ *   - @c accumulations_declined_compressed_arrival counts builds declined because an arriving batch
+ *     carried a recognized compressed representation.
+ *   - @c accumulations_skipped_admission counts allocation or admission refusals before any filter
+ *     is published, including initialization leases, publication workspace, and a contribution or
+ *     publication GPU without an admitted partial.
+ *   - @c accumulations_skipped_error counts unexpected or fatal failures before they propagate.
+ *   - @c accumulations_skipped_transient counts retryable kernel-launch errors.
+ *   - @c accumulations_incomplete counts inputs that closed before every batch contributed.
+ *   - @c accumulations_abandoned counts publications owed by a task that never ran them before
+ *     input closed in an uncancelled session.
+ *   - @c accumulation_publications_finished counts fan-outs that pushed at least one filter.
+ *   - @c accumulation_publications_host_staged counts those whose Bloom arrays crossed pinned HOST
+ *     memory (across separate islands or after refused device scratch degraded an island onto the
+ *     host).
+ *   - @c accumulation_publications_degraded counts those whose Bloom transfer was refused workspace
+ *     and used the host in place of device-to-device copies, or fewer chunks in flight.
+ *   - @c accumulation_storage_leaks counts partial storage deliberately leaked because GPU work
+ *     might still use it after a failed host join.
+ *   - @c accumulation_publication_latency_ns sums the time from final contribution to first push
+ *     for every attempt that published a filter.
  */
 template <typename Counter>
 struct dynamic_filter_counters {
@@ -77,6 +97,10 @@ struct dynamic_filter_counters {
   Counter accumulation_completed_contributions{};
   Counter accumulation_duplicate_contributions{};
   Counter accumulations_skipped_inventory{};
+  Counter accumulations_declined_pipeline_barrier{};
+  Counter accumulations_declined_port_directive{};
+  Counter accumulations_declined_unreadable_arrival{};
+  Counter accumulations_declined_compressed_arrival{};
   Counter accumulations_skipped_admission{};
   Counter accumulations_skipped_error{};
   Counter accumulations_skipped_transient{};
@@ -130,6 +154,10 @@ inline constexpr std::array dynamic_filter_counter_fields{
   &dynamic_filter_counters<Counter>::accumulation_completed_contributions,
   &dynamic_filter_counters<Counter>::accumulation_duplicate_contributions,
   &dynamic_filter_counters<Counter>::accumulations_skipped_inventory,
+  &dynamic_filter_counters<Counter>::accumulations_declined_pipeline_barrier,
+  &dynamic_filter_counters<Counter>::accumulations_declined_port_directive,
+  &dynamic_filter_counters<Counter>::accumulations_declined_unreadable_arrival,
+  &dynamic_filter_counters<Counter>::accumulations_declined_compressed_arrival,
   &dynamic_filter_counters<Counter>::accumulations_skipped_admission,
   &dynamic_filter_counters<Counter>::accumulations_skipped_error,
   &dynamic_filter_counters<Counter>::accumulations_skipped_transient,
@@ -205,6 +233,16 @@ struct dynamic_filter_stats final : dynamic_filter_counters<std::atomic<std::uin
       if (auto const value = delta.*plain_fields[index]; value != 0) {
         (this->*shared_fields[index]).fetch_add(value, std::memory_order_relaxed);
       }
+    }
+  }
+
+  /**
+   * @brief Resets every counter to zero with relaxed stores.
+   */
+  void reset() noexcept
+  {
+    for (auto const field : shared_fields) {
+      (this->*field).store(0, std::memory_order_relaxed);
     }
   }
 

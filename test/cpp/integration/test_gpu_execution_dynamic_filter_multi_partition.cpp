@@ -346,3 +346,155 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     REQUIRE(run.after.filters_pushed > run.before.filters_pushed);
   }
 }
+
+TEST_CASE_METHOD(
+  sirius::test::GpuExecutionFixture,
+  "gpu_execution - certified build inputs preserve hash, MARK, RIGHT_SEMI, and RIGHT_ANTI parity",
+  "[integration][gpu_execution][dynamic_filter][multi_partition]")
+{
+  scoped_sirius_setting gpu_on(*con, "gpu_execution", true);
+  scoped_sirius_setting master_on(*con, "enable_dynamic_filter", true);
+  scoped_sirius_setting accumulation_on(*con, "enable_dynamic_filter_multi_partition", true);
+  scoped_sirius_setting native_keys(*con, "enable_compressed_materialization", false);
+  sirius::test::coverage_gate_disable_guard gate_off(*con);
+  sirius::test::scoped_setting no_broadcast(*con, "max_broadcast_join_size", 1);
+  sirius::test::scoped_setting small_partitions(*con, "hash_partition_bytes", 1024 * 1024);
+  sirius::test::scoped_setting small_build(*con, "max_build_hash_table_bytes", 512 * 1024);
+  sirius::test::scoped_setting small_batches(*con, "scan_task_batch_size", 256 * 1024);
+
+  {
+    scoped_sirius_setting cpu_only(*con, "gpu_execution", false);
+    run_ok(
+      "CREATE TABLE df_parity_probe AS "
+      "SELECT (i % 100000)::BIGINT AS k, (i % 13)::INTEGER AS v FROM range(400000) AS t(i);");
+    run_ok(
+      "CREATE TABLE df_parity_build AS "
+      "SELECT CASE WHEN i % 10 = 0 THEN NULL ELSE (i * 3)::BIGINT END AS k, "
+      "(i * 7)::BIGINT AS payload, (i % 7)::INTEGER AS m FROM range(262144) AS t(i);");
+    run_ok(
+      "CREATE TABLE df_parity_small_build AS "
+      "SELECT CASE WHEN i % 10 = 0 THEN NULL ELSE (i * 3)::BIGINT END AS k, "
+      "(i % 7)::INTEGER AS m FROM range(2000) AS t(i);");
+    run_ok(
+      "CREATE TABLE df_parity_empty AS SELECT k, payload, m FROM df_parity_build WHERE 1 = 0;");
+    run_ok("CHECKPOINT;");
+  }
+
+  auto const require_plan_contains = [&](std::string const& sql, std::string const& needle) {
+    scoped_sirius_setting cpu_only(*con, "gpu_execution", false);
+    auto explained = con->Query("EXPLAIN " + sql);
+    REQUIRE(explained);
+    REQUIRE_FALSE(explained->HasError());
+    auto const plan_text = explained->ToString();
+    INFO(plan_text);
+    REQUIRE(plan_text.find(needle) != std::string::npos);
+  };
+
+  auto const require_no_unexpected_declines = [](observed_run const& run) {
+    REQUIRE(run.after.accumulations_declined_pipeline_barrier ==
+            run.before.accumulations_declined_pipeline_barrier);
+    REQUIRE(run.after.accumulations_declined_port_directive ==
+            run.before.accumulations_declined_port_directive);
+    REQUIRE(run.after.accumulations_declined_unreadable_arrival ==
+            run.before.accumulations_declined_unreadable_arrival);
+    REQUIRE(run.after.accumulations_declined_compressed_arrival ==
+            run.before.accumulations_declined_compressed_arrival);
+  };
+
+  auto const check_parity = [&](std::string const& sql) {
+    auto const cpu_rows = run_on_cpu(*con, sql);
+    auto const run      = run_on_gpu(*con, sql);
+    REQUIRE(run.rows == cpu_rows);
+    require_no_unexpected_declines(run);
+    return run;
+  };
+
+  SECTION("hash joins with NULL keys and empty builds certify and match CPU")
+  {
+    sirius::test::disabled_optimizers_guard shape(
+      *con, "statistics_propagation,join_order,build_side_probe_side");
+    std::string const hash_nulls =
+      "SELECT count(*), sum(p.v), sum(b.payload) FROM df_parity_probe p "
+      "JOIN df_parity_build b ON p.k = b.k WHERE b.m < 3";
+    std::string const hash_empty =
+      "SELECT count(*), coalesce(sum(p.v), 0) FROM df_parity_probe p "
+      "JOIN df_parity_empty b ON p.k = b.k WHERE b.m < 3";
+
+    auto const enabled = check_parity(hash_nulls);
+    REQUIRE(enabled.after.accumulations_started == enabled.before.accumulations_started + 1);
+    REQUIRE(enabled.after.accumulation_publications_finished ==
+            enabled.before.accumulation_publications_finished + 1);
+
+    (void)check_parity(hash_empty);
+
+    {
+      scoped_sirius_setting accumulation_off(*con, "enable_dynamic_filter_multi_partition", false);
+      auto const run = check_parity(hash_nulls);
+      REQUIRE(run.after.accumulations_started == run.before.accumulations_started);
+      REQUIRE(run.after.accumulations_skipped_inventory ==
+              run.before.accumulations_skipped_inventory);
+    }
+    {
+      scoped_sirius_setting df_off(*con, "enable_dynamic_filter", false);
+      auto const run = check_parity(hash_nulls);
+      REQUIRE(run.after.producers_enabled == run.before.producers_enabled);
+      REQUIRE(run.after.accumulations_started == run.before.accumulations_started);
+    }
+  }
+
+  SECTION("MARK joins with NULL keys and empty builds keep plan shape and match CPU")
+  {
+    std::string const mark_nulls =
+      "SELECT count(*), sum(CASE WHEN flag THEN 1 ELSE 0 END), "
+      "sum(CASE WHEN flag IS NULL THEN 1 ELSE 0 END) "
+      "FROM (SELECT p.k, p.k IN (SELECT b.k FROM df_parity_small_build b WHERE b.m < 3) AS flag "
+      "FROM df_parity_probe p)";
+    std::string const mark_empty =
+      "SELECT count(*), sum(CASE WHEN flag THEN 1 ELSE 0 END) "
+      "FROM (SELECT p.k, p.k IN (SELECT b.k FROM df_parity_empty b) AS flag "
+      "FROM df_parity_probe p)";
+
+    require_plan_contains(mark_nulls, "Join Type: MARK");
+    require_plan_contains(mark_empty, "Join Type: MARK");
+    (void)check_parity(mark_nulls);
+    (void)check_parity(mark_empty);
+  }
+
+  SECTION("RIGHT_SEMI and RIGHT_ANTI joins certify via BUILD_FILTER and match CPU")
+  {
+    std::string const semi_sql =
+      "SELECT count(*), sum(b.m) FROM df_parity_small_build b "
+      "SEMI JOIN df_parity_probe p ON p.k = b.k WHERE b.m < 3";
+    std::string const anti_sql =
+      "SELECT count(*), sum(b.m) FROM df_parity_small_build b "
+      "ANTI JOIN df_parity_probe p ON p.k = b.k WHERE b.m < 3";
+    std::string const semi_empty =
+      "SELECT count(*) FROM df_parity_empty b SEMI JOIN df_parity_probe p ON p.k = b.k";
+    std::string const anti_empty =
+      "SELECT count(*) FROM df_parity_empty b ANTI JOIN df_parity_probe p ON p.k = b.k";
+
+    require_plan_contains(semi_sql, "Join Type: RIGHT_SEMI");
+    require_plan_contains(anti_sql, "Join Type: RIGHT_ANTI");
+
+    auto const semi_on = check_parity(semi_sql);
+    REQUIRE(semi_on.after.accumulations_started > semi_on.before.accumulations_started);
+    REQUIRE(semi_on.after.accumulation_publications_finished >
+            semi_on.before.accumulation_publications_finished);
+
+    auto const anti_on = check_parity(anti_sql);
+    REQUIRE(anti_on.after.accumulations_started > anti_on.before.accumulations_started);
+    REQUIRE(anti_on.after.accumulation_publications_finished >
+            anti_on.before.accumulation_publications_finished);
+
+    (void)check_parity(semi_empty);
+    (void)check_parity(anti_empty);
+
+    scoped_sirius_setting df_off(*con, "enable_dynamic_filter", false);
+    auto const semi_off = check_parity(semi_sql);
+    auto const anti_off = check_parity(anti_sql);
+    REQUIRE(semi_off.after.producers_enabled == semi_off.before.producers_enabled);
+    REQUIRE(anti_off.after.producers_enabled == anti_off.before.producers_enabled);
+    REQUIRE(semi_off.after.accumulations_started == semi_off.before.accumulations_started);
+    REQUIRE(anti_off.after.accumulations_started == anti_off.before.accumulations_started);
+  }
+}

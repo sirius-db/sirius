@@ -19,6 +19,7 @@
 #include "data/data_batch_utils.hpp"
 #include "memory/pool_peer_access.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
+#include "op/dynamic_filter/build_input_certification.hpp"
 #include "op/dynamic_filter/complete_build_inventory.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
@@ -71,6 +72,67 @@ namespace sirius::test::accumulation {
 using batch_ptr = std::shared_ptr<cucascade::data_batch>;
 
 inline constexpr std::size_t mib = std::size_t{1} << 20;
+
+/**
+ * @brief Verifies that @p arrival returns without blocking while a writer holds @p batch.
+ *
+ * Acquires a mutable lock on @p batch inside an inner scope, launches @p arrival asynchronously,
+ * captures the wait status, and releases the mutable lock before asserting readiness so a timeout
+ * failure never deadlocks while unwinding the @c std::future.
+ *
+ * @tparam Arrival Nullary invocable that pushes or records @p batch
+ *
+ * @param[in,out] batch   @c cucascade::data_batch to lock mutably during the arrival call
+ * @param[in]     arrival Invocable expected to return without waiting on @p batch's write lock
+ */
+template <typename Arrival>
+void require_nonblocking_arrival(cucascade::data_batch& batch, Arrival arrival)
+{
+  std::future<void> worker;
+  std::future_status status;
+  {
+    auto writer = batch.to_mutable();
+    worker      = std::async(std::launch::async, std::move(arrival));
+    status      = worker.wait_for(std::chrono::seconds{10});
+  }
+  REQUIRE(status == std::future_status::ready);
+  worker.get();
+}
+
+/**
+ * @brief Verifies that exactly the counter mapped from @p expected was incremented once, with zero
+ *        other certification decline counters and zero started attempts.
+ *
+ * @param[in] stats    @c sirius::op::dynamic_filter_stats_snapshot to inspect
+ * @param[in] expected @c sirius::op::build_input_decline_reason whose mapped counter must equal 1
+ */
+inline void require_single_decline_counter(sirius::op::dynamic_filter_stats_snapshot const& stats,
+                                           sirius::op::build_input_decline_reason expected)
+{
+  REQUIRE(stats.accumulations_started == 0);
+  REQUIRE(stats.publication_attempts == 0);
+  auto const target = sirius::op::certification_decline_counter(expected);
+  REQUIRE(stats.*target == 1);
+  for (auto const reason : sirius::op::all_build_input_decline_reasons) {
+    auto const field = sirius::op::certification_decline_counter(reason);
+    if (field != target) { REQUIRE(stats.*field == 0); }
+  }
+}
+
+/**
+ * @brief Verifies that no certification attempt or decline counter in @p stats was incremented.
+ *
+ * @param[in] stats @c sirius::op::dynamic_filter_stats_snapshot to inspect
+ */
+inline void require_zero_certification_counters(
+  sirius::op::dynamic_filter_stats_snapshot const& stats)
+{
+  REQUIRE(stats.accumulations_started == 0);
+  REQUIRE(stats.publication_attempts == 0);
+  for (auto const reason : sirius::op::all_build_input_decline_reasons) {
+    REQUIRE(stats.*sirius::op::certification_decline_counter(reason) == 0);
+  }
+}
 
 /**
  * @brief The filters @p channel currently holds for target column @p column.
@@ -408,14 +470,16 @@ struct fixture {
   /**
    * @brief Certifies @p batches through a ledger, as the build PARTITION does.
    */
-  [[nodiscard]] static std::optional<sirius::op::complete_build_inventory> certify(
+  [[nodiscard]] static sirius::op::complete_build_inventory certify(
     std::vector<batch_ptr> const& batches)
   {
     sirius::op::build_arrival_ledger ledger;
     for (auto const& batch : batches) {
       ledger.record(*batch);
     }
-    return ledger.certify({.repository_batches = batches.size()});
+    auto result = ledger.certify({.repository_batches = batches.size()});
+    REQUIRE(result.is_certified());
+    return std::move(result).take_inventory();
   }
 
   /**

@@ -82,6 +82,7 @@ target_sources(
           scan/iceberg_dv_preparation.cpp
           dynamic_filter/dynamic_filter_key_domain.cpp
           dynamic_filter/dynamic_filter_publish_plan.cpp
+          dynamic_filter/build_input_certification.cpp
           dynamic_filter/complete_build_inventory.cpp
           dynamic_filter/detail/union_plan.cpp
           dynamic_filter/dynamic_filter_publisher.cpp
