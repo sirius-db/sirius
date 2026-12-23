@@ -762,6 +762,8 @@ struct paimon_plan_owner {
   mutable std::shared_mutex selection_gate;
   std::shared_ptr<void> modules;
   std::shared_ptr<planning_pool> pool;
+  // The legacy Plan does not necessarily retain storage once TableScan exits.
+  std::shared_ptr<paimon::FileSystem> storage;
   std::shared_ptr<paimon::Plan> plan;
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   std::vector<paimon::SplitReadDescriptor> descriptors;
@@ -949,14 +951,6 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   options[paimon::Options::SCAN_MANIFEST_ENTRY_CACHE_MAX_SNAPSHOTS] = "0";
   check_paimon_stop(stop);
   try {
-    // Do not rely on a particular SDK version listing the schema directory.
-    auto evolved =
-      checked(env.filesystem->Exists((path(m.path) / "schema" / "schema-1").string()), *fs);
-    check_paimon_stop(stop);
-    if (evolved) {
-      out->admission = paimon_split_decision::missing_split_eligibility;
-      return out;
-    }
     paimon::ScanContextBuilder builder(m.path);
     if (!m.partition_equals.empty()) {
       std::map<std::string, std::string> filter;
@@ -984,6 +978,15 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   if (!owner->plan || owner->plan->SnapshotId() != m.snapshot_id)
     throw std::runtime_error("SDK did not retain bound Paimon snapshot");
   fs->verify();
+  // Probe independently of SDK directory listings. A newer schema cannot
+  // turn an expired snapshot or a failed CreatePlan into a capability decline.
+  auto evolved =
+    checked(env.filesystem->Exists((path(m.path) / "schema" / "schema-1").string()), *fs);
+  check_paimon_stop(stop);
+  if (evolved) {
+    out->admission = paimon_split_decision::missing_split_eligibility;
+    return out;
+  }
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   if (fs->tracks_rows()) {
     out->admission = paimon_split_decision::missing_split_eligibility;
@@ -1155,7 +1158,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
 #endif
   }
   out->partition_pruned_empty = !m.partition_equals.empty() && out->splits.empty();
-  // Only the plan and its descriptors are consumed after publication.
+  // Retire TableScan scratch before publishing the remaining DV capacity.
+  owner->storage = env.filesystem;
   scan.reset();
   owner->dv_capacity          = env.limits.max_pool_bytes - pool->CurrentUsage();
 

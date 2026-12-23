@@ -9,8 +9,8 @@ storage and SDK modules alive. The planner checks the stored schema against
 the binding and rejects a visible schema-1. That check alone cannot establish
 the absence of historical evolution. The caller must also ensure that
 the managed paths contain no symbolic links outside the table. The SDK
-sees a restricted view of the specified snapshot and schema for its version checks. A missing snapshot
-fails the scan. An empty binding does no storage I/O.
+sees a restricted view of the specified snapshot and schema for its version
+checks. A missing snapshot fails the scan. An empty binding does no storage I/O.
 
 ## Supported planning inputs
 
