@@ -609,11 +609,13 @@ struct nixl_fabric::lane {
             break;
           }
         }
-        // Spin while busy; once idle, poll the sockets at the engine's idle interval instead of
-        // burning a core. A lane frame takes milliseconds, so 200 us adds nothing visible.
+        // Spin briefly after progress, then poll the sockets at the engine's idle interval instead
+        // of burning a core. A lane frame takes milliseconds, so 200 us adds nothing visible, and
+        // most polls between two frames find nothing: 2000 of them before the first sleep took a
+        // fifth of a worker's CPU time at the same rate.
         if (progress) {
           idle = 0;
-        } else if (++idle > 2000) {
+        } else if (++idle > 200) {
           std::this_thread::sleep_for(std::chrono::microseconds{200});
         }
       }
