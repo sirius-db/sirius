@@ -10,9 +10,9 @@
 #include <string>
 
 namespace sirius::op::scan::detail {
-// #672 consumes the checksum word without validating it. Verify the V1
-// envelope on the same sequential reads used by DataInputStream, before
-// the SDK deserializes the bitmap. Each Open owns an independent cursor.
+// Each Open has its own cursor. Seek checks the V1 version and file bounds.
+// Verify framing and CRC on the SDK's sequential reads. The SDK at 7208be66
+// also checks the CRC before deserializing the bitmap.
 class dv_index_stream final : public paimon::InputStream {
  public:
   explicit dv_index_stream(std::unique_ptr<paimon::InputStream> input) : input_(std::move(input)) {}

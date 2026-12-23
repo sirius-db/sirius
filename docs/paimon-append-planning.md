@@ -55,7 +55,7 @@ for planning tests and cannot authorize a read.
 
 ### Split read descriptors
 
-The native build uses the public
+Physical planning uses the public
 [split descriptor API](https://github.com/apache/paimon-cpp/blob/7208be66c293ae66908d4c8262137dfb33ac076b/include/paimon/table/source/split_read_descriptor.h).
 CMake detects `paimon/table/source/split_read_descriptor.h` and enables
 `SIRIUS_PAIMON_SPLIT_DESCRIPTOR`. Use the headers and shared libraries
@@ -66,6 +66,13 @@ The scan, descriptors, modules and pool reservation outlive the last
 scheduled input. A TABLE_READ decision or a request for lookup merge
 on any split declines the whole native scan. ALL and NONE require an
 absent bitmap. INCLUDE and EXCLUDE require a bitmap.
+
+### Downstream reader and SQL requirements
+
+The standalone planner returns split decisions and retains the SDK descriptors.
+Enabling the SDK alone does not enable native SQL scans, deletion-vector (DV)
+filtering or merge-on-read (MOR). Downstream integrations supply the DV and
+MOR build flags, check Parquet footers, decode batches and handle SQL fallback.
 
 For each file, the adapter resolves `FieldMapping()` against the SDK's
 `GetFileReadSchema()` and ordered `Partition()` tuple. It retains writer IDs
@@ -90,22 +97,18 @@ The bound projection retains all SQL residual inputs through visibility.
 
 Append and MERGE require ALL. With `SIRIUS_PAIMON_DV`, keyed RAW files
 can also use the SDK deletion vector to exclude original file positions
-within the existing visibility budget. MERGE checks every competing sequence. Each
-section preserves its sorted runs and file ordinals. The decoder checks
+within the existing visibility budget. With `SIRIUS_PAIMON_MOR`, the MERGE
+reader must check every competing sequence. Each section preserves its
+sorted runs and file ordinals. The decoder checks
 key order across batches, files and sections before publishing the split.
 
-On a capability decline the SQL connector releases preparation grants and
-keeps DuckDB's original verified physical plan if fallback is enabled.
+On a capability decline the SQL connector must release preparation grants
+and keep DuckDB's original verified physical plan if fallback is enabled.
 The provider owns the bound CPU reader. Sirius never rebinds SQL or creates
 a second scan of latest. SDK errors, cancellation, inconsistent metadata and
 execution failures cannot select this path.
 
-### Native profiles
-
-Supply `SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if CMake cannot find the matching
-Arrow C headers. Native readers require the split descriptor API and Zlib for
-index checksum validation. Stock
-SDK planning and the default SDK-disabled build remain available.
+### Native reader profiles
 
 * Append requires RAW files without row exclusions. Request all fields
   needed by residual filters.
@@ -137,6 +140,8 @@ A missing proof declines the read.
 The SDK must expose the corresponding capability at runtime. The decoder
 still verifies Parquet footer mappings. These checks do not enable SQL routing
 by themselves. See [#2211](https://github.com/sirius-db/sirius/issues/2211).
+
+## Planning limits
 
 Provide explicit byte and row limits plus a reservation for SDK pool requests.
 The reservation lives through the last plan or physical split reference. Limits cover
@@ -195,9 +200,10 @@ release returns both credits and wakes a pending coordinator outside the lock.
 The coordinator stops new claims on cancellation. Retire claims outside
 its gate lock and drop both the bound plan and admission on rollback.
 
-The public descriptor hides individual deletion-vector lengths. For an
-indexed snapshot, divide the remaining SDK pool capacity by the preparation
-window to reserve concurrent jobs. The pool enforces the total limit on
+The downstream DV reader handles retries. The public descriptor hides
+individual deletion-vector lengths. For an indexed snapshot, divide the
+remaining SDK pool capacity by the preparation window to reserve concurrent
+jobs. The pool enforces the total limit on
 actual allocations. A large vector may borrow spare capacity. If the pool
 refuses a read, release partial allocations and retry once without other
 reads on that plan. A permanent refusal fails at read time. The trace's
@@ -213,10 +219,16 @@ GPU consumers are separate integrations.
 
 ## Run the component tests
 
-Use the [source build prerequisites](README.md) and a Linux installation of
-[Apache Paimon C++](https://github.com/apache/paimon-cpp/tree/9520864cb8b222a671eda24cf6c56b48231d63e5)
-at that revision, built with shared libraries, C++11 ABI, LocalFS, Avro
-and Parquet. Use Zstandard 1.5.7 with its CMake config and exported
+Use the [source build prerequisites](README.md) and one Linux SDK installation
+with shared libraries, C++11 ABI, LocalFS, Avro and Parquet.
+
+- [9520864c](https://github.com/apache/paimon-cpp/tree/9520864cb8b222a671eda24cf6c56b48231d63e5)
+  exercises planning without split descriptors.
+- [7208be66](https://github.com/apache/paimon-cpp/tree/7208be66c293ae66908d4c8262137dfb33ac076b)
+  exercises physical planning with descriptors. This build also needs Zlib and
+  Arrow C headers. Set `SIRIUS_PAIMON_ARROW_INCLUDE_DIR` if necessary.
+
+Use Zstandard 1.5.7 with its CMake config and exported
 `ZSTD_decompressBound`. Set `PAIMON_PREFIX` to the SDK installation prefix
 with the libraries under `lib`. From the Sirius checkout run
 
