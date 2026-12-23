@@ -137,13 +137,13 @@ std::optional<ColumnBinding> see_through(
 /// Integer keys, and a value whose MIN/MAX order agrees with `<>`: integers, fixed-point and
 /// temporal types. Floating point is excluded (NaN orders differently from how it compares), as
 /// are strings and booleans.
-bool has_supported_types(exists_match const& match)
+bool has_supported_types(LogicalType const& key_type, LogicalType const& value_type)
 {
-  if (match.key_type.id() != duckdb::LogicalTypeId::INTEGER &&
-      match.key_type.id() != duckdb::LogicalTypeId::BIGINT) {
+  if (key_type.id() != duckdb::LogicalTypeId::INTEGER &&
+      key_type.id() != duckdb::LogicalTypeId::BIGINT) {
     return false;
   }
-  auto const value_cudf = sirius::get_cudf_type(sirius::from_duckdb(match.value_type));
+  auto const value_cudf = sirius::get_cudf_type(sirius::from_duckdb(value_type));
   if (!value_cudf || value_cudf->id() == cudf::type_id::BOOL8) { return false; }
   return cudf::is_integral(*value_cudf) || cudf::is_fixed_point(*value_cudf) ||
          cudf::is_timestamp(*value_cudf) || cudf::is_duration(*value_cudf);
@@ -194,7 +194,9 @@ std::optional<exists_match> match_exists(LogicalOperator& node)
       return std::nullopt;
     }
   }
-  if (!has_key || !has_value || !has_supported_types(match)) { return std::nullopt; }
+  if (!has_key || !has_value || !has_supported_types(match.key_type, match.value_type)) {
+    return std::nullopt;
+  }
   return match;
 }
 
@@ -736,7 +738,367 @@ void rewrite_tree(duckdb::ClientContext& context,
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Self-joins below a SEMI or ANTI join
+//
+// `outer.k IN (SELECT a.k FROM t a, t b WHERE a.k = b.k AND a.x <> b.x)` asks for the keys with two
+// different values. The self-join answers with one row per pair, but a SEMI or ANTI join only asks
+// whether a row is there. `GROUP BY k HAVING min(x) <> max(x)` has the same keys, once each, and
+// reads the table once.
+// ---------------------------------------------------------------------------------------------
+
+/// An INNER join of a scan with a tree that scans the same table, on the key and `x <> x`.
+struct self_join {
+  unique_ptr<LogicalOperator>* join = nullptr;  ///< Owner of the join, which goes away
+  std::size_t dropped_child         = 0;        ///< The input that goes away with it
+  duckdb::LogicalGet* dropped       = nullptr;  ///< The scan in that input
+  unique_ptr<LogicalOperator>* kept = nullptr;  ///< Owner of the scan that is aggregated
+  duckdb::idx_t key_base            = 0;
+  duckdb::idx_t value_base          = 0;
+  LogicalType key_type;
+  LogicalType value_type;
+  /// Filters of the dropped scan, over `flat::canonical(0, key_base)`
+  std::vector<unique_ptr<Expression>> key_filters;
+};
+
+/// The owner of @p target in the tree below @p slot.
+unique_ptr<LogicalOperator>* find_owner(unique_ptr<LogicalOperator>& slot,
+                                        LogicalOperator const& target)
+{
+  if (slot.get() == &target) { return &slot; }
+  for (auto& child : slot->children) {
+    if (auto* owner = find_owner(child, target)) { return owner; }
+  }
+  return nullptr;
+}
+
+/// Leaf columns that plain equalities make equal.
+class equal_columns {
+ public:
+  void add(ColumnBinding a, ColumnBinding b)
+  {
+    auto const from = find(a);
+    auto const to   = find(b);
+    if (!(from == to)) { _parent[from] = to; }
+  }
+  ColumnBinding find(ColumnBinding binding) const
+  {
+    for (auto it = _parent.find(binding); it != _parent.end(); it = _parent.find(binding)) {
+      binding = it->second;
+    }
+    return binding;
+  }
+
+ private:
+  duckdb::column_binding_map_t<ColumnBinding> _parent;
+};
+
+/// Match the join in @p join_slot, one of the inner joins that @p tree flattens. @p required are
+/// the values the join above reads from the tree.
+std::optional<self_join> match_self_join(duckdb::ClientContext& context,
+                                         unique_ptr<LogicalOperator>& join_slot,
+                                         std::size_t dropped_child,
+                                         flat::flat_tree const& tree,
+                                         std::vector<unique_ptr<Expression>> const& required)
+{
+  auto& join           = join_slot->Cast<duckdb::LogicalComparisonJoin>();
+  auto const leaf_of   = [](ColumnBinding binding) { return binding.table_index.index; };
+  auto const column_of = [](ColumnBinding binding) { return binding.column_index.GetIndex(); };
+  // Filters above the dropped scan are predicates of the tree, so none is lost.
+  auto* scan = join.children[dropped_child].get();
+  while (scan->type == LogicalOperatorType::LOGICAL_FILTER) {
+    scan = scan->children[0].get();
+  }
+  auto const dropped_leaf = std::ranges::find(tree.leaves, scan, &flat::leaf::op);
+  if (dropped_leaf == tree.leaves.end() || dropped_leaf->kind != flat::leaf_kind::scan) {
+    return std::nullopt;
+  }
+  auto const dropped = static_cast<std::size_t>(dropped_leaf - tree.leaves.begin());
+
+  self_join match;
+  match.join          = &join_slot;
+  match.dropped_child = dropped_child;
+  match.dropped       = &scan->Cast<duckdb::LogicalGet>();
+  std::optional<std::size_t> kept;
+  std::optional<duckdb::idx_t> key;
+  std::vector<ColumnBinding> joined_keys;
+  for (auto const& condition : join.conditions) {
+    if (!condition.IsComparison()) { return std::nullopt; }
+    auto const& mine       = dropped_child == 0 ? condition.GetLHS() : condition.GetRHS();
+    auto const& other      = dropped_child == 0 ? condition.GetRHS() : condition.GetLHS();
+    auto const mine_value  = flat::resolve(mine, tree);
+    auto const other_value = flat::resolve(other, tree);
+    if (!mine_value || !other_value || !is_column(*mine_value) || !is_column(*other_value) ||
+        leaf_of(binding_of(*mine_value)) != dropped ||
+        mine.GetReturnType() != other.GetReturnType()) {
+      return std::nullopt;
+    }
+    auto const base = column_of(binding_of(*mine_value));
+    if (condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+      if (key && *key != base) { return std::nullopt; }
+      key            = base;
+      match.key_type = mine.GetReturnType();
+      joined_keys.push_back(binding_of(*other_value));
+    } else if (condition.GetComparisonType() == ExpressionType::COMPARE_NOTEQUAL && !kept) {
+      if (column_of(binding_of(*other_value)) != base) { return std::nullopt; }
+      kept             = leaf_of(binding_of(*other_value));
+      match.value_base = base;
+      match.value_type = mine.GetReturnType();
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!kept || !key || *key == match.value_base ||
+      !has_supported_types(match.key_type, match.value_type) ||
+      tree.leaves[*kept].kind != flat::leaf_kind::scan ||
+      !flat::same_rows(context, tree.leaves[*kept], *dropped_leaf)) {
+    return std::nullopt;
+  }
+  match.key_base = *key;
+
+  // Nothing else may read more than the key of either scan.
+  auto const reads_keys_only = [&](Expression const& expression) {
+    return std::ranges::all_of(flat::columns_read(expression), [&](ColumnBinding binding) {
+      return (leaf_of(binding) != dropped && leaf_of(binding) != *kept) ||
+             column_of(binding) == *key;
+    });
+  };
+  auto const reads_all = [&](auto const& expressions) {
+    return std::ranges::all_of(
+      expressions, [&](auto const& expression) { return reads_keys_only(*expression); });
+  };
+  if (!reads_all(required) || !reads_all(tree.leaves[*kept].optional_filters) ||
+      !reads_all(dropped_leaf->optional_filters)) {
+    return std::nullopt;
+  }
+  // Without the dropped scan, the other conditions must still make every key it was joined with
+  // equal to the kept scan's.
+  equal_columns still_equal;
+  std::size_t inequalities = 0;
+  for (auto const& predicate : tree.predicates) {
+    auto const read = flat::columns_read(*predicate);
+    // It could be a filter of the dropped scan, and does not show it.
+    if (read.empty()) { return std::nullopt; }
+    auto const on = [&](std::size_t leaf) {
+      return std::ranges::any_of(read,
+                                 [&](auto const& binding) { return leaf_of(binding) == leaf; });
+    };
+    if (predicate->GetExpressionType() == ExpressionType::COMPARE_NOTEQUAL && on(dropped) &&
+        on(*kept) && !reads_keys_only(*predicate)) {
+      if (++inequalities > 1) { return std::nullopt; }
+      continue;
+    }
+    if (!reads_keys_only(*predicate)) { return std::nullopt; }
+    if (on(dropped)) {
+      if (std::ranges::all_of(read, [&](auto const& b) { return leaf_of(b) == dropped; })) {
+        auto filter = predicate->Copy();
+        duckdb::ExpressionIterator::VisitExpressionClassMutable(
+          filter, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
+            leaf = column(leaf->GetReturnType(), flat::canonical(0, *key));
+          });
+        match.key_filters.push_back(std::move(filter));
+      }
+      continue;
+    }
+    if (auto const equality = flat::column_equality(*predicate)) {
+      still_equal.add(equality->first, equality->second);
+    }
+  }
+  auto const kept_key = still_equal.find(flat::canonical(*kept, *key));
+  if (inequalities != 1 || !std::ranges::all_of(joined_keys, [&](ColumnBinding binding) {
+        return still_equal.find(binding) == kept_key;
+      })) {
+    return std::nullopt;
+  }
+  match.kept = find_owner(join.children[1 - dropped_child], *tree.leaves[*kept].op);
+  if (match.kept == nullptr) { return std::nullopt; }
+  return match;
+}
+
+/// Match any inner join in the tree below @p slot.
+std::optional<self_join> find_self_join(duckdb::ClientContext& context,
+                                        unique_ptr<LogicalOperator>& slot,
+                                        flat::flat_tree const& tree,
+                                        std::vector<unique_ptr<Expression>> const& required)
+{
+  // An opaque leaf's rows are its own: a join inside it may need its copies.
+  if (std::ranges::find(tree.leaves, slot.get(), &flat::leaf::op) != tree.leaves.end()) {
+    return std::nullopt;
+  }
+  if (slot->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    for (std::size_t child : {1, 0}) {
+      if (auto match = match_self_join(context, slot, child, tree, required)) { return match; }
+    }
+  }
+  for (auto& child : slot->children) {
+    if (auto match = find_self_join(context, child, tree, required)) { return match; }
+  }
+  return std::nullopt;
+}
+
+unique_ptr<Expression> null_of(LogicalType const& type)
+{
+  return duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value(type));
+}
+
+/// Put a projection of @p expressions on @p slot in place of the columns @p old it had, and make
+/// the operators from @p root down to it read the new ones.
+void replace_columns(duckdb::Binder& binder,
+                     LogicalOperator& root,
+                     unique_ptr<LogicalOperator>& slot,
+                     duckdb::vector<ColumnBinding> const& old,
+                     duckdb::vector<unique_ptr<Expression>> expressions)
+{
+  auto projection = duckdb::make_uniq<duckdb::LogicalProjection>(binder.GenerateTableIndex(),
+                                                                 std::move(expressions));
+  projection->SetEstimatedCardinality(slot->estimated_cardinality);
+  projection->children.push_back(std::move(slot));
+  slot = std::move(projection);
+  slot->ResolveOperatorTypes();
+  duckdb::ColumnBindingReplacer replacer;
+  replacer.AddReplacements(old, slot->GetColumnBindings());
+  replacer.stop_operator = slot.get();
+  replacer.VisitOperator(root);
+}
+
+/// Replace the kept scan with its keys that hold two values, and the join with its other input.
+/// Both keep their output columns; those that nothing reads any more become NULL. @p semi is the
+/// SEMI or ANTI join above.
+void apply(duckdb::ClientContext& context,
+           duckdb::Binder& binder,
+           LogicalOperator& semi,
+           self_join match)
+{
+  auto& get            = (*match.kept)->Cast<duckdb::LogicalGet>();
+  auto const scan_rows = get.GetColumnBindings();
+  get.ResolveOperatorTypes();
+  auto const scan_types = get.types;
+  auto const estimate   = get.estimated_cardinality;
+  ColumnBinding const key(get.table_index, ProjectionIndex(widen(get, match.key_base)));
+  ColumnBinding const value(get.table_index, ProjectionIndex(widen(get, match.value_base)));
+
+  duckdb::vector<unique_ptr<Expression>> aggregates;
+  for (auto const* name : {"min", "max"}) {
+    aggregates.push_back(
+      bind_builtin_aggregate(context, name, match.value_type, column(match.value_type, value)));
+  }
+  auto const group_index     = binder.GenerateTableIndex();
+  auto const aggregate_index = binder.GenerateTableIndex();
+  auto grouped               = duckdb::make_uniq<duckdb::LogicalAggregate>(
+    group_index, aggregate_index, std::move(aggregates));
+  grouped->groups.push_back(column(match.key_type, key));
+  grouped->grouping_sets.push_back(duckdb::GroupingSet{ProjectionIndex(0)});
+  grouped->group_stats.resize(1);
+  grouped->distinct_validity = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
+  grouped->SetEstimatedCardinality(estimate);
+  grouped->children.push_back(std::move(*match.kept));
+
+  auto const group = [&] {
+    return column(match.key_type, ColumnBinding(group_index, ProjectionIndex(0)));
+  };
+  auto const extremum = [&](duckdb::idx_t i) {
+    return column(match.value_type, ColumnBinding(aggregate_index, ProjectionIndex(i)));
+  };
+  // `k = k` never matched a NULL key.
+  auto predicate = both(ExpressionType::CONJUNCTION_AND,
+                        compare(ExpressionType::COMPARE_NOTEQUAL, extremum(0), extremum(1)),
+                        unary(ExpressionType::OPERATOR_IS_NOT_NULL, group()));
+  for (auto& filter : match.key_filters) {
+    duckdb::ExpressionIterator::VisitExpressionClassMutable(
+      filter, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
+        leaf = group();
+      });
+    predicate = both(ExpressionType::CONJUNCTION_AND, std::move(predicate), std::move(filter));
+  }
+  auto having = duckdb::make_uniq<duckdb::LogicalFilter>(std::move(predicate));
+  having->SetEstimatedCardinality(estimate);
+  having->children.push_back(std::move(grouped));
+  *match.kept = std::move(having);
+
+  duckdb::vector<unique_ptr<Expression>> kept_columns;
+  for (std::size_t i = 0; i < scan_rows.size(); ++i) {
+    kept_columns.push_back(scan_rows[i] == key ? group() : null_of(scan_types[i]));
+  }
+  // The join goes last: the replacements below it rename the columns its own output passes on, and
+  // the key the other input has.
+  auto& join        = (*match.join)->Cast<duckdb::LogicalComparisonJoin>();
+  auto const& equal = *std::ranges::find_if(join.conditions, [](auto const& condition) {
+    return condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL;
+  });
+  replace_columns(binder, semi, *match.kept, scan_rows, std::move(kept_columns));
+
+  auto const remaining_key   = (match.dropped_child == 0 ? equal.GetRHS() : equal.GetLHS()).Copy();
+  auto const dropped_columns = join.children[match.dropped_child]->GetColumnBindings();
+  join.ResolveOperatorTypes();
+  auto const output       = join.GetColumnBindings();
+  auto const output_types = join.types;
+  duckdb::vector<unique_ptr<Expression>> join_columns;
+  for (std::size_t i = 0; i < output.size(); ++i) {
+    if (std::ranges::find(dropped_columns, output[i]) == dropped_columns.end()) {
+      join_columns.push_back(column(output_types[i], output[i]));
+    } else if (base_column(*match.dropped, output[i].column_index) == match.key_base) {
+      join_columns.push_back(remaining_key->Copy());
+    } else {
+      join_columns.push_back(null_of(output_types[i]));
+    }
+  }
+  auto rest   = std::move(join.children[1 - match.dropped_child]);
+  *match.join = std::move(rest);
+  replace_columns(binder, semi, *match.join, output, std::move(join_columns));
+}
+
+void rewrite_self_joins_below(duckdb::ClientContext& context,
+                              duckdb::Binder& binder,
+                              LogicalOperator& op,
+                              std::size_t& rewrites)
+{
+  using duckdb::JoinType;
+  if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    auto& join      = op.Cast<duckdb::LogicalComparisonJoin>();
+    auto const type = join.join_type;
+    if (type == JoinType::SEMI || type == JoinType::ANTI || type == JoinType::RIGHT_SEMI ||
+        type == JoinType::RIGHT_ANTI) {
+      std::size_t const inner = type == JoinType::SEMI || type == JoinType::ANTI ? 1 : 0;
+      while (true) {
+        join.children[inner]->ResolveOperatorTypes();
+        flat::flat_tree tree;
+        if (!flat::flatten(*join.children[inner], tree, nullptr)) { break; }
+        std::vector<unique_ptr<Expression>> required;
+        for (auto const& condition : join.conditions) {
+          if (!condition.IsComparison()) { break; }
+          auto value = flat::resolve(inner == 0 ? condition.GetLHS() : condition.GetRHS(), tree);
+          if (!value) { break; }
+          required.push_back(std::move(value));
+        }
+        if (required.size() != join.conditions.size()) { break; }
+        auto match = find_self_join(context, join.children[inner], tree, required);
+        if (!match) { break; }
+        apply(context, binder, op, std::move(*match));
+        ++rewrites;
+      }
+    }
+  }
+  for (auto& child : op.children) {
+    rewrite_self_joins_below(context, binder, *child, rewrites);
+  }
+}
+
 }  // namespace
+
+std::size_t rewrite_self_joins_below_semi_joins(duckdb::ClientContext& context,
+                                                duckdb::Binder& binder,
+                                                duckdb::LogicalOperator& plan)
+{
+  std::size_t rewrites = 0;
+  rewrite_self_joins_below(context, binder, plan, rewrites);
+  if (rewrites > 0) {
+    SIRIUS_LOG_INFO(
+      "[sirius_plan_exists_rewrite] Rewrote {} self-join(s) on a key and a value inequality below "
+      "a SEMI or ANTI join into a MIN/MAX aggregate per key",
+      rewrites);
+  }
+  return rewrites;
+}
 
 std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
                                                  duckdb::Binder& binder,

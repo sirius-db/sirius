@@ -439,7 +439,8 @@ struct operator_params {
 
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See
-  /// `rewrite_correlated_inequality_exists`.
+  /// `rewrite_correlated_inequality_exists`. Also rewrites a self-join on these conditions below a
+  /// SEMI or ANTI join; see `rewrite_self_joins_below_semi_joins`.
   bool enable_exists_minmax_rewrite = config::DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE;
 
   /// Compute `SUM`/`MIN`/`MAX` per join key below a join whose other side only adds
