@@ -62,6 +62,10 @@ class sirius_physical_ungrouped_aggregate_merge : public sirius_physical_operato
 
   bool is_source() const override { return true; }
 
+  //! Emit no row, whatever arrives: the result is another process's. SQL's row for an empty input
+  //! would otherwise be a second result row.
+  void suppress_result() noexcept { _result_suppressed = true; }
+
   std::optional<task_creation_hint> get_next_task_hint() override;
   [[nodiscard]] bool all_ports_empty() override;
   std::unique_ptr<operator_data> get_next_task_input_data() override;
@@ -78,6 +82,7 @@ class sirius_physical_ungrouped_aggregate_merge : public sirius_physical_operato
  private:
   [[nodiscard]] std::size_t empty_input_size_estimate() const;
 
+  bool _result_suppressed = false;
   std::atomic<bool> _task_claimed{false};
   std::atomic<bool> _input_handed_out{false};
 };
