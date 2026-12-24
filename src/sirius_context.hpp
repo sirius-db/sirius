@@ -498,7 +498,7 @@ class SiriusContext : public ClientContextState {
     uint64_t exists_minmax_rewrites = 0;
     // Aggregates pushed below a join that only adds group-by payload, in captured plans.
     uint64_t partial_aggregate_pushdowns = 0;
-    // Pairs of equal joins computed once as a materialized CTE, in captured plans.
+    // Equal joins and aggregates replaced by a read of a materialized CTE, in captured plans.
     uint64_t equal_join_shares = 0;
     // IN subqueries whose aggregates the outer query reuses, per captured plan.
     uint64_t subquery_aggregate_reuses = 0;
@@ -1059,7 +1059,7 @@ class SiriusContext : public ClientContextState {
   /// \brief Record @p count aggregates pushed below a join that only adds group-by payload.
   void record_partial_aggregate_pushdowns(uint64_t count) noexcept;
 
-  /// \brief Record @p count pairs of equal joins computed once, as a materialized CTE.
+  /// \brief Record @p count equal joins and aggregates replaced by a read of a materialized CTE.
   void record_equal_join_shares(uint64_t count) noexcept;
   /// \brief Record @p count IN subqueries whose aggregates the outer query reuses.
   void record_subquery_aggregate_reuses(uint64_t count) noexcept;
