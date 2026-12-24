@@ -4,6 +4,12 @@ if(CMAKE_GENERATOR STREQUAL "Ninja")
   add_subdirectory(test/cmake/duckdb_free)
 endif()
 
+set_property(
+  SOURCE test/cpp/integration/test_ducklake_connector.cpp
+  APPEND
+  PROPERTY COMPILE_DEFINITIONS
+           "SIRIUS_TEST_DUCKLAKE_PATH=\"${SIRIUS_DUCKLAKE_LIBRARY}\"")
+
 # BFD scans archives in link order, exposing missing plan-builder linker roots.
 add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
                test/cmake/installed_consumer/substrait.c)
@@ -19,6 +25,12 @@ set_target_properties(
 
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
+set_property(
+  SOURCE test/cpp/integration/test_ducklake_connector.cpp
+  APPEND
+  PROPERTY INCLUDE_DIRECTORIES
+           "${CMAKE_CURRENT_SOURCE_DIR}/cucascade/test/io/rest"
+           "${SIRIUS_DUCKDB_SOURCE_DIR}/third_party/httplib")
 # Export DuckDB's host API for third-party extensions such as Iceberg.
 set_target_properties(sirius_unittest PROPERTIES ENABLE_EXPORTS ON)
 # Load Sirius in a DuckDB-only host to avoid a second embedded engine copy.
