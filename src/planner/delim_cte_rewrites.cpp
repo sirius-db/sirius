@@ -663,10 +663,10 @@ void equalities_within(LogicalOperator const& op,
             is_column(condition.GetLHS()) && is_column(condition.GetRHS()) &&
             flat::same_exact_type(condition.GetLHS().GetReturnType(),
                                   condition.GetRHS().GetReturnType())) {
-          equalities.push_back(flat::column_equality_match{
-            .lhs  = binding_of(condition.GetLHS()),
-            .rhs  = binding_of(condition.GetRHS()),
-            .type = condition.GetLHS().GetReturnType()});
+          equalities.push_back(
+            flat::column_equality_match{.lhs  = binding_of(condition.GetLHS()),
+                                        .rhs  = binding_of(condition.GetRHS()),
+                                        .type = condition.GetLHS().GetReturnType()});
         }
       }
       break;

@@ -504,9 +504,9 @@ struct path_reads {
     }
     reads_keys(*group);
   }
-  if (substitutes &&
-      !std::ranges::all_of(
-        join.keys, [](key_pair const& k) { return flat::equality_is_identity(k.type); })) {
+  if (substitutes && !std::ranges::all_of(join.keys, [](key_pair const& k) {
+        return flat::equality_is_identity(k.type);
+      })) {
     return std::nullopt;
   }
   return reads;

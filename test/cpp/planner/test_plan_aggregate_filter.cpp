@@ -901,31 +901,30 @@ TEST_CASE_METHOD(
   };
 
   // Identical non-volatile ORDER BY keys share one projected sort column (group, arg1, key, arg2).
-  auto same_zero = generate_sirius_plan(
-    *con,
-    "SELECT val, first(id ORDER BY id / '0.0'::DOUBLE), "
-    "first(val ORDER BY id / '0.0'::DOUBLE) FROM events GROUP BY val");
+  auto same_zero =
+    generate_sirius_plan(*con,
+                         "SELECT val, first(id ORDER BY id / '0.0'::DOUBLE), "
+                         "first(val ORDER BY id / '0.0'::DOUBLE) FROM events GROUP BY val");
   CHECK(projected_width(same_zero) == 4);
 
   // Opposite-sign zero ORDER BY keys are distinct orders and fall back cleanly to DuckDB CPU
   // rather than sharing one sort column or triggering an internal layout mismatch.
-  REQUIRE_THROWS_AS(generate_sirius_plan(
-                      *con,
-                      "SELECT val, first(id ORDER BY id / '0.0'::DOUBLE), "
-                      "first(val ORDER BY id / '-0.0'::DOUBLE) FROM events GROUP BY val"),
-                    duckdb::NotImplementedException);
+  REQUIRE_THROWS_AS(
+    generate_sirius_plan(*con,
+                         "SELECT val, first(id ORDER BY id / '0.0'::DOUBLE), "
+                         "first(val ORDER BY id / '-0.0'::DOUBLE) FROM events GROUP BY val"),
+    duckdb::NotImplementedException);
 
   // Distinct NaN ORDER BY keys fail closed and fall back cleanly to DuckDB CPU.
-  REQUIRE_THROWS_AS(generate_sirius_plan(
-                      *con,
-                      "SELECT val, first(id ORDER BY id + 'NaN'::DOUBLE), "
-                      "first(val ORDER BY id + 'NaN'::DOUBLE) FROM events GROUP BY val"),
-                    duckdb::NotImplementedException);
+  REQUIRE_THROWS_AS(
+    generate_sirius_plan(*con,
+                         "SELECT val, first(id ORDER BY id + 'NaN'::DOUBLE), "
+                         "first(val ORDER BY id + 'NaN'::DOUBLE) FROM events GROUP BY val"),
+    duckdb::NotImplementedException);
 
   // Volatile ORDER BY keys must never be treated as equal orders across two FIRSTs.
-  REQUIRE_THROWS_AS(generate_sirius_plan(
-                      *con,
-                      "SELECT val, first(id ORDER BY random()), "
-                      "first(val ORDER BY random()) FROM events GROUP BY val"),
+  REQUIRE_THROWS_AS(generate_sirius_plan(*con,
+                                         "SELECT val, first(id ORDER BY random()), "
+                                         "first(val ORDER BY random()) FROM events GROUP BY val"),
                     duckdb::NotImplementedException);
 }

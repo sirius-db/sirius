@@ -1129,10 +1129,10 @@ TEST_CASE("flat match_predicates pairs reversed wide comparisons and rejects mal
   forward.reserve(n);
   reversed.reserve(n);
   for (std::size_t i = 0; i < n; ++i) {
-    forward.push_back(BoundComparisonExpression::Create(
-      ExpressionType::COMPARE_EQUAL,
-      int_col(0, i),
-      make_uniq<BoundConstantExpression>(Value::INTEGER(101))));
+    forward.push_back(
+      BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+                                        int_col(0, i),
+                                        make_uniq<BoundConstantExpression>(Value::INTEGER(101))));
   }
   for (std::size_t i = n; i-- > 0;) {
     reversed.push_back(forward[i]->Copy());
@@ -1163,8 +1163,8 @@ TEST_CASE("flat match_predicates pairs reversed wide comparisons and rejects mal
 TEST_CASE("flat column_equality requires exact matching types and null bind info",
           "[flat_tree][planner]")
 {
-  auto const plain = BoundComparisonExpression::Create(
-    ExpressionType::COMPARE_EQUAL, int_col(0, 1), int_col(2, 3));
+  auto const plain =
+    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, int_col(0, 1), int_col(2, 3));
   auto const matched = flat::column_equality(*plain);
   REQUIRE(matched.has_value());
   CHECK(matched->lhs == flat::canonical(0, 1));
@@ -1182,10 +1182,10 @@ TEST_CASE("flat column_equality requires exact matching types and null bind info
   // Different STRUCT field-name casing must also be rejected.
   auto const upper_struct = LogicalType::STRUCT({{"A", LogicalType::INTEGER}});
   auto const lower_struct = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
-  auto const diff_struct  = BoundComparisonExpression::Create(
-    ExpressionType::COMPARE_EQUAL,
-    flat::column(upper_struct, flat::canonical(0, 0)),
-    flat::column(lower_struct, flat::canonical(1, 0)));
+  auto const diff_struct =
+    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+                                      flat::column(upper_struct, flat::canonical(0, 0)),
+                                      flat::column(lower_struct, flat::canonical(1, 0)));
   CHECK_FALSE(flat::column_equality(*diff_struct).has_value());
 
   // A comparison carrying non-null BindInfo is rejected.

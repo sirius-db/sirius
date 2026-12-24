@@ -149,14 +149,14 @@ duckdb::unique_ptr<duckdb::Expression> make_filter_mask(
     return true;
   }
   bool ordered = false;
-  (void)sirius::planner::flat::visit_lambda_children(
-    expression, [&](duckdb::Expression const& child) {
-      if (has_ordered_function(child)) {
-        ordered = true;
-        return false;
-      }
-      return true;
-    });
+  (void)sirius::planner::flat::visit_lambda_children(expression,
+                                                     [&](duckdb::Expression const& child) {
+                                                       if (has_ordered_function(child)) {
+                                                         ordered = true;
+                                                         return false;
+                                                       }
+                                                       return true;
+                                                     });
   if (ordered) { return true; }
   duckdb::ExpressionIterator::EnumerateChildren(expression, [&](duckdb::Expression const& child) {
     ordered = ordered || has_ordered_function(child);

@@ -880,7 +880,8 @@ TEST_CASE_METHOD(delim_reuse_fixture,
 
   // Identity-preserving keys (BIGINT) still allow non-throwing nontrivial cross predicates over
   // the key (unlike DOUBLE, where a cross inequality or function over the key declines).
-  check_rewrites("SELECT s.k, s.x, (SELECT max(t.x) FROM int_s t WHERE t.k = p.k) AS mx "
-                 "FROM int_s s, int_p p WHERE p.k = s.k AND s.k < p.d",
-                 1);
+  check_rewrites(
+    "SELECT s.k, s.x, (SELECT max(t.x) FROM int_s t WHERE t.k = p.k) AS mx "
+    "FROM int_s s, int_p p WHERE p.k = s.k AND s.k < p.d",
+    1);
 }

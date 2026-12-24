@@ -169,8 +169,7 @@ TEST_CASE_METHOD(DelimAggregateReuseFixture,
                  "[integration][gpu_execution][delim_reuse]")
 {
   run_ok("CREATE TABLE s (k DOUBLE, x INTEGER, v DOUBLE);");
-  run_ok(
-    "INSERT INTO s VALUES (CAST('0.0' AS DOUBLE), 1, 3.0), (CAST('-0.0' AS DOUBLE), 5, 4.0);");
+  run_ok("INSERT INTO s VALUES (CAST('0.0' AS DOUBLE), 1, 3.0), (CAST('-0.0' AS DOUBLE), 5, 4.0);");
   run_ok("CREATE TABLE p (k DOUBLE, f INTEGER, d DOUBLE);");
   run_ok("INSERT INTO p VALUES (CAST('0.0' AS DOUBLE), 0, CAST('inf' AS DOUBLE));");
   run_ok("CHECKPOINT;");

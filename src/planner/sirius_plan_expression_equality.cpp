@@ -404,7 +404,8 @@ enum class opaque_cast_data_policy {
   if (data_type == typeid(duckdb::ListBoundCastData)) {
     auto const& list_a = cast_data_a->Cast<duckdb::ListBoundCastData>();
     auto const& list_b = cast_data_b->Cast<duckdb::ListBoundCastData>();
-    return same_bound_cast_info(list_a.child_cast_info, list_b.child_cast_info, opaque_policy, true);
+    return same_bound_cast_info(
+      list_a.child_cast_info, list_b.child_cast_info, opaque_policy, true);
   }
   if (data_type == typeid(duckdb::ArrayBoundCastData)) {
     auto const& array_a = cast_data_a->Cast<duckdb::ArrayBoundCastData>();
@@ -514,10 +515,10 @@ enum class opaque_cast_data_policy {
         !duckdb::BoundCastExpression::HasValidBindData(b)) {
       return false;
     }
-    auto const source_a  = duckdb::BoundCastExpression::SourceType(a);
-    auto const& target_a = duckdb::BoundCastExpression::TargetType(a);
-    auto const& cast_a   = duckdb::BoundCastExpression::GetBoundCast(a);
-    auto const& cast_b   = duckdb::BoundCastExpression::GetBoundCast(b);
+    auto const source_a      = duckdb::BoundCastExpression::SourceType(a);
+    auto const& target_a     = duckdb::BoundCastExpression::TargetType(a);
+    auto const& cast_a       = duckdb::BoundCastExpression::GetBoundCast(a);
+    auto const& cast_b       = duckdb::BoundCastExpression::GetBoundCast(b);
     auto const opaque_policy = [&] {
       if (!cast_a.HasStatisticsCallback()) { return opaque_cast_data_policy::forbid; }
       if (source_a.IsNested() && target_a.id() == duckdb::LogicalTypeId::VARCHAR) {
