@@ -27,12 +27,14 @@ passed to every process. Every process writes its console output (unittest.log)
 and the Sirius logs to its own subdirectory of
 <build-dir>/test/cpp/log.
 With --failure-summary, each process also writes its Catch2 outcomes to unittest.trs.
+With --slowest-cases, the run ends with a table of its slowest test cases.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,6 +71,9 @@ TIMEOUT_MIN = {
 SUMMARY_PREFIXES = ("All tests passed", "test cases:", "No tests ran")
 REPORT_NAME = "unittest.trs"
 FAILED_TEST_PREFIX = ":test-result: FAIL "
+# A line that Catch2 prints for a test case or a section with --durations yes.
+DURATION_LINE = re.compile(r"^(\d+\.\d+) s: (.+)$")
+SLOWEST_CASES = 15
 
 _print_lock = threading.Lock()
 
@@ -191,6 +196,35 @@ def failed_test_cases(report: Path) -> list[str]:
         return []
 
 
+def write_slowest_cases(path: Path, log_root: Path, results: list[Result]) -> None:
+    """Append the slowest test cases and sections of the run to a Markdown file.
+
+    No step fails when a test becomes slow, so this table is where it shows.
+    """
+    timed: list[tuple[float, str, str]] = []
+    for result in results:
+        try:
+            with (log_root / result.label / "unittest.log").open(
+                errors="replace"
+            ) as log:
+                for line in log:
+                    if match := DURATION_LINE.match(line):
+                        timed.append(
+                            (float(match.group(1)), result.label, match.group(2))
+                        )
+        except OSError:
+            continue
+    if not timed:
+        return
+    timed.sort(reverse=True)
+    with path.open("a", encoding="utf-8") as summary:
+        summary.write("## Slowest C++ test cases\n\n")
+        summary.write("| Time | Process | Test case or section |\n|---|---|---|\n")
+        for seconds, label, name in timed[:SLOWEST_CASES]:
+            name = name.strip().replace("|", "\\|")
+            summary.write(f"| {seconds:.1f} s | {label} | {name} |\n")
+
+
 def write_failure_summary(path: Path, log_root: Path, results: list[Result]) -> None:
     with path.open("a", encoding="utf-8") as summary:
         summary.write("## C++ unit test failures\n")
@@ -245,6 +279,12 @@ def main() -> int:
         type=Path,
         help="append Markdown diagnostics for failed processes to this file "
         "(pass --reporter console to retain Catch2 console output)",
+    )
+    parser.add_argument(
+        "--slowest-cases",
+        type=Path,
+        help="append a Markdown table of the slowest test cases to this file "
+        "(needs the Catch2 console output, as --failure-summary does)",
     )
     parser.add_argument("catch2_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -372,6 +412,8 @@ def main() -> int:
     failed = [result for result in results if result.status != 0]
     if failed and args.failure_summary:
         write_failure_summary(args.failure_summary, log_root, failed)
+    if args.slowest_cases:
+        write_slowest_cases(args.slowest_cases, log_root, results)
     return int(bool(failed))
 
 
