@@ -437,7 +437,7 @@ TEST_CASE("Paimon DV reservation bounds actual peak and returns partial allocati
   REQUIRE_FALSE(pool->timed_out);
   CHECK(pool->CurrentUsage() == baseline);
 
-  // Cancellation queued behind the exclusive retry gate must abort before rereading.
+  // Cancellation after a shared-lock pool refusal must abort before the exclusive reread.
   pool->refusals   = 0;
   pool->limit      = exact;
   pool->pause_free = true;
@@ -596,6 +596,49 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   damaged[0] ^= 1;
   CHECK_FALSE(valid(damaged));
   CHECK_FALSE(valid(bytes.substr(0, bytes.size() - 1)));
+  {
+    auto short_bytes = bytes.substr(0, 5);
+    sirius::op::scan::detail::dv_index_stream short_index(
+      std::make_unique<paimon::ByteArrayInputStream>(short_bytes.data(), short_bytes.size()));
+    auto seek_err = short_index.Seek(1, paimon::FS_SEEK_SET);
+    REQUIRE(seek_err.IsInvalid());
+    CHECK(std::string_view(dv::failure_detail(seek_err)) == " (truncated index)");
+
+    sirius::op::scan::detail::dv_index_stream partial(
+      std::make_unique<paimon::ByteArrayInputStream>(bytes.data(), bytes.size()));
+    REQUIRE(partial.Seek(1, paimon::FS_SEEK_SET).ok());
+    std::array<char, 4> header{};
+    auto head_read = partial.Read(header.data(), header.size());
+    REQUIRE((head_read.ok() && head_read.value() == 4));
+    auto close_err = partial.Close();
+    REQUIRE(close_err.IsIOError());
+    CHECK(std::string_view(dv::failure_detail(close_err)) == " (truncated index)");
+    CHECK(std::string_view(dv::failure_detail(
+            paimon::Status::IOError("Truncated deletion vector"))) == " (truncated index)");
+    CHECK(std::string_view(dv::failure_detail(paimon::Status::IOError(
+            "Cannot open /tmp/crc_table/Truncated deletion/index-0"))) == "");
+    CHECK(std::string_view(dv::failure_detail(paimon::Status::Invalid(
+            "Read failed at /tmp/Deletion vector CRC32 mismatch/index-0"))) == "");
+  }
+  {
+    // A missing index under a directory containing "crc" must neither leak the path
+    // nor be misclassified as a CRC mismatch.
+    auto crc_path = std::filesystem::path(temp.directory) / "private-crc-table";
+    std::filesystem::copy(fixture("history"), crc_path, std::filesystem::copy_options::recursive);
+    auto crc_desc = describe(crc_path, 4);
+    REQUIRE(crc_desc->Files().size() == 2);
+    std::filesystem::remove_all(crc_path / "index");
+    auto crc_pos = original({{crc_desc->Files().front().FileMeta().file_path, 4}}, {{0, 0, 4}});
+    try {
+      (void)read_sdk_deletions(crc_desc.get(), 0, crc_pos, 1);
+      FAIL("missing DV index under crc directory became visible");
+    } catch (std::runtime_error const& error) {
+      auto const msg = std::string_view(error.what());
+      CHECK(msg.starts_with("Paimon DV read failed: "));
+      CHECK(msg.find("(CRC mismatch)") == std::string_view::npos);
+      CHECK(msg.find("private-crc-table") == std::string_view::npos);
+    }
+  }
   auto parked = index;
   parked += ".parked";
   std::filesystem::rename(index, parked);

@@ -8,10 +8,12 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <catch.hpp>
 
@@ -398,10 +400,20 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
   CHECK(actual[1] == 1255);
   CHECK(actual[3] == 1257);
 
-  // Verify high-survival 1M-row compaction under a tight limiting_resource_adaptor
-  // capped strictly to rounded mask + output column bytes (zero CUB scratch margin on mr).
-  constexpr int64_t large_rows = 1 << 20;
-  auto const round256          = [](std::size_t n) { return ((n + 255) / 256) * 256; };
+  // Verify high-survival 1M-row compaction under tight limiting_resource_adaptor caps on both
+  // explicit mr (rounded mask + exact surviving output bytes, zero CUB scratch margin) and
+  // cudf::get_current_device_resource_ref() (bounded transient stream-compaction scratch).
+  constexpr int64_t large_rows        = 1 << 20;
+  constexpr std::size_t scratch_bound = 16ULL << 20;
+  auto const round256                 = [](std::size_t n) { return ((n + 255) / 256) * 256; };
+  struct default_mr_guard {
+    cuda::mr::any_resource<cuda::mr::device_accessible> previous;
+    explicit default_mr_guard(rmm::device_async_resource_ref replacement)
+      : previous(cudf::set_current_device_resource(replacement))
+    {
+    }
+    ~default_mr_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
+  };
   values large_host(large_rows);
   std::iota(large_host.begin(), large_host.end(), int64_t{0});
   for (uint8_t pattern : {uint8_t{0x01}, uint8_t{0x00}}) {
@@ -410,12 +422,13 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
     large_bits.front() = 0x01;
     std::vector<file_deletions> large_files{
       {{"large_nullable", large_rows}, std::move(large_bits)}};
-    auto large_pos    = original(large_files, {{0, 0, large_rows}});
-    auto large_budget = measure_deletion_masks(large_pos, large_rows, large_files);
+    auto large_pos           = original(large_files, {{0, 0, large_rows}});
+    auto large_budget        = measure_deletion_masks(large_pos, large_rows, large_files);
+    auto const expected_rows = pattern == 0x01 ? (large_rows / 8) * 7 : (large_rows - 1);
     auto const mask_cap =
       round256(large_budget.device - large_rows) + round256(static_cast<std::size_t>(large_rows));
-    auto const out_cap = round256(static_cast<std::size_t>(large_rows) * sizeof(int64_t)) +
-                         round256(static_cast<std::size_t>((large_rows + 7) / 8));
+    auto const out_cap = round256(static_cast<std::size_t>(expected_rows) * sizeof(int64_t)) +
+                         round256(static_cast<std::size_t>((expected_rows + 7) / 8));
     auto col = gpu.upload_column(large_host);
     col->set_null_mask(
       cudf::create_null_mask(large_rows, cudf::mask_state::ALL_VALID, gpu.stream, gpu.mr), 1);
@@ -427,16 +440,26 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
 
     rmm::mr::limiting_resource_adaptor cap{
       cuda::mr::any_resource<cuda::mr::device_accessible>{gpu.mr}, mask_cap + out_cap};
+    rmm::mr::limiting_resource_adaptor scratch_cap{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{gpu.mr}, scratch_bound};
+    rmm::mr::statistics_resource_adaptor scratch_stats{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{
+        rmm::device_async_resource_ref{scratch_cap}}};
     {
+      default_mr_guard guard{rmm::device_async_resource_ref{scratch_stats}};
       rmm::device_async_resource_ref capped_mr{cap};
       auto compacted = apply_deletion_vectors(
         std::move(large_in), large_pos, large_files, large_budget, gpu.stream, capped_mr);
-      auto const expected_rows = pattern == 0x01 ? (large_rows / 8) * 7 : (large_rows - 1);
       REQUIRE(compacted.num_rows() == expected_rows);
       CHECK(compacted.column(0).null_count() == 1);
+      CHECK(scratch_cap.get_allocated_bytes() == 0);
+      auto const scratch_peak = scratch_stats.get_bytes_counter().peak;
+      CHECK(scratch_peak > 0);
+      CHECK(scratch_peak <= static_cast<std::int64_t>(scratch_bound));
     }
     gpu.stream.synchronize();
     CHECK(cap.get_allocated_bytes() == 0);
+    CHECK(scratch_cap.get_allocated_bytes() == 0);
   }
 }
 

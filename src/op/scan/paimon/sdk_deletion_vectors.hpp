@@ -49,18 +49,27 @@ inline auto read_selection(auto const& file, std::shared_mutex* gate, auto check
 }
 
 // Classify known corruption diagnostics into static labels without echoing paths.
+// Match anchored message prefixes and status categories so table paths containing
+// substrings such as "crc" cannot trigger false classifications.
 inline char const* failure_detail(paimon::Status const& status)
 {
   auto const text = status.message();
-  if (text.find("CRC") != std::string::npos || text.find("crc") != std::string::npos)
-    return " (CRC mismatch)";
-  if (text.find("cardinality mismatch") != std::string::npos) return " (cardinality mismatch)";
-  if (text.find("Invalid deletion vector positions") != std::string::npos ||
-      text.find("invalid deletion vector positions") != std::string::npos)
-    return " (invalid positions)";
-  if (text.find("Truncated deletion") != std::string::npos ||
-      text.find("Incomplete deletion vector") != std::string::npos)
-    return " (truncated index)";
+  if (status.IsInvalid()) {
+    if (text.starts_with("Deletion vector CRC32 mismatch") ||
+        text.starts_with("Deletion vector CRC mismatch"))
+      return " (CRC mismatch)";
+    if (text.starts_with("Deletion vector cardinality mismatch") ||
+        text.starts_with("deletion vector cardinality") ||
+        text.starts_with("invalid deletion vector cardinality"))
+      return " (cardinality mismatch)";
+    if (text.starts_with("Invalid deletion vector positions") ||
+        text.starts_with("invalid deletion vector positions"))
+      return " (invalid positions)";
+  }
+  if (status.IsInvalid() || status.IsIOError()) {
+    if (text.starts_with("Truncated deletion") || text.starts_with("Incomplete deletion vector"))
+      return " (truncated index)";
+  }
   return "";
 }
 
