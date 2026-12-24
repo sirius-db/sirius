@@ -20,10 +20,13 @@ namespace sirius::op::scan::paimon_parquet {
 using physical_inputs = std::vector<std::shared_ptr<append_split const>>;
 
 #ifdef SIRIUS_PAIMON_DV
+inline group_limits independent_limits(group_limits limits, file const& f, bool dv);
+
 inline void bind_dv_files(append_split const& split,
                           std::function<uint64_t(size_t, size_t)> const& scratch,
                           uint64_t capacity,
-                          std::vector<std::string>& paths)
+                          std::vector<std::string>& paths,
+                          std::optional<group_limits> limits = std::nullopt)
 {
   // Original descriptor coordinates, before packing or starting a worker.
   // SDK reads within a job are sequential. Live contention belongs to reserve_group.
@@ -34,7 +37,22 @@ inline void bind_dv_files(append_split const& split,
         paimon_refusal::limit,
         "Paimon DV split " + std::to_string(split.split_index) + " file " + std::to_string(file) +
           " needs " + std::to_string(bytes) + " bytes, available " + std::to_string(capacity));
-    paths.push_back(split.files[file].path);
+    auto const& f = split.files[file];
+    if (limits && limits->workspace_bytes && limits->footer_bytes_per_file && f.row_count > 0 &&
+        f.row_count <= INT32_MAX && f.file_size > 12) {
+      auto const eff      = independent_limits(*limits, f, true);
+      auto const headroom = uint64_t(f.file_size) > UINT64_MAX - eff.workspace_bytes
+                              ? UINT64_MAX
+                              : eff.workspace_bytes + uint64_t(f.file_size);
+      auto const needed   = dv_compaction_scratch_bytes(uint64_t(f.row_count));
+      if (headroom < needed)
+        throw paimon_planning_error(
+          paimon_refusal::limit,
+          "Paimon DV split " + std::to_string(split.split_index) + " file " + std::to_string(file) +
+            " needs " + std::to_string(needed) + " compaction scratch bytes, available " +
+            std::to_string(headroom));
+    }
+    paths.push_back(f.path);
   }
 }
 #endif
@@ -266,15 +284,24 @@ inline group_size choose_group(append_split const& split,
                                           : capacity.device_bytes;
   limits.compressed_bytes =
     std::min(limits.compressed_bytes, std::max(minimum.compressed_bytes, share(total.bytes)));
-  auto group   = next_group(files.first(count), columns, limits, dv);
-  auto rows    = share(total.rows);
-  auto masks   = share(total.bitmap);
-  size_t width = 0;
+  auto group            = next_group(files.first(count), columns, limits, dv);
+  auto rows             = share(total.rows);
+  auto masks            = share(total.bitmap);
+  uint64_t packed_rows  = 0;
+  uint64_t packed_bytes = 0;
+  size_t width          = 0;
   for (auto const& f : files.first(group.files)) {
     auto mask = (uint64_t(f.row_count) + 7) / 8;
     if (uint64_t(f.row_count) > rows || (dv && mask > masks)) break;
+    if (dv && width &&
+        dv_compaction_scratch_bytes(packed_rows + uint64_t(f.row_count)) >
+          limits.workspace_bytes + packed_bytes + uint64_t(f.file_size)) {
+      break;
+    }
     if (dv) masks -= mask;
     rows -= f.row_count;
+    packed_rows += uint64_t(f.row_count);
+    packed_bytes += uint64_t(f.file_size);
     ++width;
   }
   width = std::max<size_t>(1, width);

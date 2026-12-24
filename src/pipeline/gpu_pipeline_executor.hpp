@@ -223,7 +223,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
     std::chrono::steady_clock::time_point retry_after{};
   };
   struct admitted_handoff {
-    uint64_t ticket_number{};
+    uint64_t handoff_id{};
     size_t bytes{};
     exec::queue_priority priority{};
     std::chrono::steady_clock::time_point expires{};
@@ -234,12 +234,13 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
   void on_stopped() override;
   bool yield_to_older_scan(gpu_pipeline_task_local_state const& local);
   bool yield_non_paimon_scan_to_handoff(gpu_pipeline_task& task, size_t bytes_needs);
-  void clear_admitted_handoff(uint64_t ticket_number) noexcept;
+  void retire_admitted_handoff(ticket const& t) noexcept;
   std::mutex _release_mutex;
   std::condition_variable_any _released;
   std::atomic<uint64_t> _release_epoch{};
   std::atomic<bool> _waiting_for_release{};
   uint64_t _next_ticket{};
+  uint64_t _next_handoff_id{};
   std::weak_ptr<ticket const> _oldest;
   std::optional<admitted_handoff> _admitted_handoff;
   std::list<std::unique_ptr<pending_scan>> _pending;

@@ -178,7 +178,7 @@ std::unique_ptr<cudf::io::datasource::buffer> fetch_plaintext_parquet_footer_wit
   try {
     if (known_footer_bytes) {
       auto const size = source.size();
-      if (!*known_footer_bytes || size < *known_footer_bytes + 12) {
+      if (!*known_footer_bytes || size < 12 || *known_footer_bytes > size - 12) {
         throw std::runtime_error("Invalid pre-verified Parquet footer extent: " + identity);
       }
       auto footer = source.host_read(size - 8 - *known_footer_bytes, *known_footer_bytes);

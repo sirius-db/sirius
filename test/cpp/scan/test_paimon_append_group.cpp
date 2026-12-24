@@ -108,6 +108,23 @@ TEST_CASE("Paimon binds DV scratch per original file before registration",
     throw std::invalid_argument("invalid length");
   };
   REQUIRE_THROWS_AS(bind_dv_files(split, malformed, 0, paths), std::invalid_argument);
+  // A single DV file that fits minimum decode+reduction+delivery (~48.6 MiB) yet whose
+  // O(rows) stream-compaction scratch (16 MB) cannot fit under grant_limit (56 MiB) is
+  // declined with paimon_planning_error(limit) at bind time, and accepted once grant_limit
+  // leaves enough room (68 MiB).
+  split.files = {{"/huge", 4096, 1000000, 0}};
+  group_limits capped_dv{8, 1 << 20, 4 << 20, 128 << 20, 4096, 1 << 20, 56 << 20};
+  paths.clear();
+  try {
+    bind_dv_files(split, [](size_t, size_t) { return uint64_t{0}; }, 64, paths, capped_dv);
+    FAIL("expected DV compaction scratch refusal");
+  } catch (scan::paimon_planning_error const& e) {
+    CHECK(e.reason == scan::paimon_refusal::limit);
+  }
+  capped_dv.grant_limit = 68 << 20;
+  REQUIRE_NOTHROW(
+    bind_dv_files(split, [](size_t, size_t) { return uint64_t{0}; }, 64, paths, capped_dv));
+  CHECK(paths == std::vector<std::string>{"/huge"});
 }
 #endif
 
@@ -772,6 +789,19 @@ TEST_CASE("Adaptive Paimon claims respect skew, envelope, grant pressure and obs
     REQUIRE(progress.remaining().files == 54);
     REQUIRE(pick(progress, 30).files == 5);
     REQUIRE(before.files == 30);
+  }
+  SECTION("DV packing splits when accumulated O(rows) compaction scratch exceeds decode headroom")
+  {
+    split.admission = append_split::eligibility::raw_dv;
+    for (auto& f : split.files) {
+      f.file_size = 1024;
+      f.row_count = 4096;  // dv_compaction_scratch_bytes(4096) == 65,536 B per file.
+    }
+    limits.workspace_bytes = 256 << 10;  // Fits 4 whole files (two 2-file descriptors).
+    limits.execution_slots = 1;
+    CHECK(choose().files == 4);
+    limits.workspace_bytes = 200 << 10;  // Fits 3 files -> rounds down to one 2-file descriptor.
+    CHECK(choose().files == 2);
   }
 }
 

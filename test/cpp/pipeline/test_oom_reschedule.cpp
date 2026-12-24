@@ -1757,8 +1757,11 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
 
     struct handoff_state {
       std::atomic<bool> blocker_started{false}, blocker_release{false};
-      std::atomic<bool> paimon_done{false}, other_done{false}, paimon_ran_first{false};
-      std::atomic<uint32_t> observed_reparks{0};
+      std::atomic<bool> paimon_done{false}, fresh_done{false}, capped_done{false};
+      std::atomic<bool> paimon_ran_before_fresh{false}, capped_ran_before_paimon{false};
+      std::atomic<uint32_t> observed_reparks{0}, observed_fresh_yields{0},
+        observed_capped_yields{0};
+      std::atomic<int64_t> third_admission_ns{0};
       cucascade::memory::memory_space* space{nullptr};
       std::mutex hold_mutex;
       std::unique_ptr<cucascade::memory::reservation> preempt_hold;
@@ -1766,7 +1769,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     };
     struct handoff_task final : oom_test_task_base {
       using oom_test_task_base::oom_test_task_base;
-      enum class role { blocker, paimon, non_paimon_scan, consumer } kind{};
+      enum class role { blocker, paimon, fresh_scan, capped_scan, consumer } kind{};
       size_t bytes{};
       std::shared_ptr<handoff_state> shared;
       pl::reservation_size_info get_estimated_reservation_size_info(
@@ -1803,15 +1806,24 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
           reservation.reset();
           std::lock_guard lock(shared->hold_mutex);
           shared->preempt_hold = shared->space->make_reservation_or_null(shared->preempt_bytes);
-          shared->other_done.store(true);
+          shared->fresh_done.store(true);
           return;
         }
         if (kind == role::paimon) {
-          if (!shared->other_done.load()) shared->paimon_ran_first.store(true);
+          if (!shared->fresh_done.load()) shared->paimon_ran_before_fresh.store(true);
+          shared->third_admission_ns.store(
+            std::chrono::steady_clock::now().time_since_epoch().count());
           shared->paimon_done.store(true);
           return;
         }
-        shared->other_done.store(true);
+        if (kind == role::capped_scan) {
+          if (!shared->paimon_done.load()) shared->capped_ran_before_paimon.store(true);
+          shared->observed_capped_yields.store(local.handoff_yields);
+          shared->capped_done.store(true);
+          return;
+        }
+        shared->observed_fresh_yields.store(local.handoff_yields);
+        shared->fresh_done.store(true);
       }
     };
 
@@ -1860,25 +1872,42 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
 
     if (competing_scan) {
-      // Queue a competing non-Paimon GPU_SCAN source directly onto the GPU executor ahead of P1.
-      // It must yield once to the in-flight aged Paimon handoff so P1 runs first without
-      // re-parking.
-      auto s = std::make_unique<handoff_task>(
-        3, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), other_scan_state);
-      s->kind   = handoff_task::role::non_paimon_scan;
-      s->bytes  = limit - kReservationSize / 2;
-      s->shared = shared;
-      f.executor->visit_executors([&](int, auto& exec) { REQUIRE(exec.schedule(std::move(s))); });
+      // Queue two competing non-Paimon GPU_SCAN sources ahead of P1:
+      //  1) `s_capped` has already reached `kMaxHandoffYields` (must NOT yield/starve),
+      //  2) `s_fresh` has 0 yields (must yield once behind P1 so P1 runs before `s_fresh`).
+      auto capped_local            = std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr);
+      capped_local->handoff_yields = pl::gpu_pipeline_task_local_state::kMaxHandoffYields;
+      auto s_capped  = std::make_unique<handoff_task>(3, std::move(capped_local), other_scan_state);
+      s_capped->kind = handoff_task::role::capped_scan;
+      s_capped->bytes  = limit - kReservationSize / 2;
+      s_capped->shared = shared;
+
+      auto fresh_local = std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr);
+      auto s_fresh    = std::make_unique<handoff_task>(4, std::move(fresh_local), other_scan_state);
+      s_fresh->kind   = handoff_task::role::fresh_scan;
+      s_fresh->bytes  = limit - kReservationSize / 2;
+      s_fresh->shared = shared;
+      f.executor->visit_executors([&](int, auto& exec) {
+        REQUIRE(exec.schedule(std::move(s_capped)));
+        REQUIRE(exec.schedule(std::move(s_fresh)));
+      });
 
       shared->blocker_release.store(true);
-      REQUIRE(until([&] { return shared->paimon_done.load() && shared->other_done.load(); }));
-      CHECK(shared->paimon_ran_first.load());
+      REQUIRE(until([&] {
+        return shared->paimon_done.load() && shared->fresh_done.load() &&
+               shared->capped_done.load();
+      }));
+      CHECK(shared->capped_ran_before_paimon.load());
+      CHECK(shared->observed_capped_yields.load() ==
+            pl::gpu_pipeline_task_local_state::kMaxHandoffYields);
+      CHECK(shared->paimon_ran_before_fresh.load());
       CHECK(shared->observed_reparks.load() == 0);
+      CHECK(shared->observed_fresh_yields.load() == 1);
     } else {
       // A higher-priority downstream non-scan consumer MUST NOT be blocked by the handoff.
-      // Preempt twice so P1 exercises reparks == 2 and its bounded exponential micro-backoff.
-      for (uint32_t round = 1; round <= 2; ++round) {
-        if (round == 2) {
+      // Preempt three times so P1 exercises reparks == 3 (2 ms exponential micro-backoff).
+      for (uint32_t round = 1; round <= 3; ++round) {
+        if (round >= 2) {
           shared->blocker_started.store(false);
           shared->blocker_release.store(false);
           auto b2 = std::make_unique<handoff_task>(
@@ -1896,7 +1925,7 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
           }
           REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
         }
-        shared->other_done.store(false);
+        shared->fresh_done.store(false);
         auto c = std::make_unique<handoff_task>(
           10 + round, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), consumer_state);
         c->kind   = handoff_task::role::consumer;
@@ -1905,15 +1934,19 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
         f.executor->schedule(std::move(c));
         shared->blocker_release.store(true);
         REQUIRE(until([&] {
-          return shared->other_done.load() && f.lifecycle.diagnostics().back().memory_waiters == 1;
+          return shared->fresh_done.load() && f.lifecycle.diagnostics().back().memory_waiters == 1;
         }));
       }
+      auto const freed_ns = std::chrono::steady_clock::now().time_since_epoch().count();
       {
         std::lock_guard lock(shared->hold_mutex);
         shared->preempt_hold.reset();
       }
       REQUIRE(until([&] { return shared->paimon_done.load(); }));
-      CHECK(shared->observed_reparks.load() >= 2);
+      CHECK(shared->observed_reparks.load() == 3);
+      // reparks == 3 arms a 2 ms retry_after backoff; completion must occur after free without
+      // stalling past the 25 ms poll interval.
+      CHECK(shared->third_admission_ns.load() >= freed_ns);
     }
 
     REQUIRE_FALSE(f.completion->has_error());

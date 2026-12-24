@@ -98,9 +98,12 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
     uint64_t number;
     std::chrono::steady_clock::time_point since;
     mutable std::atomic<uint32_t> reparks{0};
+    mutable uint64_t active_handoff{0};
   };
   std::shared_ptr<admission_ticket const> paimon_ticket;
-  uint64_t paimon_tried_devices = 0;
+  uint64_t paimon_tried_devices               = 0;
+  static constexpr uint32_t kMaxHandoffYields = 2;
+  uint32_t handoff_yields                     = 0;
   /// Task ID of the original (non-retried) task; only meaningful when retry_count > 0.
   std::optional<uint64_t> original_task_id = std::nullopt;
 

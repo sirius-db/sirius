@@ -220,6 +220,8 @@ void trace_decode(prepared_group const& g,
     }
 #endif
     finish_event(line);
+    // Stream out in 64 KiB whole-record chunks to bound host RAM; if a later
+    // chunk write fails, earlier flushed prefix records remain in the audit file.
     if (batch.tellp() >= 65536) {
       auto chunk = std::move(batch).str();
       batch      = std::ostringstream{};
@@ -235,11 +237,12 @@ void trace_decode(prepared_group const& g,
 // Anchor its allocator there too, and keep it until the filtered table is gone.
 // Explicit `mr` allocations (run-window descriptors, compacted bitmap windows,
 // the BOOL8 keep mask, and compacted output columns) are bounded by
-// `reduction_bytes`. cuDF's transient O(rows) stream-compaction scratch uses
+// `reduction_bytes`. cuDF's transient O(rows) stream-compaction scratch
+// (`dv_compaction_scratch_bytes(rows)`) uses
 // `cudf::get_current_device_resource_ref()`, backed in task execution by the
 // stream-attached reservation (after Parquet decode's caller-supplied
 // `limits.workspace_bytes` + `compressed_bytes` have retired; e.g. `#3150`
-// provisions 160 MiB on `raw_dv` vs 64 MiB on `raw`).
+// `paimon_connector.cpp` provisions 160 MiB on `raw_dv` vs 64 MiB on `raw`).
 struct visibility_input {
   std::unique_ptr<decoded_group> decoded;
   rmm::mr::limiting_resource_adaptor device;
@@ -263,6 +266,12 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
 {
   auto const& g = data->source();
   if (g.selected_rows != g.charge.rows) throw std::logic_error("Pruned Paimon DV group");
+  auto const decode_total = g.charge.decode_bytes();
+  auto const retired_scratch =
+    (decode_total > g.buffer_limit ? decode_total - g.buffer_limit : uint64_t{0}) +
+    g.charge.compressed_bytes;
+  if (retired_scratch < dv_compaction_scratch_bytes(g.charge.rows))
+    throw std::length_error("No Paimon DV compaction scratch budget");
   auto remaining = g.charge.reduction_bytes;
   if (remaining < g.charge.delivery_bytes) throw std::length_error("No Paimon DV output budget");
   visible_group work{std::make_shared<visibility_input>(std::move(data), mr, remaining), {}};
@@ -484,7 +493,7 @@ class append_source final : public gpu_ingestible {
         throw std::invalid_argument("Unbound Paimon split");
 #ifdef SIRIUS_PAIMON_DV
       if (dv) {
-        bind_dv_files(split, keyed.scratch, hooks.dv_capacity_bytes, info_.paths);
+        bind_dv_files(split, keyed.scratch, hooks.dv_capacity_bytes, info_.paths, limits_);
         continue;
       }
 #endif
