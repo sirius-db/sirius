@@ -7,6 +7,8 @@ target_sources(
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
           delim_cte_rewrites.cpp
+          contained_aggregate_sharing.cpp
+          early_plan_rewrite.cpp
           equal_join_sharing.cpp
           late_mat_plan_pass.cpp
           dynamic_filter/build_filter_evidence.cpp

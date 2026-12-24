@@ -352,6 +352,31 @@ If the GPU cannot run the merged plan, the query is planned again without the me
 
 **Code path:** `src/planner/scalar_aggregate_merge.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_pre_optimizer_hook`)
 
+### Aggregates from the Partial Results of Another One
+
+**Motivation:** Two aggregates can read the same join where only one of them restricts it further. TPC-DS q61 sums a month's jewelry sales, all of them and those with a promotion. q70 ranks the states by their sales, and sums the sales of the best states per county. Each reads `store_sales` twice.
+
+**Mechanism:** `share_contained_aggregates` runs in the pre-optimizer hook, after the merge of scalar aggregates. It flattens the input of each aggregate into scans, predicates and `IN` subqueries (MARK joins). When the scans and predicates of one, `R`, are all among those of the other, it computes `R` once, grouped by the columns `k` that anything above it reads:
+
+```
+CTE c = AGGREGATE(GROUP BY k: sum(x)) ── R
+ ├─ AGGREGATE sum(c.x) ── c
+ └─ AGGREGATE sum(c.x) ── the other tables, conditions and IN subqueries, over c
+```
+
+Rows of `R` that agree on `k` meet the same rows, conditions and subquery results above it, so adding them up first changes nothing. In q70 the restricted aggregate's `IN` subquery contains the other aggregate, and both read `c`. DuckDB's optimizer then plans the joins on both sides of the CTE.
+
+On one GB200 node at SF10000, q61 went from 11.4 s to 6.1 s and q70 from 6.7 s to 3.1 s in hand-written form. Whether `c` holds q70's sums per store or per state and county made no difference. Summing per store first, but in two separate scans, gained 0.7 s only.
+
+**Limits:** Aggregates stay apart unless
+- they are `SUM` over decimals that can be summed in two steps (`sum_blocker`), `MIN` or `MAX`, and read columns of `R` only, and the one over `R` has a `SUM`: `MIN` and `MAX` of a whole table may need no scan. Partial sums of integers are HUGEINTs, which the GPU cannot hold in the empty table that DuckDB puts in place of a read it proves empty;
+- `k` can form at most one group per 1000 rows of the largest table, by the row counts and value ranges in the Parquet footers. Other tables have no such bound here;
+- each table of `R` matches exactly one table of the other aggregate, and no predicate, group or argument can throw;
+- no filter or join above a grouped one, or above an aggregate of its groups, could be pushed below it (`may_be_filtered_by_group`), which would let it read less on its own;
+- neither is below a recursive CTE, a delim join or a UNION, and no other CTE lies between them.
+
+**Code path:** `src/planner/contained_aggregate_sharing.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_pre_optimizer_hook`). It shares `src/planner/early_plan_rewrite.cpp` with the merge of scalar aggregates.
+
 ### Subquery Aggregate Reuse
 
 **Motivation:** TPC-H q18 sums `l_quantity` per order twice. Its `IN` subquery groups all of `lineitem` by `l_orderkey` to keep the orders whose total exceeds 300, and the outer query then joins all of `lineitem` again, the largest table, only to recompute that same total for the few orders the subquery kept.

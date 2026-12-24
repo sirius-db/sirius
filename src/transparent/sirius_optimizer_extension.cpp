@@ -18,6 +18,7 @@
 
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/contained_aggregate_sharing.hpp"
 #include "planner/delim_cte_proof.hpp"
 #include "planner/delim_cte_rewrites.hpp"
 #include "planner/equal_join_sharing.hpp"
@@ -308,12 +309,17 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   if (headed_to_gpu && rewrite_delim_ctes(input, plan)) { conn_state->mark_plan_rewritten(); }
   if (headed_to_gpu) {
     try {
-      if (sirius::planner::merge_scalar_aggregates(context, input.optimizer.binder, plan) > 0) {
+      auto& binder = input.optimizer.binder;
+      if (sirius::planner::merge_scalar_aggregates(context, binder, plan) > 0) {
+        conn_state->mark_plan_rewritten();
+      }
+      if (sirius::planner::share_contained_aggregates(context, binder, plan) > 0) {
         conn_state->mark_plan_rewritten();
       }
     } catch (std::exception& e) {
       conn_state->mark_plan_rewritten();
-      SIRIUS_LOG_DEBUG("Stopped merging scalar aggregates: {}", sirius::sanitized_message(e));
+      SIRIUS_LOG_DEBUG("Stopped sharing scans between aggregates: {}",
+                       sirius::sanitized_message(e));
     }
   }
   // DuckDB clears its delim-CTE restriction proof before this hook runs, and never sets it for
