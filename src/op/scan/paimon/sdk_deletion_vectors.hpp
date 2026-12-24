@@ -48,35 +48,6 @@ inline auto read_selection(auto const& file, std::shared_mutex* gate, auto check
   }
 }
 
-// Classify known corruption diagnostics into static labels without echoing paths.
-// Match anchored message prefixes and status categories so table paths containing
-// substrings such as "crc" cannot trigger false classifications. Lowercase
-// cardinality/position prefixes cover append_file_compaction_planner.cpp.
-inline char const* failure_detail(paimon::Status const& status)
-{
-  auto const text = status.message();
-  if (status.IsInvalid()) {
-    if (text.starts_with("Deletion vector CRC32 mismatch") ||
-        text.starts_with("Deletion vector CRC mismatch"))
-      return " (CRC mismatch)";
-    if (text.starts_with("Invalid bitmap length:") ||
-        text.starts_with("Size not match, actual size:"))
-      return " (invalid bitmap)";
-    if (text.starts_with("Deletion vector cardinality mismatch") ||
-        text.starts_with("deletion vector cardinality") ||
-        text.starts_with("invalid deletion vector cardinality"))
-      return " (cardinality mismatch)";
-    if (text.starts_with("Invalid deletion vector positions") ||
-        text.starts_with("invalid deletion vector positions"))
-      return " (invalid positions)";
-  }
-  if (status.IsInvalid() || status.IsIOError()) {
-    if (text.starts_with("Truncated deletion") || text.starts_with("Incomplete deletion vector"))
-      return " (truncated index)";
-  }
-  return "";
-}
-
 // Optional per-file steady-clock timestamps. Only completed reads have an
 // end timestamp. Unmasked files leave all fields zero.
 struct read_timing {
@@ -165,8 +136,7 @@ struct read_timing {
         if (timing) timing->bitmap_ns = now();
         if (!mask.ok()) {
           if (mask.status().IsCancelled()) check_stop();
-          throw std::runtime_error("Paimon DV read failed: " + mask.status().CodeAsString() +
-                                   failure_detail(mask.status()));
+          throw std::runtime_error("Paimon DV read failed: " + mask.status().CodeAsString());
         }
         check_stop();
         auto bits = pack_selection(mask.value(), source.rows, max_bitmap_bytes, check_stop);

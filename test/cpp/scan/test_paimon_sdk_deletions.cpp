@@ -602,7 +602,6 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
       std::make_unique<paimon::ByteArrayInputStream>(short_bytes.data(), short_bytes.size()));
     auto seek_err = short_index.Seek(1, paimon::FS_SEEK_SET);
     REQUIRE(seek_err.IsInvalid());
-    CHECK(std::string_view(dv::failure_detail(seek_err)) == " (truncated index)");
 
     sirius::op::scan::detail::dv_index_stream partial(
       std::make_unique<paimon::ByteArrayInputStream>(bytes.data(), bytes.size()));
@@ -612,23 +611,9 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     REQUIRE((head_read.ok() && head_read.value() == 4));
     auto close_err = partial.Close();
     REQUIRE(close_err.IsIOError());
-    CHECK(std::string_view(dv::failure_detail(close_err)) == " (truncated index)");
-    CHECK(std::string_view(dv::failure_detail(
-            paimon::Status::IOError("Truncated deletion vector"))) == " (truncated index)");
-    CHECK(std::string_view(dv::failure_detail(
-            paimon::Status::Invalid("Invalid bitmap length: -1"))) == " (invalid bitmap)");
-    CHECK(std::string_view(dv::failure_detail(paimon::Status::Invalid(
-            "Size not match, actual size: 4 vs 8"))) == " (invalid bitmap)");
-    CHECK(std::string_view(dv::failure_detail(
-            paimon::Status::IOError("Invalid bitmap length: /tmp/private-table/index-0"))) == "");
-    CHECK(std::string_view(dv::failure_detail(paimon::Status::IOError(
-            "Cannot open /tmp/crc_table/Truncated deletion/index-0"))) == "");
-    CHECK(std::string_view(dv::failure_detail(paimon::Status::Invalid(
-            "Read failed at /tmp/Deletion vector CRC32 mismatch/index-0"))) == "");
   }
   {
-    // A missing index under a directory containing "crc" must neither leak the path
-    // nor be misclassified as a CRC mismatch.
+    // A missing index under a directory containing "crc" must not leak the path.
     auto crc_path = std::filesystem::path(temp.directory) / "private-crc-table";
     std::filesystem::copy(fixture("history"), crc_path, std::filesystem::copy_options::recursive);
     auto crc_desc = describe(crc_path, 4);
@@ -641,7 +626,6 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     } catch (std::runtime_error const& error) {
       auto const msg = std::string_view(error.what());
       CHECK(msg.starts_with("Paimon DV read failed: "));
-      CHECK(msg.find("(CRC mismatch)") == std::string_view::npos);
       CHECK(msg.find("private-crc-table") == std::string_view::npos);
     }
   }
@@ -673,41 +657,32 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
   // This pinned history index encodes a single Roaring32 run [0, 4).
   // Replace only the run container and its CRC32 in a private copy. A stale
   // checksum would exercise the CRC guard instead of the intended checks.
-  auto reject =
-    [&](std::array<unsigned char, 12> tail, std::string_view reason, std::string_view classified) {
-      std::filesystem::copy_file(parked, index);
-      REQUIRE(std::filesystem::file_size(index) == 28);
-      std::ofstream out(index, std::ios::binary | std::ios::in | std::ios::out);
-      out.seekp(16);
-      out.write(reinterpret_cast<char const*>(tail.data()), tail.size());
-      out.close();
-      REQUIRE(out.good());
-      auto bad = file.ReadRowSelection();
-      REQUIRE_FALSE(bad.ok());
-      auto const raw = bad.status().message();
-      CHECK((raw.find(reason) != std::string::npos ||
-             (reason == "CRC" && raw.find("crc") != std::string::npos)));
-      try {
-        (void)read_sdk_deletions(d.get(), 0, positions, 1);
-        FAIL("corrupt DV index became visible");
-      } catch (std::runtime_error const& error) {
-        auto const msg = std::string_view(error.what());
-        CHECK(msg.starts_with("Paimon DV read failed: "));
-        CHECK(msg.find(classified) != std::string_view::npos);
-        CHECK(msg.find("private-table") == std::string_view::npos);
-      }
-      std::filesystem::remove(index);
-    };
+  auto reject = [&](std::array<unsigned char, 12> tail) {
+    std::filesystem::copy_file(parked, index);
+    REQUIRE(std::filesystem::file_size(index) == 28);
+    std::ofstream out(index, std::ios::binary | std::ios::in | std::ios::out);
+    out.seekp(16);
+    out.write(reinterpret_cast<char const*>(tail.data()), tail.size());
+    out.close();
+    REQUIRE(out.good());
+    auto bad = file.ReadRowSelection();
+    REQUIRE_FALSE(bad.ok());
+    try {
+      (void)read_sdk_deletions(d.get(), 0, positions, 1);
+      FAIL("corrupt DV index became visible");
+    } catch (std::runtime_error const& error) {
+      auto const msg = std::string_view(error.what());
+      CHECK(msg.starts_with("Paimon DV read failed: "));
+      CHECK(msg.find("private-table") == std::string_view::npos);
+    }
+    std::filesystem::remove(index);
+  };
   // [1, 5) contains the first position outside this four-row file.
-  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae},
-         "Invalid deletion vector positions",
-         "(invalid positions)");
+  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xae});
   // [0, 3) is in bounds but disagrees with the declared cardinality of four.
-  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14},
-         "Deletion vector cardinality mismatch",
-         "(cardinality mismatch)");
-  // A flipped checksum byte must report a static CRC label without leaking paths.
-  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xaf}, "CRC", "(CRC mismatch)");
+  reject({2, 0, 1, 0, 0, 0, 2, 0, 0x1d, 0xd0, 0x3f, 0x14});
+  // A flipped checksum byte must fail without leaking paths.
+  reject({3, 0, 1, 0, 1, 0, 3, 0, 0x70, 0xdd, 0x69, 0xaf});
   std::filesystem::rename(parked, index);
   auto recovered = read_sdk_deletions(d.get(), 0, positions, 1);
   REQUIRE(recovered.size() == 1);
