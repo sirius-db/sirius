@@ -50,6 +50,7 @@
 #include "planner/paimon_connector.hpp"
 #include "planner/paimon_sql.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "scan_manager/preparation_ledger.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
@@ -1528,7 +1529,22 @@ void SiriusContext::release_resources() noexcept
   // downgrade executors (the only other holders of a manager reference) were stopped above, so
   // no borrower can outlive this.
   data_repository_registry_.clear();
-  if (paimon_admission_) paimon_admission_->wait_until_idle();
+  // Every prepare_paimon waiter already exited at paimon_grant_->wait_until_idle()
+  // above, and query_lifecycle_.clear(), scan_manager_.reset(), and
+  // data_repository_registry_.clear() ran outside cleanup(...) and released every
+  // retained HOST reservation backing (including its attached statement_permit_).
+  if (paimon_admission_) {
+    auto const remaining = paimon_admission_->snapshot();
+    if (remaining.active_queries || remaining.queued_queries) {
+      cleanup([&] {
+        SIRIUS_LOG_WARN(
+          "SiriusContext teardown waiting for Paimon statement permits (active={}, queued={})",
+          remaining.active_queries,
+          remaining.queued_queries);
+      });
+    }
+    paimon_admission_->wait_until_idle();
+  }
 
   // Restore the previous cuDF pinned memory resource and threshold before destroying the
   // slab allocator — cuDF holds a non-owning reference and would dangle after reset().
@@ -2365,6 +2381,19 @@ void apply_plan_decline_policy(std::exception_ptr error,
     } else if (!message.starts_with("read-view mismatch:")) {
       SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
     }
+  } catch (sirius::not_implemented_exception& e) {
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
+    if (!duckdb_fallback_enabled(context)) {
+      throw NotImplementedException("GPU plan generation failed: " + message);
+    }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
+    sirius_context.record_transparent_fallback();
+    if (stage == plan_decline_stage::replan) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}", message);
+    } else if (!message.starts_with("read-view mismatch:")) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
+    }
   } catch (std::exception& e) {
     auto const message = sirius::sanitized_message(e);
     sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
@@ -2495,21 +2524,47 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
   // limiting concurrency, so release_resources() drains threads waiting on
   // paimon_admission_ before destroying SiriusContext members.
   auto prepare_scope = paimon_grant_->acquire(admission::access::planning, check_wait);
-  auto permit        = paimon_admission_->acquire(admission::access::query, check_wait);
+  auto permit_owner  = std::make_shared<admission::permit>(
+    paimon_admission_->acquire(admission::access::query, check_wait));
   // This permit also excludes maintenance. A second planning or query
   // acquire could deadlock behind maintenance waiting for this very permit.
-  auto execution_slot = admission_.acquire(admission::access::query, check_wait);
+  admission::permit execution_slot;
   try {
-    auto grant = paimon_grant_->acquire(admission::access::query, check_wait);
-    check_cancel();
-    if (get_scan_manager().pin_registry_epoch() != op.validated_plan_pin_epoch_)
-      throw InvalidInputException("Paimon validated plan expired; refusing SQL rebind");
-    sirius::planner::admit_paimon_query(*logical,
-                                        conn->paimon_input_count(),
-                                        context,
-                                        buffered,
-                                        std::make_shared<admission::permit>(std::move(permit)),
-                                        std::make_shared<admission::permit>(std::move(grant)));
+    // Before validate_gpu_plan moves the one-shot logical plan, transient HOST
+    // contention from non-Paimon queries, spills or pinned tables can exhaust
+    // observed blocks. Drop both paimon_grant_(query) and admission_(query)
+    // before backing off so concurrent consumers and unpin maintenance can
+    // make progress; post-move host_guard races inside validate_gpu_plan still
+    // fail closed until engine-wide HOST backpressure (#2181) lands.
+    constexpr size_t max_host_attempts = 8;
+    for (size_t attempt = 0;; ++attempt) {
+      execution_slot   = admission_.acquire(admission::access::query, check_wait);
+      auto grant_owner = std::make_shared<admission::permit>(
+        paimon_grant_->acquire(admission::access::query, check_wait));
+      check_cancel();
+      if (get_scan_manager().pin_registry_epoch() != op.validated_plan_pin_epoch_)
+        throw InvalidInputException("Paimon validated plan expired; refusing SQL rebind");
+      try {
+        sirius::planner::admit_paimon_query(*logical,
+                                            conn->paimon_input_count(),
+                                            context,
+                                            buffered,
+                                            permit_owner,
+                                            std::move(grant_owner));
+        break;
+      } catch (sirius::scan_manager::preparation_resource_error const& pressure) {
+        if (pressure.bound_exceeded || attempt + 1 >= max_host_attempts) throw;
+      }
+      execution_slot.reset();
+      auto const delay = std::chrono::milliseconds(std::min<size_t>(10, 2 * (attempt + 1)));
+      auto const until = std::chrono::steady_clock::now() + delay;
+      while (std::chrono::steady_clock::now() < until) {
+        check_wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      check_wait();
+    }
+    permit_owner.reset();
     auto validated = sirius::transparent::validate_gpu_plan(*this,
                                                             context,
                                                             *op.cpu_fallback_prepared_,
@@ -2537,7 +2592,7 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
     // run the original bound plan, after dropping all admission and grant owners.
     logical.reset();
     execution_slot.reset();
-    permit.reset();
+    permit_owner.reset();
     auto policy = op.source_policy_;
     check_cancel();
     if (conn->paimon_request() &&

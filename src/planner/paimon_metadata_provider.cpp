@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -220,9 +221,12 @@ constexpr image_identity community_image{
   {0x79, 0xe7, 0x0c, 0x45, 0xfd, 0x42, 0x2c, 0x9c, 0xe8, 0x59, 0xc6, 0xe3, 0x07, 0x97, 0xdd, 0xe7,
    0x39, 0xc0, 0xc0, 0x8f, 0x2a, 0x19, 0xfe, 0x77, 0x95, 0x0b, 0x46, 0xcf, 0x50, 0x9e, 0x8e, 0xed}};
 
+std::atomic<uint64_t> digest_verification_count{0};
+
 bool digest_matches(int descriptor, off_t size, image_identity const& identity)
 {
   if (size != identity.size) return false;
+  digest_verification_count.fetch_add(1, std::memory_order_relaxed);
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
   if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) return false;
   std::array<unsigned char, 64 * 1024> buffer;
@@ -239,32 +243,20 @@ bool digest_matches(int descriptor, off_t size, image_identity const& identity)
          std::equal(identity.sha256.begin(), identity.sha256.end(), observed.begin());
 }
 
-bool compatible_artifact(std::string const& path,
-                         void const* initialize,
-                         image_identity const& image)
+bool verify_artifact_file(int descriptor,
+                          struct stat const& before,
+                          void const* initialize,
+                          image_identity const& image)
 {
-  struct owned_descriptor {
-    int value;
-    explicit owned_descriptor(int descriptor) : value(descriptor) {}
-    ~owned_descriptor()
-    {
-      if (value >= 0) ::close(value);
-    }
-    owned_descriptor(owned_descriptor const&)            = delete;
-    owned_descriptor& operator=(owned_descriptor const&) = delete;
-  } file(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-  if (file.value < 0) return false;
-  auto descriptor = file.value;
-  struct stat before{}, after{};
+  struct stat after{};
   constexpr auto size = duckdb::ParsedExtensionMetaData::FOOTER_SIZE;
-  if (::fstat(descriptor, &before) != 0 || !S_ISREG(before.st_mode) ||
-      before.st_size < static_cast<off_t>(size) || !mapped_file_matches(initialize, before))
-    return false;
   struct verified_digest {
     void const* initialize = nullptr;
-    dev_t dev              = 0;
-    ino_t ino              = 0;
-    off_t size             = 0;
+    off_t image_size       = 0;
+    std::array<unsigned char, 32> sha256{};
+    dev_t dev  = 0;
+    ino_t ino  = 0;
+    off_t size = 0;
     timespec mtim{};
     timespec ctim{};
   };
@@ -275,12 +267,14 @@ bool compatible_artifact(std::string const& path,
   };
   // Settings, provenance, live /proc/self/maps (dev, ino) and ELF callback
   // offsets are still checked on every call; only the 121 MB SHA-256 read is
-  // reused while the mapped DSO file metadata remains unchanged.
+  // reused while the expected image identity and mapped DSO file metadata match.
   static std::mutex cache_mutex;
   static verified_digest cached;
   {
     std::lock_guard lock(cache_mutex);
-    if (cached.initialize == initialize && same_stat(before, cached)) return true;
+    if (cached.initialize == initialize && cached.image_size == image.size &&
+        cached.sha256 == image.sha256 && same_stat(before, cached))
+      return true;
   }
   std::array<char, size> footer{};
   if (::pread(descriptor, footer.data(), footer.size(), before.st_size - size) !=
@@ -300,9 +294,42 @@ bool compatible_artifact(std::string const& path,
     return false;
   {
     std::lock_guard lock(cache_mutex);
-    cached = {initialize, after.st_dev, after.st_ino, after.st_size, after.st_mtim, after.st_ctim};
+    cached = {initialize,
+              image.size,
+              image.sha256,
+              after.st_dev,
+              after.st_ino,
+              after.st_size,
+              after.st_mtim,
+              after.st_ctim};
   }
   return true;
+}
+
+bool compatible_artifact(std::string const& path,
+                         void const* initialize,
+                         image_identity const& image,
+                         bool require_mapped = true)
+{
+  struct owned_descriptor {
+    int value;
+    explicit owned_descriptor(int descriptor) : value(descriptor) {}
+    ~owned_descriptor()
+    {
+      if (value >= 0) ::close(value);
+    }
+    owned_descriptor(owned_descriptor const&)            = delete;
+    owned_descriptor& operator=(owned_descriptor const&) = delete;
+  } file(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+  if (file.value < 0) return false;
+  auto descriptor = file.value;
+  struct stat before{};
+  constexpr auto size = duckdb::ParsedExtensionMetaData::FOOTER_SIZE;
+  if (::fstat(descriptor, &before) != 0 || !S_ISREG(before.st_mode) ||
+      before.st_size < static_cast<off_t>(size) ||
+      (require_mapped && !mapped_file_matches(initialize, before)))
+    return false;
+  return verify_artifact_file(descriptor, before, initialize, image);
 }
 
 duckdb::TableFunction fixed_definition(std::initializer_list<char const*> names)
@@ -527,11 +554,33 @@ std::optional<paimon_binding> paimon_metadata_provider::capture(
     return capture_paimon_metadata(info);
   });
 }
+uint64_t paimon_metadata_provider::digest_verifications_for_testing() noexcept
+{
+  return digest_verification_count.load(std::memory_order_relaxed);
+}
+
+bool paimon_metadata_provider::verify_artifact_digest_for_testing(
+  std::string const& path,
+  void const* initialize,
+  int64_t expected_size,
+  std::array<unsigned char, 32> const& sha256)
+{
+  if (expected_size < 0) return false;
+  return compatible_artifact(
+    path, initialize, image_identity{static_cast<off_t>(expected_size), sha256}, false);
+}
+
 }  // namespace sirius::planner
 #else
 namespace sirius::planner {
 struct paimon_metadata_provider::state {};
 paimon_metadata_provider::~paimon_metadata_provider() = default;
+uint64_t paimon_metadata_provider::digest_verifications_for_testing() noexcept { return 0; }
+bool paimon_metadata_provider::verify_artifact_digest_for_testing(
+  std::string const&, void const*, int64_t, std::array<unsigned char, 32> const&)
+{
+  return false;
+}
 std::unique_ptr<paimon_metadata_provider const> paimon_metadata_provider::from_loaded(
   duckdb::DatabaseInstance&, char const*& refusal)
 {

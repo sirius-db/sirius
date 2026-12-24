@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -29,6 +30,11 @@ class paimon_metadata_provider {
   // One immutable mapped Community image. A missing provider is never cached.
   static std::unique_ptr<paimon_metadata_provider const> from_loaded(duckdb::DatabaseInstance&,
                                                                      char const*& refusal);
+  static uint64_t digest_verifications_for_testing() noexcept;
+  static bool verify_artifact_digest_for_testing(std::string const& path,
+                                                 void const* initialize,
+                                                 int64_t expected_size,
+                                                 std::array<unsigned char, 32> const& sha256);
   ~paimon_metadata_provider();
   std::optional<paimon_binding> capture(duckdb::BoundTableFunction const&,
                                         duckdb::FunctionData const*,

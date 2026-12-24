@@ -228,9 +228,13 @@ std::map<int32_t, int64_t> paimon_sql_request::input::partition_equals(
 // enable_paimon_gpu: session-only BOOLEAN, default false (SET GLOBAL and NULL
 // are rejected). It only requests native planning; each paimon_scan must still
 // verify the pinned signed provider, keep its bound snapshot and schema, pass
-// resource admission and receive eligible SDK splits. A changed binding fails
-// even with fallback enabled. When a scan cannot be accelerated, the outcome
-// follows the existing settings, and Sirius never binds paimon_scan again:
+// resource admission and receive eligible SDK splits (including whole-split
+// merge-on-read handle and capacity bounds). Transient pre-validation HOST
+// pressure backs off without holding an execution slot, whereas post-grant
+// host_guard slack loss inside plan validation still fails closed (#2181).
+// A changed binding fails even with fallback enabled. When a scan declines
+// before execution, the outcome follows the existing settings, and Sirius
+// never binds paimon_scan again:
 //   gpu_execution=false                               -> DuckDB runs unchanged
 //   gpu_execution=true,  enable_duckdb_fallback=true  -> keep DuckDB's original
 //                                     plan if every source allows CPU execution

@@ -30,6 +30,7 @@ struct paimon_trace {
   std::vector<std::function<bool(duckdb_yyjson::yyjson_mut_doc*, duckdb_yyjson::yyjson_mut_val*)>>
     budgets;
   std::vector<std::string> pending_binds;
+  std::size_t lowered{};
   void flush_binds();
   void consume(op::scan::gpu_ingestible const&,
                op::scan::scan_info const*,

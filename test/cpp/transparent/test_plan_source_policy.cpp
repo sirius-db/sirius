@@ -29,6 +29,7 @@
 #include "op/scan/paimon/merge_admission.hpp"
 #include "op/scan/paimon/paimon_query_budget.hpp"
 #include "planner/paimon_merge_limits.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #endif
 #include "planner/paimon_resources.hpp"
 #include "planner/paimon_sql.hpp"
@@ -58,6 +59,7 @@
 #include <duckdb/execution/physical_plan_generator.hpp>
 #include <duckdb/main/client_config.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
+#include <duckdb/main/extension_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/main/settings.hpp>
 #include <duckdb/optimizer/optimizer_extension.hpp>
@@ -1535,16 +1537,11 @@ TEST_CASE("Paimon shares effective space limits once and keeps physical group ca
   sirius::scan_manager::preparation_config prep;
   prep.lookahead_batches          = 8;
   prep.max_inflight_metadata_jobs = 0;
+  auto const block_for_node       = [](int) { return uint64_t{64}; };
   auto resolve                    = [&](int q, int workers, int pipeline = 16) {
-    return sirius::planner::resolve_paimon_resources(spaces,
-                                                     q,
-                                                     pipeline,
-                                                     workers,
-                                                     prep,
-                                                     64,
-                                                     0,
-                                                     [](int) { return 64; },
-                                                                        {host.numa_id, host.memory_capacity});
+    sirius::planner::paimon_host_snapshot const snap{host.numa_id, host.memory_capacity};
+    return sirius::planner::resolve_paimon_resources(
+      spaces, q, pipeline, workers, prep, 64, 0, block_for_node, snap);
   };
   auto limits = resolve(1, 18);
   CHECK(limits.window == 8);
@@ -1595,17 +1592,13 @@ TEST_CASE("Paimon dynamic HOST share credits existing spill headroom before divi
   host.reservation_limit_fraction = 1;
   host.downgrade_stop_fraction    = 0.75;
   host.downgrade_trigger_fraction = 0.875;
+  auto const block_for_node       = [](int) { return uint64_t{64}; };
   auto resolve                    = [&](size_t workers, int queries) {
     std::vector<memory_space_config> spaces{gpu, gpu, host};
-    return sirius::planner::resolve_paimon_resources(spaces,
-                                                     queries,
-                                                     4,
-                                                     2,
-                                                                        {},
-                                                     64,
-                                                     workers,
-                                                     [](int) { return 64; },
-                                                                        {host.numa_id, host.memory_capacity})
+    sirius::scan_manager::preparation_config const prep{};
+    sirius::planner::paimon_host_snapshot const snap{host.numa_id, host.memory_capacity};
+    return sirius::planner::resolve_paimon_resources(
+             spaces, queries, 4, 2, prep, 64, workers, block_for_node, snap)
       .host;
   };
   CHECK(resolve(0, 1) == 768);
@@ -1694,17 +1687,11 @@ TEST_CASE("Paimon dynamic admission rechecks overlapping plans and protects DISK
   host.downgrade_trigger_fraction = 0.9;
   std::vector<memory_space_config> spaces{gpu, host};
   sm::preparation_config prep;
-  prep.lookahead_batches = 8;
-  auto resolve           = [&](int q, int pipeline, int metadata, size_t workers) {
-    return resolve_paimon_resources(spaces,
-                                    q,
-                                    pipeline,
-                                    metadata,
-                                    prep,
-                                    mib,
-                                    workers,
-                                    [](int) { return mib; },
-                                              {0, host.memory_capacity});
+  prep.lookahead_batches    = 8;
+  auto const block_for_node = [mib](int) { return mib; };
+  auto resolve              = [&](int q, int pipeline, int metadata, size_t workers) {
+    return resolve_paimon_resources(
+      spaces, q, pipeline, metadata, prep, mib, workers, block_for_node, {0, host.memory_capacity});
   };
   auto r       = resolve(1, 16, 18, 1);
   auto request = r.host_request(1, 0, 24, 16 * mib, 80 * mib);
@@ -1862,6 +1849,210 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
   }
   runs.back() = runs.front();
   CHECK_THROWS_AS(whole_merge_group(split->files, layout, limits), std::invalid_argument);
+
+  SECTION("Wide MOR splits and deterministic capacity bounds decline through prepare")
+  {
+    namespace sm = sirius::scan_manager;
+    using sirius::op::scan::paimon_planning_error;
+    using sirius::op::scan::paimon_refusal;
+    using sirius::op::scan::paimon_split_decision;
+    using kind = sirius::planner::paimon_sql_request::field::kind;
+
+    sirius::test::scoped_temp_directory temp;
+    auto const small_yaml = std::filesystem::path(temp.directory) / "small_host.yaml";
+    {
+      std::ofstream yaml(small_yaml);
+      yaml << "sirius:\n"
+              "  topology:\n"
+              "    num_gpus: 1\n"
+              "  space:\n"
+              "    gpu:\n"
+              "      - device_id: 0\n"
+              "        memory_capacity: 536870912\n"
+              "        reservation_limit_fraction: 1.0\n"
+              "    host:\n"
+              "      - numa_id: 0\n"
+              "        memory_capacity: 536870912\n"
+              "        reservation_limit_fraction: 1.0\n"
+              "        downgrade_stop_fraction: 0.75\n"
+              "        downgrade_trigger_fraction: 0.85\n"
+              "        block_size: 1048576\n"
+              "        pool_size: 512\n"
+              "        initial_number_pools: 1\n"
+              "  executor:\n"
+              "    pipeline:\n"
+              "      num_threads: 4\n"
+              "    task_creator:\n"
+              "      num_threads: 2\n"
+              "    downgrade:\n"
+              "      num_threads: 1\n"
+              "      monitor_period: 10ms\n";
+      REQUIRE(yaml.good());
+    }
+    sirius::util::env_guard const small_cfg("SIRIUS_TEST_INTEGRATION_CONFIG", small_yaml.string());
+    auto const trace_file = (std::filesystem::path(temp.directory) / "mor_prepare.trace").string();
+    sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace_file);
+    sirius::util::env_guard const enabled("SIRIUS_DISABLE", std::nullopt);
+    sirius::test::GpuExecutionFixture fixture;
+    REQUIRE(fixture.db);
+    auto& con = *fixture.con;
+    fixture.run_ok("SET enable_paimon_gpu=true");
+    auto ctx = sirius::test::get_registered_sirius_context(con);
+    REQUIRE(ctx);
+    auto hosts =
+      ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    REQUIRE_FALSE(hosts.empty());
+    auto const* host_space = hosts.front();
+    auto const host_before = host_space->get_available_memory();
+
+    auto planned         = std::make_shared<sirius::op::scan::paimon_append_plan>(plan);
+    planned->admission   = paimon_split_decision::merge;
+    planned->snapshot_id = 1;
+    planned->schema_id   = 0;
+    planned->fields      = {{0, "k", "BIGINT", false}, {1, "v", "BIGINT", true}};
+    planned->splits      = {{0, small->files, planned->admission, 0},
+                            {0, split->files, planned->admission, 1}};
+
+    sirius::planner::paimon_binding mor_binding{
+      "/warehouse/mor",
+      "main",
+      R"({"version":3,"id":0,"highestFieldId":1,"partitionKeys":[],"primaryKeys":["k"],)"
+      R"("fields":[{"id":0,"name":"k","type":"BIGINT NOT NULL"},)"
+      R"({"id":1,"name":"v","type":"BIGINT"}],)"
+      R"("options":{"file.format":"parquet","manifest.format":"avro",)"
+      R"("bucket":"1","merge-engine":"deduplicate"}})",
+      0,
+      1,
+      {}};
+
+    con.BeginTransaction();
+    duckdb::Planner sql_planner(*con.context);
+    auto state = duckdb::get_sirius_connection_state(*con.context);
+    REQUIRE(state);
+
+    auto make_candidate = [&] {
+      duckdb::TableFunction fn(duckdb::Identifier("paimon_scan"), {}, nullptr);
+      fn.projection_pushdown                           = true;
+      duckdb::unique_ptr<duckdb::LogicalOperator> leaf = duckdb::make_uniq<duckdb::LogicalGet>(
+        duckdb::TableIndex(4),
+        duckdb::BoundTableFunction(fn),
+        nullptr,
+        duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT,
+                                            duckdb::LogicalType::BIGINT},
+        duckdb::vector<duckdb::Identifier>{"k", "v"});
+      leaf->Cast<duckdb::LogicalGet>().SetColumnIds(
+        {duckdb::ColumnIndex(0), duckdb::ColumnIndex(1)});
+      leaf->ResolveOperatorTypes();
+      state->QueryBegin(*con.context);
+      state->check_bound_paimon(*leaf, *con.context);
+      REQUIRE(state->paimon_request());
+      state->paimon_request()->inputs = {
+        {4,
+         mor_binding,
+         {{0, "k", false, kind::bigint}, {1, "v", true, kind::bigint}},
+         {0, 1},
+         nullptr}};
+      return copy_paimon_query(leaf, *state->paimon_request(), *con.context, *sql_planner.binder);
+    };
+
+    // Transient HOST exhaustion raises a retryable preparation_resource_error,
+    // whereas full configured capacity recovers immediately once released.
+    {
+      auto candidate = make_candidate();
+      sm::host_reservation_provider host_provider(ctx->get_memory_manager());
+      auto const drain_bytes = host_space->get_available_memory();
+      REQUIRE(drain_bytes > 0);
+      auto drained = host_provider.request(host_space->get_id(), drain_bytes);
+      REQUIRE(drained.has_value());
+      auto held_blocks = drained->handle->allocate_blocks(drain_bytes);
+      REQUIRE(host_space->get_available_memory() == 0);
+      bool saw_transient = false;
+      try {
+        admit_paimon_query(
+          *candidate, 1, *con.context, true, std::make_shared<int>(1), std::make_shared<int>(1));
+      } catch (sm::preparation_resource_error const& pressure) {
+        saw_transient = !pressure.bound_exceeded;
+      }
+      CHECK(saw_transient);
+      held_blocks = {};
+      host_provider.release(std::move(*drained));
+      CHECK_NOTHROW(admit_paimon_query(
+        *candidate, 1, *con.context, true, std::make_shared<int>(1), std::make_shared<int>(1)));
+    }
+    CHECK(host_space->get_available_memory() == host_before);
+
+    auto run_prepare = [&](testing::paimon_limit_hook limit_hook,
+                           testing::paimon_make_scan_hook scan_hook = {}) {
+      auto candidate = make_candidate();
+      admit_paimon_query(
+        *candidate, 1, *con.context, true, std::make_shared<int>(1), std::make_shared<int>(1));
+      testing::scoped_paimon_prepare_hooks hooks(
+        [planned](size_t) { return planned; }, std::move(limit_hook), std::move(scan_hook));
+      sirius_physical_plan_generator generator(
+        *con.context, scan_contract_provenance{std::nullopt, state->planning_generation()});
+      (void)generator.create_plan(std::move(candidate));
+    };
+
+    // 1. Wide MOR split exceeding handle_share declines cleanly before execution.
+    CHECK_THROWS_AS(run_prepare([&](size_t, uint64_t& share, uint64_t&) { share = 2 * count - 1; }),
+                    paimon_read_plan_declined);
+    CHECK_FALSE(std::filesystem::exists(trace_file));
+    CHECK(host_space->get_available_memory() == host_before);
+
+    // 2. Deterministic whole-split MOR capacity/run/resident rejections decline cleanly.
+    auto const plenty = [&](size_t, uint64_t& share, uint64_t&) { share = 2 * count; };
+    for (auto const* msg : {"Paimon MERGE split exceeds budget",
+                            "Paimon MERGE workspace exceeds budget",
+                            "Paimon file exceeds decode budget",
+                            "Paimon merge run limit",
+                            "Paimon MERGE needs 2048 device bytes, available 1024",
+                            "Paimon group needs 2048 device bytes, available 1024"}) {
+      CAPTURE(msg);
+      CHECK_THROWS_AS(run_prepare(plenty, [msg](size_t) { throw std::length_error(msg); }),
+                      paimon_read_plan_declined);
+      CHECK_FALSE(std::filesystem::exists(trace_file));
+      CHECK(host_space->get_available_memory() == host_before);
+    }
+    for (auto const* msg : {"Paimon layout peak exceeds host grant",
+                            "Paimon unit exceeds scan limit",
+                            "Cannot protect Paimon scan progress: required_host_bytes=8",
+                            "Paimon floors exceed query limit"}) {
+      CAPTURE(msg);
+      CHECK_THROWS_AS(
+        run_prepare(plenty,
+                    [msg](size_t) { throw paimon_planning_error(paimon_refusal::limit, msg); }),
+        paimon_read_plan_declined);
+      CHECK_FALSE(std::filesystem::exists(trace_file));
+      CHECK(host_space->get_available_memory() == host_before);
+    }
+
+    // 3. Internal layout/grant/budget invariant violations are never swallowed as declines.
+    for (auto const* invariant : {"Paimon layout exceeded its bound",
+                                  "Paimon layout allocation exceeds grant",
+                                  "Paimon layout count overflow",
+                                  "Paimon layout bound overflow",
+                                  "Paimon layout budget denied",
+                                  "Invalid Paimon group grant"}) {
+      CAPTURE(invariant);
+      CHECK_THROWS_AS(
+        run_prepare(plenty, [invariant](size_t) { throw std::length_error(invariant); }),
+        std::length_error);
+      CHECK_FALSE(std::filesystem::exists(trace_file));
+      CHECK(host_space->get_available_memory() == host_before);
+    }
+    for (auto const* invariant :
+         {"Zero Paimon live group limit", "DV capacity exceeds Paimon pool"}) {
+      CAPTURE(invariant);
+      CHECK_THROWS_AS(run_prepare(plenty,
+                                  [invariant](size_t) {
+                                    throw paimon_planning_error(paimon_refusal::limit, invariant);
+                                  }),
+                      paimon_planning_error);
+      CHECK_FALSE(std::filesystem::exists(trace_file));
+      CHECK(host_space->get_available_memory() == host_before);
+    }
+    con.Rollback();
+  }
 }
 
 TEST_CASE("Paimon MERGE handle shares cover running and retiring groups",
@@ -2284,10 +2475,63 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   REQUIRE_FALSE(provider->HasError());
   REQUIRE(provider->RowCount() == 1);
   REQUIRE(provider->Collection().GetValue(0, 0).ToString() == "community");
-  for (int pass = 0; pass < 2; ++pass) {
+  {
     reason = "stale";
     CHECK(sirius::planner::paimon_metadata_provider::from_loaded(*con.context->db, reason));
     CHECK(reason == nullptr);
+    auto const after_first =
+      sirius::planner::paimon_metadata_provider::digest_verifications_for_testing();
+    REQUIRE(after_first >= 1);
+    reason = "stale";
+    CHECK(sirius::planner::paimon_metadata_provider::from_loaded(*con.context->db, reason));
+    CHECK(reason == nullptr);
+    CHECK(sirius::planner::paimon_metadata_provider::digest_verifications_for_testing() ==
+          after_first);
+
+    auto const info = duckdb::ExtensionManager::Get(*con.context->db).GetExtensionInfo("paimon");
+    REQUIRE(info);
+    REQUIRE_FALSE(info->file_path.empty());
+    auto const copy_path = std::filesystem::path(temp.directory) / "copied_paimon.duckdb_extension";
+    std::filesystem::copy_file(info->file_path, copy_path);
+    constexpr int64_t expected_size = 121167998;
+    constexpr std::array<unsigned char, 32> expected_sha256{
+      0x79, 0xe7, 0x0c, 0x45, 0xfd, 0x42, 0x2c, 0x9c, 0xe8, 0x59, 0xc6,
+      0xe3, 0x07, 0x97, 0xdd, 0xe7, 0x39, 0xc0, 0xc0, 0x8f, 0x2a, 0x19,
+      0xfe, 0x77, 0x95, 0x0b, 0x46, 0xcf, 0x50, 0x9e, 0x8e, 0xed};
+    int tag_anchor = 0;
+    // New inode forces a fresh SHA-256 pass, then hits the cache on repeat.
+    CHECK(sirius::planner::paimon_metadata_provider::verify_artifact_digest_for_testing(
+      copy_path.string(), &tag_anchor, expected_size, expected_sha256));
+    CHECK(sirius::planner::paimon_metadata_provider::digest_verifications_for_testing() ==
+          after_first + 1);
+    CHECK(sirius::planner::paimon_metadata_provider::verify_artifact_digest_for_testing(
+      copy_path.string(), &tag_anchor, expected_size, expected_sha256));
+    CHECK(sirius::planner::paimon_metadata_provider::digest_verifications_for_testing() ==
+          after_first + 1);
+    // A different expected digest must miss the cache even on the same stat identity.
+    auto wrong_sha256 = expected_sha256;
+    wrong_sha256[0] ^= 0xff;
+    CHECK_FALSE(sirius::planner::paimon_metadata_provider::verify_artifact_digest_for_testing(
+      copy_path.string(), &tag_anchor, expected_size, wrong_sha256));
+    CHECK(sirius::planner::paimon_metadata_provider::digest_verifications_for_testing() ==
+          after_first + 2);
+    // In-place byte modification + mtime advance invalidates the cached digest and fails SHA-256.
+    {
+      std::fstream mutate(copy_path, std::ios::in | std::ios::out | std::ios::binary);
+      REQUIRE(mutate.good());
+      char byte = 0;
+      REQUIRE(mutate.read(&byte, 1).good());
+      byte ^= 0x01;
+      mutate.seekp(0);
+      REQUIRE(mutate.write(&byte, 1).good());
+    }
+    std::filesystem::last_write_time(
+      copy_path, std::filesystem::last_write_time(copy_path) + std::chrono::seconds(2));
+    CHECK_FALSE(sirius::planner::paimon_metadata_provider::verify_artifact_digest_for_testing(
+      copy_path.string(), &tag_anchor, expected_size, expected_sha256));
+    CHECK(sirius::planner::paimon_metadata_provider::digest_verifications_for_testing() ==
+          after_first + 3);
+    std::filesystem::remove(copy_path);
   }
   // Equal physical types make a predicate on the wrong field silently discard real rows.
   auto warehouse = std::filesystem::path(temp.directory) / "warehouse";
@@ -2323,12 +2567,44 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     REQUIRE(result->GetTypes().at(0) == duckdb::LogicalType::BIGINT);
     CHECK(fixture.collect_rows(*result) == expected);
   };
+  auto fallback_rows = [&](std::string const& sql,
+                           std::vector<std::vector<std::string>> const& expected,
+                           std::string const& name = "id") {
+    auto const before = context->get_transparent_execution_stats();
+    rows(sql, expected, name);
+    auto const after = context->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions);
+    CHECK(after.fallbacks == before.fallbacks + 1);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  };
+  auto route_rows = [&](std::string const& sql,
+                        std::vector<std::vector<std::string>> const& expected,
+                        std::string const& name = "id") {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    auto const before = context->get_transparent_execution_stats();
+    rows(sql, expected, name);
+    auto const after = context->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks);
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+#else
+    fallback_rows(sql, expected, name);
+#endif
+  };
+  auto set_native_strict_mode = [&] {
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    fixture.run_ok("SET enable_duckdb_fallback=false");
+#else
+    fixture.run_ok("SET enable_duckdb_fallback=true");
+#endif
+  };
   auto const from =
     " FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() + ", snapshot_from_id=2)";
-  rows("SELECT id" + from + " WHERE amount IS NULL", {{"2"}});
-  rows("SELECT count(*) AS id" + from, {{"4"}});
+  // count(*) is folded away before the post-hook and falls back only when permitted.
+  fallback_rows("SELECT count(*) AS id" + from, {{"4"}});
   fixture.run_ok("SET enable_duckdb_fallback=false");
-  // With this DuckDB and provider, count(*) is folded away before the post-hook.
   CHECK(fixture.query_error("SELECT count(*)" + from).find("no optimized binding") !=
         std::string::npos);
   for (auto const& [name, reason] : {std::pair{"orders_pk", "primary-key table"},
@@ -2337,38 +2613,36 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     auto query = "SELECT * FROM paimon_scan(" + path + ", snapshot_from_id=1)";
     CHECK(fixture.query_error(query).find(reason) != std::string::npos);
   }
-  fixture.run_ok("SET enable_duckdb_fallback=true");
-  rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
-         ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
-       {{"1"}, {"1"}},
-       "x");
+  set_native_strict_mode();
+  route_rows("SELECT id" + from + " WHERE amount IS NULL", {{"2"}});
+  route_rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+               ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
+             {{"1"}, {"1"}},
+             "x");
   auto source = " FROM paimon_scan(" +
                 duckdb::Value((warehouse / "d.db/same_types").string()).ToSQLString() +
                 ", snapshot_from_id=2";
   auto same = source + ") AS t(amount,id)";
-  rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
-  rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
-  rows("SELECT amount" + same + " WHERE id >= 10 AND id % 20 = 0", {{"2"}}, "amount");
-  rows("SELECT amount" + same + " WHERE NOT (id > 0 AND amount % 2 = 0)", {{"1"}}, "amount");
-  rows("SELECT id" + source + ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)",
-       {{"1"}});
-  rows("SELECT id" + source + ") WHERE id NOT BETWEEN (amount+10) AND 99 ORDER BY id",
-       {{"1"}, {"2"}, {"8"}});
-  rows("SELECT id" + source + ") WHERE 5 NOT BETWEEN (amount+10) AND id ORDER BY id",
-       {{"1"}, {"2"}, {"8"}});
-  auto boolean_checks = [&] {
+  route_rows("SELECT amount" + same + " WHERE id = 10", {{"1"}}, "amount");
+  route_rows("SELECT id" + same + " WHERE amount = 1", {{"10"}});
+  route_rows("SELECT amount" + same + " WHERE id >= 10 AND id % 20 = 0", {{"2"}}, "amount");
+  route_rows("SELECT amount" + same + " WHERE NOT (id > 0 AND amount % 2 = 0)", {{"1"}}, "amount");
+  route_rows("SELECT id" + source + ") WHERE NOT ((amount IS NOT NULL AND id % 2 = 0) OR id = 84)",
+             {{"1"}});
+  route_rows("SELECT id" + source + ") WHERE id NOT BETWEEN (amount+10) AND 99 ORDER BY id",
+             {{"1"}, {"2"}, {"8"}});
+  route_rows("SELECT id" + source + ") WHERE 5 NOT BETWEEN (amount+10) AND id ORDER BY id",
+             {{"1"}, {"2"}, {"8"}});
+  auto boolean_checks = [&](auto&& runner) {
     for (auto suffix : {"= FALSE", "<> TRUE", "IS FALSE", "IS NOT TRUE"})
-      rows("SELECT id" + source + ") WHERE (id%2=0 AND amount>0) " + suffix, {{"1"}});
+      runner("SELECT id" + source + ") WHERE (id%2=0 AND amount>0) " + suffix, {{"1"}}, "id");
   };
-  boolean_checks();
-  // A safe sibling must still prune the file even when the negation cannot.
-  rows("SELECT amount" + source +
-         ", debug_expected_splits=0) AS t(amount,id)"
-         " WHERE id = 99 AND NOT (id > 0 AND amount % 2 = 0)",
-       {},
-       "amount");
+  boolean_checks(route_rows);
+  route_rows(
+    "SELECT amount" + same + " WHERE id = 99 AND NOT (id > 0 AND amount % 2 = 0)", {}, "amount");
   {
-    auto sql = "SELECT *" + same + " ORDER BY amount";
+    auto sql          = "SELECT *" + same + " ORDER BY amount";
+    auto const before = context->get_transparent_execution_stats();
     CAPTURE(sql);
     auto result = con.Query(sql);
     INFO((result->HasError() ? result->GetError() : ""));
@@ -2380,14 +2654,31 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
     CHECK(result->GetTypes().at(1) == duckdb::LogicalType::BIGINT);
     CHECK(fixture.collect_rows(*result, false) ==
           std::vector<std::vector<std::string>>{{"1", "10"}, {"2", "20"}, {"8", "2"}});
+    auto const after = context->get_transparent_execution_stats();
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks);
+#else
+    CHECK(after.executions == before.executions);
+    CHECK(after.fallbacks == before.fallbacks + 1);
+#endif
+    CHECK(after.fallback_replans == before.fallback_replans);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
   }
-  rows(scan(1), {{"1"}, {"1"}});
-  rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  route_rows(scan(1), {{"1"}, {"1"}});
+  route_rows(scan(2), {{"1"}, {"1"}, {"3"}});
+  // A safe sibling must still prune the file on DuckDB's CPU scan when fallback runs.
+  fixture.run_ok("SET enable_duckdb_fallback=true");
+  fallback_rows("SELECT unnest([amount]) AS amount" + source +
+                  ", debug_expected_splits=0) AS t(amount,id)"
+                  " WHERE id = 99 AND NOT (id > 0 AND amount % 2 = 0)",
+                {},
+                "amount");
   std::vector<std::vector<std::string>> const expected{
     {"11"}, {"11"}, {"11"}, {"11"}, {"13"}, {"13"}};
   {
     sirius::test::disabled_optimizers_guard no_hooks{con, "extension"};
-    rows(scan(1), {{"1"}, {"1"}});
+    fallback_rows(scan(1), {{"1"}, {"1"}});
     CHECK(fixture.query_error("SELECT amount" + same + " WHERE id = 10").find("column aliases") !=
           std::string::npos);
     CHECK(fixture
@@ -2400,13 +2691,13 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
             .find("negated conjunction") != std::string::npos);
     CHECK(fixture.query_error("SELECT (5 BETWEEN amount+10 AND id) AS p" + source + ") WHERE NOT p")
             .find("negated conjunction") != std::string::npos);
-    boolean_checks();
+    boolean_checks(fallback_rows);
     fixture.run_ok("PREPARE removed_scan AS " + scan(1) + " AND FALSE");
     fixture.run_ok("SET enable_duckdb_fallback=false");
     CHECK(fixture.query_error("EXECUTE removed_scan")
             .find("Table function 'paimon_scan' is not supported in Sirius") != std::string::npos);
     fixture.run_ok("SET enable_duckdb_fallback=true");
-    rows("EXECUTE removed_scan", {});
+    fallback_rows("EXECUTE removed_scan", {});
   }
   fixture.run_ok("SET enable_duckdb_fallback=false");
   {
@@ -2571,29 +2862,113 @@ TEST_CASE("Bound Paimon joins keep their original rows or fail before execution"
   CHECK(after.executions == before.executions);
 #endif
   // An unsupported parent fails planning before any native scan is prepared.
-  auto const early = context->get_transparent_execution_stats();
-  rows("SELECT unnest([id]) AS id" + from + " WHERE amount >= 5.00", {{"1"}, {"1"}, {"3"}});
-  auto const declined = context->get_transparent_execution_stats();
-  CHECK(declined.fallbacks == early.fallbacks + 1);
-  CHECK(declined.fallback_replans == early.fallback_replans);
-  CHECK(declined.executions == early.executions);
+  fallback_rows("SELECT unnest([id]) AS id" + from + " WHERE amount >= 5.00",
+                {{"1"}, {"1"}, {"3"}});
+  set_native_strict_mode();
   auto const swapped =
     "SELECT x.id*10+y.id AS id FROM (" + scan(2) + ") x CROSS JOIN (" + scan(1) + ") y";
-  rows(swapped, {{"11"}, {"11"}, {"11"}, {"11"}, {"31"}, {"31"}});
-  auto missing = con.Query(scan(999));
+  route_rows(swapped, {{"11"}, {"11"}, {"11"}, {"11"}, {"31"}, {"31"}});
+  fixture.run_ok("SET enable_duckdb_fallback=false");
+  auto const before_missing = context->get_transparent_execution_stats();
+  auto missing              = con.Query(scan(999));
   REQUIRE(missing->HasError());
   CHECK(missing->GetError().find("snapshot does not exist: 999") != std::string::npos);
   CHECK(missing->RowCount() == 0);
-  rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
-         ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
-       {{"1"}, {"1"}},
-       "x");
-  rows(scan(1), {{"1"}, {"1"}});
+  auto const after_missing = context->get_transparent_execution_stats();
+  CHECK(after_missing.executions == before_missing.executions);
+  CHECK(after_missing.fallbacks == before_missing.fallbacks);
+  set_native_strict_mode();
+  route_rows("SELECT x FROM paimon_scan(" + duckdb::Value(table.string()).ToSQLString() +
+               ", snapshot_from_id=1) AS t(x,y) WHERE y >= 5.00",
+             {{"1"}, {"1"}},
+             "x");
+  route_rows(scan(1), {{"1"}, {"1"}});
   fixture.run_ok("SET enable_duckdb_fallback=false");
   fixture.run_ok("SET gpu_execution=false");
   auto const forced = context->get_transparent_execution_stats();
   rows(join, expected);
   CHECK(context->get_transparent_execution_stats().executions == forced.executions);
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+  {
+    // Transient cross-engine HOST exhaustion before validate_gpu_plan drops
+    // the execution slot, backs off, and succeeds once HOST blocks return.
+    namespace sm          = sirius::scan_manager;
+    auto const query_sql  = scan(2);
+    auto const small_yaml = std::filesystem::path(temp.directory) / "small_signed_host.yaml";
+    {
+      std::ofstream yaml(small_yaml);
+      yaml << "sirius:\n"
+              "  topology:\n"
+              "    num_gpus: 1\n"
+              "  space:\n"
+              "    gpu:\n"
+              "      - device_id: 0\n"
+              "        memory_capacity: 536870912\n"
+              "        reservation_limit_fraction: 1.0\n"
+              "    host:\n"
+              "      - numa_id: 0\n"
+              "        memory_capacity: 536870912\n"
+              "        reservation_limit_fraction: 1.0\n"
+              "        downgrade_stop_fraction: 0.75\n"
+              "        downgrade_trigger_fraction: 0.85\n"
+              "        block_size: 1048576\n"
+              "        pool_size: 512\n"
+              "        initial_number_pools: 1\n"
+              "  executor:\n"
+              "    pipeline:\n"
+              "      num_threads: 4\n"
+              "    task_creator:\n"
+              "      num_threads: 2\n"
+              "    downgrade:\n"
+              "      num_threads: 1\n"
+              "      monitor_period: 10ms\n";
+      REQUIRE(yaml.good());
+    }
+    context.reset();
+    fixture.con->Query("USE memory;");
+    fixture.con->Query("DETACH " + fixture.attach_alias + ";");
+    fixture.con.reset();
+    fixture.db.reset();
+    fixture.config_guard.reset();
+
+    sirius::util::env_guard const small_cfg("SIRIUS_TEST_INTEGRATION_CONFIG", small_yaml.string());
+    sirius::test::GpuExecutionFixture tiny;
+    REQUIRE(tiny.db);
+    tiny.run_ok("SET autoinstall_known_extensions=false");
+    tiny.run_ok("SET autoload_known_extensions=false");
+    tiny.run_ok("LOAD paimon");
+    tiny.run_ok("SET gpu_execution=true");
+    tiny.run_ok("SET enable_paimon_gpu=true");
+    tiny.run_ok("SET enable_duckdb_fallback=false");
+    auto tiny_ctx = sirius::test::get_registered_sirius_context(*tiny.con);
+    REQUIRE(tiny_ctx);
+    auto hosts =
+      tiny_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    REQUIRE_FALSE(hosts.empty());
+    sm::host_reservation_provider host_provider(tiny_ctx->get_memory_manager());
+    auto const drain_bytes = hosts.front()->get_available_memory();
+    REQUIRE(drain_bytes > 0);
+    auto drained = host_provider.request(hosts.front()->get_id(), drain_bytes);
+    REQUIRE(drained.has_value());
+    auto held_blocks = drained->handle->allocate_blocks(drain_bytes);
+    REQUIRE(hosts.front()->get_available_memory() == 0);
+    auto const before = tiny_ctx->get_transparent_execution_stats();
+    std::jthread release_host(
+      [&host_provider, blocks = std::move(held_blocks), grant = std::move(*drained)]() mutable {
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        blocks = {};
+        host_provider.release(std::move(grant));
+      });
+    auto res = tiny.con->Query(query_sql);
+    REQUIRE(res);
+    INFO((res->HasError() ? res->GetError() : ""));
+    REQUIRE_FALSE(res->HasError());
+    CHECK(tiny.collect_rows(*res) == std::vector<std::vector<std::string>>{{"1"}, {"1"}, {"3"}});
+    auto const after = tiny_ctx->get_transparent_execution_stats();
+    CHECK(after.executions == before.executions + 1);
+    CHECK(after.fallbacks == before.fallbacks);
+  }
+#endif
 }
 
 #ifdef SIRIUS_PAIMON_NATIVE_SCAN
@@ -2666,6 +3041,50 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
 #endif
   check("history", 4, dv, {{"3552389", "93107"}});
   check("mor", 1, mor, {{"1", "107"}, {"2", "207"}, {"3", "307"}});
+#ifdef SIRIUS_PAIMON_MOR
+  {
+    sirius::test::scoped_temp_directory temp;
+    auto const trace_path = (std::filesystem::path(temp.directory) / "mor_decline.trace").string();
+    sirius::util::env_guard const trace_env("SIRIUS_PAIMON_TRACE", trace_path);
+    auto const mor_path = (std::filesystem::path(root) / "mor").string();
+    auto const mor_sql  = "SELECT o_orderkey,o_custkey FROM paimon_scan(" +
+                         duckdb::Value(mor_path).ToSQLString() +
+                         ",snapshot_from_id=1) WHERE o_custkey % 100 = 7 ORDER BY o_orderkey";
+    for (bool decline_by_handles : {true, false}) {
+      CAPTURE(decline_by_handles);
+      sirius::planner::testing::scoped_paimon_prepare_hooks narrow(
+        {}, [decline_by_handles](size_t, uint64_t& handles, uint64_t& compressed) {
+          if (decline_by_handles)
+            handles = 1;
+          else
+            compressed = 1;
+        });
+      fixture.run_ok("SET enable_duckdb_fallback=false");
+      auto const before_denied = ctx->get_transparent_execution_stats();
+      auto denied              = con.Query(mor_sql);
+      REQUIRE(denied);
+      REQUIRE(denied->HasError());
+      CHECK(denied->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+      CHECK(ctx->get_transparent_execution_stats().executions == before_denied.executions);
+      CHECK_FALSE(std::filesystem::exists(trace_path));
+
+      fixture.run_ok("SET enable_duckdb_fallback=true");
+      auto const before_fb = ctx->get_transparent_execution_stats();
+      auto fb_result       = con.Query(mor_sql);
+      REQUIRE(fb_result);
+      INFO((fb_result->HasError() ? fb_result->GetError() : ""));
+      REQUIRE_FALSE(fb_result->HasError());
+      CHECK(fixture.collect_rows(*fb_result, false) ==
+            std::vector<std::vector<std::string>>{{"1", "107"}, {"2", "207"}, {"3", "307"}});
+      auto const after_fb = ctx->get_transparent_execution_stats();
+      CHECK(after_fb.executions == before_fb.executions);
+      CHECK(after_fb.fallbacks == before_fb.fallbacks + 1);
+      CHECK(after_fb.fallback_replans == before_fb.fallback_replans);
+      CHECK(after_fb.runtime_fallbacks == before_fb.runtime_fallbacks);
+      CHECK_FALSE(std::filesystem::exists(trace_path));
+    }
+  }
+#endif
 }
 #endif
 

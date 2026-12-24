@@ -1207,7 +1207,9 @@ class SiriusContext : public ClientContextState {
   sirius::exec::query_admission admission_;
   // Separate from execution permits. Only native Paimon uses a HOST planning queue.
   std::unique_ptr<sirius::exec::query_admission> paimon_admission_;
-  // Serialize the HOST snapshot through the grant check, never SDK planning.
+  // Serializes the HOST snapshot through the grant check via access::query (limit 1)
+  // and tracks active/waiting prepare_paimon stack frames via access::planning so
+  // release_resources() drains Paimon admission waiters before tearing down members.
   std::unique_ptr<sirius::exec::query_admission> paimon_grant_;
   // See runtime_health: latched when a mandatory cleanup step fails.
   std::atomic<bool> runtime_unavailable_{false};

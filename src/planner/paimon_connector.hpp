@@ -2,6 +2,9 @@
 #pragma once
 #include <duckdb/planner/logical_operator.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace duckdb {
@@ -9,9 +12,27 @@ class Binder;
 class BoundTableFunction;
 struct FunctionData;
 }  // namespace duckdb
+namespace sirius::op::scan {
+struct paimon_append_plan;
+}
 namespace sirius::planner {
 struct connector;
 struct paimon_sql_request;
+namespace testing {
+using paimon_plan_hook =
+  std::function<std::shared_ptr<op::scan::paimon_append_plan const>(std::size_t slot)>;
+using paimon_limit_hook =
+  std::function<void(std::size_t slot, uint64_t& handle_share, uint64_t& compressed_bytes)>;
+using paimon_make_scan_hook = std::function<void(std::size_t slot)>;
+struct scoped_paimon_prepare_hooks {
+  explicit scoped_paimon_prepare_hooks(paimon_plan_hook plan           = {},
+                                       paimon_limit_hook limits        = {},
+                                       paimon_make_scan_hook make_scan = {});
+  ~scoped_paimon_prepare_hooks();
+  scoped_paimon_prepare_hooks(scoped_paimon_prepare_hooks const&)            = delete;
+  scoped_paimon_prepare_hooks& operator=(scoped_paimon_prepare_hooks const&) = delete;
+};
+}  // namespace testing
 void admit_paimon_query(duckdb::LogicalOperator&,
                         size_t,
                         duckdb::ClientContext&,

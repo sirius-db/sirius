@@ -56,6 +56,33 @@ namespace sm             = scan_manager;
 namespace pq             = op::scan::paimon_parquet;
 constexpr uint64_t mib   = 1ULL << 20;
 
+struct prepare_test_hooks {
+  testing::paimon_plan_hook plan;
+  testing::paimon_limit_hook limits;
+  testing::paimon_make_scan_hook make_scan;
+  prepare_test_hooks const* previous = nullptr;
+};
+std::atomic<prepare_test_hooks const*> active_prepare_hooks{nullptr};
+
+bool is_merge_capacity_decline(paimon_planning_error const& error) noexcept
+{
+  if (error.reason != paimon_refusal::limit) return false;
+  std::string_view const msg(error.what());
+  return msg == "Paimon layout peak exceeds host grant" ||
+         msg == "Paimon unit exceeds scan limit" ||
+         msg.starts_with("Cannot protect Paimon scan progress:") ||
+         msg == "Paimon floors exceed query limit";
+}
+
+bool is_merge_capacity_decline(std::length_error const& error) noexcept
+{
+  std::string_view const msg(error.what());
+  return msg == "Paimon merge run limit" || msg == "Paimon MERGE split exceeds budget" ||
+         msg == "Paimon MERGE workspace exceeds budget" ||
+         msg == "Paimon file exceeds decode budget" || msg.starts_with("Paimon MERGE needs ") ||
+         msg.starts_with("Paimon group needs ");
+}
+
 struct fd_snapshot {
   uint64_t limit, free;
 };
@@ -539,8 +566,11 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
-      auto plan        = plan_bound(data, context);
-      auto& limits     = data.group_limits;
+      auto const* hooks = active_prepare_hooks.load(std::memory_order_acquire);
+      auto plan         = hooks && hooks->plan ? hooks->plan(data.slot) : plan_bound(data, context);
+      auto& limits      = data.group_limits;
+      if (hooks && hooks->limits)
+        hooks->limits(data.slot, limits.handle_share, limits.compressed_bytes);
       auto const merge = data.route == paimon_split_decision::merge;
       if (merge && !plan->partition_pruned_empty) {
         // admit_paimon_query (source_handles) guarantees max_live_groups >= 1.
@@ -570,7 +600,9 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       if (!merge && files) limits.preparation_depth = std::min(limits.preparation_depth, files);
       auto const window = limits.preparation_depth;
       auto const capacity =
-        data.route == paimon_split_decision::raw_dv ? plan->dv_capacity_bytes() : uint64_t{0};
+        (data.route == paimon_split_decision::raw_dv && plan->has_deletion_index())
+          ? plan->dv_capacity_bytes()
+          : uint64_t{0};
       auto path        = std::getenv("SIRIUS_PAIMON_TRACE");
       bool const trace = path && *path;
       // Exact DuckDB output types are in physical projection order, including filter-only fields.
@@ -586,8 +618,10 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       // The source checks remaining work before claiming. Keep its byte
       // estimate and the budget's unstarted count on the same window.
       // Whole-split MOR capacity or resident-layout bounds that exceed the
-      // statement budget decline before any task or trace event is published.
+      // statement budget decline before any task or trace event is published;
+      // internal layout/grant invariant errors still propagate unmodified.
       try {
+        if (hooks && hooks->make_scan) hooks->make_scan(data.slot);
         data.prepared = pq::make_append_scan(
           plan,
           contract,
@@ -628,11 +662,12 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
           paimon_query_budget::notify_prepared,
           capacity);
       } catch (paimon_planning_error const& error) {
-        if (merge && error.reason == paimon_refusal::limit)
+        if (merge && is_merge_capacity_decline(error))
           throw paimon_read_plan_declined(error.what());
         throw;
       } catch (std::length_error const& error) {
-        if (merge) throw paimon_read_plan_declined(error.what());
+        if (merge && is_merge_capacity_decline(error))
+          throw paimon_read_plan_declined(error.what());
         throw;
       }
       if (!data.prepared) throw duckdb::InvalidInputException("Missing Paimon scan");
@@ -690,11 +725,40 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table
   auto& data = dynamic_cast<retained_scan&>(*scan.bind_data);
   // All preparation_request::bind callbacks must have registered their plans.
   data.budget->require_ready();
-  if (scan.read_views && scan.read_views->paimon_events)
-    scan.read_views->paimon_events->flush_binds();
-  return lower_prepared_scan(std::move(data.prepared), scan, params, context, mode);
+  auto const expected = data.scans;
+  auto const views    = scan.read_views;
+  auto result         = lower_prepared_scan(std::move(data.prepared), scan, params, context, mode);
+  if (views && views->paimon_events && ++views->paimon_events->lowered == expected)
+    views->paimon_events->flush_binds();
+  return result;
 }
 }  // namespace
+
+namespace testing {
+namespace {
+std::mutex hook_mutex;
+std::vector<std::unique_ptr<prepare_test_hooks>> hook_stack;
+}  // namespace
+scoped_paimon_prepare_hooks::scoped_paimon_prepare_hooks(paimon_plan_hook plan,
+                                                         paimon_limit_hook limits,
+                                                         paimon_make_scan_hook make_scan)
+{
+  std::lock_guard lock(hook_mutex);
+  auto frame = std::make_unique<prepare_test_hooks>(
+    prepare_test_hooks{std::move(plan),
+                       std::move(limits),
+                       std::move(make_scan),
+                       active_prepare_hooks.load(std::memory_order_relaxed)});
+  active_prepare_hooks.store(frame.get(), std::memory_order_release);
+  hook_stack.push_back(std::move(frame));
+}
+scoped_paimon_prepare_hooks::~scoped_paimon_prepare_hooks()
+{
+  std::lock_guard lock(hook_mutex);
+  active_prepare_hooks.store(hook_stack.back()->previous, std::memory_order_release);
+  hook_stack.pop_back();
+}
+}  // namespace testing
 
 connector const* lookup_paimon(duckdb::BoundTableFunction const& function,
                                duckdb::FunctionData const* data,
@@ -768,19 +832,6 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
   auto const available     = hosts.front()->get_available_memory();
   auto const& scan_manager = runtime->get_scan_manager();
   auto const workers       = scan_manager.metadata_workers();
-  auto const resources =
-    resolve_paimon_resources(config.get_memory_space_configs(),
-                             config.max_concurrent_queries(),
-                             config.get_gpu_pipeline_executor_config().num_threads,
-                             workers,
-                             manager.preparation,
-                             block,
-                             config.get_downgrade_executor_config().thread_pool.num_threads,
-                             [&](int node) {
-                               return provider.allocation_granularity(
-                                 sm::memory_space_id{cucascade::memory::Tier::HOST, node});
-                             },
-                             {target.device_id, available});
   size_t dv = 0, merges = 0;
   auto visit = [&](auto& self, duckdb::LogicalOperator& node) -> void {
     if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
@@ -797,9 +848,60 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
   visit(visit, root);
   if (scans.empty() || std::ranges::find(scans, nullptr) != scans.end())
     throw duckdb::InvalidInputException("Lost Paimon binding");
-  auto const headroom = file_headroom();
-  auto const fd =
-    resources.source_handles(headroom.free, config.max_concurrent_queries(), n, dv, merges);
+  auto const headroom   = file_headroom();
+  auto const resolve_at = [&](uint64_t host_available) {
+    return resolve_paimon_resources(config.get_memory_space_configs(),
+                                    config.max_concurrent_queries(),
+                                    config.get_gpu_pipeline_executor_config().num_threads,
+                                    workers,
+                                    manager.preparation,
+                                    block,
+                                    config.get_downgrade_executor_config().thread_pool.num_threads,
+                                    [&](int node) {
+                                      return provider.allocation_granularity(
+                                        sm::memory_space_id{cucascade::memory::Tier::HOST, node});
+                                    },
+                                    {target.device_id, host_available});
+  };
+  struct resolved_host_budget {
+    paimon_resources resources;
+    paimon_resources::statement_files fd;
+    uint64_t pool;
+    uint64_t requested;
+  };
+  auto const compute_host_budget = [&](uint64_t host_available) -> resolved_host_budget {
+    auto res = resolve_at(host_available);
+    auto fd_shares =
+      res.source_handles(headroom.free, config.max_concurrent_queries(), n, dv, merges);
+    auto sdk = res.sdk_pool(n);
+    auto req = res.host_request(
+      n,
+      merges,
+      merges == n ? fd_shares.merge.live_groups : fd_shares.independent.live_groups,
+      sdk,
+      merge_limits.host_bytes);
+    return {res, fd_shares, sdk, req};
+  };
+  std::optional<resolved_host_budget> sized;
+  try {
+    sized.emplace(compute_host_budget(available));
+  } catch (std::invalid_argument const& error) {
+    // Distinguish transient live HOST contention from an impossible static
+    // configuration so prepare_paimon can drop its execution slot and retry
+    // only when full configured capacity would admit this statement.
+    bool static_valid = false;
+    try {
+      (void)compute_host_budget(std::numeric_limits<uint64_t>::max());
+      static_valid = true;
+    } catch (std::invalid_argument const&) {
+    }
+    if (static_valid) throw sm::preparation_resource_error(error.what(), false);
+    throw;
+  }
+  auto const& resources = sized->resources;
+  auto const& fd        = sized->fd;
+  auto const pool       = sized->pool;
+  auto const requested  = sized->requested;
   std::set<int> cpus;
   for (auto const& domain : scan_manager.metadata_domains().cpus)
     cpus.insert(domain.begin(), domain.end());
@@ -811,14 +913,7 @@ void admit_paimon_query(duckdb::LogicalOperator& root,
   auto const dv_depth = dv && options.max_inflight_dv_jobs
                           ? std::min(depth, std::max<size_t>(1, options.max_inflight_dv_jobs / dv))
                           : depth;
-  auto const pool     = resources.sdk_pool(n);
-  auto const requested =
-    resources.host_request(n,
-                           merges,
-                           merges == n ? fd.merge.live_groups : fd.independent.live_groups,
-                           pool,
-                           merge_limits.host_bytes);
-  auto const net = requested - n * pool;
+  auto const net      = requested - n * pool;
   for (auto* scan : scans) {
     scan->buffered_result = buffered;
     auto& limits          = scan->group_limits;
