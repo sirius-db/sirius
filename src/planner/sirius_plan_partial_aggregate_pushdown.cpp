@@ -27,8 +27,6 @@
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -38,6 +36,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "log/logging.hpp"
 #include "planner/aggregate_binding.hpp"
+#include "planner/dynamic_filter/build_filter_evidence.hpp"
 #include "planner/dynamic_filter/build_key_domain.hpp"
 #include "planner/proven_unique_scan_columns.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
@@ -339,21 +338,6 @@ std::optional<duckdb::idx_t> estimated_rows(LogicalOperator const& op)
     rows = std::max(rows, estimated_rows(*child));
   }
   return rows;
-}
-
-/// Whether a filter pushed into a scan leaves the column it tests a single value: the column
-/// equals a constant, alone or among conditions that must all hold.
-bool keeps_one_value(Expression const& condition)
-{
-  if (condition.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
-    auto const& all = condition.Cast<duckdb::BoundConjunctionExpression>().GetChildren();
-    return std::ranges::any_of(all, [](auto const& child) { return keeps_one_value(*child); });
-  }
-  if (!duckdb::BoundComparisonExpression::IsComparison(condition)) { return false; }
-  auto comparison     = duckdb::ExpressionType::INVALID;
-  auto const constant = duckdb::ExpressionFilter::TryGetColumnConstantComparison(
-    condition.Cast<duckdb::BoundFunctionExpression>(), comparison);
-  return constant && comparison == duckdb::ExpressionType::COMPARE_EQUAL;
 }
 
 /// A scan and one of its output columns.

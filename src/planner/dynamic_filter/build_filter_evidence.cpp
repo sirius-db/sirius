@@ -17,7 +17,11 @@
 #include "planner/dynamic_filter/build_filter_evidence.hpp"
 
 #include "cudf/cudf_utils.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -69,6 +73,19 @@ bool build_subtree_is_filtering(duckdb::LogicalOperator const& op)
     if (child && build_subtree_is_filtering(*child)) { return true; }
   }
   return false;
+}
+
+bool keeps_one_value(duckdb::Expression const& condition)
+{
+  if (condition.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
+    auto const& all = condition.Cast<duckdb::BoundConjunctionExpression>().GetChildren();
+    return std::ranges::any_of(all, [](auto const& child) { return keeps_one_value(*child); });
+  }
+  if (!duckdb::BoundComparisonExpression::IsComparison(condition)) { return false; }
+  auto comparison     = duckdb::ExpressionType::INVALID;
+  auto const constant = duckdb::ExpressionFilter::TryGetColumnConstantComparison(
+    condition.Cast<duckdb::BoundFunctionExpression>(), comparison);
+  return constant && comparison == duckdb::ExpressionType::COMPARE_EQUAL;
 }
 
 bool build_relation_is_opaque(duckdb::LogicalOperator const& op)

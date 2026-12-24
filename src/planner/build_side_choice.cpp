@@ -17,19 +17,24 @@
 #include "planner/build_side_choice.hpp"
 
 #include "planner/dynamic_filter/build_filter_evidence.hpp"
+#include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/expression_type.hpp>
 #include <duckdb/common/enums/join_type.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_filter.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/operator/logical_order.hpp>
 #include <log/logging.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -39,7 +44,7 @@ namespace {
 
 bool swappable(duckdb::LogicalComparisonJoin const& join)
 {
-  return join.join_type == duckdb::JoinType::INNER && join.duplicate_eliminated_columns.empty() &&
+  return join.duplicate_eliminated_columns.empty() &&
          std::all_of(join.conditions.begin(),
                      join.conditions.end(),
                      [](auto const& condition) { return condition.IsComparison(); }) &&
@@ -48,10 +53,11 @@ bool swappable(duckdb::LogicalComparisonJoin const& join)
          });
 }
 
-/// DuckDB's BuildProbeSideOptimizer::FlipChildren for an inner comparison join.
+/// DuckDB's BuildProbeSideOptimizer::FlipChildren for a comparison join.
 void flip(duckdb::LogicalComparisonJoin& join)
 {
   std::swap(join.children[0], join.children[1]);
+  join.join_type = duckdb::InverseJoinType(join.join_type);
   for (auto& condition : join.conditions) {
     condition =
       duckdb::JoinCondition(condition.RightReference()->Copy(),
@@ -165,12 +171,122 @@ bool at_least(std::uint64_t rows, std::uint64_t width, std::uint64_t bytes)
   return rows >= bytes / width + (bytes % width == 0 ? 0 : 1);
 }
 
+/// How many values lie from the smallest to the largest of the Parquet scan column that @p key
+/// reads from @p side, or nullopt when @p side is not such a scan or its footers do not say.
+std::optional<std::uint64_t> scan_key_span(duckdb::LogicalOperator const& side,
+                                           duckdb::Expression const& key)
+{
+  auto const* node = &side;
+  while (node->type == duckdb::LogicalOperatorType::LOGICAL_FILTER) {
+    node = node->children[0].get();
+  }
+  if (node->type != duckdb::LogicalOperatorType::LOGICAL_GET ||
+      key.GetExpressionType() != duckdb::ExpressionType::BOUND_COLUMN_REF) {
+    return std::nullopt;
+  }
+  auto const& get     = node->Cast<duckdb::LogicalGet>();
+  auto const& binding = key.Cast<duckdb::BoundColumnRefExpression>().Binding();
+  if (binding.table_index != get.table_index ||
+      binding.column_index.GetIndex() >= get.GetColumnIds().size()) {
+    return std::nullopt;
+  }
+  auto const& column = get.GetColumnIndex(binding);
+  if (column.IsRowIdColumn() || column.IsVirtualColumn()) { return std::nullopt; }
+  return transparent::parquet_scan_value_span(get, column.GetPrimaryIndex());
+}
+
+/// Whether @p side is a scan that keeps one value of a column, as d_year = 2000 does. DuckDB
+/// estimates such a filter from the column's distinct values. It gives a filter it cannot rate,
+/// such as a range over an expression, a fifth of the table.
+bool scan_keeps_one_value(duckdb::LogicalOperator const& side)
+{
+  auto const* node = &side;
+  while (node->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION ||
+         node->type == duckdb::LogicalOperatorType::LOGICAL_FILTER) {
+    node = node->children[0].get();
+  }
+  if (node->type != duckdb::LogicalOperatorType::LOGICAL_GET) { return false; }
+  for (auto const& entry : node->Cast<duckdb::LogicalGet>().table_filters) {
+    auto const& filter = entry.Filter();
+    if (filter.filter_type == duckdb::TableFilterType::EXPRESSION_FILTER &&
+        keeps_one_value(*filter.Cast<duckdb::ExpressionFilter>().expr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The operator below the projections of @p side.
+duckdb::LogicalOperator& below_projections(duckdb::LogicalOperator& side)
+{
+  auto* node = &side;
+  while (node->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION) {
+    node = node->children[0].get();
+  }
+  return *node;
+}
+
+/// The rows of @p side, the inner join of a Parquet scan with a table on one key, if every key the
+/// table returns is among those the scan's footers span. DuckDB spreads the table's keys over the
+/// larger of the two key ranges, so it estimates one year of a 200-year calendar at 0.5 % of a
+/// scan that holds five years. Nullopt for any other side, when the table has no equality filter,
+/// and when it is estimated to return as many keys as the span holds.
+std::optional<double> rows_within_scan_range(duckdb::ClientContext& context,
+                                             duckdb::LogicalOperator& side)
+{
+  auto& below = below_projections(side);
+  if (below.type != duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) { return std::nullopt; }
+  auto& join = below.Cast<duckdb::LogicalComparisonJoin>();
+  if (join.join_type != duckdb::JoinType::INNER || join.conditions.size() != 1 ||
+      !join.conditions[0].IsComparison() ||
+      join.conditions[0].GetComparisonType() != duckdb::ExpressionType::COMPARE_EQUAL ||
+      !scan_keeps_one_value(*join.children[1])) {
+    return std::nullopt;
+  }
+  auto const span       = scan_key_span(*join.children[0], join.conditions[0].GetLHS());
+  auto const table_rows = join.children[1]->EstimateCardinality(context);
+  if (!span || table_rows >= *span) { return std::nullopt; }
+  return static_cast<double>(join.children[0]->EstimateCardinality(context)) *
+         static_cast<double>(table_rows) / static_cast<double>(*span);
+}
+
+/// Whether the RIGHT_ANTI @p join, built on the rows it keeps, is to build on its other side. The
+/// other side must be a scan without a filter, whose estimate is the table's size.
+bool kept_side_outgrows_other(duckdb::ClientContext& context,
+                              duckdb::LogicalComparisonJoin& join,
+                              std::uint64_t min_build_bytes)
+{
+  auto& other = *join.children[0];
+  auto& kept  = *join.children[1];
+  if (below_projections(other).type != duckdb::LogicalOperatorType::LOGICAL_GET ||
+      build_subtree_is_filtering(other)) {
+    return false;
+  }
+  auto const kept_rows = rows_within_scan_range(context, kept);
+  if (!kept_rows) { return false; }
+  auto const kept_bytes = *kept_rows * static_cast<double>(row_bytes(kept));
+  auto const other_bytes =
+    static_cast<double>(other.EstimateCardinality(context)) * static_cast<double>(row_bytes(other));
+  auto const swap = kept_bytes >= static_cast<double>(min_build_bytes) && kept_bytes > other_bytes;
+  SIRIUS_LOG_INFO(
+    "[build_side_choice] anti join built on its kept side of {} estimated rows, {:.0f} rows and "
+    "{:.0f} bytes by the scan's key range; the other side has {:.0f} bytes, swapped from {} bytes "
+    "of build: {}.",
+    kept.EstimateCardinality(context),
+    *kept_rows,
+    kept_bytes,
+    other_bytes,
+    min_build_bytes,
+    swap ? "swapped" : "kept");
+  return swap;
+}
+
 struct build_choices {
   std::uint64_t next_join = 0;
   std::vector<std::uint64_t> swapped;
 };
 
-/// swap_unfiltered_builds on @p plan, whose output keeps its column order if @p keeps_order.
+/// swap_large_builds on @p plan, whose output keeps its column order if @p keeps_order.
 void swap_below(duckdb::ClientContext& context,
                 duckdb::LogicalOperator& plan,
                 std::uint64_t min_build_bytes,
@@ -195,7 +311,16 @@ void swap_below(duckdb::ClientContext& context,
   // Number every comparison join before checking its eligibility or this worker's threshold.
   auto const position = choices.next_join++;
   auto& join          = plan.Cast<duckdb::LogicalComparisonJoin>();
-  if (keeps_order || !swappable(join)) { return; }
+  if (!swappable(join)) { return; }
+  if (join.join_type == duckdb::JoinType::RIGHT_ANTI) {
+    // Either form returns the kept side's columns alone, so no column order changes.
+    if (kept_side_outgrows_other(context, join, min_build_bytes)) {
+      flip(join);
+      choices.swapped.push_back(position);
+    }
+    return;
+  }
+  if (keeps_order || join.join_type != duckdb::JoinType::INNER) { return; }
   auto& probe = *plan.children[0];
   auto& build = *plan.children[1];
   if (build_subtree_is_filtering(build) || build_relation_is_opaque(build) ||
@@ -220,9 +345,9 @@ void swap_below(duckdb::ClientContext& context,
 
 }  // namespace
 
-std::vector<std::uint64_t> swap_unfiltered_builds(duckdb::ClientContext& context,
-                                                  duckdb::LogicalOperator& plan,
-                                                  std::uint64_t min_build_bytes)
+std::vector<std::uint64_t> swap_large_builds(duckdb::ClientContext& context,
+                                             duckdb::LogicalOperator& plan,
+                                             std::uint64_t min_build_bytes)
 {
   // The plan's output is the query's result, whose columns are in order.
   build_choices choices;
