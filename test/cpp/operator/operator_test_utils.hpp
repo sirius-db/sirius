@@ -42,16 +42,22 @@
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <helper/type_conversions.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
+#include <op/sirius_physical_concat.hpp>
 #include <op/sirius_physical_hash_join.hpp>
 #include <op/sirius_physical_operator.hpp>
+#include <op/sirius_physical_partition.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 #include <sirius_config.hpp>
 #include <utils/utils.hpp>
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <numeric>
 #include <optional>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace sirius::test::operator_utils {
 
@@ -656,5 +662,151 @@ inline const std::vector<std::shared_ptr<cucascade::data_batch>>& out_batches(
 {
   return dynamic_cast<const sirius::op::pipelineable_operator_data&>(data).get_data_batches();
 }
+
+//===----------------------------------------------------------------------===//
+// Sibling build/probe PARTITION fixture
+//===----------------------------------------------------------------------===//
+
+/// A CONCAT target far above every batch used in the tests, so nothing is "sized" and only the
+/// bound under test limits a group.
+constexpr uint64_t pc_large_target = uint64_t{1} << 30;
+
+using pc_pipeline_ptr = duckdb::shared_ptr<sirius::pipeline::sirius_pipeline>;
+// Qualified: the legacy duckdb::MemoryBarrierType would be ambiguous under `using namespace
+// duckdb`.
+using pc_barrier = sirius::op::MemoryBarrierType;
+
+/// @brief Attach an input port with `repo` (not owned) to `op`.
+inline void pc_attach_port(sirius::op::sirius_physical_operator& op,
+                           std::string_view port_id,
+                           cucascade::shared_data_repository& repo,
+                           pc_barrier type     = pc_barrier::FULL,
+                           pc_pipeline_ptr src = nullptr)
+{
+  auto port           = std::make_unique<sirius::op::sirius_physical_operator::port>();
+  port->type          = type;
+  port->repo          = &repo;
+  port->src_pipeline  = std::move(src);
+  port->dest_pipeline = nullptr;
+  op.add_port(port_id, std::move(port));
+}
+
+/// @brief A PARTITION whose COALESCE group row bound is `row_limit` instead of
+/// max_coalesce_group_rows, so the row bound is reachable with small batches.
+class pc_row_limited_partition : public sirius::op::sirius_physical_partition {
+ public:
+  template <typename... Args>
+  explicit pc_row_limited_partition(uint64_t row_limit, Args&&... args)
+    : sirius_physical_partition(std::forward<Args>(args)...), _row_limit(row_limit)
+  {
+  }
+
+ protected:
+  [[nodiscard]] uint64_t coalesce_group_row_limit() const noexcept override { return _row_limit; }
+
+ private:
+  uint64_t _row_limit;
+};
+
+struct pc_pair_options {
+  duckdb::JoinType join_type    = duckdb::JoinType::INNER;
+  bool enable_coalesce          = true;
+  uint64_t concat_target_bytes  = pc_large_target;
+  uint64_t hash_partition_bytes = sirius::config::DEFAULT_HASH_PARTITION_BYTES;
+  pc_barrier probe_port_type    = pc_barrier::FULL;
+  bool probe_pipeline           = false;
+  bool probe_pipeline_finished  = false;
+  /// When false, neither partition is followed by a CONCAT (no next_port_after_sink).
+  bool with_concats = true;
+  /// When set, the probe is a pc_row_limited_partition with this COALESCE row bound.
+  std::optional<uint64_t> probe_row_limit;
+};
+
+/**
+ * @brief Sibling-linked build/probe PARTITIONs of one hash join, each followed by its own CONCAT
+ * (unless `with_concats` is false), with "default" input repos on both partitions and the join's
+ * "build"/"default" repos. The probe side drives the partition count: a probe-side sizing input
+ * takes the plain natural count (no broadcast / BUILD_PROBE), so a small hash_partition_bytes
+ * reliably yields n >= 2 on one GPU. Heap-allocate it: the operators keep pointers into it.
+ */
+struct pc_partition_pair {
+  int_hash_join_fixture fixture;
+  std::unique_ptr<sirius::op::sirius_physical_concat> build_concat;
+  std::unique_ptr<sirius::op::sirius_physical_concat> probe_concat;
+  std::unique_ptr<sirius::op::sirius_physical_partition> build;
+  std::unique_ptr<sirius::op::sirius_physical_partition> probe;
+  std::unique_ptr<cucascade::shared_data_repository> build_repo;
+  std::unique_ptr<cucascade::shared_data_repository> probe_repo;
+  std::unique_ptr<cucascade::shared_data_repository> join_build_repo;
+  std::unique_ptr<cucascade::shared_data_repository> join_default_repo;
+  duckdb::shared_ptr<finishable_mock_pipeline> pipeline;
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> producer;
+  sirius::pipeline::sirius_pipeline_build_state build_state;
+
+  explicit pc_partition_pair(const pc_pair_options& opts)
+  {
+    using sirius::op::sirius_physical_concat;
+    using sirius::op::sirius_physical_partition;
+    fixture = make_int_equi_hash_join(
+      opts.join_type, {duckdb::LogicalType::INTEGER}, opts.hash_partition_bytes);
+    build = std::make_unique<sirius_physical_partition>(
+      int32_types(), 1000, fixture.hash_join.get(), true, nullptr, opts.enable_coalesce);
+    if (opts.probe_row_limit.has_value()) {
+      probe = std::make_unique<pc_row_limited_partition>(*opts.probe_row_limit,
+                                                         int32_types(),
+                                                         std::size_t{1000},
+                                                         fixture.hash_join.get(),
+                                                         false,
+                                                         nullptr,
+                                                         opts.enable_coalesce);
+    } else {
+      probe = std::make_unique<sirius_physical_partition>(
+        int32_types(), 1000, fixture.hash_join.get(), false, nullptr, opts.enable_coalesce);
+    }
+    // These hang off the join by pointer, not as children: number them past the join tree's ids.
+    size_t next_id = 100;
+    if (opts.with_concats) {
+      build_concat = std::make_unique<sirius_physical_concat>(
+        int32_types(), 1000, fixture.hash_join.get(), true, opts.concat_target_bytes);
+      probe_concat = std::make_unique<sirius_physical_concat>(
+        int32_types(), 1000, fixture.hash_join.get(), false, opts.concat_target_bytes);
+      number_operator_tree(*build_concat, next_id);
+      number_operator_tree(*probe_concat, next_id);
+    }
+    number_operator_tree(*build, next_id);
+    number_operator_tree(*probe, next_id);
+
+    build->set_sibling_partition_op(probe.get());
+    probe->set_sibling_partition_op(build.get());
+    build->set_drives_partition_count(false);
+    probe->set_drives_partition_count(true);
+    if (opts.with_concats) {
+      build->add_next_port_after_sink({build_concat.get(), "input"});
+      probe->add_next_port_after_sink({probe_concat.get(), "input"});
+    }
+
+    build_repo        = std::make_unique<cucascade::shared_data_repository>();
+    probe_repo        = std::make_unique<cucascade::shared_data_repository>();
+    join_build_repo   = std::make_unique<cucascade::shared_data_repository>();
+    join_default_repo = std::make_unique<cucascade::shared_data_repository>();
+
+    pc_pipeline_ptr src;
+    if (opts.probe_pipeline) {
+      const sirius::pipeline::pipeline_build_context build_ctx{nullptr, true};
+      pipeline = duckdb::make_shared_ptr<finishable_mock_pipeline>(build_ctx);
+      pipeline->set_finished(opts.probe_pipeline_finished);
+      producer = make_int32_projection();
+      build_state.add_pipeline_operator(*pipeline, *producer);
+      src = pipeline;
+    }
+    pc_attach_port(*build, "default", *build_repo);
+    pc_attach_port(*probe, "default", *probe_repo, opts.probe_port_type, src);
+    pc_attach_port(*fixture.hash_join, "build", *join_build_repo);
+    pc_attach_port(*fixture.hash_join, "default", *join_default_repo);
+  }
+
+  pc_partition_pair(const pc_partition_pair&)            = delete;
+  pc_partition_pair& operator=(const pc_partition_pair&) = delete;
+};
 
 }  // namespace sirius::test::operator_utils

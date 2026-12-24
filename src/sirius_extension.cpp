@@ -2365,13 +2365,14 @@ void SiriusExtension::InitialGPUConfigs(DBConfig& config, const sirius::operator
     Value::BOOLEAN(sirius::operator_params{}.enable_dynamic_zone_map_filter),
     SetEnableDynamicZoneMapFilter);
 
+  // Default from the YAML-loaded params, so a sirius.yaml value is what connections inherit.
   config.AddExtensionOption(
     "enable_partition_coalesce",
     "A/B switch: let hash-routed join-side PARTITIONs claim and hash-partition groups of input "
     "batches (PARTITION_COALESCE); single-destination, broadcast/local, CONCAT ALL and standalone "
     "partitions always stay regular; off by default",
     LogicalType::BOOLEAN,
-    Value::BOOLEAN(sirius::operator_params{}.enable_partition_coalesce),
+    Value::BOOLEAN(defaults.enable_partition_coalesce),
     SetEnablePartitionCoalesce);
 
   config.AddExtensionOption(

@@ -124,8 +124,7 @@ sirius_physical_partition::sirius_physical_partition(
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::PARTITION, std::move(types), estimated_cardinality),
     _compressed_materialization_observer(compressed_materialization_observer),
-    _coalesce_enabled(enable_coalesce),
-    _coalesce_row_limit(static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()))
+    _coalesce_enabled(enable_coalesce)
 {
   _is_build = is_build;
   // Capture partition keys/types from `key_source` and, for joins, the downstream sizing consumer.
@@ -251,9 +250,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   // Broadcast mode never hash-partitions: the build side replicates its (small) batch to every
   // slot and the probe side streams through unpartitioned. In both cases execute() just forwards
   // the input batches; the fan-out to slots happens in sink().
-  _stat_tasks.fetch_add(1, std::memory_order_relaxed);
-  _stat_input_batches.fetch_add(1, std::memory_order_relaxed);
   if (_broadcast || _num_partitions.value() < 2 || _partition_keys.empty()) {
+    _stat_tasks.fetch_add(1, std::memory_order_relaxed);
+    _stat_input_batches.fetch_add(1, std::memory_order_relaxed);
     _stat_output_batches.fetch_add(1, std::memory_order_relaxed);
     return std::make_unique<pipelineable_operator_data>(input.get_read_only_batches());
   }
@@ -261,7 +260,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   std::vector<std::shared_ptr<cucascade::data_batch>> partitioned_results;
   switch (_partition_type) {
     case PartitionType::HASH:
-      record_narrow_carrier_columns(input_batch_ro);
       partitioned_results = gpu_partition_impl::hash_partition(input_batch_ro,
                                                                _partition_keys,
                                                                _partition_key_cast_types,
@@ -290,6 +288,11 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
       throw std::runtime_error("Unsupported partition type: " +
                                partition_type_to_string(_partition_type));
   }
+  // Counted only once the partition call succeeded: an OOM retry re-executes the same input and
+  // must not count it twice.
+  if (_partition_type == PartitionType::HASH) { record_narrow_carrier_columns(input_batch_ro); }
+  _stat_tasks.fetch_add(1, std::memory_order_relaxed);
+  _stat_input_batches.fetch_add(1, std::memory_order_relaxed);
   _stat_output_batches.fetch_add(partitioned_results.size(), std::memory_order_relaxed);
   return std::make_unique<pipelineable_operator_data>(partitioned_results);
 }
@@ -331,11 +334,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute_coalesce(
                              std::to_string(this->get_operator_id()) +
                              ": coalesce execute received no input batches");
   }
-  _stat_tasks.fetch_add(1, std::memory_order_relaxed);
-  _stat_input_batches.fetch_add(input_batches.size(), std::memory_order_relaxed);
-  for (auto const& in : input_batches) {
-    record_narrow_carrier_columns(in);
-  }
   auto* space = input_batches[0].get_memory_space();
   if (space == nullptr) {
     throw std::runtime_error("sirius_physical_partition " +
@@ -345,12 +343,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute_coalesce(
 
   std::vector<std::shared_ptr<cucascade::data_batch>> partitioned_results;
   try {
-    // TEST ONLY hook: consume one injected OOM, if any.
-    uint32_t pending = _injected_oom_count.load(std::memory_order_relaxed);
-    while (pending > 0 && !_injected_oom_count.compare_exchange_weak(
-                            pending, pending - 1, std::memory_order_relaxed)) {}
-    if (pending > 0) { throw rmm::out_of_memory("injected coalesce OOM (test hook)"); }
-
     // Every COALESCE task, k == 1 included, takes the same path: one peak-memory profile (columns
     // released as they are consumed) for the shared memory history, and routing identical to
     // hash_partition() by contract.
@@ -367,6 +359,13 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute_coalesce(
     shrink_coalesce_group_limit();
     throw;
   }
+  // Counted only once the partition call succeeded: the OOM reschedule re-executes this same group
+  // and must not count its inputs twice.
+  for (auto const& in : input_batches) {
+    record_narrow_carrier_columns(in);
+  }
+  _stat_tasks.fetch_add(1, std::memory_order_relaxed);
+  _stat_input_batches.fetch_add(input_batches.size(), std::memory_order_relaxed);
   _stat_output_batches.fetch_add(partitioned_results.size(), std::memory_order_relaxed);
   return std::make_unique<pipelineable_operator_data>(partitioned_results);
 }
@@ -379,6 +378,11 @@ void sirius_physical_partition::shrink_coalesce_group_limit() noexcept
     std::max<uint64_t>(current / 2, min_coalesce_group_limit_bytes),
     std::memory_order_relaxed)) {}
   _stat_oom_shrinks.fetch_add(1, std::memory_order_relaxed);
+  // After a successful CAS, `current` holds the limit it replaced.
+  SIRIUS_LOG_DEBUG("sirius_physical_partition {} coalesce group limit shrunk after OOM: {} -> {}",
+                   has_operator_id() ? static_cast<int64_t>(operator_id) : int64_t{-1},
+                   current,
+                   std::max<uint64_t>(current / 2, min_coalesce_group_limit_bytes));
 }
 
 void sirius_physical_partition::sink(const operator_data& input_data, rmm::cuda_stream_view stream)
@@ -501,8 +505,9 @@ std::optional<task_creation_hint> sirius_physical_partition::get_next_task_hint(
         port_ptr->type != MemoryBarrierType::FULL && port_ptr->src_pipeline &&
         !port_ptr->src_pipeline->is_pipeline_finished()) {
       // Coalesce, upstream still streaming: wait for a full group, as CONCAT does. READY on (a) a
-      // sized batch or (b) one memory space holding >= the group limit. Once the source pipeline
-      // finishes, (c) any non-empty repo is READY through the branch below.
+      // sized batch or (b) one memory space holding a complete group: it reaches the group limit
+      // in bytes, or the next same-space batch would overflow the byte or row bound. Once the
+      // source pipeline finishes, (c) any non-empty repo is READY through the branch below.
       if (port_ptr->repo->total_size() > 0 && coalesce_group_ready_locked()) {
         return task_creation_hint{TaskCreationHint::READY, this};
       }
@@ -621,7 +626,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
         (strategy.broadcast ? " [broadcast]" : ""),
         _sibling_partition_op->get_operator_id());
     }
-    _first_claim_done = true;
     if (_execution_mode == partition_execution_mode::COALESCE) {
       return claim_coalesce_group_locked();
     }
@@ -637,7 +641,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
                        this->get_operator_id(),
                        strategy.num_partitions);
     }
-    _first_claim_done = true;
   }
   return sirius_physical_operator::get_next_task_input_data();
 }
@@ -676,6 +679,7 @@ void sirius_physical_partition::freeze_execution_mode_locked()
       concat->enable_sized_batch_forwarding();
     }
   }
+  // Parsed by parse_partition_coalesce_log (test/cpp/operator/mgpu_test_utils.hpp): keep in sync.
   SIRIUS_LOG_DEBUG("sirius_physical_partition {} ({} side) frozen mode={} n={} broadcast={}",
                    has_operator_id() ? static_cast<int64_t>(operator_id) : int64_t{-1},
                    (_is_build ? "build" : "probe"),
@@ -687,9 +691,10 @@ void sirius_physical_partition::freeze_execution_mode_locked()
 sirius_physical_partition::coalesce_group_plan
 sirius_physical_partition::plan_coalesce_group_locked(bool flush) const
 {
-  auto* repo        = ports.at("default")->repo;
-  auto const limit  = _coalesce_group_limit_bytes.load(std::memory_order_relaxed);
-  auto const target = _coalesce_target_bytes;
+  auto* repo           = ports.at("default")->repo;
+  auto const limit     = _coalesce_group_limit_bytes.load(std::memory_order_relaxed);
+  auto const target    = _coalesce_target_bytes;
+  auto const row_limit = coalesce_group_row_limit();
 
   // One open group per memory space, each seeded at that space's first non-sized candidate and
   // grown in repo order. Groups are only planned here; nothing is popped.
@@ -722,7 +727,7 @@ sirius_physical_partition::plan_coalesce_group_locked(bool flush) const
       groups.push_back(
         open_group{c->space, coalesce_group_plan{{c->batch_id}, false}, c->bytes, c->rows});
       it = std::prev(groups.end());
-    } else if (it->bytes + c->bytes > limit || it->rows + c->rows > _coalesce_row_limit) {
+    } else if (it->bytes + c->bytes > limit || it->rows + c->rows > row_limit) {
       // Same-space overflow of the byte or row bound: the group is complete without this batch.
       it->plan.complete = true;
       return std::move(it->plan);
@@ -802,24 +807,13 @@ sirius_physical_partition::partition_coalesce_stats sirius_physical_partition::g
 void sirius_physical_partition::resolve_layout_for_testing(int num_partitions, bool broadcast)
 {
   std::lock_guard<std::mutex> guard(lock);
-  if (_first_claim_done) {
+  if (_num_partitions.has_value()) {
     throw duckdb::InternalException(
-      "sirius_physical_partition::resolve_layout_for_testing called after the first claim");
+      "sirius_physical_partition::resolve_layout_for_testing called after the layout was resolved");
   }
   _num_partitions = num_partitions;
   _broadcast      = broadcast;
   freeze_execution_mode_locked();
-}
-
-void sirius_physical_partition::inject_coalesce_oom_for_testing(uint32_t count) noexcept
-{
-  _injected_oom_count.store(count, std::memory_order_relaxed);
-}
-
-void sirius_physical_partition::set_coalesce_row_limit_for_testing(uint64_t rows)
-{
-  std::lock_guard<std::mutex> guard(lock);
-  _coalesce_row_limit = rows;
 }
 
 void sirius_physical_partition::on_finalize_operator()
@@ -827,6 +821,7 @@ void sirius_physical_partition::on_finalize_operator()
   auto const stats = get_coalesce_stats();
   std::string const op =
     std::to_string(has_operator_id() ? static_cast<int64_t>(operator_id) : int64_t{-1});
+  // Parsed by parse_partition_coalesce_log (test/cpp/operator/mgpu_test_utils.hpp): keep in sync.
   SIRIUS_LOG_DEBUG(
     "{}",
     "PARTITION coalesce_stats op=" + op + " side=" + (_is_build ? "build" : "probe") +
@@ -840,7 +835,7 @@ void sirius_physical_partition::on_finalize_operator()
 std::size_t sirius_physical_partition::no_history_peak_memory_estimate(
   const op::input_stats& stats) const
 {
-  // COALESCE: reordered tables (~bytes, plus cast keys) plus outputs (~bytes). Resident inputs are
+  // COALESCE: reordered tables (~bytes) plus outputs (~bytes). Resident inputs are
   // charged separately by the reservation, so only the additional allocations are estimated.
   if (_execution_mode == partition_execution_mode::COALESCE) { return stats.bytes * 2; }
   if (_num_partitions.has_value() && *_num_partitions == 1) { return 0; }

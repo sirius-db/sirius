@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -137,20 +138,24 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] partition_coalesce_stats get_coalesce_stats() const noexcept;
 
   /// TEST ONLY: set the resolved layout as if the sibling handshake ran, then freeze the mode via
-  /// the production freeze_execution_mode_locked(). Throws duckdb::InternalException if called
-  /// after the first claim.
+  /// the production freeze_execution_mode_locked(). Throws duckdb::InternalException if the layout
+  /// is already resolved (by an earlier call, or by a claim that ran the sibling handshake).
   void resolve_layout_for_testing(int num_partitions, bool broadcast);
 
-  /// TEST ONLY: the next `count` COALESCE execute() calls throw rmm::out_of_memory from inside
-  /// the guarded partition call (exercises the OOM shrink path deterministically).
-  void inject_coalesce_oom_for_testing(uint32_t count) noexcept;
-
-  /// TEST ONLY: override the per-group row bound (default std::numeric_limits<cudf::size_type>
-  /// ::max()) so the row limit can be exercised with small batches.
-  void set_coalesce_row_limit_for_testing(uint64_t rows);
+  /// Row bound of one COALESCE group: the inputs are concatenated per destination, so their total
+  /// row count must fit cudf::size_type.
+  static constexpr uint64_t max_coalesce_group_rows =
+    static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max());
 
  protected:
   void on_finalize_operator() override;
+
+  /// Row bound applied when planning a COALESCE group. Production always uses
+  /// max_coalesce_group_rows; unit tests override it to reach the row bound with small batches.
+  [[nodiscard]] virtual uint64_t coalesce_group_row_limit() const noexcept
+  {
+    return max_coalesce_group_rows;
+  }
 
  private:
   /// Requires `lock` (and, in production, the sibling's lock). Builds the selector input from own
@@ -237,13 +242,9 @@ class sirius_physical_partition : public sirius_physical_operator {
   /// Written once under `lock` at layout resolution; read unlocked afterwards (same discipline as
   /// _num_partitions).
   partition_execution_mode _execution_mode{partition_execution_mode::REGULAR};
-  /// Set under `lock` by the first claim; resolve_layout_for_testing refuses to run after it.
-  bool _first_claim_done{false};
   /// Minimum get_concat_batch_bytes() of the following CONCATs (COALESCE only).
   uint64_t _coalesce_target_bytes{0};
   std::atomic<uint64_t> _coalesce_group_limit_bytes{0};
-  uint64_t _coalesce_row_limit;
-  std::atomic<uint32_t> _injected_oom_count{0};
   std::atomic<uint64_t> _stat_tasks{0};
   std::atomic<uint64_t> _stat_input_batches{0};
   std::atomic<uint64_t> _stat_output_batches{0};

@@ -28,6 +28,8 @@
 #include <catch.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_repository.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <data/sirius_converter_registry.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
@@ -38,7 +40,6 @@
 #include <pipeline/sirius_pipeline.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <numeric>
 #include <vector>
 
@@ -406,10 +407,6 @@ pc_nlj_fixture pc_create_nlj()
   return fixture;
 }
 
-/// A target far above every batch used here, so nothing is "sized" and only the bound under test
-/// limits a group.
-constexpr uint64_t pc_large_target = uint64_t{1} << 30;
-
 /// Push into partition 0 of `repo` and return the batch id.
 uint64_t pc_push(cucascade::shared_data_repository& repo, std::shared_ptr<data_batch> batch)
 {
@@ -474,106 +471,6 @@ std::shared_ptr<data_batch> pc_make_host_batch(memory_space& gpu_space,
   return batch;
 }
 
-using pc_pipeline_ptr = duckdb::shared_ptr<sirius::pipeline::sirius_pipeline>;
-// Qualified: the legacy duckdb::MemoryBarrierType would be ambiguous under `using namespace
-// duckdb`.
-using pc_barrier = sirius::op::MemoryBarrierType;
-
-void pc_attach_port(sirius_physical_operator& op,
-                    std::string_view port_id,
-                    cucascade::shared_data_repository& repo,
-                    pc_barrier type     = pc_barrier::FULL,
-                    pc_pipeline_ptr src = nullptr)
-{
-  auto port           = std::make_unique<sirius_physical_operator::port>();
-  port->type          = type;
-  port->repo          = &repo;
-  port->src_pipeline  = std::move(src);
-  port->dest_pipeline = nullptr;
-  op.add_port(port_id, std::move(port));
-}
-
-struct pc_pair_options {
-  duckdb::JoinType join_type    = duckdb::JoinType::INNER;
-  bool enable_coalesce          = true;
-  uint64_t concat_target_bytes  = pc_large_target;
-  uint64_t hash_partition_bytes = sirius::config::DEFAULT_HASH_PARTITION_BYTES;
-  pc_barrier probe_port_type    = pc_barrier::FULL;
-  bool probe_pipeline           = false;
-  bool probe_pipeline_finished  = false;
-};
-
-/**
- * @brief Sibling-linked build/probe PARTITIONs of one hash join, each followed by its own CONCAT,
- * with "default" input repos on both partitions and the join's "build"/"default" repos. The probe
- * side drives the partition count: a probe-side sizing input takes the plain natural count (no
- * broadcast / BUILD_PROBE), so a small hash_partition_bytes reliably yields n >= 2 on one GPU.
- * Heap-allocate it: the operators keep pointers into it.
- */
-struct pc_partition_pair {
-  int_hash_join_fixture fixture;
-  std::unique_ptr<sirius_physical_concat> build_concat;
-  std::unique_ptr<sirius_physical_concat> probe_concat;
-  std::unique_ptr<sirius_physical_partition> build;
-  std::unique_ptr<sirius_physical_partition> probe;
-  std::unique_ptr<cucascade::shared_data_repository> build_repo;
-  std::unique_ptr<cucascade::shared_data_repository> probe_repo;
-  std::unique_ptr<cucascade::shared_data_repository> join_build_repo;
-  std::unique_ptr<cucascade::shared_data_repository> join_default_repo;
-  duckdb::shared_ptr<finishable_mock_pipeline> pipeline;
-  duckdb::unique_ptr<sirius_physical_operator> producer;
-  sirius::pipeline::sirius_pipeline_build_state build_state;
-
-  explicit pc_partition_pair(const pc_pair_options& opts)
-  {
-    fixture = make_int_equi_hash_join(
-      opts.join_type, {duckdb::LogicalType::INTEGER}, opts.hash_partition_bytes);
-    build_concat = std::make_unique<sirius_physical_concat>(
-      int32_types(), 1000, fixture.hash_join.get(), true, opts.concat_target_bytes);
-    probe_concat = std::make_unique<sirius_physical_concat>(
-      int32_types(), 1000, fixture.hash_join.get(), false, opts.concat_target_bytes);
-    build = std::make_unique<sirius_physical_partition>(
-      int32_types(), 1000, fixture.hash_join.get(), true, nullptr, opts.enable_coalesce);
-    probe = std::make_unique<sirius_physical_partition>(
-      int32_types(), 1000, fixture.hash_join.get(), false, nullptr, opts.enable_coalesce);
-    // These hang off the join by pointer, not as children: number them past the join tree's ids.
-    size_t next_id = 100;
-    number_operator_tree(*build_concat, next_id);
-    number_operator_tree(*probe_concat, next_id);
-    number_operator_tree(*build, next_id);
-    number_operator_tree(*probe, next_id);
-
-    build->set_sibling_partition_op(probe.get());
-    probe->set_sibling_partition_op(build.get());
-    build->set_drives_partition_count(false);
-    probe->set_drives_partition_count(true);
-    build->add_next_port_after_sink({build_concat.get(), "input"});
-    probe->add_next_port_after_sink({probe_concat.get(), "input"});
-
-    build_repo        = std::make_unique<cucascade::shared_data_repository>();
-    probe_repo        = std::make_unique<cucascade::shared_data_repository>();
-    join_build_repo   = std::make_unique<cucascade::shared_data_repository>();
-    join_default_repo = std::make_unique<cucascade::shared_data_repository>();
-
-    pc_pipeline_ptr src;
-    if (opts.probe_pipeline) {
-      const sirius::pipeline::pipeline_build_context build_ctx{nullptr, true};
-      pipeline = duckdb::make_shared_ptr<finishable_mock_pipeline>(build_ctx);
-      pipeline->set_finished(opts.probe_pipeline_finished);
-      producer = make_int32_projection();
-      build_state.add_pipeline_operator(*pipeline, *producer);
-      src = pipeline;
-    }
-    pc_attach_port(*build, "default", *build_repo);
-    pc_attach_port(*probe, "default", *probe_repo, opts.probe_port_type, src);
-    pc_attach_port(*fixture.hash_join, "build", *join_build_repo);
-    pc_attach_port(*fixture.hash_join, "default", *join_default_repo);
-  }
-
-  pc_partition_pair(const pc_partition_pair&)            = delete;
-  pc_partition_pair& operator=(const pc_partition_pair&) = delete;
-};
-
 /**
  * @brief A probe-side PARTITION of an INNER hash join (no sibling) followed by one CONCAT, with a
  * "default" input repo. Layout is set with resolve_layout_for_testing.
@@ -612,6 +509,47 @@ std::size_t pc_expected_group(uint64_t limit_bytes, uint64_t small_bytes, std::s
   auto const fit = std::max<uint64_t>(1, limit_bytes / small_bytes);
   return static_cast<std::size_t>(std::min<uint64_t>(fit, available));
 }
+
+/**
+ * @brief A dedicated stream whose allocations from `space`'s reservation-aware allocator are capped
+ * at `budget` bytes: an allocation past the budget throws rmm::out_of_memory (fail policy). Gives
+ * execute() a real allocation failure inside the partition call, with no hook in the operator.
+ */
+class pc_tight_stream {
+ public:
+  pc_tight_stream(memory_space& space, std::size_t budget)
+  {
+    auto reservation = space.make_reservation(budget);
+    REQUIRE(reservation != nullptr);
+    _allocator = reservation->get_memory_resource_of<Tier::GPU>();
+    REQUIRE(_allocator != nullptr);
+    REQUIRE(_allocator->attach_reservation_to_tracker(
+      _stream.view(), std::move(reservation), std::make_unique<fail_reservation_limit_policy>()));
+  }
+  ~pc_tight_stream()
+  {
+    _stream.synchronize();
+    _allocator->reset_stream_reservation(_stream.view());
+  }
+  pc_tight_stream(const pc_tight_stream&)            = delete;
+  pc_tight_stream& operator=(const pc_tight_stream&) = delete;
+
+  [[nodiscard]] rmm::cuda_stream_view view() const { return _stream.view(); }
+  /// Bytes currently allocated on this stream through the space's allocator.
+  [[nodiscard]] std::size_t allocated_bytes() const
+  {
+    return _allocator->get_allocated_bytes(_stream.view());
+  }
+  /// Peak bytes allocated on this stream since the reservation was attached.
+  [[nodiscard]] std::size_t peak_allocated_bytes() const
+  {
+    return _allocator->get_peak_allocated_bytes(_stream.view());
+  }
+
+ private:
+  rmm::cuda_stream _stream;
+  reservation_aware_resource_adaptor* _allocator = nullptr;
+};
 
 }  // namespace
 
@@ -729,8 +667,9 @@ TEST_CASE("sirius_physical_partition freezes the execution mode per side at layo
   }
 }
 
-TEST_CASE("sirius_physical_partition resolve_layout_for_testing honours broadcast and claim order",
-          "[physical_partition][partition_coalesce]")
+TEST_CASE(
+  "sirius_physical_partition resolve_layout_for_testing honours broadcast and resolves once",
+  "[physical_partition][partition_coalesce]")
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
@@ -762,17 +701,96 @@ TEST_CASE("sirius_physical_partition resolve_layout_for_testing honours broadcas
     REQUIRE(s.concat->is_sized_batch_forwarding_enabled());
   }
 
-  SECTION("re-resolution is allowed before the first claim and throws after it")
+  SECTION("a second resolution throws and keeps the first layout")
   {
     pc_standalone_partition s(true, target);
     s.partition->resolve_layout_for_testing(2, /*broadcast=*/false);
-    REQUIRE_NOTHROW(s.partition->resolve_layout_for_testing(3, /*broadcast=*/false));
-    pc_push(*s.repo, make_int32_batch(*space, small_batch_rows, 0));
-    auto input = s.partition->get_next_task_input_data();
+    REQUIRE_THROWS_AS(s.partition->resolve_layout_for_testing(3, /*broadcast=*/true),
+                      duckdb::InternalException);
+    REQUIRE(s.partition->get_execution_mode() == partition_execution_mode::COALESCE);
+    REQUIRE(s.partition->get_coalesce_group_limit_bytes() == target);
+  }
+
+  SECTION("a layout resolved by a claim's sibling handshake cannot be re-resolved")
+  {
+    auto const small_bytes = batch_bytes(make_int32_batch(*space, small_batch_rows, 0));
+    pc_pair_options opts;
+    opts.concat_target_bytes  = target;
+    opts.hash_partition_bytes = small_bytes;
+    auto pair                 = std::make_unique<pc_partition_pair>(opts);
+    pc_push(*pair->probe_repo, make_int32_batch(*space, small_batch_rows, 0));
+    pc_push(*pair->probe_repo, make_int32_batch(*space, small_batch_rows, 1000));
+    pc_push(*pair->build_repo, make_int32_batch(*space, small_batch_rows, 0));
+    auto input = pair->probe->get_next_task_input_data();
     REQUIRE(input != nullptr);
-    REQUIRE_THROWS_AS(s.partition->resolve_layout_for_testing(2, /*broadcast=*/false),
+    REQUIRE(pair->probe->get_execution_mode() == partition_execution_mode::COALESCE);
+    REQUIRE_THROWS_AS(pair->probe->resolve_layout_for_testing(2, /*broadcast=*/false),
+                      duckdb::InternalException);
+    REQUIRE_THROWS_AS(pair->build->resolve_layout_for_testing(2, /*broadcast=*/false),
                       duckdb::InternalException);
   }
+}
+
+TEST_CASE("sirius_physical_partition coalesce limit is the smallest target of several CONCATs",
+          "[physical_partition][partition_coalesce]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_batch_bytes(*space);
+
+  pc_standalone_partition s(true, target);
+  // A second following CONCAT with half the target, attached after the first.
+  sirius_physical_concat second_concat(
+    int32_types(), 1000, s.fixture.hash_join.get(), false, target / 2);
+  size_t next_id = 200;
+  number_operator_tree(second_concat, next_id);
+  s.partition->add_next_port_after_sink({&second_concat, "input"});
+
+  s.partition->resolve_layout_for_testing(2, /*broadcast=*/false);
+  REQUIRE(s.partition->get_execution_mode() == partition_execution_mode::COALESCE);
+  REQUIRE(s.partition->get_coalesce_group_limit_bytes() == target / 2);
+  REQUIRE(s.concat->is_sized_batch_forwarding_enabled());
+  REQUIRE(second_concat.is_sized_batch_forwarding_enabled());
+}
+
+TEST_CASE("sirius_physical_partition without a sibling (GROUP BY) stays REGULAR after a real claim",
+          "[physical_partition][partition_coalesce]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const target = target_batch_bytes(*space);
+
+  // GROUP BY column 0, SUM(column 1): the MERGE_GROUP_BY sizes the partition (no sibling).
+  auto agg_result =
+    sirius::test::create_aggregate_expressions<gpu_type_traits<int32_t>>({0}, {"sum"}, {1});
+  duckdb::vector<sirius::logical_type> partition_types = agg_result.output_types;
+  sirius_physical_grouped_aggregate_merge merge(std::move(agg_result.output_types),
+                                                std::move(agg_result.aggregates),
+                                                std::move(agg_result.groups),
+                                                1000);
+  // A following CONCAT (needs a hash-join parent) whose forwarding must stay off.
+  auto join_fixture = make_int_equi_hash_join(duckdb::JoinType::INNER);
+  sirius_physical_concat concat(int32_types(), 1000, join_fixture.hash_join.get(), false, target);
+  sirius_physical_partition partition(
+    partition_types, 1000, &merge, false, nullptr, /*enable_coalesce=*/true);
+  size_t next_id = 100;
+  number_operator_tree(merge, next_id);
+  number_operator_tree(concat, next_id);
+  number_operator_tree(partition, next_id);
+  partition.add_next_port_after_sink({&concat, "input"});
+  REQUIRE(partition.get_sibling_partition_op() == nullptr);
+  cucascade::shared_data_repository repo;
+  pc_attach_port(partition, "default", repo);
+
+  auto const b0 = pc_push(repo, make_int32_batch(*space, small_batch_rows, 0));
+  auto const b1 = pc_push(repo, make_int32_batch(*space, small_batch_rows, 1000));
+
+  REQUIRE(pc_claim_ids(partition) == std::vector<uint64_t>{b0});
+  REQUIRE(partition.get_execution_mode() == partition_execution_mode::REGULAR);
+  REQUIRE(partition.get_coalesce_group_limit_bytes() == 0);
+  REQUIRE_FALSE(concat.is_sized_batch_forwarding_enabled());
+  REQUIRE(pc_claim_ids(partition) == std::vector<uint64_t>{b1});
+  REQUIRE(partition.get_execution_mode() == partition_execution_mode::REGULAR);
 }
 
 TEST_CASE("sirius_physical_partition coalesce claims respect group bounds",
@@ -785,9 +803,11 @@ TEST_CASE("sirius_physical_partition coalesce claims respect group bounds",
   REQUIRE(small_bytes < target);
 
   // Sibling pair resolved directly; claims go through the probe's get_next_task_input_data.
-  auto make_resolved_pair = [&](uint64_t concat_target) {
+  auto make_resolved_pair = [&](uint64_t concat_target,
+                                std::optional<uint64_t> probe_row_limit = std::nullopt) {
     pc_pair_options opts;
     opts.concat_target_bytes = concat_target;
+    opts.probe_row_limit     = probe_row_limit;
     auto pair                = std::make_unique<pc_partition_pair>(opts);
     pair->build->resolve_layout_for_testing(2, /*broadcast=*/false);
     pair->probe->resolve_layout_for_testing(2, /*broadcast=*/false);
@@ -819,10 +839,34 @@ TEST_CASE("sirius_physical_partition coalesce claims respect group bounds",
     REQUIRE(pc_claim_ids(*pair->probe).empty());
   }
 
+  SECTION("byte limit not a multiple of the small batch: groups stop on the overflowing small")
+  {
+    // 3.5 smalls: the 4th small would overflow the limit, so every group closes at 3 on the
+    // `bytes + next > limit` check rather than on reaching the limit.
+    auto const limit = 3 * small_bytes + small_bytes / 2;
+    REQUIRE(limit < target);
+    auto pair = make_resolved_pair(limit);
+    REQUIRE(pair->probe->get_coalesce_group_limit_bytes() == limit);
+    std::vector<uint64_t> pushed;
+    for (std::size_t i = 0; i < 7; ++i) {
+      pushed.push_back(pc_push(
+        *pair->probe_repo,
+        make_int32_batch(*space, small_batch_rows, static_cast<int32_t>(i * small_batch_rows))));
+    }
+    REQUIRE(pc_claim_ids(*pair->probe) ==
+            std::vector<uint64_t>(pushed.begin(), pushed.begin() + 3));
+    // The 4th small (the one that would overflow) is left in the repo with the rest.
+    REQUIRE(pair->probe_repo->total_size() == 4);
+    REQUIRE(pair->probe_repo->get_data_batch_by_id(pushed[3], 0) != nullptr);
+    REQUIRE(pc_claim_ids(*pair->probe) ==
+            std::vector<uint64_t>(pushed.begin() + 3, pushed.begin() + 6));
+    REQUIRE(pc_claim_ids(*pair->probe) == std::vector<uint64_t>{pushed[6]});
+    REQUIRE(pc_claim_ids(*pair->probe).empty());
+  }
+
   SECTION("row limit: 250 rows → two 100-row batches per group")
   {
-    auto pair = make_resolved_pair(pc_large_target);
-    pair->probe->set_coalesce_row_limit_for_testing(250);
+    auto pair = make_resolved_pair(pc_large_target, /*probe_row_limit=*/250);
     std::vector<uint64_t> pushed;
     for (std::size_t i = 0; i < 5; ++i) {
       pushed.push_back(pc_push(
@@ -1022,7 +1066,10 @@ TEST_CASE("sirius_physical_partition coalesce probe claim agrees with the hint w
     REQUIRE(pc_claim_ids(*pair->probe).empty());
     REQUIRE(pair->probe_repo->total_size() == full_group - 1);
     pushed.push_back(push_small());
-    // One more small pushes the space over the limit; the group stops on that overflow.
+    // The space now holds exactly one full group (bytes == limit), complete on its own; `extra` is
+    // left for later.
+    REQUIRE(full_group * small_bytes == target);
+    REQUIRE(hint_is(TaskCreationHint::READY));
     auto const extra = push_small();
     REQUIRE(hint_is(TaskCreationHint::READY));
 
@@ -1184,27 +1231,60 @@ TEST_CASE("sirius_physical_partition coalesce OOM halves the group limit",
   }
   std::sort(input_keys.begin(), input_keys.end());
   REQUIRE(input_keys.size() == 2 * 100);
+  // Below the first device allocation of either 400-byte input: execute fails on its first one.
+  constexpr std::size_t tiny_budget = 256;
 
-  SECTION("one injected OOM: throws, halves the limit once, next execute succeeds")
+  SECTION("a real mid-execution OOM propagates, frees everything and halves the limit once")
   {
     auto const target = target_batch_bytes(*space);
     pc_standalone_partition s(true, target);
     s.partition->resolve_layout_for_testing(num_partitions, /*broadcast=*/false);
     REQUIRE(s.partition->get_coalesce_group_limit_bytes() == target);
 
-    s.partition->inject_coalesce_oom_for_testing(1);
-    REQUIRE_THROWS_AS(s.partition->execute(pipelineable_operator_data(inputs), default_stream()),
-                      rmm::out_of_memory);
-    REQUIRE(s.partition->get_coalesce_group_limit_bytes() == std::max<uint64_t>(target / 2, 1));
-    REQUIRE(s.partition->get_coalesce_stats().oom_shrinks == 1);
-    REQUIRE(s.partition->get_execution_mode() == partition_execution_mode::COALESCE);
+    // The first input's private reordered copy fits the budget; the second input's does not, so
+    // the allocation fails inside hash_partition_coalesce after earlier ones in the same call.
+    constexpr std::size_t large_rows = std::size_t{1} << 20;
+    constexpr std::size_t budget     = std::size_t{64} << 10;
+    std::vector<std::shared_ptr<data_batch>> mixed{make_int32_batch(*space, 1000, 0),
+                                                   make_int32_batch(*space, large_rows, 1000)};
+    REQUIRE(batch_bytes(mixed[0]) < budget);
+    REQUIRE(batch_bytes(mixed[1]) > budget);
+    std::vector<int32_t> mixed_keys;
+    for (auto const& in : mixed) {
+      auto keys = pc_host_keys(in);
+      mixed_keys.insert(mixed_keys.end(), keys.begin(), keys.end());
+    }
+    std::sort(mixed_keys.begin(), mixed_keys.end());
 
-    auto output = s.partition->execute(pipelineable_operator_data(inputs), default_stream());
+    {
+      pc_tight_stream tight(*space, budget);
+      auto const baseline = tight.allocated_bytes();
+      REQUIRE_THROWS_AS(s.partition->execute(pipelineable_operator_data(mixed), tight.view()),
+                        rmm::out_of_memory);
+      tight.view().synchronize();
+      // Something was allocated before the failure, and all of it was released.
+      REQUIRE(tight.peak_allocated_bytes() > baseline);
+      REQUIRE(tight.allocated_bytes() == baseline);
+    }
+    REQUIRE(s.partition->get_coalesce_group_limit_bytes() == std::max<uint64_t>(target / 2, 1));
+    REQUIRE(s.partition->get_execution_mode() == partition_execution_mode::COALESCE);
+    // The failed attempt is not counted: the reschedule re-executes the same group.
+    auto stats = s.partition->get_coalesce_stats();
+    REQUIRE(stats.oom_shrinks == 1);
+    REQUIRE(stats.tasks == 0);
+    REQUIRE(stats.input_batches == 0);
+    REQUIRE(stats.output_batches == 0);
+
+    // The retried group succeeds once memory is available and loses no row.
+    auto output = s.partition->execute(pipelineable_operator_data(mixed), default_stream());
+    default_stream().synchronize();
     REQUIRE(out_batches(*output).size() == static_cast<std::size_t>(num_partitions));
-    REQUIRE(pc_output_keys(*output) == input_keys);
-    REQUIRE(s.partition->get_coalesce_stats().oom_shrinks == 1);
-    REQUIRE(s.partition->get_coalesce_stats().output_batches ==
-            static_cast<uint64_t>(num_partitions));
+    REQUIRE(pc_output_keys(*output) == mixed_keys);
+    stats = s.partition->get_coalesce_stats();
+    REQUIRE(stats.oom_shrinks == 1);
+    REQUIRE(stats.tasks == 1);
+    REQUIRE(stats.input_batches == mixed.size());
+    REQUIRE(stats.output_batches == static_cast<uint64_t>(num_partitions));
   }
 
   SECTION("claims after an OOM are bounded by the shrunk limit, not the target")
@@ -1219,9 +1299,11 @@ TEST_CASE("sirius_physical_partition coalesce OOM halves the group limit",
     REQUIRE(pair->probe->get_execution_mode() == partition_execution_mode::COALESCE);
     REQUIRE(pair->probe->get_coalesce_group_limit_bytes() == target);
 
-    pair->probe->inject_coalesce_oom_for_testing(1);
-    REQUIRE_THROWS_AS(pair->probe->execute(pipelineable_operator_data(inputs), default_stream()),
-                      rmm::out_of_memory);
+    {
+      pc_tight_stream tight(*space, tiny_budget);
+      REQUIRE_THROWS_AS(pair->probe->execute(pipelineable_operator_data(inputs), tight.view()),
+                        rmm::out_of_memory);
+    }
     auto const shrunk = pair->probe->get_coalesce_group_limit_bytes();
     REQUIRE(shrunk == std::max<uint64_t>(target / 2, 1));
     // The shrunk limit must split what a target-bounded group would have taken in one claim.
@@ -1254,15 +1336,20 @@ TEST_CASE("sirius_physical_partition coalesce OOM halves the group limit",
     s.partition->resolve_layout_for_testing(num_partitions, /*broadcast=*/false);
     REQUIRE(s.partition->get_coalesce_group_limit_bytes() == 4);
 
-    s.partition->inject_coalesce_oom_for_testing(5);
     std::vector<uint64_t> const expected_limits{2, 1, 1, 1, 1};
-    for (std::size_t i = 0; i < expected_limits.size(); ++i) {
-      INFO("injected OOM " << i);
-      REQUIRE_THROWS_AS(s.partition->execute(pipelineable_operator_data(inputs), default_stream()),
-                        rmm::out_of_memory);
-      REQUIRE(s.partition->get_coalesce_group_limit_bytes() == expected_limits[i]);
+    {
+      pc_tight_stream tight(*space, tiny_budget);
+      for (std::size_t i = 0; i < expected_limits.size(); ++i) {
+        INFO("OOM " << i);
+        REQUIRE_THROWS_AS(s.partition->execute(pipelineable_operator_data(inputs), tight.view()),
+                          rmm::out_of_memory);
+        REQUIRE(s.partition->get_coalesce_group_limit_bytes() == expected_limits[i]);
+      }
+      tight.view().synchronize();
+      REQUIRE(tight.allocated_bytes() == 0);
     }
     REQUIRE(s.partition->get_coalesce_stats().oom_shrinks == expected_limits.size());
+    REQUIRE(s.partition->get_coalesce_stats().tasks == 0);
     REQUIRE(s.partition->get_execution_mode() == partition_execution_mode::COALESCE);
 
     auto output = s.partition->execute(pipelineable_operator_data(inputs), default_stream());
@@ -1300,7 +1387,7 @@ TEST_CASE("sirius_physical_partition coalesce counts narrow-carrier columns once
   REQUIRE(after - before == inputs.size());
 }
 
-TEST_CASE("sirius_physical_partition coalesce peak-memory estimate is 2x bytes",
+TEST_CASE("sirius_physical_partition coalesce peak-memory estimate matches multi-partition REGULAR",
           "[physical_partition][partition_coalesce]")
 {
   auto* space = get_default_gpu_space();
@@ -1373,9 +1460,7 @@ TEST_CASE("sirius_physical_partition coalesce claim on an empty repo returns not
   REQUIRE(pair->probe->get_execution_mode() == partition_execution_mode::COALESCE);
   REQUIRE(pair->probe_repo->total_size() == 0);
   REQUIRE(pair->probe->get_next_task_input_data() == nullptr);
-  // The claim attempt itself pins the layout, even though it returned nothing.
-  REQUIRE_THROWS_AS(pair->probe->resolve_layout_for_testing(2, /*broadcast=*/false),
-                    duckdb::InternalException);
+  REQUIRE(pair->probe->get_execution_mode() == partition_execution_mode::COALESCE);
   // A later push is still claimable, as a one-batch group.
   auto const id = pc_push(*pair->probe_repo, make_int32_batch(*space, small_batch_rows, 0));
   REQUIRE(pc_claim_ids(*pair->probe) == std::vector<uint64_t>{id});

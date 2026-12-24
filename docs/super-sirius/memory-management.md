@@ -198,7 +198,7 @@ task reservation already adds `bytes_to_materialize_input` on top.
 | Mode | Estimate (`bytes` = group input) |
 |---|---|
 | REGULAR | 0 if n = 1, else `2×bytes` |
-| COALESCE | `2×bytes`: the reordered tables (≈ bytes, plus cast keys) plus the outputs (≈ bytes) |
+| COALESCE | `2×bytes`: the reordered tables (≈ bytes) plus the outputs (≈ bytes) |
 
 The estimate is conservative, because the reordered side shrinks column by column while the outputs
 grow. A side keeps one mode for the whole query, and the COALESCE ratio matches REGULAR's, so the

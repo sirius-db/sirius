@@ -114,7 +114,9 @@ TEST_CASE_METHOD(JoinNullFixture,
 // End-to-end A/B for `enable_partition_coalesce`: every join type (plus an NLJ) runs once with the
 // setting OFF and once ON. Both GPU results must equal each other exactly (sorted rows) and the
 // DuckDB CPU reference. The data has duplicate keys, NULL keys on both sides, a heavily skewed key
-// (7) and a build table with only a handful of distinct keys (so most hash partitions are empty).
+// (7) and build tables with only a handful of distinct keys (so most hash partitions are empty).
+// The STANDARD build tables (cr, ce) span several ~122,880-row groups, so build-side COALESCE
+// groups can claim k > 1 scan batches, not only probe-side ones.
 // A small `hash_partition_bytes` forces n >= 2; `max_build_hash_table_bytes` /
 // `max_broadcast_join_size` force STANDARD hash routing, BUILD_PROBE or broadcast.
 //
@@ -215,38 +217,87 @@ std::string expected_mode(coalesce_expect expect, frozen_partition_side const& s
   }
 }
 
+/// The single frozen side named `side` ("build" | "probe"); REQUIREs it to exist.
+frozen_partition_side const& require_side(partition_coalesce_log const& log, char const* side)
+{
+  auto it = std::find_if(
+    log.frozen.begin(), log.frozen.end(), [&](auto const& s) { return s.side == side; });
+  INFO("frozen side " << side);
+  REQUIRE(it != log.frozen.end());
+  return *it;
+}
+
+/// BUILD_ONLY cases: the build side really resolved COALESCE over a multi-batch build scan, and at
+/// least one of its tasks claimed more than one input (input_batches > tasks), so the build-side
+/// `hash_partition_coalesce` with k > 1 was compared against OFF and the CPU.
+void require_build_multi_input_coalesce(partition_coalesce_log const& log)
+{
+  auto const& build = require_side(log, "build");
+  INFO("build op " << build.op_id << " n=" << build.n << " mode=" << build.mode);
+  REQUIRE(build.n >= 2);
+  REQUIRE(build.mode == "COALESCE");
+  auto const* st = log.stats_for(build.op_id);
+  REQUIRE(st != nullptr);
+  INFO("build tasks=" << st->tasks << " input_batches=" << st->input_batches);
+  CHECK(st->input_batches > st->tasks);
+}
+
 // MARK join over a build side that contains NULLs: a NULL probe key yields NULL. The CPU reference
-// spells the NULL-probe case out explicitly (equivalent here because `cr` is non-empty): with the
+// spells the NULL-probe case out explicitly (equivalent here because `cs` is non-empty): with the
 // Sirius extension loaded and `gpu_execution = false`, the plain IN form has been observed to
 // return FALSE for NULL probe keys at this table size, while stock DuckDB and the GPU both return
 // NULL.
-constexpr char const* kMarkInQuery = "SELECT cl.id, cl.k IN (SELECT k FROM cr) AS m FROM cl";
+constexpr char const* kMarkInQuery = "SELECT cl.id, cl.k IN (SELECT k FROM cs) AS m FROM cl";
 constexpr char const* kMarkInCpuReference =
-  "SELECT cl.id, CASE WHEN cl.k IS NULL THEN NULL ELSE cl.k IN (SELECT k FROM cr) END AS m "
+  "SELECT cl.id, CASE WHEN cl.k IS NULL THEN NULL ELSE cl.k IN (SELECT k FROM cs) END AS m "
   "FROM cl";
+// MARK EXISTS: the GPU MARK join returns NULL instead of FALSE for a NULL probe key (setting OFF
+// and ON alike); the CPU returns FALSE, which is correct. The GPU-vs-CPU CHECK for it lives in the
+// [!mayfail] test case "partition coalesce A/B - MARK EXISTS matches CPU".
+constexpr char const* kMarkExistsQuery =
+  "SELECT cl.id, EXISTS (SELECT 1 FROM cs WHERE cs.k = cl.k) AS m FROM cl";
 
 class PartitionCoalesceABFixture : public sirius::test::GpuExecutionFixture {
  public:
   PartitionCoalesceABFixture()
   {
-    // cl: 300k probe-sized rows. k: 10% NULL, ~30% the skewed key 7, else 0..49999 (duplicates).
+    // cl: 300k probe-sized rows (3 row groups). k: 10% NULL, ~30% the skewed key 7, else 0..49999
+    // (duplicates).
     run_ok("CREATE TABLE cl (id INTEGER, k INTEGER, v BIGINT);");
     run_ok(
       "INSERT INTO cl SELECT i::INTEGER, CASE WHEN i % 10 = 0 THEN NULL WHEN i % 3 = 0 THEN 7 "
       "ELSE (i % 50000)::INTEGER END, (i * 3)::BIGINT FROM range(300000) t(i);");
-    // cr: 30k build-sized rows. k: ~6% NULL, 0..19999 with duplicates for i < 25000, and keys
-    // 60000+ that never appear in cl (unmatched build rows).
+    // cr: 250k build rows for the STANDARD sections: 3 row groups (122,880 + 122,880 + 4,240), so
+    // the build side scans as several batches and a build-side COALESCE group can claim k > 1.
+    // k: ~6% NULL, 0..199999 for i < 210000 (keys 0..9999 twice: duplicates), and keys 270000+
+    // that never appear in cl (unmatched build rows; cl's keys stop at 49999, so 50000..199999 are
+    // unmatched too). Kept below cl's row count so DuckDB still builds on cr for INNER / LEFT /
+    // SEMI and keeps cl RIGHT JOIN cr a RIGHT join.
     run_ok("CREATE TABLE cr (id INTEGER, k INTEGER, w BIGINT);");
     run_ok(
-      "INSERT INTO cr SELECT i::INTEGER, CASE WHEN i % 17 = 0 THEN NULL WHEN i < 25000 THEN "
+      "INSERT INTO cr SELECT i::INTEGER, CASE WHEN i % 17 = 0 THEN NULL WHEN i < 210000 THEN "
+      "(i % 200000)::INTEGER ELSE (60000 + i)::INTEGER END, (i % 97)::BIGINT FROM range(250000) "
+      "t(i);");
+    // cs: the 30k-row build (one row group) for MARK, BUILD_PROBE, broadcast and the NLJ. k: ~6%
+    // NULL, 0..19999 with duplicates for i < 25000, and keys 60000+ that never appear in cl.
+    run_ok("CREATE TABLE cs (id INTEGER, k INTEGER, w BIGINT);");
+    run_ok(
+      "INSERT INTO cs SELECT i::INTEGER, CASE WHEN i % 17 = 0 THEN NULL WHEN i < 25000 THEN "
       "(i % 20000)::INTEGER ELSE (60000 + i)::INTEGER END, (i % 97)::BIGINT FROM range(30000) "
       "t(i);");
-    // ce: 100k rows over only {7 (once), NULL, 60001..60003}: most hash partitions are empty and
-    // the skewed key matches exactly one build row.
+    // ce: 250k rows (3 row groups) over only {7 (once), NULL, 60001..60003}: most hash partitions
+    // are empty and the skewed key matches exactly one build row.
     run_ok("CREATE TABLE ce (id INTEGER, k INTEGER);");
     run_ok(
       "INSERT INTO ce SELECT i::INTEGER, CASE WHEN i = 0 THEN 7 WHEN i % 2 = 0 THEN NULL ELSE "
-      "(60001 + i % 3)::INTEGER END FROM range(100000) t(i);");
+      "(60001 + i % 3)::INTEGER END FROM range(250000) t(i);");
+    // cf: 50k rows over only {7 (once), NULL, 1001, 25001, 49001}. Unlike ce, every non-NULL key
+    // lies inside cl's key range (0..49999), so join-key statistics cannot prune the build down
+    // to a single row: the INNER build stays ~37.5k rows and sizes n >= 2.
+    run_ok("CREATE TABLE cf (id INTEGER, k INTEGER);");
+    run_ok(
+      "INSERT INTO cf SELECT i::INTEGER, CASE WHEN i = 0 THEN 7 WHEN i % 4 = 0 THEN NULL ELSE "
+      "([1001, 25001, 49001])[1 + i % 3]::INTEGER END FROM range(50000) t(i);");
     // ct: 40 rows for the NLJ (inequality join), one NULL key.
     run_ok("CREATE TABLE ct (id INTEGER, k INTEGER);");
     run_ok(
@@ -283,12 +334,14 @@ class PartitionCoalesceABFixture : public sirius::test::GpuExecutionFixture {
   /// OFF vs ON vs CPU, exact sorted-row equality; then per-side mode assertions. Returns the ON
   /// run's partition log (the row count and per-side summary are emitted as a WARN line).
   /// `cpu_query` (default: `query`) is the semantically equivalent query the CPU reference runs.
+  /// `compare_to_cpu = false` skips only the OFF-vs-CPU row comparison (ON == OFF is still a hard
+  /// CHECK); it is for a query whose CPU comparison is a hard CHECK in a [!mayfail] test case.
   partition_coalesce_log run_ab(std::string const& label,
                                 std::string const& query,
                                 coalesce_expect expect,
                                 bool require_hash_join       = true,
                                 std::string const& cpu_query = "",
-                                bool known_gpu_cpu_mismatch  = false)
+                                bool compare_to_cpu          = true)
   {
     INFO("case " << label << ": " << query);
     auto off = run_gpu(query, false);
@@ -303,13 +356,7 @@ class PartitionCoalesceABFixture : public sirius::test::GpuExecutionFixture {
 
     REQUIRE(off.rows.size() == cpu_rows.size());
     REQUIRE(on.rows.size() == cpu_rows.size());
-    if (known_gpu_cpu_mismatch) {
-      // Pre-existing GPU-vs-CPU difference that also occurs with the setting OFF; ON must still
-      // equal OFF exactly.
-      if (off.rows != cpu_rows) { WARN("known GPU-vs-CPU mismatch (setting OFF) in " << label); }
-    } else {
-      CHECK(off.rows == cpu_rows);
-    }
+    if (compare_to_cpu) { CHECK(off.rows == cpu_rows); }
     CHECK(on.rows == off.rows);
 
     // OFF: every frozen side (if any) is REGULAR.
@@ -332,8 +379,10 @@ class PartitionCoalesceABFixture : public sirius::test::GpuExecutionFixture {
                  ",in=" + std::to_string(ins) + ",out=" + std::to_string(outs) + ")";
       INFO("ON op " << s.op_id << " " << s.side << " n=" << s.n << " broadcast=" << s.broadcast);
       if (expect != coalesce_expect::OBSERVE) { CHECK(s.mode == expected_mode(expect, s)); }
-      // A COALESCE side emits exactly n outputs per task, and never more tasks than inputs.
-      if (s.mode == "COALESCE" && st != nullptr) {
+      // A COALESCE side emits exactly n outputs per task, and never more tasks than inputs. Its
+      // finalize stats line is required, so a dropped or reformatted line fails here loudly.
+      if (s.mode == "COALESCE") {
+        REQUIRE(st != nullptr);
         CHECK(st->output_batches % s.n == 0);
         CHECK(st->output_batches / s.n <= st->input_batches);
         CHECK(st->tasks <= st->input_batches);
@@ -369,17 +418,27 @@ TEST_CASE_METHOD(PartitionCoalesceABFixture,
   }
   SECTION("INNER few distinct build keys")
   {
-    // May resolve to n = 1 (single-partition dynamic-filter build); then both sides are REGULAR.
-    run_ab("INNER few distinct build keys",
-           "SELECT cl.id AS lid, ce.id AS eid FROM cl JOIN ce ON cl.k = ce.k",
-           coalesce_expect::BOTH);
+    // Build cf (~37.5k non-NULL rows over 4 distinct keys) sizes n >= 2, so most build partitions
+    // are empty. (The INNER join over ce resolved n = 1: its keys 60001..60003 lie outside cl's key
+    // range, so the build shrank to the single k = 7 row and both sides ran REGULAR.)
+    auto const log = run_ab("INNER few distinct build keys",
+                            "SELECT cl.id AS lid, cf.id AS fid FROM cl JOIN cf ON cl.k = cf.k",
+                            coalesce_expect::BOTH);
+    for (auto const& s : log.frozen) {
+      INFO("side=" << s.side << " n=" << s.n << " broadcast=" << s.broadcast);
+      REQUIRE(s.n >= 2);
+      REQUIRE_FALSE(s.broadcast);
+    }
+    auto const& build = require_side(log, "build");
+    REQUIRE(build.mode == "COALESCE");
   }
   SECTION("RIGHT empty partitions")
   {
     // Probe-sized n over a build with ~4 distinct keys: most build partitions are empty.
-    run_ab("RIGHT empty partitions",
-           "SELECT cl.id AS lid, ce.id AS eid FROM cl RIGHT JOIN ce ON cl.k = ce.k",
-           coalesce_expect::BUILD_ONLY);
+    require_build_multi_input_coalesce(
+      run_ab("RIGHT empty partitions",
+             "SELECT cl.id AS lid, ce.id AS eid FROM cl RIGHT JOIN ce ON cl.k = ce.k",
+             coalesce_expect::BUILD_ONLY));
   }
   SECTION("LEFT")
   {
@@ -401,21 +460,25 @@ TEST_CASE_METHOD(PartitionCoalesceABFixture,
   }
   SECTION("RIGHT")
   {
-    run_ab("RIGHT",
-           "SELECT cl.id AS lid, cr.id AS rid FROM cl RIGHT JOIN cr ON cl.k = cr.k",
-           coalesce_expect::BUILD_ONLY);
+    require_build_multi_input_coalesce(
+      run_ab("RIGHT",
+             "SELECT cl.id AS lid, cr.id AS rid FROM cl RIGHT JOIN cr ON cl.k = cr.k",
+             coalesce_expect::BUILD_ONLY));
   }
+  // RIGHT_SEMI / RIGHT_ANTI are written as SEMI / ANTI JOIN rather than (NOT) EXISTS: decorrelating
+  // EXISTS adds a `cl.k IS NOT NULL` filter whose 20% default selectivity makes DuckDB keep cl as
+  // the build (a plain SEMI / ANTI) once cr outgrows ~1/5 of cl. Same rows: `=` never matches NULL.
   SECTION("RIGHT_SEMI")
   {
-    run_ab("RIGHT_SEMI",
-           "SELECT cr.id FROM cr WHERE EXISTS (SELECT 1 FROM cl WHERE cl.k = cr.k)",
-           coalesce_expect::BUILD_ONLY);
+    require_build_multi_input_coalesce(run_ab("RIGHT_SEMI",
+                                              "SELECT cr.id FROM cr SEMI JOIN cl ON cr.k = cl.k",
+                                              coalesce_expect::BUILD_ONLY));
   }
   SECTION("RIGHT_ANTI")
   {
-    run_ab("RIGHT_ANTI",
-           "SELECT cr.id FROM cr WHERE NOT EXISTS (SELECT 1 FROM cl WHERE cl.k = cr.k)",
-           coalesce_expect::BUILD_ONLY);
+    require_build_multi_input_coalesce(run_ab("RIGHT_ANTI",
+                                              "SELECT cr.id FROM cr ANTI JOIN cl ON cr.k = cl.k",
+                                              coalesce_expect::BUILD_ONLY));
   }
   SECTION("FULL OUTER")
   {
@@ -430,18 +493,29 @@ TEST_CASE_METHOD(PartitionCoalesceABFixture,
     run_ok("RESET scan_task_batch_size;");
     run_ab("MARK IN", kMarkInQuery, coalesce_expect::OBSERVE, true, kMarkInCpuReference);
   }
-  SECTION("MARK EXISTS")
+  SECTION("MARK EXISTS (ON == OFF)")
   {
     run_ok("RESET scan_task_batch_size;");  // see MARK IN
-    // The GPU MARK join returns NULL instead of FALSE for EXISTS on a NULL probe key (setting OFF
-    // and ON alike); the CPU returns FALSE, which is correct.
+    // ON must equal OFF exactly; the OFF-vs-CPU CHECK is in the [!mayfail] test case below.
     run_ab("MARK EXISTS",
-           "SELECT cl.id, EXISTS (SELECT 1 FROM cr WHERE cr.k = cl.k) AS m FROM cl",
+           kMarkExistsQuery,
            coalesce_expect::OBSERVE,
            true,
            "",
-           /*known_gpu_cpu_mismatch=*/true);
+           /*compare_to_cpu=*/false);
   }
+}
+
+TEST_CASE_METHOD(PartitionCoalesceABFixture,
+                 "partition coalesce A/B - MARK EXISTS matches CPU",
+                 "[integration][gpu_execution][join][nulls][partition_coalesce][!mayfail]")
+{
+  // Hard GPU-vs-CPU CHECK for the known MARK EXISTS bug (NULL instead of FALSE for a NULL probe
+  // key, with the setting OFF as well): tagged [!mayfail] so it reports the failure without failing
+  // CI, and starts passing (visibly) once the MARK join is fixed.
+  coalesce_layout_guard layout(*con, /*max_build_hash_table_bytes=*/1, /*max_broadcast=*/0);
+  run_ok("RESET scan_task_batch_size;");  // see MARK IN
+  run_ab("MARK EXISTS", kMarkExistsQuery, coalesce_expect::OBSERVE);
 }
 
 TEST_CASE_METHOD(PartitionCoalesceABFixture,
@@ -470,12 +544,12 @@ TEST_CASE_METHOD(PartitionCoalesceABFixture,
       }
     };
     check_build_probe(run_ab("BUILD_PROBE INNER",
-                             "SELECT cl.id AS lid, cr.id AS rid FROM cl JOIN cr ON cl.k = cr.k",
+                             "SELECT cl.id AS lid, cs.id AS sid FROM cl JOIN cs ON cl.k = cs.k",
                              coalesce_expect::PROBE_ONLY),
                       "BUILD_PROBE INNER");
     check_build_probe(
       run_ab("BUILD_PROBE LEFT",
-             "SELECT cl.id AS lid, cr.id AS rid FROM cl LEFT JOIN cr ON cl.k = cr.k",
+             "SELECT cl.id AS lid, cs.id AS sid FROM cl LEFT JOIN cs ON cl.k = cs.k",
              coalesce_expect::PROBE_ONLY),
       "BUILD_PROBE LEFT");
     check_build_probe(
@@ -508,12 +582,12 @@ TEST_CASE_METHOD(PartitionCoalesceABFixture,
       }
     };
     require_broadcast(run_ab("BROADCAST INNER",
-                             "SELECT cl.id AS lid, cr.id AS rid FROM cl JOIN cr ON cl.k = cr.k",
+                             "SELECT cl.id AS lid, cs.id AS sid FROM cl JOIN cs ON cl.k = cs.k",
                              coalesce_expect::NONE),
                       "BROADCAST INNER");
     require_broadcast(
       run_ab("BROADCAST SEMI",
-             "SELECT cl.id FROM cl WHERE EXISTS (SELECT 1 FROM cr WHERE cr.k = cl.k)",
+             "SELECT cl.id FROM cl WHERE EXISTS (SELECT 1 FROM cs WHERE cs.k = cl.k)",
              coalesce_expect::NONE),
       "BROADCAST SEMI");
   }
@@ -525,7 +599,7 @@ TEST_CASE_METHOD(PartitionCoalesceABFixture,
 {
   coalesce_layout_guard layout(*con, /*max_build_hash_table_bytes=*/1, /*max_broadcast=*/0);
   run_ab("NLJ",
-         "SELECT ct.id AS tid, cr.id AS rid FROM ct JOIN cr ON ct.k < cr.k WHERE cr.id < 3000",
+         "SELECT ct.id AS tid, cs.id AS sid FROM ct JOIN cs ON ct.k < cs.k WHERE cs.id < 3000",
          coalesce_expect::NONE,
          /*require_hash_join=*/false);
 }

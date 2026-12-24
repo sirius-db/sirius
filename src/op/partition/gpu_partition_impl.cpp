@@ -181,7 +181,14 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   const auto num_columns = get_cudf_table_view(inputs.front()).num_columns();
   int64_t total_rows     = 0;
   for (const auto& input : inputs) {
-    total_rows += get_cudf_table_view(input).num_rows();
+    const auto input_table = get_cudf_table_view(input);
+    // Every input is indexed by column below, and every output is allocated in `memory_space`.
+    if (input_table.num_columns() != num_columns || input.get_memory_space() != &memory_space) {
+      throw std::runtime_error(
+        "`inputs` of `hash_partition_coalesce()` must share the column count and the target "
+        "memory space");
+    }
+    total_rows += input_table.num_rows();
   }
   if (total_rows > std::numeric_limits<cudf::size_type>::max()) {
     throw std::runtime_error(
@@ -235,7 +242,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     // and the GPU memory space's allocator frees with cudaFreeAsync on that same stream (its
     // reservation adaptor forwards deallocate() without caching blocks), so the CUDA mempool
     // cannot hand the block to another stream before those reads complete. This relies on the
-    // reordered columns being read only on `stream`; a caching allocator would need a sync here.
+    // reordered columns being read only on `stream`; a non-stream-ordered allocator would need a
+    // sync here.
     for (size_t i = 0; i < num_inputs; ++i) {
       input_slices[i].clear();
       reordered_columns[i][c].reset();

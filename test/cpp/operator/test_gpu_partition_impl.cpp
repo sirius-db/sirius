@@ -22,14 +22,13 @@
 #include "scan/test_utils.hpp"
 #include "utils/utils.hpp"
 
-#include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/bit.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
 #include <map>
@@ -44,11 +43,13 @@ using namespace sirius::op;
 
 namespace {
 
-memory_space* get_shared_mem_space()
+sirius::memory::sirius_memory_reservation_manager& get_shared_manager()
 {
   static auto manager = initialize_memory_manager();
-  return manager->get_memory_space(Tier::GPU, 0);
+  return *manager;
 }
+
+memory_space* get_shared_mem_space() { return get_shared_manager().get_memory_space(Tier::GPU, 0); }
 
 /**
  * @brief Create a batch with random data in idle state.
@@ -476,7 +477,7 @@ std::shared_ptr<data_batch> create_coalesce_input(
       if (r % null_every == 0) {
         ++null_count;
       } else {
-        h_mask[r / 32] |= (cudf::bitmask_type{1} << (r % 32));
+        cudf::set_bit_unsafe(h_mask.data(), r);
       }
     }
     rmm::device_buffer mask(h_mask.data(),
@@ -727,6 +728,32 @@ TEST_CASE("Hash partition coalesce with invalid input",
       gpu_partition_impl::hash_partition_coalesce(ro_inputs, {0}, {}, 1, stream, *mem_space),
       std::runtime_error);
   }
+  SECTION("inputs with different column counts")
+  {
+    auto wide   = create_coalesce_input(10, k_mixed_types, {}, *mem_space);
+    auto narrow = create_coalesce_input(
+      10,
+      {cudf::data_type{cudf::type_id::INT32}, cudf::data_type{cudf::type_id::INT64}},
+      {},
+      *mem_space);
+    std::vector<read_only_data_batch> ro_inputs;
+    ro_inputs.push_back(wide->to_read_only());
+    ro_inputs.push_back(narrow->to_read_only());
+    REQUIRE_THROWS_AS(
+      gpu_partition_impl::hash_partition_coalesce(ro_inputs, {0}, {}, 4, stream, *mem_space),
+      std::runtime_error);
+  }
+  SECTION("target memory space differs from the inputs' space")
+  {
+    auto* host_space = get_shared_manager().get_memory_space(Tier::HOST, 0);
+    REQUIRE(host_space != nullptr);
+    auto input = create_coalesce_input(10, k_mixed_types, {}, *mem_space);
+    std::vector<read_only_data_batch> ro_inputs;
+    ro_inputs.push_back(input->to_read_only());
+    REQUIRE_THROWS_AS(
+      gpu_partition_impl::hash_partition_coalesce(ro_inputs, {0}, {}, 4, stream, *host_space),
+      std::runtime_error);
+  }
 }
 
 namespace {
@@ -767,8 +794,8 @@ std::vector<std::vector<host_row>> sorted_partitions(
 TEST_CASE("Hash partition coalesce on a non-default stream with a wide table",
           "[operator][hash_partition][partition_coalesce]")
 {
-  // More than 8 columns (strings and nulls mixed in) so per-column early release of the private
-  // reordered columns happens many times, on a stream other than the default one.
+  // A wide table (12 columns, strings and nulls mixed in) so per-column early release of the
+  // private reordered columns happens many times, on a stream other than the default one.
   auto* mem_space = get_shared_mem_space();
   std::vector<cudf::data_type> wide_types;
   for (int c = 0; c < 12; ++c) {
@@ -890,4 +917,74 @@ TEST_CASE("Hash partition coalesce partition membership is stable across calls",
   auto first  = sorted_partitions(run_coalesce(inputs, {0, 2}, 9, *mem_space));
   auto second = sorted_partitions(run_coalesce(inputs, {0, 2}, 9, *mem_space));
   REQUIRE(first == second);
+}
+
+TEST_CASE("Hash partition coalesce peak memory stays within the no-history estimate",
+          "[operator][hash_partition][partition_coalesce][coalesce_peak_memory]")
+{
+  // COALESCE's no-history estimate in sirius_physical_partition is `stats.bytes * 2` (the private
+  // reordered tables plus the outputs; the resident inputs are charged separately). Measure the
+  // real peak of one k > 1 call on a wide multi-column input through the GPU space's own
+  // per-stream allocation tracking, which also sees cudf's internal scratch because the space's
+  // allocator is cudf's current device resource. Keys are not cast: cast-key columns are not
+  // covered by the 2x estimate.
+  auto* mem_space = get_shared_mem_space();
+  auto* tracker   = mem_space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(tracker != nullptr);
+
+  std::vector<cudf::data_type> wide_types;
+  for (int c = 0; c < 12; ++c) {
+    switch (c % 3) {
+      case 0: wide_types.emplace_back(cudf::type_id::INT32); break;
+      case 1: wide_types.emplace_back(cudf::type_id::INT64); break;
+      default: wide_types.emplace_back(cudf::type_id::STRING); break;
+    }
+  }
+  std::vector<std::optional<std::pair<int, int>>> ranges(wide_types.size(), std::pair{0, 100000});
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (int rows : {40000, 25000, 60000, 10000}) {
+    inputs.push_back(create_coalesce_input(rows, wide_types, ranges, *mem_space, {0, 2, 7}, 5));
+  }
+  cudf::get_default_stream().synchronize();
+
+  std::size_t input_bytes = 0;
+  std::vector<read_only_data_batch> ro_inputs;
+  for (const auto& input : inputs) {
+    ro_inputs.push_back(input->to_read_only());
+    input_bytes += ro_inputs.back().get_data()->get_size_in_bytes();
+  }
+  REQUIRE(input_bytes > 0);
+  const std::size_t estimate = input_bytes * 2;
+
+  // A fresh stream with its own reservation gives a tracker whose peak counts only this call.
+  // Declaration order makes the outputs free first, then the tracker reset, then the stream.
+  rmm::cuda_stream measure_stream;
+  auto reservation = mem_space->make_reservation_or_null(estimate);
+  REQUIRE(reservation != nullptr);
+  REQUIRE(tracker->attach_reservation_to_tracker(measure_stream.view(), std::move(reservation)));
+  struct tracker_reset {
+    reservation_aware_resource_adaptor* tracker;
+    rmm::cuda_stream_view stream;
+    ~tracker_reset()
+    {
+      stream.synchronize();
+      tracker->reset_stream_reservation(stream);
+    }
+  } reset_guard{tracker, measure_stream.view()};
+  REQUIRE(tracker->get_allocated_bytes(measure_stream.view()) == 0);
+
+  auto outputs = gpu_partition_impl::hash_partition_coalesce(
+    ro_inputs, {0, 1}, {}, 8, measure_stream.view(), *mem_space);
+  measure_stream.synchronize();
+
+  const std::size_t peak   = tracker->get_peak_allocated_bytes(measure_stream.view());
+  std::size_t output_bytes = 0;
+  for (const auto& out : outputs) {
+    output_bytes += out->to_read_only().get_data()->get_size_in_bytes();
+  }
+  INFO("input_bytes=" << input_bytes << " output_bytes=" << output_bytes << " peak=" << peak
+                      << " estimate=" << estimate);
+  // The outputs alone are about the input's size, so a peak below them means nothing was tracked.
+  REQUIRE(peak >= output_bytes);
+  REQUIRE(peak <= estimate);
 }

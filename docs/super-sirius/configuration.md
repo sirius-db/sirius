@@ -567,12 +567,12 @@ no broadcast, and a following non-concat_all CONCAT coalesces. See
 |---|---|
 | C++ | `operator_params::enable_partition_coalesce` (`src/include/sirius_config.hpp`) |
 | YAML | `sirius.operator_params.enable_partition_coalesce` |
-| DuckDB | `SET enable_partition_coalesce = true;` / `RESET enable_partition_coalesce;` (restores `false`) |
+| DuckDB | `SET enable_partition_coalesce = true;` / `RESET enable_partition_coalesce;` (restores the configured default: the YAML value, else `false`) |
 
 ```sql
 SET enable_partition_coalesce = true;   -- opt in
 SELECT ... FROM lineitem JOIN orders ON l_orderkey = o_orderkey;
-RESET enable_partition_coalesce;        -- back to the default (false)
+RESET enable_partition_coalesce;        -- back to the configured default
 ```
 
 ```yaml

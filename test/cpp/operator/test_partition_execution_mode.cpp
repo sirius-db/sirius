@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-// The selector header is included first, in its own block, so this file checks that it compiles
-// on its own (it needs only op/partition/partition_type.hpp, not the operator header).
 #include "catch.hpp"
 #include "op/partition/partition_execution_mode.hpp"
 

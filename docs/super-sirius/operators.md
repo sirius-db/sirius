@@ -354,9 +354,9 @@ runs under `lock` and walks the repo in order:
 - Batches in other memory spaces are skipped and left for later groups. A `nullptr` pop from a
   concurrent drain is tolerated.
 - While a non-FULL probe side's source pipeline is still running, only a *complete* group is
-  claimed. The first sized batch in repo order is taken first. Otherwise a group is planned once
-  per memory space, seeded at that space's first batch, in order of first appearance, and the first
-  complete one is claimed: the walk stopped on a same-space overflow (byte or row bound) or Σ bytes
+  claimed. The repo is walked in order and the first complete group reached is taken: a sized batch
+  is complete by itself; otherwise a group is planned once per memory space, seeded at that space's
+  first batch, in order of first appearance, and is complete when the walk stopped on a same-space overflow (byte or row bound) or Σ bytes
   reached the limit. If no group is complete, nothing is claimed, which matches the READY hint below.
 - Once the source pipeline has finished (or for the build side or a FULL barrier), the claim is
   greedy: the group seeded at the first batch is taken whether or not it is complete, which
@@ -369,7 +369,8 @@ that GPU, and host-tier groups are materialised once, as regular tasks are.
 when any of these hold:
 
 - a sized batch is present;
-- one memory space holds at least the group limit;
+- one memory space holds a complete group (it reaches the group limit in bytes, or the next
+  same-space batch would overflow the byte or row bound);
 - the source pipeline has finished and the repo is non-empty.
 
 Otherwise it returns `WAITING_FOR_INPUT_DATA` on the producer. This is the same wait-for-target
@@ -381,14 +382,15 @@ holds 1..k inputs:
 
 - `record_narrow_carrier_columns()` (the compressed-materialization observer) runs once per original
   input.
-- k = 1 calls `gpu_partition_impl::hash_partition`.
-- k > 1 calls `gpu_partition_impl::hash_partition_coalesce`. It hash-partitions each input with the
+- Every task, k = 1 included, calls `gpu_partition_impl::hash_partition_coalesce`, so all COALESCE
+  tasks share one peak-memory profile.
+- It hash-partitions each input with the
   same key casts, MURMUR3 hash and seed as `hash_partition`, so the row → partition assignment is
   bit-identical and a coalesced side stays co-partitioned with a `REGULAR` sibling. It then
   concatenates the k slices per destination column by column, and frees each private reordered
   column once every destination has consumed it (see
   [Memory Management](memory-management.md#partition_coalesce-memory)).
-- Either way the task returns exactly n batches, where index = partition id. Zero-row batches are
+- The task returns exactly n batches, where index = partition id. Zero-row batches are
   allowed. `sink` is unchanged. Row order inside a destination is not deterministic, which is fine
   because sink and the hash join are order-insensitive.
 

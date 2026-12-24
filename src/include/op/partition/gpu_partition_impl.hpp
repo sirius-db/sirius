@@ -103,7 +103,8 @@ class gpu_partition_impl {
    * @param memory_space The memory space used to allocate memory for the output data batches.
    * @param telemetry_info Telemetry lineage attached to every output batch.
    *
-   * @throws std::runtime_error If `inputs` is empty, `num_partitions < 2`, or the total row count
+   * @throws std::runtime_error If `inputs` is empty, `num_partitions < 2`, an input's column count
+   *         differs from inputs[0]'s, an input is not in `memory_space`, or the total row count
    *         exceeds `cudf::size_type`.
    */
   static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition_coalesce(

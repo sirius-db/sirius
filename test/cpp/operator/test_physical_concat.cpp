@@ -28,7 +28,6 @@
 #include <pipeline/sirius_pipeline.hpp>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <bit>
 #include <mutex>
@@ -583,62 +582,30 @@ TEST_CASE("right-family sibling partitions round up from the probe input", "[phy
   REQUIRE(probe_bytes > build_bytes);
   auto const partition_size = probe_bytes - 1;
 
-  // The join owns hash_partition_bytes (the natural-count divisor) now, so it must be constructed
-  // with partition_size for the probe side to size to two partitions.
-  auto fixture = make_int_equi_hash_join(
-    duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER}, partition_size);
-  auto make_types = [] {
-    return sirius::from_duckdb_vec(
-      duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
-  };
-  sirius_physical_partition build_partition(make_types(), 4, fixture.hash_join.get(), true);
-  sirius_physical_partition probe_partition(make_types(), 9, fixture.hash_join.get(), false);
-  // These partitions hang off the join by pointer, not as children, so make_int_equi_hash_join's
-  // numbering does not reach them. Number them past the join tree's ids.
-  size_t partition_next_id = 100;
-  number_operator_tree(build_partition, partition_next_id);
-  number_operator_tree(probe_partition, partition_next_id);
-  build_partition.set_sibling_partition_op(&probe_partition);
-  probe_partition.set_sibling_partition_op(&build_partition);
-  build_partition.set_drives_partition_count(false);
-  probe_partition.set_drives_partition_count(true);
-
-  auto build_repo = std::make_unique<cucascade::shared_data_repository>();
-  auto probe_repo = std::make_unique<cucascade::shared_data_repository>();
-  build_repo->add_data_batch(std::move(build_batch), 0);
-  probe_repo->add_data_batch(std::move(probe_batch), 0);
-
-  // The join's per-partition input repos that the sizing decision pre-sizes inside
-  // sirius_physical_hash_join::get_partition_strategy (created during pipeline construction in
-  // production): the build side targets the join's "build" port, the probe side its "default" port.
-  auto join_build_repo   = std::make_unique<cucascade::shared_data_repository>();
-  auto join_default_repo = std::make_unique<cucascade::shared_data_repository>();
-
-  auto attach_port = [](sirius_physical_operator& op,
-                        std::string_view port_id,
-                        cucascade::shared_data_repository& repo) {
-    auto port           = std::make_unique<sirius_physical_operator::port>();
-    port->type          = MemoryBarrierType::FULL;
-    port->repo          = &repo;
-    port->src_pipeline  = nullptr;
-    port->dest_pipeline = nullptr;
-    op.add_port(port_id, std::move(port));
-  };
-  attach_port(build_partition, "default", *build_repo);
-  attach_port(probe_partition, "default", *probe_repo);
-  attach_port(*fixture.hash_join, "build", *join_build_repo);
-  attach_port(*fixture.hash_join, "default", *join_default_repo);
+  // The join owns hash_partition_bytes (the natural-count divisor), so it must be constructed with
+  // partition_size for the probe side to size to two partitions. The shared sibling fixture links
+  // the two partitions, makes the probe the sizing side and attaches the partitions' "default"
+  // repos and the join's "build"/"default" repos (which the sizing decision pre-sizes inside
+  // sirius_physical_hash_join::get_partition_strategy). No CONCATs follow here.
+  pc_pair_options opts;
+  opts.join_type            = duckdb::JoinType::RIGHT;
+  opts.enable_coalesce      = false;
+  opts.hash_partition_bytes = partition_size;
+  opts.with_concats         = false;
+  auto pair                 = std::make_unique<pc_partition_pair>(opts);
+  pair->build_repo->add_data_batch(std::move(build_batch), 0);
+  pair->probe_repo->add_data_batch(std::move(probe_batch), 0);
 
   // Enter through the non-driving build side first. It must still size both siblings from probe.
-  auto build_input = build_partition.get_next_task_input_data();
+  auto build_input = pair->build->get_next_task_input_data();
   REQUIRE(build_input != nullptr);
-  auto build_output = build_partition.execute(*build_input, default_stream());
+  auto build_output = pair->build->execute(*build_input, default_stream());
   REQUIRE(
     dynamic_cast<const pipelineable_operator_data&>(*build_output).get_data_batches().size() == 2);
 
-  auto probe_input = probe_partition.get_next_task_input_data();
+  auto probe_input = pair->probe->get_next_task_input_data();
   REQUIRE(probe_input != nullptr);
-  auto probe_output = probe_partition.execute(*probe_input, default_stream());
+  auto probe_output = pair->probe->execute(*probe_input, default_stream());
   REQUIRE(
     dynamic_cast<const pipelineable_operator_data&>(*probe_output).get_data_batches().size() == 2);
 }

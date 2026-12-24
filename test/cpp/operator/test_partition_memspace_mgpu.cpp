@@ -36,13 +36,11 @@
 #include <duckdb.hpp>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <string>
-#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -264,10 +262,12 @@ struct coalesce_ab_result {
   std::map<int, std::size_t> on_tasks_per_gpu;  // tasks_executed delta over the ON pass only
 };
 
-// Runs `query` `iterations` times with coalescing OFF then ON; every run must match the CPU
-// oracle (so ON matches OFF). Asserts OFF stays REGULAR and returns the ON pass's log and per-GPU
-// task counts. The per-GPU counters are cumulative, so they are snapshotted around the ON pass:
-// tasks the OFF pass ran on either GPU cannot satisfy a placement check on the ON pass.
+// Runs `query` once with coalescing OFF, then `iterations` times ON; every run must match the CPU
+// oracle (so ON matches OFF). Only the ON pass is repeated (to catch a COALESCE task that mutates
+// its inputs); the control tests above already repeat the OFF path. Asserts OFF stays REGULAR and
+// returns the ON pass's log and per-GPU task counts. The per-GPU counters are cumulative, so they
+// are snapshotted around the ON pass: tasks the OFF pass ran on either GPU cannot satisfy a
+// placement check on the ON pass.
 coalesce_ab_result run_coalesce_ab(scoped_mgpu_env& env,
                                    duckdb::Connection& con,
                                    std::string const& query,
@@ -281,7 +281,8 @@ coalesce_ab_result run_coalesce_ab(scoped_mgpu_env& env,
     partition_coalesce_log log;
     {
       sirius::test::scoped_recording_log_sink sink("debug");
-      for (int i = 0; i < iterations; ++i) {
+      int const runs = enabled ? iterations : 1;
+      for (int i = 0; i < runs; ++i) {
         INFO("coalesce=" << enabled << " iteration " << i);
         require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
       }
