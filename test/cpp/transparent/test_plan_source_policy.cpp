@@ -62,14 +62,17 @@
 #include <duckdb/main/extension_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/main/settings.hpp>
+#include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parallel/thread_context.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_between_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
+#include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
 #include <duckdb/planner/operator/logical_filter.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
@@ -3367,4 +3370,150 @@ TEST_CASE("Only safe opaque Paimon predicates can use the original CPU plan",
   CHECK_THROWS_AS(
     require_safe_paimon_predicates(*con.context, nullptr, "SELECT * FROM paimon_scan()", 2),
     duckdb::InvalidInputException);
+}
+
+TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees",
+          "[transparent][policy][paimon_sql_policy]")
+{
+  using req  = sirius::planner::paimon_sql_request;
+  using fn   = req::filter_node;
+  using op   = fn::op;
+  using kind = req::field::kind;
+
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  {
+    duckdb::TableFunction tf(
+      "mock_pm",
+      {},
+      [](duckdb::ClientContext&, duckdb::TableFunctionInput&, duckdb::DataChunk&) {},
+      [](duckdb::ClientContext&,
+         duckdb::TableFunctionBindInput&,
+         duckdb::vector<duckdb::LogicalType>& types,
+         duckdb::vector<duckdb::Identifier>& names) -> duckdb::unique_ptr<duckdb::FunctionData> {
+        types = {duckdb::LogicalType::BIGINT,
+                 duckdb::LogicalType::DECIMAL(12, 2),
+                 duckdb::LogicalType::BIGINT};
+        names = {"k", "amt", "p"};
+        return nullptr;
+      });
+    tf.projection_pushdown = true;
+    duckdb::ExtensionLoader loader(*con.context->db, "mock_pm_ext");
+    loader.RegisterFunction(std::move(tf));
+  }
+
+  con.BeginTransaction();
+  auto extract = [&](std::string const& where_sql) -> std::optional<fn> {
+    auto parser = duckdb::Parser::GetBuiltinParser();
+    parser.ParseQuery("SELECT k, amt FROM mock_pm() WHERE " + where_sql);
+    REQUIRE(parser.statements.size() == 1);
+    duckdb::Planner planner(*con.context);
+    planner.CreatePlan(std::move(parser.statements[0]));
+    REQUIRE(planner.plan);
+    duckdb::Optimizer optimizer(*planner.binder, *con.context);
+    auto plan = optimizer.Optimize(std::move(planner.plan));
+    REQUIRE(plan);
+    duckdb::LogicalOperator const* filter_parent = nullptr;
+    duckdb::LogicalGet const* get_op             = nullptr;
+    auto walk = [&](auto const& self,
+                    duckdb::LogicalOperator const& cur,
+                    duckdb::LogicalOperator const* par) -> void {
+      if (cur.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+        get_op        = &cur.Cast<duckdb::LogicalGet>();
+        filter_parent = par;
+        return;
+      }
+      for (auto const& ch : cur.children)
+        self(self, *ch, &cur);
+    };
+    walk(walk, *plan, nullptr);
+    REQUIRE(get_op != nullptr);
+    req::input in;
+    in.table_index = get_op->table_index.index;
+    in.schema      = {
+      {0, "k", false, kind::bigint, false},
+      {1, "amt", true, kind::decimal12, false},
+      {2, "p", false, kind::bigint, true},
+    };
+    for (auto const& cid : get_op->GetColumnIds())
+      in.field_ids.push_back(in.schema.at(cid.GetPrimaryIndex()).id);
+    return in.filter_predicate(filter_parent);
+  };
+
+  // Flipped constant comparison + untranslatable modulo sibling drops only the modulo conjunct.
+  auto eq_and_mod = extract("10 <= k AND k % 2 = 0");
+  REQUIRE(eq_and_mod.has_value());
+  CHECK(eq_and_mod->operation == op::greater_or_equal);
+  CHECK(eq_and_mod->field_id == 0);
+  REQUIRE(eq_and_mod->literals.size() == 1);
+  CHECK(eq_and_mod->literals[0] == req::filter_literal{kind::bigint, 10});
+
+  // BETWEEN on DECIMAL(12, 2) translates to exact unscaled [500, 1250] bounds.
+  auto btw = extract("amt BETWEEN 5.00 AND 12.50");
+  REQUIRE(btw.has_value());
+  CHECK(btw->operation == op::and_op);
+  REQUIRE(btw->children.size() == 2);
+  auto const lit0 = btw->children[0].literals.at(0);
+  auto const lit1 = btw->children[1].literals.at(0);
+  CHECK(((lit0 == req::filter_literal{kind::decimal12, 500} &&
+          lit1 == req::filter_literal{kind::decimal12, 1250}) ||
+         (lit0 == req::filter_literal{kind::decimal12, 1250} &&
+          lit1 == req::filter_literal{kind::decimal12, 500})));
+
+  // OR requires every branch to translate; an untranslatable branch drops the whole OR.
+  auto safe_or = extract("k = 1 OR k = 2");
+  REQUIRE(safe_or.has_value());
+  CHECK((safe_or->operation == op::or_op || safe_or->operation == op::in_list));
+  CHECK_FALSE(extract("k = 1 OR k % 2 = 0").has_value());
+
+  // IN / NOT IN and NULL checks.
+  auto in_pred = extract("k IN (3, 7, 11)");
+  REQUIRE(in_pred.has_value());
+  CHECK((in_pred->operation == op::in_list || in_pred->operation == op::or_op));
+  auto is_null_pred = extract("amt IS NULL");
+  REQUIRE(is_null_pred.has_value());
+  CHECK(is_null_pred->operation == op::is_null);
+  CHECK(is_null_pred->field_id == 1);
+  auto not_null_pred = extract("NOT (amt IS NULL)");
+  REQUIRE(not_null_pred.has_value());
+  CHECK(not_null_pred->operation == op::is_not_null);
+  CHECK(not_null_pred->field_id == 1);
+  con.Rollback();
+
+  // Direct BoundBetweenExpression and COMPARE_NOT_IN expression shapes.
+  req::input direct_in{9,
+                       std::nullopt,
+                       {{0, "k", false, kind::bigint, false},
+                        {1, "amt", true, kind::decimal12, false}},
+                       {0, 1},
+                       nullptr};
+  duckdb::LogicalFilter direct_filter;
+  direct_filter.expressions.push_back(duckdb::BoundBetweenExpression::Create(
+    duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+      duckdb::LogicalType::DECIMAL(12, 2),
+      duckdb::ColumnBinding(duckdb::TableIndex(9), duckdb::ProjectionIndex(1))),
+    duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::DECIMAL(int64_t{500}, 12, 2)),
+    duckdb::make_uniq<duckdb::BoundConstantExpression>(
+      duckdb::Value::DECIMAL(int64_t{1250}, 12, 2)),
+    true,
+    false));
+  auto not_in_op = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+    duckdb::ExpressionType::COMPARE_NOT_IN, duckdb::LogicalType::BOOLEAN);
+  not_in_op->GetChildrenMutable().push_back(duckdb::make_uniq<duckdb::BoundColumnRefExpression>(
+    duckdb::LogicalType::BIGINT,
+    duckdb::ColumnBinding(duckdb::TableIndex(9), duckdb::ProjectionIndex(0))));
+  not_in_op->GetChildrenMutable().push_back(
+    duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(4)));
+  not_in_op->GetChildrenMutable().push_back(
+    duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(8)));
+  direct_filter.expressions.push_back(std::move(not_in_op));
+  auto direct_res = direct_in.filter_predicate(&direct_filter);
+  REQUIRE(direct_res.has_value());
+  CHECK(direct_res->operation == op::and_op);
+  REQUIRE(direct_res->children.size() == 2);
+  CHECK(direct_res->children[0].operation == op::and_op);
+  CHECK(direct_res->children[0].children[0].operation == op::greater_or_equal);
+  CHECK(direct_res->children[0].children[1].operation == op::less_than);
+  CHECK(direct_res->children[1].operation == op::not_in_list);
+  CHECK(direct_res->children[1].literals.size() == 2);
 }

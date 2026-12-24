@@ -30,6 +30,32 @@ struct paimon_sql_request {
     enum class kind { bigint, decimal12, decimal15, unsupported } type;
     bool partition = false;
   };
+  struct filter_literal {
+    field::kind type{field::kind::bigint};
+    int64_t unscaled{0};
+    bool operator==(filter_literal const&) const = default;
+  };
+  struct filter_node {
+    enum class op : uint8_t {
+      and_op,
+      or_op,
+      equal,
+      not_equal,
+      less_than,
+      less_or_equal,
+      greater_than,
+      greater_or_equal,
+      in_list,
+      not_in_list,
+      is_null,
+      is_not_null
+    };
+    op operation{op::and_op};
+    int32_t field_id{-1};
+    std::vector<filter_literal> literals{};
+    std::vector<filter_node> children{};
+    bool operator==(filter_node const&) const = default;
+  };
   struct input {
     uint64_t table_index;
     std::optional<paimon_binding> binding;
@@ -40,6 +66,7 @@ struct paimon_sql_request {
     // within this planning attempt, without retaining or dereferencing it.
     uintptr_t opaque_bind = 0;
     std::map<int32_t, int64_t> partition_equals(duckdb::LogicalOperator const* parent) const;
+    std::optional<filter_node> filter_predicate(duckdb::LogicalOperator const* parent) const;
   };
   std::vector<input> inputs;
   // Only adapter-owned diagnostics. Never expose SQL, paths or SDK errors.

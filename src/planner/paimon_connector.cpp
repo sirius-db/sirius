@@ -122,6 +122,7 @@ struct retained_scan final : duckdb::FunctionData {
   paimon_split_decision route;
   std::vector<int32_t> optimized_ids;
   std::map<int32_t, int64_t> partition_equals;
+  std::optional<paimon_sql_request::filter_node> filter;
   bool buffered_result{};
   size_t slot;
   fd_snapshot descriptors{};
@@ -196,6 +197,43 @@ bound_read_view capture(duckdb::BoundTableFunction const& function,
   return view;
 }
 
+pq::filter_node to_plan_filter(paimon_sql_request::filter_node const& src)
+{
+  using src_op   = paimon_sql_request::filter_node::op;
+  using dst_op   = pq::filter_node::op;
+  using src_kind = paimon_sql_request::field::kind;
+  using dst_kind = pq::filter_literal::kind;
+  auto map_op    = [](src_op o) -> dst_op {
+    switch (o) {
+      case src_op::and_op: return dst_op::and_op;
+      case src_op::or_op: return dst_op::or_op;
+      case src_op::equal: return dst_op::equal;
+      case src_op::not_equal: return dst_op::not_equal;
+      case src_op::less_than: return dst_op::less_than;
+      case src_op::less_or_equal: return dst_op::less_or_equal;
+      case src_op::greater_than: return dst_op::greater_than;
+      case src_op::greater_or_equal: return dst_op::greater_or_equal;
+      case src_op::in_list: return dst_op::in_list;
+      case src_op::not_in_list: return dst_op::not_in_list;
+      case src_op::is_null: return dst_op::is_null;
+      case src_op::is_not_null: return dst_op::is_not_null;
+    }
+    throw std::logic_error("Unknown Paimon SQL filter op");
+  };
+  pq::filter_node dst{map_op(src.operation), src.field_id, {}, {}};
+  dst.literals.reserve(src.literals.size());
+  for (auto const& lit : src.literals) {
+    auto const k = lit.type == src_kind::bigint
+                     ? dst_kind::bigint
+                     : (lit.type == src_kind::decimal12 ? dst_kind::decimal12 : dst_kind::decimal15);
+    dst.literals.push_back({k, lit.unscaled});
+  }
+  dst.children.reserve(src.children.size());
+  for (auto const& child : src.children)
+    dst.children.push_back(to_plan_filter(child));
+  return dst;
+}
+
 // DuckDB's generic GET deserializer can call the table function's binder.
 // Substitute only leaves during serialization, restoring every slot on unwind.
 // The candidate carries owned metadata and no provider callbacks.
@@ -244,6 +282,9 @@ struct leaf_guard {
     auto data              = make_uniq<retained_scan>();
     auto const& m          = *input->binding;
     data->partition_equals = input->partition_equals(parent);
+    data->filter           = input->filter_predicate(parent);
+    auto plan_filter       = data->filter ? std::optional{to_plan_filter(*data->filter)}
+                                          : std::optional<pq::filter_node>{};
     try {
       data->route = classify_paimon_read({m.path,
                                           m.branch,
@@ -251,7 +292,8 @@ struct leaf_guard {
                                           m.schema_id,
                                           m.snapshot_id,
                                           m.options,
-                                          data->partition_equals},
+                                          data->partition_equals,
+                                          std::move(plan_filter)},
                                          input->field_ids);
     } catch (paimon_planning_error const& error) {
       if (error.reason == paimon_refusal::unsupported)
@@ -473,7 +515,14 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
   auto const& input = scan.request;
   auto const& m     = *input.binding;
   paimon_read_metadata metadata{
-    m.path, m.branch, m.schema_json, m.schema_id, m.snapshot_id, m.options, scan.partition_equals};
+    m.path,
+    m.branch,
+    m.schema_json,
+    m.schema_id,
+    m.snapshot_id,
+    m.options,
+    scan.partition_equals,
+    scan.filter ? std::optional{to_plan_filter(*scan.filter)} : std::optional<pq::filter_node>{}};
   using decision            = paimon_append_plan::decision;
   auto const expected_route = scan.route;
   paimon_planning_environment env{
@@ -508,8 +557,8 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
       throw duckdb::InvalidInputException("Paimon planned field changed");
   }
   if (result->partition_pruned_empty) {
-    if (scan.partition_equals.empty() || !result->snapshot_id || !result->owner ||
-        result->admission != decision::empty || !result->splits.empty() ||
+    if ((scan.partition_equals.empty() && !scan.filter.has_value()) || !result->snapshot_id ||
+        !result->owner || result->admission != decision::empty || !result->splits.empty() ||
         !result->raw_splits.empty())
       throw duckdb::InvalidInputException("Inconsistent Paimon partition pruning result");
     // No group or resident layout is needed. The exhausted reader cannot
