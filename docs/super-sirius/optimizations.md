@@ -202,6 +202,26 @@ The region that outputs every column of the other becomes the definition of a ne
 
 **Config:** `enable_equal_join_sharing` (default `true`, see [Configuration](configuration.md)).
 
+### Equal Aggregates Computed Once
+
+**Motivation:** TPC-DS q65 writes one `GROUP BY` subquery over `store_sales` twice, and q44 writes two of them twice. DuckDB's common-subplan optimizer shares them over its own tables, but skips Parquet scans: their bind data cannot be cached for a prepared statement, and the optimizer takes that for "cannot be serialized".
+
+**Mechanism:** `share_equal_aggregates` runs just before `share_equal_joins`, in the same step and with the same edit: one aggregate becomes the definition of a materialized CTE, and every place reads the CTE. Reading the aggregate's result is cheaper than reading the join below it, so it comes first. In contrast to the joins, the equal aggregates can stand anywhere below a common operator with two children, and there can be more than two.
+
+**When it applies:**
+- The aggregates read scans only, under inner joins, cross products, filters and projections, and their inputs hold the same rows (`flat::same_relation`, with the rules above for optional filters and for expressions that can throw).
+- They group by the same values, in any order, without grouping sets. The one that computes the most becomes the definition. Each of the others may compute a subset of it.
+- No recursive CTE, delim join, positional join or UNION is above them, and no other CTE is between them and their common operator, which cannot be a CTE itself. Below a UNION, a hash join that probes a CTE read can miss its last tasks and hang, whoever wrote the CTE.
+- The readers together need at least 1.5 times the aggregate's rows (`needed_share`, from the estimated rows of the equality joins above each reader). A join's runtime filter goes through an aggregate into its scan, but not through a CTE read. Two readers that each join with a few keys read a few row groups each on their own, and the whole table when they share it.
+
+**Limits:**
+- When two pairs of joins could be shared, but one aggregate above them is equal, only that aggregate is shared.
+- As for shared joins, a COUNT over an outer join of such reads is no longer fused into a `DENSE_COUNT_JOIN`.
+
+**Code path:** `src/planner/equal_join_sharing.cpp`. `transparent_execution_stats::equal_join_shares` counts the removed aggregates too.
+
+**Config:** `enable_equal_join_sharing`, as for the joins.
+
 ### Correlated EXISTS MIN/MAX Rewrite
 
 **Motivation:** `[NOT] EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)` ("another row with the same key and a different value") decorrelates into a join of the outer rows and `t` on `=` with `<>` as a residual, which emits every same-key pair. TPC-H q21 has an `EXISTS` and a `NOT EXISTS` of this form over `lineitem`, so it also scans `lineitem` three times.
@@ -240,6 +260,33 @@ Because the merged plan reads one view fewer times than the original, `compare_r
 
 **Config:** `enable_exists_minmax_rewrite` (default `true`, see [Configuration](configuration.md)).
 
+### Self-Join Below a SEMI or ANTI Join → MIN/MAX per Key
+
+**Motivation:** `outer.k IN (SELECT a.k FROM t a, t b WHERE a.k = b.k AND a.x <> b.x)` asks which keys have two different values. The self-join answers with one row per pair of rows. TPC-DS q95 asks this twice over `web_sales`, where an order has 12 rows.
+
+**Mechanism:** The subquery side of a SEMI or ANTI join only decides whether a match is there, so repeated rows do not count. `rewrite_self_joins_below_semi_joins` flattens that side into its scans and predicates (`flat::flatten`), and replaces one of the two scans with
+
+```
+PROJECTION k
+ └─ FILTER min(x) <> max(x) AND k IS NOT NULL
+     └─ AGGREGATE(GROUP BY k: MIN(x), MAX(x))
+         └─ SCAN t
+```
+
+The other scan and its join go away. The keys are the same: `=` never matches a NULL key, `<>` never matches a NULL value, and `MIN` and `MAX` skip NULLs. Further tables can be joined on the key in the same subquery.
+
+A SEMI join in place of the self-join is not an alternative: on one GB200 node it made q95 slower, from 40 s to 318 s at SF30000. The aggregate took 7 s.
+
+DuckDB has the same rewrite (`self_join_aggregate`), which runs first. It applies to DuckDB tables, but not to Parquet: its Parquet scan has neither `is_repeatable` nor a comparison of its bind data. Sirius compares scans with `flat::same_source`.
+
+**Limits:**
+- Exactly one `=` key, `INTEGER` or `BIGINT`, and one `<>` between the same column of both scans. The value types are those of the rewrite above.
+- Nothing else may read either scan, except its key: a filter on another column of one scan keeps the self-join.
+
+**Code path:** `src/planner/sirius_plan_exists_rewrite.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp`
+
+**Config:** `enable_exists_minmax_rewrite`, as for the rewrite above.
+
 ### Partial Aggregate Below a Payload Join
 
 **Motivation:** TPC-H q10 sums `lineitem ⋈ orders` revenue and groups by seven keys, four of them `customer` strings. The join with `customer` repeats those strings for every matching lineitem row (0.7 GB becomes 9.7 GB at SF500), and every operator up to the group-by carries them. Summing each customer's rows first lets the join bring in each customer's strings once.
@@ -277,6 +324,58 @@ DuckDB's own `PARTIAL_AGGREGATE_PUSHDOWN` optimizer stays disabled (`unsupported
 **Code path:** `src/planner/sirius_plan_partial_aggregate_pushdown.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp`, which plans without it if it throws.
 
 **Config:** `enable_partial_aggregate_below_join` (default `true`, see [Configuration](configuration.md)). The 70% share, the one extra key and the 8 rows per key are the test-only settings `partial_aggregate_min_kept_share`, `partial_aggregate_max_extra_keys` and `partial_aggregate_min_rows_per_key`.
+
+### Scalar Aggregates Merged into One Scan
+
+**Motivation:** Each scalar subquery reads its table again. TPC-DS q9 has 15 of them over `store_sales`, q88 has eight over the same join, and q28 has six. DuckDB shares equal subqueries only, not on Parquet, and these differ in their conditions.
+
+**Mechanism:** An aggregate without `GROUP BY` returns one row whatever it reads, so DuckDB's binder puts such subqueries side by side under cross products. `merge_scalar_aggregates` runs in the pre-optimizer hook. It flattens the input of each such aggregate into scans and predicates (`flat::flatten`), groups the aggregates whose scans read the same rows (`flat::match_leaves`), and replaces a group by one aggregate:
+
+```
+PROJECTION (every column of the old cross product, in its old place)
+ └─ AGGREGATE avg(x) FILTER (WHERE q <= 20), avg(y) FILTER (WHERE q > 20)
+     └─ FILTER <shared conditions> AND (q <= 20 OR q > 20)
+         └─ CROSS_PRODUCT of the scans
+```
+
+DuckDB's optimizer then pushes the filters into the scans, orders the joins, and removes duplicate aggregates. The conditions that a group shares stay below the aggregate. The others become `FILTER` clauses.
+
+A row that no aggregate selects is skipped with one `OR` per column, built from the conditions that read only that column. It may keep rows that no aggregate selects, which the `FILTER` clauses then drop. The exact filter, the `OR` of all the aggregates' conditions, cost more than it saved: with it q28 took 30 s instead of 18 s at SF30000 on one GB200 node.
+
+**Limits:** The aggregates stay apart unless
+- every scan is a plain scan, read once by each aggregate, and all their join conditions are shared;
+- their other conditions restrict the same columns, each with a condition on that column alone. With conditions on different columns, the merged scan could skip no row group for either;
+- no condition or aggregate argument can throw, since the merged aggregate evaluates it on rows that only another aggregate selects;
+- the GPU can evaluate the conditions that are not shared (`runs_on_gpu`), and compute the aggregates with a `FILTER` (`supports_aggregate_filter`), of which they have none yet.
+
+If the GPU cannot run the merged plan, the query is planned again without the merge.
+
+**Code path:** `src/planner/scalar_aggregate_merge.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_pre_optimizer_hook`)
+
+### Aggregates from the Partial Results of Another One
+
+**Motivation:** Two aggregates can read the same join where only one of them restricts it further. TPC-DS q61 sums a month's jewelry sales, all of them and those with a promotion. q70 ranks the states by their sales, and sums the sales of the best states per county. Each reads `store_sales` twice.
+
+**Mechanism:** `share_contained_aggregates` runs in the pre-optimizer hook, after the merge of scalar aggregates. It flattens the input of each aggregate into scans, predicates and `IN` subqueries (MARK joins). When the scans and predicates of one, `R`, are all among those of the other, it computes `R` once, grouped by the columns `k` that anything above it reads:
+
+```
+CTE c = AGGREGATE(GROUP BY k: sum(x)) ── R
+ ├─ AGGREGATE sum(c.x) ── c
+ └─ AGGREGATE sum(c.x) ── the other tables, conditions and IN subqueries, over c
+```
+
+Rows of `R` that agree on `k` meet the same rows, conditions and subquery results above it, so adding them up first changes nothing. In q70 the restricted aggregate's `IN` subquery contains the other aggregate, and both read `c`. DuckDB's optimizer then plans the joins on both sides of the CTE.
+
+On one GB200 node at SF10000, q61 went from 11.4 s to 6.1 s and q70 from 6.7 s to 3.1 s in hand-written form. Whether `c` holds q70's sums per store or per state and county made no difference. Summing per store first, but in two separate scans, gained 0.7 s only.
+
+**Limits:** Aggregates stay apart unless
+- they are `SUM` over decimals that can be summed in two steps (`sum_blocker`), `MIN` or `MAX`, and read columns of `R` only, and the one over `R` has a `SUM`: `MIN` and `MAX` of a whole table may need no scan. Partial sums of integers are HUGEINTs, which the GPU cannot hold in the empty table that DuckDB puts in place of a read it proves empty;
+- `k` can form at most one group per 1000 rows of the largest table, by the row counts and value ranges in the Parquet footers. Other tables have no such bound here;
+- each table of `R` matches exactly one table of the other aggregate, and no predicate, group or argument can throw;
+- no filter or join above a grouped one, or above an aggregate of its groups, could be pushed below it (`may_be_filtered_by_group`), which would let it read less on its own;
+- neither is below a recursive CTE, a delim join or a UNION, and no other CTE lies between them.
+
+**Code path:** `src/planner/contained_aggregate_sharing.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_pre_optimizer_hook`). It shares `src/planner/early_plan_rewrite.cpp` with the merge of scalar aggregates.
 
 ### Subquery Aggregate Reuse
 
@@ -387,6 +486,24 @@ The aggregate has a group for a key exactly when `S` has a row for it, which is 
 **Code path:** `src/op/aggregate/gpu_aggregate_impl.cpp` — `grouped_aggregate_table()`
 
 **Config:** Always on. TPC-H SF1000 on a GB300, together with natural-order pinning: q18 1.148 s → 0.830 s.
+
+### Early Merge of Grouped Partials
+
+**Motivation:** `HASH_GROUP_BY` groups one batch at a time. When a batch holds almost only different keys, it shrinks nothing, and `PARTITION` and `MERGE_GROUP_BY` hold every row until the last one has arrived, although few groups exist. TPC-DS Q23 at SF100000 groups about 230 billion rows into at most 733 million groups: its partials shrink by 7 %, and 9.6 TB go to disk.
+
+**Mechanism:** The plan does not change. `PARTITION` does two things more:
+- **It can start early.** Once a quarter of the memory has arrived, `PARTITION` fixes its count and starts. The memory is what the GPUs and the host hold before they spill. The count is the one for an input as large as the memory: the real size is not known, and merging keeps what the partitions hold near it. An input that completes before that is sized and routed as without this feature. A start with the memory full came too late: TPC-DS Q23 at SF100000 took 1,071 s, because partitioning what waited was slow.
+- **It merges what it wrote.** Its output waits in the merge's queue, which nothing reads before `PARTITION` ends. A `PARTITION` task can therefore take the batches of one partition, merge them with `merge_partials()`, the code of the final merge, and put one batch back.
+
+`early_merge_schedule` decides when a partition is merged. Nothing is merged while the partitions hold less than half of the memory: partials that fit are cheaper to merge once. Above it, the partition with the most new bytes is merged first. Enough bytes must have arrived since the last merge, and as many rows as that merge left. The share of repeated keys in a merge gives a rough count of the partition's groups; the next merge waits until the rows seen reach it. Rows reach the partitions by hash, so the partitions are alike: once a merge finds that fewer than one row in 64 repeats a key, merging stops for all of them.
+
+More partitions than the input needs would cut it into small batches, which are slow to move to host memory and back: TPC-DS Q67 at SF10000 took 46 s with 199 partitions and 22 s with 38. A `PARTITION` that started early therefore waits until `concat_batch_bytes` of input are there for a task, and takes them even above 2 GiB, the limit that otherwise keeps `STRING` columns on 32-bit offsets. `hash_partition()` still checks the characters of each output batch.
+
+**When it does not apply:** `COUNT(DISTINCT)`, `FIRST`, a single group key (its merge can use sorted input), or `enable_runtime_size_estimation`, which sizes `PARTITION` in its own way.
+
+**Code path:** `src/op/partition/early_merge_schedule.cpp`, `src/op/sirius_physical_partition.cpp`, `bind_partition_input()` in `src/op/partition/consumer_partition_policy.cpp`. A `PARTITION` that started early logs its merges, and their rows in and out, when it ends.
+
+**Config:** none. The size can be set for tests with `early_grouped_merge_bytes` (see [Configuration](configuration.md)).
 
 ### Order-Preserving Partition and Sorted Merge
 

@@ -17,6 +17,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
 #include <algorithm>
@@ -154,4 +155,45 @@ TEST_CASE_METHOD(ExistsMinmaxRewriteFixture,
       }
     }
   }
+}
+
+TEST_CASE_METHOD(ExistsMinmaxRewriteFixture,
+                 "gpu_execution keys with two values, from a self-join in an IN, as in TPC-DS q95",
+                 "[integration][gpu_execution][exists_rewrite][self_join_rewrite]")
+{
+  // 5000 and 5001 have one distinct value; 5002 has a second one that is NULL, which `<>` does not
+  // count. The NULL key has three values, but `=` does not match it.
+  run_ok(
+    "INSERT INTO fact VALUES (5000, 1, 7, NULL, NULL, false), (5001, 1, 8, NULL, NULL, false), "
+    "(5001, 2, 8, NULL, NULL, false), (5002, 1, 9, NULL, NULL, false), "
+    "(5002, 2, NULL, NULL, NULL, false);");
+  run_ok("CREATE TABLE asked (id BIGINT, n INTEGER);");
+  run_ok(
+    "INSERT INTO asked VALUES (1000, 1), (2000, 2), (3000, 3), (3000, 4), (3001, 5), (5000, 6), "
+    "(5001, 7), (5002, 8), (NULL, 9), (9999, 10);");
+  run_ok("CREATE TABLE returned (id BIGINT);");
+  run_ok("INSERT INTO returned VALUES (3001), (3001), (5001), (NULL), (2000);");
+  run_ok("CHECKPOINT;");
+  // DuckDB has this rewrite for its own tables, but cannot tell that two Parquet scans are the
+  // same.
+  sirius::test::scratch_dir const dir{"self_join_rewrite"};
+  auto const file = dir.file("fact.parquet");
+  run_ok("COPY fact TO '" + file + "' (FORMAT parquet);");
+  run_ok("CREATE VIEW pfact AS FROM read_parquet('" + file + "');");
+  std::string const pairs = "pfact a, pfact b WHERE a.k = b.k AND a.w <> b.w";
+  compare_rewritten_and_not("SELECT id, n FROM asked WHERE id IN (SELECT a.k FROM " + pairs + ")",
+                            {{"3000", "3"}, {"3000", "4"}, {"3001", "5"}},
+                            true);
+  compare_rewritten_and_not("SELECT id, n FROM asked WHERE id IN (SELECT r.id FROM returned r, " +
+                              pairs + " AND r.id = a.k)",
+                            {{"3001", "5"}},
+                            true);
+  compare_rewritten_and_not(
+    "SELECT id, n FROM asked WHERE id IN (SELECT b.k FROM " + pairs + " AND b.k < 3001)",
+    {{"3000", "3"}, {"3000", "4"}},
+    true);
+  compare_rewritten_and_not(
+    "SELECT n FROM asked ANTI JOIN (SELECT a.k FROM " + pairs + ") s ON id = s.k",
+    {{"1"}, {"2"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}},
+    true);
 }

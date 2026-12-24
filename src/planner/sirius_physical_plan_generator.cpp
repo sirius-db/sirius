@@ -31,9 +31,12 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/list.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/table_filter.hpp"
@@ -357,6 +360,11 @@ void populate_parquet_schema(sirius::op::scan::parquet_ingestible_table_info& ou
       dynamic_cast<duckdb::MultiFileBindData const*>(scan_op.bind_data.get())) {
     auto const& bind_data   = scan_op.bind_data->Cast<duckdb::MultiFileBindData>();
     info->partition_indices = bind_data.reader_bind.hive_partitioning_indexes;
+    for (std::size_t p = 0; p < bind_data.types.size(); ++p) {
+      if (bind_data.types[p].id() == duckdb::LogicalTypeId::SQLNULL) {
+        info->always_null_primary_indices.push_back(p);
+      }
+    }
     // Legacy options use ordinary schema positions; normalize them here.
     auto add_legacy_virtual = [&](duckdb::idx_t primary_idx,
                                   sirius::op::scan::scan_plan::parquet_virtual_column_kind kind) {
@@ -1377,7 +1385,9 @@ plan_lineage collect_semantic_lineage(op::sirius_physical_operator& node,
                                               info.projected_output_count,
                                               info.partition_indices,
                                               info.virtual_columns,
-                                              allow_metadata_only);
+                                              allow_metadata_only,
+                                              {},
+                                              info.always_null_primary_indices);
       scan.semantic_columns.assign(layout.data_columns.size(), false);
       for (std::size_t d = 0; d < layout.data_columns.size(); ++d)
         result.inputs.push_back({&scan, d});
@@ -1799,6 +1809,36 @@ void replace_with_gpu_values(duckdb::unique_ptr<sirius::op::sirius_physical_oper
   slot = std::move(gpu_values);
 }
 
+//! When a grouped aggregate merges partials early, from what the GPUs and the host hold before they
+//! spill. The test-only setting replaces that size. Zero never merges early.
+sirius::op::early_merge_limits early_merge_limits(duckdb::ClientContext& context)
+{
+  auto const sirius_ctx = context.registered_state
+                            ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                            : nullptr;
+  if (!sirius_ctx) { return {}; }
+  std::uint64_t memory = 0;
+  for (auto const& space : sirius_ctx->get_config().get_memory_space_configs()) {
+    if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+      memory += gpu->downgrade_trigger_threshold();
+    } else if (auto const* host =
+                 std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+      memory += host->downgrade_trigger_threshold();
+    }
+  }
+  // A merge holds its input, their concatenation and the result.
+  sirius::op::early_merge_limits limits{
+    .memory_bytes = memory,
+    .merge_bytes  = sirius_ctx->get_config().smallest_gpu_downgrade_threshold() / 16};
+  duckdb::Value setting;
+  if (context.TryGetCurrentSetting("early_grouped_merge_bytes", setting) && !setting.IsNull()) {
+    if (auto const bytes = setting.GetValue<std::uint64_t>(); bytes > 0) {
+      limits.memory_bytes = bytes;
+    }
+  }
+  return limits;
+}
+
 //! Replace a HASH_GROUP_BY slot with `GROUPED_AGGREGATE_MERGE → PARTITION → HASH_GROUP_BY →
 //! original_input`: the original stays the per-thread sink, PARTITION buckets for the merge.
 //! The aggregate's physical sidecar (narrow group keys, native aggregate outputs) is copied onto
@@ -1806,7 +1846,8 @@ void replace_with_gpu_values(duckdb::unique_ptr<sirius::op::sirius_physical_oper
 //! re-groups with raw key views so its output carriers equal the aggregate's.
 void wrap_hash_group_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
                         const sirius::operator_params& op_params,
-                        duckdb::SiriusContext* compressed_materialization_observer)
+                        duckdb::SiriusContext* compressed_materialization_observer,
+                        sirius::op::early_merge_limits early_merge)
 {
   wrap_above(slot, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> hgb_op) {
     auto* hgb_ptr = hgb_op.get();
@@ -1853,7 +1894,7 @@ void wrap_hash_group_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
     partition->children.push_back(std::move(hgb_op));
 
     // Bind merge sizing independently of the local aggregate's explicit key description.
-    sirius::op::bind_partition_input(*merge, *partition_ptr);
+    sirius::op::bind_partition_input(*merge, *partition_ptr, early_merge);
     merge->children.push_back(std::move(partition));
     return merge;
   });
@@ -2229,7 +2270,8 @@ void insert_gpu_pipeline_operators_recursive(
       break;
     }
     case sirius::op::SiriusPhysicalOperatorType::HASH_GROUP_BY:
-      wrap_hash_group_by(slot, op_params, compressed_materialization_observer);
+      wrap_hash_group_by(
+        slot, op_params, compressed_materialization_observer, early_merge_limits(context));
       break;
     case sirius::op::SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE:
       wrap_ungrouped_aggregate(slot);
@@ -2842,6 +2884,74 @@ bool has_delim_join(duckdb::LogicalOperator const& op)
   return false;
 }
 
+/// Types the untyped columns of Parquet scans as VARCHAR. A Parquet file can mark a column as
+/// always NULL (logical type UNKNOWN), and DuckDB binds it as SQLNULL. The scan does not read such
+/// a column but makes the NULLs, and refuses a file that does not mark it
+/// (check_always_null_column). Any other source of SQLNULL keeps its type, for
+/// refuse_untyped_columns(). Runs on Sirius's own copy of the plan, before its types are resolved.
+void type_untyped_parquet_columns(duckdb::LogicalOperator& op)
+{
+  auto const type_column = [](duckdb::LogicalType& type) {
+    if (type.id() == duckdb::LogicalTypeId::SQLNULL) { type = duckdb::LogicalType::VARCHAR; }
+  };
+  for (auto& child : op.children) {
+    type_untyped_parquet_columns(*child);
+  }
+  if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+    auto& get        = op.Cast<duckdb::LogicalGet>();
+    auto const& name = get.function.GetName();
+    // A pushed-down filter is typed by the bound column. An optional one, such as a Top-N bound,
+    // only saves work and goes; a scan with any other stays refused.
+    bool filtered = get.table_filters.HasMultiColumnFilters();
+    for (std::size_t i = 0; i < get.GetColumnIds().size(); ++i) {
+      duckdb::ProjectionIndex const index(i);
+      auto const filter = get.table_filters.TryGetFilterByColumnIndex(index);
+      if (!filter ||
+          get.GetColumnType(get.GetColumnIds()[i]).id() != duckdb::LogicalTypeId::SQLNULL) {
+        continue;
+      }
+      if (duckdb::ExpressionFilter::IsOptionalFilter(*filter)) {
+        get.table_filters.RemoveFilterByColumnIndex(index);
+      } else {
+        filtered = true;
+      }
+    }
+    if ((name == "read_parquet" || name == "parquet_scan") && !filtered) {
+      std::for_each(get.returned_types.begin(), get.returned_types.end(), type_column);
+    }
+  } else if (op.type == duckdb::LogicalOperatorType::LOGICAL_CTE_REF) {
+    auto& types = op.Cast<duckdb::LogicalCTERef>().chunk_types;
+    std::for_each(types.begin(), types.end(), type_column);
+  }
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    op, [](duckdb::unique_ptr<duckdb::Expression>* expression) {
+      duckdb::ExpressionIterator::VisitExpressionMutable<duckdb::BoundColumnRefExpression>(
+        *expression,
+        [](duckdb::BoundColumnRefExpression& ref, duckdb::unique_ptr<duckdb::Expression>&) {
+          if (ref.GetReturnType().id() == duckdb::LogicalTypeId::SQLNULL) {
+            ref.SetReturnType(duckdb::LogicalType::VARCHAR);
+          }
+        });
+    });
+}
+
+/// SQLNULL-typed columns (e.g. an uncast NULL in VALUES) have no cuDF representation:
+/// require_cudf_type() / fixed_width_byte_size() reject them at execution time, after the GPU plan
+/// is already running. Refusing the plan makes transparent execution fall back to DuckDB CPU. Runs
+/// before column-binding resolution, which fails on a reference that
+/// type_untyped_parquet_columns() typed over such a column.
+void refuse_untyped_columns(duckdb::LogicalOperator const& op)
+{
+  for (const auto& type : op.types) {
+    if (duckdb::TypeVisitor::Contains(type, duckdb::LogicalTypeId::SQLNULL)) {
+      throw duckdb::NotImplementedException("SQLNULL-typed column not supported");
+    }
+  }
+  for (auto const& child : op.children) {
+    refuse_untyped_columns(*child);
+  }
+}
+
 }  // namespace
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
@@ -2859,6 +2969,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
     SIRIUS_LOG_WARN("Not running the query on the GPU: {}", message);
     throw duckdb::NotImplementedException(message);
   }
+  type_untyped_parquet_columns(*op);
 
   auto& profiler = duckdb::QueryProfiler::Get(context);
 
@@ -2886,6 +2997,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
     auto timer = profiler.StartTimer<duckdb::MetricPhysicalPlannerResolveTypes>();
     op->ResolveOperatorTypes();
   }
+  refuse_untyped_columns(*op);
   {
     auto timer = profiler.StartTimer<duckdb::MetricPhysicalPlannerColumnBinding>();
     duckdb::ColumnBindingResolver resolver;
@@ -3094,16 +3206,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalOperator& op)
                    duckdb::LogicalOperatorToString(op.type));
   op.estimated_cardinality                                      = op.EstimateCardinality(context);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan = nullptr;
-
-  // SQLNULL-typed columns (e.g. an uncast NULL in VALUES) have no cuDF
-  // representation — require_cudf_type() / fixed_width_byte_size() reject them at
-  // execution time, after the GPU plan is already running. Reject the plan
-  // here instead so transparent execution falls back to DuckDB CPU.
-  for (const auto& type : op.types) {
-    if (duckdb::TypeVisitor::Contains(type, duckdb::LogicalTypeId::SQLNULL)) {
-      throw duckdb::NotImplementedException("SQLNULL-typed column not supported");
-    }
-  }
 
   switch (op.type) {
     case duckdb::LogicalOperatorType::LOGICAL_GET:

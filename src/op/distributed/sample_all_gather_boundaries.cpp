@@ -341,8 +341,8 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
   // other workers counted is not known yet; make() sizes this worker's ranges once it is.
   //
   // Every ORDER BY uses split_equal_keys::yes. Framed windows can instead cut on the
-  // partition keys alone and keep equal keys together. distribute_plan() rejects WINDOW
-  // before reaching its sort in either mode, so only sorts that split equal keys reach this hook.
+  // partition keys alone and keep equal keys together. distribute_plan() leaves the sort under a
+  // WINDOW to each worker in either mode, so only sorts that split equal keys reach this hook.
   auto summary_parts = request.num_parts;
   if (request.split_equal_keys && request.input.source() == exchange::input_source::planner) {
     auto const world = _service->world_size();

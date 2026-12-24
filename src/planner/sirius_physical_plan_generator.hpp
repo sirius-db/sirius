@@ -92,6 +92,15 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
                                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
                                                  std::uint64_t gpu_memory_budget = 0);
 
+/// Rewrite `t a JOIN t b ON a.k = b.k AND a.x <> b.x` below a SEMI or ANTI join, as in
+/// `outer.k IN (SELECT a.k FROM t a, t b WHERE ...)`, into one scan of `t` with
+/// `GROUP BY k HAVING min(x) <> max(x)`, in the optimized, unresolved plan. The subquery may join
+/// further tables on the key and may read nothing else of `t`. Returns the number of self-joins
+/// rewritten.
+std::size_t rewrite_self_joins_below_semi_joins(duckdb::ClientContext& context,
+                                                duckdb::Binder& binder,
+                                                duckdb::LogicalOperator& plan);
+
 /// Attribution attached to every scan contract created by one plan build.
 /// Execution-time plans carry a window id; plans built before an execution
 /// window carry a non-zero planning/finalize generation instead.
@@ -283,8 +292,8 @@ class sirius_physical_plan_generator {
   // plan_asof_join(duckdb::LogicalComparisonJoin &op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_comparison_join(
     duckdb::LogicalComparisonJoin& op);
-  //! Lowers distinct EXCEPT / INTERSECT to full-row deduplication over a null-safe ANTI / SEMI hash
-  //! join, and their ALL forms to tag, UNION ALL, per-group tag sums, and
+  //! Lowers distinct EXCEPT / INTERSECT to a null-safe ANTI / SEMI hash join over deduplicated
+  //! inputs, and their ALL forms to tag, UNION ALL, per-group tag sums, and
   //! `sirius_physical_replicate`.
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_except_intersect(
     duckdb::LogicalSetOperation& op);
@@ -310,19 +319,24 @@ class sirius_physical_plan_generator {
     std::size_t estimated_cardinality);
 
   //! `plan_dedup` keyed on every column of @p child, in order, with nothing carried: the
-  //! deduplication a distinct `UNION`, `EXCEPT` or `INTERSECT` applies to its result.
+  //! deduplication of a distinct `UNION`'s result, and of a distinct `EXCEPT` or `INTERSECT`'s
+  //! inputs.
   static duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_full_row_dedup(
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
     std::size_t estimated_cardinality);
 
-  //! Whether `plan_union` / `plan_except_intersect` end the plan of @p op with
-  //! `plan_full_row_dedup`, so its rows are already distinct. A `LogicalDistinct` over such a set
-  //! operation emits no second deduplication.
+  //! Whether the plan `plan_union` / `plan_except_intersect` make for @p op emits distinct rows. A
+  //! `LogicalDistinct` over such a set operation emits no second deduplication.
   static bool set_operation_deduplicates(duckdb::LogicalSetOperation const& op) noexcept;
 
   //! Whether every row @p op produces is distinct because, below any identity projections, it is
   //! a set operation for which `set_operation_deduplicates` holds.
   static bool input_rows_are_distinct(duckdb::LogicalOperator const& op);
+
+  //! Whether `plan_except_intersect` leaves its input @p op as it is: `input_rows_are_distinct`
+  //! holds, or @p op is, below any identity projections, a DISTINCT on every column or an aggregate
+  //! with one grouping set.
+  static bool set_operation_input_is_distinct(duckdb::LogicalOperator const& op);
 
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> try_plan_dense_count_join(
     duckdb::LogicalAggregate& op);

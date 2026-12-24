@@ -18,10 +18,12 @@
 
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/contained_aggregate_sharing.hpp"
 #include "planner/delim_cte_proof.hpp"
 #include "planner/delim_cte_rewrites.hpp"
 #include "planner/equal_join_sharing.hpp"
 #include "planner/mark_join_conversion.hpp"
+#include "planner/scalar_aggregate_merge.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
@@ -305,6 +307,21 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   // before the proofs, which describe the plan the built-in optimizers will receive. A query that
   // Sirius turns down later is planned again without the rewrites (`mark_plan_rewritten`).
   if (headed_to_gpu && rewrite_delim_ctes(input, plan)) { conn_state->mark_plan_rewritten(); }
+  if (headed_to_gpu) {
+    try {
+      auto& binder = input.optimizer.binder;
+      if (sirius::planner::merge_scalar_aggregates(context, binder, plan) > 0) {
+        conn_state->mark_plan_rewritten();
+      }
+      if (sirius::planner::share_contained_aggregates(context, binder, plan) > 0) {
+        conn_state->mark_plan_rewritten();
+      }
+    } catch (std::exception& e) {
+      conn_state->mark_plan_rewritten();
+      SIRIUS_LOG_DEBUG("Stopped sharing scans between aggregates: {}",
+                       sirius::sanitized_message(e));
+    }
+  }
   // DuckDB clears its delim-CTE restriction proof before this hook runs, and never sets it for
   // Parquet scans. Re-derive it before the built-in optimizers restructure the delim CTEs; the
   // optimizer hook keeps it only together with the plan of this same run.
@@ -536,8 +553,10 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
        plan_optimization_enabled(context, &sirius::operator_params::enable_exists_minmax_rewrite),
        &exists_rewrites,
        [&](plan_ptr& p) {
-         return sirius::planner::rewrite_correlated_inequality_exists(
-           context, input.optimizer.binder, p, gpu_memory_budget(context));
+         return sirius::planner::rewrite_self_joins_below_semi_joins(
+                  context, input.optimizer.binder, *p) +
+                sirius::planner::rewrite_correlated_inequality_exists(
+                  context, input.optimizer.binder, p, gpu_memory_budget(context));
        }},
       {"subquery aggregate reuse",
        plan_optimization_enabled(context,
@@ -594,7 +613,10 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
        &shared_joins,
        [&](plan_ptr& p) {
          sirius::planner::convert_mark_joins(context, p);
-         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
+         // Aggregates first: their result is smaller than the joins they read.
+         auto const aggregates =
+           sirius::planner::share_equal_aggregates(context, input.optimizer.binder, p);
+         return aggregates + sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
        }},
     }};
     auto copy = run_optimizer_passes<plan_ptr>(

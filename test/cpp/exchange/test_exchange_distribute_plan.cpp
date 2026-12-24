@@ -34,6 +34,7 @@
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "operator/sort_range_test_utils.hpp"
 #include "planner/build_side_choice.hpp"
 #include "planner/distributed_plan.hpp"
@@ -1102,6 +1103,98 @@ TEST_CASE("instantiate_plan gives a range-exchanged sort the description's sampl
   CHECK(sample_bytes(mine) == 4096);
 }
 
+TEST_CASE("distribute_plan exchanges the input rows of aggregates whose partials cannot be sent",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+
+  SECTION("a grouped STDDEV_SAMP's rows meet by group key, below the partial")
+  {
+    auto plans = plan_on_every_worker(f, "SELECT v, stddev_samp(k) FROM big GROUP BY v", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    auto* partial = find(*plans[0], T::HASH_GROUP_BY);
+    REQUIRE(partial);
+    auto const* sink = sink_below(*partial);
+    REQUIRE(sink);
+    CHECK(sink->spec().routing == exchange_spec::mode::hash);
+    CHECK(sink->spec().key_columns ==
+          partial->Cast<sirius::op::sirius_physical_grouped_aggregate>().group_idx);
+  }
+
+  SECTION("an ungrouped COUNT(DISTINCT)'s rows are gathered, below the partial")
+  {
+    auto plans = plan_on_every_worker(f, "SELECT count(DISTINCT k), sum(v) FROM big", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    auto* partial = find(*plans[0], T::UNGROUPED_AGGREGATE);
+    REQUIRE(partial);
+    auto const* sink = sink_below(*partial);
+    REQUIRE(sink);
+    CHECK(sink->spec().routing == exchange_spec::mode::gather);
+  }
+}
+
+TEST_CASE("an ungrouped COUNT(DISTINCT) is grouped by its value when workers share the query",
+          "[exchange][planner]")
+{
+  using mode = exchange_spec::mode;
+  fixture f;
+  // The routing of each exchange that @p sql needs, in the order the plan's walk makes them.
+  auto const routings = [&](std::string const& sql) {
+    sirius::planner::plan_description description;
+    std::ignore = f.lowered(sql, true, &description);
+    std::vector<mode> found;
+    for (auto const& exchange : description.exchanges) {
+      found.push_back(exchange.spec.routing);
+    }
+    return found;
+  };
+  auto const share = [&] {
+    REQUIRE_FALSE(f.con->Query("SET sirius_exchange_worker = 0")->HasError());
+    REQUIRE_FALSE(
+      f.con->Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
+  };
+
+  SECTION("groups meet by value, and each worker sends one row of counts and sums")
+  {
+    share();
+    auto const beside = GENERATE(as<std::string>{},
+                                 "",
+                                 ", count(DISTINCT k)",
+                                 ", count(*), count(v), count(*) FILTER (WHERE v > 1)",
+                                 ", sum(v), sum(v::INTEGER), sum(v::DECIMAL(7, 2))",
+                                 ", avg(v), avg(k) FILTER (WHERE v > 1), min(v), max(v)");
+    CAPTURE(beside);
+    CHECK(routings("SELECT count(DISTINCT k)" + beside + " FROM big") ==
+          std::vector{mode::hash, mode::gather});
+  }
+
+  SECTION("the input rows are gathered where the aggregate is not split")
+  {
+    share();
+    auto const aggregates = GENERATE(as<std::string>{},
+                                     "count(DISTINCT k), count(DISTINCT v)",
+                                     "count(DISTINCT k) FILTER (WHERE v > 1)",
+                                     "count(DISTINCT k), stddev_samp(v)",
+                                     "count(DISTINCT k), sum(v::HUGEINT)",
+                                     "count(DISTINCT k), sum(v::DOUBLE)",
+                                     "count(DISTINCT k), avg(v::FLOAT)",
+                                     "count(DISTINCT k), sum(v > 1)");
+    CAPTURE(aggregates);
+    CHECK(routings("SELECT " + aggregates + " FROM big") == std::vector{mode::gather});
+  }
+
+  SECTION("one process keeps its set of values")
+  {
+    auto p = f.lowered("SELECT count(DISTINCT k) FROM big");
+    CHECK(find(*p, T::HASH_GROUP_BY) == nullptr);
+  }
+}
+
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
@@ -1123,45 +1216,133 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
                Catch::Matchers::ContainsSubstring("COUNT(DISTINCT) with grouping sets"));
   }
 
+  SECTION("STDDEV_SAMP with grouping sets")
+  {
+    auto p = f.lowered("SELECT v, stddev_samp(k) FROM big GROUP BY GROUPING SETS ((v), ())");
+    CHECK_THAT(refused(std::move(p)), Catch::Matchers::ContainsSubstring("with grouping sets"));
+  }
+
   SECTION("a nested column crossing an exchange")
   {
-    // An ungrouped COUNT(DISTINCT)'s partial is a LIST; a grouped STDDEV_SAMP's a STRUCT.
-    auto const sql = GENERATE(as<std::string>{},
-                              "SELECT count(DISTINCT k) FROM big",
-                              "SELECT v, stddev_samp(k) FROM big GROUP BY v");
-    CHECK_THAT(refused(f.lowered(sql)),
+    CHECK_THAT(refused(f.lowered("SELECT a.k, b.l FROM big a JOIN (SELECT v, list(k) AS l FROM "
+                                 "big2 GROUP BY v) b ON a.k = b.v")),
                Catch::Matchers::ContainsSubstring("an exchange of a column"));
   }
 
   SECTION("an operator it has no placement for")
   {
-    CHECK_THAT(refused(f.lowered("SELECT k FROM big UNION SELECT k FROM big2")),
+    CHECK_THAT(refused(f.lowered("SELECT k FROM big EXCEPT ALL SELECT k FROM big2")),
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
   }
+}
 
-  SECTION("a framed window is refused before its sort in either boundary mode")
+TEST_CASE("distribute_plan brings each window's groups together below its own exchange",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+
+  SECTION("a window that hashes its groups")
   {
-    // Full-key cuts can split equal keys. Only the partition-key mode keeps them together.
-    // Neither sort should reach the distributed boundary hook.
+    auto const sql = GENERATE(as<std::string>{},
+                              "SELECT k, rank() OVER (PARTITION BY v ORDER BY k) FROM big",
+                              "SELECT k, sum(k) OVER (PARTITION BY v ORDER BY k "
+                              "ROWS UNBOUNDED PRECEDING) FROM big");
+    CAPTURE(sql);
+    auto plans = plan_on_every_worker(f, sql, 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    auto* window = find(*plans[0], T::WINDOW);
+    REQUIRE(window);
+    auto* partition = find(*window, T::PARTITION);
+    REQUIRE(partition);
+    auto const* sink = sink_below(*partition);
+    REQUIRE(sink);
+    CHECK(sink->spec().routing == exchange_spec::mode::hash);
+    CHECK(sink->spec().key_columns ==
+          window->Cast<sirius::op::sirius_physical_window>().partition_columns());
+    // The window's exchange and the gather of the result.
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 2);
+  }
+
+  SECTION("a framed window, whose sort stays inside each worker in either boundary mode")
+  {
     auto const full_key = GENERATE(true, false);
     CAPTURE(full_key);
     std::string const sql =
       "SELECT sum(k) OVER (PARTITION BY v ORDER BY k "
       "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM big";
-    auto p       = f.lowered(sql, full_key);
-    auto* window = find(*p, T::WINDOW);
+    std::vector<plan> plans;
+    for (worker_t r = 0; r < 2; ++r) {
+      plans.push_back(f.lowered(sql, full_key));
+    }
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    auto* window = find(*plans[0], T::WINDOW);
     REQUIRE(window);
-    auto* merge = find(*window, T::MERGE_SORT);
-    REQUIRE(merge);
-    auto* sample = find(*merge, T::SORT_SAMPLE);
+    auto* sample = find(*window, T::SORT_SAMPLE);
     REQUIRE(sample);
-    auto const& sort_sample = sample->Cast<sirius::op::sirius_physical_sort_sample>();
-    using sirius::op::split_equal_keys;
-    CHECK(sort_sample.split_equal_keys() ==
-          (full_key ? split_equal_keys::yes : split_equal_keys::no));
-    CHECK(sort_sample.boundary_key_count() == (full_key ? 2U : 1U));
-    CHECK_THAT(refused(std::move(p)),
-               Catch::Matchers::ContainsSubstring("distributed execution does not support WINDOW"));
+    CHECK(sample->Cast<sirius::op::sirius_physical_sort_sample>().boundary_key_count() ==
+          (full_key ? 2U : 1U));
+    // The window's exchange is below its ORDER_BY, and none is between its sort's stages.
+    auto* order = find(*window, T::ORDER_BY);
+    REQUIRE(order);
+    auto const* sink = sink_below(*order);
+    REQUIRE(sink);
+    CHECK(sink->spec().routing == exchange_spec::mode::hash);
+    CHECK(sink->spec().key_columns ==
+          window->Cast<sirius::op::sirius_physical_window>().partition_columns());
+    CHECK(find_all(*window, T::EXCHANGE_SINK).size() == 1);
+  }
+
+  SECTION("without a PARTITION BY the input is gathered, and the result already is on worker 0")
+  {
+    auto const sql = GENERATE(as<std::string>{},
+                              "SELECT k, rank() OVER (ORDER BY k) FROM big",
+                              "SELECT sum(k) OVER (ORDER BY k "
+                              "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM big");
+    CAPTURE(sql);
+    auto plans = plan_on_every_worker(f, sql, 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    CHECK(plans[0]->type != T::EXCHANGE_SOURCE);
+    auto* window = find(*plans[0], T::WINDOW);
+    REQUIRE(window);
+    auto const sinks = find_all(*window, T::EXCHANGE_SINK);
+    REQUIRE(sinks.size() == 1);
+    CHECK(sinks[0]->Cast<sirius::op::sirius_physical_exchange_sink>().spec().routing ==
+          exchange_spec::mode::gather);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 1);
+  }
+
+  SECTION("windows over different keys each get an exchange on their own")
+  {
+    auto plans = plan_on_every_worker(f,
+                                      "SELECT rank() OVER (PARTITION BY v ORDER BY k), "
+                                      "rank() OVER (PARTITION BY k ORDER BY v) FROM big",
+                                      2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    auto const windows = find_all(*plans[0], T::WINDOW);
+    REQUIRE(windows.size() == 2);
+    std::vector<std::vector<int>> keys;
+    for (auto* window : windows) {
+      auto* partition = find(*window, T::PARTITION);
+      REQUIRE(partition);
+      auto const* sink = sink_below(*partition);
+      REQUIRE(sink);
+      CHECK(sink->spec().routing == exchange_spec::mode::hash);
+      CHECK(sink->spec().key_columns ==
+            window->Cast<sirius::op::sirius_physical_window>().partition_columns());
+      keys.push_back(sink->spec().key_columns);
+    }
+    CHECK(keys[0] != keys[1]);
+  }
+
+  SECTION("an input already on worker 0 is not exchanged again")
+  {
+    auto plans = plan_on_every_worker(
+      f, "SELECT s, rank() OVER (ORDER BY s) FROM (SELECT sum(k) AS s FROM big) t", 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    REQUIRE(find(*plans[0], T::WINDOW));
+    // The aggregate's gather is the only exchange.
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 1);
   }
 }
 
@@ -1174,7 +1355,7 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
     // Worker 0 refuses its plan; worker 1 plans a supported one and waits for worker 0's
     // description.
     std::vector<plan> plans;
-    plans.push_back(f.lowered("SELECT k FROM big UNION SELECT k FROM big2"));
+    plans.push_back(f.lowered("SELECT k FROM big EXCEPT ALL SELECT k FROM big2"));
     plans.push_back(f.lowered("SELECT k FROM big"));
     auto const start  = std::chrono::steady_clock::now();
     auto const errors = distribute(plans, c, f);
@@ -1198,6 +1379,61 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   // The next query plans on both workers.
   auto plans = plan_on_every_worker(f, "SELECT k FROM big", 2);
   CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
+}
+
+TEST_CASE("distribute_plan leaves a UNION's arms where they are", "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+
+  SECTION("arms spread across the workers: only the result is gathered")
+  {
+    auto plans =
+      plan_on_every_worker(f, "SELECT k FROM big UNION ALL SELECT k FROM big2 WHERE v = 1", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    CHECK(plans[0]->type == T::EXCHANGE_SOURCE);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 1);
+  }
+
+  SECTION("every arm on worker 0: nothing more is exchanged")
+  {
+    auto plans =
+      plan_on_every_worker(f, "SELECT sum(k) FROM big UNION ALL SELECT sum(k) FROM big2", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    CHECK(plans[0]->type != T::EXCHANGE_SOURCE);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 2);
+  }
+
+  SECTION("an arm on worker 0 beside a spread one: the result is spread")
+  {
+    auto plans =
+      plan_on_every_worker(f, "SELECT sum(k) FROM big UNION ALL SELECT k FROM big2 WHERE v = 1", 2);
+    for (auto const& error : distribute(plans, c, f)) {
+      CHECK(error.empty());
+    }
+    CHECK(plans[0]->type == T::EXCHANGE_SOURCE);
+    CHECK(find_all(*plans[0], T::EXCHANGE_SINK).size() == 2);
+  }
+}
+
+TEST_CASE("distribute_plan exchanges a distinct UNION's rows above its arms", "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT k FROM big UNION SELECT k FROM big2", 2);
+  REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+  auto* partition = find(*plans[0], T::PARTITION);
+  REQUIRE(partition);
+  auto const* sink = sink_below(*partition);
+  REQUIRE(sink);
+  CHECK(sink->spec().routing == exchange_spec::mode::hash);
+  auto* arms = find(*partition, T::UNION);
+  REQUIRE(arms);
+  CHECK(find(*arms, T::EXCHANGE_SINK) == nullptr);
 }
 
 TEST_CASE("the workers build one worker's description, and compare it before any of them runs",

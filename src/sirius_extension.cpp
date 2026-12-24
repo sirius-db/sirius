@@ -840,8 +840,16 @@ std::unique_ptr<sirius::op::scan::parquet_ingestible_table_info> build_parquet_p
   using sirius::op::scan::parquet_ingestible_table_info;
   auto desc = scan_mgr.describe_parquet(file_paths.front());
   std::vector<std::string> schema_names(desc.names.begin(), desc.names.end());
-  auto keep            = resolve_pin_kept_indices(schema_names, cols);
-  bool const is_subset = cols && !cols->empty();
+  auto keep = resolve_pin_kept_indices(schema_names, cols);
+  // A scan makes the NULLs of a column stored without a type and never reads it, so a pin does not
+  // hold one.
+  bool const untyped = std::erase_if(keep, [&](auto idx) {
+                         return desc.return_types[idx].id() == LogicalTypeId::SQLNULL;
+                       }) > 0;
+  if (keep.empty()) {
+    throw BinderException("pin_table: every selected column is always NULL in the file");
+  }
+  bool const is_subset = untyped || (cols && !cols->empty());
 
   auto info                 = std::make_unique<parquet_ingestible_table_info>();
   info->resolved_file_paths = file_paths;
@@ -4039,6 +4047,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::DOUBLE,
                     Value::DOUBLE(pushdown_defaults.min_rows_per_key),
                     SetPartialAggregateMinRowsPerKey);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "early_grouped_merge_bytes",
+                    "memory that decides when a grouped aggregate merges partials while more "
+                    "arrive; 0 takes that of the GPUs and the host",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0));
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_subquery_key_carry",

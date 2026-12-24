@@ -7,6 +7,8 @@ target_sources(
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
           delim_cte_rewrites.cpp
+          contained_aggregate_sharing.cpp
+          early_plan_rewrite.cpp
           equal_join_sharing.cpp
           late_mat_plan_pass.cpp
           dynamic_filter/build_filter_evidence.cpp
@@ -23,6 +25,7 @@ target_sources(
           query.cpp
           query_index.cpp
           scan_column_origin.cpp
+          scalar_aggregate_merge.cpp
           subquery_aggregate_reuse.cpp
           sirius_physical_plan_generator.cpp
           substrait_scan_ranges.cpp
@@ -53,4 +56,5 @@ target_sources(
           sirius_plan_set_operation.cpp
           sirius_plan_sort_exchange.cpp
           sirius_plan_top_n.cpp
-          sirius_plan_window.cpp)
+          sirius_plan_window.cpp
+          ungrouped_distinct_split.cpp)

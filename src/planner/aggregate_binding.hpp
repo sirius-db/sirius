@@ -115,4 +115,17 @@ enum class sum_grouping : std::uint8_t {
  */
 [[nodiscard]] char const* sum_blocker(duckdb::LogicalType const& argument, sum_grouping grouping);
 
+/**
+ * @brief Whether the GPU can compute @p aggregate with a FILTER clause, which it does by turning
+ * the rows the FILTER drops into NULL inputs.
+ *
+ * That takes an unordered aggregate that skips NULLs. COUNT(DISTINCT) is one: its COLLECT_SET
+ * excludes NULLs, so the masked rows never reach the set. The GPU runs no other DISTINCT aggregate.
+ * The input must not be nested, such as the STRUCT of COUNT(DISTINCT (a, b)): the GPU evaluator has
+ * no scalar of a nested type for the NULL.
+ *
+ * @param aggregate The aggregate; a FILTER it has already is not looked at
+ */
+[[nodiscard]] bool supports_aggregate_filter(duckdb::BoundAggregateExpression const& aggregate);
+
 }  // namespace sirius::planner

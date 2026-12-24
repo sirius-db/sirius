@@ -16,6 +16,10 @@
 
 #pragma once
 
+#include "op/partition/early_merge_schedule.hpp"
+
+#include <cstdint>
+
 namespace sirius::op {
 class sirius_physical_partition;
 
@@ -39,7 +43,10 @@ void bind_partition_inputs(sirius_physical_nested_loop_join& join,
 void bind_partition_inputs(sirius_physical_dense_count_join& join,
                            sirius_physical_partition& preserved,
                            sirius_physical_partition& counted);
+/// With a nonzero early_merge.memory_bytes, @p input can start before it is complete and merge
+/// partials while more arrive (sirius_physical_partition::allow_early_merge()).
 void bind_partition_input(sirius_physical_grouped_aggregate_merge& merge,
-                          sirius_physical_partition& input);
+                          sirius_physical_partition& input,
+                          early_merge_limits early_merge = {});
 
 }  // namespace sirius::op

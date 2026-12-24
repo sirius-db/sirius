@@ -174,16 +174,32 @@ void bind_partition_inputs(sirius_physical_dense_count_join& join,
 }
 
 void bind_partition_input(sirius_physical_grouped_aggregate_merge& merge,
-                          sirius_physical_partition& input)
+                          sirius_physical_partition& input,
+                          early_merge_limits early_merge)
 {
-  input.set_input_barrier(input.is_size_estimation_enabled() ? MemoryBarrierType::PARTIAL
-                                                             : MemoryBarrierType::FULL);
-  partition_exchange::bind({&input}, 0, false, [&merge](auto const& stats, bool) {
-    auto strategy =
-      merge.get_partition_strategy({stats[0].bytes, false, false, stats[0].bytes, stats[0].rows});
-    install_placement(merge, strategy);
-    return hash_layouts(1, merge);
-  });
+  bool const estimates = input.is_size_estimation_enabled();
+  if (early_merge.memory_bytes > 0 && !estimates && merge.supports_early_merge()) {
+    input.allow_early_merge(merge, early_merge);
+  }
+  input.set_input_barrier(estimates || input.may_merge_early() ? MemoryBarrierType::PARTIAL
+                                                               : MemoryBarrierType::FULL);
+  partition_exchange::bind(
+    {&input}, 0, false, [&merge, &input, early_merge](auto const& stats, bool) {
+      bool const early = input.may_merge_early() && !stats[0].complete;
+      auto bytes       = stats[0].bytes;
+      auto rows        = stats[0].rows;
+      if (early && bytes > 0) {
+        // The real size is not known. Merging keeps what the partitions hold near the memory, so
+        // the count is the one for an input of that size.
+        auto const growth = std::max<uint64_t>(1, early_merge.memory_bytes / bytes);
+        bytes             = memory::saturating_mul(bytes, growth);
+        rows              = memory::saturating_mul(rows, growth);
+      }
+      auto const strategy = merge.get_partition_strategy({bytes, false, false, bytes, rows});
+      install_placement(merge, strategy);
+      if (early) { input.start_early_merges(merge.placement()->num_partitions()); }
+      return hash_layouts(1, merge);
+    });
 }
 
 }  // namespace sirius::op

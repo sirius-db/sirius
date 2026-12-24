@@ -21,10 +21,16 @@
 #include "operator/operator_test_utils.hpp"
 #include "spill_io_test_context.hpp"
 
+#include <cudf/aggregation.hpp>
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/column_data_buffer.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/hashing.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -55,10 +61,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -1087,4 +1096,89 @@ TEST_CASE("spill IO: direct disk decode rejects a truncated header or payload",
   CHECK(fs::exists(path));
   disk.reset();
   CHECK_FALSE(fs::exists(path));
+}
+
+/// Text over the sizes where its nvCOMP payload passes 2 GiB and 4 GiB. A payload that does not fit
+/// a cuDF column must be refused, not stored cut. Hidden: it needs over 30 GB of free GPU memory
+/// and 24 GiB of host memory. SPILL_TEXT_GB lists other sizes.
+TEST_CASE("spill compression: text whose payload passes 2 and 4 GiB", "[.large_payload]")
+{
+  scoped_settings settings(enabled_settings());
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .track_reservation_per_stream(false)
+    .set_gpu_usage_limit(120ull << 30)
+    .set_reservation_fraction_per_gpu(0.9)
+    .set_per_numa_region_capacity(24ull << 30)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(0.9);
+  sirius::memory::sirius_memory_reservation_manager mgr(builder.build());
+  auto* gpu  = mgr.get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto* host = mgr.get_memory_space(cucascade::memory::Tier::HOST, 0);
+  rmm::cuda_stream stream;
+  cucascade::representation_converter_registry registry;
+  sirius::register_compression_converters(registry);
+  auto const mr = utils::get_resource_ref(*gpu);
+
+  std::vector<char> tile(64ull << 20);
+  std::mt19937_64 rng(42);
+  for (auto& c : tile) {
+    c = static_cast<char>('A' + rng() % 32);
+  }
+  char const* sizes = std::getenv("SPILL_TEXT_GB");
+  std::istringstream list(sizes ? sizes : "3 5 7.5");
+  for (double gb; list >> gb;) {
+    auto const rows  = static_cast<cudf::size_type>(gb * 1e9 / 100);
+    auto const bytes = static_cast<std::size_t>(rows) * 100;
+    auto chars       = sirius::make_column_data_buffer(bytes, stream, mr);
+    for (std::size_t at = 0; at < bytes; at += tile.size()) {
+      REQUIRE(cudaMemcpyAsync(static_cast<char*>(chars.data()) + at,
+                              tile.data(),
+                              std::min(tile.size(), bytes - at),
+                              cudaMemcpyHostToDevice,
+                              stream.value()) == cudaSuccess);
+    }
+    stream.synchronize();
+    cudf::numeric_scalar<std::int64_t> const zero(0, true, stream);
+    cudf::numeric_scalar<std::int64_t> const step(100, true, stream);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      cudf::make_strings_column(rows,
+                                cudf::sequence(rows + 1, zero, step, stream, mr),
+                                sirius::strings_data_buffer(std::move(chars)),
+                                0,
+                                cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
+    cucascade::gpu_table_representation const source(
+      std::make_unique<cudf::table>(std::move(columns)), *gpu, stream);
+    auto const hash = [&](cudf::table_view const& v) {
+      return cudf::hashing::xxhash_64(v, cudf::DEFAULT_HASH_SEED, stream, mr);
+    };
+    auto const before = hash(source.get_table_view());
+    std::unique_ptr<sirius::compressed_host_representation> packed;
+    try {
+      packed = registry.convert<sirius::compressed_host_representation>(source, host, stream);
+    } catch (std::exception const& e) {
+      std::printf("TEXT %.1f GB: encode refused: %s\n", gb, e.what());
+      continue;
+    }
+    std::printf("TEXT %.1f GB: stored %.3f GB\n", gb, packed->get_size_in_bytes() / 1e9);
+    std::fflush(stdout);
+    auto back         = registry.convert<cucascade::gpu_table_representation>(*packed, gpu, stream);
+    auto const after  = hash(back->get_table_view());
+    auto const differ = cudf::binary_operation(before->view(),
+                                               after->view(),
+                                               cudf::binary_operator::NOT_EQUAL,
+                                               cudf::data_type{cudf::type_id::BOOL8},
+                                               stream,
+                                               mr);
+    auto const wrong  = cudf::reduce(differ->view(),
+                                    *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+                                    cudf::data_type{cudf::type_id::INT64},
+                                    stream,
+                                    mr);
+    auto const n = static_cast<cudf::numeric_scalar<std::int64_t> const&>(*wrong).value(stream);
+    std::printf("TEXT %.1f GB: %ld of %d rows wrong\n", gb, static_cast<long>(n), rows);
+    std::fflush(stdout);
+    CHECK(n == 0);
+  }
 }
