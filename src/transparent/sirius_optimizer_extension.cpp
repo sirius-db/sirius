@@ -594,7 +594,10 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
        &shared_joins,
        [&](plan_ptr& p) {
          sirius::planner::convert_mark_joins(context, p);
-         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
+         // Aggregates first: their result is smaller than the joins they read.
+         auto const aggregates =
+           sirius::planner::share_equal_aggregates(context, input.optimizer.binder, p);
+         return aggregates + sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
        }},
     }};
     auto copy = run_optimizer_passes<plan_ptr>(
