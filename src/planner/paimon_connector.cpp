@@ -545,6 +545,9 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
       if (merge && !plan->partition_pruned_empty) {
         // admit_paimon_query (source_handles) guarantees max_live_groups >= 1.
         if (!data.max_live_groups) throw std::logic_error("Missing Paimon live group share");
+        // A merge split wider than the file-handle share or whole-split capacity
+        // can never run natively. Decline before execution so the original bound
+        // DuckDB plan can run when fallback is enabled.
         try {
           limits.files = merge_width(*plan, limits.handle_share);
         } catch (paimon_planning_error const& error) {
