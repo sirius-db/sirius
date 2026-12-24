@@ -27,8 +27,10 @@
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/planner/operator/logical_projection.hpp>
 #include <duckdb/planner/planner.hpp>
 
 #include <cstddef>
@@ -156,8 +158,9 @@ struct delim_rewrites_fixture {
           "INSERT INTO suppliers SELECT range, range % 25 FROM range(200)",
           "CREATE TABLE customers (ck INTEGER, c_nk INTEGER, c_wide_nk BIGINT)",
           "INSERT INTO customers SELECT range, range % 25, range % 25 FROM range(1000)",
-          "CREATE TABLE sales (s_sk INTEGER, s_ck INTEGER, amount INTEGER)",
-          "INSERT INTO sales SELECT range % 200, range % 1000, range % 17 FROM range(5000)"}) {
+          "CREATE TABLE sales (s_sk INTEGER, s_ck INTEGER, amount INTEGER, sale_date DATE)",
+          "INSERT INTO sales SELECT range % 200, range % 1000, range % 17, "
+          "DATE '1994-01-01' + (range % 730)::INTEGER FROM range(5000)"}) {
       auto result = con->Query(sql);
       INFO(sql);
       REQUIRE_FALSE(result->HasError());
@@ -413,23 +416,23 @@ TEST_CASE_METHOD(
 
   check_nested("[1.0, 2.0]::DOUBLE[]",
                "[1.0, 2.0]::DOUBLE[]",
-               "list_extract(getvariable('a'), 1) + sa.amount > 0",
-               "list_extract(getvariable('b'), 1) + sa.amount > 0",
+               "list_contains(getvariable('a'), sa.amount::DOUBLE)",
+               "list_contains(getvariable('b'), sa.amount::DOUBLE)",
                1);
   check_nested("[1.0, 0.0]::DOUBLE[]",
                "[1.0, '-0.0'::DOUBLE]::DOUBLE[]",
-               "sa.amount / list_extract(getvariable('a'), 2) > 0",
-               "sa.amount / list_extract(getvariable('b'), 2) > 0",
+               "list_contains(getvariable('a'), sa.amount::DOUBLE)",
+               "list_contains(getvariable('b'), sa.amount::DOUBLE)",
                0);
   check_nested("[INTERVAL 1 MONTH]",
                "[INTERVAL 1 MONTH]",
-               "list_extract(getvariable('a'), 1) IS NOT NULL",
-               "list_extract(getvariable('b'), 1) IS NOT NULL",
+               "getvariable('a') IS NOT NULL",
+               "getvariable('b') IS NOT NULL",
                1);
   check_nested("[INTERVAL 1 MONTH]",
                "[INTERVAL 30 DAY]",
-               "list_extract(getvariable('a'), 1) IS NOT NULL",
-               "list_extract(getvariable('b'), 1) IS NOT NULL",
+               "getvariable('a') IS NOT NULL",
+               "getvariable('b') IS NOT NULL",
                0);
   check_nested(
     "NULL::DOUBLE[]", "NULL::DOUBLE[]", "getvariable('a') IS NULL", "getvariable('b') IS NULL", 1);
@@ -553,7 +556,7 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
 }
 
 TEST_CASE_METHOD(delim_rewrites_fixture,
-                 "delim rewrites - an EXISTS declines a throwing condition with swapped operands",
+                 "delim rewrites - an EXISTS declines throwing predicates and projections",
                  "[delim_cte_rewrites][plan]")
 {
   auto const with_cond = [](std::string const& cond) {
@@ -568,12 +571,12 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   std::string const ab = "(sa.s_sk = 1 OR CAST(sa.amount AS TINYINT) > sa.s_ck)";
   std::string const ba = "(CAST(sa.amount AS TINYINT) > sa.s_ck OR sa.s_sk = 1)";
 
-  // Same order: answered from the aggregate.
+  // Throwing predicates decline in both same and swapped operand order.
   auto const same = bound(*con, twin(ab, ab), {.exists = true});
   INFO(same.text);
-  CHECK(same.exists_answered == 1);
+  CHECK(same.exists_answered == 0);
+  CHECK(same.mark_joins == 1);
 
-  // Swapped order: kept as an EXISTS.
   auto const before = bound(*con, twin(ab, ba), {});
   auto const after  = bound(*con, twin(ab, ba), {.exists = true});
   INFO(after.text);
@@ -588,13 +591,12 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   INFO(safe.text);
   CHECK(safe.exists_answered == 1);
 
-  // Separate filter predicates whose relative order around a throwing cast differs decline so
-  // the aggregate's earlier guard cannot suppress the EXISTS side's conversion error.
+  // Separate filter predicates around a throwing cast decline in both orders.
   std::string const guard_first = "sa.s_ck % 1000 <= 100 AND CAST(sa.s_ck AS TINYINT) > sa.amount";
   std::string const cast_first  = "CAST(sa.s_ck AS TINYINT) > sa.amount AND sa.s_ck % 1000 <= 100";
   auto const same_filter_order  = bound(*con, twin(guard_first, guard_first), {.exists = true});
   INFO(same_filter_order.text);
-  CHECK(same_filter_order.exists_answered == 1);
+  CHECK(same_filter_order.exists_answered == 0);
 
   auto const swapped_filter_sql = twin(guard_first, cast_first);
   auto const swapped_filter     = bound(*con, swapped_filter_sql, {.exists = true});
@@ -604,6 +606,154 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   REQUIRE(result->HasError());
   INFO(result->GetError());
   REQUIRE(result->GetErrorType() == ExceptionType::CONVERSION);
+
+  // A throwing projection inside EXISTS declines so dropping the EXISTS subtree cannot suppress
+  // its conversion error.
+  auto const throwing_proj_sql =
+    twin_query("(SELECT sum(sa.amount)" + rows() + ")",
+               "EXISTS (SELECT CAST(sa.s_ck AS TINYINT)" + rows() + ")");
+  auto const throwing_proj = bound(*con, throwing_proj_sql, {.exists = true});
+  INFO(throwing_proj.text);
+  CHECK(throwing_proj.exists_answered == 0);
+  CHECK(throwing_proj.mark_joins == 1);
+
+  // A throwing projection only inside the aggregate subquery declines (with a non-throwing control
+  // that still rewrites), exercising the aggregate-side can_throw check independently of EXISTS.
+  auto const sub_only_proj = [&](std::string const& extra_col) {
+    return twin_query("(SELECT sum(sa.amount)" +
+                        rows("(SELECT s_sk, s_ck, amount, " + extra_col +
+                             " AS v FROM sales) sa, "
+                             "customers c, suppliers s") +
+                        ")",
+                      "EXISTS (SELECT 1" + rows() + ")");
+  };
+  auto const safe_sub_proj = bound(*con, sub_only_proj("s_ck"), {.exists = true});
+  INFO(safe_sub_proj.text);
+  CHECK(safe_sub_proj.exists_answered == 1);
+  CHECK(safe_sub_proj.sales_scans == 1);
+
+  auto const throwing_sub_proj =
+    bound(*con, sub_only_proj("CAST(s_ck AS TINYINT)"), {.exists = true});
+  INFO(throwing_sub_proj.text);
+  CHECK(throwing_sub_proj.exists_answered == 0);
+  CHECK(throwing_sub_proj.mark_joins == 1);
+  CHECK(throwing_sub_proj.sales_scans == 2);
+
+  // A throwing expression in the delim CTE's projection above EXISTS declines because removing the
+  // EXISTS filter would expose it to outer rows that EXISTS rejected.
+  auto const attach_throwing_body_proj = [](LogicalOperator& root) {
+    auto const walk = [](auto const& self, LogicalOperator& op) -> bool {
+      if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2 &&
+          op.children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+          op.children[0]->children.size() == 1 &&
+          op.children[0]->children[0]->type == LogicalOperatorType::LOGICAL_FILTER) {
+        auto& body = op.children[0]->Cast<LogicalProjection>();
+        REQUIRE_FALSE(body.expressions.empty());
+        body.expressions.push_back(BoundCastExpression::AddDefaultCastToType(
+          body.expressions[0]->Copy(), LogicalType::TINYINT));
+        return true;
+      }
+      for (auto& child : op.children) {
+        if (self(self, *child)) { return true; }
+      }
+      return false;
+    };
+    REQUIRE(walk(walk, root));
+  };
+  auto const safe_body = bound(*con, twin_query(), {.exists = true});
+  INFO(safe_body.text);
+  CHECK(safe_body.exists_answered == 1);
+
+  auto const throwing_body =
+    bound(*con, twin_query(), {.exists = true, .prepare = attach_throwing_body_proj});
+  INFO(throwing_body.text);
+  CHECK(throwing_body.exists_answered == 0);
+  CHECK(throwing_body.mark_joins == 1);
+}
+
+TEST_CASE_METHOD(delim_rewrites_fixture,
+                 "delim rewrites - an EXISTS with date literals is still answered from the "
+                 "aggregate",
+                 "[delim_cte_rewrites][plan]")
+{
+  auto const with_date_cond = [](std::string const& cond) {
+    return rows(
+      "sales sa, customers c, suppliers s", "c.c_nk = s.s_nk", "s.s_nk = n.nk", " AND " + cond);
+  };
+  auto const date_twin = [&](std::string const& cond) {
+    return twin_query("(SELECT sum(sa.amount)" + with_date_cond(cond) + ")",
+                      "EXISTS (SELECT 1" + with_date_cond(cond) + ")");
+  };
+
+  // Before DuckDB's expression rewriter runs, DATE literals and TPC-Havoc Q05_V01's
+  // `DATE + INTERVAL` range bind with fallible casts (`CAST('...' AS DATE)` and
+  // `CAST(sale_date AS TIMESTAMP)`), which ConstantFoldingRule and ComparisonSimplificationRule
+  // simplify to plain DATE comparisons so the EXISTS rewrite still applies.
+  for (std::string const& cond :
+       {std::string{"sa.sale_date >= DATE '1994-06-01'"},
+        std::string{"sa.sale_date >= DATE '1994-01-01' AND sa.sale_date < DATE '1995-01-01'"},
+        std::string{
+          "sa.sale_date >= DATE '1994-01-01' AND sa.sale_date < DATE '1994-01-01' + INTERVAL '1' "
+          "YEAR"}}) {
+    CAPTURE(cond);
+    auto const sql   = date_twin(cond);
+    auto const after = bound(*con, sql, {.exists = true});
+    INFO(after.text);
+    CHECK(after.exists_answered == 1);
+    CHECK(after.mark_joins == 0);
+    CHECK(after.sales_scans == 1);
+
+    auto const opt = optimized(*con, sql);
+    INFO(opt.text);
+    CHECK(opt.mark_joins == 0);
+    CHECK(opt.sales_scans == 1);
+  }
+
+  // A foldable constant cast that fails at plan time or a non-invertible TIMESTAMP comparison
+  // (`TIMESTAMP 'infinity'`) still declines.
+  for (std::string const& cond : {std::string{"sa.sale_date >= CAST('not-a-date' AS DATE)"},
+                                  std::string{"sa.sale_date < TIMESTAMP 'infinity'"}}) {
+    CAPTURE(cond);
+    auto const declined = bound(*con, date_twin(cond), {.exists = true});
+    INFO(declined.text);
+    CHECK(declined.exists_answered == 0);
+    CHECK(declined.mark_joins == 1);
+    CHECK(declined.sales_scans == 2);
+  }
+
+  // A CAST(sale_date AS TIMESTAMP) < k comparison against a timestamp constant supplied by a lower
+  // projection is not simplified by DuckDB's pre-pushdown ExpressionRewriter, so checking
+  // unflattened operator expressions must decline it rather than simplifying after flattening.
+  auto const projected_ts_rows = rows(
+    "(SELECT s_sk, s_ck, amount, sale_date, TIMESTAMP '1995-01-01 00:00:00' AS k"
+    " FROM sales) sa, customers c, suppliers s",
+    "c.c_nk = s.s_nk",
+    "s.s_nk = n.nk",
+    " AND CAST(sa.sale_date AS TIMESTAMP) < sa.k");
+  auto const cross_proj = bound(*con,
+                                twin_query("(SELECT sum(sa.amount)" + projected_ts_rows + ")",
+                                           "EXISTS (SELECT 1" + projected_ts_rows + ")"),
+                                {.exists = true});
+  INFO(cross_proj.text);
+  CHECK(cross_proj.exists_answered == 0);
+  CHECK(cross_proj.mark_joins == 1);
+  CHECK(cross_proj.sales_scans == 2);
+
+  // Control: the same projected-constant shape without a throwing cast still rewrites.
+  auto const projected_date_rows = rows(
+    "(SELECT s_sk, s_ck, amount, sale_date, DATE '1995-01-01' AS k"
+    " FROM sales) sa, customers c, suppliers s",
+    "c.c_nk = s.s_nk",
+    "s.s_nk = n.nk",
+    " AND sa.sale_date < sa.k");
+  auto const safe_proj = bound(*con,
+                               twin_query("(SELECT sum(sa.amount)" + projected_date_rows + ")",
+                                          "EXISTS (SELECT 1" + projected_date_rows + ")"),
+                               {.exists = true});
+  INFO(safe_proj.text);
+  CHECK(safe_proj.exists_answered == 1);
+  CHECK(safe_proj.mark_joins == 0);
+  CHECK(safe_proj.sales_scans == 1);
 }
 
 TEST_CASE_METHOD(delim_rewrites_fixture,

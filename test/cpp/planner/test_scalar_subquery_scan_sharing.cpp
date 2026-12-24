@@ -506,50 +506,6 @@ TEST_CASE_METHOD(scan_sharing_fixture,
             "(c_custkey > 100 AND c_nationkey = 1)"),
      false,
      1},
-    // Paired throwing conditions share when operands are in the same order.
-    {shared("make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'",
-            "avg(c_acctbal)",
-            "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10' AND "
-            "c_nationkey = 3"),
-     true,
-     std::nullopt},
-    {shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
-            "sum(c_custkey)",
-            "(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)"),
-     false,
-     1},
-    {shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
-            "sum(c_custkey)",
-            "(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)"),
-     false,
-     1},
-    // DuckDB pushes `c_nationkey = 1` into both scans' table filters, so both sides evaluate it
-    // before the throwing filter in the same order and share.
-    {shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
-            "sum(c_custkey)",
-            "(CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1)"),
-     false,
-     1},
-    // Multiple filter predicates in the same order around a throwing predicate share.
-    {shared("c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0",
-            "sum(c_custkey)",
-            "c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0"),
-     false,
-     1},
-    // A non-conjunction throwing projection substituted into the first CASE WHEN still evaluates
-    // eagerly on every row and shares.
-    {"SELECT c_custkey, "
-     "(SELECT sum(CASE WHEN v AND c_nationkey = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
-     " FROM (SELECT c_nationkey, CAST(c_acctbal AS TINYINT) > 0 AS v "
-     "       FROM customer WHERE c_custkey % 2 = 1) t) "
-     "FROM customer WHERE c_custkey % 2 = 1",
-     false,
-     1},
-    {shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
-            "sum(c_custkey)",
-            "(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))"),
-     false,
-     1},
     // Identical floating-point constants (including +0.0) pair under lockstep bit-exact comparison.
     {shared("c_acctbal::DOUBLE / '2.0'::DOUBLE > 0",
             "avg(c_acctbal)",
@@ -559,6 +515,21 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     {shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
             "avg(c_acctbal)",
             "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0"),
+     false,
+     std::nullopt},
+    // Identical nested floating-point and interval constants pair under lockstep exact comparison.
+    {shared("len(CASE WHEN c_nationkey = 1 THEN [0.0, 1.0]::DOUBLE[] "
+            "ELSE CAST(NULL AS DOUBLE[]) END) > 0",
+            "avg(c_acctbal)",
+            "len(CASE WHEN c_nationkey = 1 THEN [0.0, 1.0]::DOUBLE[] "
+            "ELSE CAST(NULL AS DOUBLE[]) END) > 0"),
+     false,
+     std::nullopt},
+    {shared("len(CASE WHEN c_nationkey = 1 THEN [INTERVAL 1 MONTH] "
+            "ELSE CAST(NULL AS INTERVAL[]) END) > 0",
+            "avg(c_acctbal)",
+            "len(CASE WHEN c_nationkey = 1 THEN [INTERVAL 1 MONTH] "
+            "ELSE CAST(NULL AS INTERVAL[]) END) > 0"),
      false,
      std::nullopt},
     // Top-level intervals compare exactly (unlike intervals inside a nested list), so they pair.
@@ -645,16 +616,35 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     shared(country,
            "avg(c_acctbal)",
            std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey"),
-    // Paired OR and nested AND conditions that can throw decline when operands are swapped.
+    // Any throwing predicate in the subquery declines, regardless of operand or filter order,
+    // because flattening discards operator boundaries (scan filter sets vs. LogicalFilter).
+    shared("make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'",
+           "avg(c_acctbal)",
+           "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10' AND "
+           "c_nationkey = 3"),
+    shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)"),
     shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
            "sum(c_custkey)",
            "(CAST(c_acctbal AS TINYINT) > c_custkey OR c_nationkey = 1)"),
+    shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)"),
+    shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1)"),
+    shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
+           "sum(c_custkey)",
+           "(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))"),
     shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
            "sum(c_custkey)",
            "(c_nationkey = 2 OR (CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1))"),
-    // Separate filter predicates whose relative order around a throwing predicate differs decline
-    // in either direction: the outer filter would guard the cast before it runs, suppressing the
-    // subquery's error (or vice versa).
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(c_custkey) FROM customer "
+                " WHERE c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0) "
+                "FROM customer "
+                "WHERE c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0"},
     std::string{"SELECT c_custkey, "
                 "(SELECT sum(c_custkey) FROM customer "
                 " WHERE CAST(c_acctbal AS TINYINT) > 0 AND c_custkey % 2 = 0) "
@@ -665,8 +655,19 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                 " WHERE c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0) "
                 "FROM customer "
                 "WHERE CAST(c_acctbal AS TINYINT) > 0 AND c_custkey % 2 = 0"},
-    // A throwing projection below a subquery filter runs before the filter; resolving it into a
-    // paired OR condition would move it behind a short-circuit guard and suppress its error.
+    // Outer scan pushes the AND into table_filters while the subquery keeps a LogicalFilter.
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(c_custkey) FROM customer "
+                " WHERE CAST(c_acctbal AS TINYINT) > 0 AND CAST(c_acctbal AS INTEGER) % 2 = 0) "
+                "FROM customer "
+                "WHERE c_acctbal < -10000 OR "
+                "(CAST(c_acctbal AS TINYINT) > 0 AND CAST(c_acctbal AS INTEGER) % 2 = 0)"},
+    // Throwing projection on the outer side declines because lifting the outer scan into a CTE
+    // above the join loses any runtime filter from the join.
+    std::string{"SELECT k, c FROM (SELECT c_custkey AS k, c_nationkey AS w, "
+                "CAST(c_acctbal AS TINYINT) AS c FROM customer WHERE c_custkey > 0) o "
+                "WHERE w = (SELECT max(c_nationkey) FROM customer WHERE c_custkey > 0)"},
+    // Any throwing projection dropped from the subquery chain declines.
     std::string{"SELECT c_custkey, "
                 "(SELECT sum(c_custkey) "
                 " FROM (SELECT c_custkey, c_nationkey, CAST(c_acctbal AS TINYINT) AS v "
@@ -675,15 +676,16 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                 "FROM customer "
                 "WHERE c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) * CAST(c_acctbal AS TINYINT) "
                 "      > c_custkey"},
-    // A throwing projection above all filters still declines when the aggregate reads it only
-    // conditionally (removing the projection would move the cast into the CASE branch).
     std::string{"SELECT c_custkey, "
                 "(SELECT sum(CASE WHEN c_nationkey = 1 THEN 0 ELSE v END) "
                 " FROM (SELECT c_custkey, c_nationkey, CAST(c_acctbal AS TINYINT) AS v "
                 "       FROM customer) a) "
                 "FROM customer"},
-    // Inlining a throwing OR/AND projection into the first CASE WHEN turns eager projection
-    // evaluation into short-circuit predicate evaluation and suppresses errors.
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(CASE WHEN v AND c_nationkey = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
+                " FROM (SELECT c_nationkey, CAST(c_acctbal AS TINYINT) > 0 AS v "
+                "       FROM customer WHERE c_custkey % 2 = 1) t) "
+                "FROM customer WHERE c_custkey % 2 = 1"},
     std::string{"SELECT c_custkey, "
                 "(SELECT sum(CASE WHEN v AND c_nationkey = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
                 " FROM (SELECT c_nationkey, c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > 0 AS v "
@@ -705,21 +707,84 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     shared("c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey",
            "avg(c_acctbal)",
            "c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey"),
-    shared("1.0 / list_extract([0.0, 1.0]::DOUBLE[], c_nationkey % 2 + 1) > 0",
+    // Non-throwing nested constant mismatches exercise flat::same_expression rather than declining
+    // early on flat::can_throw.
+    shared("len(CASE WHEN c_nationkey = 1 THEN [0.0, 1.0]::DOUBLE[] "
+           "ELSE CAST(NULL AS DOUBLE[]) END) > 0",
            "avg(c_acctbal)",
-           "1.0 / list_extract(['-0.0'::DOUBLE, 1.0], c_nationkey % 2 + 1) > 0"),
-    shared("DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH], c_nationkey % 1 + 1) > DATE "
-           "'2008-06-16'",
+           "len(CASE WHEN c_nationkey = 1 THEN ['-0.0'::DOUBLE, 1.0] "
+           "ELSE CAST(NULL AS DOUBLE[]) END) > 0"),
+    shared("len(CASE WHEN c_nationkey = 1 THEN [INTERVAL 1 MONTH] "
+           "ELSE CAST(NULL AS INTERVAL[]) END) > 0",
            "avg(c_acctbal)",
-           "DATE '2008-05-17' + list_extract([INTERVAL 30 DAY], c_nationkey % 1 + 1) > DATE "
-           "'2008-06-16'"),
-    shared("len(list_filter([c_acctbal::DOUBLE], lambda x: x / 0e0 > 0)) > 0",
-           "avg(c_acctbal)",
-           "len(list_filter([c_acctbal::DOUBLE], lambda x: x / -0e0 > 0)) > 0"));
+           "len(CASE WHEN c_nationkey = 1 THEN [INTERVAL 30 DAY] "
+           "ELSE CAST(NULL AS INTERVAL[]) END) > 0"));
   CAPTURE(query);
   auto const plan = inspect(query);
   CHECK(plan.rewrites == 0);
   CHECK(plan.text == inspect(query, false).text);
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing guards throwing aggregate arguments under added conditions",
+                 "[scan_sharing][plan]")
+{
+  // DuckDB keeps `min(CAST(c_acctbal AS TINYINT))` directly inside LogicalAggregate rather than
+  // pulling the cast into a LogicalProjection below it. Without an added condition the rows seen
+  // by the aggregate are unchanged so sharing applies; with an added condition the post-pairing
+  // aggregate-argument check must decline.
+  auto const without_added = inspect(shared(country, "min(CAST(c_acctbal AS TINYINT))", country));
+  INFO(without_added.text);
+  CHECK(without_added.rewrites == 1);
+  CHECK(without_added.scans == 1);
+  CHECK_FALSE(without_added.filtered);
+
+  auto const with_added_query = shared(
+    country, "min(CAST(c_acctbal AS TINYINT))", std::string{country} + " AND c_nationkey = 3");
+  auto const with_added = inspect(with_added_query);
+  INFO(with_added.text);
+  CHECK(with_added.rewrites == 0);
+  CHECK(with_added.text == inspect(with_added_query, false).text);
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing declines unsimplified cast arguments resolved from a lower "
+                 "projection",
+                 "[scan_sharing][plan]")
+{
+  REQUIRE_FALSE(con->Query("CREATE TABLE dated (id INTEGER, d DATE)")->HasError());
+  REQUIRE_FALSE(
+    con->Query("INSERT INTO dated VALUES (1, DATE '1994-01-01'), (2, DATE '500000-01-01')")
+      ->HasError());
+
+  // `k` comes from a lower projection so DuckDB's expression rewriter leaves
+  // `CAST(d AS TIMESTAMP) < k` unsimplified. Scan sharing substitutes `k` into the aggregate
+  // argument and installs it without re-running the expression rewriter; under an added filter it
+  // must check the unsimplified argument as it will actually execute and decline.
+  std::string const throwing_query =
+    "SELECT id, ("
+    "  SELECT max(CAST(d AS TIMESTAMP) < k)"
+    "  FROM (SELECT id, d, TIMESTAMP '1995-01-01 00:00:00' AS k"
+    "        FROM dated WHERE id >= 1 AND id = 1) s"
+    ") "
+    "FROM (SELECT id, d FROM dated WHERE id >= 1) o";
+  auto const declined = inspect(throwing_query);
+  INFO(declined.text);
+  CHECK(declined.rewrites == 0);
+  CHECK(declined.text == inspect(throwing_query, false).text);
+
+  // Control: the same projected-constant shape without a throwing cast still shares.
+  std::string const safe_query =
+    "SELECT id, ("
+    "  SELECT max(d < k)"
+    "  FROM (SELECT id, d, DATE '1995-01-01' AS k"
+    "        FROM dated WHERE id >= 1 AND id = 1) s"
+    ") "
+    "FROM (SELECT id, d FROM dated WHERE id >= 1) o";
+  auto const shared_plan = inspect(safe_query);
+  INFO(shared_plan.text);
+  CHECK(shared_plan.rewrites == 1);
+  CHECK(shared_plan.filtered);
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,

@@ -98,38 +98,6 @@ template <std::ranges::input_range Range, class Value>
          condition.GetComparisonType() == duckdb::ExpressionType::COMPARE_EQUAL;
 }
 
-/// Whether `a = b` holds only for identical values of @p type, so that one may stand for the
-/// other. It does not for floating point (`-0.0 = 0.0`), intervals (`1 month = 30 days`), times
-/// with a time zone, or collated text.
-[[nodiscard]] bool equality_is_identity(LogicalType const& type)
-{
-  switch (type.id()) {
-    case LogicalTypeId::BOOLEAN:
-    case LogicalTypeId::TINYINT:
-    case LogicalTypeId::SMALLINT:
-    case LogicalTypeId::INTEGER:
-    case LogicalTypeId::BIGINT:
-    case LogicalTypeId::HUGEINT:
-    case LogicalTypeId::UTINYINT:
-    case LogicalTypeId::USMALLINT:
-    case LogicalTypeId::UINTEGER:
-    case LogicalTypeId::UBIGINT:
-    case LogicalTypeId::UHUGEINT:
-    case LogicalTypeId::DECIMAL:
-    case LogicalTypeId::DATE:
-    case LogicalTypeId::TIME:
-    case LogicalTypeId::TIMESTAMP:
-    case LogicalTypeId::TIMESTAMP_SEC:
-    case LogicalTypeId::TIMESTAMP_MS:
-    case LogicalTypeId::TIMESTAMP_NS:
-    case LogicalTypeId::TIMESTAMP_TZ:
-    case LogicalTypeId::UUID:
-    case LogicalTypeId::BLOB: return true;
-    case LogicalTypeId::VARCHAR: return duckdb::StringType::GetCollation(type).empty();
-    default: return false;
-  }
-}
-
 [[nodiscard]] bool reads_any(Expression const& expression, binding_set const& bindings)
 {
   return std::ranges::any_of(flat::columns_read(expression),
@@ -231,7 +199,7 @@ struct outer_join {
     auto const& p_operand = l_left ? condition.GetRHS() : condition.GetLHS();
     auto const l          = column_ref(l_operand);
     auto const p          = column_ref(p_operand);
-    if (!l || !p || l_operand.GetReturnType() != p_operand.GetReturnType() ||
+    if (!l || !p || !flat::same_exact_type(l_operand.GetReturnType(), p_operand.GetReturnType()) ||
         std::ranges::any_of(keys, [&](key_pair const& k) { return k.l == *l || k.p == *p; })) {
       return std::nullopt;
     }
@@ -536,8 +504,9 @@ struct path_reads {
     }
     reads_keys(*group);
   }
-  if (substitutes && !std::ranges::all_of(
-                       join.keys, [](key_pair const& k) { return equality_is_identity(k.type); })) {
+  if (substitutes &&
+      !std::ranges::all_of(
+        join.keys, [](key_pair const& k) { return flat::equality_is_identity(k.type); })) {
     return std::nullopt;
   }
   return reads;
@@ -1063,7 +1032,7 @@ struct final_aggregates {
         output = std::move(coalesce);
       }
       result.projected = true;
-    } else if (aggregate->GetReturnType() != original.GetReturnType()) {
+    } else if (!flat::same_exact_type(aggregate->GetReturnType(), original.GetReturnType())) {
       return std::nullopt;
     }
     aggregate->SetAlias(original.GetAlias());

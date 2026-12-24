@@ -485,6 +485,88 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
 }
 
 TEST_CASE_METHOD(plan_aggregate_filter_fixture,
+                 "aggregate filter - ambiguous zero constants keep separate masks and predicates",
+                 "[aggregate_filter][isolated_context]")
+{
+  // `+0.0` and `-0.0` compare equal under DuckDB's `Expression::Equals`, but dividing a positive
+  // value by them yields `+inf` vs `-inf`. Both masked inputs and shared filter predicates must
+  // preserve the distinction.
+  auto inputs_plan = generate_sirius_plan(
+    *con,
+    "SELECT max(CAST(val AS DOUBLE) / CAST('0.0' AS DOUBLE)) FILTER (WHERE id < 50), "
+    "min(CAST(val AS DOUBLE) / CAST('-0.0' AS DOUBLE)) FILTER (WHERE id < 50) FROM events");
+  auto* aggregate = find_first(inputs_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+  REQUIRE(aggregate);
+  auto* projection = find_first(aggregate, SiriusPhysicalOperatorType::PROJECTION);
+  REQUIRE(projection);
+  CHECK(count_case_entries(projection->Cast<sirius::op::sirius_physical_projection>()) == 2);
+  auto const& aggs = aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
+  REQUIRE(aggs.size() == 2);
+  auto const first_slot = aggs[0]
+                            ->get<sirius::ast::aggregate>()
+                            .arguments()[0]
+                            ->get<sirius::ast::reference>()
+                            .column_index;
+  auto const second_slot = aggs[1]
+                             ->get<sirius::ast::aggregate>()
+                             .arguments()[0]
+                             ->get<sirius::ast::reference>()
+                             .column_index;
+  CHECK(first_slot != second_slot);
+
+  auto predicates_plan = generate_sirius_plan(
+    *con,
+    "SELECT max(val) FILTER (WHERE CAST(val AS DOUBLE) / CAST('0.0' AS DOUBLE) > 0), "
+    "min(id) FILTER (WHERE CAST(val AS DOUBLE) / CAST('0.0' AS DOUBLE) > 0), "
+    "min(val) FILTER (WHERE CAST(val AS DOUBLE) / CAST('-0.0' AS DOUBLE) > 0), "
+    "max(id) FILTER (WHERE CAST(val AS DOUBLE) / CAST('-0.0' AS DOUBLE) > 0) FROM events");
+  auto* pred_agg =
+    find_first(predicates_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+  REQUIRE(pred_agg);
+  auto* masks_proj = find_first(pred_agg, SiriusPhysicalOperatorType::PROJECTION);
+  REQUIRE(masks_proj);
+  auto const& masks = masks_proj->Cast<sirius::op::sirius_physical_projection>();
+  REQUIRE(masks.children.size() == 1);
+  REQUIRE(masks.children[0]->type == SiriusPhysicalOperatorType::PROJECTION);
+  auto const& preds      = masks.children[0]->Cast<sirius::op::sirius_physical_projection>();
+  auto const input_width = preds.children[0]->types.size();
+  // Two distinct shared predicates: one for `/ 0.0 > 0` and one for `/ -0.0 > 0`.
+  REQUIRE(preds.select_list.size() == input_width + 2);
+}
+
+TEST_CASE_METHOD(plan_aggregate_filter_fixture,
+                 "aggregate filter - NaN constants keep separate masks and predicates",
+                 "[aggregate_filter][isolated_context]")
+{
+  // Distinct NaN filter expressions must not share a masked input or hoisted predicate column.
+  auto inputs_plan = generate_sirius_plan(
+    *con,
+    "SELECT min(val) FILTER (WHERE CAST(val AS DOUBLE) = CAST('NaN' AS DOUBLE)), "
+    "max(val) FILTER (WHERE CAST(val AS DOUBLE) = CAST('NaN' AS DOUBLE)) FROM events");
+  auto* aggregate = find_first(inputs_plan.get(), SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE);
+  REQUIRE(aggregate);
+  auto* projection = find_first(aggregate, SiriusPhysicalOperatorType::PROJECTION);
+  REQUIRE(projection);
+  auto const& masks = projection->Cast<sirius::op::sirius_physical_projection>();
+  CHECK(count_case_entries(masks) == 2);
+  REQUIRE(masks.children.size() == 1);
+  // No hoisted shared-predicate projection beneath the mask projection.
+  CHECK(masks.children[0]->type != SiriusPhysicalOperatorType::PROJECTION);
+
+  auto const& aggs = aggregate->Cast<sirius::op::sirius_physical_ungrouped_aggregate>().aggregates;
+  REQUIRE(aggs.size() == 2);
+  CHECK(aggs[0]
+          ->get<sirius::ast::aggregate>()
+          .arguments()[0]
+          ->get<sirius::ast::reference>()
+          .column_index != aggs[1]
+                             ->get<sirius::ast::aggregate>()
+                             .arguments()[0]
+                             ->get<sirius::ast::reference>()
+                             .column_index);
+}
+
+TEST_CASE_METHOD(plan_aggregate_filter_fixture,
                  "aggregate filter - complete predicates share one column across different inputs",
                  "[aggregate_filter][isolated_context]")
 {
@@ -802,4 +884,48 @@ TEST_CASE_METHOD(plan_aggregate_filter_fixture,
             ->get<sirius::ast::reference>()
             .column_index == 0);
   }
+}
+
+TEST_CASE_METHOD(
+  plan_aggregate_filter_fixture,
+  "aggregate order_inputs - exact equality shares identical order keys and separates "
+  "ambiguous or volatile ones",
+  "[aggregate_filter][isolated_context]")
+{
+  auto projected_width = [](duckdb::unique_ptr<sirius_physical_operator> const& plan) {
+    auto* group_by = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY);
+    REQUIRE(group_by);
+    auto* projection = find_first(group_by, SiriusPhysicalOperatorType::PROJECTION);
+    REQUIRE(projection);
+    return projection->Cast<sirius::op::sirius_physical_projection>().select_list.size();
+  };
+
+  // Identical non-volatile ORDER BY keys share one projected sort column (group, arg1, key, arg2).
+  auto same_zero = generate_sirius_plan(
+    *con,
+    "SELECT val, first(id ORDER BY id / '0.0'::DOUBLE), "
+    "first(val ORDER BY id / '0.0'::DOUBLE) FROM events GROUP BY val");
+  CHECK(projected_width(same_zero) == 4);
+
+  // Opposite-sign zero ORDER BY keys are distinct orders and fall back cleanly to DuckDB CPU
+  // rather than sharing one sort column or triggering an internal layout mismatch.
+  REQUIRE_THROWS_AS(generate_sirius_plan(
+                      *con,
+                      "SELECT val, first(id ORDER BY id / '0.0'::DOUBLE), "
+                      "first(val ORDER BY id / '-0.0'::DOUBLE) FROM events GROUP BY val"),
+                    duckdb::NotImplementedException);
+
+  // Distinct NaN ORDER BY keys fail closed and fall back cleanly to DuckDB CPU.
+  REQUIRE_THROWS_AS(generate_sirius_plan(
+                      *con,
+                      "SELECT val, first(id ORDER BY id + 'NaN'::DOUBLE), "
+                      "first(val ORDER BY id + 'NaN'::DOUBLE) FROM events GROUP BY val"),
+                    duckdb::NotImplementedException);
+
+  // Volatile ORDER BY keys must never be treated as equal orders across two FIRSTs.
+  REQUIRE_THROWS_AS(generate_sirius_plan(
+                      *con,
+                      "SELECT val, first(id ORDER BY random()), "
+                      "first(val ORDER BY random()) FROM events GROUP BY val"),
+                    duckdb::NotImplementedException);
 }

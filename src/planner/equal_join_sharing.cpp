@@ -85,8 +85,16 @@ unique_ptr<LogicalOperator>* region_root(unique_ptr<LogicalOperator>& child)
   return nullptr;
 }
 
-/// The region owned by @p owner (a `region_root`), when it joins at least two scans whose
-/// predicates and columns `flat::flatten` expresses over them, none of which can throw.
+/**
+ * @brief Flatten the join region owned by @p owner when it is eligible for equal join sharing.
+ *
+ * Requires @p owner (from @c region_root) to join at least two @c flat::leaf_kind::scan leaves
+ * whose predicates and columns @c flat::flatten expresses over leaf columns and where
+ * @c flat::can_throw is @c false.
+ *
+ * @param owner Pointer to the owning slot of the candidate join region root.
+ * @return The flattened @c region, or @c std::nullopt if the join region is ineligible.
+ */
 std::optional<region> region_at(unique_ptr<LogicalOperator>* owner)
 {
   region found{owner, {}};

@@ -231,18 +231,93 @@ void commit(exists_edit& edit) noexcept
 }
 
 /**
+ * @brief Determine whether any operator expression in the flattenable subtree @p op can still raise
+ *        a runtime error after @c duckdb::ExpressionRewriter runs under @p context.
+ *
+ * Inspects every operator's own unflattened expressions (matching the operators flattened by
+ * @c flat::flatten) before @c flat::flatten substitutes lower projections into upper operators, so
+ * a constant defined in a lower projection cannot make an upper throwing expression appear
+ * simplifiable when @c duckdb::ExpressionRewriter will not substitute across the projection.
+ *
+ * @param op              Root of the pre-optimizer logical subtree to inspect.
+ * @param context         DuckDB client context used by @c flat::can_throw_after_expression_rewrite.
+ * @param dedup_cte_index Optional dedup CTE table index identifying the key-restriction `SEMI`
+ *                        join, or @c std::nullopt when no key source is expected.
+ * @return @c true if any expression in @p op can still throw after @c duckdb::ExpressionRewriter
+ *         runs; @c false otherwise.
+ */
+[[nodiscard]] bool subtree_can_throw_after_expression_rewrite(
+  LogicalOperator const& op,
+  duckdb::ClientContext& context,
+  std::optional<duckdb::TableIndex> dedup_cte_index = std::nullopt)
+{
+  auto const expr_throws = [&](unique_ptr<Expression> const& expression) {
+    return flat::can_throw_after_expression_rewrite(*expression, context);
+  };
+  switch (op.type) {
+    case LogicalOperatorType::LOGICAL_GET: {
+      auto const& get = op.Cast<duckdb::LogicalGet>();
+      if (!get.children.empty() || get.table_filters.HasMultiColumnFilters()) { return false; }
+      for (auto const& entry : get.table_filters) {
+        auto const base = flat::base_column(get, entry.GetIndex().GetIndex());
+        if (!base) { return false; }
+        auto const tested = flat::column(get.returned_types[*base], flat::canonical(0, *base));
+        auto const filter = entry.Filter().ToExpression(*tested);
+        // DuckDB's ExpressionRewriter does not visit LogicalGet::table_filters, so check them as
+        // written without simulating expression rewrites.
+        if (flat::can_throw(*filter)) { return true; }
+      }
+      return false;
+    }
+    case LogicalOperatorType::LOGICAL_PROJECTION:
+    case LogicalOperatorType::LOGICAL_FILTER:
+      return std::ranges::any_of(op.expressions, expr_throws) ||
+             subtree_can_throw_after_expression_rewrite(*op.children[0], context, dedup_cte_index);
+    case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+      return subtree_can_throw_after_expression_rewrite(
+               *op.children[0], context, dedup_cte_index) ||
+             subtree_can_throw_after_expression_rewrite(*op.children[1], context, dedup_cte_index);
+    case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+      auto const& join = op.Cast<duckdb::LogicalComparisonJoin>();
+      bool const is_dedup_semi =
+        dedup_cte_index && join.join_type == JoinType::SEMI &&
+        join.children[1]->type == LogicalOperatorType::LOGICAL_CTE_REF &&
+        join.children[1]->Cast<duckdb::LogicalCTERef>().cte_index == *dedup_cte_index;
+      if (join.join_type != JoinType::INNER && !is_dedup_semi) { return false; }
+      for (auto const& condition : join.conditions) {
+        if (!condition.IsComparison()) { continue; }
+        if (flat::can_throw_after_expression_rewrite(condition.GetLHS(), context) ||
+            flat::can_throw_after_expression_rewrite(condition.GetRHS(), context)) {
+          return true;
+        }
+      }
+      if (subtree_can_throw_after_expression_rewrite(*join.children[0], context, dedup_cte_index)) {
+        return true;
+      }
+      return !is_dedup_semi && subtree_can_throw_after_expression_rewrite(
+                                 *join.children[1], context, dedup_cte_index);
+    }
+    default: return false;
+  }
+}
+
+/**
  * @brief Decide whether the `EXISTS` filter inside delim CTE @p cte is answered by its twin
  *        grouped aggregate subquery over the same rows.
  *
  * Verifies that @p cte matches a restrictable delim CTE whose outer side is filtered solely by a
  * `MARK` join, whose join-back is a `LEFT` or `INNER` join onto an aggregate grouped by the same
- * correlation keys, and whose `EXISTS` and aggregate subtrees flatten to the same scans, key
- * columns, covered optional filters (@c flat::optional_filters_covered), equal predicate sets
- * (@c flat::match_predicates), and preserved relative evaluation order around throwing predicates
- * (@c flat::same_throwing_predicate_order). Also checks that NULL keys are handled identically and
- * that the unfiltered outer side remains small relative to the subquery's largest scan.
+ * correlation keys, whose outer CTE projection contains no throwing expressions
+ * (@c flat::can_throw_after_expression_rewrite, since removing the `EXISTS` filter exposes it to
+ * rejected rows), and whose `EXISTS` and aggregate subtrees flatten to the same scans, key columns,
+ * covered optional filters (@c flat::optional_filters_covered), and equal predicate sets
+ * (@c flat::match_predicates) without throwing predicates, projections, or optional filters
+ * (@c subtree_can_throw_after_expression_rewrite). Also checks that NULL keys are handled
+ * identically and that the unfiltered outer side remains small relative to the subquery's largest
+ * scan.
  *
- * @param context DuckDB client context used to compare scan sources and row estimates.
+ * @param context DuckDB client context used to compare scan sources, built-in comparisons, and row
+ *                estimates.
  * @param root    Root of the logical plan, searched to verify CTE reference counts.
  * @param cte     Materialized delim CTE candidate to inspect.
  * @return A fully prepared @c exists_edit for @c commit, or @c std::nullopt when the rewrite does
@@ -291,6 +366,10 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
   flat::key_source source;
   source.dedup_ref = true;
   source.cte_index = parts->dedup->table_index;
+  if (subtree_can_throw_after_expression_rewrite(
+        *aggregate.children[0], context, parts->dedup->table_index)) {
+    return std::nullopt;
+  }
   flat::flat_tree sub;
   if (!flat::flatten(*aggregate.children[0], sub, &source) || !source.leaf) { return std::nullopt; }
   auto const keys_leaf  = *source.leaf;
@@ -304,7 +383,8 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     if (!reads_keys(*predicate)) { continue; }
     auto const equality = column_equality(*predicate);
     if (!equality) { return std::nullopt; }
-    auto [mine, key] = *equality;
+    auto mine = equality->lhs;
+    auto key  = equality->rhs;
     if (key.table_index.index != keys_leaf) { std::swap(mine, key); }
     idx_t const k = key.column_index;
     if (key.table_index.index != keys_leaf || mine.table_index.index == keys_leaf || k >= keys ||
@@ -377,8 +457,11 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
   edit.mark      = &mark;
   edit.join_back = &join_back;
   // Every row the filter keeps has a TRUE mark, so the constant stands in for the column.
+  // Removing the EXISTS filter exposes `body.expressions` to outer rows where EXISTS was false, so
+  // decline if any projection expression can throw.
   for (std::size_t i = 0; i < body.expressions.size(); ++i) {
     auto const& expression = *body.expressions[i];
+    if (flat::can_throw_after_expression_rewrite(expression, context)) { return std::nullopt; }
     if (is_column(expression) && binding_of(expression) == mark_column) {
       edit.constants.emplace_back(
         i, duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BOOLEAN(true)));
@@ -389,6 +472,9 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
   }
 
   // The EXISTS correlates each key's column of the outer rows with one column of its own side.
+  if (subtree_can_throw_after_expression_rewrite(*mark.children[1], context)) {
+    return std::nullopt;
+  }
   flat::flat_tree exists;
   if (!flat::flatten(*mark.children[1], exists, nullptr)) { return std::nullopt; }
   std::vector<std::optional<ColumnBinding>> exists_key(keys);
@@ -419,7 +505,7 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     // The aggregate's rows answer the EXISTS, so they may not lacky any the EXISTS needs.
     if (paired >= exists.leaves.size() ||
         !flat::same_rows(context, sub.leaves[i], exists.leaves[paired]) ||
-        !flat::optional_filters_covered(sub, i, exists, paired)) {
+        !flat::optional_filters_covered(context, sub, i, exists, paired)) {
       return std::nullopt;
     }
     image[i] = paired++;
@@ -462,9 +548,8 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     if (tested && key_of(*tested)) { continue; }
     sub_predicates.push_back(std::move(mapped));
   }
-  auto const matched = flat::match_predicates(exists_predicates, sub_predicates);
-  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); }) ||
-      !flat::same_throwing_predicate_order(exists_predicates, sub_predicates, *matched)) {
+  auto const matched = flat::match_predicates(context, exists_predicates, sub_predicates);
+  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); })) {
     return std::nullopt;
   }
   // The subquery matches keys with `=`, which no NULL satisfies. A null-safe EXISTS agrees only
@@ -535,25 +620,28 @@ duckdb::LogicalComparisonJoin* as_key_join(LogicalOperator& op,
            : nullptr;
 }
 
-struct typed_equality {
-  ColumnBinding a;
-  ColumnBinding b;
-  LogicalType type;
-};
-
-void add_equality(Expression const& predicate, std::vector<typed_equality>& equalities)
+/**
+ * @brief Record @p predicate in @p equalities when it is a plain same-type column equality.
+ *
+ * @param predicate  Bound filter expression to inspect via @c flat::column_equality.
+ * @param equalities Destination vector receiving any matched @c flat::column_equality_match.
+ */
+void add_equality(Expression const& predicate, std::vector<flat::column_equality_match>& equalities)
 {
-  auto const equality = column_equality(predicate);
-  if (!equality) { return; }
-  auto const& comparison = predicate.Cast<duckdb::BoundFunctionExpression>();
-  auto const& lhs        = duckdb::BoundComparisonExpression::Left(comparison).GetReturnType();
-  auto const& rhs        = duckdb::BoundComparisonExpression::Right(comparison).GetReturnType();
-  if (lhs == rhs) { equalities.push_back({equality->first, equality->second, lhs}); }
+  if (auto equality = column_equality(predicate)) { equalities.push_back(std::move(*equality)); }
 }
 
-/// Equalities that hold for every row of @p op, from the filters and inner joins that pass its
-/// columns through unchanged.
-void equalities_within(LogicalOperator const& op, std::vector<typed_equality>& equalities)
+/**
+ * @brief Collect same-type column equalities that hold for every row produced by @p op.
+ *
+ * Walks filters and inner joins that pass their input columns through unchanged (empty projection
+ * maps) and records each plain same-exact-type equality in @p equalities.
+ *
+ * @param op         Root logical operator subtree to inspect.
+ * @param equalities Destination vector receiving discovered @c flat::column_equality_match entries.
+ */
+void equalities_within(LogicalOperator const& op,
+                       std::vector<flat::column_equality_match>& equalities)
 {
   switch (op.type) {
     case LogicalOperatorType::LOGICAL_FILTER:
@@ -573,10 +661,12 @@ void equalities_within(LogicalOperator const& op, std::vector<typed_equality>& e
         if (condition.IsComparison() &&
             condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
             is_column(condition.GetLHS()) && is_column(condition.GetRHS()) &&
-            condition.GetLHS().GetReturnType() == condition.GetRHS().GetReturnType()) {
-          equalities.push_back({binding_of(condition.GetLHS()),
-                                binding_of(condition.GetRHS()),
-                                condition.GetLHS().GetReturnType()});
+            flat::same_exact_type(condition.GetLHS().GetReturnType(),
+                                  condition.GetRHS().GetReturnType())) {
+          equalities.push_back(flat::column_equality_match{
+            .lhs  = binding_of(condition.GetLHS()),
+            .rhs  = binding_of(condition.GetRHS()),
+            .type = condition.GetLHS().GetReturnType()});
         }
       }
       break;
@@ -622,7 +712,7 @@ void plan_carries(duckdb::Binder& binder,
   }
   if (key_joins.empty()) { return; }
 
-  std::vector<typed_equality> equalities;
+  std::vector<flat::column_equality_match> equalities;
   for (auto const& expression : op.expressions) {
     add_equality(*expression, equalities);
   }
@@ -659,7 +749,7 @@ void plan_carries(duckdb::Binder& binder,
       if (!(key.table_index == ref.table_index) || key_at >= ref.chunk_types.size()) { continue; }
       auto const restricted_column = binding_of(condition.GetLHS());
       restricted.push_back({ref.cte_index, key_at, restricted_column});
-      if (condition.GetLHS().GetReturnType() == ref.chunk_types[key_at]) {
+      if (flat::same_exact_type(condition.GetLHS().GetReturnType(), ref.chunk_types[key_at])) {
         uses.push_back({&ref, key_at, restricted_column, ref.chunk_types[key_at]});
       }
     }
@@ -670,9 +760,9 @@ void plan_carries(duckdb::Binder& binder,
     std::vector<ColumnBinding> equal{use.column};
     for (std::size_t next = 0; next < equal.size(); ++next) {
       for (auto const& equality : equalities) {
-        if (!(equality.type == use.type)) { continue; }
+        if (!flat::same_exact_type(equality.type, use.type)) { continue; }
         for (auto const& [from, to] :
-             {std::pair{equality.a, equality.b}, std::pair{equality.b, equality.a}}) {
+             {std::pair{equality.lhs, equality.rhs}, std::pair{equality.rhs, equality.lhs}}) {
           if (from == equal[next] && std::ranges::find(equal, to) == equal.end()) {
             equal.push_back(to);
           }

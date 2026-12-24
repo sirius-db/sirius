@@ -19,6 +19,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/function/scalar/generic_functions.hpp>
+#include <duckdb/main/config.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
@@ -75,7 +76,7 @@ unique_ptr<Expression> bool_col(std::size_t leaf, idx_t col)
  *
  * @param lhs   Left-hand bound expression.
  * @param value Integer constant compared against @p lhs.
- * @return Bound `COMPARE_EQUAL` expression representing `@p lhs = @p value`.
+ * @return Bound `COMPARE_EQUAL` expression comparing @p lhs with @p value.
  */
 unique_ptr<Expression> eq_const(unique_ptr<Expression> lhs, int32_t value)
 {
@@ -97,11 +98,11 @@ unique_ptr<Expression> throwing_cast(unique_ptr<Expression> child)
 }
 
 /**
- * @brief Build a throwing comparison `CAST(@p col AS TINYINT) > @p value`.
+ * @brief Build a throwing comparison testing whether `TINYINT`-cast @p col exceeds @p value.
  *
  * @param col   Bound integer column expression narrowed via @c throwing_cast.
  * @param value `TINYINT` constant compared against the cast result.
- * @return Bound `COMPARE_GREATERTHAN` expression whose left operand can throw.
+ * @return Bound @c ExpressionType::COMPARE_GREATERTHAN expression whose left operand can throw.
  */
 unique_ptr<Expression> throwing_cmp(unique_ptr<Expression> col, int8_t value)
 {
@@ -134,7 +135,7 @@ unique_ptr<Expression> combine(ExpressionType type,
  *                @c ExpressionType::CONJUNCTION_OR).
  * @param a       First operand when @p swapped is @c false.
  * @param b       Second operand when @p swapped is @c false.
- * @param swapped When @c true, emits `(@p b, @p a)`; otherwise emits `(@p a, @p b)`.
+ * @param swapped When @c true, emits @p b before @p a; otherwise emits @p a before @p b.
  * @return Bound conjunction expression in the requested operand order.
  */
 unique_ptr<Expression> ordered_conj(ExpressionType type,
@@ -258,6 +259,8 @@ unique_ptr<Expression> bind_expr(Connection& con, std::string const& expr_sql)
 TEST_CASE("flat equality requires same operand order when a condition can throw",
           "[flat_tree][planner]")
 {
+  DuckDB db(nullptr);
+  Connection con(db);
   auto const conj_type = GENERATE(ExpressionType::CONJUNCTION_OR, ExpressionType::CONJUNCTION_AND);
   CAPTURE(conj_type);
 
@@ -269,9 +272,9 @@ TEST_CASE("flat equality requires same operand order when a condition can throw"
     REQUIRE(ab->Equals(*ba));
 
     CHECK_FALSE(flat::same_expression(*ab, *ba));
-    CHECK_FALSE(flat::same_predicate(*ab, *ba));
+    CHECK_FALSE(flat::same_predicate(*con.context, *ab, *ba));
     CHECK(flat::same_expression(*ab, *throwing_conj(conj_type, false)));
-    CHECK(flat::same_predicate(*ab, *throwing_conj(conj_type, false)));
+    CHECK(flat::same_predicate(*con.context, *ab, *throwing_conj(conj_type, false)));
   }
 
   SECTION("nested under NOT and another conjunction")
@@ -280,7 +283,7 @@ TEST_CASE("flat equality requires same operand order when a condition can throw"
     auto const nested_ba = negate(throwing_conj(conj_type, true));
     REQUIRE(nested_ab->Equals(*nested_ba));
     CHECK_FALSE(flat::same_expression(*nested_ab, *nested_ba));
-    CHECK_FALSE(flat::same_predicate(*nested_ab, *nested_ba));
+    CHECK_FALSE(flat::same_predicate(*con.context, *nested_ab, *nested_ba));
     CHECK(flat::same_expression(*nested_ab, *negate(throwing_conj(conj_type, false))));
 
     auto const outer_type = conj_type == ExpressionType::CONJUNCTION_OR
@@ -293,7 +296,7 @@ TEST_CASE("flat equality requires same operand order when a condition can throw"
     auto const wrapped_ba = wrap(true);
     REQUIRE(wrapped_ab->Equals(*wrapped_ba));
     CHECK_FALSE(flat::same_expression(*wrapped_ab, *wrapped_ba));
-    CHECK_FALSE(flat::same_predicate(*wrapped_ab, *wrapped_ba));
+    CHECK_FALSE(flat::same_predicate(*con.context, *wrapped_ab, *wrapped_ba));
     CHECK(flat::same_expression(*wrapped_ab, *wrap(false)));
   }
 
@@ -309,7 +312,7 @@ TEST_CASE("flat equality requires same operand order when a condition can throw"
     REQUIRE(ab->CanThrow());
     REQUIRE(ab->Equals(*ba));
     CHECK_FALSE(flat::same_expression(*ab, *ba));
-    CHECK_FALSE(flat::same_predicate(*ab, *ba));
+    CHECK_FALSE(flat::same_predicate(*con.context, *ab, *ba));
     CHECK(flat::same_expression(*ab, *make_safe_inner(false)));
   }
 
@@ -323,7 +326,7 @@ TEST_CASE("flat equality requires same operand order when a condition can throw"
     auto const lam_ba = lambda_with_body(true);
     REQUIRE(lam_ab->Equals(*lam_ba));
     CHECK_FALSE(flat::same_expression(*lam_ab, *lam_ba));
-    CHECK_FALSE(flat::same_predicate(*lam_ab, *lam_ba));
+    CHECK_FALSE(flat::same_predicate(*con.context, *lam_ab, *lam_ba));
     CHECK(flat::same_expression(*lam_ab, *lambda_with_body(false)));
 
     auto const lambda_with_capture = [&](bool swapped) {
@@ -359,9 +362,9 @@ TEST_CASE("flat equality checks operand order inside bound SQL lambda bodies",
   REQUIRE(throw_ab->CanThrow());
   REQUIRE(throw_ab->Equals(*throw_ba));
   CHECK_FALSE(flat::same_expression(*throw_ab, *throw_ba));
-  CHECK_FALSE(flat::same_predicate(*throw_ab, *throw_ba));
+  CHECK_FALSE(flat::same_predicate(*con.context, *throw_ab, *throw_ba));
   CHECK(flat::same_expression(*throw_ab, *throw_ab2));
-  CHECK(flat::same_predicate(*throw_ab, *throw_ab2));
+  CHECK(flat::same_predicate(*con.context, *throw_ab, *throw_ab2));
 
   // A standalone non-throwing lambda body is unaffected across operand order.
   auto const conj_type =
@@ -373,12 +376,14 @@ TEST_CASE("flat equality checks operand order inside bound SQL lambda bodies",
   REQUIRE_FALSE(safe_ab->CanThrow());
   REQUIRE(safe_ab->Equals(*safe_ba));
   CHECK(flat::same_expression(*safe_ab, *safe_ba));
-  CHECK(flat::same_predicate(*safe_ab, *safe_ba));
+  CHECK(flat::same_predicate(*con.context, *safe_ab, *safe_ba));
 }
 
 TEST_CASE("flat equality keeps safe conditions unaffected across operand order",
           "[flat_tree][planner]")
 {
+  DuckDB db(nullptr);
+  Connection con(db);
   auto const conj_type = GENERATE(ExpressionType::CONJUNCTION_OR, ExpressionType::CONJUNCTION_AND);
   CAPTURE(conj_type);
 
@@ -387,17 +392,19 @@ TEST_CASE("flat equality keeps safe conditions unaffected across operand order",
   REQUIRE_FALSE(ab->CanThrow());
   REQUIRE(ab->Equals(*ba));
   CHECK(flat::same_expression(*ab, *ba));
-  CHECK(flat::same_predicate(*ab, *ba));
+  CHECK(flat::same_predicate(*con.context, *ab, *ba));
 
   auto const nested_ab = negate(safe_conj(conj_type, false));
   auto const nested_ba = negate(safe_conj(conj_type, true));
   CHECK(flat::same_expression(*nested_ab, *nested_ba));
-  CHECK(flat::same_predicate(*nested_ab, *nested_ba));
+  CHECK(flat::same_predicate(*con.context, *nested_ab, *nested_ba));
 }
 
 TEST_CASE("flat same_predicate still pairs a swapped comparison with a throwing operand",
           "[flat_tree][planner]")
 {
+  DuckDB db(nullptr);
+  Connection con(db);
   auto const make_fx = [] { return throwing_cast(int_col(0, 0)); };
   auto const make_y  = [] { return flat::column(LogicalType::TINYINT, flat::canonical(0, 1)); };
 
@@ -407,14 +414,14 @@ TEST_CASE("flat same_predicate still pairs a swapped comparison with a throwing 
     BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, make_y(), make_fx());
   REQUIRE(fx_eq_y->CanThrow());
   CHECK_FALSE(flat::same_expression(*fx_eq_y, *y_eq_fx));
-  CHECK(flat::same_predicate(*fx_eq_y, *y_eq_fx));
+  CHECK(flat::same_predicate(*con.context, *fx_eq_y, *y_eq_fx));
 
   auto const fx_lt_y =
     BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHAN, make_fx(), make_y());
   auto const y_gt_fx =
     BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, make_y(), make_fx());
   CHECK_FALSE(flat::same_expression(*fx_lt_y, *y_gt_fx));
-  CHECK(flat::same_predicate(*fx_lt_y, *y_gt_fx));
+  CHECK(flat::same_predicate(*con.context, *fx_lt_y, *y_gt_fx));
 
   // A swapped comparison still enforces operand order inside a throwing conjunction operand.
   auto const or_eq_b =
@@ -425,13 +432,13 @@ TEST_CASE("flat same_predicate still pairs a swapped comparison with a throwing 
     BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
                                       bool_col(0, 2),
                                       throwing_conj(ExpressionType::CONJUNCTION_OR, true));
-  CHECK_FALSE(flat::same_predicate(*or_eq_b, *b_eq_swapped_or));
+  CHECK_FALSE(flat::same_predicate(*con.context, *or_eq_b, *b_eq_swapped_or));
 
   auto const b_eq_same_or =
     BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
                                       bool_col(0, 2),
                                       throwing_conj(ExpressionType::CONJUNCTION_OR, false));
-  CHECK(flat::same_predicate(*or_eq_b, *b_eq_same_or));
+  CHECK(flat::same_predicate(*con.context, *or_eq_b, *b_eq_same_or));
 
   // A swapped comparison applies the whole-condition throwing rule across both operands.
   auto const safe_or_eq_throwing = BoundComparisonExpression::Create(
@@ -446,8 +453,9 @@ TEST_CASE("flat same_predicate still pairs a swapped comparison with a throwing 
     ExpressionType::COMPARE_EQUAL,
     BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, make_fx(), make_y()),
     safe_conj(ExpressionType::CONJUNCTION_OR, false));
-  CHECK_FALSE(flat::same_predicate(*safe_or_eq_throwing, *throwing_eq_swapped_safe_or));
-  CHECK(flat::same_predicate(*safe_or_eq_throwing, *throwing_eq_same_safe_or));
+  CHECK_FALSE(
+    flat::same_predicate(*con.context, *safe_or_eq_throwing, *throwing_eq_swapped_safe_or));
+  CHECK(flat::same_predicate(*con.context, *safe_or_eq_throwing, *throwing_eq_same_safe_or));
 
   // Swapped comparisons with floating-point zeros match bit-exact equal zeros and reject +0.0 vs
   // -0.0.
@@ -468,14 +476,16 @@ TEST_CASE("flat same_predicate still pairs a swapped comparison with a throwing 
     BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
                                       double_col(),
                                       make_uniq<BoundConstantExpression>(Value::DOUBLE(-0.0)));
-  CHECK(flat::same_predicate(*x_gt_pos_zero, *pos_zero_lt_x));
-  CHECK_FALSE(flat::same_predicate(*x_gt_pos_zero, *neg_zero_lt_x));
-  CHECK(flat::same_predicate(*x_gt_neg_zero, *neg_zero_lt_x));
+  CHECK(flat::same_predicate(*con.context, *x_gt_pos_zero, *pos_zero_lt_x));
+  CHECK_FALSE(flat::same_predicate(*con.context, *x_gt_pos_zero, *neg_zero_lt_x));
+  CHECK(flat::same_predicate(*con.context, *x_gt_neg_zero, *neg_zero_lt_x));
 }
 
 TEST_CASE("flat optional_filters_covered requires same operand order when a filter can throw",
           "[flat_tree][planner]")
 {
+  DuckDB db(nullptr);
+  Connection con(db);
   auto const make_leaf_tree = [](std::size_t leaf_ordinal, unique_ptr<Expression> opt_filter) {
     flat::flat_tree tree;
     for (std::size_t i = 0; i <= leaf_ordinal; ++i) {
@@ -518,77 +528,37 @@ TEST_CASE("flat optional_filters_covered requires same operand order when a filt
   auto const user_same =
     make_leaf_tree(1, wrap(1, throwing_conj(or_type, bound_ref(), bound_ref(), false)));
 
-  CHECK_FALSE(flat::optional_filters_covered(supplier, 0, user_swapped, 1));
-  CHECK(flat::optional_filters_covered(supplier, 0, user_same, 1));
+  CHECK_FALSE(flat::optional_filters_covered(*con.context, supplier, 0, user_swapped, 1));
+  CHECK(flat::optional_filters_covered(*con.context, supplier, 0, user_same, 1));
 
   auto const safe_supplier =
     make_leaf_tree(0, wrap(0, safe_conj(or_type, bound_ref(), bound_ref(), false)));
   auto const safe_user =
     make_leaf_tree(1, wrap(1, safe_conj(or_type, bound_ref(), bound_ref(), true)));
-  CHECK(flat::optional_filters_covered(safe_supplier, 0, safe_user, 1));
+  CHECK(flat::optional_filters_covered(*con.context, safe_supplier, 0, safe_user, 1));
+
+  CHECK(flat::can_throw(supplier));
+  CHECK_FALSE(flat::can_throw(safe_supplier));
 }
 
 TEST_CASE("flat match_predicates accepts both borrowed and owned expression ranges",
           "[flat_tree][planner]")
 {
+  DuckDB db(nullptr);
+  Connection con(db);
   auto subset_expr = throwing_conj(ExpressionType::CONJUNCTION_OR, false);
   std::vector<Expression const*> borrowed_subset{subset_expr.get()};
 
   std::vector<unique_ptr<Expression>> same_superset;
   same_superset.push_back(eq_const(int_col(0, 2), 9));
   same_superset.push_back(throwing_conj(ExpressionType::CONJUNCTION_OR, false));
-  auto const matched = flat::match_predicates(borrowed_subset, same_superset);
+  auto const matched = flat::match_predicates(*con.context, borrowed_subset, same_superset);
   REQUIRE(matched.has_value());
   CHECK(*matched == std::vector<std::optional<std::size_t>>{std::nullopt, 0});
 
   std::vector<unique_ptr<Expression>> swapped_superset;
   swapped_superset.push_back(throwing_conj(ExpressionType::CONJUNCTION_OR, true));
-  CHECK_FALSE(flat::match_predicates(borrowed_subset, swapped_superset).has_value());
-}
-
-TEST_CASE("flat same_throwing_predicate_order preserves relative order around throwing predicates",
-          "[flat_tree][planner]")
-{
-  auto const make_guard_a = [] { return eq_const(int_col(0, 0), 1); };
-  auto const make_guard_b = [] { return eq_const(int_col(0, 1), 2); };
-  auto const make_throw   = [] { return throwing_cmp(int_col(0, 2), 0); };
-
-  // Same relative order: guard_a, guard_b, throw vs guard_b, guard_a, throw (non-throwing guards
-  // may reorder relative to each other while both stay before the throwing predicate).
-  std::vector<unique_ptr<Expression>> sub_same;
-  sub_same.push_back(make_guard_a());
-  sub_same.push_back(make_guard_b());
-  sub_same.push_back(make_throw());
-
-  std::vector<unique_ptr<Expression>> super_reordered_guards;
-  super_reordered_guards.push_back(make_guard_b());
-  super_reordered_guards.push_back(make_guard_a());
-  super_reordered_guards.push_back(make_throw());
-
-  auto const paired_same = flat::match_predicates(sub_same, super_reordered_guards);
-  REQUIRE(paired_same.has_value());
-  CHECK(flat::same_throwing_predicate_order(sub_same, super_reordered_guards, *paired_same));
-
-  // Throwing predicate crosses guard_b: must decline.
-  std::vector<unique_ptr<Expression>> super_crossed;
-  super_crossed.push_back(make_guard_a());
-  super_crossed.push_back(make_throw());
-  super_crossed.push_back(make_guard_b());
-
-  auto const paired_crossed = flat::match_predicates(sub_same, super_crossed);
-  REQUIRE(paired_crossed.has_value());
-  CHECK_FALSE(flat::same_throwing_predicate_order(sub_same, super_crossed, *paired_crossed));
-
-  // Non-throwing predicates only: arbitrary reordering is allowed.
-  std::vector<unique_ptr<Expression>> safe_a;
-  safe_a.push_back(make_guard_a());
-  safe_a.push_back(make_guard_b());
-  std::vector<unique_ptr<Expression>> safe_b;
-  safe_b.push_back(make_guard_b());
-  safe_b.push_back(make_guard_a());
-  auto const paired_safe = flat::match_predicates(safe_a, safe_b);
-  REQUIRE(paired_safe.has_value());
-  CHECK(flat::same_throwing_predicate_order(safe_a, safe_b, *paired_safe));
+  CHECK_FALSE(flat::match_predicates(*con.context, borrowed_subset, swapped_superset).has_value());
 }
 
 TEST_CASE("flat equality distinguishes STRUCT and UNION field-name casing and string collations",
@@ -953,7 +923,7 @@ TEST_CASE("flat equality fails closed on unvetted FunctionData and unknown expre
     catalog_cmp->Cast<BoundFunctionExpression>().FunctionMutable().SetQualifiedName(
       QualifiedName("system", "main", "<="));
     CHECK(flat::same_expression(*catalog_cmp, *synthetic_cmp));
-    CHECK(flat::same_predicate(*catalog_cmp, *synthetic_cmp));
+    CHECK(flat::same_predicate(*con.context, *catalog_cmp, *synthetic_cmp));
 
     // Non-built-in schemas must match strictly.
     auto user_a = synthetic_cmp->Copy();
@@ -963,7 +933,7 @@ TEST_CASE("flat equality fails closed on unvetted FunctionData and unknown expre
     user_b->Cast<BoundFunctionExpression>().FunctionMutable().SetQualifiedName(
       QualifiedName("memory", "s2", "<="));
     CHECK_FALSE(flat::same_expression(*user_a, *user_b));
-    CHECK_FALSE(flat::same_predicate(*user_a, *user_b));
+    CHECK_FALSE(flat::same_predicate(*con.context, *user_a, *user_b));
     CHECK(flat::same_expression(*user_a, *user_a->Copy()));
   }
 
@@ -985,10 +955,50 @@ TEST_CASE("flat equality fails closed on unvetted FunctionData and unknown expre
       BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
                                         make_uniq<BoundConstantExpression>(Value::INTEGER(40)),
                                         int_col(0, 0));
-    CHECK(flat::same_predicate(*lt, *gt));
+    CHECK(flat::same_predicate(*con.context, *lt, *gt));
     gt->Cast<BoundFunctionExpression>().FunctionMutable().SetFunctionCallback(
       static_cast<void (*)(DataChunk&, ExpressionState&, Vector&)>(noop));
-    CHECK_FALSE(flat::same_predicate(*lt, *gt));
+    CHECK_FALSE(flat::same_predicate(*con.context, *lt, *gt));
+  }
+
+  SECTION("deserialized system.main flipped comparisons validate against the host catalog")
+  {
+    unique_ptr<Expression> lt_host;
+    unique_ptr<Expression> gt_host;
+    con.context->RunFunctionInTransaction([&] {
+      Parser parser(*con.context);
+      parser.ParseQuery("SELECT x < y, y > x FROM t");
+      REQUIRE(parser.statements.size() == 1);
+      Planner planner(*con.context);
+      planner.CreatePlan(std::move(parser.statements[0]));
+      auto const plan_copy = planner.plan->Copy(*con.context);
+      auto& proj           = plan_copy->Cast<LogicalProjection>();
+      REQUIRE(proj.expressions.size() == 2);
+      lt_host = proj.expressions[0]->Copy();
+      gt_host = proj.expressions[1]->Copy();
+    });
+
+    REQUIRE(lt_host->Cast<BoundFunctionExpression>().Function().GetCatalogName() == "system");
+    REQUIRE(gt_host->Cast<BoundFunctionExpression>().Function().GetCatalogName() == "system");
+    CHECK(flat::same_predicate(*con.context, *lt_host, *gt_host));
+
+    // A synthetic comparison (with ANY arguments and empty scope) matches a host-deserialized
+    // comparison (with concrete INTEGER arguments and system.main scope) in both directions.
+    auto const& lt_children = lt_host->Cast<BoundFunctionExpression>().GetChildren();
+    auto const lt_synth     = BoundComparisonExpression::Create(
+      ExpressionType::COMPARE_LESSTHAN, lt_children[0]->Copy(), lt_children[1]->Copy());
+    auto const gt_synth = BoundComparisonExpression::Create(
+      ExpressionType::COMPARE_GREATERTHAN, lt_children[1]->Copy(), lt_children[0]->Copy());
+    CHECK(flat::same_predicate(*con.context, *lt_host, *lt_synth));
+    CHECK(flat::same_predicate(*con.context, *lt_host, *gt_synth));
+
+    // Mutating a system.main comparison's callback must fail closed even though local fallback
+    // exists for empty-scope synthetic comparisons.
+    auto gt_mutated = gt_host->Copy();
+    auto const noop = [](DataChunk&, ExpressionState&, Vector&) {};
+    gt_mutated->Cast<BoundFunctionExpression>().FunctionMutable().SetFunctionCallback(
+      static_cast<void (*)(DataChunk&, ExpressionState&, Vector&)>(noop));
+    CHECK_FALSE(flat::same_predicate(*con.context, *lt_host, *gt_mutated));
   }
 
   SECTION("unvetted regexp FunctionData fails closed")
@@ -1016,5 +1026,237 @@ TEST_CASE("flat equality fails closed on unvetted FunctionData and unknown expre
     auto const def_a = make_uniq<BoundDefaultExpression>(LogicalType::INTEGER);
     auto const def_b = make_uniq<BoundDefaultExpression>(LogicalType::INTEGER);
     CHECK_FALSE(flat::same_expression(*def_a, *def_b));
+  }
+}
+
+TEST_CASE(
+  "flat can_throw_after_expression_rewrite discounts foldable constants and simplified "
+  "cast comparisons",
+  "[flat_tree][planner]")
+{
+  DuckDB db(nullptr);
+  Connection con(db);
+  REQUIRE_FALSE(con.Query("CREATE TABLE t (x INTEGER, d DATE, ts TIMESTAMP)")->HasError());
+
+  // Unfolded DATE literals, DATE + INTERVAL, and finite DATE < DATE + INTERVAL comparisons
+  // simplify via DuckDB's ConstantFoldingRule and ComparisonSimplificationRule in pre-optimizer
+  // plans. Static flat::can_throw stays conservative because post-optimizer plans will not run
+  // ExpressionRewriter again. Non-invertible comparisons (infinite timestamp, narrowing column
+  // cast, or failing constant cast) remain throwing under both checks.
+  auto const date_filter = bind_expr(con, "d >= DATE '1994-06-01'");
+  auto const date_range  = bind_expr(con, "d < DATE '1994-01-01' + INTERVAL '1' YEAR");
+  auto const ts_range    = bind_expr(con, "ts < DATE '1994-01-01' + INTERVAL '1' YEAR");
+  auto const safe_case =
+    bind_expr(con, "CASE WHEN false THEN CAST('not-a-date' AS DATE) ELSE DATE '1994-06-01' END");
+  auto const inf_ts_cmp     = bind_expr(con, "d < TIMESTAMP 'infinity'");
+  auto const bad_const_cast = bind_expr(con, "d >= CAST('not-a-date' AS DATE)");
+  auto const bad_int_cast   = bind_expr(con, "x > CAST(200 AS TINYINT)");
+  auto const bad_col_cast   = bind_expr(con, "CAST(x AS TINYINT) > 0");
+  auto const bad_col_case =
+    bind_expr(con, "CASE WHEN x > 0 THEN CAST('not-a-date' AS DATE) ELSE DATE '1994-06-01' END");
+
+  CHECK(flat::can_throw(*date_filter));
+  CHECK(flat::can_throw(*date_range));
+  CHECK(flat::can_throw(*ts_range));
+  CHECK(flat::can_throw(*safe_case));
+  CHECK(flat::can_throw(*inf_ts_cmp));
+  CHECK(flat::can_throw(*bad_const_cast));
+  CHECK(flat::can_throw(*bad_int_cast));
+  CHECK(flat::can_throw(*bad_col_cast));
+  CHECK(flat::can_throw(*bad_col_case));
+
+  con.context->RunFunctionInTransaction([&] {
+    CHECK_FALSE(flat::can_throw_after_expression_rewrite(*date_filter, *con.context));
+    CHECK_FALSE(flat::can_throw_after_expression_rewrite(*date_range, *con.context));
+    CHECK_FALSE(flat::can_throw_after_expression_rewrite(*ts_range, *con.context));
+    CHECK_FALSE(flat::can_throw_after_expression_rewrite(*safe_case, *con.context));
+    CHECK(flat::can_throw_after_expression_rewrite(*inf_ts_cmp, *con.context));
+    CHECK(flat::can_throw_after_expression_rewrite(*bad_const_cast, *con.context));
+    CHECK(flat::can_throw_after_expression_rewrite(*bad_int_cast, *con.context));
+    CHECK(flat::can_throw_after_expression_rewrite(*bad_col_cast, *con.context));
+    CHECK(flat::can_throw_after_expression_rewrite(*bad_col_case, *con.context));
+
+    // Hidden FunctionData children (such as optional-filter inner expressions) are not visited by
+    // DuckDB's ExpressionRewriter, so they remain conservative even when the inner expression would
+    // fold at top level.
+    auto const hidden_date =
+      ExpressionFilter(CreateOptionalFilterExpression(date_filter->Copy(), LogicalType::DATE))
+        .ToExpression(*flat::column(LogicalType::DATE, flat::canonical(0, 0)));
+    CHECK(flat::can_throw_after_expression_rewrite(*hidden_date, *con.context));
+
+    // When EXPRESSION_REWRITER is disabled, DuckDB will not simplify the casts, so
+    // can_throw_after_expression_rewrite stays conservative.
+    auto& disabled      = DBConfig::GetConfig(*con.context).options.disabled_optimizers;
+    auto const original = disabled;
+    disabled.insert(OptimizerType::EXPRESSION_REWRITER);
+    CHECK(flat::can_throw_after_expression_rewrite(*date_filter, *con.context));
+    CHECK(flat::can_throw_after_expression_rewrite(*date_range, *con.context));
+    disabled = original;
+  });
+}
+
+TEST_CASE("flat equality_is_identity classifies identity-preserving SQL types",
+          "[flat_tree][planner]")
+{
+  CHECK(flat::equality_is_identity(LogicalType::BOOLEAN));
+  CHECK(flat::equality_is_identity(LogicalType::INTEGER));
+  CHECK(flat::equality_is_identity(LogicalType::BIGINT));
+  CHECK(flat::equality_is_identity(LogicalType::DECIMAL(15, 2)));
+  CHECK(flat::equality_is_identity(LogicalType::DATE));
+  CHECK(flat::equality_is_identity(LogicalType::TIMESTAMP_TZ));
+  CHECK(flat::equality_is_identity(LogicalType::UUID));
+  CHECK(flat::equality_is_identity(LogicalType::VARCHAR));
+
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::FLOAT));
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::DOUBLE));
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::INTERVAL));
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::TIME_TZ));
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::VARCHAR_COLLATION("NOCASE")));
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::LIST(LogicalType::INTEGER)));
+  CHECK_FALSE(flat::equality_is_identity(LogicalType::STRUCT({{"a", LogicalType::INTEGER}})));
+}
+
+TEST_CASE("flat match_predicates pairs reversed wide comparisons and rejects malformed ones",
+          "[flat_tree][planner]")
+{
+  DuckDB db(nullptr);
+  Connection con(db);
+
+  // Pair 128 distinct equalities against their exact reverse.
+  constexpr std::size_t n = 128;
+  std::vector<unique_ptr<Expression>> forward;
+  std::vector<unique_ptr<Expression>> reversed;
+  forward.reserve(n);
+  reversed.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    forward.push_back(BoundComparisonExpression::Create(
+      ExpressionType::COMPARE_EQUAL,
+      int_col(0, i),
+      make_uniq<BoundConstantExpression>(Value::INTEGER(101))));
+  }
+  for (std::size_t i = n; i-- > 0;) {
+    reversed.push_back(forward[i]->Copy());
+  }
+
+  auto const matched = flat::match_predicates(*con.context, forward, reversed);
+  REQUIRE(matched.has_value());
+  REQUIRE(matched->size() == n);
+  for (std::size_t i = 0; i < n; ++i) {
+    REQUIRE((*matched)[i].has_value());
+    CHECK(*(*matched)[i] == n - 1 - i);
+  }
+
+  // Malformed comparisons (missing child or wrong argument count) fail closed without crashing.
+  auto const good_lt = BoundComparisonExpression::Create(
+    ExpressionType::COMPARE_LESSTHAN, int_col(0, 0), int_col(0, 1));
+  auto bad_gt = BoundComparisonExpression::Create(
+    ExpressionType::COMPARE_GREATERTHAN, int_col(0, 1), int_col(0, 0));
+  bad_gt->Cast<BoundFunctionExpression>().GetChildrenMutable()[1].reset();
+  CHECK_FALSE(flat::same_predicate(*con.context, *good_lt, *bad_gt));
+
+  auto short_gt = BoundComparisonExpression::Create(
+    ExpressionType::COMPARE_GREATERTHAN, int_col(0, 1), int_col(0, 0));
+  short_gt->Cast<BoundFunctionExpression>().GetChildrenMutable().pop_back();
+  CHECK_FALSE(flat::same_predicate(*con.context, *good_lt, *short_gt));
+}
+
+TEST_CASE("flat column_equality requires exact matching types and null bind info",
+          "[flat_tree][planner]")
+{
+  auto const plain = BoundComparisonExpression::Create(
+    ExpressionType::COMPARE_EQUAL, int_col(0, 1), int_col(2, 3));
+  auto const matched = flat::column_equality(*plain);
+  REQUIRE(matched.has_value());
+  CHECK(matched->lhs == flat::canonical(0, 1));
+  CHECK(matched->rhs == flat::canonical(2, 3));
+  CHECK(flat::same_exact_type(matched->type, LogicalType::INTEGER));
+
+  // Different VARCHAR collations compare equal under DuckDB's LogicalType::operator== but must be
+  // rejected by column_equality.
+  auto const diff_collation = BoundComparisonExpression::Create(
+    ExpressionType::COMPARE_EQUAL,
+    flat::column(LogicalType::VARCHAR, flat::canonical(0, 0)),
+    flat::column(LogicalType::VARCHAR_COLLATION("NOCASE"), flat::canonical(1, 0)));
+  CHECK_FALSE(flat::column_equality(*diff_collation).has_value());
+
+  // Different STRUCT field-name casing must also be rejected.
+  auto const upper_struct = LogicalType::STRUCT({{"A", LogicalType::INTEGER}});
+  auto const lower_struct = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
+  auto const diff_struct  = BoundComparisonExpression::Create(
+    ExpressionType::COMPARE_EQUAL,
+    flat::column(upper_struct, flat::canonical(0, 0)),
+    flat::column(lower_struct, flat::canonical(1, 0)));
+  CHECK_FALSE(flat::column_equality(*diff_struct).has_value());
+
+  // A comparison carrying non-null BindInfo is rejected.
+  struct dummy_bind_data : FunctionData {
+    unique_ptr<FunctionData> Copy() const override { return make_uniq<dummy_bind_data>(); }
+    bool Equals(FunctionData const&) const override { return true; }
+  };
+  auto const& plain_fn = plain->Cast<BoundFunctionExpression>();
+  duckdb::vector<unique_ptr<Expression>> cmp_children;
+  cmp_children.push_back(int_col(0, 1));
+  cmp_children.push_back(int_col(2, 3));
+  auto const with_bind_info = make_uniq<BoundFunctionExpression>(
+    plain_fn.Function(), std::move(cmp_children), make_uniq<dummy_bind_data>(), true);
+  CHECK_FALSE(flat::column_equality(*with_bind_info).has_value());
+}
+
+TEST_CASE("flat same_expression rejects custom nested casts with opaque BoundCastData",
+          "[flat_tree][planner]")
+{
+  struct custom_cast_data final : BoundCastData {
+    explicit custom_cast_data(int tag_p) : tag(tag_p) {}
+    int tag;
+    unique_ptr<BoundCastData> Copy() const override { return make_uniq<custom_cast_data>(tag); }
+  };
+
+  auto const bind_custom_cast =
+    +[](BindCastInput&, LogicalType const&, LogicalType const&) -> BoundCastInfo {
+    static int next_tag = 0;
+    auto const fn       = +[](Vector&, Vector& result, idx_t count, CastParameters& params) {
+      auto const& data = params.cast_data->Cast<custom_cast_data>();
+      auto const text  = std::to_string(data.tag);
+      for (idx_t i = 0; i < count; ++i) {
+        result.SetValue(i, Value(text));
+      }
+      return true;
+    };
+    BoundCastInfo info(fn, make_uniq<custom_cast_data>(++next_tag));
+    info.SetStability(FunctionStability::CONSISTENT);
+    return info;
+  };
+
+  // Built-in nested-to-VARCHAR cast (QuotedChildCastData) and ENUM cast still match.
+  {
+    DuckDB db(nullptr);
+    Connection con(db);
+    REQUIRE_FALSE(con.Query("CREATE TYPE mood AS ENUM ('ok', 'bad')")->HasError());
+    REQUIRE_FALSE(con.Query("CREATE TABLE t (x INTEGER, m mood)")->HasError());
+
+    auto const s1 = bind_expr(con, "CAST({'A': x} AS VARCHAR)");
+    auto const s2 = bind_expr(con, "CAST({'A': x} AS VARCHAR)");
+    CHECK(flat::same_expression(*s1, *s2));
+
+    auto const e1 = bind_expr(con, "CAST(m AS VARCHAR)");
+    auto const e2 = bind_expr(con, "CAST(m AS VARCHAR)");
+    CHECK(flat::same_expression(*e1, *e2));
+  }
+
+  // Custom registered cast on STRUCT carrying opaque BoundCastData (no statistics callback) fails
+  // closed even when marked FunctionStability::CONSISTENT.
+  {
+    DuckDB db(nullptr);
+    Connection con(db);
+    REQUIRE_FALSE(con.Query("CREATE TABLE t (x INTEGER)")->HasError());
+
+    auto const struct_type = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
+    DBConfig::GetConfig(*con.context)
+      .GetCastFunctions()
+      .RegisterCastFunction(struct_type, LogicalType::VARCHAR, bind_custom_cast);
+
+    auto const c1 = bind_expr(con, "CAST({'a': x} AS VARCHAR)");
+    auto const c2 = bind_expr(con, "CAST({'a': x} AS VARCHAR)");
+    CHECK_FALSE(flat::same_expression(*c1, *c2));
   }
 }

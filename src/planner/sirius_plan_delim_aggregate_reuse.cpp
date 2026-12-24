@@ -96,17 +96,20 @@ struct reuse {
  * @brief Decide whether @p aggregate can read the delim CTE's outer rows @p outer instead of
  *        rescanning its own subquery input @p sub.
  *
- * The subquery input @p sub is `S`, the subquery's own rows restricted by `S.a = keys.k`. The
- * outer rows @p outer must flatten into `S' x P` such that:
+ * The subquery input @p sub is `S`, the subquery's own rows restricted by `S.a = keys.k`. The outer
+ * rows @p outer must flatten into `S' x P` such that:
  *  - every leaf of `S` matches exactly one scan of the same source (a table view or CTE) in `S'`,
  *    with no extra leaves in `S'`,
  *  - no leaf of `S'` carries an optional filter that its paired leaf in `S` lacks
- *    (@c optional_filters_covered),
+ *    (@c flat::optional_filters_covered),
+ *  - neither @p sub nor @p outer contains a throwing predicate, projection, or optional filter
+ *    (@c flat::can_throw), because flattening discards operator boundaries and evaluation order,
  *  - the predicates over `S'` alone pair one to one with `S`'s predicates under
- *    @c match_predicates while keeping the same relative evaluation order around throwing
- *    predicates (@c same_throwing_predicate_order), so `S'` and `S` hold the same rows and raise
- *    the same errors,
- *  - every predicate across `S'` and `P` reads `S'` only through `a'` (the image of `a`), and
+ *    @c flat::match_predicates, so `S'` and `S` hold the same rows,
+ *  - every predicate across `S'` and `P` reads `S'` only through `a'` (the image of `a`), and any
+ *    such predicate other than a plain same-type column equality with `a'` requires
+ *    @c flat::equality_is_identity on `a'`'s type so equal keys (such as `+0.0` and `-0.0`) cannot
+ *    be separated by a representation-sensitive expression, and
  *  - the key column is `a'` or a column of `P` equated with `a'`.
  *
  * Under those conditions every row of `S'` with `a' = k` pairs with the same rows of `P` as any
@@ -114,12 +117,12 @@ struct reuse {
  * leaving every @c reusable_aggregate unchanged. Keys without outer rows have no subquery rows to
  * group either.
  *
- * @param context    DuckDB client context used to compare scan sources.
+ * @param context    DuckDB client context used to compare scan sources and built-in comparisons.
  * @param aggregate  Subquery aggregate candidate whose input may be replaced.
  * @param outer      Delim CTE definition subtree producing the outer rows.
  * @param sub        Flattened input subtree of @p aggregate.
- * @param keys       Key source identifying the leaf and column through which @p sub reads the
- *                   outer rows' distinct keys.
+ * @param keys       Key source identifying the leaf and column through which @p sub reads the outer
+ *                   rows' distinct keys.
  * @param scan_index Table index assigned to the new CTE scan replacing @p aggregate's input.
  * @return A @c reuse edit describing the rewritten group key, arguments, and NULL-key filter, or
  *         @c std::nullopt when @p outer cannot safely stand in for @p sub.
@@ -138,10 +141,10 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       })) {
     return std::nullopt;
   }
-  if (!keys.leaf) { return std::nullopt; }
+  if (!keys.leaf || can_throw(sub)) { return std::nullopt; }
   auto const key_column = keys.cte_column;
   flat_tree rows;
-  if (!flatten(outer, rows, nullptr)) { return std::nullopt; }
+  if (!flatten(outer, rows, nullptr) || can_throw(rows)) { return std::nullopt; }
 
   // Each subquery scan to the one scan of its source among the outer rows.
   std::vector<std::optional<std::size_t>> image(sub.leaves.size());
@@ -158,7 +161,9 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       in_image[j] = true;
     }
     // The outer rows supply the aggregate's rows, so they may lack none the subquery needs.
-    if (!image[i] || !optional_filters_covered(rows, *image[i], sub, i)) { return std::nullopt; }
+    if (!image[i] || !optional_filters_covered(context, rows, *image[i], sub, i)) {
+      return std::nullopt;
+    }
   }
   auto const onto_row = [&](ColumnBinding binding) -> std::optional<ColumnBinding> {
     auto const target = image[binding.table_index.index];
@@ -174,6 +179,7 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
   // S's predicates, and the single `S.a = keys.k` restricting it to the keys.
   ColumnBinding const key_value = canonical(*keys.leaf, 0);
   std::optional<ColumnBinding> sub_key;
+  std::optional<LogicalType> sub_key_type;
   std::vector<unique_ptr<Expression>> sub_predicates;
   for (auto const& predicate : sub.predicates) {
     if (!reads_keys(*predicate)) {
@@ -183,13 +189,14 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       continue;
     }
     auto const equality = column_equality(*predicate);
-    if (sub_key || !equality || !(equality->first == key_value || equality->second == key_value)) {
+    if (sub_key || !equality || !(equality->lhs == key_value || equality->rhs == key_value)) {
       return std::nullopt;
     }
-    sub_key = equality->first == key_value ? equality->second : equality->first;
+    sub_key      = equality->lhs == key_value ? equality->rhs : equality->lhs;
+    sub_key_type = equality->type;
     if (sub_key->table_index.index == *keys.leaf) { return std::nullopt; }
   }
-  if (!sub_key) { return std::nullopt; }
+  if (!sub_key || !sub_key_type) { return std::nullopt; }
   auto const mapped_key = onto_row(*sub_key);
   if (!mapped_key) { return std::nullopt; }
   ColumnBinding const row_key = *mapped_key;
@@ -208,17 +215,22 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       bool const only_key = std::ranges::all_of(
         read, [&](auto b) { return !in_image[b.table_index.index] || b == row_key; });
       if (!only_key) { return std::nullopt; }
-      if (auto const equality = column_equality(*predicate)) {
-        if (equality->first == row_key) { equated_with_key.push_back(equality->second); }
-        if (equality->second == row_key) { equated_with_key.push_back(equality->first); }
+      if (auto const equality = column_equality(*predicate);
+          equality && same_exact_type(equality->type, *sub_key_type)) {
+        if (equality->lhs == row_key) { equated_with_key.push_back(equality->rhs); }
+        if (equality->rhs == row_key) { equated_with_key.push_back(equality->lhs); }
+        continue;
       }
+      // A nontrivial cross predicate (such as `1.0 / s.k = p.d`) can distinguish values that
+      // compare equal under `=` (such as `+0.0` vs `-0.0`) and break uniform repetition per key
+      // unless SQL equality implies identical values for the key type.
+      if (!equality_is_identity(*sub_key_type)) { return std::nullopt; }
       continue;
     }
     subquery_leaf_predicates.push_back(std::move(predicate));
   }
-  auto const matched = match_predicates(subquery_leaf_predicates, sub_predicates);
-  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); }) ||
-      !same_throwing_predicate_order(subquery_leaf_predicates, sub_predicates, *matched)) {
+  auto const matched = match_predicates(context, subquery_leaf_predicates, sub_predicates);
+  if (!matched || !std::ranges::all_of(*matched, [](auto const& m) { return m.has_value(); })) {
     return std::nullopt;
   }
 
@@ -232,7 +244,9 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
       std::ranges::find(equated_with_key, key_binding) == equated_with_key.end()) {
     return std::nullopt;
   }
-  if (outer.types[key_column] != aggregate.groups[0]->GetReturnType()) { return std::nullopt; }
+  if (!same_exact_type(outer.types[key_column], aggregate.groups[0]->GetReturnType())) {
+    return std::nullopt;
+  }
 
   // The subquery groups by its key or by the key it is equal to.
   auto const group = resolve(*aggregate.groups[0], sub);

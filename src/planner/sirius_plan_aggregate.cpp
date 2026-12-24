@@ -22,7 +22,6 @@
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar/generic_functions.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/parser/expression_map.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -48,6 +47,7 @@
 #include "planner/aggregate_binding.hpp"
 #include "planner/decimal_sum_input_bounds.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "planner/sirius_plan_flat_tree.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
@@ -58,6 +58,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <utility>
+#include <vector>
 
 namespace sirius::planner {
 
@@ -131,34 +134,186 @@ duckdb::unique_ptr<duckdb::Expression> make_filter_mask(
     std::move(filter), std::move(value), std::move(null_else));
 }
 
-// Recurse through expression tree at root @p expression to find any ordered functions
-bool has_ordered_function(duckdb::Expression const& expression)
+/**
+ * @brief Recurse through @p expression (including hidden lambda children) to detect any function
+ *        requiring ordered execution.
+ *
+ * @param expression Bound expression subtree to inspect.
+ * @return @c true if @p expression or any nested or hidden lambda child invokes a function whose
+ *         @c duckdb::BoundScalarFunction::RequiresOrderedExecution is @c true; @c false otherwise.
+ */
+[[nodiscard]] bool has_ordered_function(duckdb::Expression const& expression)
 {
   if (expression.GetExpressionClass() == duckdb::ExpressionClass::BOUND_FUNCTION &&
       expression.Cast<duckdb::BoundFunctionExpression>().Function().RequiresOrderedExecution()) {
     return true;
   }
   bool ordered = false;
+  (void)sirius::planner::flat::visit_lambda_children(
+    expression, [&](duckdb::Expression const& child) {
+      if (has_ordered_function(child)) {
+        ordered = true;
+        return false;
+      }
+      return true;
+    });
+  if (ordered) { return true; }
   duckdb::ExpressionIterator::EnumerateChildren(expression, [&](duckdb::Expression const& child) {
     ordered = ordered || has_ordered_function(child);
   });
   return ordered;
 }
 
-bool can_share_expression(duckdb::Expression const& expression)
+/**
+ * @brief Determine whether @p expression can be safely evaluated once and shared across aggregates.
+ *
+ * Requires @c duckdb::Expression::IsConsistent, non-volatility, and no nested or lambda-hidden
+ * function requiring ordered execution (@c has_ordered_function).
+ *
+ * @param expression Bound expression candidate for shared projection.
+ * @return @c true if @p expression is deterministic, non-volatile, and order-independent;
+ *         @c false otherwise.
+ */
+[[nodiscard]] bool can_share_expression(duckdb::Expression const& expression)
 {
   return expression.IsConsistent() && !expression.IsVolatile() && !has_ordered_function(expression);
 }
 
-// Only generated mask predicates are considered here. Group expressions and user CASE inputs retain
-// their evaluation boundaries. Discover matches before changing any borrowed expression-map keys.
+/**
+ * @brief Determine whether two @c duckdb::BoundOrderModifier lists define the same shareable sort
+ *        order across two `FIRST(... ORDER BY ...)` aggregates.
+ *
+ * Uses @c can_share_expression and @c sirius::planner::flat::same_expression so the policy gate in
+ * @c sirius_physical_plan_generator::create_plan agrees with @c order_inputs column deduplication
+ * in @c extract_aggregate_expressions.
+ *
+ * @param lhs First bound order-by modifier.
+ * @param rhs Second bound order-by modifier.
+ * @return @c true if @p lhs and @p rhs have the same length, sort directions, null orderings, and
+ *         shareable structurally equal key expressions; @c false otherwise.
+ */
+[[nodiscard]] bool same_shareable_order_by(duckdb::BoundOrderModifier const& lhs,
+                                           duckdb::BoundOrderModifier const& rhs)
+{
+  return std::ranges::equal(
+    lhs.orders,
+    rhs.orders,
+    [](duckdb::BoundOrderByNode const& a, duckdb::BoundOrderByNode const& b) {
+      return a.type == b.type && a.null_order == b.null_order && a.expression && b.expression &&
+             can_share_expression(*a.expression) && can_share_expression(*b.expression) &&
+             sirius::planner::flat::same_expression(*a.expression, *b.expression);
+    });
+}
+
+/**
+ * @brief Value-based lookup table keying borrowed @c duckdb::Expression nodes under
+ *        @c sirius::planner::flat::same_expression.
+ *
+ * Replaces @c duckdb::unordered_map with @c duckdb::ExpressionHashFunction so aggregate input and
+ * predicate deduplication neither violates @c unordered_map's reflexive @c KeyEqual requirement
+ * for self-declining expressions (such as `NaN` constants) nor depends on DuckDB's internal
+ * @c duckdb::Expression::Hash remaining compatible with @c sirius::planner::flat::same_expression.
+ * Same-object lookup matches by address identity; distinct expression copies match only when
+ * @c sirius::planner::flat::same_expression returns @c true.
+ *
+ * @tparam T Mapped value type stored alongside each borrowed expression pointer.
+ */
+template <typename T>
+class exact_expression_table {
+ public:
+  /**
+   * @brief Look up the mapped value for @p key.
+   *
+   * @param key Borrowed expression to match against stored entries.
+   * @return Pointer to the stored value if found, or @c nullptr otherwise.
+   */
+  [[nodiscard]] T const* find(duckdb::Expression const& key) const
+  {
+    auto const it = find_entry(key);
+    return it == entries_.end() ? nullptr : &it->value;
+  }
+
+  /**
+   * @brief Look up the mutable mapped value for @p key.
+   *
+   * @param key Borrowed expression to match against stored entries.
+   * @return Pointer to the stored value if found, or @c nullptr otherwise.
+   */
+  [[nodiscard]] T* find(duckdb::Expression const& key)
+  {
+    auto const it = find_entry(key);
+    return it == entries_.end() ? nullptr : &it->value;
+  }
+
+  /**
+   * @brief Return the existing mapped value for @p key or insert a new entry constructed from
+   *        @p args.
+   *
+   * @tparam Args Constructor argument types for @p T.
+   * @param key   Borrowed expression key that must outlive the entry or until @c clear is called.
+   * @param args  Arguments forwarded to construct @p T when @p key is not yet present.
+   * @return A pair of a reference to the mapped value and a boolean that is @c true when a new
+   *         entry was inserted.
+   */
+  template <typename... Args>
+  std::pair<T&, bool> try_emplace(duckdb::Expression const& key, Args&&... args)
+  {
+    if (auto const it = find_entry(key); it != entries_.end()) { return {it->value, false}; }
+    entries_.push_back(entry{&key, T(std::forward<Args>(args)...)});
+    return {entries_.back().value, true};
+  }
+
+  /**
+   * @brief Remove all borrowed expression entries from the table.
+   */
+  void clear() noexcept { entries_.clear(); }
+
+ private:
+  struct entry {
+    duckdb::Expression const* key;
+    T value;
+  };
+
+  [[nodiscard]] static bool matches(duckdb::Expression const* stored, duckdb::Expression const& key)
+  {
+    return stored == &key || sirius::planner::flat::same_expression(*stored, key);
+  }
+
+  [[nodiscard]] auto find_entry(duckdb::Expression const& key) const
+  {
+    return std::ranges::find_if(entries_, [&](entry const& e) { return matches(e.key, key); });
+  }
+
+  [[nodiscard]] auto find_entry(duckdb::Expression const& key)
+  {
+    return std::ranges::find_if(entries_, [&](entry const& e) { return matches(e.key, key); });
+  }
+
+  std::vector<entry> entries_;
+};
+
+/**
+ * @brief Hoist repeated generated `FILTER` predicates into a lower appending projection.
+ *
+ * Inspects only the generated @c duckdb::BoundCaseExpression masks at indices in @p masked_columns
+ * so group expressions and user `CASE` inputs retain their evaluation boundaries. Discovers
+ * structurally equal shareable predicates via @c exact_expression_table before mutating any
+ * borrowed expression nodes.
+ *
+ * @param child          Physical child operator feeding the aggregate input projection.
+ * @param expressions    Aggregate input expressions whose matching `WHEN` predicates are rebound
+ *                       to references into the appended projection columns.
+ * @param masked_columns Indices in @p expressions holding generated aggregate `FILTER` masks.
+ * @return @p child wrapped in an appending @c sirius::op::sirius_physical_projection when at least
+ *         one predicate is shared, or @p child unchanged otherwise.
+ */
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> project_shared_filter_predicates(
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>& expressions,
   duckdb::vector<duckdb::idx_t> const& masked_columns)
 {
   // Deduplicate the mask predicates into @c groups
-  duckdb::expression_map_t<duckdb::idx_t> predicates;
+  exact_expression_table<duckdb::idx_t> predicates;
   duckdb::vector<duckdb::vector<duckdb::idx_t>> groups;
   for (auto const column : masked_columns) {
     auto const& mask = expressions[column]->Cast<duckdb::BoundCaseExpression>();
@@ -169,9 +324,9 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> project_shared_filter_p
         !can_share_expression(predicate)) {
       continue;
     }
-    auto const [entry, inserted] = predicates.try_emplace(predicate, groups.size());
+    auto const [group_index, inserted] = predicates.try_emplace(predicate, groups.size());
     if (inserted) { groups.emplace_back(); }
-    groups[entry->second].push_back(column);
+    groups[group_index].push_back(column);
   }
   predicates.clear();
 
@@ -409,10 +564,26 @@ duckdb::AggregateFunctionCatalogEntry& builtin_count_entry(duckdb::ClientContext
     context, duckdb::QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, "count"));
 }
 
-// Hoist groups and aggregate inputs, consuming every supported FILTER into a nullable CASE input.
-// Structurally equal generated masks share one projected column only when the whole expression is
-// consistent, nonvolatile, and does not require ordered execution. Filtered COUNT(*) is rebound to
-// COUNT over its boolean mask before generic expression translation.
+/**
+ * @brief Hoist group keys, aggregate arguments, `FILTER` masks, and `FIRST` order keys into a
+ *        projection below the physical aggregate operator.
+ *
+ * Consumes every supported `FILTER` clause into a nullable @c duckdb::BoundCaseExpression input,
+ * rebinding filtered `COUNT(*)` to `COUNT` over its boolean mask before expression translation.
+ * Deduplicates structurally equal shareable generated masks and `ORDER BY` keys via
+ * @c exact_expression_table and @c can_share_expression so ambiguous constants and volatile
+ * expressions are never merged.
+ *
+ * @param context       DuckDB client context used to bind built-in `COUNT` for filtered
+ *                      `COUNT(*)`.
+ * @param child         Physical child operator supplying input rows to the aggregate.
+ * @param aggregates    Bound aggregate expressions updated in place to reference projected input
+ *                      columns.
+ * @param groups        Group-by expressions updated in place to reference projected input columns.
+ * @param grouping_sets Optional grouping sets used when simplifying redundant `ORDER BY` terms.
+ * @return @p child wrapped in any required projection operators, or @p child unchanged when no
+ *         expressions are projected.
+ */
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expressions(
   duckdb::ClientContext& context,
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
@@ -424,28 +595,30 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
   duckdb::vector<duckdb::LogicalType> types;
   duckdb::vector<duckdb::idx_t> masked_columns;
   // Keys borrow immutable heap nodes owned by expressions; moving their unique_ptrs does not move
-  // the nodes. Clear the maps before translation drains those owners.
-  duckdb::expression_map_t<duckdb::idx_t> masked_inputs;
-  // Equal ORDER BY keys share one projected column, so FIRSTs with equal orders get equal slots.
-  duckdb::expression_map_t<duckdb::idx_t> order_inputs;
+  // the nodes. Clear the tables before translation drains those owners.
+  exact_expression_table<duckdb::idx_t> masked_inputs;
+  // Equal shareable ORDER BY keys share one projected column, so FIRSTs with structurally equal
+  // orders get equal slots without merging volatile expressions or ambiguous constants.
+  exact_expression_table<duckdb::idx_t> order_inputs;
   auto project_input = [&](duckdb::unique_ptr<duckdb::Expression> expression, bool masked) {
     bool const shareable = masked && can_share_expression(*expression);
     if (shareable) {
-      auto const found = masked_inputs.find(*expression);
-      if (found != masked_inputs.end()) { return found->second; }
+      if (auto const* const found = masked_inputs.find(*expression)) { return *found; }
     }
     auto const index = expressions.size();
     types.push_back(expression->GetReturnType());
     expressions.push_back(std::move(expression));
     if (masked) { masked_columns.push_back(index); }
-    if (shareable) { masked_inputs.emplace(*expressions.back(), index); }
+    if (shareable) { (void)masked_inputs.try_emplace(*expressions.back(), index); }
     return index;
   };
   auto project_order_key = [&](duckdb::unique_ptr<duckdb::Expression> key) {
-    auto const found = order_inputs.find(*key);
-    if (found != order_inputs.end()) { return found->second; }
+    bool const shareable = can_share_expression(*key);
+    if (shareable) {
+      if (auto const* const found = order_inputs.find(*key)) { return *found; }
+    }
     auto const index = project_input(std::move(key), false);
-    order_inputs.emplace(*expressions[index], index);
+    if (shareable) { (void)order_inputs.try_emplace(*expressions[index], index); }
     return index;
   };
 
@@ -1031,8 +1204,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
           "back to CPU): " +
           aggregate.ToString());
       }
-      if (first_ordered &&
-          !duckdb::BoundOrderModifier::Equals(*first_ordered->GetOrderBys(), *order)) {
+      if (first_ordered && !same_shareable_order_by(*first_ordered->GetOrderBys(), *order)) {
         throw duckdb::NotImplementedException(
           "first() with different ORDER BYs in one GROUP BY is not supported on the GPU (falling "
           "back to CPU); an ordered last() counts as first() under the reversed order: " +

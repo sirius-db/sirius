@@ -36,15 +36,16 @@ class LogicalGet;
 }  // namespace duckdb
 
 /**
- * @brief Building blocks shared by the subquery rewrites of the transparent path
+ * @brief Building blocks shared by the subquery rewrites of the transparent path.
  *
- * The following:
- * - `reuse_delim_rows_for_subquery_aggregates`
- * - `rewrite_correlated_inequality_exists`
- * - `share_scans_with_scalar_subqueries`
+ * The following passes:
+ * - @c reuse_delim_rows_for_subquery_aggregates
+ * - @c rewrite_correlated_inequality_exists
+ * - @c share_scans_with_scalar_subqueries
  * use these helpers to re-address the columns an expression reads, combine conditions, and
  * materialize rows in a CTE that several readers scan. Like those rewrites, every helper works on
- * DuckDB's optimized, unresolved plan, where expressions read columns through `ColumnBinding`s.
+ * DuckDB's optimized, unresolved plan, where expressions read columns through
+ * @c duckdb::ColumnBinding values.
  */
 namespace sirius::planner::rewrite {
 

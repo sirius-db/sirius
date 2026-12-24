@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -25,6 +29,7 @@
 #include "duckdb/function/scalar/nested_functions.hpp"
 #include "duckdb/function/scalar/operator_functions.hpp"
 #include "duckdb/function/scalar/string_functions.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -131,87 +136,6 @@ template <std::floating_point Float>
     case LogicalTypeId::BIT:
     case LogicalTypeId::BIGNUM: return true;
     default: return false;
-  }
-}
-
-/**
- * @brief Perform a fail-closed exact comparison of two @c duckdb::LogicalType values.
- *
- * @c duckdb::LogicalType::operator== is loose in several places: @c duckdb::StructTypeInfo
- * compares field names case-insensitively through @c duckdb::Identifier,
- * @c duckdb::StringTypeInfo ignores `VARCHAR` collations, @c duckdb::GeoTypeInfo short-circuits
- * coordinate reference system equality on identifier alone, and @c duckdb::ExtensionTypeInfo
- * compares modifiers and properties loosely. This function requires strict agreement on every
- * relevant type parameter and fails closed on extension, internal, or unknown types.
- *
- * @param a First logical type to compare.
- * @param b Second logical type to compare.
- * @return @c true if @p a and @p b are allow-listed types with identical parameters and metadata;
- *         @c false otherwise.
- */
-[[nodiscard]] bool same_exact_type(LogicalType const& a, LogicalType const& b)
-{
-  using duckdb::LogicalTypeId;
-  if (a.id() != b.id() || a.HasExtensionInfo() || b.HasExtensionInfo()) { return false; }
-  // Reject non-SQL / internal types before calling LogicalType::operator== because
-  // LegacyAggregateStateTypeInfo::EqualsInternal throws and UnboundTypeInfo uses loose equality.
-  switch (a.id()) {
-    case LogicalTypeId::INVALID:
-    case LogicalTypeId::UNKNOWN:
-    case LogicalTypeId::UNBOUND:
-    case LogicalTypeId::LEGACY_AGGREGATE_STATE: return false;
-    default: break;
-  }
-  if (!(a == b)) { return false; }
-
-  switch (a.id()) {
-    case LogicalTypeId::VARCHAR:
-      return duckdb::StringType::GetCollation(a) == duckdb::StringType::GetCollation(b);
-    case LogicalTypeId::GEOMETRY: {
-      bool const has_crs_a = duckdb::GeoType::HasCRS(a);
-      if (has_crs_a != duckdb::GeoType::HasCRS(b)) { return false; }
-      if (!has_crs_a) { return true; }
-      auto const& crs_a = duckdb::GeoType::GetCRS(a);
-      auto const& crs_b = duckdb::GeoType::GetCRS(b);
-      return crs_a.GetType() == crs_b.GetType() && crs_a.GetDefinition() == crs_b.GetDefinition() &&
-             crs_a.GetIdentifier() == crs_b.GetIdentifier();
-    }
-    case LogicalTypeId::LIST:
-    case LogicalTypeId::MAP:
-      return !a.HasParameters() ||
-             same_exact_type(duckdb::ListType::GetChildType(a), duckdb::ListType::GetChildType(b));
-    case LogicalTypeId::ARRAY:
-      return !a.HasParameters() ||
-             (duckdb::ArrayType::GetSize(a) == duckdb::ArrayType::GetSize(b) &&
-              same_exact_type(duckdb::ArrayType::GetChildType(a),
-                              duckdb::ArrayType::GetChildType(b)));
-    case LogicalTypeId::STRUCT:
-    case LogicalTypeId::TUPLE:
-    case LogicalTypeId::UNION:
-      return !a.HasParameters() ||
-             std::ranges::equal(duckdb::StructType::GetChildTypes(a),
-                                duckdb::StructType::GetChildTypes(b),
-                                [](auto const& lhs, auto const& rhs) {
-                                  return lhs.first.GetIdentifierName() ==
-                                           rhs.first.GetIdentifierName() &&
-                                         same_exact_type(lhs.second, rhs.second);
-                                });
-    case LogicalTypeId::ANY:
-      return !a.HasParameters() ||
-             same_exact_type(duckdb::AnyType::GetTargetType(a), duckdb::AnyType::GetTargetType(b));
-    case LogicalTypeId::FLOAT:
-    case LogicalTypeId::DOUBLE:
-    case LogicalTypeId::DECIMAL:
-    case LogicalTypeId::INTERVAL:
-    case LogicalTypeId::ENUM:
-    case LogicalTypeId::VARIANT:
-    case LogicalTypeId::SQLNULL:
-    case LogicalTypeId::LAMBDA:
-    case LogicalTypeId::INTEGER_LITERAL:
-    case LogicalTypeId::STRING_LITERAL:
-    case LogicalTypeId::TEMPLATE:
-    case LogicalTypeId::TYPE: return true;
-    default: return is_plain_exact_scalar_type(a.id());
   }
 }
 
@@ -429,20 +353,40 @@ struct equality_context {
 }
 
 /**
+ * @brief Policy governing whether file-local opaque @c duckdb::BoundCastData subclasses may be
+ *        accepted by @c same_bound_cast_info.
+ */
+enum class opaque_cast_data_policy {
+  /// Reject any @c duckdb::BoundCastData outside the public nested cast data types.
+  forbid,
+  /// Accept @c duckdb::FunctionStability::CONSISTENT opaque @c duckdb::BoundCastData only when
+  /// @c duckdb::BoundCastInfo::HasStatisticsCallback holds (built-in casts inherit
+  /// @c duckdb::CastStatistics::Propagate, whereas registered custom casts do not).
+  require_statistics_callback,
+  /// Like @c require_statistics_callback, and inside a nested cast container
+  /// (@c duckdb::ListBoundCastData, @c duckdb::ArrayBoundCastData, @c duckdb::StructBoundCastData,
+  /// @c duckdb::MapBoundCastData, @c duckdb::StructToMapBoundCastData) also accepts built-in
+  /// `QuotedChildCastData` (the nested-to-`VARCHAR` child quoting wrapper, which omits a
+  /// statistics callback).
+  allow_nested_quoted_child,
+};
+
+/**
  * @brief Strictly compare two @c duckdb::BoundCastInfo objects, recursing into public nested
  *        @c duckdb::BoundCastData wrappers that @c duckdb::BoundCastInfo::Equals does not inspect.
  *
- * @param a                      First bound cast descriptor.
- * @param b                      Second bound cast descriptor.
- * @param allow_opaque_cast_data @c true only when the enclosing cast involves a nested, `ENUM`, or
- *                               `VARIANT` type whose built-in file-local @c duckdb::BoundCastData
- *                               is @c duckdb::FunctionStability::CONSISTENT and type-determined.
+ * @param a             First bound cast descriptor.
+ * @param b             Second bound cast descriptor.
+ * @param opaque_policy Policy for file-local opaque @c duckdb::BoundCastData subclasses.
+ * @param inside_nested @c true when recursing into a child cast held by a public nested
+ *                      @c duckdb::BoundCastData container.
  * @return @c true if @p a and @p b have identical cast callbacks, stability, local-state flags,
  *         and nested cast metadata; @c false otherwise.
  */
 [[nodiscard]] bool same_bound_cast_info(duckdb::BoundCastInfo const& a,
                                         duckdb::BoundCastInfo const& b,
-                                        bool allow_opaque_cast_data)
+                                        opaque_cast_data_policy opaque_policy,
+                                        bool inside_nested = false)
 {
   if (!a.Equals(b) || a.GetStability() != b.GetStability() ||
       a.HasInitLocalState() != b.HasInitLocalState()) {
@@ -460,14 +404,13 @@ struct equality_context {
   if (data_type == typeid(duckdb::ListBoundCastData)) {
     auto const& list_a = cast_data_a->Cast<duckdb::ListBoundCastData>();
     auto const& list_b = cast_data_b->Cast<duckdb::ListBoundCastData>();
-    return same_bound_cast_info(
-      list_a.child_cast_info, list_b.child_cast_info, allow_opaque_cast_data);
+    return same_bound_cast_info(list_a.child_cast_info, list_b.child_cast_info, opaque_policy, true);
   }
   if (data_type == typeid(duckdb::ArrayBoundCastData)) {
     auto const& array_a = cast_data_a->Cast<duckdb::ArrayBoundCastData>();
     auto const& array_b = cast_data_b->Cast<duckdb::ArrayBoundCastData>();
     return same_bound_cast_info(
-      array_a.child_cast_info, array_b.child_cast_info, allow_opaque_cast_data);
+      array_a.child_cast_info, array_b.child_cast_info, opaque_policy, true);
   }
   if (data_type == typeid(duckdb::StructBoundCastData)) {
     auto const& struct_a = cast_data_a->Cast<duckdb::StructBoundCastData>();
@@ -478,32 +421,40 @@ struct equality_context {
            struct_a.target_null_indexes == struct_b.target_null_indexes &&
            std::ranges::equal(struct_a.child_cast_info,
                               struct_b.child_cast_info,
-                              [allow_opaque_cast_data](auto const& lhs, auto const& rhs) {
-                                return same_bound_cast_info(lhs, rhs, allow_opaque_cast_data);
+                              [opaque_policy](auto const& lhs, auto const& rhs) {
+                                return same_bound_cast_info(lhs, rhs, opaque_policy, true);
                               });
   }
   if (data_type == typeid(duckdb::MapBoundCastData)) {
     auto const& map_a = cast_data_a->Cast<duckdb::MapBoundCastData>();
     auto const& map_b = cast_data_b->Cast<duckdb::MapBoundCastData>();
-    return same_bound_cast_info(map_a.key_cast, map_b.key_cast, allow_opaque_cast_data) &&
-           same_bound_cast_info(map_a.value_cast, map_b.value_cast, allow_opaque_cast_data);
+    return same_bound_cast_info(map_a.key_cast, map_b.key_cast, opaque_policy, true) &&
+           same_bound_cast_info(map_a.value_cast, map_b.value_cast, opaque_policy, true);
   }
   if (data_type == typeid(duckdb::StructToMapBoundCastData)) {
     auto const& map_a = cast_data_a->Cast<duckdb::StructToMapBoundCastData>();
     auto const& map_b = cast_data_b->Cast<duckdb::StructToMapBoundCastData>();
-    return same_bound_cast_info(map_a.key_cast, map_b.key_cast, allow_opaque_cast_data) &&
+    return same_bound_cast_info(map_a.key_cast, map_b.key_cast, opaque_policy, true) &&
            std::ranges::equal(map_a.value_casts,
                               map_b.value_casts,
-                              [allow_opaque_cast_data](auto const& lhs, auto const& rhs) {
-                                return same_bound_cast_info(lhs, rhs, allow_opaque_cast_data);
+                              [opaque_policy](auto const& lhs, auto const& rhs) {
+                                return same_bound_cast_info(lhs, rhs, opaque_policy, true);
                               });
   }
   // Built-in file-local BoundCastData subclasses for nested/ENUM/VARIANT casts (EnumBoundCastData,
-  // UnionMemberBoundCastData, QuotedChildCastData, VariantCastData) are CONSISTENT and uniquely
-  // determined by the already-verified exact source/target types and cast function pointer.
-  // Non-CONSISTENT casts (such as ICUDateFunc::CastData) and scalar casts with non-null cast_data
-  // (such as C-API custom casts) fail closed.
-  return allow_opaque_cast_data && a.GetStability() == duckdb::FunctionStability::CONSISTENT;
+  // UnionMemberBoundCastData, UnionImpossibleCastData, ToVariantCastData, VariantCastData) are
+  // CONSISTENT and inherit CastStatistics::Propagate via CastFunctionSet::GetCastFunction.
+  // QuotedChildCastData is constructed inside nested-to-VARCHAR casts without a statistics
+  // callback. Registered custom casts without a statistics callback (including C-API casts) and
+  // non-CONSISTENT casts fail closed.
+  if (a.GetStability() != duckdb::FunctionStability::CONSISTENT) { return false; }
+  switch (opaque_policy) {
+    case opaque_cast_data_policy::forbid: return false;
+    case opaque_cast_data_policy::require_statistics_callback: return a.HasStatisticsCallback();
+    case opaque_cast_data_policy::allow_nested_quoted_child:
+      return a.HasStatisticsCallback() || inside_nested;
+  }
+  return false;
 }
 
 /**
@@ -563,18 +514,27 @@ struct equality_context {
         !duckdb::BoundCastExpression::HasValidBindData(b)) {
       return false;
     }
-    auto const source_a               = duckdb::BoundCastExpression::SourceType(a);
-    auto const& target_a              = duckdb::BoundCastExpression::TargetType(a);
-    auto const& cast_a                = duckdb::BoundCastExpression::GetBoundCast(a);
-    auto const& cast_b                = duckdb::BoundCastExpression::GetBoundCast(b);
-    bool const allow_opaque_cast_data = has_type_determined_opaque_cast_data(source_a) ||
-                                        has_type_determined_opaque_cast_data(target_a);
+    auto const source_a  = duckdb::BoundCastExpression::SourceType(a);
+    auto const& target_a = duckdb::BoundCastExpression::TargetType(a);
+    auto const& cast_a   = duckdb::BoundCastExpression::GetBoundCast(a);
+    auto const& cast_b   = duckdb::BoundCastExpression::GetBoundCast(b);
+    auto const opaque_policy = [&] {
+      if (!cast_a.HasStatisticsCallback()) { return opaque_cast_data_policy::forbid; }
+      if (source_a.IsNested() && target_a.id() == duckdb::LogicalTypeId::VARCHAR) {
+        return opaque_cast_data_policy::allow_nested_quoted_child;
+      }
+      if (has_type_determined_opaque_cast_data(source_a) ||
+          has_type_determined_opaque_cast_data(target_a)) {
+        return opaque_cast_data_policy::require_statistics_callback;
+      }
+      return opaque_cast_data_policy::forbid;
+    }();
     return duckdb::BoundCastExpression::IsTryCast(a) == duckdb::BoundCastExpression::IsTryCast(b) &&
            duckdb::BoundCastExpression::IsDefaultCast(a) ==
              duckdb::BoundCastExpression::IsDefaultCast(b) &&
            same_exact_type(source_a, duckdb::BoundCastExpression::SourceType(b)) &&
            same_exact_type(target_a, duckdb::BoundCastExpression::TargetType(b)) &&
-           same_bound_cast_info(cast_a, cast_b, allow_opaque_cast_data);
+           same_bound_cast_info(cast_a, cast_b, opaque_policy);
   }
 
   if (a.GetExpressionType() == ExpressionType::COMPARE_BETWEEN &&
@@ -757,7 +717,225 @@ struct equality_context {
   }
 }
 
+/**
+ * @brief Map a built-in comparison @c duckdb::ExpressionType to its system-catalog function name.
+ *
+ * @param type DuckDB expression type to classify.
+ * @return Canonical system-catalog function name for @p type, or @c nullptr if @p type is not one
+ *         of DuckDB's eight binary comparison operators.
+ */
+[[nodiscard]] constexpr char const* comparison_function_name(ExpressionType type) noexcept
+{
+  switch (type) {
+    case ExpressionType::COMPARE_EQUAL: return duckdb::OperatorEqualFun::Name;
+    case ExpressionType::COMPARE_NOTEQUAL: return duckdb::OperatorNotEqualFun::Name;
+    case ExpressionType::COMPARE_LESSTHAN: return duckdb::OperatorLessThanFun::Name;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO: return duckdb::OperatorLessThanEqualsFun::Name;
+    case ExpressionType::COMPARE_GREATERTHAN: return duckdb::OperatorGreaterThanFun::Name;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+      return duckdb::OperatorGreaterThanEqualsFun::Name;
+    case ExpressionType::COMPARE_DISTINCT_FROM: return duckdb::IsDistinctFromFun::Name;
+    case ExpressionType::COMPARE_NOT_DISTINCT_FROM: return duckdb::IsNotDistinctFromFun::Name;
+    default: return nullptr;
+  }
+}
+
+/**
+ * @brief Look up the host system catalog's canonical @c duckdb::BoundScalarFunction descriptor for
+ *        comparison operator @p type with @p arguments.
+ *
+ * Queries `system.main` through a system @c duckdb::CatalogTransaction so the returned callbacks
+ * are host-owned pointers rather than addresses from the loadable extension's hidden DuckDB copy.
+ *
+ * @param context   DuckDB client context whose host system catalog supplies the comparison.
+ * @param type      Built-in comparison @c duckdb::ExpressionType.
+ * @param arguments Exact two-element argument type list to match against the bound comparison.
+ * @return Host-owned canonical @c duckdb::BoundScalarFunction descriptor, or @c std::nullopt if no
+ *         two-parameter built-in overload exists in the host system catalog.
+ */
+[[nodiscard]] std::optional<duckdb::BoundScalarFunction> host_comparison_function(
+  duckdb::ClientContext& context, ExpressionType type, duckdb::vector<LogicalType> arguments)
+{
+  char const* const name = comparison_function_name(type);
+  if (name == nullptr || !context.db) { return std::nullopt; }
+  auto& catalog = duckdb::Catalog::GetSystemCatalog(context);
+  auto const tx = duckdb::CatalogTransaction::GetSystemTransaction(*context.db);
+  auto schema   = catalog.GetSchema(tx, DEFAULT_SCHEMA, duckdb::OnEntryNotFound::RETURN_NULL);
+  if (!schema) { return std::nullopt; }
+  auto const entry = schema->GetEntry(tx, duckdb::CatalogType::SCALAR_FUNCTION_ENTRY, name);
+  if (!entry || entry->type != duckdb::CatalogType::SCALAR_FUNCTION_ENTRY) { return std::nullopt; }
+  auto const& overloads = entry->Cast<duckdb::ScalarFunctionCatalogEntry>().functions.functions;
+  auto const canonical  = std::ranges::find_if(overloads, [](auto const& candidate) {
+    if (!candidate) { return false; }
+    auto const& params = candidate->GetSignature().GetParameters();
+    return params.size() == 2 && !params[0].IsVariadic() && !params[1].IsVariadic() &&
+           params[0].GetType().id() == duckdb::LogicalTypeId::ANY &&
+           params[1].GetType().id() == duckdb::LogicalTypeId::ANY &&
+           candidate->GetReturnType().id() == duckdb::LogicalTypeId::BOOLEAN;
+  });
+  if (canonical == overloads.end()) { return std::nullopt; }
+  duckdb::BoundScalarFunction expected(*canonical);
+  expected.GetArguments() = std::move(arguments);
+  return expected;
+}
+
+/**
+ * @brief Verify that @p expr carries two non-null children whose types match its bound comparison
+ *        argument list (either `ANY` from synthetic creation or the exact child return types
+ *        restored by plan deserialization).
+ *
+ * @param expr Bound comparison function expression to validate.
+ * @return @c true if @p expr has two non-null children consistent with its bound argument types;
+ *         @c false otherwise.
+ */
+[[nodiscard]] bool valid_comparison_arguments(duckdb::BoundFunctionExpression const& expr)
+{
+  auto const& args     = expr.Function().GetArguments();
+  auto const& children = expr.GetChildren();
+  if (args.size() != 2 || children.size() != 2 || !children[0] || !children[1]) { return false; }
+  for (std::size_t i = 0; i < 2; ++i) {
+    if (args[i].id() != duckdb::LogicalTypeId::ANY &&
+        !same_exact_type(args[i], children[i]->GetReturnType())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief Determine whether @p expr matches the canonical built-in comparison descriptor for
+ *        @p type.
+ *
+ * Validates against the host system catalog first (@c host_comparison_function) so host-bound and
+ * deserialized comparisons match in the loadable extension where the extension's hidden DuckDB copy
+ * has distinct callback addresses. For synthetic empty-scope comparisons (such as those created by
+ * @c duckdb::BoundComparisonExpression::Create inside @c sirius_plan_flat_tree.cpp's
+ * `add_conditions`), also accepts the extension-local @c duckdb::BoundComparisonExpression::SetType
+ * descriptor; catalog-qualified comparisons (`system.main` or user schemas) must match the host
+ * system catalog's callbacks.
+ *
+ * @param context DuckDB client context whose host system catalog supplies canonical callbacks.
+ * @param expr    Bound comparison function expression to validate.
+ * @param type    Expected built-in comparison @c duckdb::ExpressionType.
+ * @return @c true if @p expr invokes the canonical built-in comparison for @p type; @c false
+ *         otherwise.
+ */
+[[nodiscard]] bool is_canonical_comparison(duckdb::ClientContext& context,
+                                           duckdb::BoundFunctionExpression const& expr,
+                                           ExpressionType type)
+{
+  auto const& fn   = expr.Function();
+  auto const& args = fn.GetArguments();
+  if (fn.GetName().empty() || !valid_comparison_arguments(expr)) { return false; }
+  if (auto const host = host_comparison_function(context, type, args);
+      host && same_bound_scalar_function(fn, *host)) {
+    return true;
+  }
+  if (!fn.GetCatalogName().empty() || !fn.GetSchemaName().empty()) { return false; }
+  duckdb::BoundFunctionExpression local(fn, {}, nullptr, true);
+  duckdb::BoundComparisonExpression::SetType(local, type);
+  local.FunctionMutable().GetArguments() = args;
+  return same_bound_scalar_function(fn, local.Function());
+}
+
 }  // namespace
+
+bool same_exact_type(LogicalType const& a, LogicalType const& b)
+{
+  using duckdb::LogicalTypeId;
+  if (a.id() != b.id() || a.HasExtensionInfo() || b.HasExtensionInfo()) { return false; }
+  // Reject non-SQL / internal types before calling LogicalType::operator== because
+  // LegacyAggregateStateTypeInfo::EqualsInternal throws and UnboundTypeInfo uses loose equality.
+  switch (a.id()) {
+    case LogicalTypeId::INVALID:
+    case LogicalTypeId::UNKNOWN:
+    case LogicalTypeId::UNBOUND:
+    case LogicalTypeId::LEGACY_AGGREGATE_STATE: return false;
+    default: break;
+  }
+  if (!(a == b)) { return false; }
+
+  switch (a.id()) {
+    case LogicalTypeId::VARCHAR:
+      return duckdb::StringType::GetCollation(a) == duckdb::StringType::GetCollation(b);
+    case LogicalTypeId::GEOMETRY: {
+      bool const has_crs_a = duckdb::GeoType::HasCRS(a);
+      if (has_crs_a != duckdb::GeoType::HasCRS(b)) { return false; }
+      if (!has_crs_a) { return true; }
+      auto const& crs_a = duckdb::GeoType::GetCRS(a);
+      auto const& crs_b = duckdb::GeoType::GetCRS(b);
+      return crs_a.GetType() == crs_b.GetType() && crs_a.GetDefinition() == crs_b.GetDefinition() &&
+             crs_a.GetIdentifier() == crs_b.GetIdentifier();
+    }
+    case LogicalTypeId::LIST:
+    case LogicalTypeId::MAP:
+      return !a.HasParameters() ||
+             same_exact_type(duckdb::ListType::GetChildType(a), duckdb::ListType::GetChildType(b));
+    case LogicalTypeId::ARRAY:
+      return !a.HasParameters() ||
+             (duckdb::ArrayType::GetSize(a) == duckdb::ArrayType::GetSize(b) &&
+              same_exact_type(duckdb::ArrayType::GetChildType(a),
+                              duckdb::ArrayType::GetChildType(b)));
+    case LogicalTypeId::STRUCT:
+    case LogicalTypeId::TUPLE:
+    case LogicalTypeId::UNION:
+      return !a.HasParameters() ||
+             std::ranges::equal(duckdb::StructType::GetChildTypes(a),
+                                duckdb::StructType::GetChildTypes(b),
+                                [](auto const& lhs, auto const& rhs) {
+                                  return lhs.first.GetIdentifierName() ==
+                                           rhs.first.GetIdentifierName() &&
+                                         same_exact_type(lhs.second, rhs.second);
+                                });
+    case LogicalTypeId::ANY:
+      return !a.HasParameters() ||
+             same_exact_type(duckdb::AnyType::GetTargetType(a), duckdb::AnyType::GetTargetType(b));
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::DECIMAL:
+    case LogicalTypeId::INTERVAL:
+    case LogicalTypeId::ENUM:
+    case LogicalTypeId::VARIANT:
+    case LogicalTypeId::SQLNULL:
+    case LogicalTypeId::LAMBDA:
+    case LogicalTypeId::INTEGER_LITERAL:
+    case LogicalTypeId::STRING_LITERAL:
+    case LogicalTypeId::TEMPLATE:
+    case LogicalTypeId::TYPE: return true;
+    default: return is_plain_exact_scalar_type(a.id());
+  }
+}
+
+bool equality_is_identity(LogicalType const& type)
+{
+  using duckdb::LogicalTypeId;
+  if (type.HasExtensionInfo()) { return false; }
+  switch (type.id()) {
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::HUGEINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::UHUGEINT:
+    case LogicalTypeId::DECIMAL:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIME:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_SEC:
+    case LogicalTypeId::TIMESTAMP_MS:
+    case LogicalTypeId::TIMESTAMP_NS:
+    case LogicalTypeId::TIMESTAMP_TZ:
+    case LogicalTypeId::UUID:
+    case LogicalTypeId::BLOB: return true;
+    case LogicalTypeId::VARCHAR: return duckdb::StringType::GetCollation(type).empty();
+    default: return false;
+  }
+}
 
 bool same_expression(Expression const& a, Expression const& b)
 {
@@ -765,35 +943,38 @@ bool same_expression(Expression const& a, Expression const& b)
   return same_expression_impl(a, b, ctx);
 }
 
-bool same_predicate(Expression const& a, Expression const& b)
+bool same_predicate(duckdb::ClientContext& context, Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
   if (same_expression(a, b)) { return true; }
   if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
-      b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType()) ||
       !same_exact_type(a.GetReturnType(), b.GetReturnType())) {
     return false;
   }
+  bool const same_dir = b.GetExpressionType() == a.GetExpressionType();
+  bool const flipped =
+    b.GetExpressionType() == duckdb::FlipComparisonExpression(a.GetExpressionType());
+  if (!same_dir && !flipped) { return false; }
+
   auto const& expr_a = a.Cast<duckdb::BoundFunctionExpression>();
   auto const& expr_b = b.Cast<duckdb::BoundFunctionExpression>();
-  if (expr_a.GetChildren().size() != 2 || expr_b.GetChildren().size() != 2 ||
-      expr_a.Function().GetArguments().size() != 2 || expr_a.Function().GetName().empty()) {
-    return false;
-  }
-  // Verify `expr_a` against DuckDB's canonical comparison descriptor for its type, then flip that
-  // descriptor and verify `expr_b` through the same `same_bound_scalar_function` check.
-  duckdb::BoundFunctionExpression expected(expr_a.Function(), {}, nullptr, expr_a.IsOperator());
-  BoundComparisonExpression::SetType(expected, a.GetExpressionType());
-  if (!same_bound_scalar_function(expr_a.Function(), expected.Function())) { return false; }
-  BoundComparisonExpression::FlipType(expected);
-  std::swap(expected.FunctionMutable().GetArguments()[0],
-            expected.FunctionMutable().GetArguments()[1]);
-  if (!same_bound_scalar_function(expr_b.Function(), expected.Function())) { return false; }
+  // Check cheap arity, child-type, bind-info, and operand structure before consulting the host
+  // system catalog so mismatched pairs fail without catalog lookups or allocations.
+  if (!valid_comparison_arguments(expr_a) || !valid_comparison_arguments(expr_b)) { return false; }
 
   equality_context ctx{a, b};
-  return same_bind_info(expr_a, expr_b, ctx) &&
-         same_child_ptr(expr_a.GetChildren()[0], expr_b.GetChildren()[1], ctx) &&
-         same_child_ptr(expr_a.GetChildren()[1], expr_b.GetChildren()[0], ctx);
+  if (!same_bind_info(expr_a, expr_b, ctx)) { return false; }
+  bool const same_operands =
+    same_dir && same_child_ptr(expr_a.GetChildren()[0], expr_b.GetChildren()[0], ctx) &&
+    same_child_ptr(expr_a.GetChildren()[1], expr_b.GetChildren()[1], ctx);
+  bool const flipped_operands =
+    !same_operands && flipped &&
+    same_child_ptr(expr_a.GetChildren()[0], expr_b.GetChildren()[1], ctx) &&
+    same_child_ptr(expr_a.GetChildren()[1], expr_b.GetChildren()[0], ctx);
+  if (!same_operands && !flipped_operands) { return false; }
+
+  return is_canonical_comparison(context, expr_a, a.GetExpressionType()) &&
+         is_canonical_comparison(context, expr_b, b.GetExpressionType());
 }
 
 }  // namespace sirius::planner::flat

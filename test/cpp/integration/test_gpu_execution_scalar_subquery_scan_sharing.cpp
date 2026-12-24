@@ -92,6 +92,33 @@ class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
   }
 
   /**
+   * @brief Verify @p query declines scan sharing and preserves its TINYINT conversion error under
+   * every combination of `enable_duckdb_fallback` and `enable_scalar_subquery_scan_sharing`.
+   *
+   * @param query SQL query expected to raise a TINYINT range/conversion error.
+   */
+  void check_tinyint_error_preserved(std::string const& query)
+  {
+    CAPTURE(query);
+    auto const before = shares();
+    for (bool const fallback_enabled : {false, true}) {
+      sirius::test::scoped_sirius_setting fallback{
+        *con, "enable_duckdb_fallback", fallback_enabled};
+      for (bool const sharing_enabled : {false, true}) {
+        CAPTURE(fallback_enabled, sharing_enabled);
+        sirius::test::scoped_sirius_setting sharing{
+          *con, "enable_scalar_subquery_scan_sharing", sharing_enabled};
+        auto result = con->Query(query);
+        REQUIRE(result->HasError());
+        char const* const expected_error =
+          fallback_enabled ? "Conversion Error" : "out of range for TINYINT";
+        CHECK(result->GetError().find(expected_error) != std::string::npos);
+        CHECK(shares() == before);
+      }
+    }
+  }
+
+  /**
    * @brief Run @p query on DuckDB's CPU execution
    *
    * @param query SQL query to run
@@ -338,22 +365,7 @@ TEST_CASE_METHOD(ScanSharingFixture,
                 "(SELECT sum(CASE WHEN keep = 1 THEN 0 ELSE v END) "
                 " FROM (SELECT k, keep, CAST(d AS TINYINT) AS v FROM p) a) "
                 "FROM p"});
-  CAPTURE(query);
-  auto const before = shares();
-  for (bool const fallback_enabled : {false, true}) {
-    sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", fallback_enabled};
-    for (bool const sharing_enabled : {false, true}) {
-      CAPTURE(fallback_enabled, sharing_enabled);
-      sirius::test::scoped_sirius_setting sharing{
-        *con, "enable_scalar_subquery_scan_sharing", sharing_enabled};
-      auto result = con->Query(query);
-      REQUIRE(result->HasError());
-      char const* const expected_error =
-        fallback_enabled ? "Conversion Error" : "out of range for TINYINT";
-      CHECK(result->GetError().find(expected_error) != std::string::npos);
-      CHECK(shares() == before);
-    }
-  }
+  check_tinyint_error_preserved(query);
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
@@ -376,26 +388,53 @@ TEST_CASE_METHOD(ScanSharingFixture,
                 " FROM (SELECT k, k = 1 OR CAST(d AS TINYINT) > 0 AS v "
                 "       FROM p WHERE k % 2 = 1) t) "
                 "FROM p WHERE k % 2 = 1"});
-  CAPTURE(query);
-  auto const before = shares();
-  for (bool const fallback_enabled : {false, true}) {
-    sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", fallback_enabled};
-    for (bool const sharing_enabled : {false, true}) {
-      CAPTURE(fallback_enabled, sharing_enabled);
-      sirius::test::scoped_sirius_setting sharing{
-        *con, "enable_scalar_subquery_scan_sharing", sharing_enabled};
-      auto result = con->Query(query);
-      REQUIRE(result->HasError());
-      char const* const expected_error =
-        fallback_enabled ? "Conversion Error" : "out of range for TINYINT";
-      CHECK(result->GetError().find(expected_error) != std::string::npos);
-      CHECK(shares() == before);
-    }
-  }
+  check_tinyint_error_preserved(query);
+}
+
+TEST_CASE_METHOD(
+  ScanSharingFixture,
+  "gpu_execution scan sharing preserves errors across scan table_filters and LogicalFilter",
+  "[integration][gpu_execution][scan_sharing]")
+{
+  // DuckDB folds `d < 0` on the outer side and pushes both predicates on `d` into
+  // LogicalGet::table_filters (evaluated as an unordered filter set), while the subquery keeps
+  // them in an ordered LogicalFilter that raises on CAST(201 AS TINYINT) first.
+  run_ok("CREATE TABLE p (k INTEGER, d DECIMAL(9, 2) NOT NULL)");
+  run_ok("INSERT INTO p VALUES (1, 201), (2, 50)");
+  run_ok("CHECKPOINT");
+  std::string const query =
+    "SELECT k, ("
+    "  SELECT sum(k) FROM p"
+    "  WHERE CAST(d AS TINYINT) > 0"
+    "    AND CAST(d AS INTEGER) % 2 = 0"
+    ") "
+    "FROM p "
+    "WHERE d < 0 OR ("
+    "  CAST(d AS TINYINT) > 0"
+    "  AND CAST(d AS INTEGER) % 2 = 0"
+    ")";
+  check_tinyint_error_preserved(query);
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
-                 "gpu_execution scan sharing shares a paired throwing condition in the same order",
+                 "gpu_execution scan sharing declines a throwing projection on the outer side",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  // Lifting the outer scan chain into a CTE above the join loses the join's runtime filter on `w`,
+  // which would expose `CAST(d AS TINYINT)` to row (1, 1, 201).
+  run_ok("CREATE TABLE p (k INTEGER, w INTEGER, d DECIMAL(9, 2))");
+  run_ok("INSERT INTO p VALUES (0, 0, 201), (1, 1, 201), (2, 2, 50)");
+  run_ok("CHECKPOINT");
+  std::string const query =
+    "SELECT k, c FROM (SELECT k, w, CAST(d AS TINYINT) c FROM p WHERE k > 0) o "
+    "WHERE w = (SELECT max(w) FROM p WHERE k > 0)";
+  CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"2", "50"}});
+  compare_shared_and_not(query, sirius::test::scan_sharing_expectation::not_shared);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing declines a paired throwing condition in the same "
+                 "order",
                  "[integration][gpu_execution][scan_sharing]")
 {
   // Row (1, 1, 200.00) overflows TINYINT unless `keep = 1` short-circuits the OR first.
@@ -405,5 +444,51 @@ TEST_CASE_METHOD(ScanSharingFixture,
   compare_shared_and_not(
     "SELECT k, (SELECT sum(k) FROM p WHERE (keep = 1 OR CAST(d AS TINYINT) > k) AND k > 1) AS s "
     "FROM p WHERE keep = 1 OR CAST(d AS TINYINT) > k ORDER BY k",
-    sirius::test::scan_sharing_expectation::shared);
+    sirius::test::scan_sharing_expectation::not_shared);
+}
+
+TEST_CASE_METHOD(
+  ScanSharingFixture,
+  "gpu_execution scan sharing preserves ambiguous zero constants in shared aggregate inputs",
+  "[integration][gpu_execution][scan_sharing]")
+{
+  // Scan sharing inlines `a = 0.0` and `b = -0.0` into the aggregate arguments and attaches
+  // `k > 1` as a FILTER. `extract_aggregate_expressions` must keep the two masked division inputs
+  // distinct so `max(x / 0.0) = min(x / -0.0)` evaluates `+inf = -inf` (false), not `+inf = +inf`.
+  run_ok("CREATE TABLE p (k INTEGER, x DOUBLE)");
+  run_ok("INSERT INTO p VALUES (1, 1.0), (2, 2.0)");
+  run_ok("CHECKPOINT");
+  std::string const query =
+    "SELECT k, ("
+    "  SELECT max(x / a) = min(x / b)"
+    "  FROM (SELECT k, x, CAST('0.0' AS DOUBLE) AS a, CAST('-0.0' AS DOUBLE) AS b"
+    "        FROM p WHERE k >= 1 AND k > 1) s"
+    ") AS eq "
+    "FROM (SELECT k, x, CAST('0.0' AS DOUBLE) AS a, CAST('-0.0' AS DOUBLE) AS b"
+    "      FROM p WHERE k >= 1) o "
+    "ORDER BY k";
+  CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"1", "false"}, {"2", "false"}});
+  compare_shared_and_not(query, sirius::test::scan_sharing_expectation::shared);
+}
+
+TEST_CASE_METHOD(
+  ScanSharingFixture,
+  "gpu_execution scan sharing declines unsimplified timestamp cast over projected constant",
+  "[integration][gpu_execution][scan_sharing]")
+{
+  // Row (2, DATE '500000-01-01') overflows TIMESTAMP if the added filter `id = 1` becomes an eager
+  // aggregate FILTER mask over the unsimplified `CAST(d AS TIMESTAMP) < TIMESTAMP '1995-01-01'`.
+  run_ok("CREATE TABLE p (id INTEGER, d DATE)");
+  run_ok("INSERT INTO p VALUES (1, DATE '1994-01-01'), (2, DATE '500000-01-01')");
+  run_ok("CHECKPOINT");
+  std::string const query =
+    "SELECT id, ("
+    "  SELECT max(CAST(d AS TIMESTAMP) < k)"
+    "  FROM (SELECT id, d, TIMESTAMP '1995-01-01 00:00:00' AS k"
+    "        FROM p WHERE id >= 1 AND id = 1) s"
+    ") AS ok "
+    "FROM (SELECT id, d FROM p WHERE id >= 1) o "
+    "ORDER BY id";
+  CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"1", "true"}, {"2", "true"}});
+  compare_shared_and_not(query, sirius::test::scan_sharing_expectation::not_shared);
 }

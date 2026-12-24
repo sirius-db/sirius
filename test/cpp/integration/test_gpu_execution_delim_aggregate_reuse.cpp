@@ -162,3 +162,46 @@ TEST_CASE_METHOD(DelimAggregateReuseFixture,
     "FROM wide a, region WHERE r_regionkey < 2",
     3);
 }
+
+TEST_CASE_METHOD(DelimAggregateReuseFixture,
+                 "gpu_execution correlated MAX preserves signed-zero group members across cross "
+                 "predicates",
+                 "[integration][gpu_execution][delim_reuse]")
+{
+  run_ok("CREATE TABLE s (k DOUBLE, x INTEGER, v DOUBLE);");
+  run_ok(
+    "INSERT INTO s VALUES (CAST('0.0' AS DOUBLE), 1, 3.0), (CAST('-0.0' AS DOUBLE), 5, 4.0);");
+  run_ok("CREATE TABLE p (k DOUBLE, f INTEGER, d DOUBLE);");
+  run_ok("INSERT INTO p VALUES (CAST('0.0' AS DOUBLE), 0, CAST('inf' AS DOUBLE));");
+  run_ok("CHECKPOINT;");
+
+  sirius::test::scoped_sirius_setting no_fallback{*con, "enable_duckdb_fallback", false};
+  for (char const* divisor : {"CAST('0.0' AS DOUBLE)", "1.0"}) {
+    CAPTURE(divisor);
+    // `1.0 / s.k = p.d` filters out `-0.0` from the outer join while the subquery for key `0.0`
+    // sees both `(+0.0, 1)` and `(-0.0, 5)` and must return max = 5, not 1.
+    std::string const query =
+      "SELECT s.k, s.x, "
+      "(SELECT max(t.x) FROM s t WHERE t.k = p.k AND t.v / " +
+      std::string(divisor) +
+      " > 0) AS mx "
+      "FROM s, p "
+      "WHERE p.k = s.k AND p.f = 0 AND 1.0 / s.k = p.d AND s.v / " +
+      std::string(divisor) + " > 0";
+    compare_rewritten_and_not(query);
+    auto gpu_res = con->Query(query);
+    REQUIRE(gpu_res);
+    REQUIRE_FALSE(gpu_res->HasError());
+    auto const rows = collect_rows(*gpu_res);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0][1] == "1");
+    CHECK(rows[0][2] == "5");
+  }
+
+  // Positive control: plain key equality keeps both signed-zero rows and matches CPU with reuse on
+  // and off.
+  std::string const plain_query =
+    "SELECT s.x, (SELECT max(t.x) FROM s t WHERE t.k = p.k AND t.v / CAST('0.0' AS DOUBLE) > 0) "
+    "AS mx FROM s, p WHERE p.k = s.k AND p.f = 0 AND s.v / CAST('0.0' AS DOUBLE) > 0";
+  compare_rewritten_and_not(plain_query);
+}

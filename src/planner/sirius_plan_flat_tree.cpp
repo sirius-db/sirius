@@ -16,8 +16,14 @@
 
 #include "planner/sirius_plan_flat_tree.hpp"
 
+#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/expression_rewriter.hpp"
+#include "duckdb/optimizer/rule/comparison_simplification.hpp"
+#include "duckdb/optimizer/rule/constant_folding.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -441,8 +447,7 @@ bool visit_lambda_children(Expression const& expression,
   }
 }
 
-/// `x = y` between two plain columns.
-std::optional<std::pair<ColumnBinding, ColumnBinding>> column_equality(Expression const& predicate)
+std::optional<column_equality_match> column_equality(Expression const& predicate)
 {
   using duckdb::BoundComparisonExpression;
   if (predicate.GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
@@ -450,10 +455,18 @@ std::optional<std::pair<ColumnBinding, ColumnBinding>> column_equality(Expressio
     return std::nullopt;
   }
   auto const& comparison = predicate.Cast<duckdb::BoundFunctionExpression>();
-  auto const& lhs        = BoundComparisonExpression::Left(comparison);
-  auto const& rhs        = BoundComparisonExpression::Right(comparison);
-  if (!is_column(lhs) || !is_column(rhs)) { return std::nullopt; }
-  return std::pair{binding_of(lhs), binding_of(rhs)};
+  auto const& children   = comparison.GetChildren();
+  if (comparison.BindInfo() != nullptr || children.size() != 2 || !children[0] || !children[1]) {
+    return std::nullopt;
+  }
+  auto const& lhs = *children[0];
+  auto const& rhs = *children[1];
+  if (!is_column(lhs) || !is_column(rhs) ||
+      !same_exact_type(lhs.GetReturnType(), rhs.GetReturnType())) {
+    return std::nullopt;
+  }
+  return column_equality_match{
+    .lhs = binding_of(lhs), .rhs = binding_of(rhs), .type = lhs.GetReturnType()};
 }
 
 namespace {
@@ -497,8 +510,8 @@ split_predicates split(std::span<unique_ptr<Expression> const> predicates)
   for (auto const& predicate : predicates) {
     // `x = x` is no edge between classes: it only rejects a NULL `x`, so it compares as a filter.
     if (auto const equality = column_equality(*predicate);
-        equality && !(equality->first == equality->second)) {
-      result.equalities.push_back(*equality);
+        equality && !(equality->lhs == equality->rhs)) {
+      result.equalities.emplace_back(equality->lhs, equality->rhs);
     } else {
       result.others.push_back(predicate.get());
     }
@@ -529,14 +542,17 @@ equality_classes classes_of(std::span<std::pair<ColumnBinding, ColumnBinding> co
  * A predicate repeated in one list must appear at least as often in the other, which is stricter
  * than set equivalence but always sound. Delegates pairing to @c match_predicates.
  *
- * @param a First list of borrowed predicate expressions.
- * @param b Second list of borrowed predicate expressions.
+ * @param context DuckDB client context whose host system catalog validates built-in comparisons.
+ * @param a       First list of borrowed predicate expressions.
+ * @param b       Second list of borrowed predicate expressions.
  * @return @c true if @p a and @p b have the same length and pair up one to one under
  *         @c same_predicate; @c false otherwise.
  */
-bool same_multiset(std::span<Expression const* const> a, std::span<Expression const* const> b)
+bool same_multiset(duckdb::ClientContext& context,
+                   std::span<Expression const* const> a,
+                   std::span<Expression const* const> b)
 {
-  return a.size() == b.size() && match_predicates(a, b).has_value();
+  return a.size() == b.size() && match_predicates(context, a, b).has_value();
 }
 
 /// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
@@ -589,7 +605,7 @@ std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& con
   auto classes_a     = classes_of(split_a.equalities);
   auto classes_b     = classes_of(split_b.equalities);
   if (!implied_by(split_a.equalities, classes_b) || !implied_by(split_b.equalities, classes_a) ||
-      !same_multiset(split_a.others, split_b.others)) {
+      !same_multiset(context, split_a.others, split_b.others)) {
     return std::nullopt;
   }
   return leaf_of;
@@ -612,7 +628,8 @@ unique_ptr<Expression> remap_leaves(Expression const& expression,
   return copy;
 }
 
-bool optional_filters_covered(flat_tree const& supplier,
+bool optional_filters_covered(duckdb::ClientContext& context,
+                              flat_tree const& supplier,
                               std::size_t supplier_leaf,
                               flat_tree const& user,
                               std::size_t user_leaf)
@@ -628,7 +645,7 @@ bool optional_filters_covered(flat_tree const& supplier,
           column.BindingMutable() = canonical(user_leaf, column.Binding().column_index);
         });
       return std::ranges::any_of(offered, [&](unique_ptr<Expression> const& other) {
-        return same_predicate(*on_user_leaf, *other);
+        return same_predicate(context, *on_user_leaf, *other);
       });
     });
 }
@@ -658,13 +675,48 @@ namespace {
   return true;
 }
 
+/**
+ * @brief Determine whether @c duckdb::OptimizerType::EXPRESSION_REWRITER is enabled for @p context.
+ *
+ * @param context DuckDB client context to query.
+ * @return @c true if @c duckdb::EnableOptimizerSetting and
+ *         @c duckdb::OptimizerType::EXPRESSION_REWRITER are both enabled; @c false otherwise.
+ */
+[[nodiscard]] bool expression_rewriter_enabled(duckdb::ClientContext const& context)
+{
+  auto const& disabled = duckdb::DBConfig::GetConfig(context).options.disabled_optimizers;
+  return duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context) &&
+         !disabled.contains(duckdb::OptimizerType::EXPRESSION_REWRITER);
+}
+
+/**
+ * @brief Simplify a copy of @p expression inside a throwaway @c duckdb::LogicalProjection using
+ *        @c duckdb::ConstantFoldingRule and @c duckdb::ComparisonSimplificationRule.
+ *
+ * @param expression Bound expression to simplify on a copy.
+ * @param context    DuckDB client context used by the rewrite rules.
+ * @return Simplified copy of @p expression.
+ */
+[[nodiscard]] unique_ptr<Expression> simplify_copy(Expression const& expression,
+                                                   duckdb::ClientContext& context)
+{
+  duckdb::vector<unique_ptr<Expression>> expressions;
+  expressions.push_back(expression.Copy());
+  duckdb::LogicalProjection holder(TableIndex(0), std::move(expressions));
+  duckdb::ExpressionRewriter rewriter(context);
+  rewriter.rules.push_back(duckdb::make_uniq<duckdb::ConstantFoldingRule>(rewriter));
+  rewriter.rules.push_back(duckdb::make_uniq<duckdb::ComparisonSimplificationRule>(rewriter));
+  rewriter.VisitOperator(holder);
+  return std::move(holder.expressions[0]);
+}
+
 }  // namespace
 
 bool can_throw(Expression const& expression)
 {
-  // Call `Expression::CanThrow` once per root rather than on every enumerated child (which would
-  // be O(N^2) because `Expression::CanThrow` already walks `EnumerateChildren`), then scan for
-  // hidden subtrees it skips.
+  // Call Expression::CanThrow once per root rather than on every enumerated child (which would be
+  // O(N^2) because Expression::CanThrow already walks EnumerateChildren), then scan for hidden
+  // subtrees it skips.
   if (expression.CanThrow()) { return true; }
   bool found       = false;
   auto const check = [&](Expression const& child) {
@@ -690,7 +742,20 @@ bool can_throw(flat_tree const& tree)
   };
   return std::ranges::any_of(tree.predicates, throws) ||
          std::ranges::any_of(tree.columns,
-                             [&](auto const& column) { return throws(column.second); });
+                             [&](auto const& column) { return throws(column.second); }) ||
+         std::ranges::any_of(tree.leaves, [&](leaf const& l) {
+           return std::ranges::any_of(l.optional_filters, throws);
+         });
+}
+
+bool can_throw_after_expression_rewrite(Expression const& expression,
+                                        duckdb::ClientContext& context)
+{
+  if (!can_throw(expression)) { return false; }
+  if (!expression_rewriter_enabled(context)) { return true; }
+  // DuckDB's ExpressionRewriter only descends via EnumerateChildren and does not rewrite hidden
+  // FunctionData children, so check the simplified expression conservatively with can_throw.
+  return can_throw(*simplify_copy(expression, context));
 }
 
 namespace {
