@@ -1,6 +1,7 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 """Exercise the fixture resolver and SDK checkout without CUDA or the SDK."""
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -273,3 +274,106 @@ class FixtureTests(unittest.TestCase):
                 check()  # A committed omission also passes a checksum-only test.
                 fixtures.append(path)
                 write(path)
+
+    def test_committed_keyed_fixtures(self):
+        keyed_root = (
+            Path(__file__).resolve().parents[1] / "cpp/integration/data/paimon_keyed"
+        )
+        manifest = keyed_root / "manifest.sha256"
+        self.assertTrue(manifest.is_file())
+        listed = {}
+        for line in manifest.read_text().splitlines():
+            sha, rel = line.split("  ", 1)
+            listed[rel] = sha
+        self.assertTrue((keyed_root / "tpch.db/history/snapshot/snapshot-4").is_file())
+        self.assertTrue((keyed_root / "tpch.db/mor/snapshot/snapshot-1").is_file())
+        actual = {
+            str(path.relative_to(keyed_root)): hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+            for path in (keyed_root / "tpch.db").rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(actual, listed)
+
+    def test_descriptor_compile_probe(self):
+        script = Path(__file__).resolve().with_name("paimon_sdk.sh")
+        header = """#pragma once
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+struct ArrowSchema;
+namespace paimon {
+template <class T> struct Result {
+  bool ok() const;
+  T value() &&;
+};
+struct ReadContext {};
+struct Split {};
+struct RoaringBitmap64 {};
+class FileReadDescriptor;
+class MergeSpec {
+ public:
+  bool UseLookupMerge() const;
+  bool HasDeletionVector() const;
+};
+class FileReaderCapabilities {};
+struct FieldReadInfo {};
+struct RowSelection {
+  enum class Type { ALL, NONE, INCLUDE, EXCLUDE };
+  Type type;
+  std::optional<RoaringBitmap64> bitmap;
+};
+class FileReadDescriptor {
+ public:
+  Result<std::unique_ptr<::ArrowSchema>> GetFileReadSchema() const;
+  const std::vector<FieldReadInfo>& FieldMapping() const;
+  Result<RowSelection> ReadRowSelection() const;
+};
+class SplitReadDescriptor {};
+class SplitReadDescriptorBuilder {
+ public:
+  static Result<std::unique_ptr<SplitReadDescriptorBuilder>> Create(
+    std::unique_ptr<ReadContext> read_context);
+  Result<SplitReadDescriptor> Build(
+    const std::shared_ptr<Split>& split,
+    const FileReaderCapabilities& capabilities) const;
+};
+}  // namespace paimon
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk_inc = root / "sdk/include"
+            arrow_inc = root / "arrow/include"
+            desc_file = sdk_inc / "paimon/table/source/split_read_descriptor.h"
+            special_file = sdk_inc / "paimon/utils/special_field_ids.h"
+            abi_file = arrow_inc / "arrow/c/abi.h"
+            desc_file.parent.mkdir(parents=True)
+            special_file.parent.mkdir(parents=True)
+            abi_file.parent.mkdir(parents=True)
+            abi_file.write_text("struct ArrowSchema { const char* format; };\n")
+            special_file.write_text(
+                "namespace paimon { struct SpecialFieldIds {"
+                " static constexpr int SEQUENCE_NUMBER = 2147483646;"
+                " static constexpr int VALUE_KIND = 2147483645; }; }\n"
+            )
+            desc_file.write_text(header)
+
+            def probe():
+                return subprocess.run(
+                    ["bash", str(script), "probe-descriptor", str(sdk_inc), str(arrow_inc)],
+                    capture_output=True,
+                    text=True,
+                )
+
+            ok = probe()
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            for broken in (
+                header.replace("std::optional<RoaringBitmap64> bitmap;", "RoaringBitmap64 bitmap;"),
+                header.replace("bool UseLookupMerge() const;", ""),
+                header.replace("Result<RowSelection> ReadRowSelection() const;", ""),
+                header.replace("Create(", "LegacyCreate("),
+            ):
+                desc_file.write_text(broken)
+                self.assertNotEqual(probe().returncode, 0)

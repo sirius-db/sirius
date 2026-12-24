@@ -1,0 +1,19 @@
+{
+  "version" : 3,
+  "id" : 2,
+  "schemaId" : 0,
+  "baseManifestList" : "manifest-list-0040f465-6ec9-44b8-af8a-be59c08eb7af-0",
+  "baseManifestListSize" : 989,
+  "deltaManifestList" : "manifest-list-0040f465-6ec9-44b8-af8a-be59c08eb7af-1",
+  "deltaManifestListSize" : 989,
+  "changelogManifestList" : null,
+  "commitUser" : "fdbdefd0-96da-4361-ab8d-93321f74b36a",
+  "commitIdentifier" : 9223372036854775807,
+  "commitKind" : "APPEND",
+  "timeMillis" : 1797478707039,
+  "logOffsets" : { },
+  "totalRecordCount" : 2048,
+  "deltaRecordCount" : 1024,
+  "changelogRecordCount" : 0,
+  "nextRowId" : 0
+}

@@ -1,0 +1,19 @@
+{
+  "version" : 3,
+  "id" : 4,
+  "schemaId" : 0,
+  "baseManifestList" : "manifest-list-f15a0675-2996-4212-a035-7b81cdd2ecc2-0",
+  "baseManifestListSize" : 1046,
+  "deltaManifestList" : "manifest-list-f15a0675-2996-4212-a035-7b81cdd2ecc2-1",
+  "deltaManifestListSize" : 989,
+  "changelogManifestList" : null,
+  "commitUser" : "e2ae6e7c-d50f-496c-be26-1d72767e14f2",
+  "commitIdentifier" : 9223372036854775807,
+  "commitKind" : "COMPACT",
+  "timeMillis" : 1797478707326,
+  "logOffsets" : { },
+  "totalRecordCount" : 1023,
+  "deltaRecordCount" : -2047,
+  "changelogRecordCount" : 0,
+  "nextRowId" : 0
+}

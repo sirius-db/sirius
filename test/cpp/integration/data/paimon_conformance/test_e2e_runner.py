@@ -525,6 +525,13 @@ class E2ERunnerTests(unittest.TestCase):
         self.assertEqual(
             verify_build_revisions(build, pins, context)["revisions"], pins
         )
+        scheduled = dict(pins, base=pins["checkout"], head=pins["checkout"])
+        self.assertEqual(
+            verify_build_revisions(
+                build, scheduled, dict(context, GITHUB_EVENT_NAME="schedule")
+            )["revisions"],
+            scheduled,
+        )
         with self.assertRaisesRegex(ValueError, "revision mismatch for head"):
             verify_build_revisions(build, dict(pins, head=pins["checkout"]), context)
         with self.assertRaisesRegex(ValueError, "revision mismatch for checkout"):

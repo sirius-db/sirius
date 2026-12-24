@@ -28,6 +28,7 @@ on:
       - "test/cpp/scan/test_arrow_import_*.cpp"
       - "test/cpp/integration/*paimon*"
       - "test/cpp/integration/data/paimon_conformance/**"
+      - "test/cpp/integration/data/paimon_keyed/**"
       - "test/cpp/integration/data/paimon_planning/**"
       - "test/cpp/utils/sirius_test_env.*"
       - "test/cpp/utils/test_paths.hpp"
@@ -54,8 +55,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  PAIMON_NATIVE: ${{ inputs.native && '1' || '0' }}
-  PAIMON_REVISION: ${{ inputs.native && '7208be66c293ae66908d4c8262137dfb33ac076b' || '9520864cb8b222a671eda24cf6c56b48231d63e5' }}
+  FORCE_PAIMON_NATIVE: ${{ inputs.native && '1' || '0' }}
+  PAIMON_NATIVE_REVISION: f26b102348443166e36a94386874a5b8edb7e99f
+  PAIMON_STOCK_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
   GIT_LFS_SKIP_SMUDGE: "1"
 
 jobs:
@@ -65,6 +67,8 @@ jobs:
       (github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]'))
     outputs:
       runtime-sha: ${{ steps.package.outputs.paimon_sha }}
+      paimon-native: ${{ steps.paths.outputs.paimon_native }}
+      paimon-revision: ${{ steps.paths.outputs.paimon_revision }}
     name: Build SDK-on (Linux x64, CUDA 13)
     runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-cpu-xl' || 'cpu-xl' }}"]
     timeout-minutes: 90
@@ -93,11 +97,32 @@ jobs:
           activate-environment: default
 
       - name: Initialize build paths
+        id: paths
         run: |
+          native_stack=(
+            src/op/scan/paimon/paimon_append_plan.cpp
+            src/op/scan/paimon/append_decoder.cpp
+            src/op/scan/paimon/sdk_deletion_vectors.hpp
+            src/op/scan/paimon/deduplicate.cpp
+            src/planner/paimon_sql.hpp
+          )
+          if [[ "$FORCE_PAIMON_NATIVE" == 1 ]] || git ls-files --error-unmatch -- "${native_stack[@]}" >/dev/null 2>&1; then
+            PAIMON_NATIVE=1
+            PAIMON_REVISION="$PAIMON_NATIVE_REVISION"
+          else
+            PAIMON_NATIVE=0
+            PAIMON_REVISION="$PAIMON_STOCK_REVISION"
+          fi
           ci_root=$(realpath "$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")")
           REPORT_DIR="$ci_root/results"
           mkdir "$REPORT_DIR"
           {
+            echo "paimon_native=$PAIMON_NATIVE"
+            echo "paimon_revision=$PAIMON_REVISION"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "PAIMON_NATIVE=$PAIMON_NATIVE"
+            echo "PAIMON_REVISION=$PAIMON_REVISION"
             echo "PAIMON_CI_ROOT=$ci_root"
             echo "REPORT_DIR=$REPORT_DIR"
           } >> "$GITHUB_ENV"
@@ -162,6 +187,8 @@ jobs:
     timeout-minutes: 20
     env:
       SIRIUS_TEST_SINGLE_GPU: "1"
+      PAIMON_NATIVE: ${{ needs.build.outputs.paimon-native }}
+      PAIMON_REVISION: ${{ needs.build.outputs.paimon-revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

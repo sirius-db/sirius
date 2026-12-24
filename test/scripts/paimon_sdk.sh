@@ -3,6 +3,57 @@
 # CPU build and GPU execution run in separate Integration jobs using the same checkout.
 set -euo pipefail
 phase=$1
+
+probe_descriptor_sdk() {
+  local sdk_inc=$1 arrow_inc=$2
+  "${CXX:-c++}" -std=c++20 -fsyntax-only -x c++ - -I"$sdk_inc" -I"$arrow_inc" <<'CPP'
+#include <arrow/c/abi.h>
+#include <paimon/table/source/split_read_descriptor.h>
+#include <paimon/utils/special_field_ids.h>
+#include <memory>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+void sirius_paimon_descriptor_probe(
+  std::unique_ptr<paimon::ReadContext> ctx,
+  std::shared_ptr<paimon::Split> const& split,
+  paimon::FileReaderCapabilities const& caps,
+  paimon::MergeSpec const& spec,
+  paimon::FileReadDescriptor const& file)
+{
+  paimon::Result<std::unique_ptr<paimon::SplitReadDescriptorBuilder>> builder =
+    paimon::SplitReadDescriptorBuilder::Create(std::move(ctx));
+  paimon::Result<paimon::SplitReadDescriptor> desc = std::move(builder).value()->Build(split, caps);
+  bool lookup                                      = spec.UseLookupMerge();
+  bool has_dv                                      = spec.HasDeletionVector();
+  paimon::Result<std::unique_ptr<::ArrowSchema>> schema = file.GetFileReadSchema();
+  std::vector<paimon::FieldReadInfo> const& mapping     = file.FieldMapping();
+  paimon::Result<paimon::RowSelection> selection        = file.ReadRowSelection();
+  static_assert(std::is_same_v<
+                std::remove_cvref_t<decltype(std::declval<paimon::RowSelection const&>().bitmap)>,
+                std::optional<paimon::RoaringBitmap64>>);
+  auto seq_id  = paimon::SpecialFieldIds::SEQUENCE_NUMBER;
+  auto kind_id = paimon::SpecialFieldIds::VALUE_KIND;
+  (void)desc;
+  (void)lookup;
+  (void)has_dv;
+  (void)schema;
+  (void)mapping;
+  (void)selection;
+  (void)seq_id;
+  (void)kind_id;
+}
+CPP
+}
+
+if [[ "$phase" == probe-descriptor ]]; then
+  [[ $# == 3 ]]
+  probe_descriptor_sdk "$2" "$3"
+  exit 0
+fi
+
 case "$phase" in
   build|test|signed-cpu) ;;
   *) exit 2 ;;
@@ -41,10 +92,12 @@ if [[ "$phase" == build || "$phase" == test ]]; then
   )
   native=$(git ls-tree -r --name-only HEAD -- "${planner[@]}" "$planning")
   warehouse="$data/paimon_conformance/warehouse"
+  keyed_root="$data/paimon_keyed"
+  keyed="$keyed_root/tpch.db"
   configs=(test/cpp/scan/memory.yaml test/cpp/integration/integration{,-2gpu}.yaml)
   sql=(src/planner/paimon_sql.{hpp,cpp})
   session=$(git ls-tree -r --name-only HEAD -- "${sql[@]}")
-  changes=$(git status --porcelain --untracked-files=all -- "${sql[@]}" src/transparent/plan_source_policy.hpp "${planner[@]}" "$planning" "$warehouse" "${configs[@]}")
+  changes=$(git status --porcelain --untracked-files=all -- "${sql[@]}" src/transparent/plan_source_policy.hpp "${planner[@]}" "$planning" "$warehouse" "$keyed_root" "${configs[@]}")
   if [[ -n "$changes" ]]; then
     printf 'Unexpected SDK checkout changes:\n%s\n' "$changes" >&2
     exit 1
@@ -59,6 +112,20 @@ if [[ "$phase" == build || "$phase" == test ]]; then
         "$table/manifest/manifest-list-*-0" "$table/manifest/manifest-list-*-1" >/dev/null
     done
     inputs+=("$planning")
+  fi
+  if [[ ${PAIMON_NATIVE:-0} == 1 || -n "$(git ls-tree -r --name-only HEAD -- "$keyed_root")" ]]; then
+    git ls-files --error-unmatch -- "$keyed_root/manifest.sha256" >/dev/null
+    for table in "$keyed"/{history,mor}; do
+      git ls-files --error-unmatch -- "$table"/{schema/schema-0,snapshot/LATEST,snapshot/snapshot-1} \
+        "$table"/bucket-*/data-*.parquet "$table"/manifest/manifest-* >/dev/null
+    done
+    git ls-files --error-unmatch -- "$keyed/history/snapshot/snapshot-4" \
+      "$keyed/history/index/index-"* "$keyed/history/manifest/index-manifest-"* >/dev/null
+    (
+      cd "$keyed_root"
+      sha256sum --check manifest.sha256 >/dev/null
+    )
+    inputs+=("$keyed_root")
   fi
   git ls-files --error-unmatch -z -- "${inputs[@]}" | xargs -0 sha256sum > "$REPORT_DIR/fixtures.sha256"
   sha256sum "${configs[@]}" >> "$REPORT_DIR/fixtures.sha256"
@@ -139,10 +206,9 @@ elif [[ "$phase" == build ]]; then
     git -C "$GITHUB_WORKSPACE" rev-parse HEAD > sirius-revision.txt
     printf '%s\n' "$PAIMON_REVISION" > paimon-revision.txt
     descriptor_header="$sdk_prefix/include/paimon/table/source/split_read_descriptor.h"
-    if [[ -n "$native" && -f "$descriptor_header" ]] &&
-       grep -Fq 'class PAIMON_EXPORT SplitReadDescriptorBuilder' "$descriptor_header" &&
-       grep -Fq 'std::optional<RoaringBitmap64> bitmap;' "$descriptor_header" &&
-       grep -Fq 'Result<RowSelection> ReadRowSelection() const;' "$descriptor_header"; then
+    if [[ -n "$native" && -f "$descriptor_header" ]]; then
+      # An incompatible split_read_descriptor.h fails closed, matching CMake configure.
+      probe_descriptor_sdk "$sdk_prefix/include" "$sdk_build/arrow_ep-install/include"
       touch physical-read-plan
     fi
     sha256sum bin/sirius_unittest lib/*.so sirius-revision.txt paimon-revision.txt > runtime.sha256
@@ -166,7 +232,7 @@ import sys
 
 checkout, duckdb, paimon_sdk = sys.argv[1:4]
 event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-if event_name == "workflow_dispatch":
+if event_name in ("workflow_dispatch", "schedule"):
     base = head = checkout
 elif event_name in ("pull_request", "push"):
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
@@ -243,6 +309,7 @@ elif [[ "$phase" == test ]]; then
   if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
     test -n "$session"
     test -f "$runtime/physical-read-plan"
+    export SIRIUS_PAIMON_KEYED_DB="${SIRIUS_PAIMON_KEYED_DB:-$(realpath "$keyed")}"
     args+=(--read-plan --descriptor-revisions "$runtime/descriptor-revisions.json")
     if [[ -f "$runtime/build-revisions.txt" ]]; then
       args+=(--ci-build-revisions "$runtime/build-revisions.txt")

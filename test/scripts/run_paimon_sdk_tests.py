@@ -281,8 +281,15 @@ def main():
             policy.update(SESSION_REQUIRED)
         groups["policy"] = ("[paimon_sql_policy]", len(policy), policy)
         groups["signed-sql"] = (SIGNED_SQL, len(SIGNED_CASES), SIGNED_CASES)
+    keyed_env = {}
     if args.read_plan and args.sql_policy == "session":
-        if os.environ.get("SIRIUS_PAIMON_KEYED_DB"):
+        keyed_db = os.environ.get("SIRIUS_PAIMON_KEYED_DB")
+        default_keyed = CORPUS.resolve(strict=True).parent / "paimon_keyed/tpch.db"
+        if keyed_db is None and default_keyed.is_dir():
+            keyed_db = str(default_keyed)
+        if keyed_db:
+            keyed_path = canonical_directory(keyed_db, "SIRIUS_PAIMON_KEYED_DB")
+            keyed_env["SIRIUS_PAIMON_KEYED_DB"] = str(keyed_path)
             groups["capabilities"] = (
                 "[paimon_signed_capabilities]",
                 1,
@@ -301,7 +308,7 @@ def main():
             continue
         output = args.reports.resolve() / group
         output.mkdir(parents=True)
-        env = {**os.environ, "SIRIUS_TEST_LOG_DIR": str(output)}
+        env = {**os.environ, **keyed_env, "SIRIUS_TEST_LOG_DIR": str(output)}
         command = [
             str(binary),
             selector,

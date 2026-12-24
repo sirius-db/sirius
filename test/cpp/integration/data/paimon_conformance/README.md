@@ -285,9 +285,11 @@ Ensure the binary uses `DT_RUNPATH` (modern Linux default `-Wl,--enable-new-dtag
 where `LD_LIBRARY_PATH` overrides the build-tree runpath) and verify with `ldd`
 that `libpaimon.so` resolves to `SIRIUS_TEST_PAIMON_SDK_LIB_DIR/libpaimon.so`,
 because `load_paimon_modules()` requires the plug-ins to reside alongside the
-linked `libpaimon.so`. Set `SIRIUS_PAIMON_KEYED_DB` to the absolute database
-directory containing the history and mor fixtures to require the separate signed
-capability case. Without these keyed inputs that case is reported as `NOT RUN`.
+linked `libpaimon.so`. `test/cpp/integration/data/paimon_keyed/tpch.db`
+provides the committed `history` and `mor` fixtures automatically when
+`SIRIUS_PAIMON_KEYED_DB` is unset; set `SIRIUS_PAIMON_KEYED_DB` to an absolute
+database directory to override it, or to `""` to skip the separate signed
+capability case (`NOT RUN`).
 Omit `--descriptor-revisions` only for an instrumented SDK that writes the
 adjacent `.sdk` reader counters at normal exit.
 

@@ -250,14 +250,14 @@ if mode == "missing" and not listing:
     names = names[1:]
 doc = ET.Element("MatchingTests" if listing else "Catch2TestRun")
 if not listing:
-    assert "--success" in sys.argv
+    assert ("--warn" in sys.argv if tag in ("[paimon_e2e]", "[paimon_e2e_history]") else "--success" in sys.argv)
     doc.set("xml-format-version", "3")
     doc.set("filters", tag if mode != "wrong-filter" else "[other]")
 tags = "[other]" + tag + "[more]"
 if tag in ("[paimon_signed_sql]", "[paimon_signed_capabilities]") and mode != "signed-visible":
     tags = "[.]" + tag
 if tag in ("[paimon_e2e]", "[paimon_e2e_history]"):
-    assert listing
+    assert listing or mode == "physical-ci-revisions-pass"
     tags = "[.][isolated_context]" + tag
     if mode == "hidden-empty":
         names = []
@@ -282,7 +282,7 @@ for line, name in enumerate(names, start=10):
         ET.SubElement(source, "Line").text = str(line)
     else:
         node = ET.SubElement(doc, "TestCase", name=name, tags=tags, filename="plan.cpp", line=str(line))
-        if mode != "vacant" or name != names[0]:
+        if (mode != "vacant" or name != names[0]) and tag not in ("[paimon_e2e]", "[paimon_e2e_history]"):
             expr = ET.SubElement(node, "Expression", success="true", filename="plan.cpp", line="12", type="REQUIRE")
             if mode != "hollow":
                 ET.SubElement(expr, "Original").text = "rows == 3"
@@ -295,6 +295,44 @@ if not listing:
     ET.SubElement(doc, "OverallResults", totals)
     ET.SubElement(doc, "OverallResultsCases", totals)
 ET.ElementTree(doc).write(sys.argv[sys.argv.index("--out")+1])
+if mode == "physical-ci-revisions-pass" and not listing and tag in ("[paimon_e2e]", "[paimon_e2e_history]"):
+    import hashlib, pathlib
+    sys.path.insert(0, os.environ["MOCK_CORPUS_DIR"])
+    from test_direct_decode import write_fixture
+    is_history = tag == "[paimon_e2e_history]"
+    roles = ("history", "history-latest-control") if is_history else ("gpu", "forced-cpu")
+    evidence = pathlib.Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"])
+    runtime_cfg = json.loads(os.environ["MOCK_RUNTIME_IMAGES"])
+    for role in roles:
+        (evidence / role).mkdir(exist_ok=True)
+        for fname in ("sql.log", "sirius-original.yaml"):
+            (evidence / role / fname).write_text(role + fname)
+        rel_tel = pathlib.Path("telemetry", role)
+        (evidence / role / "telemetry-directory.txt").write_text(str(rel_tel))
+        checked = evidence / role / "checked-streams"
+        checked.mkdir(exist_ok=True)
+        entities = ("Query", "Task", "DataBatch")
+        if role != "forced-cpu":
+            entities += ("Plan", "Operator", "ExecutorThread", "ThreadGroup", "GpuDevice", "QueryGroup", "Worker", "Engine")
+        for entity in entities:
+            payload = ("{}" + chr(10)) if role != "forced-cpu" else ""
+            (evidence / rel_tel / entity).mkdir(parents=True, exist_ok=True)
+            (evidence / rel_tel / entity / "observed.ndjson").write_text(payload)
+            (checked / (entity + ".ndjson")).write_text(payload)
+        mapped = list(runtime_cfg["core"]) + (list(runtime_cfg["plugins"]) if role != "forced-cpu" else [])
+        maps = (chr(10).join(
+            f'{idx+1:x}000-{idx+2:x}000 r-xp 00000000 {os.major(img["device"]):x}:{os.minor(img["device"]):x} {img["inode"]} {img["path"]}'
+            for idx, img in enumerate(mapped)
+        ) + chr(10)).encode()
+        (evidence / role / "runtime-maps.txt").write_bytes(maps)
+        ident = {
+            "pid": os.getpid(),
+            "images": runtime_cfg["images"],
+            "binary_sha256": hashlib.sha256(pathlib.Path(sys.argv[0]).read_bytes()).hexdigest(),
+            "maps_sha256": hashlib.sha256(maps).hexdigest(),
+        }
+        (evidence / role / "runtime-identity.json").write_text(json.dumps(ident))
+    write_fixture(is_history, descriptor=True)
 if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (mode=="arrow-exit" and tag=="[arrow_driver]" and not listing):
     sys.exit(42)
 """
@@ -335,24 +373,20 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 if mode == "physical-omit":
                     names["[paimon_read_plan]"][0] = "unrelated replacement"
             extra_env = {}
+            expected_ci_revs = None
             if mode in (
                 "physical-session",
-                "physical-ci-revisions",
+                "physical-ci-revisions-pass",
+                "physical-ci-revisions-mismatch",
                 "physical-leaf-symlink",
             ):
                 policy = "session"
                 names["[paimon_signed_capabilities]"] = [
                     "Paimon native SQL requires the selected keyed reader before admission"
                 ]
-                revisions = root / "revisions.json"
-                revisions.write_text(
-                    json.dumps(
-                        dict.fromkeys(
-                            ("base", "head", "duckdb", "sirius", "paimon_sdk"), "a" * 40
-                        )
-                    )
+                revs_obj = dict.fromkeys(
+                    ("base", "head", "duckdb", "sirius", "paimon_sdk"), "a" * 40
                 )
-                options.extend(["--descriptor-revisions", str(revisions)])
                 for file in [
                     "libpaimon.so",
                     "provider",
@@ -366,19 +400,141 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 alias = root / "parent-link"
                 alias.symlink_to(root)
                 extra_env = dict(
-                    SIRIUS_PAIMON_KEYED_DB=str(root),
                     SIRIUS_TEST_PAIMON_SDK_LIB_DIR=str(alias),
                     SIRIUS_PAIMON_TEST_EXTENSION=str(alias / "provider"),
                 )
-                if mode == "physical-ci-revisions":
+                if mode != "physical-session":
+                    extra_env["SIRIUS_PAIMON_KEYED_DB"] = str(alias)
+                if mode in (
+                    "physical-ci-revisions-pass",
+                    "physical-ci-revisions-mismatch",
+                ):
+                    git_env = dict(
+                        os.environ,
+                        GIT_AUTHOR_NAME="Test",
+                        GIT_AUTHOR_EMAIL="test@example.org",
+                        GIT_COMMITTER_NAME="Test",
+                        GIT_COMMITTER_EMAIL="test@example.org",
+                    )
+
+                    def git(directory, *git_args):
+                        return subprocess.check_output(
+                            ["git", "-C", str(directory), *git_args],
+                            env=git_env,
+                            text=True,
+                        ).strip()
+
+                    ws = root.resolve() / "workspace"
+                    duck = ws / "duckdb"
+                    duck.mkdir(parents=True)
+                    git(duck, "init", "-q")
+                    git(duck, "commit", "-qm", "duckdb", "--allow-empty")
+                    duck_sha = git(duck, "rev-parse", "HEAD")
+                    git(ws, "init", "-q")
+                    git(
+                        ws,
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"160000,{duck_sha},duckdb",
+                    )
+                    git(ws, "commit", "-qm", "base")
+                    base_sha = git(ws, "rev-parse", "HEAD")
+                    git(ws, "commit", "-qm", "head", "--allow-empty")
+                    head_sha = git(ws, "rev-parse", "HEAD")
+                    git(ws, "commit", "-qm", "merge", "--allow-empty")
+                    checkout_sha = git(ws, "rev-parse", "HEAD")
+                    sdk_sha = "a" * 40
+                    event_path = root.resolve() / "event.json"
+                    event_path.write_text(
+                        json.dumps(
+                            {
+                                "pull_request": {
+                                    "base": {"sha": base_sha},
+                                    "head": {"sha": head_sha},
+                                }
+                            }
+                        )
+                    )
+                    expected_ci_revs = dict(
+                        base=base_sha,
+                        head=head_sha,
+                        checkout=checkout_sha,
+                        sirius=checkout_sha,
+                        duckdb=duck_sha,
+                        paimon_sdk=sdk_sha,
+                    )
+                    revs_obj = dict(expected_ci_revs)
+                    if mode == "physical-ci-revisions-mismatch":
+                        revs_obj["paimon_sdk"] = "b" * 40
                     build_revs = root / "build-revisions.txt"
                     build_revs.write_text(
-                        f"Sirius {'a' * 40}\nPaimon {'a' * 40}\nc++\n"
+                        f"Sirius {checkout_sha}\nPaimon {sdk_sha}\nc++\n"
                     )
                     options.extend(
                         ["--ci-build-revisions", str(alias / "build-revisions.txt")]
                     )
-                    extra_env["GITHUB_WORKSPACE"] = str(root.resolve())
+                    extra_env.update(
+                        GITHUB_WORKSPACE=str(ws),
+                        GITHUB_EVENT_PATH=str(event_path),
+                        GITHUB_EVENT_NAME="pull_request",
+                        GITHUB_SHA=checkout_sha,
+                    )
+                    if mode == "physical-ci-revisions-pass":
+                        nm = root.resolve() / "nm"
+                        nm.write_text(
+                            "#!/bin/sh\n"
+                            'case "$3" in\n'
+                            "*/libpaimon.so) p='000a T';;\n"
+                            "*) p='    U';;\n"
+                            "esac\n"
+                            'echo "$p paimon::SplitReadDescriptorBuilder::Create(int)"\n'
+                            'echo "$p paimon::SplitReadDescriptorBuilder::Build(int) const"\n'
+                            'echo "$p paimon::MergeSpec::UseLookupMerge() const"\n'
+                            'echo "$p paimon::FileReadDescriptor::ReadRowSelection() const"\n'
+                        )
+                        nm.chmod(0o755)
+                        resolved_bin = binary.resolve()
+                        resolved_root = root.resolve()
+
+                        def img_entry(p):
+                            st = p.stat()
+                            return {
+                                "path": str(p),
+                                "sha256": __import__("hashlib")
+                                .sha256(p.read_bytes())
+                                .hexdigest(),
+                                "device": st.st_dev,
+                                "inode": st.st_ino,
+                            }
+
+                        images_map = {
+                            "host": img_entry(resolved_bin),
+                            "backend": img_entry(resolved_bin),
+                            "provider": img_entry(resolved_root / "provider"),
+                            "sdk": img_entry(resolved_root / "libpaimon.so"),
+                        }
+                        plugins_list = [
+                            img_entry(resolved_root / fname)
+                            for fname in SHARED_NATIVE_MODULES.values()
+                        ]
+                        extra_env.update(
+                            PATH=f"{resolved_root}:{os.environ['PATH']}",
+                            MOCK_CORPUS_DIR=str(
+                                Path(__file__).resolve().parents[1]
+                                / "cpp/integration/data/paimon_conformance"
+                            ),
+                            MOCK_RUNTIME_IMAGES=json.dumps(
+                                {
+                                    "images": images_map,
+                                    "core": list(images_map.values()),
+                                    "plugins": plugins_list,
+                                }
+                            ),
+                        )
+                revisions = root / "revisions.json"
+                revisions.write_text(json.dumps(revs_obj))
+                options.extend(["--descriptor-revisions", str(revisions)])
             if policy == "session":
                 names["[paimon_sql_policy]"].extend(sorted(SESSION_REQUIRED))
             names["[paimon_e2e]"] = sorted(CASES)
@@ -439,12 +595,35 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     str(root.resolve() / "provider"),
                 )
                 self.assertFalse((root / "summary").exists())
-            elif mode == "physical-ci-revisions":
+            elif mode == "physical-ci-revisions-pass":
+                for group in ("pair", "history"):
+                    if list((reports / group).glob("run-*/report.json")):
+                        (attempt,) = (reports / group).glob("run-*/report.json")
+                        self.assertTrue((attempt.parent / "build-revisions.txt").is_file())
+                        report = json.loads(attempt.read_text())
+                        self.assertEqual(report["state"], "PASS", report)
+                        self.assertEqual(report["sdk_mode"], "descriptor")
+                        self.assertEqual(report["direct_decode"], "PASS")
+                        self.assertEqual(
+                            report["loaded_module_identity"]["state"], "PASS"
+                        )
+                        self.assertEqual(
+                            report["ci_build"],
+                            {"event": "pull_request", "revisions": expected_ci_revs},
+                        )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Direct pair and history passed", result.stdout)
+                self.assertTrue((root / "summary").is_file())
+            elif mode == "physical-ci-revisions-mismatch":
                 self.assertNotEqual(result.returncode, 0)
                 (attempt,) = (reports / "pair").glob("run-*/report.json")
                 self.assertTrue((attempt.parent / "build-revisions.txt").is_file())
                 report = json.loads(attempt.read_text())
                 self.assertEqual(report["state"], "FAIL")
+                self.assertIn(
+                    f"Input revision mismatch for paimon_sdk: expected {'a' * 40}",
+                    report["error"],
+                )
                 self.assertFalse((root / "summary").exists())
             elif mode == "physical-leaf-symlink":
                 self.assertNotEqual(result.returncode, 0)
@@ -490,7 +669,8 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
             "ok",
             "physical-full",
             "physical-session",
-            "physical-ci-revisions",
+            "physical-ci-revisions-pass",
+            "physical-ci-revisions-mismatch",
             "physical-leaf-symlink",
             "physical-omit",
             "physical-planner",

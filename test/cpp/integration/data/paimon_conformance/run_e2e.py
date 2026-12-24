@@ -203,7 +203,7 @@ def verify_build_revisions(raw, revisions, context):
         head = event["pull_request"]["head"]["sha"]
     elif event_name == "push":
         base, head = event["before"], checkout
-    elif event_name == "workflow_dispatch":
+    elif event_name in ("workflow_dispatch", "schedule"):
         base = head = checkout
     else:
         raise ValueError(f"Unsupported CI qualification event: {event_name}")

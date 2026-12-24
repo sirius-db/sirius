@@ -65,28 +65,29 @@ std::vector<append_row> read_append_rows(duckdb::QueryResult& result)
   REQUIRE(result.GetNames()[1].GetIdentifierName() == "amount");
   REQUIRE(result.GetTypes()[0] == duckdb::LogicalType::BIGINT);
   REQUIRE(result.GetTypes()[1] == duckdb::LogicalType::DECIMAL(12, 2));
-  auto scaled_cents = [](std::string const& text) {
-    std::string digits;
-    digits.reserve(text.size());
-    for (char ch : text)
-      if (ch != '.') digits.push_back(ch);
-    return std::stoll(digits);
-  };
-  std::vector<append_row> actual;
+  REQUIRE(result.GetTypes()[1].InternalType() == duckdb::PhysicalType::INT64);
+  using keyed_row =
+    std::tuple<std::int64_t, std::optional<std::int64_t>, std::optional<std::string>>;
+  std::vector<keyed_row> keyed;
   for (duckdb::idx_t row = 0; row < result.RowCount(); ++row) {
     auto id     = result.Collection().GetValue(0, row);
     auto amount = result.Collection().GetValue(1, row);
     REQUIRE_FALSE(id.IsNull());
-    actual.emplace_back(id.GetValue<std::int64_t>(),
-                        amount.IsNull() ? std::nullopt : std::optional{amount.ToString()});
+    if (amount.IsNull()) {
+      keyed.emplace_back(id.GetValue<std::int64_t>(), std::nullopt, std::nullopt);
+    } else {
+      REQUIRE(amount.type().InternalType() == duckdb::PhysicalType::INT64);
+      keyed.emplace_back(
+        id.GetValue<std::int64_t>(), amount.GetValueUnsafe<std::int64_t>(), amount.ToString());
+    }
   }
-  std::sort(actual.begin(), actual.end(), [&](append_row const& lhs, append_row const& rhs) {
-    if (std::get<0>(lhs) != std::get<0>(rhs)) return std::get<0>(lhs) < std::get<0>(rhs);
-    auto const& a = std::get<1>(lhs);
-    auto const& b = std::get<1>(rhs);
-    if (!a || !b) return !a && bool(b);
-    return scaled_cents(*a) < scaled_cents(*b);
-  });
+  std::sort(keyed.begin(), keyed.end());
+  std::vector<append_row> actual;
+  actual.reserve(keyed.size());
+  for (auto& [id, cents, text] : keyed) {
+    (void)cents;
+    actual.emplace_back(id, std::move(text));
+  }
   return actual;
 }
 
