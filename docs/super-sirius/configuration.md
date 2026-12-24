@@ -348,8 +348,8 @@ the process-wide SQL `spill_compression` semantics.
 |-----|----------------|------|---------|-------------|
 | `enable_spill_compression` | `spill_compression` | bool | false | Compress spilled batches. The setting applies to the whole process. |
 | `spill_min_batch_bytes` | — | bytes | 64Mi | Spill batches smaller than this uncompressed. |
-| `spill_max_compressed_fraction` | — | finite double >= 0 | 0.75 | A spilled batch stays compressed only at or below this fraction of its device size. Independent of the input-table `max_compressed_fraction`. |
-| `spill_encode_reserve_fraction` | — | double in [0, 1] | 0.5 | Encode only when this fraction of the batch's size could be reserved in its GPU memory space; otherwise the batch spills uncompressed. `0` skips the check. |
+| `spill_max_compressed_fraction` | — | finite double >= 0 | 0.75 | A spilled batch stays compressed only at or below this fraction of its device size. A batch whose columns are freed as they encode (under per-thread tracking, one that owns its table) stays compressed regardless. Independent of the input-table `max_compressed_fraction`. |
+| `spill_encode_reserve_fraction` | — | finite double >= 0 | 1.5 | The GPU headroom an encode reserves, as a fraction of the bytes it encodes. A batch whose columns are freed as they encode reserves it for each column as the column starts, encodes only if its largest column's share can be reserved (waiting up to 20 ms for other spills' columns to return theirs), and stores a column that gets no share as is; any other batch reserves it for the whole batch, as headroom beyond the batch itself. A batch that cannot reserve it spills uncompressed. A multi-column batch's encode peaks at about 0.7–1.1x of its size, a batch of one string column's at up to about 2.9x. `0` skips the check. |
 
 ### How Downgrade Thresholds Work
 

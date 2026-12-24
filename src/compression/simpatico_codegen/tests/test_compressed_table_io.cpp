@@ -125,7 +125,7 @@ void io_roundtrip(char const* label,
     file.seekg(4);
     char version = 0;
     file.read(&version, 1);
-    expect(version == 17, "file version is independent of codec and nvCOMP build");
+    expect(version == 18, "file version is independent of codec and nvCOMP build");
   }
 
   // Metadata survives.
@@ -303,9 +303,9 @@ void test_nested_metadata_rle_scale()
                "bitpack.chunk_count.values -> rle -> runs, values\n");
 }
 
-// 1c. A re-read table has no Bitpack word offsets; keep_bitpack_word_offsets recomputes the
-//     encoder's for a rep owning its metadata, skips one whose chunk_count is tail-routed, and
-//     the decode reads them correctly.
+// 1c. A re-read table keeps the encoder's Bitpack word offsets. Without them,
+//     keep_bitpack_word_offsets recomputes the encoder's for a rep owning its metadata, skips one
+//     whose chunk_count is tail-routed, and the decode reads them correctly.
 void test_keep_bitpack_word_offsets()
 {
   ::cuda::stream_ref stream = cudf::get_default_stream();
@@ -317,7 +317,7 @@ void test_keep_bitpack_word_offsets()
     expect(node != nodes.end(), "keep offsets: plan has no bitpack node");
     auto const* rep = dynamic_cast<simpatico::codegen_fused_representation const*>(node->rep.get());
     expect(rep != nullptr, "keep offsets: root is not a fused rep");
-    return &rep->word_offsets;
+    return const_cast<rmm::device_buffer*>(&rep->word_offsets);
   };
   auto t = make_int32_table(1, 300000, 5);
   for (bool routed : {false, true}) {
@@ -329,7 +329,9 @@ void test_keep_bitpack_word_offsets()
     std::string rerr;
     auto ct2 = memory_reread("keep offsets", ct, rerr);
     expect(rerr.empty(), ("keep offsets: read error: " + rerr).c_str());
-    expect(offsets_of(ct2)->size() == 0, "keep offsets: a re-read rep has offsets");
+    expect(offsets_of(ct2)->size() == offsets_of(ct)->size(),
+           "keep offsets: a re-read rep lost its offsets");
+    *offsets_of(ct2)      = rmm::device_buffer{0, stream, mr};
     auto const kept_bytes = simpatico::keep_bitpack_word_offsets(ct2, stream, mr);
     auto const* kept      = offsets_of(ct2);
     expect(kept_bytes.size() == 1 && kept_bytes[0] == kept->size(),
@@ -349,6 +351,66 @@ void test_keep_bitpack_word_offsets()
     auto out = simpatico::decompress(ct2, stream, mr);
     expect(columns_equal_any(t->view().column(0), out->view().column(0), stream),
            "keep offsets: data mismatch");
+  }
+}
+
+// 1d. Stored word offsets that are not the ones the chunk sizes give fail the decode of a re-read
+//     table, whether they would leave the packed words or only point at another chunk's.
+void test_stored_bitpack_word_offsets_checked()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  auto t                    = make_int32_table(1, 300000, 5);
+  auto ct     = simpatico::compress_with_plan(t->view(), "input -> bitpack\n", stream, mr);
+  auto& nodes = ct.columns.at(0).plan_tree->nodes;
+  auto node =
+    std::find_if(nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "bitpack"; });
+  expect(node != nodes.end(), "stored offsets: plan has no bitpack node");
+  auto* rep = dynamic_cast<simpatico::codegen_fused_representation*>(node->rep.get());
+  expect(rep != nullptr && rep->word_offsets.size() >= 3 * sizeof(std::int32_t),
+         "stored offsets: the rep holds offsets for several chunks");
+  std::vector<std::int32_t> offsets(rep->word_offsets.size() / sizeof(std::int32_t));
+  expect(
+    cudaMemcpy(
+      offsets.data(), rep->word_offsets.data(), rep->word_offsets.size(), cudaMemcpyDeviceToHost) ==
+      cudaSuccess,
+    "stored offsets: copy");
+
+  std::string error;
+  auto intact = memory_reread("stored offsets intact", ct, error);
+  expect(error.empty(), "stored offsets: intact read");
+  auto out = simpatico::decompress(intact, stream, mr);
+  expect(columns_equal_any(t->view().column(0), out->view().column(0), stream),
+         "stored offsets: the intact table decodes");
+  // Without Meld in the build, no table has an encoding.
+  bool const meld = simpatico::fused_encoding_of(*ct.columns.at(0).plan_tree, stream).has_value();
+  expect(simpatico::fused_encoding_of(*intact.columns.at(0).plan_tree, stream).has_value() == meld,
+         "stored offsets: Meld is given checked offsets");
+
+  struct corruption {
+    char const* what;
+    std::size_t chunk;
+    std::int32_t value;
+  };
+  corruption const corruptions[] = {
+    {"a negative first offset", 0, -1},
+    {"a first offset past the packed words", 0, std::numeric_limits<std::int32_t>::max()},
+    {"an offset into the chunk before", 1, offsets[1] - 1},
+  };
+  for (auto const& c : corruptions) {
+    auto changed     = offsets;
+    changed[c.chunk] = c.value;
+    expect(cudaMemcpy(rep->word_offsets.data(),
+                      changed.data(),
+                      changed.size() * sizeof(std::int32_t),
+                      cudaMemcpyHostToDevice) == cudaSuccess,
+           "stored offsets: corrupt");
+    auto corrupt = memory_reread("stored offsets corrupt", ct, error);
+    expect(error.empty(), (std::string("stored offsets: ") + c.what + " reads").c_str());
+    expect(throws<std::runtime_error>([&] { (void)simpatico::decompress(corrupt, stream, mr); }),
+           (std::string("stored offsets: ") + c.what + " fails the decode").c_str());
+    expect(!simpatico::fused_encoding_of(*corrupt.columns.at(0).plan_tree, stream),
+           (std::string("stored offsets: Meld is not given ") + c.what).c_str());
   }
 }
 
@@ -425,6 +487,34 @@ void test_alp_rd_f64()
   io_roundtrip("alp_rd_f64", t->view(), "input -> alp_rd\n");
 }
 
+// ALP-RD whose right parts compress further: the node is no leaf, so its node record carries the
+// right-part bit width the rebuild would otherwise read back.
+void test_alp_rd_routed()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto t                    = make_f32_table(1, 4096, 41);
+  std::string const dsl =
+    "input -> alp_rd -> right_parts, dict_indices, dict, metadata, exceptions, "
+    "exception_positions\n"
+    "alp_rd.right_parts -> bitpack\n";
+  io_roundtrip("alp_rd_routed", t->view(), dsl);
+  auto const right_bw_of = [](simpatico::compressed_table const& table) {
+    auto const& nodes = table.columns.front().plan_tree->nodes;
+    auto const node =
+      std::find_if(nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "alp_rd"; });
+    expect(node != nodes.end(), "alp_rd routed: plan has no alp_rd node");
+    auto const* m = std::get_if<simpatico::leaf_meta::alp_rd>(&node->meta);
+    return m ? int{m->right_bw} : 0;
+  };
+  auto const ct = simpatico::compress_with_plan(
+    t->view(), dsl, stream, rmm::mr::get_current_device_resource_ref());
+  std::string error;
+  auto const reread = memory_reread("alp_rd routed", ct, error);
+  expect(error.empty(), ("alp_rd routed: read error: " + error).c_str());
+  expect(right_bw_of(ct) > 0 && right_bw_of(reread) == right_bw_of(ct),
+         "alp_rd routed: the node record carries the right-part bit width");
+}
+
 // Dictionary (STRING): variable channel set on a STRING column, exercising the
 // STRING column dtype tag and keys_offsets/keys_chars/indices channels.
 void test_dictionary()
@@ -447,7 +537,8 @@ void test_dictionary_key_width_hint()
       values[i] = keys[(i * 5 + i / 7) % keys.size()];
     return make_strings_column(values, {}, stream);
   };
-  // 65536 distinct six-byte keys, one per row, give 65537 offsets: one past the reader's bound.
+  // 65536 distinct six-byte keys, one per row, give 65537 offsets: one past the bound the reader
+  // had when it read the keys back. The hint now travels in the header.
   std::vector<std::string> many_keys(65536);
   for (std::size_t i = 0; i < many_keys.size(); ++i) {
     auto const digits = std::to_string(i);
@@ -482,7 +573,7 @@ void test_dictionary_key_width_hint()
      make_strings_column(many_keys, {}, stream),
      identity_offsets_plan,
      6,
-     -1},
+     6},
   };
   auto hint_of = [](simpatico::compressed_table const& table) {
     auto const& nodes = table.columns.front().plan_tree->nodes;
@@ -518,6 +609,59 @@ void test_dictionary_key_width_hint()
     auto from_memory = memory_reread("dictionary_key_width_hint", ct, merr);
     expect(merr.empty(), "dictionary hint: memory read error");
     verify(s, "memory read", from_memory, s.read_expected);
+  }
+}
+
+// A stored key width whose extent matches the keys' chars but not their offsets must fail the
+// decode that uses it: keys "a" and "bcd" at offsets [0, 1, 4] read back as "ab" and "cd" at
+// width 2. A leaf dictionary is read back without it, measuring its keys, so it still decodes.
+void test_dictionary_stored_key_width_checked()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  std::vector<std::string> values(2048);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    values[i] = i % 3 == 0 ? "bcd" : "a";
+  auto const input = make_strings_column(values, {}, stream);
+  struct case_t {
+    char const* plan;
+    bool reads_width;
+  };
+  case_t const cases[] = {{"input -> dictionary\n", false},
+                          {"input -> dictionary -> keys_offsets, keys_chars, indices\n"
+                           "dictionary.indices -> bitpack\n",
+                           true}};
+  for (auto const& [plan, reads_width] : cases) {
+    auto const context = std::string("stored key width (") + plan + "): ";
+    auto ct = simpatico::compress_with_plan(cudf::table_view{{input->view()}}, plan, stream, mr);
+    auto& nodes = ct.columns.front().plan_tree->nodes;
+    auto node =
+      std::find_if(nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "dictionary"; });
+    expect(node != nodes.end() && node->dictionary_key_width_hint == 0,
+           (context + "the variable-width keys store width 0").c_str());
+
+    std::string error;
+    auto intact = memory_reread("stored_key_width_intact", ct, error);
+    expect(error.empty(), (context + "intact read").c_str());
+    auto out = simpatico::decompress(intact, stream, mr);
+    expect(out != nullptr && columns_equal_any(input->view(), out->view().column(0), stream),
+           (context + "the intact table decodes").c_str());
+
+    // A write takes the width of a dictionary node's own rep over its hint.
+    node->dictionary_key_width_hint = 2;
+    if (auto* rep = dynamic_cast<simpatico::dictionary_compressed_representation*>(node->rep.get()))
+      rep->constant_key_width = 2;
+    auto corrupt = memory_reread("stored_key_width_corrupt", ct, error);
+    expect(error.empty(), (context + "a width matching the chars extent reads").c_str());
+    if (reads_width) {
+      expect(throws<std::runtime_error>([&] { (void)simpatico::decompress(corrupt, stream, mr); }),
+             (context + "a width the offsets contradict fails the decode").c_str());
+    } else {
+      auto measured = simpatico::decompress(corrupt, stream, mr);
+      expect(
+        measured != nullptr && columns_equal_any(input->view(), measured->view().column(0), stream),
+        (context + "a leaf measures its keys").c_str());
+    }
   }
 }
 
@@ -798,7 +942,7 @@ void test_nvcomp_payload_compatibility()
       bool const matches     = format == (NVCOMP_VER_MAJOR >= 6 ? 6 : 5);
       bool const unavailable = cascaded && NVCOMP_VER_MAJOR >= 6;
       if (matches && !unavailable) continue;
-      std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 17};
+      std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 18};
       auto append = [&](std::uint64_t value, int bytes) {
         for (int i = 0; i < bytes; ++i)
           header.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
@@ -841,6 +985,94 @@ void test_nvcomp_payload_compatibility()
       expect(error.find(expected) != std::string::npos, "codec metadata compatibility error");
     }
   }
+}
+
+// An nvCOMP frame whose header no longer describes its chunks gives them no bytes, which nvCOMP
+// decodes to nothing without an error. The decode's session fails once it completes instead.
+void test_nvcomp_corrupt_frame_fails_decode()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  auto t                    = make_int32_table(1, 300000, 7);
+  // Header words: the chunk count, the chunk size, then each chunk's compressed size.
+  std::pair<char const*, std::size_t> const corruptions[] = {{"a chunk count of 0", 0},
+                                                             {"chunk 1 of no bytes", 24}};
+  for (auto const& [what, offset] : corruptions) {
+    auto ct     = simpatico::compress_with_plan(t->view(), "input -> ans\n", stream, mr);
+    auto& nodes = ct.columns.front().plan_tree->nodes;
+    auto node   = std::find_if(
+      nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "ans" && n.rep; });
+    expect(node != nodes.end(), "corrupt nvcomp frame: plan has no ans leaf");
+    auto const* rep = dynamic_cast<simpatico::nvcomp_payload_rep const*>(node->rep.get());
+    expect(rep != nullptr && rep->payload_size() > offset + 8,
+           "corrupt nvcomp frame: the leaf holds a multi-chunk frame");
+    auto const intact =
+      simpatico::decompress_standalone_representation(node->rep.get(), stream, mr, nullptr);
+    expect(intact != nullptr && columns_equal_any(t->view().column(0), intact->view(), stream),
+           "corrupt nvcomp frame: the intact frame decodes");
+    cuda_check(
+      cudaMemsetAsync(static_cast<std::uint8_t*>(const_cast<void*>(rep->payload_data())) + offset,
+                      0,
+                      8,
+                      stream.get()));
+    expect(throws<std::runtime_error>([&] {
+             (void)simpatico::decompress_standalone_representation(
+               node->rep.get(), stream, mr, nullptr);
+           }),
+           (std::string("corrupt nvcomp frame: ") + what + " fails the decode").c_str());
+  }
+}
+
+// The small-dictionary decode sizes its output from the stored longest key and decoded chars. One
+// that understates either only bounds the gather, and the decode fails once its session completes.
+void test_dictionary_stored_sizes_checked()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  std::vector<std::string> const keys{"A", "BB", "CCC", "DDDDDDDD", "EEEEEEEEEEEEEEEEEEEE"};
+  std::vector<std::string> values(5000);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    values[i] = keys[(i * 3 + i / 11) % keys.size()];
+  auto const input = make_strings_column(values, {}, stream);
+  auto ct          = simpatico::compress_with_plan(
+    cudf::table_view{{input->view()}}, "input -> dictionary\n", stream, mr);
+  auto& nodes = ct.columns.front().plan_tree->nodes;
+  auto node   = std::find_if(
+    nodes.begin(), nodes.end(), [](auto const& n) { return n.op == "dictionary" && n.rep; });
+  expect(node != nodes.end(), "dictionary stored sizes: plan has no dictionary leaf");
+  auto* rep = dynamic_cast<simpatico::dictionary_compressed_representation*>(node->rep.get());
+  expect(rep != nullptr && rep->max_key_bytes == 20 && rep->decoded_chars > 0,
+         "dictionary stored sizes: the leaf stores its longest key and decoded chars");
+  auto const max_key_bytes = rep->max_key_bytes;
+  auto const decoded_chars = rep->decoded_chars;
+  auto const decode        = [&] {
+    return simpatico::decompress_standalone_representation(node->rep.get(), stream, mr, nullptr);
+  };
+  auto const intact = decode();
+  expect(intact != nullptr && strings_equal(input->view(), intact->view(), stream),
+         "dictionary stored sizes: the intact leaf decodes");
+
+  struct corruption {
+    char const* what;
+    std::int32_t max_key_bytes;
+    std::int64_t decoded_chars;
+  };
+  corruption const corruptions[] = {
+    {"a longest key below the real one", max_key_bytes - 1, decoded_chars},
+    {"decoded chars below the real count", max_key_bytes, decoded_chars - 7},
+    {"decoded chars above the real count", max_key_bytes, decoded_chars + 16},
+  };
+  for (auto const& c : corruptions) {
+    rep->max_key_bytes = c.max_key_bytes;
+    rep->decoded_chars = c.decoded_chars;
+    expect(throws<std::runtime_error>([&] { (void)decode(); }),
+           (std::string("dictionary stored sizes: ") + c.what + " fails the decode").c_str());
+  }
+  rep->max_key_bytes  = max_key_bytes;
+  rep->decoded_chars  = decoded_chars;
+  auto const restored = decode();
+  expect(restored != nullptr && strings_equal(input->view(), restored->view(), stream),
+         "dictionary stored sizes: the leaf decodes again with its real sizes");
 }
 
 // Reconstruction must preserve the format, and must guard callers that do not
@@ -1298,7 +1530,7 @@ void test_oversized_leaf_rejected_before_allocation()
   auto const stream = cudf::get_default_stream();
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   for (auto const bytes : {std::uint64_t{1} << 31, std::uint64_t{1} << 32}) {
-    std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 17};
+    std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 18};
     auto append = [&](std::uint64_t value, int width) {
       for (int i = 0; i < width; ++i)
         header.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
@@ -1410,7 +1642,7 @@ void test_onpair_corrupt_metadata()
     auto const* dict_data    = dict->view().head<void>();
     auto const* lens_data    = lens->view().head<void>();
     auto rep                 = simpatico::onpair_compressed_representation::from_channels(
-      meta, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens), stream);
+      meta, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens));
     expect(rep->codes_buf.data() == codes_data && rep->sidecar_buf.data() == sidecar_data &&
              rep->dict_buf.data() == dict_data && rep->lens_nib_buf.data() == lens_data,
            "onpair reload transfers all channel allocations without copying");
@@ -1460,12 +1692,8 @@ void test_onpair_corrupt_metadata()
       auto metadata = good;
       metadata.w    = width;
       expect(throws<std::invalid_argument>([&] {
-               simpatico::onpair_compressed_representation::from_channels(metadata,
-                                                                          std::move(codes),
-                                                                          std::move(sidecar),
-                                                                          std::move(dict),
-                                                                          std::move(lens),
-                                                                          stream);
+               simpatico::onpair_compressed_representation::from_channels(
+                 metadata, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens));
              }),
              "onpair rejects a misaligned dictionary before reading it");
     }
@@ -1489,8 +1717,6 @@ void test_onpair_corrupt_metadata()
        m.uncompressed_size = 3;
      })},
     {"more codes than stored", with([](auto& m) { m.n_tokens += 100000; })},
-    {"stored size below the decoded size", with([](auto& m) { m.uncompressed_size = 8; })},
-    {"stored size above the decoded size", with([](auto& m) { m.uncompressed_size += 16; })},
   };
   for (auto const& [what, meta] : bad) {
     expect(throws<std::invalid_argument>([&] { rebuild(meta, channels[1].second); }),
@@ -1498,6 +1724,37 @@ void test_onpair_corrupt_metadata()
   }
   expect(throws<std::invalid_argument>([&] { rebuild(good, channels[1].second + 4); }),
          "an onpair sidecar of the wrong size is rejected");
+  // The rebuild reads nothing back, so a stored size the codes do not decode to fails the
+  // decode, once its session completes, rather than the rebuild.
+  for (std::uint64_t const size : {std::uint64_t{8}, good.uncompressed_size + 16}) {
+    auto const rep =
+      rebuild(with([&](auto& m) { m.uncompressed_size = size; }), channels[1].second);
+    expect(throws<std::runtime_error>([&] {
+             (void)simpatico::decompress_standalone_representation(rep.get(), stream, mr, nullptr);
+           }),
+           "an onpair stored size that differs from the decoded size fails the decode");
+  }
+  // A selected range reaching past the stored size fails the decode rather than decoding a batch
+  // past the last one.
+  {
+    auto const total = good.uncompressed_size;
+    auto const rep =
+      rebuild(with([&](auto& m) { m.uncompressed_size = total - 1; }), channels[1].second);
+    std::int64_t const src[1] = {static_cast<std::int64_t>(total) - 5};
+    std::int32_t const dst[2] = {0, 5};
+    rmm::device_buffer d_src(src, sizeof(src), stream, mr);
+    rmm::device_buffer d_dst(dst, sizeof(dst), stream, mr);
+    rmm::device_buffer out(5, stream, mr);
+    std::array const streams{stream};
+    simpatico::decode_session session{streams, mr};
+    rep->copy_ranges(static_cast<std::int64_t const*>(d_src.data()),
+                     static_cast<std::int32_t const*>(d_dst.data()),
+                     1,
+                     static_cast<std::uint8_t*>(out.data()),
+                     simpatico::decode_session_test_access::frame(session));
+    expect(throws<std::runtime_error>([&] { session.finish(); }),
+           "an onpair range past the stored size fails the decode");
+  }
 
   // Every truncation of the header fails to read, before fetching a payload it cannot place.
   for (std::size_t n = 0; n < header.size(); ++n) {
@@ -1553,17 +1810,17 @@ void test_onpair_strings_padded_chars()
     rmm::device_buffer d_src(src, sizeof(src), stream, mr);
     rmm::device_buffer d_dst(dst, sizeof(dst), stream, mr);
     rmm::device_buffer out(padded.size(), stream, mr);
+    std::array const streams{stream};
+    simpatico::decode_session session{streams, mr};
     rep->copy_ranges(static_cast<std::int64_t const*>(d_src.data()),
                      static_cast<std::int32_t const*>(d_dst.data()),
                      1,
                      static_cast<std::uint8_t*>(out.data()),
-                     stream);
+                     simpatico::decode_session_test_access::frame(session));
     std::vector<std::uint8_t> got(padded.size());
     cuda_check(
       cudaMemcpyAsync(got.data(), out.data(), got.size(), cudaMemcpyDeviceToHost, stream.get()));
 
-    std::array const streams{stream};
-    simpatico::decode_session session{streams, mr};
     auto hits = rep->equal_any(offsets_view,
                                {"x", "carefully final deposits 7"},
                                simpatico::decode_session_test_access::frame(session));
@@ -1861,6 +2118,7 @@ int main()
     {"fused_delta_rle_bitpack", test_fused_delta_rle_bitpack},
     {"nested_metadata_rle_scale", test_nested_metadata_rle_scale},
     {"keep_bitpack_word_offsets", test_keep_bitpack_word_offsets},
+    {"stored_bitpack_word_offsets", test_stored_bitpack_word_offsets_checked},
     {"for_bitpack", test_for_bitpack},
     {"for_only", test_for_only},
     {"zigzag", test_zigzag},
@@ -1868,6 +2126,7 @@ int main()
     {"bitextract_f32", test_bitextract_f32},
     {"bitjoin_f32", test_bitjoin_f32},
     {"alp_rd_f64", test_alp_rd_f64},
+    {"alp_rd_routed", test_alp_rd_routed},
     {"dictionary", test_dictionary},
     {"dictionary_key_width_hint", test_dictionary_key_width_hint},
     {"multi_column", test_multi_column},
@@ -1881,6 +2140,9 @@ int main()
     {"error_bad_magic", test_error_bad_magic},
     {"error_bad_version", test_error_bad_version},
     {"nvcomp_payload_compatibility", test_nvcomp_payload_compatibility},
+    {"nvcomp_corrupt_frame", test_nvcomp_corrupt_frame_fails_decode},
+    {"dictionary_stored_sizes", test_dictionary_stored_sizes_checked},
+    {"dictionary_stored_key_width", test_dictionary_stored_key_width_checked},
     {"nvcomp_reconstruction_metadata", test_nvcomp_reconstruction_metadata},
     {"identity_string_roundtrip", test_identity_string_roundtrip},
     {"str_split_plan_shapes", test_str_split_plan_shapes_roundtrip},

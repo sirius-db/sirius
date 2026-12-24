@@ -83,7 +83,8 @@ void launch_fastpair(onpair_compressed_representation const& rep,
                    ranges->dst,
                    ranges->n,
                    per_warp,
-                   out);
+                   out,
+                   ranges->failed);
     return;
   }
   auto const blocks =
@@ -115,11 +116,19 @@ void onpair_compressed_representation::copy_ranges(std::int64_t const* src,
                                                    std::int32_t const* dst,
                                                    std::size_t n,
                                                    std::uint8_t* out,
-                                                   ::cuda::stream_ref stream) const
+                                                   decode_frame& frame) const
 {
   if (n == 0 || n_tokens == 0) return;
-  onpair_byte_ranges const ranges{src, dst, n};
-  launch(out, stream.get(), &ranges);
+  // The frame holds the slot before the kernel that writes it is queued, until the stream drains.
+  auto const failed = pinned_completion_slot();
+  *failed           = 0;
+  frame.check_on_completion([failed] {
+    if (*failed != 0) {
+      throw std::runtime_error("onpair: a selected byte range reaches past the stored batches");
+    }
+  });
+  onpair_byte_ranges const ranges{src, dst, n, failed.get()};
+  launch(out, frame.stream().get(), &ranges);
 }
 
 namespace {
@@ -314,12 +323,34 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::decompress(
   if (n_tokens > 0 && uncompressed_bytes > 0) {
     launch(reinterpret_cast<std::uint8_t*>(out.data()), stream.get(), nullptr);
   }
+  check_decoded_size(frame);
   return std::make_unique<cudf::column>(
     original_type,
     num_rows,
     std::move(out),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
     0);
+}
+
+void onpair_compressed_representation::check_decoded_size(decode_frame& frame) const
+{
+  if (n_tokens == 0) return;
+  std::uint64_t const batches = (n_tokens + kOnPairBatchCodes - 1) / kOnPairBatchCodes;
+  // The frame holds the slot before the copy into it is queued, until the stream has drained.
+  auto const slot = pinned_completion_slot();
+  *slot           = 0;
+  frame.check_on_completion([slot, expected = uncompressed_bytes] {
+    if (*slot != expected) {
+      throw std::runtime_error("onpair: the codes decode to " + std::to_string(*slot) +
+                               " bytes, not the stored " + std::to_string(expected));
+    }
+  });
+  check_cuda(cudaMemcpyAsync(slot.get(),
+                             reinterpret_cast<std::uint32_t const*>(sidecar_buf.data()) + batches,
+                             sizeof(std::uint32_t),
+                             cudaMemcpyDeviceToHost,
+                             frame.stream().get()),
+             "onpair: copy the decoded size");
 }
 
 namespace {
@@ -359,8 +390,7 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
   std::unique_ptr<cudf::column> codes,
   std::unique_ptr<cudf::column> sidecar,
   std::unique_ptr<cudf::column> dict,
-  std::unique_ptr<cudf::column> lens,
-  ::cuda::stream_ref stream)
+  std::unique_ptr<cudf::column> lens)
 {
   if ((meta.w != 8 && meta.w != 16) || meta.code_bits == 0 || meta.code_bits > 16) {
     throw std::invalid_argument("onpair: unsupported stored configuration");
@@ -393,14 +423,6 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
   if (dict_bytes != 0 &&
       reinterpret_cast<std::uintptr_t>(dict->view().head<void>()) % dict_alignment != 0) {
     throw std::invalid_argument("onpair: stored dictionary is not aligned for vector loads");
-  }
-  // The decoder writes as many bytes as the codes decode to, the sidecar's last entry, into an
-  // output of the stored size.
-  std::uint32_t decoded_bytes = 0;
-  read_device_bytes_completed(
-    &decoded_bytes, sidecar->view().head<std::uint32_t>() + batches, sizeof(decoded_bytes), stream);
-  if (decoded_bytes != meta.uncompressed_size) {
-    throw std::invalid_argument("onpair: stored size does not match the decoded size");
   }
   auto rep = std::make_unique<onpair_compressed_representation>(
     type,

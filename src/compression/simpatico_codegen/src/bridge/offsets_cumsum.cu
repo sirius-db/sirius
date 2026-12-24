@@ -55,6 +55,35 @@ __global__ void bp_offsets_tail_kernel(const std::int32_t* counts,
   offsets[num_chunks] = offsets[num_chunks - 1] + fn(num_chunks - 1);
 }
 
+// Thread c checks stored bp_offsets[c] against the offsets the scan would derive: the first is 0
+// and each is the one before plus that chunk's words. It also checks that the words chunk c reads,
+// none for an empty one, lie in the packed words; a base whose chunk would leave them is set to
+// 0, so a decode that reads them before the check is observed stays in bounds. The sentinel is
+// only a bound, which the chunk before it checks. Reports chunk c + 1 of some mismatch in
+// *mismatch.
+__global__ void bp_offsets_check_kernel(const std::int32_t* counts,
+                                        const std::uint8_t* bits,
+                                        std::int32_t num_chunks,
+                                        std::int32_t* offsets,
+                                        std::int64_t packed_words,
+                                        std::uint64_t* mismatch)
+{
+  auto const c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= num_chunks) {
+    if (c == 0 && offsets[0] != 0) { *mismatch = 1; }
+    return;
+  }
+  std::int64_t const base  = offsets[c];
+  std::int64_t const words = NwordsFromChunk{counts, bits}(static_cast<std::int32_t>(c));
+  std::int64_t const read  = counts[c] == 0 ? 0 : words;
+  bool const outside       = base < 0 || base > packed_words - read;
+  if (outside) { offsets[c] = 0; }
+  // A neighbour being set to 0 above is outside itself, so it is reported either way.
+  if (outside || (c == 0 && base != 0) || offsets[c + 1] - base != words) {
+    *mismatch = static_cast<std::uint64_t>(c) + 1;
+  }
+}
+
 // Single-thread in-place inclusive scan for small problems. CUB's vectorized
 // scan kernel reads whole 16-byte quads, over-reading a tight allocation
 // whose byte size is not a 16-byte multiple — real OOB on the tiny per-chunk
@@ -148,6 +177,31 @@ int simpatico_compute_bp_offsets_tail(const void* d_chunk_count_v,
     static_cast<const std::uint8_t*>(d_chunk_bits_v),
     num_chunks,
     static_cast<std::int32_t*>(d_bp_offsets_v));
+  return static_cast<int>(cudaPeekAtLastError());
+}
+
+// Checks stored bp_offsets[0..num_chunks] against chunk_count and chunk_bits and a packed buffer of
+// ``packed_words`` words, without waiting: see bp_offsets_check_kernel. ``mismatch`` must be device
+// writable and hold 0. Returns 0 on success, a cudaError_t cast to int on failure.
+int simpatico_check_bp_offsets(const void* d_chunk_count_v,
+                               const void* d_chunk_bits_v,
+                               std::int32_t num_chunks,
+                               void* d_bp_offsets_v,
+                               std::int64_t packed_words,
+                               std::uint64_t* mismatch,
+                               void* stream_v)
+{
+  if (num_chunks < 0) return 1;
+  constexpr unsigned kThreads = 256;
+  auto const blocks =
+    static_cast<unsigned>((static_cast<std::int64_t>(num_chunks) + kThreads) / kThreads);
+  bp_offsets_check_kernel<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream_v)>>>(
+    static_cast<const std::int32_t*>(d_chunk_count_v),
+    static_cast<const std::uint8_t*>(d_chunk_bits_v),
+    num_chunks,
+    static_cast<std::int32_t*>(d_bp_offsets_v),
+    packed_words,
+    mismatch);
   return static_cast<int>(cudaPeekAtLastError());
 }
 

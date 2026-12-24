@@ -264,7 +264,9 @@ __global__ void __launch_bounds__(kThreads, 4)
 /// out + dst[i] for the n_ranges ranges, which ascend and do not overlap. Each warp takes
 /// ranges_per_warp consecutive ranges, finds their batches in the sidecar and decodes each
 /// batch it reaches once, so the work follows the ranges rather than the column; a batch
-/// shared by two warps' ranges is decoded by both.
+/// shared by two warps' ranges is decoded by both. Reads stop at the bytes a batch decodes to,
+/// whatever the sidecar says. A warp whose next byte lies in no stored batch, past the stored
+/// bytes or where the sidecar does not ascend, stops and sets *failed.
 template <int K, int W, int H>
 __global__ void __launch_bounds__(kThreads, 4)
   decode_fixed_input_ranges(dictionary_planes<W> p,
@@ -276,7 +278,8 @@ __global__ void __launch_bounds__(kThreads, 4)
                             std::int32_t const* __restrict__ dst,
                             std::uint64_t n_ranges,
                             std::uint64_t ranges_per_warp,
-                            std::uint8_t* __restrict__ out)
+                            std::uint8_t* __restrict__ out,
+                            std::uint64_t* failed)
 {
   constexpr std::uint32_t kBatch = 32u * K;
   constexpr bool kQueue          = uses_queue<W>();
@@ -300,6 +303,7 @@ __global__ void __launch_bounds__(kThreads, 4)
   std::uint8_t* scratch = s_scratch[warp];
   std::uint64_t decoded = num_batches;  // none yet
   std::uint64_t begin = 0, end = 0;     // the decoded batch's bytes
+  std::uint64_t filled = 0;             // the scratch bytes its decode wrote
   for (std::uint64_t base = first; base < last; base += 32u) {
     // A lane per range: each round decodes the batch holding the lowest lane's next byte,
     // which, the ranges ascending, is the lowest next byte of all.
@@ -322,8 +326,13 @@ __global__ void __launch_bounds__(kThreads, 4)
              ? from + __ffs(hits) - 1u
              : warp_lower_bound(from, num_batches, lane, [&](auto b) { return start(b) > next; })) -
           1u;
+        // Warp-uniform, so the whole warp stops together.
+        if (batch >= num_batches || next < start(batch) || next >= start(batch + 1)) {
+          if (lane == 0) { *failed = 1; }
+          return;
+        }
         __syncwarp();
-        decode_batch<K, W, H>(p, batch, n_codes, lane, scratch, s_queue[warp]);
+        filled  = decode_batch<K, W, H>(p, batch, n_codes, lane, scratch, s_queue[warp]);
         decoded = batch;
         begin   = __ldg(sidecar + batch);
         end     = start(batch + 1);
@@ -332,7 +341,7 @@ __global__ void __launch_bounds__(kThreads, 4)
       bool const wide          = stop - x > 32u;
       if (!wide) {
         for (std::uint64_t y = x; y < stop; ++y)
-          o[y] = scratch[y - begin];
+          o[y] = y - begin < filled ? scratch[y - begin] : 0;
       }
       for (std::uint32_t w = __ballot_sync(~0u, wide); w != 0u; w &= w - 1u) {
         std::uint32_t const t  = __ffs(w) - 1u;
@@ -341,7 +350,7 @@ __global__ void __launch_bounds__(kThreads, 4)
         auto* const wo         = reinterpret_cast<std::uint8_t*>(
           __shfl_sync(~0u, reinterpret_cast<unsigned long long>(o), t));
         for (std::uint64_t y = ws + lane; y < we; y += 32u)
-          wo[y] = scratch[y - begin];
+          wo[y] = y - begin < filled ? scratch[y - begin] : 0;
       }
       x = stop;
     }

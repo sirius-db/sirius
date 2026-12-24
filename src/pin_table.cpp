@@ -876,6 +876,7 @@ host_pin_result materialize_pin_to_host(
                                                        stream);
                 }
               }
+              sirius::zero_pinned_payload_gaps(*blob->payload, 0, buffers, payload_bytes);
               stream.sync();
 
               out.chunks.emplace_back(std::make_shared<sirius::compressed_host_representation>(
