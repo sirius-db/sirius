@@ -71,8 +71,8 @@ inline uint64_t deduplicate_workspace(merge_layout const& plan,
 {
   validate_merge_groups(plan, max_runs);
   if (files.size() != plan.files.size()) throw std::runtime_error("Paimon MERGE file count");
-  return deduplicate_workspace(
-    plan, max_runs, [&](std::size_t i) { return files[i].batches.size(); });
+  return merge_detail::validated_workspace_bytes(
+    plan, true, [&](std::size_t i) { return files[i].batches.size(); });
 }
 
 std::vector<std::unique_ptr<cudf::table>> deduplicate_groups(

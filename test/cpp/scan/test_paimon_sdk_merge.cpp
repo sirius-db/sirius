@@ -180,7 +180,9 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
   }
   SECTION("unsupported primary key schema in merge spec")
   {
-    input.info.merge_spec.keys.push_back({1, "extra", "l", false});
+    input.info.merge_spec.keys.clear();
+    reject();
+    input.info.merge_spec.keys = {{0, "key", "l", false}, {1, "extra", "l", false}};
     reject();
     input.info.merge_spec.keys = {{0, "key", "l", true}};
     reject();

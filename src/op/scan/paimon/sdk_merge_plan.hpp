@@ -77,8 +77,7 @@ inline void validate_merge_spec(auto const& spec, std::string_view key_name)
     auto pk = open_struct(spec.GetPrimaryKeySchema());
     schema_guard release{pk.get()};
     check_struct(*pk);
-    if (pk->n_children != 1)
-      throw std::invalid_argument("Unsupported Paimon composite primary key");
+    if (pk->n_children != 1) throw std::invalid_argument("Unsupported Paimon primary key arity");
     auto const* f = pk->children[0];
     if (!f || !f->release || !f->format || !f->name || !*f->name || f->dictionary ||
         f->n_children || (f->flags & ARROW_FLAG_NULLABLE) || std::string_view(f->format) != "l" ||

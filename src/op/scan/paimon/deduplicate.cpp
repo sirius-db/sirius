@@ -71,7 +71,8 @@ std::optional<cudf::table_view> borrow_run(std::span<cudf::table_view const> par
           col.offset() != int64_t{base.offset()} + rows)
         return std::nullopt;
       rows += col.size();
-      // In libcudf 26.12, column_view::null_count() is an inline host getter (_null_count).
+      // cudf::column_view::null_count() is an O(1) inline host read of _null_count (no stream
+      // sync).
       nulls += col.null_count();
     }
     columns.emplace_back(base.type(), rows, base.head(), base.null_mask(), nulls, base.offset());

@@ -255,6 +255,16 @@ TEST_CASE("Paimon charges packing only while interleaved runs compete", "[paimon
           deduplicate_workspace(large, 2));
   REQUIRE(deduplicate_workspace(large, 2, [](std::size_t) { return 2; }) < (96ULL << 20));
   REQUIRE(deduplicate_workspace(large, 2, merge_storage::independent_batches) > (1ULL << 30));
+  REQUIRE_THROWS_MATCHES(deduplicate_workspace(large, 2, [](std::size_t) { return 0U; }),
+                         std::invalid_argument,
+                         Catch::Matchers::Message("Missing Paimon MERGE batch count"));
+  REQUIRE_THROWS_MATCHES(
+    deduplicate_workspace(large, 2, [](std::size_t i) { return i == 0 ? 1 : 0; }),
+    std::invalid_argument,
+    Catch::Matchers::Message("Missing Paimon MERGE batch count"));
+  REQUIRE_THROWS_MATCHES(deduplicate_workspace(large, 2, [](std::size_t) { return -1; }),
+                         std::invalid_argument,
+                         Catch::Matchers::Message("Missing Paimon MERGE batch count"));
 }
 
 TEST_CASE("Paimon reserves fragmented runs and all live winners", "[paimon_merge_group]")

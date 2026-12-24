@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace sirius::op::scan::paimon_parquet {
@@ -223,12 +224,10 @@ enum class merge_storage { decoded_table, independent_batches };
 
 namespace merge_detail {
 template <std::invocable<std::size_t> BatchCount>
-inline uint64_t workspace_bytes(merge_layout const& plan,
-                                std::size_t max_runs,
-                                bool independent,
-                                BatchCount&& batch_count)
+inline uint64_t validated_workspace_bytes(merge_layout const& plan,
+                                          bool independent,
+                                          BatchCount&& batch_count)
 {
-  validate_merge_groups(plan, max_runs);
   uint64_t const dates = std::count_if(plan.payload.begin(), plan.payload.end(), [](auto field) {
     return field.type == merge_field::date;
   });
@@ -260,7 +259,13 @@ inline uint64_t workspace_bytes(merge_layout const& plan,
       for (auto i : run) {
         if (i != next++) contiguous = false;
         rows += plan.files[i].row_count;
-        batches = add_bytes(batches, static_cast<uint64_t>(batch_count(i)));
+        auto const count = batch_count(i);
+        if constexpr (std::is_signed_v<decltype(count)>) {
+          if (count <= 0) throw std::invalid_argument("Missing Paimon MERGE batch count");
+        } else if (count == 0) {
+          throw std::invalid_argument("Missing Paimon MERGE batch count");
+        }
+        batches = add_bytes(batches, static_cast<uint64_t>(count));
       }
       n += rows;
       if (!contiguous || (independent && batches > 1)) {
@@ -293,6 +298,16 @@ inline uint64_t workspace_bytes(merge_layout const& plan,
     peak = std::max(peak, add_bytes(joined, concat(plan.groups.size(), wide_fields + dates)));
   }
   return peak;
+}
+
+template <std::invocable<std::size_t> BatchCount>
+inline uint64_t workspace_bytes(merge_layout const& plan,
+                                std::size_t max_runs,
+                                bool independent,
+                                BatchCount&& batch_count)
+{
+  validate_merge_groups(plan, max_runs);
+  return validated_workspace_bytes(plan, independent, std::forward<BatchCount>(batch_count));
 }
 }  // namespace merge_detail
 

@@ -11,6 +11,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -787,56 +788,196 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
   }
   SECTION("fragmented multi-file runs with nullable wide payloads")
   {
-    merge_layout plan;
-    plan.decoded_bounds = true;
-    plan.payload = {{merge_field::bigint}, {merge_field::decimal64, -2}, {merge_field::date}};
-    auto& runs   = plan.groups.emplace_back().runs;
-    runs.resize(count);
-    sirius::op::scan::lineage_domain domain;
-    std::vector<version> data;
-    for (int half = 0; half < 2; ++half) {
-      for (int i = 0; i < count; ++i) {
-        auto const ordinal = plan.files.size();
-        auto const path    = std::to_string(ordinal);
-        runs[i].push_back(ordinal);
-        domain.file_runs.push_back({ordinal, 0, 2});
-        domain.files.push_back({path, 2});
-        plan.files.push_back({path, 2, {}, {}});
-        int64_t const base_key = half * 4 + 1;
-        data.push_back({base_key, i, 0, i * 10 + 1, -i * 100 - 1, i + 1});
-        data.push_back({base_key + 1,
-                        i,
-                        static_cast<int8_t>(i == count - 1 && half == 1 ? 3 : 2),
-                        i * 10 + 2,
-                        -i * 100 - 2,
-                        i + 2});
+    auto copy_col = []<class T>(cudf::column_view col, T) {
+      std::vector<T> out(col.size());
+      REQUIRE(cudaMemcpy(out.data(),
+                         col.head<T>() + col.offset(),
+                         out.size() * sizeof(T),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+      return out;
+    };
+    auto copy_mask = [](cudf::column_view col) {
+      REQUIRE(col.null_mask() != nullptr);
+      std::size_t const words = (static_cast<std::size_t>(col.offset() + col.size()) + 31) / 32;
+      std::vector<cudf::bitmask_type> out(words);
+      REQUIRE(cudaMemcpy(out.data(),
+                         col.null_mask(),
+                         out.size() * sizeof(cudf::bitmask_type),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+      return out;
+    };
+    {
+      merge_layout plan;
+      plan.decoded_bounds = true;
+      plan.payload = {{merge_field::bigint}, {merge_field::decimal64, -2}, {merge_field::date}};
+      auto& runs   = plan.groups.emplace_back().runs;
+      runs.resize(count);
+      sirius::op::scan::lineage_domain domain;
+      std::vector<version> data;
+      for (int half = 0; half < 2; ++half) {
+        for (int i = 0; i < count; ++i) {
+          auto const ordinal = plan.files.size();
+          auto const path    = std::to_string(ordinal);
+          runs[i].push_back(ordinal);
+          domain.file_runs.push_back({ordinal, 0, 2});
+          domain.files.push_back({path, 2});
+          plan.files.push_back({path, 2, {}, {}});
+          int64_t const base_key = half * 4 + 1;
+          data.push_back({base_key,
+                          i,
+                          0,
+                          i * 10 + half * 2 + 1,
+                          -(i * 100 + half * 2 + 1),
+                          i * 10 + half * 2 + 11});
+          data.push_back({base_key + 1,
+                          i,
+                          static_cast<int8_t>(i == count - 1 && half == 1 ? 3 : 2),
+                          i * 10 + half * 2 + 2,
+                          -(i * 100 + half * 2 + 2),
+                          i * 10 + half * 2 + 12});
+        }
+      }
+      struct wide_owner {
+        std::shared_ptr<int> lease;
+        std::unique_ptr<cudf::table> table;
+      };
+      wide_owner input{std::make_shared<int>(0),
+                       upload(data, 4, cudf::get_current_device_resource_ref(), true)};
+      auto view = input.table->view();
+      rmm::cuda_stream stream;
+      merge_stats stats{};
+      auto const grant = deduplicate_workspace(plan, count);
+      auto result      = merge_owned(plan,
+                                domain,
+                                sirius::op::scan::owning_table_view{std::move(input), view},
+                                count,
+                                grant,
+                                grant,
+                                ::cuda::stream_ref{stream},
+                                cudf::get_current_device_resource_ref(),
+                                     {},
+                                stats);
+      auto const t     = result.view();
+      int const w      = count - 1;
+      REQUIRE(stats.merge_inputs == static_cast<uint64_t>(count));
+      REQUIRE(stats.packed_rows == static_cast<uint64_t>(data.size()));
+      REQUIRE(stats.output_rows == 3);
+      REQUIRE(t.num_columns() == 4);
+      REQUIRE(t.column(0).null_count() == 0);
+      REQUIRE(t.column(1).null_count() == 0);
+      REQUIRE(t.column(2).type() == cudf::data_type{cudf::type_id::DECIMAL64, -2});
+      REQUIRE(t.column(2).null_count() == 3);
+      REQUIRE(t.column(3).type().id() == cudf::type_id::TIMESTAMP_DAYS);
+      REQUIRE(t.column(3).null_count() == 0);
+      REQUIRE(copy_col(t.column(0), int64_t{}) == std::vector<int64_t>{1, 2, 5});
+      REQUIRE(copy_col(t.column(1), int64_t{}) ==
+              std::vector<int64_t>{w * 10 + 1, w * 10 + 2, w * 10 + 3});
+      REQUIRE(copy_col(t.column(3), int32_t{}) ==
+              std::vector<int32_t>{w * 10 + 11, w * 10 + 12, w * 10 + 13});
+      auto const mask = copy_mask(t.column(2));
+      for (cudf::size_type j = 0; j < t.num_rows(); ++j) {
+        auto const bit = static_cast<std::size_t>(t.column(2).offset() + j);
+        REQUIRE(((mask[bit / 32] >> (bit % 32)) & 1U) == 0U);
       }
     }
-    struct wide_owner {
-      std::shared_ptr<int> lease;
-      std::unique_ptr<cudf::table> table;
-    };
-    wide_owner input{std::make_shared<int>(0),
-                     upload(data, 4, cudf::get_current_device_resource_ref(), true)};
-    auto view = input.table->view();
-    rmm::cuda_stream stream;
-    merge_stats stats{};
-    auto const grant = deduplicate_workspace(plan, count);
-    auto result      = merge_owned(plan,
-                              domain,
-                              sirius::op::scan::owning_table_view{std::move(input), view},
-                              count,
-                              grant,
-                              grant,
-                              ::cuda::stream_ref{stream},
-                              cudf::get_current_device_resource_ref(),
-                                   {},
-                              stats);
-    REQUIRE(stats.merge_inputs == static_cast<uint64_t>(count));
-    REQUIRE(stats.packed_rows == static_cast<uint64_t>(data.size()));
-    REQUIRE(stats.output_rows == 3);
-    REQUIRE(result.view().num_columns() == 4);
-    REQUIRE(result.view().column(2).null_count() == 3);
+    if (count == 32) {
+      // 65,536 packed rows across 32 two-file runs exercise multi-MiB cuDF merge
+      // buffers under merge_owned's exact limiting_resource_adaptor cap.
+      constexpr int per_file = 1024;
+      merge_layout plan;
+      plan.decoded_bounds = true;
+      plan.payload = {{merge_field::bigint}, {merge_field::decimal64, -2}, {merge_field::date}};
+      auto& runs   = plan.groups.emplace_back().runs;
+      runs.resize(count);
+      sirius::op::scan::lineage_domain domain;
+      std::vector<version> data;
+      data.reserve(static_cast<std::size_t>(2 * count * per_file));
+      for (int half = 0; half < 2; ++half) {
+        for (int r = 0; r < count; ++r) {
+          auto const ordinal = plan.files.size();
+          auto const path    = std::to_string(ordinal);
+          runs[r].push_back(ordinal);
+          domain.file_runs.push_back({ordinal, 0, per_file});
+          domain.files.push_back({path, per_file});
+          plan.files.push_back({path, per_file, {}, {}});
+          for (int j = 0; j < per_file; ++j) {
+            int const k         = half * per_file + j;
+            int const win       = (k * 7 + 3) % count;
+            int64_t const seq   = (r == win) ? (1000 + r) : (r - 500);
+            int8_t const w_kind = (k % 4 == 0) ? 3 : (k % 4 == 1) ? 1 : (k % 4 == 2) ? 0 : 2;
+            int8_t const kind   = (r == win) ? w_kind : static_cast<int8_t>((r + k) % 4);
+            data.push_back(
+              {k, seq, kind, r * 100000LL + k, -(r * 100000LL + k * 10 + 5), r * 10000 + k});
+          }
+        }
+      }
+      struct wide_owner {
+        std::shared_ptr<int> lease;
+        std::unique_ptr<cudf::table> table;
+      };
+      wide_owner input{std::make_shared<int>(0),
+                       upload(data, 4, cudf::get_current_device_resource_ref(), true)};
+      std::vector<cudf::bitmask_type> cents_bits((data.size() + 31) / 32, 0);
+      cudf::size_type input_nulls = 0;
+      for (std::size_t idx = 0; idx < data.size(); ++idx) {
+        if ((data[idx].sequence & 1) != 0)
+          cents_bits[idx / 32] |= (cudf::bitmask_type{1} << (idx % 32));
+        else
+          ++input_nulls;
+      }
+      auto& cents_col = input.table->get_column(4);
+      REQUIRE(cudaMemcpy(cents_col.mutable_view().null_mask(),
+                         cents_bits.data(),
+                         cents_bits.size() * sizeof(cudf::bitmask_type),
+                         cudaMemcpyHostToDevice) == cudaSuccess);
+      cents_col.set_null_count(input_nulls);
+      auto view = input.table->view();
+      rmm::cuda_stream stream;
+      merge_stats stats{};
+      auto const grant = deduplicate_workspace(plan, count);
+      REQUIRE(grant > (8ULL << 20));
+      auto result  = merge_owned(plan,
+                                domain,
+                                sirius::op::scan::owning_table_view{std::move(input), view},
+                                count,
+                                grant,
+                                grant,
+                                ::cuda::stream_ref{stream},
+                                cudf::get_current_device_resource_ref(),
+                                 {},
+                                stats);
+      auto const t = result.view();
+      REQUIRE(stats.merge_inputs == static_cast<uint64_t>(count));
+      REQUIRE(stats.packed_rows == static_cast<uint64_t>(data.size()));
+      REQUIRE(stats.output_rows == static_cast<uint64_t>(per_file));
+      REQUIRE(t.num_rows() == per_file);
+      REQUIRE(t.num_columns() == 4);
+      auto const keys                = copy_col(t.column(0), int64_t{});
+      auto const values              = copy_col(t.column(1), int64_t{});
+      auto const cents               = copy_col(t.column(2), int64_t{});
+      auto const days                = copy_col(t.column(3), int32_t{});
+      auto const mask                = copy_mask(t.column(2));
+      cudf::size_type expected_nulls = 0;
+      int out_row                    = 0;
+      for (int k = 0; k < 2 * per_file; ++k) {
+        if (k % 4 < 2) continue;
+        int const win         = (k * 7 + 3) % count;
+        bool const want_valid = ((1000 + win) & 1) != 0;
+        auto const bit        = static_cast<std::size_t>(t.column(2).offset() + out_row);
+        bool const got_valid  = ((mask[bit / 32] >> (bit % 32)) & 1U) != 0U;
+        REQUIRE(keys[out_row] == k);
+        REQUIRE(values[out_row] == win * 100000LL + k);
+        REQUIRE(days[out_row] == win * 10000 + k);
+        REQUIRE(got_valid == want_valid);
+        if (want_valid)
+          REQUIRE(cents[out_row] == -(win * 100000LL + k * 10 + 5));
+        else
+          ++expected_nulls;
+        ++out_row;
+      }
+      REQUIRE(out_row == per_file);
+      REQUIRE(t.column(2).null_count() == expected_nulls);
+    }
   }
 }
 
@@ -1112,6 +1253,45 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
     REQUIRE(fault.checkpoint_reached);
     REQUIRE(fault.retained.has_value());
     REQUIRE_FALSE(grant.expired());
+  }
+  SECTION("standalone group reduction withholds stats on unconfirmed join or late stop")
+  {
+    constexpr int n = 4096;
+    merge_layout single{{{"a", n, {}, {}}}, {{{{0}}}}};
+    single.decoded_bounds = true;
+    std::vector<version> data;
+    data.reserve(n);
+    for (int i = 0; i < n; ++i)
+      data.push_back({i, 1, 0, i});
+    auto table = upload(data);
+    std::vector<decoded_merge_file> files{{"a", {table->view()}}};
+    auto const budget = deduplicate_workspace(single, files, 1);
+    {
+      read_retirement_test_hooks fault{std::nullopt, true};
+      REQUIRE_THROWS_AS(deduplicate_groups(single, files, 1, budget, stream, mr, {}, &stats),
+                        sirius::unjoined_gpu_work);
+      REQUIRE(fault.retained.has_value());
+      REQUIRE(stats.runs == 99);
+      REQUIRE(stats.output_rows == 0);
+      REQUIRE(tracker.get_bytes_counter().value > 0);
+    }
+    REQUIRE(tracker.get_bytes_counter().value == 0);
+    std::stop_source stop;
+    interrupt_state interrupt_cfg{mr, stop, static_cast<std::size_t>(n) * sizeof(int64_t)};
+    auto interrupt = interrupt_resource(interrupt_cfg);
+    REQUIRE_THROWS_AS(
+      deduplicate_groups(single,
+                         files,
+                         1,
+                         budget,
+                         stream,
+                         rmm::device_async_resource_ref{interrupt},
+                         sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                         &stats),
+      std::system_error);
+    REQUIRE(stop.stop_requested());
+    REQUIRE(stats.runs == 99);
+    REQUIRE(stats.output_rows == 0);
   }
   REQUIRE(grant.expired());
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
