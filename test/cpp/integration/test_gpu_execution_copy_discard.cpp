@@ -17,8 +17,9 @@
 // `COPY (query) TO '<path>' (FORMAT sirius_discard [, check_order true])` through plain SQL. On
 // the GPU the query's rows end in the discard sink, which drops each chunk as it arrives and
 // returns their count. The tests require that the COPY ran on the GPU (transparent-execution
-// counters), that it returns the query's row count, that the sink's summary line reports no order
-// violation, and that DuckDB's CPU copy function returns the same count.
+// counters, merge sort counters), that it returns the query's row count, that the sink's summary
+// line reports no order violation, that the query's output is not accumulated on the device, and
+// that DuckDB's CPU copy function returns the same count.
 //
 // `sirius_generate` has no CPU body, so the CPU case and the cases that compare both engines use
 // a file-backed table (GpuExecutionFixture).
@@ -26,12 +27,17 @@
 #include "sirius_context.hpp"
 
 #include <catch.hpp>
+#include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
+#include <op/sirius_physical_merge_sort.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/log_test_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +45,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -65,6 +73,14 @@ std::string generate_call(std::uint64_t num_batches,
          ", seed := " + std::to_string(seed) + ", columns := [" + columns + "])";
 }
 
+const char* const kMergeModes[] = {"one_shot", "windowed"};
+
+/// What the query under a COPY is required to have done, read from the merge sort counters.
+enum class sort_check {
+  merged,  ///< the query's ORDER BY merged at least one partition on the route of the mode
+  none,    ///< the query has no merge sort, or the sort has no rows
+};
+
 /// The `[discard_sink] rows=… bytes=… order_violations=… order_checked=… ranges_checked=…` line
 /// of one COPY.
 struct sink_summary {
@@ -85,10 +101,64 @@ struct discard_result {
   bool order_check_disabled{false};
 };
 
+/// The order check of a merged ORDER BY compared key ranges. A windowed merge emits many chunks,
+/// so the sink compares more than one range; a one-shot merge may emit a partition as one chunk.
+void require_ranges_checked(const discard_result& copy, const std::string& mode)
+{
+  if (mode == "windowed") {
+    CHECK(copy.summary.ranges_checked > 1);
+  } else {
+    CHECK(copy.summary.ranges_checked >= 1);
+  }
+}
+
+/// Samples the device's allocated bytes from a thread and keeps the highest value seen above the
+/// level at construction. The adaptor's own peak is never reset, so it cannot compare two queries
+/// of one process.
+class device_peak_sampler {
+ public:
+  explicit device_peak_sampler(const cucascade::memory::reservation_aware_resource_adaptor& adaptor)
+    : _adaptor(adaptor), _baseline(adaptor.get_total_allocated_bytes()), _peak(_baseline)
+  {
+    _thread = std::thread([this] {
+      while (!_stop.load(std::memory_order_relaxed)) {
+        _peak = std::max(_peak, _adaptor.get_total_allocated_bytes());
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    });
+  }
+
+  ~device_peak_sampler() { stop(); }
+
+  device_peak_sampler(const device_peak_sampler&)            = delete;
+  device_peak_sampler& operator=(const device_peak_sampler&) = delete;
+
+  /// Stops sampling and returns the peak above the level at construction.
+  std::size_t stop()
+  {
+    if (_thread.joinable()) {
+      _stop.store(true, std::memory_order_relaxed);
+      _thread.join();
+    }
+    return _peak - _baseline;
+  }
+
+ private:
+  const cucascade::memory::reservation_aware_resource_adaptor& _adaptor;
+  std::size_t _baseline;
+  std::size_t _peak;
+  std::atomic<bool> _stop{false};
+  std::thread _thread;
+};
+
 class CopyDiscardFixture : public sirius::test::GpuExecutionFixture {
  public:
   CopyDiscardFixture()
   {
+    // The smallest window and output chunk the settings accept: a windowed merge takes many
+    // rounds and tasks, so the sink receives many chunks.
+    set("sort_merge_window_rows", "1024");
+    set("sort_merge_output_bytes", "1048576");
     // Small scan batches: a table scan gives the sort many runs.
     set("scan_task_batch_size", "2097152");
 
@@ -146,20 +216,26 @@ class CopyDiscardFixture : public sirius::test::GpuExecutionFixture {
   }
 
   /**
-   * @brief Runs the discard COPY of @p query on the GPU.
+   * @brief Runs the discard COPY of @p query on the GPU with the given sort_merge_mode.
    *
-   * Requires one GPU execution without a fallback, COPY's result shape (one BIGINT row), exactly
-   * one sink summary line whose row count is the returned count, and that the target was not
-   * created.
+   * Requires one GPU execution without a fallback, COPY's result shape (one BIGINT row), the
+   * merge route @p check names, exactly one sink summary line whose row count is the returned
+   * count, and that the target was not created.
    */
-  discard_result copy_on_gpu(const std::string& query, const std::string& options = "")
+  discard_result copy_on_gpu(const std::string& query,
+                             const std::string& mode,
+                             const std::string& options = "",
+                             sort_check check           = sort_check::merged)
   {
     auto const sql = discard_copy(query, options);
     INFO(sql);
+    INFO("sort_merge_mode = " << mode);
     run_ok("SET gpu_execution = true;");
+    run_ok("SET sort_merge_mode = '" + mode + "';");
 
     std::vector<sirius::test::recording_log_sink::record> records;
     duckdb::unique_ptr<duckdb::QueryResult> result;
+    sirius::op::sirius_physical_merge_sort::reset_process_counters();
     auto const before = sirius::test::get_transparent_execution_stats(*con);
     {
       // The planner logs at DEBUG when it leaves the order check off.
@@ -167,13 +243,28 @@ class CopyDiscardFixture : public sirius::test::GpuExecutionFixture {
       result  = con->Query(sql);
       records = logs.records();
     }
-    auto const after = sirius::test::get_transparent_execution_stats(*con);
+    auto const after  = sirius::test::get_transparent_execution_stats(*con);
+    auto const merges = sirius::op::sirius_physical_merge_sort::process_counters();
     REQUIRE(result);
     if (result->HasError()) { UNSCOPED_INFO("GPU error: " << result->GetError()); }
     REQUIRE_FALSE(result->HasError());
     // Exactly one GPU execution and no fallback: the CPU copy function did not run.
     sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
     REQUIRE_FALSE(std::filesystem::exists(target));
+
+    // The route the merge took. A sort that fell back to the CPU advances neither counter.
+    if (check == sort_check::merged) {
+      if (mode == "one_shot") {
+        REQUIRE(merges.one_shot_partitions >= 1);
+        REQUIRE(merges.windowed_partitions == 0);
+        REQUIRE(merges.windowed_tasks == 0);
+      } else {
+        REQUIRE(merges.windowed_partitions >= 1);
+        REQUIRE(merges.one_shot_partitions == 0);
+        REQUIRE(merges.windowed_tasks >= merges.windowed_partitions);
+        REQUIRE(merges.rounds.rows_out > 0);
+      }
+    }
 
     discard_result out;
     REQUIRE(result->GetTypes() == duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT});
@@ -231,6 +322,20 @@ class CopyDiscardFixture : public sirius::test::GpuExecutionFixture {
     return result->Collection().GetValue(0, 0).GetValue<std::int64_t>();
   }
 
+  /// The resource adaptor of the first GPU: its allocated bytes are the device memory in use.
+  const cucascade::memory::reservation_aware_resource_adaptor& device_adaptor()
+  {
+    auto sirius_ctx = sirius::test::get_registered_sirius_context(*con);
+    auto spaces =
+      sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    REQUIRE_FALSE(spaces.empty());
+    auto* space = const_cast<cucascade::memory::memory_space*>(spaces.front());
+    auto* adaptor =
+      space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+    REQUIRE(adaptor != nullptr);
+    return *adaptor;
+  }
+
   /// A path in the temp directory that does not exist; the discard format must not create it.
   std::string target;
 
@@ -261,11 +366,13 @@ TEST_CASE_METHOD(CopyDiscardFixture,
   for (auto const& query : queries) {
     auto const expected = count_on_gpu(query);
     REQUIRE(expected == kRows);
-    auto const copy = copy_on_gpu(query);
-    CHECK(copy.count == expected);
-    // No check was asked for.
-    CHECK(copy.summary.order_checked == 0);
-    CHECK(copy.summary.order_violations == 0);
+    for (const auto* mode : kMergeModes) {
+      auto const copy = copy_on_gpu(query, mode);
+      CHECK(copy.count == expected);
+      // No check was asked for.
+      CHECK(copy.summary.order_checked == 0);
+      CHECK(copy.summary.order_violations == 0);
+    }
   }
 }
 
@@ -285,23 +392,27 @@ TEST_CASE_METHOD(CopyDiscardFixture,
     "SELECT s, k2, k1 FROM " + source + " ORDER BY s DESC NULLS FIRST, k2 ASC NULLS FIRST, k1 DESC",
   };
   for (auto const& query : queries) {
-    auto const copy = copy_on_gpu(query, ", check_order true");
-    CHECK(copy.count == kRows);
-    CHECK_FALSE(copy.order_check_disabled);
-    // The check ran and compared key ranges: a sink whose inputs lost their positions would
-    // report no violation without comparing anything.
-    CHECK(copy.summary.order_checked == 1);
-    CHECK(copy.summary.ranges_checked >= 1);
-    CHECK(copy.summary.order_violations == 0);
+    for (const auto* mode : kMergeModes) {
+      auto const copy = copy_on_gpu(query, mode, ", check_order true");
+      CHECK(copy.count == kRows);
+      CHECK_FALSE(copy.order_check_disabled);
+      // The check ran and compared key ranges: a sink whose inputs lost their positions would
+      // report no violation without comparing anything.
+      CHECK(copy.summary.order_checked == 1);
+      require_ranges_checked(copy, mode);
+      CHECK(copy.summary.order_violations == 0);
+    }
   }
 
   // A key that the output drops: the count is still right and the check is left off.
-  auto const copy =
-    copy_on_gpu("SELECT s FROM " + source + " ORDER BY k1, k2", ", check_order true");
-  CHECK(copy.count == kRows);
-  CHECK(copy.order_check_disabled);
-  CHECK(copy.summary.order_checked == 0);
-  CHECK(copy.summary.order_violations == 0);
+  for (const auto* mode : kMergeModes) {
+    auto const copy =
+      copy_on_gpu("SELECT s FROM " + source + " ORDER BY k1, k2", mode, ", check_order true");
+    CHECK(copy.count == kRows);
+    CHECK(copy.order_check_disabled);
+    CHECK(copy.summary.order_checked == 0);
+    CHECK(copy.summary.order_violations == 0);
+  }
 }
 
 TEST_CASE_METHOD(CopyDiscardFixture,
@@ -318,32 +429,33 @@ TEST_CASE_METHOD(CopyDiscardFixture,
 
   struct table_case {
     std::string query;
-    /// The query's ORDER BY has rows to sort, so the order check has ranges to compare.
-    bool sorts_rows;
+    sort_check check;
   };
   const table_case cases[] = {
-    {"SELECT k, id FROM cd_tab ORDER BY k", true},
-    {"SELECT s, k, id FROM cd_tab ORDER BY s DESC NULLS FIRST, k, id", true},
-    {"SELECT k, s, id FROM cd_tab WHERE id % 3 = 0 ORDER BY k DESC, id", true},
+    {"SELECT k, id FROM cd_tab ORDER BY k", sort_check::merged},
+    {"SELECT s, k, id FROM cd_tab ORDER BY s DESC NULLS FIRST, k, id", sort_check::merged},
+    {"SELECT k, s, id FROM cd_tab WHERE id % 3 = 0 ORDER BY k DESC, id", sort_check::merged},
     // No ORDER BY: the sink follows the query's last operator.
-    {"SELECT k, s FROM cd_tab WHERE id % 2 = 0", false},
+    {"SELECT k, s FROM cd_tab WHERE id % 2 = 0", sort_check::none},
     // No rows: COPY returns 0.
-    {"SELECT k, s FROM cd_tab WHERE id < 0 ORDER BY k, s", false},
+    {"SELECT k, s FROM cd_tab WHERE id < 0 ORDER BY k, s", sort_check::none},
   };
   for (auto const& c : cases) {
     auto const expected = count_on_gpu(c.query);
     // gpu_execution = false: DuckDB's copy function, which discards too.
     CHECK(copy_on_cpu(c.query) == expected);
     CHECK(copy_on_cpu(c.query, ", check_order true") == expected);
-    CHECK(copy_on_gpu(c.query).count == expected);
-    auto const checked = copy_on_gpu(c.query, ", check_order true");
-    CHECK(checked.count == expected);
-    if (c.sorts_rows) {
-      CHECK_FALSE(checked.order_check_disabled);
-      CHECK(checked.summary.order_checked == 1);
-      CHECK(checked.summary.ranges_checked >= 1);
+    for (const auto* mode : kMergeModes) {
+      CHECK(copy_on_gpu(c.query, mode, "", c.check).count == expected);
+      auto const checked = copy_on_gpu(c.query, mode, ", check_order true", c.check);
+      CHECK(checked.count == expected);
+      if (c.check == sort_check::merged) {
+        CHECK_FALSE(checked.order_check_disabled);
+        CHECK(checked.summary.order_checked == 1);
+        require_ranges_checked(checked, mode);
+      }
+      CHECK(checked.summary.order_violations == 0);
     }
-    CHECK(checked.summary.order_violations == 0);
   }
 }
 
@@ -508,4 +620,68 @@ TEST_CASE_METHOD(CopyDiscardFixture,
   CHECK(result->GetError().find("copy discard boom") != std::string::npos);
   CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
   REQUIRE_FALSE(std::filesystem::exists(target));
+}
+
+TEST_CASE_METHOD(CopyDiscardFixture,
+                 "sirius_discard COPY does not accumulate the query's output on the device",
+                 "[integration][gpu_execution][copy_discard]")
+{
+  // The sort's input is one BIGINT column (16 MB); the projection above it emits 16 (256 MB).
+  // The discard sink drops each output chunk as it arrives, so the device holds the sort's input
+  // and the chunks in flight, never the output. The result collector moves each chunk to host
+  // memory as it arrives, so the same query into the collector is the reference for a path that
+  // does not accumulate on the device either.
+  constexpr std::uint64_t kWideBatches      = 8;
+  constexpr std::uint64_t kWideRowsPerBatch = 250000;
+  constexpr std::int64_t kWideRows   = static_cast<std::int64_t>(kWideBatches * kWideRowsPerBatch);
+  constexpr std::size_t kWideColumns = 16;
+  constexpr std::size_t kOutputBytes =
+    static_cast<std::size_t>(kWideRows) * kWideColumns * sizeof(std::int64_t);
+
+  auto const source =
+    generate_call(kWideBatches,
+                  kWideRowsPerBatch,
+                  11,
+                  "{name: 'k', type: 'BIGINT', dist: 'uniform', p1: 0, p2: 1000000000}");
+  std::string wide = "SELECT k";
+  for (std::size_t c = 1; c < kWideColumns; c++) {
+    wide += ", k + " + std::to_string(c) + " AS c" + std::to_string(c);
+  }
+  wide += " FROM (SELECT k FROM " + source + " ORDER BY k) AS sorted";
+
+  // The windowed merge emits the sorted rows in chunks; a one-shot merge emits them whole.
+  set("sort_merge_mode", "windowed");
+  auto const& adaptor = device_adaptor();
+
+  std::size_t select_peak = 0;
+  {
+    INFO(wide);
+    run_ok("SET gpu_execution = true;");
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    device_peak_sampler sampler(adaptor);
+    auto result      = con->Query(wide);
+    select_peak      = sampler.stop();
+    auto const after = sirius::test::get_transparent_execution_stats(*con);
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO("GPU error: " << result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
+    REQUIRE(result->RowCount() == static_cast<duckdb::idx_t>(kWideRows));
+  }
+
+  std::size_t copy_peak = 0;
+  {
+    device_peak_sampler sampler(adaptor);
+    auto const copy = copy_on_gpu(wide, "windowed");
+    copy_peak       = sampler.stop();
+    REQUIRE(copy.count == kWideRows);
+  }
+
+  INFO("device peak above the level before each query: SELECT = "
+       << select_peak << " bytes, COPY = " << copy_peak << " bytes; the output is " << kOutputBytes
+       << " bytes");
+  // The COPY never held even half of its output on the device.
+  CHECK(copy_peak < kOutputBytes / 2);
+  // The collector path's peak is reported above for comparison only: two runs' sampled peaks
+  // differ with scheduling, so they are not asserted against each other.
 }

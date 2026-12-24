@@ -1888,11 +1888,28 @@ void wrap_top_n(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot)
   });
 }
 
+//! The budget MERGE_SORT sizes the windows of a windowed merge from: the GPU memory spaces of the
+//! running engine and the width of its GPU executor. Empty without an initialized engine (a plan
+//! built outside one), which leaves MERGE_SORT to size from the runs it finds.
+sirius::op::sirius_physical_merge_sort::device_budget_provider merge_device_budget(
+  duckdb::ClientContext& context)
+{
+  auto state = context.registered_state
+                 ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                 : nullptr;
+  if (!state || !state->is_initialized()) { return {}; }
+  return sirius::op::sirius_physical_merge_sort::make_device_budget_provider(
+    state->get_memory_manager(),
+    static_cast<std::size_t>(
+      std::max(1, state->get_config().get_gpu_pipeline_executor_config().num_threads)));
+}
+
 //! Replace an ORDER_BY slot with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE →
 //! ORDER_BY → original_input`, built by `build_sort_exchange` with every sort key used for the
-//! range boundaries.
+//! range boundaries. MERGE_SORT merges by the route the sort_merge_* settings allow.
 void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
-                   const sirius::operator_params& op_params)
+                   const sirius::operator_params& op_params,
+                   duckdb::ClientContext& context)
 {
   wrap_above(slot, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_op) {
     if (order_op->children.empty()) {
@@ -1900,10 +1917,13 @@ void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slo
         "[sirius_physical_plan_generator::wrap_order_by] ORDER_BY has no child input");
     }
     // Rows equal on the full sort key are interchangeable, so they may be split across ranges.
+    auto options =
+      sirius::planner::sort_exchange_options::from(op_params, sirius::op::split_equal_keys::yes);
+    options.device_budget = merge_device_budget(context);
     return sirius::planner::build_sort_exchange(
       duckdb::unique_ptr_cast<sirius::op::sirius_physical_operator,
                               sirius::op::sirius_physical_order>(std::move(order_op)),
-      sirius::planner::sort_exchange_options::from(op_params, sirius::op::split_equal_keys::yes));
+      options);
   });
 }
 
@@ -2234,7 +2254,9 @@ void insert_gpu_pipeline_operators_recursive(
     case sirius::op::SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE:
       wrap_ungrouped_aggregate(slot);
       break;
-    case sirius::op::SiriusPhysicalOperatorType::ORDER_BY: wrap_order_by(slot, op_params); break;
+    case sirius::op::SiriusPhysicalOperatorType::ORDER_BY:
+      wrap_order_by(slot, op_params, context);
+      break;
     case sirius::op::SiriusPhysicalOperatorType::TOP_N: wrap_top_n(slot); break;
     case sirius::op::SiriusPhysicalOperatorType::HASH_JOIN:
     case sirius::op::SiriusPhysicalOperatorType::NESTED_LOOP_JOIN:

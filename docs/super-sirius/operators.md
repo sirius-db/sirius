@@ -639,7 +639,7 @@ Evaluates the window functions of one stage and publishes the input's payload co
 
 The default framed input is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SORT_PARTITION → MERGE_SORT → WINDOW_INDEX → WINDOW_GHOST_SLICE` on the partition keys (`ASC NULLS FIRST`, if any) followed by the window order keys, cutting ranges on the full key with equal-key splitting enabled (`split_equal_keys::yes`). Window groups and equal-key peer runs may therefore span arbitrarily many sorted ranges, and unpartitioned framed windows (`OVER (ORDER BY ...)`) distribute across ranges the same way.
 
-- `MERGE_SORT` and `WINDOW_INDEX` fuse into one pipeline (`MERGE_SORT::is_sink()` is false when parented by `WINDOW_INDEX`). As each non-empty range is merged on GPU, `WINDOW_INDEX` gathers its first and last full keys into a host `window_range_index` (`src/op/window/range_index.hpp`) and forwards the positioned batch into `WINDOW_GHOST_SLICE`'s `ORDERED` repository.
+- `MERGE_SORT` and `WINDOW_INDEX` fuse into one pipeline (`MERGE_SORT::is_sink()` is false when parented by `WINDOW_INDEX`). As each non-empty range is merged on GPU, `WINDOW_INDEX` gathers its first and last full keys into a host `window_range_index` (`src/op/window/range_index.hpp`) and forwards the positioned batch into `WINDOW_GHOST_SLICE`'s `ORDERED` repository. It relies on each range arriving as one batch: `build_window_sort_exchange` keeps this sort's `MERGE_SORT` on its one-shot route, which publishes a range as one batch, whatever `sort_merge_mode` says.
 - Across a `FULL` barrier, `WINDOW_GHOST_SLICE` finalizes the range descriptors once, inverts per-primary ghost envelopes into per-source-batch slice plans (`build_source_ghost_plans`), and schedules one independent task per sorted batch `b`. Each task prepares `b` once on its home GPU, routes `b` to `(partition_idx = b, position = b)` in `WINDOW`'s repository, and slices only the active partition/order/argument columns needed by neighbour primaries `p != b` into `(partition_idx = p, position = b)` (skipping unreachable gap batches for `RANGE` frames and dropping sparse slices that trim empty on GPU).
 - Across a second `FULL` barrier, each `WINDOW` task drains one partition `p` (`window_framed_task_data`: `pre_ghosts ++ primary ++ post_ghosts`) through standard `prepare_for_processing`, concatenates active columns in source order, evaluates `evaluate_framed_window` over `[cursor_offset, cursor_offset + cursor_rows)`, and pairs the results zero-copy with `primary`'s payload columns. A partition whose concatenated input and ghosts exceed `2^31 - 1` rows or GPU memory capacity fails cleanly.
 - Partition and order keys are compared in their carriers, except a `RANGE` offset's order key and aggregate arguments, which are restored to their logical types.
@@ -838,17 +838,204 @@ fractions, target and observed range sizes, while
 `Sort range sizes:` lists each range's row and byte counts at DEBUG level.
 
 ### `sirius_physical_merge_sort` — `MERGE_SORT`
-**File:** `src/op/sirius_physical_merge_sort.hpp`
+**Files:** `src/op/sirius_physical_merge_sort.hpp`, `src/op/sirius_physical_merge_sort.cpp`, `src/op/merge/` (`merge_config`, `windowed_merge_input`, `windowed_merge`, `bounded_kway_merge`, `merge_chunk_position`, `merge_sort_stats_log`, `detail/`)
 
-Merges pre-sorted partitions using `gpu_merge_impl::merge_order_by()` (multi-way merge via cuDF).
+Merges the sorted runs of each range partition into the query's output order. Every batch that
+SORT_PARTITION publishes to a partition is one sorted run. The operator starts after the
+SORT_PARTITION producer finishes (FULL barrier) and skips empty partitions.
 
-- Custom `get_next_task_input_data()`: drains all batches from the next nonempty range partition per call after the SORT_PARTITION producer finishes. Empty ranges are skipped.
-- Tracks `_current_partition_index` under a mutex and uses the range index as the merged output batch position.
-  In a distributed plan the position travels with the batch through the gather to worker 0
+The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`. The options also say how MERGE_SORT merges: `merge` holds the merge settings (one-shot by default) and `device_budget` the provider of the GPU memory and task concurrency that windows are sized from. `sort_exchange_options::from(params, split)` copies the query's `sort_merge_*` settings, and `wrap_order_by` in the plan generator adds the device budget.
+
+#### Routes
+
+A partition takes one of two routes, chosen when its first task is created (`arm_partition()`):
+
+| Route | Task input | Behaviour |
+|-------|------------|-----------|
+| one-shot | `pipelineable_operator_data` holding every batch of the partition | One task pops the whole partition, uploads it to the GPU and merges it with `gpu_merge_impl::merge_order_by()` (cuDF multi-way merge). Peak memory grows with the partition: its runs, the merge temporaries and the merged output. |
+| windowed | `merge::windowed_merge_input` holding cursors, not batches | A chain of tasks, one at a time per partition, reads the runs in bounded windows. The runs stay in the input repository on whatever tier they are in. Peak memory is a few windows per run and one output chunk. |
+
+The `sort_merge_mode` setting selects the route (see
+[Sort Merge](configuration.md#sort-merge)):
+
+| `sort_merge_mode` | Route |
+|-------------------|-------|
+| `one_shot` | Always one-shot. Output position is the partition index. |
+| `windowed` | Windowed, unless the partition is one of the exceptions below. |
+| `auto` (default) | Windowed when any batch of the partition is not on the GPU tier, when the partition has 2^31 - 1 rows or more (a one-shot merge writes one cuDF table), when the partition's bytes plus its output (the same bytes again) exceed `sort_merge_one_shot_max_fraction` of the device's total GPU memory, or when the one-shot merges of the sort do not fit the device together (below). Otherwise one-shot. |
+
+A partition under the threshold is not merged alone: merge tasks of several partitions run at the
+same time, next to the runs of the partitions that wait. `merge::one_shot_peak_bytes()` adds up
+what the device then holds: its share of the runs of the whole sort (the bytes of every partition,
+divided by the number of GPUs) plus, for the largest partitions under the threshold, one per
+merge task the device runs at once, twice the partition's bytes and 8 bytes per row for the merge
+temporaries and the output. When that exceeds the device's total GPU memory, the partitions under
+the threshold are windowed too. So every partition of a sort larger than the device is windowed,
+whether or not its own runs are on the GPU when it is armed, and its route does not depend on
+which runs a downgrade happened to move. `sort_merge_disabled_rules` bit 512 switches this off.
+
+In `auto` mode a partition whose only run is on the GPU has nothing to merge: it is forwarded on
+the one-shot route whatever its size (bit 128 switches this off). In `windowed` mode it is still
+read by a windowed task.
+
+In `auto` and `windowed` mode these partitions take the one-shot route:
+
+- a fetched column (a sort key or an output column) is nested (LIST or STRUCT), or any column is
+  nested and the partition has more runs than the fan-in cap, because an intermediate pass rewrites
+  every column;
+- late materialization is installed on the operator (`has_late_materialization()`);
+- no batch exposes its column types (for a compressed batch, its header cannot be parsed), a batch
+  has no row count, the partition has zero rows, or a sort key is not a plain column reference.
+
+A one-shot partition sets `set_materialize_on_gpu(true)` on its input, which in these modes
+overrides the port's residency policy for that task (see
+[Input Residency and Downgrade Priority](memory-management.md#input-residency-and-downgrade-priority)).
+An operator that never receives settings through `set_merge_settings()` behaves as `one_shot`.
+
+**One batch per range.** The one-shot route publishes a range as one batch; the windowed route
+publishes it as a sequence of chunks. The framed window stages above a sort rely on each range
+arriving as exactly one positioned batch (`WINDOW_INDEX` records one batch per range), so that sort
+always merges one-shot: `build_window_sort_exchange` sets `options.merge.mode = one_shot`, whatever
+`sort_merge_mode` says. Directly under `WINDOW_INDEX`, `MERGE_SORT::is_sink()` is false, so both
+operators fuse into one pipeline.
+
+The sizes of a windowed partition (`merge::derived_merge_config`: window rows, output target,
+fan-in, one-shot fraction) are derived once at arming from the settings, the device's GPU memory and
+the partition's run count and row width. `set_device_budget_provider()` supplies the GPU memory and
+task concurrency. `wrap_order_by` passes `make_device_budget_provider()` over the engine's memory
+manager and the configured GPU executor thread count (`merge_device_budget()`). The provider reports
+the GPU memory space holding most of the partition's bytes (the smallest GPU space when no run is on
+a GPU). The GPU memory it reports is the space's free bytes plus the bytes reserved by tasks in
+flight (`get_available_memory() + get_total_reserved_memory()`): the derivation already divides it
+among the concurrent tasks, so partitions of a device get the same sizes whichever task is running
+when each is armed. Bytes allocated outside a reservation (resident batches, kept window buffers)
+stay subtracted. An operator without a provider (one constructed directly, or planned without an
+initialized engine) uses the majority space (or the last one it saw, or 8 GiB with a warning when it
+has seen none) and the default GPU executor width.
+
+Two rules apply to that budget at arming:
+
+- **Floor.** The derivation uses at least a quarter of the device's GPU memory
+  (`merge::kBudgetFloorFraction`). The runs are spilled first, so on a full device the free bytes
+  at arming are whatever a downgrade had freed at that instant; without the floor the same query
+  runs with windows several times smaller or larger from one execution to the next.
+- **Divisor.** The budget is divided by the partitions that can be open, not by the executor
+  width: `clamp(partitions that hold batches or are armed, 1, executor threads)`. The same number
+  is the open-partition cap (below), so two partitions under sixteen threads are sized, and
+  opened, as two.
+
+#### Continuation tasks
+
+`_partitions` maps each partition to a `partition_merge_state`, guarded by `_drain_mutex`. It holds
+one `run_state` per run, the next output chunk index and an `in_flight` flag.
+
+- **Cursors.** A run is a list of batch ids in key order (`merge::merge_run`): one batch, or the
+  batches of an intermediate run. A `merge::merge_input_cursor` is the run plus the next unread
+  `(batch, row)`. Cursors hold no device state.
+- **Peek without pop.** Arming reads batch ids, row counts, sizes, tiers and column types through
+  `get_batch_ids()` and `get_data_batch_by_id()`. The batches are not popped and the task does not
+  subscribe them, so they stay spillable while tasks are queued and running. Zero-row batches are
+  popped at arming.
+- **Arming never waits for a batch lock under `_drain_mutex`.** `on_input_batch_pushed()` records
+  each run's rows and bytes when it arrives, and arming uses `try_to_read_only()`. A run that is
+  locked by a tier move counts as off the GPU. When such a run was never sized, or no readable
+  batch exposes the schema, the partition stays unarmed (`arm_deferred`): a committing task makes
+  it armable again, and when no task is in flight the task-creation thread waits for that batch
+  outside the mutex and arms again. When only the header of a compressed batch names the schema,
+  it is parsed once per partition, outside the mutex, before the partition is armed.
+- **One task per partition at a time.** Each task starts from the cursors the previous one
+  committed. Different partitions run in parallel. `get_next_task_hint()` returns READY only when
+  some partition can produce a task: one not armed yet that holds batches, or an armed one with
+  runs, no task in flight and room under the open-partition cap. It returns no hint otherwise.
+- **One positioned chunk per task.** A task runs one `merge::windowed_merger::run()`, which
+  returns one table of about `output_target_bytes`, or of the rows one cuDF table holds when
+  narrow rows reach that count first. A final-pass task fetches the output columns
+  plus the keys they lack, drops the key-only columns and publishes one batch.
+- **One merger per task chain.** The `windowed_merger` is kept in the partition's state between
+  tasks (`partition_merger`: the merger, its cursors and the run ids they belong to), so rows a
+  task read into a window buffer but did not emit are not read again by the next task. A task
+  moves it out under `_drain_mutex`, runs it without the mutex, and puts it back at commit. A new
+  merger is built when the task's GPU memory space or window sizes differ (an OOM shrink), when the
+  run set changes (an intermediate pass starts or ends), and after any failed task. A run that
+  ends before the others does not force a rebuild. Between tasks the merger holds references to
+  the unread batches and its window buffers stay allocated on the GPU, but it keeps no reader
+  state, so a run that is downgraded between two tasks gives its memory back
+  (see [Windowed Merge Memory](memory-management.md#windowed-merge-memory)).
+- **Open partition cap.** A windowed partition is *open* while it has a task in flight or keeps
+  its merger. A kept merger's window buffers are in no repository, so they cannot be spilled, and
+  the window budget (`derive_merge_config()`) assumes one merger per concurrent task of a device.
+  `get_next_task_input_data()` therefore plans a task for a partition that holds no merger (its
+  first task, or the first task of a new pass) only while fewer partitions are open than the
+  `device_budget::concurrent_tasks` the partition was sized with (`at_open_partition_cap()`);
+  otherwise it skips the partition, and `get_next_task_hint()` does not report it. The open
+  partitions are counted once per sweep over the partitions (`open_windowed_partitions()`), not
+  once per waiting partition, so a sweep stays linear in their number. Open partitions
+  are always served, so they finish, and the commit that closes one schedules the operator again,
+  which opens the next waiting partition. The count is per device, like the budget: an open
+  partition counts on the device of its merger or running task, and one whose first task has not
+  started counts on every device, because it may land on any. Arming is not delayed (it allocates
+  nothing on the GPU), and one-shot partitions are neither counted nor held back: they keep no
+  merger and their inputs are covered by their task's reservation.
+- **Positions.** The output position is `(partition << 32) | chunk`
+  (`merge::make_merge_chunk_position()`), which orders chunks by partition, then by chunk. It
+  throws when either part reaches 2^32. In `auto` and `windowed` mode one-shot partitions use the
+  same encoding with chunk 0. In `one_shot` mode the position is the partition index. In a
+  distributed plan the position travels with the batch through the gather to worker 0
   (see "Order through the final gather" in [distributed-sirius.md](distributed-sirius.md)).
-- Publishes each range as exactly one positioned batch, which framed window stages above it rely on. When directly under `WINDOW_INDEX`, `MERGE_SORT::is_sink()` is false so both operators fuse into one pipeline.
+- **Commit → pop → `schedule(this)`.** After the merge returns, the task calls
+  `windowed_merger::rebase_consumed()`, which drops the merger's references to the batches read to
+  the end and rebases its cursors to the remaining ones. It then commits under `_drain_mutex`: it
+  pops those batches (which frees them), copies the cursors to the partition's runs by run id,
+  advances the chunk index, returns the merger to the partition and clears `in_flight`. It
+  then calls `task_creator::schedule(this)` when some partition can produce a task, because nothing
+  else asks an operator for its next task when one of its own tasks finishes. A one-shot task
+  commits too: it clears `in_flight` and schedules the operator only when the arming of some
+  partition was deferred.
+- **Retry.** The partition's cursors change only at commit. A task that fails (for example on OOM)
+  leaves them and `in_flight` unchanged and destroys the merger it held, which frees its window
+  buffers. The rescheduled task builds a new merger and replays from the same cursors,
+  possibly with smaller windows (see [Shrink Before Retry](memory-management.md#shrink-before-retry)).
+  The operator does not check for progress itself: `windowed_merger::run` returns no rows only
+  when every cursor is exhausted and throws `internal_exception` on a round that makes no progress.
+- **Counters.** `merge_sort_counters` counts the partitions armed on each route, the windowed and
+  intermediate tasks, the mergers built and the summed `merge::merge_round_stats`. `counters()`
+  reads one operator's; `process_counters()` / `reset_process_counters()` are process-wide, for
+  tests and diagnostics (they are not per query).
 
-The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`.
+#### Windowed merge round
+
+`windowed_merger::run()` repeats rounds until the accumulated output reaches
+`output_target_bytes` (counted with `cudf::table::alloc_size()`, on the host) or every cursor is
+exhausted, then concatenates the rounds into one table. With `n` = `window_rows` and `r` the rows
+of one round (`window_config::effective_round_rows()`, see
+[Sort Merge](configuration.md#sort-merge)), each round does the following:
+
+1. **Windows.** Every run that is not exhausted gets a window of rows of its current batch,
+   starting at the cursor. A window never spans two batches of a run.
+   - A `gpu_table_representation` batch in the task's memory space is windowed in place, as offset
+     column views of at most `r` rows over the read-locked table. Nothing is copied, so the window
+     follows the round, not `n`. The task's stream is ordered after the batch's writer first
+     (`gpu_table_representation::wait_for_writer(stream)`). The lock is held until the batch is
+     finished or `run()` returns, and releasing it records a reader event on the stream.
+   - Any other batch is read into a `detail::window_buffer`, at most `n` rows at a time: two
+     preallocated slots per run, of `min(n, largest remaining batch of the run)` rows, with each
+     STRING column's chars sized from that column's own bytes per row in the batch metadata (an
+     even share of the row width when the batch has none). Consuming rows only moves a start
+     offset. When fewer rows are left than half of what the last refill held, `consume()` copies
+     the unread tail to the front of the other slot and `refill()` appends rows after it with
+     `cucascade::read_rows_into`, under a read lock held only for that refill (see
+     [Row-Range Readers](memory-management.md#row-range-readers)). A row is copied at most once.
+     A row that does not fit a STRING slot doubles the chars of every slot that can be the short
+     one: up to 2^31 - 1 bytes with 4-byte offsets, and not a slot whose free chars already hold
+     the longest string of one row. The merger grows an empty buffer until the row fits; a row
+     that no slot can take fails the task with `window_row_too_large_error`. The buffer is freed
+     when the run ends or its batch is found on the GPU.
+   - A window's `null_count()` is an upper bound (exact only when 0): the kernel reads the masks.
+2. **Merge.** One `bounded_kway_merge()` call (below) merges the windows with `max_rows = r`. A
+   window whose run has unread rows beyond it is passed as truncated, so the rows the round emits
+   are final.
+3. **Advance.** The rows the kernel consumed from each window advance the run's cursor, and a
+   window buffer drops them.
 
 #### Bounded k-way merge kernel
 
@@ -856,7 +1043,8 @@ The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE →
 
 `merge::bounded_kway_merge()` merges up to `kMaxKwayMergeInputs` (4096) sorted *windows*, each a
 row range of one sorted run, and emits only the rows whose place in the output is already final.
-MERGE_SORT does not call it; it merges with `gpu_merge_impl::merge_order_by()`.
+The windowed route calls it once per round; the one-shot route merges with
+`gpu_merge_impl::merge_order_by()`.
 
 1. **Safe bound.** A window is *truncated* when its run has unread rows beyond it. The call emits
    `target = min(max_rows, r_safe, Σ window rows)` rows, where `r_safe` is the smallest, over the
@@ -883,6 +1071,64 @@ decimals) is compared through `kway_fixed_key_device_view<T>`: one load of the s
 one unsigned compare of the normalised value, with the generic comparator's order, ties included.
 Every other key uses the generic comparator. The tests switch the specialised paths off through
 `detail::kway_tuning`; the engine always runs the defaults, and no switch changes a result.
+
+#### Fan-in cap and intermediate runs
+
+One task reads at most `fan_in` runs: the largest count whose windows fit the task budget with `n`
+at its 65,536-row floor, capped by `sort_merge_max_fan_in` and by the kernel's 4096 windows, and
+never below 2.
+
+- With more runs than the cap, `merge::plan_pass()` selects the smallest runs by bytes for an
+  **intermediate pass**: `fan_in` of them, except that with `R` runs and `(R - 1) mod (fan_in - 1)
+  != 0` the first merge takes `((R - 2) mod (fan_in - 1)) + 2`. After that one short merge every
+  later merge and the final pass read exactly `fan_in` runs (the k-ary Huffman plan, which
+  writes the fewest rows; without it the shortfall lands in the final pass, behind a merge that
+  rewrote nearly every row). Its tasks fetch every column, add their output batches to the same
+  partition of the input repository, and publish nothing downstream.
+- The selected runs stay in the pass until they are exhausted. The batches the pass wrote then
+  join the partition as one run, and the next pass is planned.
+- With at most `fan_in` runs left, tasks are **final-pass** tasks and publish positioned chunks.
+- Intermediate runs are ordinary repository batches: they can be spilled like the original runs.
+
+#### Convert-once fallback
+
+A batch whose representation has no row-range reader, or whose read throws
+`row_range_unsupported_error`, is converted once to the GPU tier in the task's memory space
+(`detail::convert_run_batch_to_gpu()`), under the batch's exclusive lock and after the writer
+event of a source that is on a device. It stays in the repository and is then windowed in place
+as a GPU batch. A Simpatico-compressed batch takes this path when its reader refuses it (a
+projection, a filtered view, a device batch without a table or on another GPU, or a plan that
+cannot be decoded by chunk), and when it is short enough to decode whole (see
+[Spill Compression](memory-management.md#spill-compression)). The task input adds to its memory
+estimate, per run, the largest batch that has no reader, whose header says its plan cannot be
+decoded by chunk, or that a tier move holds locked when the task is planned, and, for the GPU
+that runs the task, the run's largest batch on another GPU; a batch that is
+refused only when it is read is not in the estimate (see
+[Window reservations](memory-management.md#window-reservations)). If a downgrade moves the batch
+again before the merger re-locks it, the merger retries, three attempts in all, then throws.
+
+#### Statistics line
+
+Each MERGE_SORT logs one line per query at INFO, built by `merge::format_merge_sort_stats`
+(`src/op/merge/merge_sort_stats_log.hpp`):
+
+```text
+[merge_sort][stats] op=<id> windowed_partitions=… one_shot_partitions=… windowed_tasks=… intermediate_tasks=… mergers_built=… rounds=… rows_out=… round_rows_min=… round_rows_max=… refill_rows=… refill_bytes=… refill_bytes_host=… refill_bytes_disk=… refill_bytes_compressed=… runs_read_compressed=… window_growths=… compacted_rows=… fallback_conversions=… shrinks=…
+```
+
+- It is logged at the commit of the operator's last task. An operator that never gets there (no
+  input, or a pipeline that finished early under a LIMIT) logs it from `on_finalize_operator()`
+  with the counters so far. A flag under `_drain_mutex` keeps it to one line.
+- `refill_bytes_host`, `_disk` and `_compressed` split `refill_bytes` by what a refill read:
+  a compressed batch of any tier, else the tier of an uncompressed one.
+- `runs_read_compressed` counts (run, windowed task) pairs, not distinct runs.
+- `fallback_conversions` counts batches converted whole to the GPU tier: those no row-range
+  reader can serve, and the compressed batches of at most two windows that the merge decodes
+  whole (`compression.spill_whole_decode_max_bytes`). The rows of the latter are sliced in
+  place, so they are in none of the `refill_*` counters and not in `runs_read_compressed`.
+- `shrinks` counts windowed inputs that shrank their window for an OOM retry.
+- The keys and their order are fixed, and `test/cpp/operator/merge/test_merge_sort_stats_log.cpp`
+  pins them: append new keys at the end.
 
 ### `sirius_physical_window_index` — `WINDOW_INDEX`
 **File:** `src/op/sirius_physical_window_index.hpp`
@@ -1019,7 +1265,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | SORT_KEY_SAMPLE | Sort | Key rows of each sorted batch, kept in host memory |
 | SORT_SAMPLE | Sort | Boundary computation from the kept key rows |
 | SORT_PARTITION | Sort | Range partition by boundaries |
-| MERGE_SORT | Sort | `gpu_merge_impl::merge_order_by()` |
+| MERGE_SORT | Sort | `gpu_merge_impl::merge_order_by()` (one-shot), `merge::windowed_merger` (windowed) |
 | UNGROUPED_AGGREGATE | Agg | `gpu_aggregate_impl::local_ungrouped_aggregate()` |
 | HASH_GROUP_BY | Agg | `gpu_aggregate_impl::local_grouped_aggregate()` |
 | MERGE_AGGREGATE | Agg | Merge ungrouped partitions |

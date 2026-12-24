@@ -127,6 +127,17 @@ void io_stats::record_reload(cucascade::memory::Tier source,
   }
 }
 
+void io_stats::record_payload_load(cucascade::memory::Tier source, std::size_t bytes) noexcept
+{
+  if (source == cucascade::memory::Tier::HOST) {
+    add(_c.payload_host_loads, 1);
+    add(_c.payload_host_bytes, bytes);
+  } else if (source == cucascade::memory::Tier::DISK) {
+    add(_c.payload_disk_loads, 1);
+    add(_c.payload_disk_bytes, bytes);
+  }
+}
+
 template <bool Reset>
 io_totals io_stats::read() noexcept
 {
@@ -174,6 +185,10 @@ io_totals io_stats::read() noexcept
   t.from_disk_compressed_batches      = value(_c.from_disk_compressed_batches);
   t.from_disk_compressed_stored_bytes = value(_c.from_disk_compressed_stored_bytes);
   t.from_disk_compressed_micros       = value(_c.from_disk_compressed_micros);
+  t.payload_host_loads                = value(_c.payload_host_loads);
+  t.payload_host_bytes                = value(_c.payload_host_bytes);
+  t.payload_disk_loads                = value(_c.payload_disk_loads);
+  t.payload_disk_bytes                = value(_c.payload_disk_bytes);
   return t;
 }
 
@@ -199,7 +214,8 @@ std::format_context::iterator std::formatter<sirius::spill::io_totals>::format(
     "from_disk_batches={} from_disk_stored_bytes={} from_disk_device_bytes={} "
     "from_disk_micros={} from_host_compressed_batches={} from_host_compressed_stored_bytes={} "
     "from_host_compressed_micros={} from_disk_compressed_batches={} "
-    "from_disk_compressed_stored_bytes={} from_disk_compressed_micros={}",
+    "from_disk_compressed_stored_bytes={} from_disk_compressed_micros={} payload_host_loads={} "
+    "payload_host_bytes={} payload_disk_loads={} payload_disk_bytes={}",
     t.to_host_batches,
     t.to_host_source_bytes,
     t.to_host_stored_bytes,
@@ -238,5 +254,9 @@ std::format_context::iterator std::formatter<sirius::spill::io_totals>::format(
     t.from_host_compressed_micros,
     t.from_disk_compressed_batches,
     t.from_disk_compressed_stored_bytes,
-    t.from_disk_compressed_micros);
+    t.from_disk_compressed_micros,
+    t.payload_host_loads,
+    t.payload_host_bytes,
+    t.payload_disk_loads,
+    t.payload_disk_bytes);
 }

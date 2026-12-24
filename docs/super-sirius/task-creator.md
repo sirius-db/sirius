@@ -62,6 +62,12 @@ can supply a read descriptor.
   its pairs have finished updating the match record. If a pair task makes the batch
   ready for its final pass, that task schedules the join again. Once both inputs
   close, there may be no other wake-up.
+- **One merge task per partition at a time.** A [one-shot merge](../../src/op/sirius_physical_merge_sort.cpp)
+  claims a whole partition. A windowed merge leaves its batches in the repository and
+  plans the next task from the last committed cursors. The hint stays ready only while
+  some partition can start a task. If every remaining partition has a task in flight
+  or is waiting for another partition to release its window budget, the next commit
+  schedules the merge again when work becomes available.
 - **An external wake-up.** In a [distributed sort](../../src/op/sirius_physical_sort_sample.cpp),
   even a worker with no rows must share a sample because its peers are waiting for it.
   The input batches remain spillable while the workers exchange samples. Between sharing
