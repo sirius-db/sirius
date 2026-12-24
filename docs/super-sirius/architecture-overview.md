@@ -59,6 +59,13 @@ SiriusContext
 └── per-query scan/creator state         # Registered and retired by query ID
 ```
 
+`initialize()` acquires a process-wide exclusive runtime lease before touching telemetry,
+CUDA, or global allocator settings. This covers all native entry points, including DuckDB,
+the public C API and the older FFI. Overlapping initializers fail immediately. The native
+context retains the lease through all of its shared owners and teardown; dropping only a
+public context handle does not free the slot while a prepared plan, execution or reader
+still owns the engine. Initialization rollback releases the lease after resource cleanup.
+
 Key lifecycle methods on `SiriusContext`:
 - `initialize()` — initializes all subsystems with config
 - `release_resources()` — releases all resources

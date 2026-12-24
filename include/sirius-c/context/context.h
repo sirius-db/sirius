@@ -10,7 +10,8 @@ extern "C" {
 #endif
 /** An owning handle to an initialized engine.
  * Only one active Sirius engine context per process is supported, including
- * other Sirius integrations. Callers must ensure engine lifetimes do not overlap.
+ * other Sirius integrations. Overlapping creation is rejected with
+ * SIRIUS_CONTEXT_INITIALIZATION, including during initialization and teardown.
  * Before creating another engine, destroy this context and all of its prepared plans,
  * executions, native batch readers, and Arrow streams. Destroy readers and release
  * streams even after they reach end of output.
