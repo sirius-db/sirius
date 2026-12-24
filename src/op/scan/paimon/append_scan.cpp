@@ -265,12 +265,30 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                           std::stop_token stop)
 {
   auto const& g = data->source();
-  if (g.selected_rows != g.charge.rows) throw std::logic_error("Pruned Paimon DV group");
+  if (g.selected_rows > g.charge.rows) throw std::logic_error("Pruned Paimon DV group exceeds grant");
+  auto const selected_rows = g.selected_rows;
+  auto emit_trace          = [&](cudf::size_type vis_rows) {
+    if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
+      std::ostringstream line;
+      line << R"({"event":"visibility","scan_id":)" << g.generation << R"(,"contract":)"
+           << g.contract_id() << R"(,"unit":)" << g.unit << R"(,"snapshot_id":)"
+           << g.split->snapshot_id << R"(,"split_index":)" << g.split->split_index
+           << R"(,"first_file":)" << g.first_file << R"(,"files":)" << g.charge.files
+           << R"(,"rows":)" << selected_rows << R"(,"visible_rows":)" << vis_rows
+           << R"(,"deleted_rows":)" << selected_rows - static_cast<uint64_t>(vis_rows);
+      write_event(path, line);
+    }
+  };
+  if (selected_rows == 0) {
+    auto view = data->view();
+    emit_trace(0);
+    return owning_table_view{std::move(data), view};
+  }
   auto const decode_total = g.charge.decode_bytes();
   auto const retired_scratch =
     (decode_total > g.buffer_limit ? decode_total - g.buffer_limit : uint64_t{0}) +
     g.charge.compressed_bytes;
-  if (retired_scratch < dv_compaction_scratch_bytes(g.charge.rows))
+  if (retired_scratch < dv_compaction_scratch_bytes(selected_rows))
     throw std::length_error("No Paimon DV compaction scratch budget");
   auto remaining = g.charge.reduction_bytes;
   if (remaining < g.charge.delivery_bytes) throw std::length_error("No Paimon DV output budget");
@@ -284,16 +302,7 @@ owning_table_view visible(std::unique_ptr<decoded_group> data,
                                        ::cuda::mr::device_resource_ref{work.input->device},
                                        stop);
   auto view   = work.output.view();
-  if (auto path = std::getenv("SIRIUS_PAIMON_TRACE"); path && *path) {
-    std::ostringstream line;
-    line << R"({"event":"visibility","scan_id":)" << g.generation << R"(,"contract":)"
-         << g.contract_id() << R"(,"unit":)" << g.unit << R"(,"snapshot_id":)"
-         << g.split->snapshot_id << R"(,"split_index":)" << g.split->split_index
-         << R"(,"first_file":)" << g.first_file << R"(,"files":)" << g.charge.files << R"(,"rows":)"
-         << g.charge.rows << R"(,"visible_rows":)" << view.num_rows() << R"(,"deleted_rows":)"
-         << g.charge.rows - view.num_rows();
-    write_event(path, line);
-  }
+  emit_trace(view.num_rows());
   return owning_table_view{std::move(work), view};
 }
 
@@ -560,16 +569,55 @@ class append_source final : public gpu_ingestible {
             if (index != last) {
               if (first != layout->start(index) || first + g.charge.files != layout->ends.at(last))
                 throw std::logic_error("Incomplete Paimon DV batch");
-              std::vector<paimon::SplitReadDescriptor const*> descriptors;
-              descriptors.reserve(last - index + 1);
-              for (auto i = index; i <= last; ++i)
-                descriptors.push_back(plan->descriptor(i));
-              return read_sdk_deletions(descriptors,
-                                        g.positions,
-                                        g.charge.bitmap_bytes,
-                                        stop.token(),
-                                        timings,
-                                        &plan->selection_gate());
+              if (g.selected_rows == g.charge.rows) {
+                std::vector<paimon::SplitReadDescriptor const*> descriptors;
+                descriptors.reserve(last - index + 1);
+                for (auto i = index; i <= last; ++i)
+                  descriptors.push_back(plan->descriptor(i));
+                return read_sdk_deletions(descriptors,
+                                          g.positions,
+                                          g.charge.bitmap_bytes,
+                                          stop.token(),
+                                          timings,
+                                          &plan->selection_gate());
+              }
+              // Row-group pruning produced sub-file runs across multiple descriptors;
+              // read each descriptor's masks against its slice of the domain.
+              std::vector<file_deletions> combined;
+              combined.reserve(g.charge.files);
+              auto const& full_domain = *g.positions.domain();
+              size_t remaining_budget = g.charge.bitmap_bytes;
+              size_t rel_offset       = 0;
+              for (auto seg = index; seg <= last; ++seg) {
+                auto const seg_files = layout->ends.at(seg) - layout->start(seg);
+                auto sub_dom         = std::make_shared<lineage_domain>();
+                sub_dom->files.assign(full_domain.files.begin() + rel_offset,
+                                      full_domain.files.begin() + rel_offset + seg_files);
+                for (auto const& r : full_domain.file_runs) {
+                  if (r.file >= rel_offset && r.file < rel_offset + seg_files) {
+                    sub_dom->file_runs.push_back({r.file - rel_offset, r.first, r.count});
+                  }
+                }
+                row_lineage sub_pos{row_position_state::identity, std::move(sub_dom)};
+                auto seg_timings =
+                  timings.empty() ? std::span<dv::read_timing>{}
+                                  : std::span<dv::read_timing>{timings}.subspan(rel_offset, seg_files);
+                auto part = read_sdk_deletions(plan->descriptor(seg),
+                                               0,
+                                               sub_pos,
+                                               remaining_budget,
+                                               stop.token(),
+                                               seg_timings,
+                                               &plan->selection_gate());
+                for (auto& fd : part) {
+                  if (auto const* bits = std::get_if<std::vector<uint8_t>>(&fd.mask)) {
+                    remaining_budget -= bits->size();
+                  }
+                  combined.push_back(std::move(fd));
+                }
+                rel_offset += seg_files;
+              }
+              return combined;
             }
             first -= layout->start(index);
           }
@@ -689,9 +737,11 @@ class append_source final : public gpu_ingestible {
     } else
 #endif
     {
-      auto view          = result->view();
-      out.lineage_record = std::make_shared<row_lineage const>(result->source().positions);
-      out.table          = owning_table_view{std::move(result), view};
+      auto view = result->view();
+      if (static_cast<uint64_t>(view.num_rows()) == result->source().selected_rows) {
+        out.lineage_record = std::make_shared<row_lineage const>(result->source().positions);
+      }
+      out.table = owning_table_view{std::move(result), view};
     }
     if (limits_.partition_columns) {
       auto width = group->merge ? 2 : original.projection().size();

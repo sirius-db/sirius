@@ -16,7 +16,14 @@
 #include "op/scan/paimon/append_packing.hpp"
 #include "op/scan/paimon/field_mapping.hpp"
 
+#include <deque>
+#include <unordered_map>
+#include <variant>
+
+#include <cudf/ast/ast_operator.hpp>
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/scalar/scalar.hpp>
 #ifdef SIRIUS_PAIMON_MOR
 #include "op/scan/paimon/merge_admission.hpp"
@@ -217,6 +224,120 @@ std::optional<key_range_selection> select_groups(append_split const& split,
   return {};
 }
 
+struct chunk_int64_bounds {
+  int64_t low{0};
+  int64_t high{0};
+};
+
+std::optional<int64_t> decode_plain_int64(std::optional<std::vector<uint8_t>> const& bytes)
+{
+  if (!bytes || bytes->size() != sizeof(int64_t)) return std::nullopt;
+  int64_t val = 0;
+  std::memcpy(&val, bytes->data(), sizeof(val));
+  return val;
+}
+
+std::optional<chunk_int64_bounds> int64_stats_bounds(pq::FileMetaData const& metadata,
+                                                     pq::Statistics const& stats,
+                                                     size_t chunk_idx)
+{
+  auto pair = [](auto const& lo_b, auto const& hi_b) -> std::optional<chunk_int64_bounds> {
+    auto const lo = decode_plain_int64(lo_b);
+    auto const hi = decode_plain_int64(hi_b);
+    if (!lo || !hi || *lo > *hi) return std::nullopt;
+    return chunk_int64_bounds{*lo, *hi};
+  };
+  bool const type_ordered =
+    metadata.column_orders.has_value() && chunk_idx < metadata.column_orders->size() &&
+    (*metadata.column_orders)[chunk_idx].type == pq::ColumnOrder::TYPE_ORDER;
+  if (type_ordered) {
+    if (auto cur = pair(stats.min_value, stats.max_value)) return cur;
+  }
+  return pair(stats.min, stats.max);
+}
+
+// Map logical field_id -> 0-based physical Parquet leaf chunk index for INT64-stored columns.
+std::unordered_map<int32_t, size_t> build_physical_chunk_map(pq::FileMetaData const& metadata,
+                                                             append_split const& split,
+                                                             file const& f)
+{
+  std::unordered_map<int32_t, size_t> out;
+  auto const& schema = metadata.schema;
+  auto register_col  = [&](int32_t id, std::string const& writer_name) {
+    for (size_t i = 1; i < schema.size(); ++i) {
+      if (schema[i].name == writer_name) {
+        if (schema[i].type == pq::Type::INT64) out.emplace(id, i - 1);
+        return;
+      }
+    }
+  };
+  if (!f.mapping.empty()) {
+    for (auto const& m : f.mapping)
+      if (auto const* writer = std::get_if<field>(&m.from)) register_col(m.target.id, writer->name);
+  } else {
+    for (auto const& col : split.fields)
+      register_col(col.id, col.name);
+  }
+  return out;
+}
+
+bool row_group_may_match(filter_node const& node,
+                         pq::FileMetaData const& metadata,
+                         pq::RowGroup const& rg,
+                         std::unordered_map<int32_t, size_t> const& chunk_map)
+{
+  using op = filter_node::op;
+  if (node.operation == op::and_op) {
+    return std::ranges::all_of(node.children, [&](auto const& child) {
+      return row_group_may_match(child, metadata, rg, chunk_map);
+    });
+  }
+  if (node.operation == op::or_op) {
+    return std::ranges::any_of(node.children, [&](auto const& child) {
+      return row_group_may_match(child, metadata, rg, chunk_map);
+    });
+  }
+  auto const it = chunk_map.find(node.field_id);
+  if (it == chunk_map.end() || it->second >= rg.columns.size()) return true;
+  auto const chunk_idx = it->second;
+  auto const& col      = rg.columns[chunk_idx].meta_data;
+  if (col.type != pq::Type::INT64) return true;
+  auto const& stats = col.statistics;
+  if (node.operation == op::is_null) {
+    return !(stats.null_count.has_value() && *stats.null_count == 0);
+  }
+  if (node.operation == op::is_not_null) {
+    return !(stats.null_count.has_value() && *stats.null_count == col.num_values);
+  }
+  // If every value in this chunk is NULL, no SQL value comparison can evaluate to TRUE.
+  if (stats.null_count.has_value() && *stats.null_count == col.num_values) return false;
+  auto const bounds = int64_stats_bounds(metadata, stats, chunk_idx);
+  if (!bounds) return true;
+  auto const low  = bounds->low;
+  auto const high = bounds->high;
+  switch (node.operation) {
+    case op::equal: {
+      auto const v = node.literals.front().unscaled;
+      return low <= v && v <= high;
+    }
+    case op::not_equal: {
+      auto const v = node.literals.front().unscaled;
+      return !(low == v && high == v);
+    }
+    case op::less_than: return low < node.literals.front().unscaled;
+    case op::less_or_equal: return low <= node.literals.front().unscaled;
+    case op::greater_than: return high > node.literals.front().unscaled;
+    case op::greater_or_equal: return high >= node.literals.front().unscaled;
+    case op::in_list:
+      return std::ranges::any_of(
+        node.literals, [low, high](auto const& l) { return low <= l.unscaled && l.unscaled <= high; });
+    case op::not_in_list:
+      if (low != high) return true;
+      return std::ranges::none_of(node.literals, [low](auto const& l) { return l.unscaled == low; });
+    default: return true;
+  }
+}
+
 std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
                                                  std::size_t first_file,
                                                  scan_contract_id contract,
@@ -349,8 +470,9 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
         if (!names.empty()) options.set_column_names(names);
       }
     }
-    bool const can_split   = packed && keep != 0;
-    bool fits              = !can_split || src.metadata->schema == sources.front().metadata->schema;
+    bool const can_split = packed && keep != 0;
+    bool fits            = !can_split || (src.metadata->schema == sources.front().metadata->schema &&
+                               f.pushdown_filter == files.front().pushdown_filter);
     bool const same_schema = fits;
     if (t) {
       t->schema = now_ns() - start;
@@ -373,11 +495,22 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       throw std::runtime_error("Invalid Paimon row group count");
     auto const selected =
       range ? select_groups(*split, *range, order, *src.metadata, options) : std::nullopt;
-    cudf::size_type index = 0;
+    bool const allow_filter_prune =
+      f.pushdown_filter.has_value() && split->admission != append_split::eligibility::merge;
+    auto const chunk_map = allow_filter_prune
+                             ? build_physical_chunk_map(*src.metadata, *split, f)
+                             : std::unordered_map<int32_t, size_t>{};
+    size_t selected_cursor = 0;
+    cudf::size_type index  = 0;
     for (auto const& rg : src.metadata->row_groups) {
-      auto const next = src.row_group_indices.size();
+      bool const in_range =
+        !selected ||
+        (selected_cursor < selected->row_groups.size() &&
+         selected->row_groups[selected_cursor] == index);
+      if (selected && in_range) ++selected_cursor;
       bool const read =
-        !selected || (next < selected->row_groups.size() && selected->row_groups[next] == index);
+        in_range &&
+        (!allow_filter_prune || row_group_may_match(*f.pushdown_filter, *src.metadata, rg, chunk_map));
       check_stop(stop);
       // This decoder requires a nonempty lineage run for each row group.
       if (rg.num_rows <= 0 || rg.num_rows > f.row_count - offset ||
@@ -413,8 +546,20 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
           if (read && fits) fits = admit_chunk(bytes, workspace_left, can_split);
         }
       }
-      if (read) src.row_group_indices.push_back(index);
-      if (read && !dv) domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
+      if (read) {
+        src.row_group_indices.push_back(index);
+        if (dv) {
+          if (!domain->file_runs.empty() &&
+              domain->file_runs.back().file == domain->files.size() &&
+              domain->file_runs.back().first + domain->file_runs.back().count == offset) {
+            domain->file_runs.back().count += rg.num_rows;
+          } else {
+            domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
+          }
+        } else {
+          domain->file_runs.push_back({domain->files.size(), offset, rg.num_rows});
+        }
+      }
       ++index;
       offset += rg.num_rows;
     }
@@ -425,10 +570,6 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
       shorten(same_schema ? "workspace" : "schema");
       break;
     }
-    // DV reads every row group in physical order. Only that complete,
-    // gap-free selection can share a single mask run per file.
-    if (split->admission == append_split::eligibility::raw_dv)
-      domain->file_runs.push_back({domain->files.size(), 0, offset});
     domain->files.push_back({f.path, offset});
     if (names.empty() || (direct && remaining < f.file_size)) {
       hints.push_back({src.datasource, {}});
@@ -1071,8 +1212,108 @@ std::unique_ptr<decoded_group> decode_scheduled(scan_info const& input,
 struct decoded_group::assembly {
   std::vector<std::unique_ptr<cudf::column>> decoded, output;
   std::vector<cudf::numeric_scalar<int64_t>> scalars;
+  cudf::ast::tree filter_tree;
+  std::deque<cudf::numeric_scalar<int64_t>> filter_i64;
+  std::deque<cudf::fixed_point_scalar<numeric::decimal64>> filter_dec64;
 };
 decoded_group::~decoded_group() = default;
+
+namespace {
+std::unordered_map<int32_t, std::string> build_reader_filter_columns(
+  prepared_group const& data, file_mapping const& mapping)
+{
+  std::unordered_map<int32_t, std::string> out;
+  auto const& opt_names = data.options.get_column_names();
+  if (!opt_names || opt_names->empty() || data.sources.empty() || !data.sources.front().metadata)
+    return out;
+  auto const& schema = data.sources.front().metadata->schema;
+  auto is_int64_read = [&](std::string const& name) {
+    if (std::ranges::find(*opt_names, name) == opt_names->end()) return false;
+    for (size_t i = 1; i < schema.size(); ++i)
+      if (schema[i].name == name) return schema[i].type == pq::Type::INT64;
+    return false;
+  };
+  if (!mapping.empty()) {
+    for (auto slot : data.order) {
+      if (auto const* writer = std::get_if<field>(&mapping[slot].from)) {
+        if (is_int64_read(writer->name)) out.emplace(mapping[slot].target.id, writer->name);
+      }
+    }
+  } else {
+    for (auto const& f : data.split->projection()) {
+      if (!f.signed_byte && is_int64_read(f.name)) out.emplace(f.id, f.name);
+    }
+  }
+  return out;
+}
+
+cudf::ast::expression const* build_cudf_reader_filter(
+  filter_node const& node,
+  std::unordered_map<int32_t, std::string> const& cols,
+  cudf::ast::tree& filter_tree,
+  std::deque<cudf::numeric_scalar<int64_t>>& filter_i64,
+  std::deque<cudf::fixed_point_scalar<numeric::decimal64>>& filter_dec64,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref scratch_mr)
+{
+  using op       = filter_node::op;
+  using lit_kind = filter_literal::kind;
+  using ast_op   = cudf::ast::ast_operator;
+  if (node.operation == op::and_op || node.operation == op::or_op) {
+    cudf::ast::expression const* acc = nullptr;
+    auto const comb = node.operation == op::and_op ? ast_op::LOGICAL_AND : ast_op::LOGICAL_OR;
+    for (auto const& child : node.children) {
+      auto const* sub = build_cudf_reader_filter(
+        child, cols, filter_tree, filter_i64, filter_dec64, stream, scratch_mr);
+      if (!sub) {
+        if (node.operation == op::or_op) return nullptr;
+        continue;
+      }
+      acc = acc ? &filter_tree.emplace<cudf::ast::operation>(comb, *acc, *sub) : sub;
+    }
+    return acc;
+  }
+  // Null checks are unsafe for cuDF's stats-filter AST rewriter; row-group
+  // null_count pruning already ran in prepare_reserved and the SQL residual
+  // evaluates the exact predicate post-scan.
+  if (node.operation == op::is_null || node.operation == op::is_not_null) return nullptr;
+  auto const it = cols.find(node.field_id);
+  if (it == cols.end() || node.literals.empty()) return nullptr;
+  auto const& col_ref = filter_tree.emplace<cudf::ast::column_name_reference>(it->second);
+  auto make_lit       = [&](filter_literal const& lit) -> cudf::ast::expression const& {
+    if (lit.type == lit_kind::bigint) {
+      auto& s = filter_i64.emplace_back(lit.unscaled, true, stream, scratch_mr);
+      return filter_tree.emplace<cudf::ast::literal>(s);
+    }
+    auto& s = filter_dec64.emplace_back(
+      lit.unscaled, numeric::scale_type{-2}, true, stream, scratch_mr);
+    return filter_tree.emplace<cudf::ast::literal>(s);
+  };
+  if (node.operation == op::in_list || node.operation == op::not_in_list) {
+    auto const cmp_op  = node.operation == op::in_list ? ast_op::EQUAL : ast_op::NOT_EQUAL;
+    auto const comb_op = node.operation == op::in_list ? ast_op::LOGICAL_OR : ast_op::LOGICAL_AND;
+    cudf::ast::expression const* acc = nullptr;
+    for (auto const& lit : node.literals) {
+      auto const& term =
+        filter_tree.emplace<cudf::ast::operation>(cmp_op, col_ref, make_lit(lit));
+      acc = acc ? &filter_tree.emplace<cudf::ast::operation>(comb_op, *acc, term) : &term;
+    }
+    return acc;
+  }
+  ast_op cmp_op{};
+  switch (node.operation) {
+    case op::equal: cmp_op = ast_op::EQUAL; break;
+    case op::not_equal: cmp_op = ast_op::NOT_EQUAL; break;
+    case op::less_than: cmp_op = ast_op::LESS; break;
+    case op::less_or_equal: cmp_op = ast_op::LESS_EQUAL; break;
+    case op::greater_than: cmp_op = ast_op::GREATER; break;
+    case op::greater_or_equal: cmp_op = ast_op::GREATER_EQUAL; break;
+    default: return nullptr;
+  }
+  return &filter_tree.emplace<cudf::ast::operation>(
+    cmp_op, col_ref, make_lit(node.literals.front()));
+}
+}  // namespace
 
 static cudf::data_type column_type(field const& f)
 {
@@ -1121,8 +1362,10 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   auto unjoined       = detail::prepare_unjoined_failure();
   auto trace          = std::getenv("SIRIUS_PAIMON_TRACE");
   auto metrics        = trace && *trace ? &result->input->metrics : nullptr;
-  auto const& mapping = data.split->files.at(data.first_file).mapping;
-  auto resource       = ::cuda::mr::device_resource_ref{result->device};
+  auto const& first_input_file = data.split->files.at(data.first_file);
+  auto const& mapping          = first_input_file.mapping;
+  auto resource                = ::cuda::mr::device_resource_ref{result->device};
+  bool has_reader_filter       = false;
   try {
     if (!data.selected_rows) {
       if (metrics) metrics->decode_begin = parquet_read_metrics::clock::now();
@@ -1131,13 +1374,34 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
         empty.push_back(cudf::make_empty_column(column_type(f)));
       result->columns = std::make_unique<cudf::table>(std::move(empty));
     } else if (mapping.empty() || !data.order.empty()) {
+      auto local_options = data.options;
+      if (data.split->admission == append_split::eligibility::independent_append &&
+          first_input_file.pushdown_filter.has_value()) {
+        auto const filter_cols = build_reader_filter_columns(data, mapping);
+        if (!filter_cols.empty()) {
+          if (!result->pending) result->pending = std::make_unique<decoded_group::assembly>();
+          if (auto const* root =
+                build_cudf_reader_filter(*first_input_file.pushdown_filter,
+                                         filter_cols,
+                                         result->pending->filter_tree,
+                                         result->pending->filter_i64,
+                                         result->pending->filter_dec64,
+                                         stream,
+                                         cudf::get_current_device_resource_ref())) {
+            local_options.set_filter(*root);
+            has_reader_filter = true;
+          }
+        }
+      }
       result->columns = materialize_parquet_profiled(
-        mixed ? active : data.sources, data.options, ranges, stream, resource, metrics);
+        mixed ? active : data.sources, local_options, ranges, stream, resource, metrics);
       if (!result->columns) throw std::runtime_error("Missing Paimon decoded table");
     }
     if (data.selected_rows && !mapping.empty()) {
-      result->pending = std::make_unique<decoded_group::assembly>();
-      auto& work      = *result->pending;
+      if (!result->pending) result->pending = std::make_unique<decoded_group::assembly>();
+      auto& work          = *result->pending;
+      auto const out_rows = result->columns ? static_cast<int64_t>(result->columns->num_rows())
+                                            : static_cast<int64_t>(data.selected_rows);
       work.scalars.reserve(data.split->partition.size());
       if (result->columns) work.decoded = result->columns->release();
       auto constant = [&](field const& f, std::optional<int64_t> value, int64_t rows) {
@@ -1150,7 +1414,7 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
       // With only constants, assembly is the first GPU submission.
       if (metrics && data.order.empty()) metrics->decode_begin = parquet_read_metrics::clock::now();
       assemble_columns(
-        mapping, data.order, work.decoded, work.output, data.selected_rows, constant, [&] {
+        mapping, data.order, work.decoded, work.output, out_rows, constant, [&] {
           check_stop(stop);
         });
     }
@@ -1161,7 +1425,9 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   }
   detail::retire_reads(result, stream, unjoined);
   if (result->pending) {
-    result->columns = std::make_unique<cudf::table>(std::move(result->pending->output));
+    if (data.selected_rows && !mapping.empty()) {
+      result->columns = std::make_unique<cudf::table>(std::move(result->pending->output));
+    }
     result->pending.reset();
   }
   if (metrics) metrics->retired = parquet_read_metrics::clock::now();
@@ -1173,9 +1439,13 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
       result->device.get_allocated_bytes() > data.buffer_limit - data.charge.compressed_bytes)
     throw rmm::out_of_memory{"Paimon output exceeds group grant"};
   auto const fields = data.split->projection();
-  if (!result->columns ||
-      result->columns->num_rows() != static_cast<cudf::size_type>(data.selected_rows) ||
-      result->columns->num_columns() != static_cast<cudf::size_type>(fields.size()))
+  bool const rows_ok =
+    result->columns &&
+    (has_reader_filter
+       ? (result->columns->num_rows() >= 0 &&
+          static_cast<uint64_t>(result->columns->num_rows()) <= data.selected_rows)
+       : (result->columns->num_rows() == static_cast<cudf::size_type>(data.selected_rows)));
+  if (!rows_ok || result->columns->num_columns() != static_cast<cudf::size_type>(fields.size()))
     throw std::runtime_error("Paimon decoded shape mismatch");
   auto view = result->columns->view();
   for (std::size_t i = 0; i < fields.size(); ++i) {

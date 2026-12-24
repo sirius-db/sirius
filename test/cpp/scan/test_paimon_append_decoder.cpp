@@ -359,6 +359,76 @@ TEST_CASE("Paimon append projects the requested order and retains file ordinals 
   }
 }
 
+TEST_CASE("Paimon append prunes Parquet row groups and applies reader pushdown filters safely",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  // 5000 monotone keys across 3 row groups ([0..2047], [2048..4095], [4096..4999]).
+  f.write(5000, "ZSTD", "i");
+  auto& target_file = f.split->files.front();
+  target_file.mapping = {
+    {f.split->fields[0], f.split->fields[0]},
+    {f.split->fields[1], f.split->fields[1]},
+  };
+  rmm::cuda_stream stream;
+
+  SECTION("point equality prunes non-matching row groups and filters remaining rows via cuDF")
+  {
+    target_file.pushdown_filter =
+      filter_node{filter_node::op::equal, 41, {{filter_literal::kind::bigint, 4200}}, {}};
+    auto prepared = f.open(0);
+    REQUIRE(prepared->row_groups == 1);
+    REQUIRE(prepared->selected_rows == 904);
+    REQUIRE(prepared->sources.front().row_group_indices == std::vector<cudf::size_type>{2});
+    REQUIRE(prepared->positions.domain()->file_runs.size() == 1);
+    CHECK(prepared->positions.domain()->file_runs.front().first == 4096);
+    CHECK(prepared->positions.domain()->file_runs.front().count == 904);
+
+    auto batch = decode(std::move(prepared), stream, cudf::get_current_device_resource_ref(), {});
+    stream.synchronize();
+    REQUIRE(batch->view().num_rows() == 1);
+    auto keys = download<int64_t>(batch->view().column(1).head(), 1);
+    CHECK(keys == std::vector<int64_t>{4200});
+    batch.reset();
+    REQUIRE(f.lease.expired());
+  }
+
+  SECTION("out-of-range filter prunes all row groups without data-page decode")
+  {
+    target_file.pushdown_filter =
+      filter_node{filter_node::op::greater_than, 41, {{filter_literal::kind::bigint, 99999}}, {}};
+    auto prepared = f.open(0);
+    CHECK(prepared->row_groups == 0);
+    CHECK(prepared->selected_rows == 0);
+    auto batch = decode(std::move(prepared), stream, cudf::get_current_device_resource_ref(), {});
+    stream.synchronize();
+    CHECK(batch->view().num_rows() == 0);
+    CHECK(batch->view().num_columns() == 2);
+    batch.reset();
+    REQUIRE(f.lease.expired());
+  }
+
+  SECTION("compound DECIMAL64 + IS NULL filter skips cuDF null-stats hazard without crashing")
+  {
+    target_file.pushdown_filter = filter_node{
+      filter_node::op::and_op,
+      -1,
+      {},
+      {
+        filter_node{filter_node::op::greater_or_equal, 41, {{filter_literal::kind::bigint, 4990}}, {}},
+        filter_node{filter_node::op::is_null, 11, {}, {}},
+      }};
+    auto prepared = f.open(0);
+    REQUIRE(prepared->row_groups == 1);
+    auto batch = decode(std::move(prepared), stream, cudf::get_current_device_resource_ref(), {});
+    stream.synchronize();
+    // Reader filter keeps k >= 4990 (10 rows: 4990..4999) while leaving IS NULL for residual.
+    CHECK(batch->view().num_rows() == 10);
+    batch.reset();
+    REQUIRE(f.lease.expired());
+  }
+}
+
 TEST_CASE("Paimon append reads the name-bound fixed decimal fixture only with explicit mapping",
           "[scan][paimon_append]")
 {

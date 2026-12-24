@@ -229,7 +229,9 @@ inline group_size next_group(std::span<file const> files,
     // Never apply the first file's projection or typed constants to a
     // different layout. A shortened MERGE is rejected by whole_merge_group.
     // The same projected fields can hide a different unprojected schema.
-    if (f.schema_id != files.front().schema_id || f.mapping != files.front().mapping) break;
+    if (f.schema_id != files.front().schema_id || f.mapping != files.front().mapping ||
+        (!merge && f.pushdown_filter != files.front().pushdown_filter))
+      break;
     if ((merge && g.files >= limits.files) ||
         (!merge && limits.handle_share && g.files >= limits.handle_share / 2) ||
         uint64_t(f.row_count) > std::numeric_limits<int32_t>::max() - g.rows ||
