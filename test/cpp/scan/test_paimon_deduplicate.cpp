@@ -788,22 +788,26 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
   }
   SECTION("fragmented multi-file runs with nullable wide payloads")
   {
-    auto copy_col = []<class T>(cudf::column_view col, T) {
+    auto copy_col = []<class T>(cudf::column_view col, T, rmm::cuda_stream const& s) {
       std::vector<T> out(col.size());
-      REQUIRE(cudaMemcpy(out.data(),
-                         col.head<T>() + col.offset(),
-                         out.size() * sizeof(T),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
+      REQUIRE(cudaMemcpyAsync(out.data(),
+                              col.head<T>() + col.offset(),
+                              out.size() * sizeof(T),
+                              cudaMemcpyDeviceToHost,
+                              s.value()) == cudaSuccess);
+      s.synchronize();
       return out;
     };
-    auto copy_mask = [](cudf::column_view col) {
+    auto copy_mask = [](cudf::column_view col, rmm::cuda_stream const& s) {
       REQUIRE(col.null_mask() != nullptr);
       std::size_t const words = (static_cast<std::size_t>(col.offset() + col.size()) + 31) / 32;
       std::vector<cudf::bitmask_type> out(words);
-      REQUIRE(cudaMemcpy(out.data(),
-                         col.null_mask(),
-                         out.size() * sizeof(cudf::bitmask_type),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
+      REQUIRE(cudaMemcpyAsync(out.data(),
+                              col.null_mask(),
+                              out.size() * sizeof(cudf::bitmask_type),
+                              cudaMemcpyDeviceToHost,
+                              s.value()) == cudaSuccess);
+      s.synchronize();
       return out;
     };
     {
@@ -869,12 +873,12 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
       REQUIRE(t.column(2).null_count() == 3);
       REQUIRE(t.column(3).type().id() == cudf::type_id::TIMESTAMP_DAYS);
       REQUIRE(t.column(3).null_count() == 0);
-      REQUIRE(copy_col(t.column(0), int64_t{}) == std::vector<int64_t>{1, 2, 5});
-      REQUIRE(copy_col(t.column(1), int64_t{}) ==
+      REQUIRE(copy_col(t.column(0), int64_t{}, stream) == std::vector<int64_t>{1, 2, 5});
+      REQUIRE(copy_col(t.column(1), int64_t{}, stream) ==
               std::vector<int64_t>{w * 10 + 1, w * 10 + 2, w * 10 + 3});
-      REQUIRE(copy_col(t.column(3), int32_t{}) ==
+      REQUIRE(copy_col(t.column(3), int32_t{}, stream) ==
               std::vector<int32_t>{w * 10 + 11, w * 10 + 12, w * 10 + 13});
-      auto const mask = copy_mask(t.column(2));
+      auto const mask = copy_mask(t.column(2), stream);
       for (cudf::size_type j = 0; j < t.num_rows(); ++j) {
         auto const bit = static_cast<std::size_t>(t.column(2).offset() + j);
         REQUIRE(((mask[bit / 32] >> (bit % 32)) & 1U) == 0U);
@@ -925,14 +929,16 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
         else
           ++input_nulls;
       }
+      rmm::cuda_stream stream;
       auto& cents_col = input.table->get_column(4);
-      REQUIRE(cudaMemcpy(cents_col.mutable_view().null_mask(),
-                         cents_bits.data(),
-                         cents_bits.size() * sizeof(cudf::bitmask_type),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      REQUIRE(cudaMemcpyAsync(cents_col.mutable_view().null_mask(),
+                              cents_bits.data(),
+                              cents_bits.size() * sizeof(cudf::bitmask_type),
+                              cudaMemcpyHostToDevice,
+                              stream.value()) == cudaSuccess);
+      stream.synchronize();
       cents_col.set_null_count(input_nulls);
       auto view = input.table->view();
-      rmm::cuda_stream stream;
       merge_stats stats{};
       auto const grant = deduplicate_workspace(plan, count);
       REQUIRE(grant > (8ULL << 20));
@@ -952,11 +958,11 @@ TEST_CASE("Paimon merges many reverse-ordered singleton files at the admitted li
       REQUIRE(stats.output_rows == static_cast<uint64_t>(per_file));
       REQUIRE(t.num_rows() == per_file);
       REQUIRE(t.num_columns() == 4);
-      auto const keys                = copy_col(t.column(0), int64_t{});
-      auto const values              = copy_col(t.column(1), int64_t{});
-      auto const cents               = copy_col(t.column(2), int64_t{});
-      auto const days                = copy_col(t.column(3), int32_t{});
-      auto const mask                = copy_mask(t.column(2));
+      auto const keys                = copy_col(t.column(0), int64_t{}, stream);
+      auto const values              = copy_col(t.column(1), int64_t{}, stream);
+      auto const cents               = copy_col(t.column(2), int64_t{}, stream);
+      auto const days                = copy_col(t.column(3), int32_t{}, stream);
+      auto const mask                = copy_mask(t.column(2), stream);
       cudf::size_type expected_nulls = 0;
       int out_row                    = 0;
       for (int k = 0; k < 2 * per_file; ++k) {
@@ -1276,22 +1282,67 @@ TEST_CASE("Paimon retires a complete merge before publishing stats and releasing
       REQUIRE(tracker.get_bytes_counter().value > 0);
     }
     REQUIRE(tracker.get_bytes_counter().value == 0);
-    std::stop_source stop;
-    interrupt_state interrupt_cfg{mr, stop, static_cast<std::size_t>(n) * sizeof(int64_t)};
-    auto interrupt = interrupt_resource(interrupt_cfg);
-    REQUIRE_THROWS_AS(
-      deduplicate_groups(single,
-                         files,
-                         1,
-                         budget,
-                         stream,
-                         rmm::device_async_resource_ref{interrupt},
-                         sirius::scan_manager::preparation_stop_token{stop.get_token()},
-                         &stats),
-      std::system_error);
-    REQUIRE(stop.stop_requested());
-    REQUIRE(stats.runs == 99);
-    REQUIRE(stats.output_rows == 0);
+    // Requesting stop during output-column allocation in apply_retention_mask is
+    // caught by reduce_validated_groups's post-compaction check() before stats update.
+    {
+      std::stop_source stop;
+      interrupt_state interrupt_cfg{mr, stop, static_cast<std::size_t>(n) * sizeof(int64_t)};
+      auto interrupt = interrupt_resource(interrupt_cfg);
+      REQUIRE_THROWS_AS(
+        deduplicate_groups(single,
+                           files,
+                           1,
+                           budget,
+                           stream,
+                           rmm::device_async_resource_ref{interrupt},
+                           sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                           &stats),
+        std::system_error);
+      REQUIRE(stop.stop_requested());
+      REQUIRE(stats.runs == 99);
+      REQUIRE(stats.output_rows == 0);
+      REQUIRE(tracker.get_bytes_counter().value == 0);
+    }
+    // Requesting stop when state.kinds.clear() frees the initial kind scalar after
+    // reduce_validated_groups's final check() exercises deduplicate_groups's
+    // post-retire_reads stop check before *stats publication.
+    {
+      struct post_check_state {
+        rmm::device_async_resource_ref upstream;
+        std::stop_source& source;
+        void* initial_kind = nullptr;
+      };
+      std::stop_source stop;
+      post_check_state late_cfg{mr, stop};
+      rmm::mr::callback_memory_resource late_stop{
+        [](::cuda::stream_ref s, std::size_t bytes, std::size_t align, void* arg) -> void* {
+          auto& c = *static_cast<post_check_state*>(arg);
+          auto* p = c.upstream.allocate(s, bytes, align);
+          if (!c.initial_kind && bytes > 0) c.initial_kind = p;
+          return p;
+        },
+        [](::cuda::stream_ref s, void* p, std::size_t bytes, std::size_t align, void* arg) {
+          auto& c = *static_cast<post_check_state*>(arg);
+          if (p != nullptr && p == c.initial_kind) c.source.request_stop();
+          c.upstream.deallocate(s, p, bytes, align);
+        },
+        &late_cfg,
+        &late_cfg};
+      REQUIRE_THROWS_AS(
+        deduplicate_groups(single,
+                           files,
+                           1,
+                           budget,
+                           stream,
+                           rmm::device_async_resource_ref{late_stop},
+                           sirius::scan_manager::preparation_stop_token{stop.get_token()},
+                           &stats),
+        std::system_error);
+      REQUIRE(stop.stop_requested());
+      REQUIRE(stats.runs == 99);
+      REQUIRE(stats.output_rows == 0);
+      REQUIRE(tracker.get_bytes_counter().value == 0);
+    }
   }
   REQUIRE(grant.expired());
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
