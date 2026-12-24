@@ -87,34 +87,11 @@ duckdb::vector<std::unique_ptr<sirius::ast::node>> translate_expressions(
   return out;
 }
 
-// Policy gate for the aggregate FILTER clause. Mask-to-null lowering supports unordered
-// NULL-skipping aggregates only. COUNT(DISTINCT) is one: its COLLECT_SET excludes NULLs, so the
-// masked rows never reach the set. The GPU runs no other DISTINCT aggregate. The mask's ELSE
-// branch is a NULL of the input type, and the GPU evaluator has no scalar of a nested type, such
-// as the STRUCT input of COUNT(DISTINCT (a, b)). Reject ORDER BY before child planning and sorted
-// binding can append sort keys to the aggregate arguments.
+// Reject an unsupported FILTER before child planning and sorted binding can append sort keys to the
+// aggregate arguments.
 void throw_if_aggregate_filter_unsupported(duckdb::BoundAggregateExpression const& aggr)
 {
-  auto const id = sirius::from_duckdb_aggregate_name(aggr.Function().GetName().GetIdentifierName());
-  bool supported = id.has_value() && !aggr.GetOrderBys() &&
-                   (!aggr.IsDistinct() || *id == sirius::aggregate_id::count);
-  if (supported) {
-    switch (*id) {
-      case sirius::aggregate_id::count_star: supported = aggr.GetChildren().empty(); break;
-      case sirius::aggregate_id::count:
-      case sirius::aggregate_id::sum:
-      case sirius::aggregate_id::sum_no_overflow:
-      case sirius::aggregate_id::min:
-      case sirius::aggregate_id::max:
-      case sirius::aggregate_id::avg: supported = aggr.GetChildren().size() == 1; break;
-      default: supported = false; break;  // first, and any future id
-    }
-  }
-  supported =
-    supported && std::none_of(aggr.GetChildren().begin(),
-                              aggr.GetChildren().end(),
-                              [](auto const& child) { return child->GetReturnType().IsNested(); });
-  if (!supported) {
+  if (!supports_aggregate_filter(aggr)) {
     throw duckdb::NotImplementedException(
       "Aggregate FILTER not supported on GPU (falling back to CPU): " + aggr.ToString());
   }

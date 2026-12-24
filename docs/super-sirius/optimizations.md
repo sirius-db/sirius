@@ -305,6 +305,33 @@ DuckDB's own `PARTIAL_AGGREGATE_PUSHDOWN` optimizer stays disabled (`unsupported
 
 **Config:** `enable_partial_aggregate_below_join` (default `true`, see [Configuration](configuration.md)). The 70% share, the one extra key and the 8 rows per key are the test-only settings `partial_aggregate_min_kept_share`, `partial_aggregate_max_extra_keys` and `partial_aggregate_min_rows_per_key`.
 
+### Scalar Aggregates Merged into One Scan
+
+**Motivation:** Each scalar subquery reads its table again. TPC-DS q9 has 15 of them over `store_sales`, q88 has eight over the same join, and q28 has six. DuckDB shares equal subqueries only, not on Parquet, and these differ in their conditions.
+
+**Mechanism:** An aggregate without `GROUP BY` returns one row whatever it reads, so DuckDB's binder puts such subqueries side by side under cross products. `merge_scalar_aggregates` runs in the pre-optimizer hook. It flattens the input of each such aggregate into scans and predicates (`flat::flatten`), groups the aggregates whose scans read the same rows (`flat::match_leaves`), and replaces a group by one aggregate:
+
+```
+PROJECTION (every column of the old cross product, in its old place)
+ └─ AGGREGATE avg(x) FILTER (WHERE q <= 20), avg(y) FILTER (WHERE q > 20)
+     └─ FILTER <shared conditions> AND (q <= 20 OR q > 20)
+         └─ CROSS_PRODUCT of the scans
+```
+
+DuckDB's optimizer then pushes the filters into the scans, orders the joins, and removes duplicate aggregates. The conditions that a group shares stay below the aggregate. The others become `FILTER` clauses.
+
+A row that no aggregate selects is skipped with one `OR` per column, built from the conditions that read only that column. It may keep rows that no aggregate selects, which the `FILTER` clauses then drop. The exact filter, the `OR` of all the aggregates' conditions, cost more than it saved: with it q28 took 30 s instead of 18 s at SF30000 on one GB200 node.
+
+**Limits:** The aggregates stay apart unless
+- every scan is a plain scan, read once by each aggregate, and all their join conditions are shared;
+- their other conditions restrict the same columns, each with a condition on that column alone. With conditions on different columns, the merged scan could skip no row group for either;
+- no condition or aggregate argument can throw, since the merged aggregate evaluates it on rows that only another aggregate selects;
+- the GPU can evaluate the conditions that are not shared (`runs_on_gpu`), and compute the aggregates with a `FILTER` (`supports_aggregate_filter`), of which they have none yet.
+
+If the GPU cannot run the merged plan, the query is planned again without the merge.
+
+**Code path:** `src/planner/scalar_aggregate_merge.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_pre_optimizer_hook`)
+
 ### Subquery Aggregate Reuse
 
 **Motivation:** TPC-H q18 sums `l_quantity` per order twice. Its `IN` subquery groups all of `lineitem` by `l_orderkey` to keep the orders whose total exceeds 300, and the outer query then joins all of `lineitem` again, the largest table, only to recompute that same total for the few orders the subquery kept.
