@@ -108,7 +108,7 @@ def execute_probe(payload: dict[str, Any], work: pathlib.Path) -> dict[str, Any]
 
             cfg = load_config(payload["config"])
             ev = Evaluator(cfg, session, lambda message: print(message, flush=True))
-            ev.timeout = timeout
+            ev.cpu_timeout = ev.timeout = timeout
             ev.forced_variant = payload.get("variant")
             ev.replay_mode = payload.get("comparison", "multiset")
             ev.variants = {}  # replay only the recorded variant, never a random one

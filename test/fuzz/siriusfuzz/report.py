@@ -19,7 +19,9 @@ from typing import Any
 
 from .classify import SEVERITY, Verdict, normalize_reason
 from .artifacts import write_json
+from . import query_shapes, sqltypes as st
 from .config import FuzzConfig, FUZZ_DIR
+from .query_gen import LONG_CHAIN_TABLES, SCALAR_AGGS_BY_KIND
 
 
 @dataclass
@@ -32,6 +34,7 @@ class QueryRecord:
     reason: str = ""  # short classification text (error reason / setting name)
     detail: str = ""  # comparator detail or full error
     labels: list[str] = field(default_factory=list)
+    generator_tags: list[str] = field(default_factory=list)
     reduced_sql: str | None = None
     reduced_labels: list[str] = field(default_factory=list)
     reduced_reason: str = ""  # error reason reported by the reduced query
@@ -41,9 +44,11 @@ class QueryRecord:
     diffs: list[str] = field(default_factory=list)
     reduction_steps: int = 0
     comparison: str = "multiset"
+    phase_seconds: dict[str, float] = field(default_factory=dict)
     reduced_comparison: str = "multiset"  # mode the reducer accepted reduced_sql under
     evidence: dict[str, Any] = field(default_factory=dict)
     context: dict[str, Any] = field(default_factory=dict)
+    baseline_compared: bool = False
 
 
 @dataclass
@@ -106,7 +111,11 @@ EXTRA_REPRODUCERS = 5  # further query/dataset pairs kept under more/ per findin
 def signature(rec: QueryRecord) -> str:
     """Group errors by reason; keep each distinct mismatch or timeout input apart."""
     v = rec.verdict
-    if v in (Verdict.MISMATCH, Verdict.VARIANT_MISMATCH, Verdict.TIMEOUT):
+    if v in (
+        Verdict.MISMATCH,
+        Verdict.VARIANT_MISMATCH,
+        Verdict.TIMEOUT,
+    ):
         variant = json.dumps(rec.variant, sort_keys=True) if rec.variant else ""
         key = f"{v}|{rec.dataset}|{rec.comparison}|{variant}|{rec.sql}"
     elif v in (
@@ -136,18 +145,30 @@ class Report:
         known_issues: list[KnownIssue],
         seed: int,
         mode: str = "correctness",
+        prior_signatures: set[str] | None = None,
     ):
         self.run_dir = run_dir
         self.cfg = config
         self.known = known_issues
         self.seed = seed
         self.mode = mode
+        self.prior_signatures = prior_signatures or set()
+        self.workers = 1
         self.counts: collections.Counter[str] = collections.Counter()
         self.cpu_error_reasons: collections.Counter[str] = collections.Counter()
         self.findings: dict[str, dict[str, Any]] = {}
         self.feature_stats: collections.Counter[str] = collections.Counter()
+        self.accounting: collections.Counter[str] = collections.Counter()
+        self.accounting_by_worker: dict[int, collections.Counter[str]] = {}
+        self.accounting_by_dataset: dict[str, collections.Counter[str]] = {}
+        self.coverage: dict[str, collections.Counter[str]] = {}
+        self.known_by_feature: collections.Counter[str] = collections.Counter()
+        self.loss_queries: collections.Counter[str] = collections.Counter()
+        self.loss_seconds: collections.Counter[str] = collections.Counter()
         self.started = time.time()
         self.queries = 0
+        self.generated = 0
+        self.compared = 0
         self.status = "complete"
         self.stop_reason = "budget completed"
         self.worker_context: dict[int, dict[str, Any]] = {}
@@ -166,9 +187,27 @@ class Report:
 
     # -- ingestion -------------------------------------------------------------
 
-    def add(self, rec: QueryRecord) -> str | None:
-        """Record a query; returns the finding directory name when a new finding was written."""
+    def _record_query(self, rec: QueryRecord, observed: Verdict) -> None:
         self.queries += 1
+        self.counts[rec.verdict] += 1
+        if rec.baseline_compared:
+            self.compared += 1
+        else:
+            bucket = rec.verdict
+            self.loss_queries[bucket] += 1
+            self.loss_seconds[bucket] += rec.elapsed_cpu + rec.elapsed_gpu
+        self.add_accounting(rec.phase_seconds, rec.worker, rec.dataset)
+        for tag in set(rec.generator_tags):
+            self.coverage.setdefault(tag, collections.Counter())[observed.value] += 1
+            if rec.verdict == Verdict.KNOWN_ISSUE:
+                self.known_by_feature[tag] += 1
+        if observed == Verdict.CPU_ERROR:
+            self.cpu_error_reasons[normalize_reason(rec.reason)] += 1
+        self._log.write(json.dumps(asdict(rec), default=str) + "\n")
+        self._log.flush()
+
+    def add(self, rec: QueryRecord, *, reduction: bool = False) -> str | None:
+        """Save findings from any execution, but budget only generated queries."""
         observed = verdict = Verdict(rec.verdict)
         reason = rec.reason
         issue = None
@@ -179,11 +218,8 @@ class Report:
                 rec.verdict = Verdict.KNOWN_ISSUE.value
                 verdict = Verdict.KNOWN_ISSUE
                 break
-        self.counts[rec.verdict] += 1
-        if verdict == Verdict.CPU_ERROR:
-            self.cpu_error_reasons[normalize_reason(rec.reason)] += 1
-        self._log.write(json.dumps(asdict(rec), default=str) + "\n")
-        self._log.flush()
+        if not reduction:
+            self._record_query(rec, observed)
         if not verdict.is_finding() and verdict != Verdict.KNOWN_ISSUE:
             return None
         # Signed as observed, so distinct issues or reasons with the same labels stay apart.
@@ -219,6 +255,18 @@ class Report:
 
     def add_feature_stats(self, stats: dict[str, int]) -> None:
         self.feature_stats.update(stats)
+
+    def add_accounting(
+        self, stats: dict[str, float], worker: int, dataset: str | None
+    ) -> None:
+        self.accounting.update(stats)
+        self.accounting_by_worker.setdefault(worker, collections.Counter()).update(
+            stats
+        )
+        if dataset:
+            self.accounting_by_dataset.setdefault(
+                dataset, collections.Counter()
+            ).update(stats)
 
     def dataset_path(self, stem: str) -> pathlib.Path:
         return self.run_dir / "datasets" / f"{stem}.sql"
@@ -439,6 +487,13 @@ class Report:
     def finish(self) -> dict[str, Any]:
         self._log.close()
         elapsed = time.time() - self.started
+        for worker in range(self.workers):
+            stats = self.accounting_by_worker.setdefault(worker, collections.Counter())
+            stats["idle_and_unattributed"] = max(0.0, elapsed - sum(stats.values()))
+        self.accounting["idle_and_unattributed"] = sum(
+            stats["idle_and_unattributed"]
+            for stats in self.accounting_by_worker.values()
+        )
         ordered = sorted(
             self.findings.values(),
             key=lambda f: (
@@ -463,9 +518,51 @@ class Report:
             "harness_errors": self.harness_errors,
             "counts": dict(self.counts),
             "findings": ordered,
+            "signatures": {
+                "total": len(ordered),
+                "known": sum(
+                    f["issue"] is not None
+                    or f["name"].rsplit("-", 1)[-1] in self.prior_signatures
+                    for f in ordered
+                ),
+                "new": sum(
+                    f["issue"] is None
+                    and f["name"].rsplit("-", 1)[-1] not in self.prior_signatures
+                    for f in ordered
+                ),
+            },
             "gaps": self.gaps(ordered),
             "cpu_error_reasons": self.cpu_error_reasons.most_common(20),
             "feature_stats": dict(sorted(self.feature_stats.items())),
+            "accounting": {k: round(v, 3) for k, v in sorted(self.accounting.items())},
+            "accounting_by_worker": {
+                str(w): {k: round(v, 3) for k, v in sorted(stats.items())}
+                for w, stats in sorted(self.accounting_by_worker.items())
+            },
+            "accounting_by_dataset": {
+                stem: {k: round(v, 3) for k, v in sorted(stats.items())}
+                for stem, stats in sorted(self.accounting_by_dataset.items())
+            },
+            "coverage": {
+                tag: {
+                    "queries": sum(counts.values()),
+                    "verdicts": dict(counts),
+                    "known_issues": self.known_by_feature[tag],
+                }
+                for tag, counts in sorted(self.coverage.items())
+            },
+            "budget": {
+                "generated": self.generated,
+                "compared": self.compared,
+                "lost_queries": {
+                    **self.loss_queries,
+                    "interrupted": max(0, self.generated - self.queries),
+                },
+                "lost_seconds": {
+                    **{k: round(v, 3) for k, v in self.loss_seconds.items()},
+                    "interrupted": 0,
+                },
+            },
         }
         (self.run_dir / "summary.json").write_text(
             json.dumps(summary, indent=2, default=str)
@@ -568,46 +665,227 @@ class Report:
         lines.append(f"features emitted: {len(summary['feature_stats'])} distinct")
         if never and summary["queries"] >= 100:
             lines.append("WARNING enabled features never emitted: " + ", ".join(never))
+        lines.extend(["", "worker time accounting (seconds; summed across workers):"])
+        for name, seconds in summary["accounting"].items():
+            lines.append(f"  {name:24s} {seconds:9.2f}")
+        lines.append("per worker (CPU/GPU/load/other seconds):")
+        for worker, stats in summary["accounting_by_worker"].items():
+            lines.append(
+                f"  w{worker}: " + ", ".join(f"{k}={v:.2f}" for k, v in stats.items())
+            )
+        lines.append("per dataset (CPU/GPU/load/other seconds):")
+        for stem, stats in summary["accounting_by_dataset"].items():
+            lines.append(
+                f"  {stem}: " + ", ".join(f"{k}={v:.2f}" for k, v in stats.items())
+            )
+        lines.extend(["", "budget and yield:"])
+        budget = summary["budget"]
+        lines.append(f"  generated={budget['generated']} compared={budget['compared']}")
+        for name, n in sorted(budget["lost_queries"].items()):
+            lines.append(
+                f"  {name:24s} {n:6d} queries {budget['lost_seconds'][name]:9.2f}s"
+            )
+        sigs = summary["signatures"]
+        lines.append(
+            f"  signatures: {sigs['total']} total, {sigs['known']} known, {sigs['new']} new"
+        )
+        lines.extend(["", "coverage (queries, per 1000, OK/fallback/other %):"])
+        for tag in _CLAIMED_FEATURES(self.cfg):
+            entry = summary["coverage"].get(tag, {"queries": 0, "verdicts": {}})
+            n = entry["queries"]
+            verdicts = entry["verdicts"]
+            fallback = sum(
+                verdicts.get(k, 0) for k in ("plan_fallback", "runtime_fallback")
+            )
+            other = n - verdicts.get("ok", 0) - fallback
+            denom = n or 1
+            lines.append(
+                f"  {tag:36s} {n:6d} {1000*n/max(summary['queries'],1):7.2f} "
+                f"{100*verdicts.get('ok',0)/denom:5.1f}/"
+                f"{100*fallback/denom:5.1f}/{100*other/denom:5.1f}"
+            )
         return "\n".join(lines) + "\n"
+
+
+def _claimed_joins(cfg: FuzzConfig) -> list[str]:
+    f = cfg.features
+    joins = f.joins
+    if joins.max_tables < 2:
+        return []
+    types = set(joins.types)
+    if f.full_join:
+        types.add("full")
+    if f.cross_join:
+        types.add("cross")
+
+    min_rows = cfg.data.rows[0]
+    bounded_derived = (
+        f.complexity.query > 0 and f.subqueries.max_depth > 0 and f.can_limit
+    )
+    # A forced first self join consumes a slot and both inputs count toward
+    # the next Cartesian bound. A bounded derived start bypasses that choice.
+    forced_self = "inner" in types and joins.self_join and joins.self_join_share == 1
+    inputs = 3 if forced_self else 2
+    pair_fits = bounded_derived or (
+        joins.max_tables >= inputs and min_rows**inputs <= joins.cartesian_max_rows
+    )
+    large = cfg.data.large
+    fact_pair_fits = (
+        large.fraction > 0
+        and joins.max_tables >= inputs
+        and large.fact_rows[0] ** 2 * (min_rows if forced_self else 1)
+        <= joins.cartesian_max_rows
+    )
+    if not (pair_fits or fact_pair_fits):
+        types.discard("cross")
+
+    claimed = [f"join:{jt}" for jt in sorted(types)]
+    inner = "inner" in types
+    if inner and joins.any_join and joins.any_join_share > 0 and pair_fits:
+        claimed.append("join:any")
+    if inner and joins.self_join and joins.self_join_share > 0:
+        claimed.append("join:self")
+    if inner and joins.grouped_inputs and "count_star" in f.aggregates.functions:
+        claimed.append("join:grouped_inputs")
+    if types - {"cross"} and joins.expression_keys:
+        claimed.append("join:expression_keys")
+    if types & {"inner", "left", "right", "full"} and joins.on_filters:
+        claimed.append("join:on_filters")
+    if joins.max_tables >= LONG_CHAIN_TABLES and (
+        types & {"semi", "anti"}
+        or (
+            types & {"inner", "left", "right"}
+            and LONG_CHAIN_TABLES * min_rows <= joins.chain_max_rows
+        )
+    ):
+        claimed.append("join:long_chain")
+    if joins.max_tables >= 3 and joins.star_share > 0 and types - {"cross"}:
+        claimed.append("join:star")
+    return claimed
 
 
 def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
     """Feature counters that must be non-zero for a run of any length, given the config."""
     f = cfg.features
-    claimed = ["where"]
-    if f.aggregates.functions:
+    targeted = query_shapes.enabled(f)
+    if f.targeted_query_share == 1 and targeted:
+        return targeted
+    claimed = ["where", *targeted]
+    # SELECT expressions and predicates start at depth one.
+    compound = f.complexity.scalar > 0 and f.complexity.max_expr_depth > 1
+    sq = f.subqueries
+    nested = sq.max_depth >= 1
+    cte = f.cte.materialized and f.complexity.query > 0
+    set_ops = f.complexity.query > 0 and not (cte and f.complexity.query >= 1)
+    ordinary_aggs = set(f.aggregates.functions) - query_shapes.TEMPLATE_AGGS
+    if ordinary_aggs:
         claimed += ["group_by", "ungrouped_aggregate"]
-    claimed += [f"join:{jt}" for jt in f.joins.types]
-    if f.full_join:
-        claimed.append("join:full")
-    if f.cross_join:
-        claimed.append("join:cross")
-    if f.grouping_sets:
+    if f.aggregates.filter and ordinary_aggs - {"first"}:
+        claimed.append("agg:filter")
+    claimed.extend(_claimed_joins(cfg))
+    if f.grouping_sets and ordinary_aggs:
         claimed.append("grouping_sets")
     if f.order_by.enabled:
         claimed.append("order_by")
-    if f.limit.enabled:
+    if f.can_limit:
         claimed.append("limit")
-    if f.cte.materialized:
+    if cte:
         claimed.append("cte")
     for op, on in (
         ("UNION ALL", f.set_ops.union_all),
         ("UNION", f.set_ops.union),
         ("EXCEPT", f.set_ops.except_),
+        ("EXCEPT ALL", f.set_ops.except_),
         ("INTERSECT", f.set_ops.intersect),
+        ("INTERSECT ALL", f.set_ops.intersect),
     ):
-        if on:
+        if on and (
+            set_ops or (op == "UNION ALL" and "join:repeated_equal" in targeted)
+        ):
             claimed.append(f"setop:{op}")
-    if f.subqueries.exists:
+    if nested and sq.exists and (sq.correlated or sq.uncorrelated_exists):
         claimed.append("subquery:exists")
-    if f.subqueries.in_:
+        claimed.append("subquery:not_exists")
+    if nested and sq.in_:
         claimed.append("subquery:in")
-    if f.subqueries.scalar:
+        claimed.append("subquery:not_in")
+    if (
+        compound
+        and nested
+        and sq.scalar
+        and (sq.correlated or sq.uncorrelated_scalar)
+        and any(
+            ordinary_aggs.intersection(options)
+            for options in SCALAR_AGGS_BY_KIND.values()
+        )
+    ):
         claimed.append("subquery:scalar")
     if f.window_functions:
         claimed.append("window")
     if f.distinct:
         claimed.append("distinct")
+    # Grouping keys, joins and window arguments can bypass _compound.
+    sf = f.scalar_functions
+    window_args = f.window_functions and sf.window_args
+    other_paths = {
+        "upper": ordinary_aggs
+        or window_args
+        or (
+            f.joins.max_tables >= 2 and (f.joins.expression_keys or sf.join_neighbours)
+        ),
+        "round": (ordinary_aggs and f.float_exact_keys) or window_args,
+        "date_arith": False,
+    }
+    for name, independent in other_paths.items():
+        if name in sf.enabled and (
+            independent or (compound and sf.weights.get(name, 1) > 0)
+        ):
+            claimed.append(f"func:{name}")
+    if (
+        f.expressions.case
+        and f.expressions.simple_case
+        and f.complexity.max_expr_depth > 1
+    ):
+        claimed.append("expr:simple_case")
+    for name in (
+        "integer_to_varchar",
+        "decimal_to_integer",
+        "integer_to_decimal",
+        "decimal_to_double",
+        "date_timestamp",
+        "try_cast",
+    ):
+        if compound and f.casts.enabled and getattr(f.casts, name):
+            claimed.append(f"cast_boundary:{name}")
+    if f.aggregates.expression_args:
+        if "sum" in f.aggregates.functions:
+            claimed.append("agg:expression:sum_case")
+        if "count" in f.aggregates.functions:
+            claimed.append("agg:expression:count_case")
+        if {"min", "max"} & set(f.aggregates.functions):
+            claimed.append("agg:expression:cast_minmax")
+    if f.aggregates.hugeint_sum and "sum" in f.aggregates.functions:
+        claimed.append("agg:hugeint_sum")
+    accepted_widths = {
+        "DECIMAL(9,2)",
+        "DECIMAL(9,9)",
+        "DECIMAL(12,2)",
+        "DECIMAL(18,0)",
+        "DECIMAL(18,4)",
+        "DECIMAL(18,18)",
+    }
+    column_types = st.types_from_names(f.types, cfg.types.decimal_widths)
+    for typ in dict.fromkeys(column_types):
+        if typ.name in accepted_widths:
+            claimed.append(f"type:decimal_{typ.precision}_{typ.scale}")
+    if cfg.data.strings.charset == "utf8" and cfg.data.strings.max_len >= 2:
+        claimed.append("type:varchar_utf8")
+    if cfg.data.strings.max_len > 40:
+        claimed.append("type:varchar_long_below_limit")
+    if cfg.data.null_density_extremes:
+        claimed += ["data:all_null_column", "data:no_null_column"]
+    if cfg.types.array:
+        claimed.append("type:array_projection")
     return claimed
 
 
