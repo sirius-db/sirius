@@ -27,6 +27,7 @@
 #include <paimon/metrics.h>
 #include <paimon/read_context.h>
 #include <paimon/table/source/scan_metrics.h>
+#include <paimon/utils/special_field_ids.h>
 #endif
 
 #include <algorithm>
@@ -331,7 +332,7 @@ class planning_pool final : public paimon::MemoryPool {
   {
     std::lock_guard lock(counters_->mutex);
     auto used = counters_->inner->CurrentUsage();
-    if (used > limit_ || bytes > limit_ - used) {
+    if (shrunk_ || used > limit_ || bytes > limit_ - used) {
       if (latch_refusal.load(std::memory_order_relaxed)) refused = true;
       throw paimon_pool_exhausted{};
     }
@@ -371,11 +372,19 @@ class planning_pool final : public paimon::MemoryPool {
     return [c = counters_] { return c->usage(); };
   }
   void seal() { latch_refusal.store(false, std::memory_order_relaxed); }
+  uint64_t shrink_to_current()
+  {
+    std::lock_guard lock(counters_->mutex);
+    shrunk_ = true;
+    limit_  = counters_->inner->CurrentUsage();
+    return limit_;
+  }
   std::atomic<bool> refused{false};
   std::atomic<bool> latch_refusal{true};
 
  private:
   uint64_t limit_;
+  bool shrunk_ = false;
   std::shared_ptr<void> claim_;
   std::shared_ptr<counters> counters_ = std::make_shared<counters>();
 };
@@ -766,6 +775,17 @@ T checked(paimon::Result<T> result, planning_filesystem const& fs)
 }
 }  // namespace
 
+namespace detail {
+planning_pool_handle make_planning_pool(uint64_t limit, std::shared_ptr<void> claim)
+{
+  auto pool = std::make_shared<planning_pool>(limit, std::move(claim));
+  return {pool,
+          [pool] { return pool->refused.load(); },
+          [pool] { pool->seal(); },
+          [pool] { return pool->shrink_to_current(); }};
+}
+}  // namespace detail
+
 struct paimon_plan_owner {
   uint64_t dv_capacity{};
   bool has_index{};
@@ -1131,8 +1151,9 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       path file(name);
       require(file.is_absolute() && file.extension() == ".parquet" &&
                 name.find('\0') == name.npos && file.lexically_normal().native() == name &&
-                size > 12 && rows > 0 && schema == m.schema_id && seen.insert(name).second,
+                size > 12 && rows >= 0 && schema == m.schema_id && seen.insert(name).second,
               "Unsupported Paimon data file");
+      if (rows == 0) declined = true;
       if (file.parent_path() != dir) {
         // A different bucket inside the bound table is inconsistent metadata.
         if (!file.lexically_relative(m.path).string().starts_with("../"))
@@ -1179,11 +1200,16 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   // Retire TableScan scratch before publishing the remaining DV capacity.
   owner->storage = env.filesystem;
   scan.reset();
-  auto const pool_used = pool->CurrentUsage();
-  owner->dv_capacity =
-    pool_used >= env.limits.max_pool_bytes ? 0 : env.limits.max_pool_bytes - pool_used;
-
   check_paimon_stop(stop);
+  if (!owner->has_index && env.shrink_pool) {
+    auto const retained = pool->shrink_to_current();
+    owner->dv_capacity  = 0;
+    env.shrink_pool(retained);
+  } else {
+    auto const pool_used = pool->CurrentUsage();
+    owner->dv_capacity =
+      pool_used >= env.limits.max_pool_bytes ? 0 : env.limits.max_pool_bytes - pool_used;
+  }
   return out;
 }
 }  // namespace sirius::op::scan

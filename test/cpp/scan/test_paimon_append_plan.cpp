@@ -8,6 +8,7 @@
 #include "utils/scoped_temp_directory.hpp"
 
 #include <paimon/fs/file_system_factory.h>
+#include <paimon/memory/memory_pool.h>
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
 #include "op/scan/paimon/dv_index_stream.hpp"
 #include "op/scan/paimon/sdk_read_plan.hpp"
@@ -237,6 +238,19 @@ TEST_CASE("Paimon validates positions even when the entire file is visible", "[p
   CHECK(pack(kind::EXCLUDE, positions{{0, 12}, 2}) == std::vector<uint8_t>{1, 0x10});
 }
 
+struct deferred_mock_part {
+  int32_t field_id;
+  struct literal {
+    paimon::FieldType GetType() const { return paimon::FieldType::BIGINT; }
+    bool IsNull() const { return true; }
+    template <class T>
+    T GetValue() const
+    {
+      return 0;
+    }
+  } value{};
+};
+
 TEST_CASE("Paimon declines lookup merge before requesting a reader schema", "[paimon_append_plan]")
 {
   struct lookup {
@@ -251,6 +265,102 @@ TEST_CASE("Paimon declines lookup merge before requesting a reader schema", "[pa
     auto GetSequenceFieldSchema() const { return GetPrimaryKeySchema(); }
   };
   CHECK_FALSE(physical_read::supports_merge(lookup{}, "k"));
+
+  // Verify deferred DV row-selection admission declines 0-row files without
+  // calling ReadRowSelection() and rejects negative row counts as corrupt.
+  auto make_key_schema = []() -> paimon::Result<std::unique_ptr<ArrowSchema>> {
+    struct holder {
+      std::string meta;
+      ArrowSchema child{};
+      ArrowSchema* child_ptr{&child};
+    };
+    auto* h         = new holder{};
+    auto append_i32 = [&](int32_t v) { h->meta.append(reinterpret_cast<char const*>(&v), 4); };
+    append_i32(1);
+    append_i32(9);
+    h->meta += "paimon.id";
+    append_i32(1);
+    h->meta += "0";
+    h->child.format   = "l";
+    h->child.name     = "k";
+    h->child.metadata = h->meta.data();
+    h->child.flags    = 0;
+    h->child.release  = +[](ArrowSchema* s) { s->release = nullptr; };
+
+    auto root          = std::make_unique<ArrowSchema>();
+    root->format       = "+s";
+    root->name         = "";
+    root->n_children   = 1;
+    root->children     = &h->child_ptr;
+    root->private_data = h;
+    root->release      = +[](ArrowSchema* s) {
+      for (int64_t i = 0; i < s->n_children; ++i)
+        if (s->children[i]->release) s->children[i]->release(s->children[i]);
+      delete static_cast<holder*>(s->private_data);
+      s->release = nullptr;
+    };
+    return root;
+  };
+  struct mock_bitmap {
+    std::vector<int64_t> values;
+    int64_t Cardinality() const { return values.size(); }
+    auto Begin() const { return values.begin(); }
+    auto End() const { return values.end(); }
+  };
+  struct mock_selection {
+    paimon::RowSelection::Type type = paimon::RowSelection::Type::ALL;
+    std::optional<mock_bitmap> bitmap{};
+  };
+  struct mock_caps {
+    bool SupportsMerge(lookup const&) const { return false; }
+  };
+  struct deferred_file {
+    struct meta {
+      int64_t row_count;
+      int64_t schema_id = 0;
+    } m;
+    std::vector<paimon::FieldReadInfo> map{{paimon::FieldReadInfo::Source::FILE, 0}};
+    std::function<paimon::Result<std::unique_ptr<ArrowSchema>>()> schema;
+    auto const& FileMeta() const { return m; }
+    std::string FileFormat() const { return "parquet"; }
+    auto GetFileReadSchema() const { return schema(); }
+    auto const& FieldMapping() const { return map; }
+    paimon::Predicate const* GetPushDownPredicate() const { return nullptr; }
+    paimon::Result<mock_selection> ReadRowSelection() const
+    {
+      throw std::logic_error("deferred DV selection evaluated eagerly");
+    }
+  };
+  struct deferred_split {
+    struct merge_info {
+      lookup merge_spec;
+    };
+    std::vector<deferred_file> files;
+    std::vector<deferred_mock_part> parts;
+    std::function<paimon::Result<std::unique_ptr<ArrowSchema>>()> schema;
+    auto GetReadType() const { return paimon::SplitReadDescriptor::ReadType::RAW_FILE; }
+    merge_info const* GetMergeReadInfo() const { return nullptr; }
+    auto const& Files() const { return files; }
+    auto const& Partition() const { return parts; }
+    auto GetReadSchema() const { return schema(); }
+  };
+  auto admit_deferred = [&](int64_t row_count) {
+    std::vector<deferred_split> splits{
+      {{{deferred_file{
+         {row_count, 0}, {{paimon::FieldReadInfo::Source::FILE, 0}}, make_key_schema}}},
+       {},
+       make_key_schema}};
+    return physical_read::admit(
+      splits, 1, {{0, "k", "BIGINT", false}}, {}, mock_caps{}, false, true, [] {});
+  };
+#ifdef SIRIUS_PAIMON_DV
+  CHECK(admit_deferred(4).has_value());
+#else
+  CHECK_FALSE(admit_deferred(4).has_value());
+#endif
+  CHECK_FALSE(admit_deferred(0).has_value());
+  CHECK_THROWS_WITH(admit_deferred(-1),
+                    Catch::Matchers::ContainsSubstring("Invalid Paimon file row count"));
 }
 
 TEST_CASE("Paimon RAW keeps the grant and checks all writer fields for narrow projections",
@@ -550,7 +660,6 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
       CHECK(min_valid->splits.front().files.front().file_size == 13);
     }
     REQUIRE(p.retained.expired());
-#ifdef SIRIUS_PAIMON_SPLIT_DESCRIPTOR
     {
       auto zero_rows            = original_bytes;
       zero_rows[suffix + 8 + 2] = '\x00';  // row_count = 0
@@ -562,7 +671,6 @@ TEST_CASE("Paimon plans Java uncompressed Avro manifests and enforces the block 
       CHECK_FALSE(declined_zero->owner);
       REQUIRE(p.retained.expired());
     }
-#endif
 
     fs::copy_file(
       p.root / "manifest" / manifest.filename(), manifest, fs::copy_options::overwrite_existing);
@@ -1926,6 +2034,100 @@ TEST_CASE("Paimon credits only unused pool allowance to the host balance", "[pai
   } else {
     finish();
     CHECK(query.available(1).host_bytes == 5);
+  }
+
+  if (!empty && !short_grant) {
+    // Verify planning_pool::seal() isolates execution-phase transient refusals
+    // from the planning-phase sticky refusal latch.
+    auto unsealed = detail::make_planning_pool(64, std::make_shared<int>(1));
+    CHECK_FALSE(unsealed.refused());
+    CHECK_THROWS_AS(unsealed.pool->Malloc(65, 64), paimon_pool_exhausted);
+    CHECK(unsealed.refused());
+
+    auto sealed = detail::make_planning_pool(64, std::make_shared<int>(1));
+    sealed.seal();
+    CHECK_THROWS_AS(sealed.pool->Malloc(65, 64), paimon_pool_exhausted);
+    CHECK_FALSE(sealed.refused());
+    auto* block = sealed.pool->Malloc(64, 64);
+    REQUIRE(block != nullptr);
+    CHECK_FALSE(sealed.refused());
+    sealed.pool->Free(block, 64);
+    CHECK(sealed.pool->CurrentUsage() == 0);
+
+    // Verify direct shrink_pool + planning_pool::shrink_to_current prevents
+    // any post-shrink allocation and returns unused credit to free_host.
+    {
+      budget shrink_budget(256, {4, 4, 4, 4, 4}, {{256, 192, 4}});
+      sm::test::test_reservation_provider shrink_provider;
+      shrink_provider.grant_bytes = 256;
+      sm::preparation_ledger shrink_ledger(shrink_provider);
+      std::array shrink_env{sm::scan_envelope{{}, {256}, true}};
+      REQUIRE(shrink_ledger.admit(shrink_env, sm::memory_space_id(cucascade::memory::Tier::HOST, 0))
+                .deferred);
+      shrink_budget.prepare(shrink_ledger);
+      REQUIRE_THROWS_AS(shrink_budget.shrink_pool(0, 0), std::logic_error);
+      auto pool_lease = shrink_budget.reserve_pool(0, 256);
+      auto managed    = detail::make_planning_pool(256, pool_lease);
+      auto* kept      = managed.pool->Malloc(64, 64);
+      REQUIRE(kept != nullptr);
+      auto const retained_bytes = managed.shrink_to_current();
+      REQUIRE(retained_bytes == 64);
+      CHECK_THROWS_AS(managed.pool->Malloc(1, 64), paimon_pool_exhausted);
+      CHECK_THROWS_AS(managed.pool->Malloc(0, 64), paimon_pool_exhausted);
+      CHECK_THROWS_AS(managed.pool->Realloc(kept, 64, 64, 64), paimon_pool_exhausted);
+      REQUIRE_THROWS_AS(shrink_budget.shrink_pool(0, 257), std::logic_error);
+      shrink_budget.shrink_pool(0, retained_bytes);
+      REQUIRE_THROWS_AS(shrink_budget.shrink_pool(0, retained_bytes), std::logic_error);
+      refuses(paimon_refusal::limit,
+              [&] { shrink_budget.register_plan(0, {192, 4, 192, 1, 0, 65}); });
+    }
+    {
+      budget shrink_budget(256, {4, 4, 4, 4, 4}, {{256, 192, 4}});
+      sm::test::test_reservation_provider shrink_provider;
+      shrink_provider.grant_bytes = 256;
+      sm::preparation_ledger shrink_ledger(shrink_provider);
+      std::array shrink_env{sm::scan_envelope{{}, {256}, true}};
+      REQUIRE(shrink_ledger.admit(shrink_env, sm::memory_space_id(cucascade::memory::Tier::HOST, 0))
+                .deferred);
+      shrink_budget.prepare(shrink_ledger);
+      auto pool_lease = shrink_budget.reserve_pool(0, 256);
+      auto managed    = detail::make_planning_pool(256, pool_lease);
+      auto* kept      = managed.pool->Malloc(64, 64);
+      REQUIRE(kept != nullptr);
+      shrink_budget.shrink_pool(0, managed.shrink_to_current());
+      shrink_budget.register_plan(0, {192, 4, 192, 1});
+      CHECK(shrink_budget.available(0).host_bytes == 192);
+      managed.pool->Free(kept, 64);
+      CHECK(managed.pool->CurrentUsage() == 0);
+    }
+
+    // End-to-end non-DV scan shrinks unused planning_pool allowance back into free_host.
+    planner measure;
+    auto const actual_retained = measure.run()->pool_usage().current_bytes;
+    auto const pool_cap        = measure.env.limits.max_pool_bytes;
+    REQUIRE(actual_retained < pool_cap);
+    auto const floor = pool_cap - actual_retained;
+    budget e2e_budget(pool_cap, {4, 4, 4, 4, 4}, {{pool_cap, floor, 4}});
+    sm::test::test_reservation_provider e2e_provider;
+    e2e_provider.grant_bytes = pool_cap;
+    std::shared_ptr<paimon_append_plan const> shrunk_plan;
+    {
+      sm::preparation_ledger e2e_ledger(e2e_provider);
+      std::array e2e_env{sm::scan_envelope{{}, {pool_cap}, true}};
+      REQUIRE(
+        e2e_ledger.admit(e2e_env, sm::memory_space_id(cucascade::memory::Tier::HOST, 0)).deferred);
+      e2e_budget.prepare(e2e_ledger);
+      measure.env.reserve_pool = [&](uint64_t bytes) { return e2e_budget.reserve_pool(0, bytes); };
+      measure.env.shrink_pool  = [&](uint64_t used) { e2e_budget.shrink_pool(0, used); };
+      shrunk_plan              = measure.run();
+      REQUIRE(shrunk_plan->dv_capacity_bytes() == 0);
+      REQUIRE(shrunk_plan->pool_usage().current_bytes == actual_retained);
+      e2e_budget.register_plan(0, {floor, 4, floor, 1});
+      CHECK(e2e_budget.available(0).host_bytes == floor);
+    }
+    CHECK(e2e_provider.outstanding() == 1);
+    shrunk_plan.reset();
+    CHECK(e2e_provider.outstanding() == 0);
   }
 }
 

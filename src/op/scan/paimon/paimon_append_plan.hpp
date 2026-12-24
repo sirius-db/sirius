@@ -15,13 +15,15 @@
 
 namespace paimon {
 class FileSystem;
+class MemoryPool;
 class SplitReadDescriptor;
 }  // namespace paimon
 namespace sirius::op::scan {
 void check_paimon_stop(scan_manager::preparation_stop_token const&);
 
 // Refusals raised as paimon_planning_error (see #2211):
-// - unsupported: the binding cannot use this planner. Reject it before planning.
+// - unsupported: an unsupported binding (rejected before planning) or a split
+//   or data-file invariant violation found while validating the planned layout.
 // - limit: the same request can never fit. Report it without waiting.
 // - pressure: a transient reservation refusal. A retry needs a fresh budget.
 // A recognized capability gap found during planning returns
@@ -68,7 +70,19 @@ struct paimon_planning_environment {
   paimon_planning_limits limits;
   // Retain a claim from the caller's query budget. Null signals transient pressure.
   std::function<std::shared_ptr<void>(uint64_t)> reserve_pool;
+  // Optional hook to return unused pool bytes once a non-DV plan seals and retires TableScan.
+  std::function<void(uint64_t)> shrink_pool{};
 };
+
+namespace detail {
+struct planning_pool_handle {
+  std::shared_ptr<paimon::MemoryPool> pool;
+  std::function<bool()> refused;
+  std::function<void()> seal;
+  std::function<uint64_t()> shrink_to_current;
+};
+planning_pool_handle make_planning_pool(uint64_t limit, std::shared_ptr<void> claim);
+}  // namespace detail
 
 struct paimon_plan_field {
   int32_t id;

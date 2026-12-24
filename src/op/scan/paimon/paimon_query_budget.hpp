@@ -21,9 +21,10 @@ namespace sirius::op::scan {
 // call prepare() with the same ledger for every slot, then pass reserve_pool()
 // to the planner. register_plan() reserves each scan's largest indivisible
 // unit before any group starts; only the remaining capacity is shared. Unused
-// slot allowance returns to the budget, but an open pool keeps its full grant
-// until its last owner releases it. Credits cover declared sizes only and do
-// not cap physical memory use.
+// slot allowance returns to the budget; an open pool keeps its full grant
+// unless shrink_pool() tightens a sealed non-DV scan to its retained bytes
+// before registration. Credits cover declared sizes only and do not cap
+// physical memory use.
 class paimon_query_budget {
  public:
   struct scan_limit {
@@ -127,6 +128,22 @@ class paimon_query_budget {
     scan.limit.pool_bytes = bytes;
     scan.planned          = true;
     return claim;
+  }
+
+  // Return unused planning-pool credit for a sealed non-DV scan after its
+  // pool limit has been lowered to retained_bytes and before register_plan().
+  // The pool claim stays alive through the last plan or split consumer.
+  void shrink_pool(size_t index, uint64_t retained_bytes) const
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->check_live();
+    auto& scan = state_->slots.at(index);
+    if (!scan.planned || scan.registered || scan.pool_shrunk || scan.pool.expired() ||
+        retained_bytes > scan.limit.pool_bytes)
+      throw std::logic_error("Invalid Paimon planning pool shrink");
+    state_->free_host += scan.limit.pool_bytes - retained_bytes;
+    scan.limit.pool_bytes = retained_bytes;
+    scan.pool_shrunk      = true;
   }
 
   // Before constructing any layouts, charge their combined construction
@@ -396,7 +413,8 @@ class paimon_query_budget {
   struct slot {
     scan_limit limit;
     std::weak_ptr<pool_claim> pool{};
-    bool planned = false, registered = false, pending = false, pending_dv = false;
+    bool planned = false, pool_shrunk = false, registered = false, pending = false,
+         pending_dv = false;
     plan_limit bounds{};
     size_t queued{}, running{}, live{};
     uint64_t layout_peak{}, queued_host{}, host{}, device{}, dv{};
