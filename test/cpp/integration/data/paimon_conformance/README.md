@@ -288,8 +288,12 @@ because `load_paimon_modules()` requires the plug-ins to reside alongside the
 linked `libpaimon.so`. `test/cpp/integration/data/paimon_keyed/tpch.db`
 provides the committed `history` and `mor` fixtures automatically when
 `SIRIUS_PAIMON_KEYED_DB` is unset; set `SIRIUS_PAIMON_KEYED_DB` to an absolute
-database directory to override it, or to `""` to skip the separate signed
-capability case (`NOT RUN`).
+database directory to override it, or pass `SIRIUS_PAIMON_KEYED_DB=""` when
+invoking `run_paimon_sdk_tests.py` directly to skip the separate signed
+capability case (`NOT RUN`). (`test/scripts/paimon_sdk.sh`, the CI native gate,
+treats both unset and empty `SIRIUS_PAIMON_KEYED_DB` as the committed
+`paimon_keyed/tpch.db` directory so an empty CI variable cannot silently skip
+capability qualification.)
 Omit `--descriptor-revisions` only for an instrumented SDK that writes the
 adjacent `.sdk` reader counters at normal exit.
 

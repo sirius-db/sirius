@@ -7,11 +7,19 @@ phase=$1
 probe_descriptor_sdk() {
   local sdk_inc=$1 arrow_inc=$2
   "${CXX:-c++}" -std=c++20 -fsyntax-only -x c++ - -I"$sdk_inc" -I"$arrow_inc" <<'CPP'
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
 #include <arrow/c/abi.h>
 #include <paimon/table/source/split_read_descriptor.h>
 #include <paimon/utils/special_field_ids.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -26,24 +34,50 @@ void sirius_paimon_descriptor_probe(
   paimon::Result<std::unique_ptr<paimon::SplitReadDescriptorBuilder>> builder =
     paimon::SplitReadDescriptorBuilder::Create(std::move(ctx));
   paimon::Result<paimon::SplitReadDescriptor> desc = std::move(builder).value()->Build(split, caps);
-  bool lookup                                      = spec.UseLookupMerge();
-  bool has_dv                                      = spec.HasDeletionVector();
+  paimon::SplitReadDescriptor const& d             = std::move(desc).value();
+  paimon::SplitReadDescriptor::ReadType read_type  = d.GetReadType();
+  paimon::Result<std::unique_ptr<::ArrowSchema>> read_schema = d.GetReadSchema();
+  std::vector<paimon::PartitionValue> const& parts           = d.Partition();
+  std::vector<paimon::FileReadDescriptor> const& files       = d.Files();
+  paimon::MergeReadInfo const* merge_info                    = d.GetMergeReadInfo();
+
+  paimon::MergeEngine engine                                = spec.GetMergeEngine();
+  paimon::Result<std::unique_ptr<::ArrowSchema>> pk_schema  = spec.GetPrimaryKeySchema();
+  paimon::Result<std::unique_ptr<::ArrowSchema>> seq_schema = spec.GetSequenceFieldSchema();
+  paimon::SortOrder sort_order                              = spec.GetSequenceFieldSortOrder();
+  bool ignore_del                                           = spec.IgnoreDelete();
+  bool lookup                                               = spec.UseLookupMerge();
+  bool has_dv                                               = spec.HasDeletionVector();
+
+  static_assert(std::is_same_v<decltype(paimon::RowSelection::bitmap),
+                               std::optional<paimon::RoaringBitmap64>>);
+  paimon::SimpleDataFileMeta const& meta                = file.FileMeta();
+  std::string const& fmt                                = file.FileFormat();
   paimon::Result<std::unique_ptr<::ArrowSchema>> schema = file.GetFileReadSchema();
   std::vector<paimon::FieldReadInfo> const& mapping     = file.FieldMapping();
+  paimon::Predicate const* pred                         = file.GetPushDownPredicate();
   paimon::Result<paimon::RowSelection> selection        = file.ReadRowSelection();
-  static_assert(std::is_same_v<
-                std::remove_cvref_t<decltype(std::declval<paimon::RowSelection const&>().bitmap)>,
-                std::optional<paimon::RoaringBitmap64>>);
-  auto seq_id  = paimon::SpecialFieldIds::SEQUENCE_NUMBER;
-  auto kind_id = paimon::SpecialFieldIds::VALUE_KIND;
-  (void)desc;
+  static_assert(paimon::SpecialFieldIds::SEQUENCE_NUMBER > paimon::SpecialFieldIds::VALUE_KIND &&
+                paimon::SpecialFieldIds::VALUE_KIND >
+                  paimon::SpecialFieldIds::SYSTEM_FIELD_ID_START);
+  (void)read_type;
+  (void)read_schema;
+  (void)parts;
+  (void)files;
+  (void)merge_info;
+  (void)engine;
+  (void)pk_schema;
+  (void)seq_schema;
+  (void)sort_order;
+  (void)ignore_del;
   (void)lookup;
   (void)has_dv;
+  (void)meta;
+  (void)fmt;
   (void)schema;
   (void)mapping;
+  (void)pred;
   (void)selection;
-  (void)seq_id;
-  (void)kind_id;
 }
 CPP
 }
@@ -114,12 +148,13 @@ if [[ "$phase" == build || "$phase" == test ]]; then
     inputs+=("$planning")
   fi
   if [[ ${PAIMON_NATIVE:-0} == 1 || -n "$(git ls-tree -r --name-only HEAD -- "$keyed_root")" ]]; then
-    git ls-files --error-unmatch -- "$keyed_root/manifest.sha256" >/dev/null
+    git ls-files --error-unmatch -- "$keyed_root/manifest.sha256" "$keyed_root/README.md" >/dev/null
     for table in "$keyed"/{history,mor}; do
-      git ls-files --error-unmatch -- "$table"/{schema/schema-0,snapshot/LATEST,snapshot/snapshot-1} \
+      git ls-files --error-unmatch -- "$table"/{schema/schema-0,snapshot/EARLIEST,snapshot/LATEST} \
         "$table"/bucket-*/data-*.parquet "$table"/manifest/manifest-* >/dev/null
     done
-    git ls-files --error-unmatch -- "$keyed/history/snapshot/snapshot-4" \
+    git ls-files --error-unmatch -- "$keyed"/history/snapshot/snapshot-{1,2,3,4,5,6} \
+      "$keyed"/mor/snapshot/snapshot-{1,2,3,4} \
       "$keyed/history/index/index-"* "$keyed/history/manifest/index-manifest-"* >/dev/null
     (
       cd "$keyed_root"
@@ -309,6 +344,9 @@ elif [[ "$phase" == test ]]; then
   if [[ ${PAIMON_NATIVE:-0} == 1 ]]; then
     test -n "$session"
     test -f "$runtime/physical-read-plan"
+    # Force the committed keyed fixtures when SIRIUS_PAIMON_KEYED_DB is unset or empty so
+    # CI cannot silently skip [paimon_signed_capabilities]; pass "" directly to
+    # run_paimon_sdk_tests.py only for manual local opt-out.
     export SIRIUS_PAIMON_KEYED_DB="${SIRIUS_PAIMON_KEYED_DB:-$(realpath "$keyed")}"
     args+=(--read-plan --descriptor-revisions "$runtime/descriptor-revisions.json")
     if [[ -f "$runtime/build-revisions.txt" ]]; then

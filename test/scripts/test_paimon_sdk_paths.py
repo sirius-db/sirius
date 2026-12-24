@@ -281,12 +281,19 @@ class FixtureTests(unittest.TestCase):
         )
         manifest = keyed_root / "manifest.sha256"
         self.assertTrue(manifest.is_file())
+        self.assertTrue((keyed_root / "README.md").is_file())
         listed = {}
         for line in manifest.read_text().splitlines():
             sha, rel = line.split("  ", 1)
             listed[rel] = sha
-        self.assertTrue((keyed_root / "tpch.db/history/snapshot/snapshot-4").is_file())
-        self.assertTrue((keyed_root / "tpch.db/mor/snapshot/snapshot-1").is_file())
+        for snap in range(1, 7):
+            self.assertTrue(
+                (keyed_root / f"tpch.db/history/snapshot/snapshot-{snap}").is_file()
+            )
+        for snap in range(1, 5):
+            self.assertTrue(
+                (keyed_root / f"tpch.db/mor/snapshot/snapshot-{snap}").is_file()
+            )
         actual = {
             str(path.relative_to(keyed_root)): hashlib.sha256(
                 path.read_bytes()
@@ -302,19 +309,33 @@ class FixtureTests(unittest.TestCase):
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 struct ArrowSchema;
 namespace paimon {
 template <class T> struct Result {
   bool ok() const;
+  T& value() &;
+  const T& value() const&;
   T value() &&;
 };
+enum class MergeEngine { DEDUPLICATE };
+enum class SortOrder { ASCENDING };
 struct ReadContext {};
 struct Split {};
+struct SimpleDataFileMeta {};
+class Predicate {};
 struct RoaringBitmap64 {};
+struct PartitionValue {};
+struct MergeReadInfo;
 class FileReadDescriptor;
 class MergeSpec {
  public:
+  MergeEngine GetMergeEngine() const;
+  Result<std::unique_ptr<::ArrowSchema>> GetPrimaryKeySchema() const;
+  Result<std::unique_ptr<::ArrowSchema>> GetSequenceFieldSchema() const;
+  SortOrder GetSequenceFieldSortOrder() const;
+  bool IgnoreDelete() const;
   bool UseLookupMerge() const;
   bool HasDeletionVector() const;
 };
@@ -327,11 +348,25 @@ struct RowSelection {
 };
 class FileReadDescriptor {
  public:
+  const SimpleDataFileMeta& FileMeta() const;
+  const std::string& FileFormat() const;
   Result<std::unique_ptr<::ArrowSchema>> GetFileReadSchema() const;
   const std::vector<FieldReadInfo>& FieldMapping() const;
+  const Predicate* GetPushDownPredicate() const;
   Result<RowSelection> ReadRowSelection() const;
 };
-class SplitReadDescriptor {};
+class SplitReadDescriptor {
+ public:
+  enum class ReadType { TABLE_READ, RAW_FILE, MERGE_FILE };
+  ReadType GetReadType() const;
+  Result<std::unique_ptr<::ArrowSchema>> GetReadSchema() const;
+  const std::vector<PartitionValue>& Partition() const;
+  const std::vector<FileReadDescriptor>& Files() const;
+  const MergeReadInfo* GetMergeReadInfo() const;
+};
+struct MergeReadInfo {
+  MergeSpec merge_spec;
+};
 class SplitReadDescriptorBuilder {
  public:
   static Result<std::unique_ptr<SplitReadDescriptorBuilder>> Create(
@@ -342,6 +377,12 @@ class SplitReadDescriptorBuilder {
 };
 }  // namespace paimon
 """
+        special_header = (
+            "namespace paimon { struct SpecialFieldIds {"
+            " static constexpr int SYSTEM_FIELD_ID_START = 2147483547;"
+            " static constexpr int SEQUENCE_NUMBER = 2147483646;"
+            " static constexpr int VALUE_KIND = 2147483645; }; }\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sdk_inc = root / "sdk/include"
@@ -353,11 +394,7 @@ class SplitReadDescriptorBuilder {
             special_file.parent.mkdir(parents=True)
             abi_file.parent.mkdir(parents=True)
             abi_file.write_text("struct ArrowSchema { const char* format; };\n")
-            special_file.write_text(
-                "namespace paimon { struct SpecialFieldIds {"
-                " static constexpr int SEQUENCE_NUMBER = 2147483646;"
-                " static constexpr int VALUE_KIND = 2147483645; }; }\n"
-            )
+            special_file.write_text(special_header)
             desc_file.write_text(header)
 
             def probe():
@@ -372,8 +409,16 @@ class SplitReadDescriptorBuilder {
             for broken in (
                 header.replace("std::optional<RoaringBitmap64> bitmap;", "RoaringBitmap64 bitmap;"),
                 header.replace("bool UseLookupMerge() const;", ""),
+                header.replace("bool HasDeletionVector() const;", ""),
+                header.replace("SortOrder GetSequenceFieldSortOrder() const;", ""),
+                header.replace("const MergeReadInfo* GetMergeReadInfo() const;", ""),
                 header.replace("Result<RowSelection> ReadRowSelection() const;", ""),
                 header.replace("Create(", "LegacyCreate("),
             ):
                 desc_file.write_text(broken)
                 self.assertNotEqual(probe().returncode, 0)
+            desc_file.write_text(header)
+            special_file.write_text(
+                special_header.replace("2147483547", "2147483647")
+            )
+            self.assertNotEqual(probe().returncode, 0)

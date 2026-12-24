@@ -596,22 +596,21 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                 )
                 self.assertFalse((root / "summary").exists())
             elif mode == "physical-ci-revisions-pass":
-                for group in ("pair", "history"):
-                    if list((reports / group).glob("run-*/report.json")):
-                        (attempt,) = (reports / group).glob("run-*/report.json")
-                        self.assertTrue((attempt.parent / "build-revisions.txt").is_file())
-                        report = json.loads(attempt.read_text())
-                        self.assertEqual(report["state"], "PASS", report)
-                        self.assertEqual(report["sdk_mode"], "descriptor")
-                        self.assertEqual(report["direct_decode"], "PASS")
-                        self.assertEqual(
-                            report["loaded_module_identity"]["state"], "PASS"
-                        )
-                        self.assertEqual(
-                            report["ci_build"],
-                            {"event": "pull_request", "revisions": expected_ci_revs},
-                        )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for group in ("pair", "history"):
+                    (attempt,) = (reports / group).glob("run-*/report.json")
+                    self.assertTrue((attempt.parent / "build-revisions.txt").is_file())
+                    report = json.loads(attempt.read_text())
+                    self.assertEqual(report["state"], "PASS", report)
+                    self.assertEqual(report["sdk_mode"], "descriptor")
+                    self.assertEqual(report["direct_decode"], "PASS")
+                    self.assertEqual(
+                        report["loaded_module_identity"]["state"], "PASS"
+                    )
+                    self.assertEqual(
+                        report["ci_build"],
+                        {"event": "pull_request", "revisions": expected_ci_revs},
+                    )
                 self.assertIn("Direct pair and history passed", result.stdout)
                 self.assertTrue((root / "summary").is_file())
             elif mode == "physical-ci-revisions-mismatch":
