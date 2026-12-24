@@ -2367,9 +2367,9 @@ void SiriusExtension::InitialGPUConfigs(DBConfig& config, const sirius::operator
 
   config.AddExtensionOption(
     "enable_partition_coalesce",
-    "A/B switch: at partition-layout resolution, run hash-routed PARTITION -> CONCAT pairs as a "
-    "single PARTITION_COALESCE (single-destination, broadcast/local, CONCAT ALL and standalone "
-    "partitions always stay regular; off by default)",
+    "A/B switch: let hash-routed join-side PARTITIONs claim and hash-partition groups of input "
+    "batches (PARTITION_COALESCE); single-destination, broadcast/local, CONCAT ALL and standalone "
+    "partitions always stay regular; off by default",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(sirius::operator_params{}.enable_partition_coalesce),
     SetEnablePartitionCoalesce);

@@ -38,9 +38,18 @@
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
+#include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/operator/logical_comparison_join.hpp>
+#include <helper/type_conversions.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
+#include <op/sirius_physical_hash_join.hpp>
+#include <op/sirius_physical_operator.hpp>
+#include <pipeline/sirius_pipeline.hpp>
+#include <sirius_config.hpp>
 #include <utils/utils.hpp>
 
+#include <atomic>
+#include <numeric>
 #include <optional>
 #include <type_traits>
 
@@ -76,11 +85,29 @@ inline std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> initia
   return manager;
 }
 
-inline cucascade::memory::memory_space* get_default_gpu_space()
+/// @brief Process-wide memory manager shared by get_default_gpu_space / get_default_host_space.
+inline sirius::memory::sirius_memory_reservation_manager& get_default_memory_manager()
 {
   static auto manager = initialize_memory_manager();
-  return const_cast<cucascade::memory::memory_space*>(
-    manager->get_memory_space(cucascade::memory::Tier::GPU, 0));
+  return *manager;
+}
+
+inline cucascade::memory::memory_space* get_default_gpu_space()
+{
+  return get_default_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
+}
+
+/// @brief Host space of the shared manager (host id 0, else the first host space; may be null).
+inline cucascade::memory::memory_space* get_default_host_space()
+{
+  auto& manager = get_default_memory_manager();
+  const cucascade::memory::memory_space* host =
+    manager.get_memory_space(cucascade::memory::Tier::HOST, 0);
+  if (host == nullptr) {
+    auto host_spaces = manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    if (!host_spaces.empty()) { host = host_spaces.front(); }
+  }
+  return const_cast<cucascade::memory::memory_space*>(host);
 }
 inline rmm::device_async_resource_ref get_resource_ref(cucascade::memory::memory_space& space)
 {
@@ -149,21 +176,22 @@ inline std::vector<T> copy_column_to_host(const cudf::column_view& col)
     std::vector<std::string> host;
     if (col.size() == 0) { return host; }
     cudf::strings_column_view str_col(col);
-    std::vector<cudf::size_type> offsets(col.size() + 1);
-    cudaMemcpy(offsets.data(),
-               str_col.offsets().data<cudf::size_type>(),
-               (col.size() + 1) * sizeof(cudf::size_type),
-               cudaMemcpyDeviceToHost);
-    std::vector<char> chars(offsets.back());
+    // The offsets child is not sliced with the parent: row i of a sliced column is
+    // offsets[offset() + i]. Offsets may be INT32 or INT64 (large strings).
+    auto const offsets     = sirius::scan_test_utils::copy_string_offsets(str_col.offsets());
+    auto const first       = offsets[col.offset()];
+    auto const chars_bytes = offsets[col.offset() + col.size()] - first;
+    std::vector<char> chars(static_cast<std::size_t>(chars_bytes));
     if (!chars.empty()) {
       cudaMemcpy(chars.data(),
-                 str_col.chars_begin(cudf::get_default_stream()),
-                 offsets.back(),
+                 str_col.chars_begin(cudf::get_default_stream()) + first,
+                 chars.size(),
                  cudaMemcpyDeviceToHost);
     }
     host.reserve(col.size());
     for (cudf::size_type i = 0; i < col.size(); ++i) {
-      host.emplace_back(chars.data() + offsets[i], chars.data() + offsets[i + 1]);
+      host.emplace_back(chars.data() + (offsets[col.offset() + i] - first),
+                        chars.data() + (offsets[col.offset() + i + 1] - first));
     }
     return host;
   } else {
@@ -491,6 +519,142 @@ inline std::shared_ptr<cucascade::data_batch> make_two_column_batch(
     std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream);
   auto batch_id = ::sirius::get_next_batch_id();
   return cucascade::data_batch::make(batch_id, std::move(gpu_repr));
+}
+
+//===----------------------------------------------------------------------===//
+// Bare operator-tree fixtures (no pipelines are built)
+//===----------------------------------------------------------------------===//
+
+/// @brief Depth-first, root-first numbering of a bare operator tree, standing in for
+/// pipeline::assign_operator_ids in fixtures that never build pipelines. Operator code reads
+/// get_operator_id(), which rejects the unassigned sentinel.
+inline void number_operator_tree(sirius::op::sirius_physical_operator& op, size_t& next_id)
+{
+  op.operator_id = next_id++;
+  for (auto& child : op.children) {
+    if (child) { number_operator_tree(*child, next_id); }
+  }
+}
+
+/// @brief Logical type list holding a single INTEGER.
+inline duckdb::vector<sirius::logical_type> int32_types()
+{
+  return sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+}
+
+/// @brief A childless single-INTEGER PROJECTION, used as a join child or pipeline producer.
+inline duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_int32_projection(
+  duckdb::idx_t estimated_cardinality = 0)
+{
+  return duckdb::make_uniq<sirius::op::sirius_physical_operator>(
+    sirius::op::SiriusPhysicalOperatorType::PROJECTION, int32_types(), estimated_cardinality);
+}
+
+/**
+ * @brief Owns the LogicalComparisonJoin and the hash join built from it. The logical join must
+ * outlive the hash join, which stores its types by reference.
+ */
+struct int_hash_join_fixture {
+  duckdb::unique_ptr<duckdb::LogicalComparisonJoin> logical_join;
+  duckdb::unique_ptr<sirius::op::sirius_physical_hash_join> hash_join;
+};
+
+/**
+ * @brief A numbered hash join with one INTEGER equality condition on column 0 of both sides; both
+ * children are single-INTEGER projections.
+ *
+ * @param join_type Join type (INNER, LEFT, RIGHT, ...).
+ * @param output_types Logical output types of the join.
+ * @param hash_partition_bytes Partition sizing bytes handed to the hash join.
+ */
+inline int_hash_join_fixture make_int_equi_hash_join(
+  duckdb::JoinType join_type,
+  duckdb::vector<duckdb::LogicalType> output_types = {duckdb::LogicalType::INTEGER},
+  uint64_t hash_partition_bytes                    = sirius::config::DEFAULT_HASH_PARTITION_BYTES)
+{
+  int_hash_join_fixture fixture;
+  fixture.logical_join        = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(join_type);
+  fixture.logical_join->types = std::move(output_types);
+
+  duckdb::vector<duckdb::JoinCondition> conditions;
+  duckdb::JoinCondition cond;
+  cond.left  = duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::INTEGER, 0);
+  cond.right = duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::INTEGER, 0);
+  cond.comparison = duckdb::ExpressionType::COMPARE_EQUAL;
+  conditions.push_back(std::move(cond));
+
+  fixture.hash_join = duckdb::make_uniq<sirius::op::sirius_physical_hash_join>(
+    *fixture.logical_join,
+    make_int32_projection(),
+    make_int32_projection(),
+    sirius::wrap_join_conditions(std::move(conditions)),
+    join_type,
+    duckdb::vector<duckdb::idx_t>{},  // left_projection_map (empty = all)
+    duckdb::vector<duckdb::idx_t>{},  // right_projection_map (empty = all)
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{}),  // delim_types
+    1000,                                                            // estimated_cardinality
+    nullptr,                                                         // pushdown_info
+    sirius::config::DEFAULT_MAX_BUILD_HASH_TABLE_BYTES,
+    sirius::op::dynamic_filter_publish_plan{},
+    hash_partition_bytes);
+
+  size_t next_id = 0;
+  number_operator_tree(*fixture.hash_join, next_id);
+  return fixture;
+}
+
+/// @brief A pipeline whose is_pipeline_finished() is set by the test (thread-safe).
+class finishable_mock_pipeline : public sirius::pipeline::sirius_pipeline {
+ public:
+  explicit finishable_mock_pipeline(const sirius::pipeline::pipeline_build_context& ctx)
+    : sirius_pipeline(ctx)
+  {
+  }
+
+  void set_finished(bool finished) { _finished.store(finished); }
+
+  bool is_pipeline_finished() const override { return _finished.load(); }
+
+ private:
+  std::atomic<bool> _finished{false};
+};
+
+//===----------------------------------------------------------------------===//
+// Small batch helpers
+//===----------------------------------------------------------------------===//
+
+/// @brief Single INT32 column batch holding `rows` consecutive values starting at `start`.
+inline std::shared_ptr<cucascade::data_batch> make_int32_batch(
+  cucascade::memory::memory_space& space, std::size_t rows, int32_t start)
+{
+  std::vector<int32_t> values(rows);
+  std::iota(values.begin(), values.end(), start);
+  return make_numeric_batch<int32_t>(space, values, cudf::type_id::INT32);
+}
+
+/// @brief In-memory size of a batch's current representation.
+inline uint64_t batch_bytes(const std::shared_ptr<cucascade::data_batch>& batch)
+{
+  return static_cast<uint64_t>(batch->to_read_only().get_data()->get_size_in_bytes());
+}
+
+// INT32 batch row counts for size-threshold tests: a small batch, a batch whose size is the
+// target (see target_batch_bytes), and one above it.
+constexpr std::size_t small_batch_rows  = 100;
+constexpr std::size_t target_batch_rows = 1000;
+constexpr std::size_t big_batch_rows    = 2000;
+
+/// @brief Size in bytes of a target_batch_rows INT32 batch in `space`.
+inline uint64_t target_batch_bytes(cucascade::memory::memory_space& space)
+{
+  return batch_bytes(make_int32_batch(space, target_batch_rows, 0));
+}
+
+/// @brief The batches of an operator's pipelineable input/output (throws on another data kind).
+inline const std::vector<std::shared_ptr<cucascade::data_batch>>& out_batches(
+  const sirius::op::operator_data& data)
+{
+  return dynamic_cast<const sirius::op::pipelineable_operator_data&>(data).get_data_batches();
 }
 
 }  // namespace sirius::test::operator_utils

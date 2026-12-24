@@ -60,11 +60,9 @@ std::optional<std::size_t> extract_bound_ref_index(const duckdb::Expression& exp
   return std::nullopt;
 }
 
-uint64_t ro_batch_bytes(const cucascade::read_only_data_batch& ro)
-{
-  auto const* data = ro.get_data();
-  return data ? static_cast<uint64_t>(data->get_size_in_bytes()) : 0;
-}
+/// Floor of the coalesce group limit: OOM halving never drops below it, so a single batch is
+/// always claimable.
+constexpr uint64_t min_coalesce_group_limit_bytes = 1;
 
 /// Upper bound on the rows of one batch, for the cudf::size_type group bound. GPU batches report
 /// their exact row count; other tiers expose no cheap count, so their byte size (>= rows for any
@@ -84,7 +82,34 @@ bool same_memory_space(const cucascade::memory::memory_space* a,
                        const cucascade::memory::memory_space* b)
 {
   if (a == nullptr || b == nullptr) { return a == b; }
-  return a->get_tier() == b->get_tier() && a->get_device_id() == b->get_device_id();
+  return *a == *b;
+}
+
+/// One queued batch's claim-planning inputs: size, row upper bound, memory space.
+struct coalesce_candidate {
+  uint64_t batch_id;
+  uint64_t bytes;
+  uint64_t rows;
+  const cucascade::memory::memory_space* space;
+};
+
+/// The batch's candidate entry. Non-blocking reads (`blocking == false`) return nullopt for a batch
+/// that cannot be read now: callers hold the partition `lock`, so while upstream streams a batch
+/// being spilled is skipped (it stays queued for a later plan) rather than stalling the lock. The
+/// end-of-input flush reads blocking, so a READY hint on a non-empty repo always yields a claim.
+std::optional<coalesce_candidate> read_coalesce_candidate(uint64_t batch_id,
+                                                          cucascade::data_batch& batch,
+                                                          bool blocking)
+{
+  if (blocking) {
+    auto ro = batch.to_read_only();
+    return coalesce_candidate{
+      batch_id, sirius::get_size_in_bytes(ro), ro_batch_row_bound(ro), ro.get_memory_space()};
+  }
+  auto ro = batch.try_to_read_only();
+  if (!ro) { return std::nullopt; }
+  return coalesce_candidate{
+    batch_id, sirius::get_size_in_bytes(*ro), ro_batch_row_bound(*ro), ro->get_memory_space()};
 }
 
 }  // namespace
@@ -326,23 +351,16 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute_coalesce(
                             pending, pending - 1, std::memory_order_relaxed)) {}
     if (pending > 0) { throw rmm::out_of_memory("injected coalesce OOM (test hook)"); }
 
-    if (input_batches.size() == 1) {
-      partitioned_results = gpu_partition_impl::hash_partition(input_batches[0],
-                                                               _partition_keys,
-                                                               _partition_key_cast_types,
-                                                               _num_partitions.value(),
-                                                               stream,
-                                                               *space,
-                                                               batch_telemetry());
-    } else {
-      partitioned_results = gpu_partition_impl::hash_partition_coalesce(input_batches,
-                                                                        _partition_keys,
-                                                                        _partition_key_cast_types,
-                                                                        _num_partitions.value(),
-                                                                        stream,
-                                                                        *space,
-                                                                        batch_telemetry());
-    }
+    // Every COALESCE task, k == 1 included, takes the same path: one peak-memory profile (columns
+    // released as they are consumed) for the shared memory history, and routing identical to
+    // hash_partition() by contract.
+    partitioned_results = gpu_partition_impl::hash_partition_coalesce(input_batches,
+                                                                      _partition_keys,
+                                                                      _partition_key_cast_types,
+                                                                      _num_partitions.value(),
+                                                                      stream,
+                                                                      *space,
+                                                                      batch_telemetry());
   } catch (const rmm::out_of_memory&) {
     // Later claims form smaller groups; the reschedule path retries this same input. The frozen
     // mode never changes.
@@ -357,7 +375,9 @@ void sirius_physical_partition::shrink_coalesce_group_limit() noexcept
 {
   uint64_t current = _coalesce_group_limit_bytes.load(std::memory_order_relaxed);
   while (!_coalesce_group_limit_bytes.compare_exchange_weak(
-    current, std::max<uint64_t>(current / 2, 1), std::memory_order_relaxed)) {}
+    current,
+    std::max<uint64_t>(current / 2, min_coalesce_group_limit_bytes),
+    std::memory_order_relaxed)) {}
   _stat_oom_shrinks.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -650,7 +670,8 @@ void sirius_physical_partition::freeze_execution_mode_locked()
   _execution_mode = select_partition_execution_mode(in);
   if (_execution_mode == partition_execution_mode::COALESCE) {
     _coalesce_target_bytes = target;
-    _coalesce_group_limit_bytes.store(std::max<uint64_t>(target, 1), std::memory_order_relaxed);
+    _coalesce_group_limit_bytes.store(std::max<uint64_t>(target, min_coalesce_group_limit_bytes),
+                                      std::memory_order_relaxed);
     for (auto* concat : following_concats) {
       concat->enable_sized_batch_forwarding();
     }
@@ -663,33 +684,66 @@ void sirius_physical_partition::freeze_execution_mode_locked()
                    _broadcast);
 }
 
+sirius_physical_partition::coalesce_group_plan
+sirius_physical_partition::plan_coalesce_group_locked(bool flush) const
+{
+  auto* repo        = ports.at("default")->repo;
+  auto const limit  = _coalesce_group_limit_bytes.load(std::memory_order_relaxed);
+  auto const target = _coalesce_target_bytes;
+
+  // One open group per memory space, each seeded at that space's first non-sized candidate and
+  // grown in repo order. Groups are only planned here; nothing is popped.
+  struct open_group {
+    const cucascade::memory::memory_space* space;
+    coalesce_group_plan plan;
+    uint64_t bytes;
+    uint64_t rows;
+  };
+  std::vector<open_group> groups;
+
+  for (auto batch_id : repo->get_batch_ids(0)) {
+    auto batch = repo->get_data_batch_by_id(batch_id, 0);
+    if (!batch) { continue; }  // concurrently drained
+    auto const c = read_coalesce_candidate(batch_id, *batch, /*blocking=*/flush);
+    if (!c) { continue; }
+
+    if (c->bytes >= target) {
+      // A sized batch is a complete group by itself. When flushing, it is the group only if it
+      // is the seed; an open group never mixes it in.
+      if (!flush || groups.empty()) { return coalesce_group_plan{{c->batch_id}, true}; }
+      continue;
+    }
+    auto it = std::find_if(groups.begin(), groups.end(), [&](const open_group& g) {
+      return same_memory_space(g.space, c->space);
+    });
+    if (it == groups.end()) {
+      // Flushing plans only the group seeded at the first candidate: other spaces wait.
+      if (flush && !groups.empty()) { continue; }
+      groups.push_back(
+        open_group{c->space, coalesce_group_plan{{c->batch_id}, false}, c->bytes, c->rows});
+      it = std::prev(groups.end());
+    } else if (it->bytes + c->bytes > limit || it->rows + c->rows > _coalesce_row_limit) {
+      // Same-space overflow of the byte or row bound: the group is complete without this batch.
+      it->plan.complete = true;
+      return std::move(it->plan);
+    } else {
+      it->plan.batch_ids.push_back(c->batch_id);
+      it->bytes += c->bytes;
+      it->rows += c->rows;
+    }
+    if (it->bytes >= limit) {
+      it->plan.complete = true;
+      return std::move(it->plan);
+    }
+  }
+  // No complete group. Flushing returns the (undersized) group seeded at the first candidate.
+  if (flush && !groups.empty()) { return std::move(groups.front().plan); }
+  return {};
+}
+
 bool sirius_physical_partition::coalesce_group_ready_locked() const
 {
-  auto* repo       = ports.begin()->second->repo;
-  auto batch_ids   = repo->get_batch_ids(0);
-  auto const limit = _coalesce_group_limit_bytes.load(std::memory_order_relaxed);
-  std::vector<std::pair<const cucascade::memory::memory_space*, uint64_t>> space_bytes;
-  for (auto batch_id : batch_ids) {
-    auto batch = repo->get_data_batch_by_id(batch_id, 0);
-    if (!batch) { continue; }
-    // Non-blocking: a batch another reader holds is skipped rather than waited on under `lock`.
-    auto ro = batch->try_to_read_only();
-    if (!ro) { continue; }
-    auto const bytes = ro_batch_bytes(*ro);
-    if (bytes >= _coalesce_target_bytes) { return true; }  // (a) sized batch
-    auto const* space = ro->get_memory_space();
-    auto it           = std::find_if(space_bytes.begin(), space_bytes.end(), [&](auto const& e) {
-      return same_memory_space(e.first, space);
-    });
-    if (it == space_bytes.end()) {
-      space_bytes.emplace_back(space, bytes);
-      it = std::prev(space_bytes.end());
-    } else {
-      it->second += bytes;
-    }
-    if (it->second >= limit) { return true; }  // (b) one space holds a full group
-  }
-  return false;
+  return plan_coalesce_group_locked(/*flush=*/false).complete;
 }
 
 std::unique_ptr<operator_data> sirius_physical_partition::claim_coalesce_group_locked()
@@ -700,105 +754,26 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_coalesce_group_l
                              std::to_string(this->get_operator_id()) +
                              ": coalesce claim found no default repo");
   }
-  auto* port        = port_it->second;
-  auto* repo        = port->repo;
-  auto const limit  = _coalesce_group_limit_bytes.load(std::memory_order_relaxed);
-  auto const target = _coalesce_target_bytes;
+  auto* port = port_it->second;
+  auto* repo = port->repo;
 
-  // Snapshot the repo in order (size, row bound, memory space), without popping anything.
-  struct candidate {
-    uint64_t batch_id;
-    uint64_t bytes;
-    uint64_t rows;
-    const cucascade::memory::memory_space* space;
-  };
-  std::vector<candidate> candidates;
-  for (auto batch_id : repo->get_batch_ids(0)) {
-    auto batch = repo->get_data_batch_by_id(batch_id, 0);
-    if (!batch) { continue; }  // concurrently drained
-    auto ro = batch->to_read_only();
-    candidates.push_back(
-      {batch_id, ro_batch_bytes(ro), ro_batch_row_bound(ro), ro.get_memory_space()});
-  }
-
-  // Plan the group seeded at candidates[seed]. A sized seed (>= target) is a complete group by
-  // itself. Otherwise later same-space, non-sized batches are added in repo order while
-  // Σ bytes <= limit and Σ rows <= row limit; other-space batches are skipped (left for a later
-  // group) and sized batches are never mixed in. The group is complete when the walk stopped on a
-  // same-space overflow (byte or row bound) or Σ bytes reached the limit.
-  struct group_plan {
-    std::vector<uint64_t> batch_ids;
-    bool complete{false};
-  };
-  auto plan_from = [&](std::size_t seed) {
-    group_plan plan;
-    auto const& first = candidates[seed];
-    plan.batch_ids.push_back(first.batch_id);
-    if (first.bytes >= target) {
-      plan.complete = true;
-      return plan;
-    }
-    uint64_t group_bytes = first.bytes;
-    uint64_t group_rows  = first.rows;
-    for (std::size_t i = seed + 1; i < candidates.size(); ++i) {
-      auto const& c = candidates[i];
-      if (!same_memory_space(c.space, first.space)) { continue; }
-      if (c.bytes >= target) { continue; }
-      if (group_bytes + c.bytes > limit || group_rows + c.rows > _coalesce_row_limit) {
-        plan.complete = true;
-        return plan;
-      }
-      plan.batch_ids.push_back(c.batch_id);
-      group_bytes += c.bytes;
-      group_rows += c.rows;
-    }
-    plan.complete = group_bytes >= limit;
-    return plan;
-  };
-
-  auto pop_plan = [&](const group_plan& plan) -> std::unique_ptr<operator_data> {
-    std::vector<std::shared_ptr<cucascade::data_batch>> group;
-    for (auto batch_id : plan.batch_ids) {
-      auto popped = repo->pop_data_batch_by_id(batch_id, 0);
-      if (popped) { group.push_back(std::move(popped)); }
-    }
-    if (group.empty()) { return nullptr; }
-    return std::make_unique<pipelineable_operator_data>(std::move(group));
-  };
-
-  if (candidates.empty()) { return nullptr; }
-
-  // Claim rule while the probe side streams (non-FULL port, source pipeline still running), kept
-  // in agreement with get_next_task_hint / coalesce_group_ready_locked so that the task creator's
-  // drain loop (which claims until nullptr) never flushes undersized groups early:
-  //   1. the first sized batch (>= target) in repo order is claimed alone;
-  //   2. otherwise, for each memory space in order of first appearance, plan the group seeded at
-  //      that space's first batch and claim the first one that is complete;
-  //   3. otherwise claim nothing.
-  // Once the source pipeline has finished (or there is none, or the port is a FULL barrier) the
-  // greedy claim below applies: the group seeded at the first batch, complete or not, which
-  // flushes the tail.
+  // While the probe side streams (non-FULL port, source pipeline still running) only a complete
+  // group is claimed — the same rule as the READY hint (coalesce_group_ready_locked), so the task
+  // creator's drain loop (which claims until nullptr) never flushes undersized groups early. Once
+  // the source pipeline has finished (or there is none, or the port is a FULL barrier) the group
+  // seeded at the first batch is claimed, complete or not, which flushes the tail.
   bool const streaming = !_is_build && port->type != MemoryBarrierType::FULL &&
                          port->src_pipeline && !port->src_pipeline->is_pipeline_finished();
-  if (streaming) {
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
-      if (candidates[i].bytes >= target) { return pop_plan(group_plan{{candidates[i].batch_id}}); }
-    }
-    std::vector<const cucascade::memory::memory_space*> seen_spaces;
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
-      auto const* space = candidates[i].space;
-      if (std::any_of(seen_spaces.begin(), seen_spaces.end(), [&](auto const* s) {
-            return same_memory_space(s, space);
-          })) {
-        continue;
-      }
-      seen_spaces.push_back(space);
-      auto plan = plan_from(i);
-      if (plan.complete) { return pop_plan(plan); }
-    }
-    return nullptr;
+  auto const plan = plan_coalesce_group_locked(/*flush=*/!streaming);
+  if (plan.batch_ids.empty()) { return nullptr; }
+
+  std::vector<std::shared_ptr<cucascade::data_batch>> group;
+  for (auto batch_id : plan.batch_ids) {
+    auto popped = repo->pop_data_batch_by_id(batch_id, 0);
+    if (popped) { group.push_back(std::move(popped)); }
   }
-  return pop_plan(plan_from(0));
+  if (group.empty()) { return nullptr; }
+  return std::make_unique<pipelineable_operator_data>(std::move(group));
 }
 
 partition_execution_mode sirius_physical_partition::get_execution_mode() const
@@ -849,9 +824,9 @@ void sirius_physical_partition::set_coalesce_row_limit_for_testing(uint64_t rows
 
 void sirius_physical_partition::on_finalize_operator()
 {
-  auto const stats     = get_coalesce_stats();
-  std::string const op = has_operator_id() ? std::to_string(operator_id)
-                                           : std::to_string(reinterpret_cast<std::uintptr_t>(this));
+  auto const stats = get_coalesce_stats();
+  std::string const op =
+    std::to_string(has_operator_id() ? static_cast<int64_t>(operator_id) : int64_t{-1});
   SIRIUS_LOG_DEBUG(
     "{}",
     "PARTITION coalesce_stats op=" + op + " side=" + (_is_build ? "build" : "probe") +

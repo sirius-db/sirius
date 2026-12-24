@@ -130,7 +130,7 @@ struct operator_params {
 
   /// A/B switch for runtime PARTITION_COALESCE selection on hash-routed PARTITION → CONCAT pairs.
   /// Single-destination, broadcast/local, CONCAT ALL and standalone PARTITIONs always stay regular.
-  /// false (default) = today's path everywhere.
+  /// false (default) = every PARTITION runs REGULAR.
   bool enable_partition_coalesce = false;
 
   /// Skip publishing a key's dynamic filters when the build covers at least this fraction of the

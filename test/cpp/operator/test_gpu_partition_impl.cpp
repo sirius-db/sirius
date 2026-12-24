@@ -18,6 +18,7 @@
 #include "data/data_batch_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
+#include "operator_test_utils.hpp"
 #include "scan/test_utils.hpp"
 #include "utils/utils.hpp"
 
@@ -400,52 +401,21 @@ namespace {
 using host_cell = std::optional<std::string>;  ///< nullopt == NULL
 using host_row  = std::vector<host_cell>;
 
-/// Copy the validity of `col` to host; empty vector when the column has no nulls.
-std::vector<bool> copy_validity_to_host(const cudf::column_view& col)
-{
-  if (!col.nullable() || col.size() == 0) { return {}; }
-  auto mask = cudf::copy_bitmask(col, cudf::get_default_stream());  // re-based to offset 0
-  std::vector<cudf::bitmask_type> h_words(mask.size() / sizeof(cudf::bitmask_type));
-  cudaMemcpy(h_words.data(), mask.data(), mask.size(), cudaMemcpyDeviceToHost);
-  std::vector<bool> valid(col.size());
-  for (cudf::size_type r = 0; r < col.size(); ++r) {
-    valid[r] = cudf::bit_is_set(h_words.data(), r);
-  }
-  return valid;
-}
+namespace op_utils = sirius::test::operator_utils;
 
+/// Host copy of `col` as cells, one per row (NULLs are applied by the caller).
 template <typename T>
-std::vector<host_cell> copy_numeric_cells(const cudf::column_view& col)
+std::vector<host_cell> column_cells(const cudf::column_view& col)
 {
-  std::vector<T> h_buf(col.size());
-  if (col.size() > 0) {
-    cudaMemcpy(h_buf.data(), col.data<T>(), sizeof(T) * col.size(), cudaMemcpyDeviceToHost);
-  }
+  auto const values = op_utils::copy_column_to_host<T>(col);
   std::vector<host_cell> cells;
-  cells.reserve(col.size());
-  for (auto v : h_buf) {
-    cells.emplace_back(std::to_string(v));
-  }
-  return cells;
-}
-
-std::vector<host_cell> copy_string_cells(const cudf::column_view& col)
-{
-  std::vector<host_cell> cells;
-  if (col.size() == 0) { return cells; }
-  cudf::strings_column_view scv(col);
-  auto offsets = sirius::scan_test_utils::copy_string_offsets(scv.offsets());
-  const int64_t chars_end =
-    offsets[col.offset() + col.size()];  // offsets are indexed by the parent's offset
-  std::string h_chars(static_cast<size_t>(chars_end), '\0');
-  if (chars_end > 0) {
-    cudaMemcpy(h_chars.data(), col.head<char>(), chars_end, cudaMemcpyDeviceToHost);
-  }
-  cells.reserve(col.size());
-  for (cudf::size_type r = 0; r < col.size(); ++r) {
-    auto begin = offsets[col.offset() + r];
-    auto end   = offsets[col.offset() + r + 1];
-    cells.emplace_back(h_chars.substr(begin, end - begin));
+  cells.reserve(values.size());
+  for (auto const& v : values) {
+    if constexpr (std::is_same_v<T, std::string>) {
+      cells.emplace_back(v);
+    } else {
+      cells.emplace_back(std::to_string(v));
+    }
   }
   return cells;
 }
@@ -458,14 +428,14 @@ std::vector<host_row> table_to_host_rows(cudf::table_view table)
   for (int c = 0; c < table.num_columns(); ++c) {
     const auto& col = table.column(c);
     switch (col.type().id()) {
-      case cudf::type_id::INT32: h_cols.push_back(copy_numeric_cells<int32_t>(col)); break;
-      case cudf::type_id::INT64: h_cols.push_back(copy_numeric_cells<int64_t>(col)); break;
-      case cudf::type_id::STRING: h_cols.push_back(copy_string_cells(col)); break;
+      case cudf::type_id::INT32: h_cols.push_back(column_cells<int32_t>(col)); break;
+      case cudf::type_id::INT64: h_cols.push_back(column_cells<int64_t>(col)); break;
+      case cudf::type_id::STRING: h_cols.push_back(column_cells<std::string>(col)); break;
       default:
         throw std::runtime_error("Unsupported cudf::data_type in `table_to_host_rows()`: " +
                                  std::to_string(static_cast<int>(col.type().id())));
     }
-    auto valid = copy_validity_to_host(col);
+    auto valid = op_utils::copy_validity_to_host(col);  // all-true without a null mask
     for (size_t r = 0; r < valid.size(); ++r) {
       if (!valid[r]) { h_cols[c][r] = std::nullopt; }
     }
@@ -867,7 +837,7 @@ TEST_CASE("Hash partition coalesce outputs outlive their inputs",
 TEST_CASE("Hash partition coalesce is co-partitioned with a hash_partition sibling",
           "[operator][hash_partition][partition_coalesce]")
 {
-  // Phase-2 usage: one join side is coalesced, the other is partitioned per batch with
+  // Join usage: one join side is coalesced, the other is partitioned per batch with
   // hash_partition. Every key value must land in the same destination index on both sides.
   auto* mem_space                                        = get_shared_mem_space();
   constexpr int num_parts                                = 8;

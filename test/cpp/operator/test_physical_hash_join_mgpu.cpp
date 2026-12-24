@@ -803,57 +803,47 @@ TEST_CASE("physical_hash_join - broadcast BUILD_PROBE publishes dynamic filters 
 //===----------------------------------------------------------------------===//
 namespace {
 
-struct frozen_partition_side {
-  std::string side;  // "build" | "probe"
-  std::string mode;  // "REGULAR" | "COALESCE"
-  uint64_t n;
-  bool broadcast;
+using sirius::test::mgpu::exec_ok;
+using sirius::test::mgpu::parse_partition_coalesce_log;
+using sirius::test::mgpu::partition_coalesce_log;
+using sirius::test::mgpu::tasks_executed_delta;
+using sirius::test::mgpu::tasks_executed_per_gpu;
+
+struct coalesce_off_on_result {
+  partition_coalesce_log on_log;                // partition log of the ON pass
+  std::map<int, std::size_t> on_tasks_per_gpu;  // tasks_executed delta over the ON pass only
 };
 
-std::vector<frozen_partition_side> frozen_sides(sirius::test::recording_log_sink const& sink)
-{
-  static std::regex const frozen_re(
-    R"(sirius_physical_partition -?\d+ \((build|probe) side\) frozen mode=(\w+) n=(\d+) broadcast=(\w+))");
-  std::vector<frozen_partition_side> out;
-  for (auto const& rec : sink.records()) {
-    std::smatch m;
-    if (std::regex_search(rec.message, m, frozen_re)) {
-      out.push_back({m[1], m[2], std::stoull(m[3]), m[4] == "true" || m[4] == "1"});
-    }
-  }
-  return out;
-}
-
-void exec_ok(duckdb::Connection& con, std::string const& sql)
-{
-  auto r = con.Query(sql);
-  REQUIRE(r);
-  if (r->HasError()) { UNSCOPED_INFO(sql << ": " << r->GetError()); }
-  REQUIRE_FALSE(r->HasError());
-}
-
 // Run `query` with coalescing OFF then ON (both against the CPU oracle, so ON matches OFF) and
-// return the frozen sides seen with coalescing ON. OFF must be REGULAR on every side.
-std::vector<frozen_partition_side> run_coalesce_off_on(duckdb::Connection& con,
-                                                       std::string const& query)
+// return the ON pass's partition log and per-GPU task counts. OFF must be REGULAR on every side.
+// The per-GPU counters are cumulative, so they are snapshotted around the ON pass: tasks the OFF
+// pass ran on either GPU cannot satisfy a placement check on the ON pass.
+coalesce_off_on_result run_coalesce_off_on(scoped_mgpu_env& env,
+                                           duckdb::Connection& con,
+                                           std::string const& query)
 {
-  std::vector<frozen_partition_side> on_sides;
+  coalesce_off_on_result out;
   for (bool enabled : {false, true}) {
     exec_ok(con, std::string("SET enable_partition_coalesce = ") + (enabled ? "true" : "false"));
-    sirius::test::scoped_recording_log_sink sink("debug");
-    require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
-    auto sides = frozen_sides(sink.sink());
-    REQUIRE(sides.size() == 2);
+    auto const before = tasks_executed_per_gpu(env, con);
+    partition_coalesce_log log;
+    {
+      sirius::test::scoped_recording_log_sink sink("debug");
+      require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+      log = parse_partition_coalesce_log(sink.sink());
+    }
+    REQUIRE(log.frozen.size() == 2);
     if (!enabled) {
-      for (auto const& s : sides) {
+      for (auto const& s : log.frozen) {
         CHECK(s.mode == "REGULAR");
       }
     } else {
-      on_sides = sides;
+      out.on_log           = std::move(log);
+      out.on_tasks_per_gpu = tasks_executed_delta(before, tasks_executed_per_gpu(env, con));
     }
   }
   exec_ok(con, "RESET enable_partition_coalesce");
-  return on_sides;
+  return out;
 }
 
 }  // namespace
@@ -885,9 +875,9 @@ TEST_CASE("physical_hash_join - broadcast BUILD_PROBE stays REGULAR with partiti
                      parquet_glob(build_dir) +
                      "') AS build ON probe.k = build.k ORDER BY probe.k, probe.v LIMIT 100";
 
-  auto con   = env.make_connection();
-  auto sides = run_coalesce_off_on(con, inner_query);
-  for (auto const& s : sides) {
+  auto con    = env.make_connection();
+  auto result = run_coalesce_off_on(env, con, inner_query);
+  for (auto const& s : result.on_log.frozen) {
     INFO("side=" << s.side << " n=" << s.n << " broadcast=" << s.broadcast);
     // Broadcast build (replicated + concat_all) and local probe passthrough: both REGULAR.
     CHECK(s.broadcast);
@@ -927,28 +917,34 @@ TEST_CASE("physical_hash_join - hash-partitioned join coalesces per device on tw
                      parquet_glob(right_dir) +
                      "') AS r ON l.k = r.k GROUP BY l.k ORDER BY l.k LIMIT 50";
 
-  std::map<int, size_t> tasks_per_gpu;
-  std::vector<frozen_partition_side> sides;
+  coalesce_off_on_result result;
   {
     auto con = env.make_connection();
     exec_ok(con, "SET max_broadcast_join_size = 0");
-    sides = run_coalesce_off_on(con, inner_query);
+    result = run_coalesce_off_on(env, con, inner_query);
     exec_ok(con, "RESET max_broadcast_join_size");
-    env.get_task_scheduler(con).visit_executors(
-      [&](int device_id, const sirius::pipeline::gpu_pipeline_executor& exec) {
-        tasks_per_gpu[device_id] = exec.get_metrics().tasks_executed;
-      });
   }
 
-  for (auto const& s : sides) {
+  auto const& log = result.on_log;
+  for (auto const& s : log.frozen) {
     INFO("side=" << s.side << " n=" << s.n << " broadcast=" << s.broadcast);
     REQUIRE(s.n >= 2);
     CHECK_FALSE(s.broadcast);
     CHECK(s.mode == "COALESCE");
   }
-  // Partition placement is preserved: partitions still spread over both GPUs.
+  // Grouping really happened: each side is 8 files x ~8 MB scanned in ~2 MB batches and the
+  // group bound is concat_batch_bytes = 8 MB, so a COALESCE task claims several inputs. If every
+  // task claimed one batch (REGULAR execution under the COALESCE label) tasks would equal inputs.
+  INFO("coalesce_tasks=" << log.coalesce_tasks() << " coalesce_inputs=" << log.coalesce_inputs());
+  REQUIRE(log.coalesce_inputs() > 0);
+  CHECK(log.coalesce_tasks() < log.coalesce_inputs());
+  CHECK(log.any_multi_input_coalesce());
+
+  // Partition placement is preserved with coalescing ON: the ON pass alone ran tasks on both GPUs.
+  auto const& tasks_per_gpu = result.on_tasks_per_gpu;
   REQUIRE(tasks_per_gpu.count(0));
   REQUIRE(tasks_per_gpu.count(1));
+  INFO("ON-pass tasks: gpu0=" << tasks_per_gpu.at(0) << " gpu1=" << tasks_per_gpu.at(1));
   CHECK(tasks_per_gpu.at(0) >= 1);
   CHECK(tasks_per_gpu.at(1) >= 1);
 

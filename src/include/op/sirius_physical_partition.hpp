@@ -18,6 +18,7 @@
 
 #include "duckdb/execution/physical_operator.hpp"
 #include "op/partition/partition_execution_mode.hpp"
+#include "op/partition/partition_type.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -28,6 +29,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
+#include <vector>
 
 namespace duckdb {
 class SiriusContext;
@@ -35,21 +38,6 @@ class SiriusContext;
 
 namespace sirius {
 namespace op {
-
-enum class PartitionType { HASH, RANGE, EVENLY, CUSTOM, NONE };
-
-// PartitionType to string
-inline std::string partition_type_to_string(PartitionType type)
-{
-  switch (type) {
-    case PartitionType::HASH: return "HASH";
-    case PartitionType::RANGE: return "RANGE";
-    case PartitionType::EVENLY: return "EVENLY";
-    case PartitionType::CUSTOM: return "CUSTOM";
-    case PartitionType::NONE: return "NONE";
-  }
-  return "UNKNOWN";
-}
 
 class sirius_physical_partition : public sirius_physical_operator {
  public:
@@ -170,19 +158,33 @@ class sirius_physical_partition : public sirius_physical_operator {
   /// for COALESCE, the target/limit, and enables sized-batch forwarding on each following CONCAT.
   void freeze_execution_mode_locked();
 
-  /// Requires `lock`. Grouped claim from the default port's repo in repo order: the first batch
-  /// fixes the memory space (tier + device); a batch >= target is claimed alone; otherwise
-  /// same-space batches are added while Σ bytes <= limit and Σ rows <= row limit; other-space
-  /// batches are skipped; nullptr pops are tolerated. Returns nullptr when nothing is claimable.
-  /// The group is planned before anything is popped. While the probe side streams (non-FULL port,
-  /// source pipeline running) only a complete group is claimed (a sized batch, a same-space
-  /// overflow, or Σ bytes >= limit), matching the READY hint; otherwise nullptr, so the task
-  /// creator's drain loop stops instead of flushing undersized tails.
+  /// Requires `lock`. Claims one COALESCE group from the default port's repo (see
+  /// plan_coalesce_group_locked) and pops it; nullptr pops are tolerated. Returns nullptr when
+  /// nothing is claimable. While the probe side streams (non-FULL port, source pipeline running)
+  /// only a complete group is claimed, the same rule as the READY hint, so the task creator's
+  /// drain loop stops instead of flushing undersized tails; otherwise the group seeded at the
+  /// first batch is claimed, complete or not.
   std::unique_ptr<operator_data> claim_coalesce_group_locked();
 
-  /// Requires `lock`. Probe-side READY condition (a)/(b) for COALESCE: a sized batch is present,
-  /// or one memory space holds at least the group limit.
+  /// Requires `lock`. Probe-side READY condition for COALESCE while upstream streams: a complete
+  /// group exists (plan_coalesce_group_locked(false).complete), so hint and claim share one rule.
   [[nodiscard]] bool coalesce_group_ready_locked() const;
+
+  struct coalesce_group_plan {
+    std::vector<uint64_t> batch_ids;
+    bool complete{false};
+  };
+
+  /// Requires `lock`. Plans one group by walking the default repo in order, without popping.
+  /// A batch >= target is a complete group by itself. Other batches join the group of their memory
+  /// space (tier + device), seeded at that space's first such batch, while Σ bytes <= limit and
+  /// Σ rows <= row limit; a group is complete once it reaches the byte limit or the next
+  /// same-space batch would overflow either bound. Unreadable batches are skipped.
+  ///  - flush == false: returns the first complete group found and stops reading there; returns
+  ///    an empty plan when there is none.
+  ///  - flush == true: plans only the group seeded at the first batch and returns it, complete or
+  ///    not (empty only when no batch is readable).
+  [[nodiscard]] coalesce_group_plan plan_coalesce_group_locked(bool flush) const;
 
   /// COALESCE execute: 1..k inputs → exactly n outputs (index = partition id).
   std::unique_ptr<operator_data> execute_coalesce(const pipelineable_operator_data& input,
@@ -191,7 +193,7 @@ class sirius_physical_partition : public sirius_physical_operator {
   /// Narrow-passthrough observer contribution for ONE original input.
   void record_narrow_carrier_columns(const cucascade::read_only_data_batch& input);
 
-  /// Halve the group limit (CAS loop, floor 1) and count the shrink.
+  /// Halve the group limit (CAS loop, floor min_coalesce_group_limit_bytes) and count the shrink.
   void shrink_coalesce_group_limit() noexcept;
 
   void get_partition_keys_and_type(sirius_physical_operator* op, bool is_build = false);

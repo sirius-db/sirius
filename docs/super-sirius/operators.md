@@ -286,13 +286,13 @@ Repartitions data into N buckets based on partition keys.
 Each PARTITION runs in one `partition_execution_mode`
 (`src/include/op/partition/partition_execution_mode.hpp`):
 
-- `REGULAR`: one input batch per task. This is the path every PARTITION took before coalescing existed.
+- `REGULAR`: one input batch per task.
 - `COALESCE`: a task claims a bounded group of input batches. It hash-partitions them together and
   emits exactly n output batches, one per destination.
 
 The mode is only selected when `enable_partition_coalesce` is on (default OFF, see
-[Configuration](configuration.md#pipeline--operator)). With the setting OFF, every PARTITION and CONCAT
-behaves exactly as before.
+[Configuration](configuration.md#pipeline--operator)). With the setting OFF, every PARTITION
+runs `REGULAR`, and no CONCAT enables sized-batch forwarding.
 
 **Freeze point.** The mode is frozen once per side, inside the sibling-lock resolution block of
 `get_next_task_input_data()`: the `std::scoped_lock guard(lock, sibling.lock)` /
@@ -353,6 +353,14 @@ runs under `lock` and walks the repo in order:
   limit (`get_coalesce_group_limit_bytes()`) and Σ rows ≤ the `cudf::size_type` maximum.
 - Batches in other memory spaces are skipped and left for later groups. A `nullptr` pop from a
   concurrent drain is tolerated.
+- While a non-FULL probe side's source pipeline is still running, only a *complete* group is
+  claimed. The first sized batch in repo order is taken first. Otherwise a group is planned once
+  per memory space, seeded at that space's first batch, in order of first appearance, and the first
+  complete one is claimed: the walk stopped on a same-space overflow (byte or row bound) or Σ bytes
+  reached the limit. If no group is complete, nothing is claimed, which matches the READY hint below.
+- Once the source pipeline has finished (or for the build side or a FULL barrier), the claim is
+  greedy: the group seeded at the first batch is taken whether or not it is complete, which
+  flushes the tail.
 
 Because a group lives in one memory space, the task creator's majority-bytes placement picks exactly
 that GPU, and host-tier groups are materialised once, as regular tasks are.
@@ -368,7 +376,7 @@ Otherwise it returns `WAITING_FOR_INPUT_DATA` on the producer. This is the same 
 pattern CONCAT uses, so waiting data stays spillable and pipeline end always flushes the tail. The
 build side, sides behind a FULL barrier, and `REGULAR` sides keep the base hint.
 
-**Execute.** `REGULAR` keeps the exactly-one-input check and today's work. In `COALESCE`, a task
+**Execute.** `REGULAR` requires exactly one input and partitions it alone. In `COALESCE`, a task
 holds 1..k inputs:
 
 - `record_narrow_carrier_columns()` (the compressed-materialization observer) runs once per original
@@ -391,7 +399,7 @@ task-owned batch.
 coalesce (rule 6). PARTITION hands each input through unchanged: `sink` replicates it to every slot
 for broadcast, or deposits it in the slot of the batch's GPU for local. The following CONCAT already
 groups small batches up to its target, so a separate coalesce step here would only repeat that
-work. Their CONCAT keeps forwarding off and so keeps today's grouping and hint.
+work. Their CONCAT keeps forwarding off and so keeps its plain cumulative grouping and hint.
 
 **Stats.** `get_coalesce_stats()` returns `partition_coalesce_stats { tasks, input_batches,
 output_batches, oom_shrinks }`. These are relaxed atomics and are always on, including in `REGULAR`.
@@ -421,16 +429,21 @@ Getters used by PARTITION at its freeze point: `is_concat_all()` (final value, t
 calls it, at its freeze point, before any task is claimed. It is idempotent and has no effect while
 `concat_all` is true. `is_sized_batch_forwarding_enabled()` reports the state. Pairs that never
 enable it (CONCAT ALL, single-destination, broadcast, local, and everything with
-`enable_partition_coalesce` OFF) keep today's exact grouping and hint.
+`enable_partition_coalesce` OFF) keep the plain cumulative grouping and hint.
 
 With forwarding enabled and `concat_all == false`:
 
 | Aspect | Behaviour |
 |---|---|
 | Sized batch | A batch with `size >= concat_batch_bytes` is a sized batch. It is popped **alone**, as a 1-batch task forwarded with `to_idle` (no payload copy). A small batch is never appended to a sized one. While upstream runs, the claim scans all partitions for a sized batch first, so it agrees with the hint. |
-| Small batches | Still grouped up to the target with today's rule. While upstream runs, only a complete group is taken. |
+| Small batches | Still grouped cumulatively up to the target. While upstream runs, only a complete group is taken. |
 | Hint | READY if any partition holds a sized batch, even while upstream is still running. The existing READY conditions are kept. |
-| End of input | Unchanged: the remaining batches are grouped, and a single remainder is forwarded without a copy. |
+| End of input | The remaining batches are grouped, and a single remainder is forwarded without a copy. |
+
+A COALESCE PARTITION's group is at most one target and is split n ways, so with uniformly
+distributed keys each destination output is only about target/n bytes, below the sized-batch
+threshold. Forwarding therefore mainly saves a copy for skewed or large destinations (and for
+inputs that were already sized batches); uniform small outputs are still concatenated.
 
 The hash-join consumer has no ordered-delivery requirement, so popping a sized batch out of queue
 order is safe.

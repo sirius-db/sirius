@@ -1,5 +1,5 @@
 /*
- * Copyright 2025, Sirius Contributors.
+ * Copyright 2026, Sirius Contributors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,11 +14,12 @@
  * limitations under the License.
  */
 
-// Included first on purpose: the selector header must compile on its own.
+// The selector header is included first, in its own block, so this file checks that it compiles
+// on its own (it needs only op/partition/partition_type.hpp, not the operator header).
 #include "catch.hpp"
 #include "op/partition/partition_execution_mode.hpp"
-#include "op/sirius_physical_partition.hpp"
 
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -81,7 +82,7 @@ struct matrix_row {
   partition_execution_mode expected_probe;
 };
 
-/// Proposal §03 "Resulting per-side behaviour (setting ON)", encoded from the FINAL
+/// Expected per-side mode for each join shape with the setting ON, encoded from the FINAL
 /// concat_all / broadcast / n values each resolved case produces.
 std::vector<matrix_row> per_side_matrix()
 {
@@ -297,7 +298,7 @@ TEST_CASE("select_partition_execution_mode: exhaustive input space matches the r
       }
     }
   }
-  CHECK(total == 32 * 5 * 7);
+  CHECK(total == (1 << 5) * static_cast<int>(std::size(types) * std::size(ns)));
   // Only the single all-eligible bit pattern with HASH and n in {2, 3, 64, 2^20} selects COALESCE.
   CHECK(coalesce_count == 4);
 }

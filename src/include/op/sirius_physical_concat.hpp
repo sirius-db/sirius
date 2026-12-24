@@ -28,6 +28,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -94,7 +95,11 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
     uint64_t concat_tasks;          ///< tasks that ran gpu_merge_impl::concat
     uint64_t concat_input_batches;  ///< inputs consumed by concat_tasks
     uint64_t bytes_copied;          ///< sum of input bytes of concat_tasks
-    std::array<uint64_t, 64> output_size_log2_histogram;  ///< bucket = floor(log2(max(bytes,1)))
+    /// One bucket per possible floor(log2) of a uint64_t byte count.
+    static constexpr std::size_t output_size_histogram_buckets =
+      std::numeric_limits<uint64_t>::digits;
+    std::array<uint64_t, output_size_histogram_buckets>
+      output_size_log2_histogram;  ///< bucket = floor(log2(max(bytes,1)))
   };
 
   [[nodiscard]] forwarding_stats get_forwarding_stats() const noexcept;
@@ -115,6 +120,12 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   //! {partition, batch_id}. Uses non-blocking reads: a batch another reader holds is skipped.
   //! Caller holds `lock`; meaningful only when `sized_forwarding_active_locked()`.
   [[nodiscard]] std::optional<std::pair<size_t, uint64_t>> find_sized_batch_locked() const;
+
+  //! First batch of at least `_concat_batch_bytes` in partition `partition_idx`, in repo order.
+  //! The per-partition rule behind find_sized_batch_locked (same non-blocking reads). Caller holds
+  //! `lock`.
+  [[nodiscard]] std::optional<uint64_t> find_sized_batch_in_partition_locked(
+    size_t partition_idx) const;
 
   //! The group the cumulative grouping would pull from `partition_idx` (in repo order, stopping
   //! before the batch that overflows the target; an oversized first batch is pulled alone).
@@ -141,7 +152,8 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
   std::atomic<uint64_t> _concat_tasks{0};
   std::atomic<uint64_t> _concat_input_batches{0};
   std::atomic<uint64_t> _bytes_copied{0};
-  std::array<std::atomic<uint64_t>, 64> _output_size_log2_histogram{};
+  std::array<std::atomic<uint64_t>, forwarding_stats::output_size_histogram_buckets>
+    _output_size_log2_histogram{};
 };
 
 }  // namespace op

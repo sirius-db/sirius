@@ -32,6 +32,7 @@
 
 #include "pipeline/task_scheduler.hpp"
 #include "sirius_context.hpp"
+#include "utils/log_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <cuda_runtime.h>
@@ -41,9 +42,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <regex>
@@ -434,6 +437,183 @@ inline void require_gpu_matches_cpu(duckdb::Connection& con,
       REQUIRE(gpu_str == cpu_str);
     }
   }
+}
+
+/**
+ * @brief Run @p sql on @p con and REQUIRE that it succeeded (the error text is
+ * reported on failure). For SET / RESET and other statements whose result is
+ * not inspected.
+ */
+inline void exec_ok(duckdb::Connection& con, std::string const& sql)
+{
+  auto r = con.Query(sql);
+  REQUIRE(r);
+  if (r->HasError()) { UNSCOPED_INFO(sql << ": " << r->GetError()); }
+  REQUIRE_FALSE(r->HasError());
+}
+
+/**
+ * @brief Cumulative `tasks_executed` per GPU executor of the env's scheduler.
+ * The counters are never reset, so callers diff two snapshots to attribute
+ * tasks to one query (see tasks_executed_delta()).
+ */
+inline std::map<int, std::size_t> tasks_executed_per_gpu(scoped_mgpu_env& env,
+                                                         duckdb::Connection& con)
+{
+  std::map<int, std::size_t> out;
+  env.get_task_scheduler(con).visit_executors(
+    [&](int device_id, const sirius::pipeline::gpu_pipeline_executor& exec) {
+      out[device_id] = exec.get_metrics().tasks_executed;
+    });
+  return out;
+}
+
+/// Per-GPU `after - before` of two tasks_executed_per_gpu() snapshots.
+inline std::map<int, std::size_t> tasks_executed_delta(std::map<int, std::size_t> const& before,
+                                                       std::map<int, std::size_t> const& after)
+{
+  std::map<int, std::size_t> out;
+  for (auto const& [device, count] : after) {
+    auto const it = before.find(device);
+    out[device]   = count - (it == before.end() ? 0 : it->second);
+  }
+  return out;
+}
+
+//===----------------------------------------------------------------------===//
+// Partition-coalesce debug-log parser (enable_partition_coalesce).
+//
+// sirius_physical_partition logs, at debug level:
+//   - once per partition when its layout freezes:
+//       `sirius_physical_partition <op> (<build|probe> side) frozen mode=<M> n=<N> broadcast=<B>`
+//   - once per partition at finalize:
+//       `PARTITION coalesce_stats op=<op> side=<..> mode=<..> group_limit=<..> tasks=<..>
+//        input_batches=<..> output_batches=<..> oom_shrinks=<..>`
+// and sirius_physical_hash_join logs its sizing decision:
+//       `sirius_physical_hash_join id <op> partition strategy: <N> partitions ... Join Mode: <M>`
+// One parser for every test that reads these lines, so a format change is fixed in one place.
+//===----------------------------------------------------------------------===//
+
+/// One partition's frozen layout.
+struct frozen_partition_side {
+  int64_t op_id;     // -1 when the partition has no operator id
+  std::string side;  // "build" | "probe"
+  std::string mode;  // "REGULAR" | "COALESCE"
+  uint64_t n;
+  bool broadcast;
+};
+
+/// One partition's finalize counters.
+struct partition_coalesce_stats_line {
+  std::string op;    // operator id as printed ("-1" when it has none)
+  std::string side;  // "build" | "probe"
+  std::string mode;  // "REGULAR" | "COALESCE"
+  uint64_t group_limit;
+  uint64_t tasks;
+  uint64_t input_batches;
+  uint64_t output_batches;
+  uint64_t oom_shrinks;
+};
+
+/// Everything the partition-coalesce tests read from one recording sink.
+struct partition_coalesce_log {
+  std::vector<frozen_partition_side> frozen;
+  std::vector<partition_coalesce_stats_line> stats;
+  std::vector<std::string> hash_join_modes;  // "STANDARD" | "MIXED_JOIN" | "BUILD_PROBE"
+  uint64_t oom_log_lines = 0;                // lines mentioning an OOM (reschedule / downgrade)
+
+  /// The finalize stats of partition @p op_id, or nullptr when none was logged.
+  [[nodiscard]] partition_coalesce_stats_line const* stats_for(int64_t op_id) const
+  {
+    auto const key = std::to_string(op_id);
+    for (auto const& s : stats) {
+      if (s.op == key) { return &s; }
+    }
+    return nullptr;
+  }
+
+  /// Σ tasks over COALESCE partitions.
+  [[nodiscard]] uint64_t coalesce_tasks() const
+  {
+    uint64_t total = 0;
+    for (auto const& s : stats) {
+      if (s.mode == "COALESCE") { total += s.tasks; }
+    }
+    return total;
+  }
+
+  /// Σ input batches over COALESCE partitions.
+  [[nodiscard]] uint64_t coalesce_inputs() const
+  {
+    uint64_t total = 0;
+    for (auto const& s : stats) {
+      if (s.mode == "COALESCE") { total += s.input_batches; }
+    }
+    return total;
+  }
+
+  /// Σ oom_shrinks over all partitions.
+  [[nodiscard]] uint64_t oom_shrinks() const
+  {
+    uint64_t total = 0;
+    for (auto const& s : stats) {
+      total += s.oom_shrinks;
+    }
+    return total;
+  }
+
+  /// Smallest final group limit over COALESCE partitions (UINT64_MAX when there is none).
+  [[nodiscard]] uint64_t min_group_limit() const
+  {
+    uint64_t out = std::numeric_limits<uint64_t>::max();
+    for (auto const& s : stats) {
+      if (s.mode == "COALESCE") { out = std::min(out, s.group_limit); }
+    }
+    return out;
+  }
+
+  /// True when some COALESCE partition claimed more than one input in at least one task.
+  [[nodiscard]] bool any_multi_input_coalesce() const
+  {
+    for (auto const& s : stats) {
+      if (s.mode == "COALESCE" && s.input_batches > s.tasks) { return true; }
+    }
+    return false;
+  }
+};
+
+inline partition_coalesce_log parse_partition_coalesce_log(
+  sirius::test::recording_log_sink const& sink)
+{
+  static std::regex const frozen_re(
+    R"(sirius_physical_partition (-?\d+) \((build|probe) side\) frozen mode=(\w+) n=(\d+) broadcast=(\w+))");
+  static std::regex const stats_re(
+    R"(PARTITION coalesce_stats op=(\S+) side=(\w+) mode=(\w+) group_limit=(\d+) tasks=(\d+) input_batches=(\d+) output_batches=(\d+) oom_shrinks=(\d+))");
+  static std::regex const join_mode_re(
+    R"(sirius_physical_hash_join id -?\d+ partition strategy: .*Join Mode: (\w+))");
+  partition_coalesce_log out;
+  for (auto const& rec : sink.records()) {
+    std::smatch m;
+    if (std::regex_search(rec.message, m, frozen_re)) {
+      out.frozen.push_back(
+        {std::stoll(m[1]), m[2], m[3], std::stoull(m[4]), m[5] == "true" || m[5] == "1"});
+    } else if (std::regex_search(rec.message, m, stats_re)) {
+      out.stats.push_back({m[1],
+                           m[2],
+                           m[3],
+                           std::stoull(m[4]),
+                           std::stoull(m[5]),
+                           std::stoull(m[6]),
+                           std::stoull(m[7]),
+                           std::stoull(m[8])});
+    } else if (std::regex_search(rec.message, m, join_mode_re)) {
+      out.hash_join_modes.push_back(m[1]);
+    } else if (rec.message.find("OOM") != std::string::npos ||
+               rec.message.find("out_of_memory") != std::string::npos) {
+      ++out.oom_log_lines;
+    }
+  }
+  return out;
 }
 
 }  // namespace sirius::test::mgpu

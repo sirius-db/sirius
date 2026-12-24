@@ -48,100 +48,6 @@ namespace {
 
 using namespace sirius::test::operator_utils;
 
-//===----------------------------------------------------------------------===//
-// Hash join fixture for constructing sirius_physical_concat
-//===----------------------------------------------------------------------===//
-
-/**
- * @brief Holds the LogicalComparisonJoin and hash join objects needed for
- * sirius_physical_concat construction. The logical_join must outlive the
- * hash_join because the hash_join stores op.types by reference.
- */
-struct hash_join_test_fixture {
-  duckdb::unique_ptr<duckdb::LogicalComparisonJoin> logical_join;
-  duckdb::unique_ptr<sirius_physical_hash_join> hash_join;
-};
-
-//! Depth-first, root-first numbering of a bare operator tree, standing in for
-//! pipeline::assign_operator_ids in fixtures that never build pipelines.
-void number_operator_tree(sirius_physical_operator& op, size_t& next_id)
-{
-  op.operator_id = next_id++;
-  for (auto& child : op.children) {
-    if (child) { number_operator_tree(*child, next_id); }
-  }
-}
-
-/**
- * @brief Create a minimal sirius_physical_hash_join for testing concat.
- *
- * @param join_type The join type (INNER, LEFT, RIGHT, etc.)
- * @param output_types The logical types for the join output columns
- * @return hash_join_test_fixture owning both the logical and physical join
- */
-hash_join_test_fixture create_test_hash_join(
-  duckdb::JoinType join_type,
-  duckdb::vector<duckdb::LogicalType> output_types,
-  uint64_t hash_partition_bytes = sirius::config::DEFAULT_HASH_PARTITION_BYTES)
-{
-  hash_join_test_fixture fixture;
-
-  // Create a LogicalComparisonJoin with the desired join type
-  fixture.logical_join        = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(join_type);
-  fixture.logical_join->types = output_types;
-
-  // Create minimal child operators (need at least one type each for the hash join constructor)
-  auto left_child = duckdb::make_uniq<sirius_physical_operator>(
-    SiriusPhysicalOperatorType::PROJECTION,
-    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
-    0);
-  auto right_child = duckdb::make_uniq<sirius_physical_operator>(
-    SiriusPhysicalOperatorType::PROJECTION,
-    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
-    0);
-
-  // Create a single equality join condition (column 0 = column 0)
-  duckdb::vector<duckdb::JoinCondition> conditions;
-  duckdb::JoinCondition cond;
-  cond.left  = duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::INTEGER, 0);
-  cond.right = duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::INTEGER, 0);
-  cond.comparison = duckdb::ExpressionType::COMPARE_EQUAL;
-  conditions.push_back(std::move(cond));
-
-  // Build the hash join
-  fixture.hash_join = duckdb::make_uniq<sirius_physical_hash_join>(
-    *fixture.logical_join,
-    std::move(left_child),
-    std::move(right_child),
-    sirius::wrap_join_conditions(std::move(conditions)),
-    join_type,
-    duckdb::vector<duckdb::idx_t>{},  // left_projection_map (empty = all)
-    duckdb::vector<duckdb::idx_t>{},  // right_projection_map (empty = all)
-    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{}),  // delim_types
-    1000,                                                            // estimated_cardinality
-    nullptr,                                                         // pushdown_info
-    sirius::config::DEFAULT_MAX_BUILD_HASH_TABLE_BYTES,
-    sirius::op::dynamic_filter_publish_plan{},  // dynamic_filter_plan
-    hash_partition_bytes);
-
-  // These fixtures build a bare operator tree with no pipelines, so the converter's
-  // assign_operator_ids never runs over it. Number it here — operator code reads
-  // get_operator_id(), which rejects the unassigned sentinel.
-  size_t next_id = 0;
-  number_operator_tree(*fixture.hash_join, next_id);
-
-  return fixture;
-}
-
-/**
- * @brief Get a shared memory space that persists across all test cases.
- */
-memory_space* get_shared_mem_space()
-{
-  static auto manager = sirius::test::operator_utils::initialize_memory_manager();
-  return manager->get_memory_space(Tier::GPU, 0);
-}
-
 }  // namespace
 
 //===----------------------------------------------------------------------===//
@@ -163,7 +69,7 @@ TEMPLATE_TEST_CASE("sirius_physical_concat concatenates multiple data_batches",
 {
   using Traits = gpu_type_traits<TestType>;
 
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   // Create 5 batches of varying sizes
@@ -218,7 +124,7 @@ TEMPLATE_TEST_CASE("sirius_physical_concat concatenates multiple data_batches",
   }
 
   // Create hash join fixture and concat operator
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {Traits::logical_type()});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {Traits::logical_type()});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{Traits::logical_type()}),
     1000,
@@ -245,7 +151,7 @@ TEMPLATE_TEST_CASE("sirius_physical_concat concatenates multiple data_batches",
 
 TEST_CASE("sirius_physical_concat returns single batch as-is", "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   std::size_t num_rows = 500;
@@ -253,7 +159,7 @@ TEST_CASE("sirius_physical_concat returns single batch as-is", "[physical_concat
   std::iota(values.begin(), values.end(), 0);
   auto input_batch = make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32);
 
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -270,7 +176,7 @@ TEST_CASE("sirius_physical_concat returns single batch as-is", "[physical_concat
 
 TEST_CASE("sirius_physical_concat handles empty input", "[physical_concat]")
 {
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -286,7 +192,7 @@ TEST_CASE("sirius_physical_concat handles empty input", "[physical_concat]")
 
 TEST_CASE("sirius_physical_concat filters null batches", "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   std::vector<int32_t> values1 = {1, 2, 3};
@@ -294,7 +200,7 @@ TEST_CASE("sirius_physical_concat filters null batches", "[physical_concat]")
   auto batch1                  = make_numeric_batch<int32_t>(*space, values1, cudf::type_id::INT32);
   auto batch2                  = make_numeric_batch<int32_t>(*space, values2, cudf::type_id::INT32);
 
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -323,7 +229,7 @@ TEST_CASE(
   "sirius_physical_concat sink forwards batches to downstream operator with partition index",
   "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   // Create two batches with known values
@@ -335,7 +241,7 @@ TEST_CASE(
   auto batch2_id               = batch2->get_batch_id();
 
   // Create the concat operator
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -379,14 +285,14 @@ TEST_CASE(
 TEST_CASE("sirius_physical_concat sink forwards to multiple downstream operators",
           "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   std::vector<int32_t> values = {1, 2, 3};
   auto batch                  = make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32);
   auto batch_id               = batch->get_batch_id();
 
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -445,13 +351,13 @@ TEST_CASE("sirius_physical_concat sink forwards to multiple downstream operators
 TEST_CASE("sirius_physical_concat stops concatenating at concat_batch_bytes threshold",
           "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   // Use a small threshold so our test batches exceed it
   constexpr uint64_t threshold = 1024;  // 1 KB
 
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -503,14 +409,14 @@ TEST_CASE("sirius_physical_concat stops concatenating at concat_batch_bytes thre
 
 TEST_CASE("sirius_physical_concat with concat_all=true ignores threshold", "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   // Use a small threshold (ignored when concat_all=true)
   constexpr uint64_t threshold = 1024;  // 1 KB
 
   // LEFT join + is_build=true -> _concat_all = true
-  auto fixture = create_test_hash_join(duckdb::JoinType::LEFT, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::LEFT, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -558,7 +464,7 @@ TEST_CASE("sirius_physical_concat constructor sets concat_all for different join
 {
   SECTION("INNER join -> is_build_concat reflects is_build flag")
   {
-    auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
     sirius_physical_concat concat_build(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -576,7 +482,7 @@ TEST_CASE("sirius_physical_concat constructor sets concat_all for different join
 
   SECTION("LEFT join + is_build=true -> is_build_concat returns true")
   {
-    auto fixture = create_test_hash_join(duckdb::JoinType::LEFT, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(duckdb::JoinType::LEFT, {duckdb::LogicalType::INTEGER});
     sirius_physical_concat concat_op(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -587,7 +493,7 @@ TEST_CASE("sirius_physical_concat constructor sets concat_all for different join
 
   SECTION("LEFT join + is_build=false -> is_build_concat returns false")
   {
-    auto fixture = create_test_hash_join(duckdb::JoinType::LEFT, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(duckdb::JoinType::LEFT, {duckdb::LogicalType::INTEGER});
     sirius_physical_concat concat_op(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -598,7 +504,7 @@ TEST_CASE("sirius_physical_concat constructor sets concat_all for different join
 
   SECTION("RIGHT join constructs successfully")
   {
-    auto fixture = create_test_hash_join(duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER});
     REQUIRE_NOTHROW(sirius_physical_concat(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -608,7 +514,7 @@ TEST_CASE("sirius_physical_concat constructor sets concat_all for different join
 
   SECTION("SEMI join constructs successfully")
   {
-    auto fixture = create_test_hash_join(duckdb::JoinType::SEMI, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(duckdb::JoinType::SEMI, {duckdb::LogicalType::INTEGER});
     REQUIRE_NOTHROW(sirius_physical_concat(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -618,7 +524,7 @@ TEST_CASE("sirius_physical_concat constructor sets concat_all for different join
 
   SECTION("OUTER join throws unsupported join type")
   {
-    auto fixture = create_test_hash_join(duckdb::JoinType::OUTER, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(duckdb::JoinType::OUTER, {duckdb::LogicalType::INTEGER});
     REQUIRE_NOTHROW(sirius_physical_concat(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -647,7 +553,7 @@ TEST_CASE("sirius_physical_hash_join identifies right-family joins", "[physical_
   for (auto join_type :
        {duckdb::JoinType::RIGHT, duckdb::JoinType::RIGHT_ANTI, duckdb::JoinType::RIGHT_SEMI}) {
     INFO("join_type=" << duckdb::JoinTypeToString(join_type));
-    auto fixture = create_test_hash_join(join_type, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(join_type, {duckdb::LogicalType::INTEGER});
     REQUIRE(fixture.hash_join->is_right_family());
   }
 
@@ -658,14 +564,14 @@ TEST_CASE("sirius_physical_hash_join identifies right-family joins", "[physical_
                          duckdb::JoinType::MARK,
                          duckdb::JoinType::OUTER}) {
     INFO("join_type=" << duckdb::JoinTypeToString(join_type));
-    auto fixture = create_test_hash_join(join_type, {duckdb::LogicalType::INTEGER});
+    auto fixture = make_int_equi_hash_join(join_type, {duckdb::LogicalType::INTEGER});
     REQUIRE_FALSE(fixture.hash_join->is_right_family());
   }
 }
 
 TEST_CASE("right-family sibling partitions round up from the probe input", "[physical_partition]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   auto build_batch =
@@ -679,15 +585,15 @@ TEST_CASE("right-family sibling partitions round up from the probe input", "[phy
 
   // The join owns hash_partition_bytes (the natural-count divisor) now, so it must be constructed
   // with partition_size for the probe side to size to two partitions.
-  auto fixture =
-    create_test_hash_join(duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER}, partition_size);
+  auto fixture = make_int_equi_hash_join(
+    duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER}, partition_size);
   auto make_types = [] {
     return sirius::from_duckdb_vec(
       duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
   };
   sirius_physical_partition build_partition(make_types(), 4, fixture.hash_join.get(), true);
   sirius_physical_partition probe_partition(make_types(), 9, fixture.hash_join.get(), false);
-  // These partitions hang off the join by pointer, not as children, so create_test_hash_join's
+  // These partitions hang off the join by pointer, not as children, so make_int_equi_hash_join's
   // numbering does not reach them. Number them past the join tree's ids.
   size_t partition_next_id = 100;
   number_operator_tree(build_partition, partition_next_id);
@@ -743,13 +649,13 @@ TEST_CASE("right-family sibling partitions round up from the probe input", "[phy
 
 TEST_CASE("sirius_physical_concat get_next_task_input_batch is thread-safe", "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   // Use a small threshold to force multiple get_next_task_input_batch calls
   constexpr uint64_t threshold = 1024;  // 1 KB
 
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
   sirius_physical_concat concat_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     1000,
@@ -790,17 +696,22 @@ TEST_CASE("sirius_physical_concat get_next_task_input_batch is thread-safe", "[p
   std::mutex collected_mutex;
   std::vector<uint64_t> collected_batch_ids;
   std::atomic<int> total_calls{0};
+  std::string error_msg;
 
   auto worker = [&]() {
-    while (true) {
-      auto result = concat_op.get_next_task_input_data();
-      if (!result) { break; }
-      total_calls.fetch_add(1, std::memory_order_relaxed);
-      std::lock_guard<std::mutex> lg(collected_mutex);
-      for (auto& batch :
-           dynamic_cast<const pipelineable_operator_data&>(*result).get_data_batches()) {
-        if (batch) { collected_batch_ids.push_back(batch->get_batch_id()); }
+    try {
+      while (true) {
+        auto result = concat_op.get_next_task_input_data();
+        if (!result) { break; }
+        total_calls.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lg(collected_mutex);
+        for (auto& batch : out_batches(*result)) {
+          if (batch) { collected_batch_ids.push_back(batch->get_batch_id()); }
+        }
       }
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lg(collected_mutex);
+      error_msg = e.what();
     }
   };
 
@@ -812,6 +723,7 @@ TEST_CASE("sirius_physical_concat get_next_task_input_batch is thread-safe", "[p
   for (auto& t : threads) {
     t.join();
   }
+  REQUIRE(error_msg.empty());
 
   // Verify: all batches consumed exactly once
   REQUIRE(collected_batch_ids.size() == static_cast<std::size_t>(total_batches));
@@ -827,10 +739,10 @@ TEST_CASE("sirius_physical_concat get_next_task_input_batch is thread-safe", "[p
 TEST_CASE("sirius_physical_concat execute is thread-safe with independent streams",
           "[physical_concat]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
-  auto fixture = create_test_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
+  auto fixture = make_int_equi_hash_join(duckdb::JoinType::INNER, {duckdb::LogicalType::INTEGER});
 
   constexpr int num_threads            = 4;
   constexpr std::size_t rows_per_batch = 200;
@@ -909,38 +821,6 @@ TEST_CASE("sirius_physical_concat execute is thread-safe with independent stream
 
 namespace {
 
-class concat_mock_pipeline : public sirius::pipeline::sirius_pipeline {
- public:
-  explicit concat_mock_pipeline(const sirius::pipeline::pipeline_build_context& ctx)
-    : sirius_pipeline(ctx)
-  {
-  }
-
-  void set_finished(bool finished) { _finished.store(finished); }
-
-  bool is_pipeline_finished() const override { return _finished.load(); }
-
- private:
-  std::atomic<bool> _finished{false};
-};
-
-uint64_t batch_bytes(const std::shared_ptr<data_batch>& batch)
-{
-  return static_cast<uint64_t>(batch->to_read_only().get_data()->get_size_in_bytes());
-}
-
-std::shared_ptr<data_batch> make_int_batch(memory_space& space, std::size_t rows, int32_t start)
-{
-  std::vector<int32_t> values(rows);
-  std::iota(values.begin(), values.end(), start);
-  return make_numeric_batch<int32_t>(space, values, cudf::type_id::INT32);
-}
-
-const std::vector<std::shared_ptr<data_batch>>& out_batches(const operator_data& data)
-{
-  return dynamic_cast<const pipelineable_operator_data&>(data).get_data_batches();
-}
-
 std::size_t log2_bucket(uint64_t bytes)
 {
   return static_cast<std::size_t>(std::bit_width(std::max<uint64_t>(bytes, 1)) - 1);
@@ -951,10 +831,10 @@ std::size_t log2_bucket(uint64_t bytes)
  * operator is `producer`. Heap-allocate it: the CONCAT keeps pointers into it.
  */
 struct concat_harness {
-  hash_join_test_fixture fixture;
+  int_hash_join_fixture fixture;
   std::unique_ptr<sirius_physical_concat> concat;
   std::unique_ptr<cucascade::shared_data_repository> repo;
-  duckdb::shared_ptr<concat_mock_pipeline> pipeline;
+  duckdb::shared_ptr<finishable_mock_pipeline> pipeline;
   duckdb::unique_ptr<sirius_physical_operator> producer;
   sirius::pipeline::sirius_pipeline_build_state build_state;
 
@@ -964,7 +844,7 @@ struct concat_harness {
                  bool with_pipeline,
                  bool pipeline_finished)
   {
-    fixture = create_test_hash_join(join_type, {duckdb::LogicalType::INTEGER});
+    fixture = make_int_equi_hash_join(join_type, {duckdb::LogicalType::INTEGER});
     concat  = std::make_unique<sirius_physical_concat>(
       sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
       1000,
@@ -979,7 +859,7 @@ struct concat_harness {
     port->src_pipeline = nullptr;
     if (with_pipeline) {
       const sirius::pipeline::pipeline_build_context build_ctx{nullptr, true};
-      pipeline = duckdb::make_shared_ptr<concat_mock_pipeline>(build_ctx);
+      pipeline = duckdb::make_shared_ptr<finishable_mock_pipeline>(build_ctx);
       pipeline->set_finished(pipeline_finished);
       producer = duckdb::make_uniq<sirius_physical_operator>(
         SiriusPhysicalOperatorType::PROJECTION,
@@ -995,16 +875,6 @@ struct concat_harness {
   concat_harness(const concat_harness&)            = delete;
   concat_harness& operator=(const concat_harness&) = delete;
 };
-
-// Row counts for a small batch, a batch of exactly the target size, and one above the target.
-constexpr std::size_t small_rows  = 100;
-constexpr std::size_t target_rows = 1000;
-constexpr std::size_t big_rows    = 2000;
-
-uint64_t target_bytes_for(memory_space& space)
-{
-  return batch_bytes(make_int_batch(space, target_rows, 0));
-}
 
 std::unique_ptr<concat_harness> make_harness(duckdb::JoinType join_type,
                                              bool is_build,
@@ -1072,21 +942,21 @@ TEST_CASE("sirius_physical_concat getters reflect construction and overrides",
     REQUIRE(stats.concat_tasks == 0);
     REQUIRE(stats.concat_input_batches == 0);
     REQUIRE(stats.bytes_copied == 0);
-    REQUIRE(stats.output_size_log2_histogram == std::array<uint64_t, 64>{});
+    REQUIRE(stats.output_size_log2_histogram == decltype(stats.output_size_log2_histogram){});
   }
 }
 
 TEST_CASE("sirius_physical_concat hint for a lone sized batch with upstream running",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
+  auto const target = target_batch_bytes(*space);
 
-  SECTION("forwarding off: waits for more input, as before")
+  SECTION("forwarding off: a lone sized batch waits for more input")
   {
     auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
-    h->repo->add_data_batch(make_int_batch(*space, big_rows, 0), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, big_batch_rows, 0), 0);
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
     REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
@@ -1096,7 +966,7 @@ TEST_CASE("sirius_physical_concat hint for a lone sized batch with upstream runn
   SECTION("forwarding on: READY for a batch above the target")
   {
     auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
-    h->repo->add_data_batch(make_int_batch(*space, big_rows, 0), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, big_batch_rows, 0), 0);
     h->concat->enable_sized_batch_forwarding();
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -1107,7 +977,7 @@ TEST_CASE("sirius_physical_concat hint for a lone sized batch with upstream runn
   SECTION("forwarding on: READY for a batch of exactly the target")
   {
     auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
-    h->repo->add_data_batch(make_int_batch(*space, target_rows, 0), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, target_batch_rows, 0), 0);
     h->concat->enable_sized_batch_forwarding();
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -1117,7 +987,7 @@ TEST_CASE("sirius_physical_concat hint for a lone sized batch with upstream runn
   SECTION("forwarding on: a lone small batch still waits")
   {
     auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
-    h->repo->add_data_batch(make_int_batch(*space, small_rows, 0), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, small_batch_rows, 0), 0);
     h->concat->enable_sized_batch_forwarding();
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -1128,20 +998,20 @@ TEST_CASE("sirius_physical_concat hint for a lone sized batch with upstream runn
 TEST_CASE("sirius_physical_concat forwarding pops sized batches alone",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
-  REQUIRE(3 * batch_bytes(make_int_batch(*space, small_rows, 0)) <= target);
+  auto const target = target_batch_bytes(*space);
+  REQUIRE(3 * batch_bytes(make_int32_batch(*space, small_batch_rows, 0)) <= target);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, target);
   h->concat->enable_sized_batch_forwarding();
 
   SECTION("an exactly-target batch behind small ones is popped alone, the smalls are combined")
   {
-    auto s1    = make_int_batch(*space, small_rows, 0);
-    auto s2    = make_int_batch(*space, small_rows, 100);
-    auto sized = make_int_batch(*space, target_rows, 200);
-    auto s3    = make_int_batch(*space, small_rows, 1200);
+    auto s1    = make_int32_batch(*space, small_batch_rows, 0);
+    auto s2    = make_int32_batch(*space, small_batch_rows, 100);
+    auto sized = make_int32_batch(*space, target_batch_rows, 200);
+    auto s3    = make_int32_batch(*space, small_batch_rows, 1200);
     REQUIRE(batch_bytes(sized) == target);
     std::set<uint64_t> small_ids{s1->get_batch_id(), s2->get_batch_id(), s3->get_batch_id()};
     auto sized_id = sized->get_batch_id();
@@ -1167,8 +1037,8 @@ TEST_CASE("sirius_physical_concat forwarding pops sized batches alone",
 
   SECTION("a sized batch first is popped alone, not combined with the following small")
   {
-    auto big    = make_int_batch(*space, big_rows, 0);
-    auto s1     = make_int_batch(*space, small_rows, 2000);
+    auto big    = make_int32_batch(*space, big_batch_rows, 0);
+    auto s1     = make_int32_batch(*space, small_batch_rows, 2000);
     auto big_id = big->get_batch_id();
     auto s1_id  = s1->get_batch_id();
     h->repo->add_data_batch(std::move(big), 0);
@@ -1188,8 +1058,8 @@ TEST_CASE("sirius_physical_concat forwarding pops sized batches alone",
 
   SECTION("two exactly-target batches are not combined")
   {
-    h->repo->add_data_batch(make_int_batch(*space, target_rows, 0), 0);
-    h->repo->add_data_batch(make_int_batch(*space, target_rows, 1000), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, target_batch_rows, 0), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, target_batch_rows, 1000), 0);
     for (int i = 0; i < 2; ++i) {
       auto r = h->concat->get_next_task_input_data();
       REQUIRE(r != nullptr);
@@ -1202,7 +1072,7 @@ TEST_CASE("sirius_physical_concat forwarding pops sized batches alone",
   {
     constexpr int n = 12;
     for (int i = 0; i < n; ++i) {
-      h->repo->add_data_batch(make_int_batch(*space, small_rows, i * 100), 0);
+      h->repo->add_data_batch(make_int32_batch(*space, small_batch_rows, i * 100), 0);
     }
     std::size_t total = 0;
     bool any_multi    = false;
@@ -1223,15 +1093,15 @@ TEST_CASE("sirius_physical_concat forwarding pops sized batches alone",
 TEST_CASE("sirius_physical_concat forwarding off keeps the cumulative grouping",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
+  auto const target = target_batch_bytes(*space);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, target);
-  h->repo->add_data_batch(make_int_batch(*space, small_rows, 0), 0);
-  h->repo->add_data_batch(make_int_batch(*space, small_rows, 100), 0);
-  h->repo->add_data_batch(make_int_batch(*space, target_rows, 200), 0);
-  h->repo->add_data_batch(make_int_batch(*space, small_rows, 1200), 0);
+  h->repo->add_data_batch(make_int32_batch(*space, small_batch_rows, 0), 0);
+  h->repo->add_data_batch(make_int32_batch(*space, small_batch_rows, 100), 0);
+  h->repo->add_data_batch(make_int32_batch(*space, target_batch_rows, 200), 0);
+  h->repo->add_data_batch(make_int32_batch(*space, small_batch_rows, 1200), 0);
 
   std::vector<std::size_t> group_sizes;
   while (auto r = h->concat->get_next_task_input_data()) {
@@ -1243,13 +1113,13 @@ TEST_CASE("sirius_physical_concat forwarding off keeps the cumulative grouping",
 TEST_CASE("sirius_physical_concat forwarding end-of-input remainder is forwarded without a merge",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
+  auto const target = target_batch_bytes(*space);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, target, true, true);
   h->concat->enable_sized_batch_forwarding();
-  auto remainder      = make_int_batch(*space, small_rows, 0);
+  auto remainder      = make_int32_batch(*space, small_batch_rows, 0);
   auto* remainder_raw = remainder.get();
   h->repo->add_data_batch(remainder, 0);
 
@@ -1274,9 +1144,9 @@ TEST_CASE("sirius_physical_concat forwarding end-of-input remainder is forwarded
 TEST_CASE("sirius_physical_concat concat_all wins over forwarding",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
+  auto const target = target_batch_bytes(*space);
 
   SECTION("ctor concat_all (LEFT build)")
   {
@@ -1284,7 +1154,7 @@ TEST_CASE("sirius_physical_concat concat_all wins over forwarding",
     REQUIRE(h->concat->is_concat_all());
     h->concat->enable_sized_batch_forwarding();
     for (int i = 0; i < 3; ++i) {
-      h->repo->add_data_batch(make_int_batch(*space, big_rows, i * 2000), 0);
+      h->repo->add_data_batch(make_int32_batch(*space, big_batch_rows, i * 2000), 0);
     }
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -1303,7 +1173,7 @@ TEST_CASE("sirius_physical_concat concat_all wins over forwarding",
     h->concat->enable_sized_batch_forwarding();
     h->concat->set_concat_all(true);
     for (int i = 0; i < 3; ++i) {
-      h->repo->add_data_batch(make_int_batch(*space, big_rows, i * 2000), 0);
+      h->repo->add_data_batch(make_int32_batch(*space, big_batch_rows, i * 2000), 0);
     }
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -1317,20 +1187,20 @@ TEST_CASE("sirius_physical_concat concat_all wins over forwarding",
 TEST_CASE("sirius_physical_concat forwarding counters advance with forwarding off",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, 1 << 20);
   REQUIRE_FALSE(h->concat->is_sized_batch_forwarding_enabled());
 
-  auto single       = make_int_batch(*space, 500, 0);
+  auto single       = make_int32_batch(*space, 500, 0);
   auto single_bytes = batch_bytes(single);
   auto out1         = h->concat->execute(partitioned_operator_data({single}, 0), default_stream());
   REQUIRE(out_batches(*out1)[0].get() == single.get());
 
-  std::vector<std::shared_ptr<data_batch>> multi{make_int_batch(*space, 100, 0),
-                                                 make_int_batch(*space, 200, 100),
-                                                 make_int_batch(*space, 300, 300)};
+  std::vector<std::shared_ptr<data_batch>> multi{make_int32_batch(*space, 100, 0),
+                                                 make_int32_batch(*space, 200, 100),
+                                                 make_int32_batch(*space, 300, 300)};
   uint64_t multi_bytes = 0;
   for (auto& b : multi) {
     multi_bytes += batch_bytes(b);
@@ -1345,7 +1215,7 @@ TEST_CASE("sirius_physical_concat forwarding counters advance with forwarding of
   REQUIRE(stats.concat_input_batches == 3);
   REQUIRE(stats.bytes_copied == multi_bytes);
 
-  std::array<uint64_t, 64> expected{};
+  decltype(stats.output_size_log2_histogram) expected{};
   expected[log2_bucket(single_bytes)]++;
   expected[log2_bucket(merged_bytes)]++;
   REQUIRE(stats.output_size_log2_histogram == expected);
@@ -1362,9 +1232,9 @@ TEST_CASE("sirius_physical_concat forwarding counters advance with forwarding of
 TEST_CASE("sirius_physical_concat forwarding get_next_task_input_data is thread-safe",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
+  auto const target = target_batch_bytes(*space);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, target);
   h->concat->enable_sized_batch_forwarding();
@@ -1375,11 +1245,12 @@ TEST_CASE("sirius_physical_concat forwarding get_next_task_input_data is thread-
   std::set<uint64_t> sized_ids;
   for (int p = 0; p < num_partitions; ++p) {
     for (int b = 0; b < num_batches_per_partition; ++b) {
-      std::size_t rows = (b % 3 == 2) ? ((b % 2) ? big_rows : target_rows) : small_rows;
-      auto batch       = make_int_batch(
+      std::size_t rows =
+        (b % 3 == 2) ? ((b % 2) ? big_batch_rows : target_batch_rows) : small_batch_rows;
+      auto batch = make_int32_batch(
         *space, rows, static_cast<int32_t>((p * num_batches_per_partition + b) * 2000));
       expected_ids.insert(batch->get_batch_id());
-      if (rows != small_rows) { sized_ids.insert(batch->get_batch_id()); }
+      if (rows != small_batch_rows) { sized_ids.insert(batch->get_batch_id()); }
       h->repo->add_data_batch(std::move(batch), static_cast<size_t>(p));
     }
   }
@@ -1387,14 +1258,20 @@ TEST_CASE("sirius_physical_concat forwarding get_next_task_input_data is thread-
   std::mutex m;
   std::vector<uint64_t> collected;
   bool sized_combined = false;
-  auto worker         = [&]() {
-    while (auto r = h->concat->get_next_task_input_data()) {
-      std::lock_guard<std::mutex> lg(m);
-      auto const& batches = out_batches(*r);
-      for (auto& b : batches) {
-        collected.push_back(b->get_batch_id());
-        if (batches.size() > 1 && sized_ids.count(b->get_batch_id())) { sized_combined = true; }
+  std::string error_msg;
+  auto worker = [&]() {
+    try {
+      while (auto r = h->concat->get_next_task_input_data()) {
+        std::lock_guard<std::mutex> lg(m);
+        auto const& batches = out_batches(*r);
+        for (auto& b : batches) {
+          collected.push_back(b->get_batch_id());
+          if (batches.size() > 1 && sized_ids.count(b->get_batch_id())) { sized_combined = true; }
+        }
       }
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lg(m);
+      error_msg = e.what();
     }
   };
   std::vector<std::thread> threads;
@@ -1405,6 +1282,7 @@ TEST_CASE("sirius_physical_concat forwarding get_next_task_input_data is thread-
     t.join();
   }
 
+  REQUIRE(error_msg.empty());
   REQUIRE_FALSE(sized_combined);
   REQUIRE(collected.size() == expected_ids.size());
   std::set<uint64_t> collected_set(collected.begin(), collected.end());
@@ -1414,7 +1292,7 @@ TEST_CASE("sirius_physical_concat forwarding get_next_task_input_data is thread-
 TEST_CASE("sirius_physical_concat concurrent execute keeps exact counter totals",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, 1 << 20);
@@ -1428,7 +1306,7 @@ TEST_CASE("sirius_physical_concat concurrent execute keeps exact counter totals"
       std::vector<std::shared_ptr<data_batch>> task;
       int const n = (k % 2 == 0) ? 1 : 3;
       for (int b = 0; b < n; ++b) {
-        task.push_back(make_int_batch(*space, 200, (t * 100 + k * 10 + b) * 200));
+        task.push_back(make_int32_batch(*space, 200, (t * 100 + k * 10 + b) * 200));
         if (n > 1) { expected_bytes_copied += batch_bytes(task.back()); }
       }
       inputs[t].push_back(std::move(task));
@@ -1481,17 +1359,17 @@ std::size_t partition_of(const operator_data& data)
 TEST_CASE("sirius_physical_concat claim agrees with the READY hint across partitions",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
-  REQUIRE(2 * batch_bytes(make_int_batch(*space, small_rows, 0)) < target);
+  auto const target = target_batch_bytes(*space);
+  REQUIRE(2 * batch_bytes(make_int32_batch(*space, small_batch_rows, 0)) < target);
 
   // Upstream running. Partition 0: two small batches, total < target (an incomplete group).
   // Partition 1: one batch above the target.
   auto h         = make_harness(duckdb::JoinType::INNER, false, target, true, false);
-  auto s1        = make_int_batch(*space, small_rows, 0);
-  auto s2        = make_int_batch(*space, small_rows, 100);
-  auto big       = make_int_batch(*space, big_rows, 200);
+  auto s1        = make_int32_batch(*space, small_batch_rows, 0);
+  auto s2        = make_int32_batch(*space, small_batch_rows, 100);
+  auto big       = make_int32_batch(*space, big_batch_rows, 200);
   auto s1_id     = s1->get_batch_id();
   auto s2_id     = s2->get_batch_id();
   auto big_id    = big->get_batch_id();
@@ -1534,7 +1412,7 @@ TEST_CASE("sirius_physical_concat claim agrees with the READY hint across partit
     REQUIRE(h->concat->get_next_task_input_data() == nullptr);
   }
 
-  SECTION("forwarding off: phase 1 baseline (hint waits, claim walks partitions in order)")
+  SECTION("forwarding off: hint waits, claim walks partitions in order")
   {
     auto hint = h->concat->get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -1562,9 +1440,9 @@ TEST_CASE("sirius_physical_concat claim agrees with the READY hint across partit
 TEST_CASE("sirius_physical_concat forwarding: producer races claimers",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target = target_bytes_for(*space);
+  auto const target = target_batch_bytes(*space);
 
   auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
   h->concat->enable_sized_batch_forwarding();
@@ -1578,10 +1456,11 @@ TEST_CASE("sirius_physical_concat forwarding: producer races claimers",
   std::set<uint64_t> expected_ids;
   std::set<uint64_t> sized_ids;
   for (int b = 0; b < num_batches; ++b) {
-    std::size_t rows = (b % 4 == 3) ? ((b % 8 == 7) ? big_rows : target_rows) : small_rows;
-    auto batch       = make_int_batch(*space, rows, static_cast<int32_t>(b * 2000));
+    std::size_t rows =
+      (b % 4 == 3) ? ((b % 8 == 7) ? big_batch_rows : target_batch_rows) : small_batch_rows;
+    auto batch = make_int32_batch(*space, rows, static_cast<int32_t>(b * 2000));
     expected_ids.insert(batch->get_batch_id());
-    if (rows != small_rows) { sized_ids.insert(batch->get_batch_id()); }
+    if (rows != small_batch_rows) { sized_ids.insert(batch->get_batch_id()); }
     to_push.emplace_back(std::move(batch), static_cast<std::size_t>(b % num_partitions));
   }
 
@@ -1595,10 +1474,16 @@ TEST_CASE("sirius_physical_concat forwarding: producer races claimers",
   std::string error_msg;
 
   auto producer = [&]() {
-    for (auto& [batch, p] : to_push) {
-      h->concat->push_data_batch_partitioned("input", batch, p);
-      std::this_thread::yield();
+    try {
+      for (auto& [batch, p] : to_push) {
+        h->concat->push_data_batch_partitioned("input", batch, p);
+        std::this_thread::yield();
+      }
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lg(m);
+      error_msg = e.what();
     }
+    // Always release the claimers, even after an error, so they exit and the test can report it.
     h->pipeline->set_finished(true);
     producer_done.store(true);
   };
@@ -1607,8 +1492,9 @@ TEST_CASE("sirius_physical_concat forwarding: producer races claimers",
     try {
       while (true) {
         bool const done_before = producer_done.load();
-        auto hint              = h->concat->get_next_task_hint();
-        auto input             = h->concat->get_next_task_input_data();
+        // Race the hint path against concurrent claims; its value is not asserted.
+        auto hint  = h->concat->get_next_task_hint();
+        auto input = h->concat->get_next_task_input_data();
         if (!input) {
           if (done_before) { break; }
           std::this_thread::yield();
@@ -1669,19 +1555,19 @@ TEST_CASE("sirius_physical_concat forwarding: producer races claimers",
 TEST_CASE("sirius_physical_concat forwarding with upstream running claims only complete groups",
           "[physical_concat][concat_forwarding]")
 {
-  auto* space = get_shared_mem_space();
+  auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const target      = target_bytes_for(*space);
-  auto const small_bytes = batch_bytes(make_int_batch(*space, small_rows, 0));
+  auto const target      = target_batch_bytes(*space);
+  auto const small_bytes = batch_bytes(make_int32_batch(*space, small_batch_rows, 0));
   constexpr int n_small  = 12;
   REQUIRE(n_small * small_bytes > target);  // partition 0 holds more than one group
 
   auto h = make_harness(duckdb::JoinType::INNER, false, target, true, false);
   h->concat->enable_sized_batch_forwarding();
   for (int i = 0; i < n_small; ++i) {
-    h->repo->add_data_batch(make_int_batch(*space, small_rows, i * 100), 0);
+    h->repo->add_data_batch(make_int32_batch(*space, small_batch_rows, i * 100), 0);
   }
-  auto big    = make_int_batch(*space, big_rows, 5000);
+  auto big    = make_int32_batch(*space, big_batch_rows, 5000);
   auto big_id = big->get_batch_id();
   h->repo->add_data_batch(std::move(big), 1);
 

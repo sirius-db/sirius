@@ -1,5 +1,5 @@
 /*
- * Copyright 2025, Sirius Contributors.
+ * Copyright 2026, Sirius Contributors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,18 +16,17 @@
 
 #pragma once
 
+#include "op/partition/partition_type.hpp"
+
 #include <cstdint>
 #include <string_view>
 
 namespace sirius::op {
 
-enum class PartitionType;  // opaque decl; defined (underlying int) in
-                           // op/sirius_physical_partition.hpp
-
 /// How a sirius_physical_partition executes. Frozen once per operator at partition-layout
 /// resolution, before any input claim or execution reservation; never changes afterwards.
 enum class partition_execution_mode : uint8_t {
-  REGULAR,   ///< today's path: one input batch per task
+  REGULAR,   ///< one input batch per task
   COALESCE,  ///< hash routing: claim a bounded group; hash_partition_coalesce; n outputs
 };
 

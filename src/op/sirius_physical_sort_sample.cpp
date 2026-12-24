@@ -38,9 +38,7 @@ namespace {
 uint64_t get_batch_bytes(const std::shared_ptr<::cucascade::data_batch>& batch)
 {
   if (!batch) { return 0; }
-  auto ro = batch->to_read_only();
-  if (!ro.get_data()) { return 0; }
-  return ro.get_data()->get_size_in_bytes();
+  return sirius::get_size_in_bytes(batch->to_read_only());
 }
 
 bool repo_has_enough_sample_bytes(::cucascade::shared_data_repository* repo,

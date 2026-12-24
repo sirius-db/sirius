@@ -66,6 +66,18 @@ inline cudf::table_view get_cudf_table_view(const cucascade::read_only_data_batc
 }
 
 /**
+ * @brief Size in bytes of a read-only data_batch's representation, 0 when it has none.
+ *
+ * Works for every tier (the representation reports its own size). The caller holds the
+ * read_only_data_batch, so the size is stable for the duration of the call.
+ */
+inline uint64_t get_size_in_bytes(const cucascade::read_only_data_batch& batch)
+{
+  auto const* data = batch.get_data();
+  return data != nullptr ? static_cast<uint64_t>(data->get_size_in_bytes()) : 0;
+}
+
+/**
  * @brief Get a cudf::table_view from an idle data_batch (convenience overload).
  *
  * Acquires a temporary read-only lock, extracts the table_view, then releases the lock.

@@ -73,16 +73,6 @@ sirius_physical_concat::sirius_physical_concat(duckdb::vector<sirius::logical_ty
   }
 }
 
-namespace {
-
-uint64_t batch_bytes(const cucascade::read_only_data_batch& ro)
-{
-  auto const* data = ro.get_data();
-  return data ? static_cast<uint64_t>(data->get_size_in_bytes()) : 0;
-}
-
-}  // namespace
-
 sirius_physical_operator::port* sirius_physical_concat::single_port_locked() const
 {
   if (ports.size() != 1) {
@@ -91,18 +81,28 @@ sirius_physical_operator::port* sirius_physical_concat::single_port_locked() con
   return ports.begin()->second;
 }
 
+std::optional<uint64_t> sirius_physical_concat::find_sized_batch_in_partition_locked(
+  size_t partition_idx) const
+{
+  auto* repo = single_port_locked()->repo;
+  for (auto batch_id : repo->get_batch_ids(partition_idx)) {
+    auto batch_idle = repo->get_data_batch_by_id(batch_id, partition_idx);
+    if (!batch_idle) { continue; }
+    // Non-blocking: a batch another reader holds is skipped rather than waited on under `lock`.
+    auto batch_ro = batch_idle->try_to_read_only();
+    if (batch_ro && sirius::get_size_in_bytes(*batch_ro) >= _concat_batch_bytes) {
+      return batch_id;
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::pair<size_t, uint64_t>> sirius_physical_concat::find_sized_batch_locked() const
 {
   auto* repo = single_port_locked()->repo;
   for (size_t i = 0; i < repo->num_partitions(); i++) {
-    for (auto batch_id : repo->get_batch_ids(i)) {
-      auto batch_idle = repo->get_data_batch_by_id(batch_id, i);
-      if (!batch_idle) { continue; }
-      // Non-blocking: a batch another reader holds is skipped rather than waited on under `lock`.
-      auto batch_ro = batch_idle->try_to_read_only();
-      if (batch_ro && batch_bytes(*batch_ro) >= _concat_batch_bytes) {
-        return std::make_pair(i, batch_id);
-      }
+    if (auto batch_id = find_sized_batch_in_partition_locked(i)) {
+      return std::make_pair(i, *batch_id);
     }
   }
   return std::nullopt;
@@ -118,7 +118,7 @@ sirius_physical_concat::small_group sirius_physical_concat::plan_small_group_loc
   for (auto batch_id : batch_ids) {
     auto batch_idle = repo->get_data_batch_by_id(batch_id, partition_idx);
     auto batch_ro   = batch_idle->to_read_only();
-    total_batch_size += batch_bytes(batch_ro);
+    total_batch_size += sirius::get_size_in_bytes(batch_ro);
     if (total_batch_size > _concat_batch_bytes) {
       // This batch overflows the target. An oversized first batch is pulled alone; otherwise the
       // overflowing batch stays queued. Either way the group is complete iff a batch stays queued.
@@ -213,13 +213,9 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
       // End of input: pop a sized (>= target) batch alone, skipping queued smaller ones: the HJ
       // consumer has no ordered-delivery requirement on this path. The grouping below then sees
       // only small batches.
-      for (auto& batch_id : batch_ids) {
-        auto batch_idle = port_ptr->repo->get_data_batch_by_id(batch_id, i);
-        auto batch_ro   = batch_idle->try_to_read_only();
-        if (batch_ro && batch_bytes(*batch_ro) >= _concat_batch_bytes) {
-          input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(batch_id, i));
-          return std::make_unique<partitioned_operator_data>(std::move(input_batch), i);
-        }
+      if (auto sized_id = find_sized_batch_in_partition_locked(i)) {
+        input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(*sized_id, i));
+        return std::make_unique<partitioned_operator_data>(std::move(input_batch), i);
       }
     }
     size_t total_batch_size = 0;
@@ -275,7 +271,7 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(1);
   if (input_batches.size() == 1) {
-    auto const out_bytes = batch_bytes(input_batches[0]);
+    auto const out_bytes = sirius::get_size_in_bytes(input_batches[0]);
     auto copy            = input_batches[0];
     auto output          = cucascade::data_batch::to_idle(std::move(copy));
     output_batches.push_back(std::move(output));
@@ -284,11 +280,11 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
   } else {
     uint64_t in_bytes = 0;
     for (auto const& ro : input_batches) {
-      in_bytes += batch_bytes(ro);
+      in_bytes += sirius::get_size_in_bytes(ro);
     }
     auto merged_batch  = gpu_merge_impl::concat(input_batches, stream, *space, batch_telemetry());
     uint64_t out_bytes = 0;
-    if (merged_batch) { out_bytes = batch_bytes(merged_batch->to_read_only()); }
+    if (merged_batch) { out_bytes = sirius::get_size_in_bytes(merged_batch->to_read_only()); }
     output_batches.push_back(std::move(merged_batch));
     _concat_tasks.fetch_add(1, std::memory_order_relaxed);
     _concat_input_batches.fetch_add(input_batches.size(), std::memory_order_relaxed);

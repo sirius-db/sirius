@@ -556,7 +556,7 @@ SET enable_compressed_materialization = false;
 #### Partition coalescing
 
 `enable_partition_coalesce` is a boolean A/B switch, **default OFF**. With it OFF, every PARTITION and
-CONCAT takes the regular path, bit for bit. With it ON, each join-side PARTITION picks
+CONCAT takes the regular path. With it ON, each join-side PARTITION picks
 `partition_execution_mode::REGULAR` or `COALESCE` at partition-layout resolution through
 `select_partition_execution_mode`. Only a hash-routed side with n ≥ 2 destinations, partition keys,
 no broadcast, and a following non-concat_all CONCAT coalesces. See
@@ -584,8 +584,8 @@ sirius:
 The value is **captured once per plan**, in `wrap_join_child` (`src/planner/sirius_physical_plan_generator.cpp`),
 which passes it to each join-side `sirius_physical_partition` constructor. A `SET` issued while a
 query is running does not affect that query. GROUP BY PARTITIONs (`wrap_hash_group_by`) never
-receive it. **No size knob is added.** The coalesce group bound and CONCAT's sized-batch forwarding
-threshold both use the following CONCAT's `concat_batch_bytes`. Per-operator results are in the
+receive it. There is no separate size setting: the coalesce group bound and CONCAT's sized-batch
+forwarding threshold both use the following CONCAT's `concat_batch_bytes`. Per-operator results are in the
 `PARTITION coalesce_stats` and `CONCAT[...]` debug log lines (see [Logging](#logging)).
 
 ### Dynamic Filters

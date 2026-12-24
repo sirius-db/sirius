@@ -40,9 +40,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <limits>
 #include <map>
-#include <regex>
 #include <string>
 #include <vector>
 
@@ -235,58 +233,21 @@ TEST_CASE("partition memory-space repro - single-GPU OOM-reschedule control",
 // memory budget. STANDARD hash routing (max_build_hash_table_bytes = 1, no
 // broadcast) so both join sides hash-partition with n >= 2 and select COALESCE.
 // Per-side modes and counters come from the partition debug log (layout-freeze
-// line + finalize `PARTITION coalesce_stats` line) captured by a recording sink.
+// line + finalize `PARTITION coalesce_stats` line), parsed by
+// parse_partition_coalesce_log() in mgpu_test_utils.hpp.
+//
+// The budget makes memory pressure likely but does not guarantee that a COALESCE
+// task OOMs, so these tests do not require an OOM shrink: they record the OOM
+// counters and check the shrink invariants only when one happened. Deterministic
+// OOM-shrink coverage is the injected-OOM hook in test_physical_partition.cpp.
 //===----------------------------------------------------------------------===//
 namespace {
 
-struct coalesce_observation {
-  struct side {
-    std::string name;  // "build" | "probe"
-    std::string mode;  // "REGULAR" | "COALESCE"
-    uint64_t n;
-    bool broadcast;
-  };
-  std::vector<side> frozen;
-  uint64_t oom_shrinks     = 0;
-  uint64_t min_group_limit = std::numeric_limits<uint64_t>::max();  // COALESCE sides only
-  uint64_t coalesce_inputs = 0;
-  uint64_t coalesce_tasks  = 0;
-  uint64_t oom_log_lines   = 0;  // any log line mentioning an OOM (reschedule / downgrade)
-};
-
-coalesce_observation observe_coalesce(sirius::test::recording_log_sink const& sink)
-{
-  static std::regex const frozen_re(
-    R"(sirius_physical_partition -?\d+ \((build|probe) side\) frozen mode=(\w+) n=(\d+) broadcast=(\w+))");
-  static std::regex const stats_re(
-    R"(PARTITION coalesce_stats op=\S+ side=\w+ mode=(\w+) group_limit=(\d+) tasks=(\d+) input_batches=(\d+) output_batches=\d+ oom_shrinks=(\d+))");
-  coalesce_observation obs;
-  for (auto const& rec : sink.records()) {
-    std::smatch m;
-    if (std::regex_search(rec.message, m, frozen_re)) {
-      obs.frozen.push_back({m[1], m[2], std::stoull(m[3]), m[4] == "true" || m[4] == "1"});
-    } else if (std::regex_search(rec.message, m, stats_re)) {
-      obs.oom_shrinks += std::stoull(m[5]);
-      if (m[1] == "COALESCE") {
-        obs.min_group_limit = std::min<uint64_t>(obs.min_group_limit, std::stoull(m[2]));
-        obs.coalesce_tasks += std::stoull(m[3]);
-        obs.coalesce_inputs += std::stoull(m[4]);
-      }
-    } else if (rec.message.find("OOM") != std::string::npos ||
-               rec.message.find("out_of_memory") != std::string::npos) {
-      ++obs.oom_log_lines;
-    }
-  }
-  return obs;
-}
-
-void set_option(duckdb::Connection& con, std::string const& sql)
-{
-  auto r = con.Query(sql);
-  REQUIRE(r);
-  if (r->HasError()) { UNSCOPED_INFO(sql << ": " << r->GetError()); }
-  REQUIRE_FALSE(r->HasError());
-}
+using sirius::test::mgpu::exec_ok;
+using sirius::test::mgpu::parse_partition_coalesce_log;
+using sirius::test::mgpu::partition_coalesce_log;
+using sirius::test::mgpu::tasks_executed_delta;
+using sirius::test::mgpu::tasks_executed_per_gpu;
 
 // Tight-memory params with STANDARD hash routing (no BUILD_PROBE) so both sides coalesce.
 mgpu_env_params tight_coalesce_params(int num_gpus)
@@ -298,25 +259,37 @@ mgpu_env_params tight_coalesce_params(int num_gpus)
   return params;
 }
 
+struct coalesce_ab_result {
+  partition_coalesce_log on_log;                // partition log of every ON iteration
+  std::map<int, std::size_t> on_tasks_per_gpu;  // tasks_executed delta over the ON pass only
+};
+
 // Runs `query` `iterations` times with coalescing OFF then ON; every run must match the CPU
-// oracle (so ON matches OFF). Returns the ON observation; asserts OFF stays REGULAR.
-coalesce_observation run_coalesce_ab(duckdb::Connection& con,
-                                     std::string const& query,
-                                     int iterations)
+// oracle (so ON matches OFF). Asserts OFF stays REGULAR and returns the ON pass's log and per-GPU
+// task counts. The per-GPU counters are cumulative, so they are snapshotted around the ON pass:
+// tasks the OFF pass ran on either GPU cannot satisfy a placement check on the ON pass.
+coalesce_ab_result run_coalesce_ab(scoped_mgpu_env& env,
+                                   duckdb::Connection& con,
+                                   std::string const& query,
+                                   int iterations)
 {
-  set_option(con, "SET max_broadcast_join_size = 0");
-  coalesce_observation on_obs;
+  exec_ok(con, "SET max_broadcast_join_size = 0");
+  coalesce_ab_result out;
   for (bool enabled : {false, true}) {
-    set_option(con, std::string("SET enable_partition_coalesce = ") + (enabled ? "true" : "false"));
-    sirius::test::scoped_recording_log_sink sink("debug");
-    for (int i = 0; i < iterations; ++i) {
-      INFO("coalesce=" << enabled << " iteration " << i);
-      require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+    exec_ok(con, std::string("SET enable_partition_coalesce = ") + (enabled ? "true" : "false"));
+    auto const before = tasks_executed_per_gpu(env, con);
+    partition_coalesce_log log;
+    {
+      sirius::test::scoped_recording_log_sink sink("debug");
+      for (int i = 0; i < iterations; ++i) {
+        INFO("coalesce=" << enabled << " iteration " << i);
+        require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+      }
+      log = parse_partition_coalesce_log(sink.sink());
     }
-    auto obs = observe_coalesce(sink.sink());
-    REQUIRE_FALSE(obs.frozen.empty());
-    for (auto const& side : obs.frozen) {
-      INFO("coalesce=" << enabled << " side=" << side.name << " n=" << side.n
+    REQUIRE_FALSE(log.frozen.empty());
+    for (auto const& side : log.frozen) {
+      INFO("coalesce=" << enabled << " side=" << side.side << " n=" << side.n
                        << " broadcast=" << side.broadcast);
       if (!enabled) {
         CHECK(side.mode == "REGULAR");
@@ -327,31 +300,44 @@ coalesce_observation run_coalesce_ab(duckdb::Connection& con,
         CHECK(side.mode == "COALESCE");
       }
     }
-    if (enabled) { on_obs = obs; }
+    if (enabled) {
+      out.on_log           = std::move(log);
+      out.on_tasks_per_gpu = tasks_executed_delta(before, tasks_executed_per_gpu(env, con));
+    }
   }
-  set_option(con, "RESET enable_partition_coalesce");
-  set_option(con, "RESET max_broadcast_join_size");
-  return on_obs;
+  exec_ok(con, "RESET enable_partition_coalesce");
+  exec_ok(con, "RESET max_broadcast_join_size");
+  return out;
 }
 
-void check_oom_counters(coalesce_observation const& obs, uint64_t concat_batch_bytes)
+void check_coalesce_counters(partition_coalesce_log const& log, uint64_t concat_batch_bytes)
 {
-  WARN("partition_coalesce OOM counters: oom_shrinks="
-       << obs.oom_shrinks << " min_group_limit=" << obs.min_group_limit
-       << " coalesce_tasks=" << obs.coalesce_tasks << " coalesce_inputs=" << obs.coalesce_inputs
-       << " oom_log_lines=" << obs.oom_log_lines);
+  auto const shrinks = log.oom_shrinks();
+  WARN("partition_coalesce counters: oom_shrinks="
+       << shrinks << " min_group_limit=" << log.min_group_limit()
+       << " coalesce_tasks=" << log.coalesce_tasks() << " coalesce_inputs=" << log.coalesce_inputs()
+       << " oom_log_lines=" << log.oom_log_lines);
+  REQUIRE(log.coalesce_inputs() > 0);
   // A COALESCE task claims >= 1 input batch.
-  CHECK(obs.coalesce_tasks <= obs.coalesce_inputs);
+  CHECK(log.coalesce_tasks() <= log.coalesce_inputs());
+  // The fact (probe) side is 8 files x ~32 MB scanned in ~20 MB batches and the group bound starts
+  // at concat_batch_bytes = 50 MB, so while the bound is unshrunk a probe group holds two batches:
+  // some COALESCE task must have claimed more than one input. (A shrink halves the bound below two
+  // batches, after which single-batch groups are expected.)
+  if (shrinks == 0) {
+    CHECK(log.coalesce_tasks() < log.coalesce_inputs());
+    CHECK(log.any_multi_input_coalesce());
+  }
   // The group limit starts at the following CONCAT's concat_batch_bytes and only shrinks; a
   // partition-level OOM halves it (floor 1).
-  CHECK(obs.min_group_limit <= concat_batch_bytes);
-  CHECK(obs.min_group_limit >= 1);
-  if (obs.oom_shrinks > 0) { CHECK(obs.min_group_limit < concat_batch_bytes); }
+  CHECK(log.min_group_limit() <= concat_batch_bytes);
+  CHECK(log.min_group_limit() >= 1);
+  if (shrinks > 0) { CHECK(log.min_group_limit() < concat_batch_bytes); }
 }
 
 }  // namespace
 
-TEST_CASE("partition memory-space - single-GPU OOM-reschedule control with partition coalescing",
+TEST_CASE("partition memory-space - single-GPU tight-memory control with partition coalescing",
           "[operator-mgpu][partition][memspace][hash_join][gpu_execution][single_gpu]"
           "[partition_coalesce]")
 {
@@ -382,8 +368,8 @@ TEST_CASE("partition memory-space - single-GPU OOM-reschedule control with parti
 
   // Inputs are parquet files: every run (OFF, ON, repeated) re-reads them and must match the CPU
   // oracle, so a COALESCE task that mutated or freed an input batch would surface as a mismatch.
-  auto obs = run_coalesce_ab(con, join_query(surface), iterations);
-  check_oom_counters(obs, params.concat_batch_bytes);
+  auto result = run_coalesce_ab(env, con, join_query(surface), iterations);
+  check_coalesce_counters(result.on_log, params.concat_batch_bytes);
 
   if (!std::getenv("SIRIUS_TEST_PART_MEMSPACE_KEEP")) {
     fs::remove_all(tmp, ec);
@@ -392,7 +378,7 @@ TEST_CASE("partition memory-space - single-GPU OOM-reschedule control with parti
   }
 }
 
-TEST_CASE("partition memory-space - multi-GPU OOM reschedule with partition coalescing",
+TEST_CASE("partition memory-space - multi-GPU tight memory budget with partition coalescing",
           "[mgpu][operator-mgpu][partition][memspace][hash_join][gpu_execution]"
           "[partition_coalesce]")
 {
@@ -422,17 +408,15 @@ TEST_CASE("partition memory-space - multi-GPU OOM reschedule with partition coal
   // a COALESCE task still emits exactly n outputs indexed by partition id, which the pinned
   // `partition_idx % num_gpus` placement consumes unchanged: any mis-slotted partition would make
   // the join miss matches and diverge from the CPU oracle checked on every run.
-  auto obs = run_coalesce_ab(con, join_query(surface), iterations);
-  check_oom_counters(obs, params.concat_batch_bytes);
+  auto result = run_coalesce_ab(env, con, join_query(surface), iterations);
+  check_coalesce_counters(result.on_log, params.concat_batch_bytes);
 
-  // Placement: the partitioned join still spreads work over both GPUs with coalescing ON.
-  std::map<int, size_t> tasks_per_gpu;
-  env.get_task_scheduler(con).visit_executors(
-    [&](int device_id, const sirius::pipeline::gpu_pipeline_executor& exec) {
-      tasks_per_gpu[device_id] = exec.get_metrics().tasks_executed;
-    });
+  // Placement: with coalescing ON, the partitioned join still spreads work over both GPUs. The
+  // counts are the ON pass's own (snapshotted after the OFF pass), so OFF tasks cannot satisfy it.
+  auto const& tasks_per_gpu = result.on_tasks_per_gpu;
   REQUIRE(tasks_per_gpu.count(0));
   REQUIRE(tasks_per_gpu.count(1));
+  INFO("ON-pass tasks: gpu0=" << tasks_per_gpu.at(0) << " gpu1=" << tasks_per_gpu.at(1));
   CHECK(tasks_per_gpu.at(0) >= 1);
   CHECK(tasks_per_gpu.at(1) >= 1);
 

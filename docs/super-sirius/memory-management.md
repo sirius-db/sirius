@@ -172,18 +172,23 @@ On allocation failure:
 
 These rules apply only to a PARTITION side frozen to `partition_execution_mode::COALESCE`. That
 needs `enable_partition_coalesce` (default OFF) and hash routing into a non-concat_all CONCAT. See
-[Operators](operators.md#execution-mode-regular-vs-partition_coalesce). `REGULAR` sides are unchanged.
+[Operators](operators.md#execution-mode-regular-vs-partition_coalesce). `REGULAR` sides follow the rest of this page.
 
-### Group bound (no new knob)
+### Group bound
 
 The group target is the following CONCAT's `get_concat_batch_bytes()`, which comes from
 `operator_params::concat_batch_bytes`. It is read once at the freeze point, so PARTITION and CONCAT
-share one value, and the same value is CONCAT's sized-batch forwarding threshold. No new size
-setting exists. The live limit, `get_coalesce_group_limit_bytes()`, starts at the target and only
-ever shrinks. A regular task's input is already up to about the target, so a group of at most the
-target stays inside today's per-task reservation envelope. A group is also bounded by
+share one value, and the same value is CONCAT's sized-batch forwarding threshold. The live limit,
+`get_coalesce_group_limit_bytes()`, starts at the target and only ever shrinks. A group of at most
+the target bounds the extra memory a COALESCE task needs. A group is also bounded by
 Σ rows ≤ `cudf::size_type` max and by a single memory space (tier + device). A batch at or above the
 target is claimed alone.
+
+Because a group holds at most one target of input and is split n ways, with uniformly distributed
+keys each of the n output batches is only about target/n bytes. Those outputs are below CONCAT's
+sized-batch threshold, so CONCAT still concatenates them. Sized-batch forwarding (and the copy it
+saves) therefore mainly applies to skewed or otherwise large destinations, and to inputs that are
+already sized batches.
 
 ### Reservation estimate
 
@@ -192,7 +197,7 @@ task reservation already adds `bytes_to_materialize_input` on top.
 
 | Mode | Estimate (`bytes` = group input) |
 |---|---|
-| REGULAR | unchanged: 0 if n = 1, else `2×bytes` |
+| REGULAR | 0 if n = 1, else `2×bytes` |
 | COALESCE | `2×bytes`: the reordered tables (≈ bytes, plus cast keys) plus the outputs (≈ bytes) |
 
 The estimate is conservative, because the reordered side shrinks column by column while the outputs
