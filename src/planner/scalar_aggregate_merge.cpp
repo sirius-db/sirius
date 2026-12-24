@@ -17,25 +17,23 @@
 #include "planner/scalar_aggregate_merge.hpp"
 
 #include "cudf/cudf_utils.hpp"
-#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "planner/aggregate_binding.hpp"
+#include "planner/early_plan_rewrite.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <algorithm>
@@ -59,25 +57,7 @@ using duckdb::ProjectionIndex;
 using duckdb::TableIndex;
 using duckdb::unique_ptr;
 
-using expressions = duckdb::vector<unique_ptr<Expression>>;
-/// A scan's ordinal and one of its base columns, as `flat` names them.
-using leaf_column = std::pair<idx_t, idx_t>;
-
-/// Replace each constant part of @p expression by its value. DuckDB's optimizer, which does this
-/// too, has not run yet, and `CAST(8 + 10 AS DECIMAL)` counts as an expression that can throw.
-void fold_constants(duckdb::ClientContext& context, unique_ptr<Expression>& expression)
-{
-  if (expression->GetExpressionType() == ExpressionType::VALUE_CONSTANT) { return; }
-  if (expression->IsFoldable()) {
-    duckdb::Value value;
-    if (duckdb::ExpressionExecutor::TryEvaluateScalar(context, *expression, value)) {
-      expression = duckdb::make_uniq<duckdb::BoundConstantExpression>(std::move(value));
-    }
-    return;
-  }
-  duckdb::ExpressionIterator::EnumerateChildren(
-    *expression, [&](unique_ptr<Expression>& child) { fold_constants(context, child); });
-}
+using namespace early;  // NOLINT(google-build-using-namespace)
 
 unique_ptr<Expression> conjunction(ExpressionType type, expressions terms)
 {
@@ -94,16 +74,6 @@ struct candidate {
   expressions aggregates;  ///< Its aggregates, their arguments resolved and folded
   flat::flat_tree output;  ///< The operand's columns over the aggregate, which is leaf 0
 };
-
-/// Whether the merge can read more columns from @p op and filter it differently: a scan nothing has
-/// been pushed into yet.
-bool is_plain_scan(flat::leaf const& leaf)
-{
-  if (leaf.kind != flat::leaf_kind::scan) { return false; }
-  auto const& get = leaf.op->Cast<duckdb::LogicalGet>();
-  return !get.table_filters.HasFilters() && get.projection_ids.empty() && !get.dynamic_filters &&
-         leaf.optional_filters.empty();
-}
 
 std::optional<candidate> candidate_at(duckdb::ClientContext& context,
                                       LogicalOperator& operand,
@@ -167,12 +137,6 @@ void rename_leaves(candidate& from, std::span<std::size_t const> leaf_of)
   from.input.leaves = std::move(leaves);
 }
 
-bool contains(expressions const& predicates, Expression const& wanted)
-{
-  return std::ranges::any_of(
-    predicates, [&](auto const& predicate) { return flat::same_predicate(*predicate, wanted); });
-}
-
 /// Whether the GPU evaluates @p predicate in a scan's filter and in a projection. Below its own
 /// aggregate it may take neither: DuckDB turns a lone `starts_with` into a range, but not an OR of
 /// two, and a scan filters columns of types that it cannot output.
@@ -187,15 +151,6 @@ bool runs_on_gpu(Expression const& predicate)
       ref             = duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, 0);
     });
   return native_columns && sirius::ast::from_duckdb(*copy) != nullptr;
-}
-
-std::set<leaf_column> columns_of(Expression const& expression)
-{
-  std::set<leaf_column> columns;
-  for (auto const& binding : flat::columns_read(expression)) {
-    columns.emplace(binding.table_index.index, binding.column_index);
-  }
-  return columns;
 }
 
 /// What the merged aggregate filters its rows by.
@@ -257,17 +212,6 @@ std::optional<merged_filters> merge_filters(std::span<candidate const* const> gr
   return merged;
 }
 
-/// Point each column @p expression reads at what @p target gives for it.
-template <class Target>
-void replace_columns(unique_ptr<Expression>& expression, Target&& target)
-{
-  duckdb::ExpressionIterator::VisitExpressionClassMutable(
-    expression, duckdb::ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
-      auto& column            = ref->Cast<duckdb::BoundColumnRefExpression>();
-      column.BindingMutable() = target(column.Binding());
-    });
-}
-
 /// The operands of the cross products at and below @p node.
 void collect_operands(unique_ptr<LogicalOperator>& node,
                       std::vector<unique_ptr<LogicalOperator>*>& operands)
@@ -281,24 +225,7 @@ void collect_operands(unique_ptr<LogicalOperator>& node,
   }
 }
 
-/// The owner of each scan below @p node.
-void collect_scans(unique_ptr<LogicalOperator>& node,
-                   std::vector<unique_ptr<LogicalOperator>*>& scans)
-{
-  if (node->type == LogicalOperatorType::LOGICAL_GET) { scans.push_back(&node); }
-  for (auto& child : node->children) {
-    collect_scans(child, scans);
-  }
-}
-
 using merged_columns = duckdb::column_binding_map_t<unique_ptr<Expression>>;
-
-/// Where the merged aggregate finds the columns of one scan, some of which it has to add.
-struct scan_columns {
-  TableIndex table;
-  std::vector<idx_t> slots;  ///< The base column behind each output slot
-  std::size_t present;       ///< The slots the scan has already
-};
 
 struct merger {
   duckdb::ClientContext& context;
@@ -392,24 +319,9 @@ struct merger {
              merged_columns& values)
   {
     auto const& first = *group[0];
-    std::vector<scan_columns> scans;
-    for (auto const& leaf : first.input.leaves) {
-      auto const& get = leaf.op->Cast<duckdb::LogicalGet>();
-      auto& scan      = scans.emplace_back(scan_columns{get.table_index, {}, 0});
-      for (idx_t slot = 0; slot < get.GetColumnIds().size(); ++slot) {
-        scan.slots.push_back(*flat::base_column(get, slot));
-      }
-      scan.present = scan.slots.size();
-    }
+    scan_reads scans{first.input};
     auto const read_scans = [&](unique_ptr<Expression>& expression) {
-      replace_columns(expression, [&](ColumnBinding column) {
-        auto& scan       = scans[column.table_index.index];
-        idx_t const base = column.column_index;
-        auto const found = std::ranges::find(scan.slots, base);
-        idx_t const slot = found - scan.slots.begin();
-        if (found == scan.slots.end()) { scan.slots.push_back(base); }
-        return ColumnBinding(scan.table, ProjectionIndex(slot));
-      });
+      replace_columns(expression, [&](ColumnBinding column) { return scans.read(column); });
     };
 
     auto const aggregate_index = binder.GenerateTableIndex();
@@ -451,18 +363,7 @@ struct merger {
       binder.GenerateTableIndex(), aggregate_index, std::move(aggregates));
 
     // Everything is decided. From here on the plan changes.
-    std::vector<unique_ptr<LogicalOperator>*> owners;
-    collect_scans(first.aggregate->children[0], owners);
-    unique_ptr<LogicalOperator> input;
-    for (std::size_t i = 0; i < scans.size(); ++i) {
-      auto* const owner =
-        *std::ranges::find(owners, first.input.leaves[i].op, [](auto* o) { return o->get(); });
-      for (auto slot = scans[i].present; slot < scans[i].slots.size(); ++slot) {
-        (*owner)->Cast<duckdb::LogicalGet>().AddColumnId(scans[i].slots[slot]);
-      }
-      input = input ? duckdb::LogicalCrossProduct::Create(std::move(input), std::move(*owner))
-                    : std::move(*owner);
-    }
+    auto input = scans.take(first.aggregate->children[0]);
     if (!filter->expressions.empty()) {
       filter->children.push_back(std::move(input));
       input = std::move(filter);
