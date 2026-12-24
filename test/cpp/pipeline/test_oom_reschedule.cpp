@@ -1709,4 +1709,216 @@ TEST_CASE("Paimon join admission distinguishes blocking build inputs from stream
     f.executor->stop();
     REQUIRE(f.mem_space->get_total_reserved_memory() == 0);
   }
+
+  SECTION(
+    "aged Paimon handoff yields competing non-Paimon GPU_SCAN sources without blocking consumers "
+    "and bounds reparks")
+  {
+    bool const competing_scan = GENERATE(true, false);
+    CAPTURE(competing_scan);
+
+    op_t paimon_sink{type::PARTITION, duckdb::vector<sirius::logical_type>{}, 0};
+    op_t other_scan_src{type::GPU_SCAN, duckdb::vector<sirius::logical_type>{}, 0};
+    op_t other_sink{type::PARTITION, duckdb::vector<sirius::logical_type>{}, 0};
+    op_t drain_sink{type::RESULT_COLLECTOR, duckdb::vector<sirius::logical_type>{}, 0};
+
+    oom_test_fixture f;
+    if (!f.setup(1, "paimon-handoff")) { SKIP("No GPU available"); }
+    auto const id = sirius::make_query_id(0);
+
+    auto paimon_pipe = make_pipe(paimon_sink);
+    paimon_pipe->set_query_id(id);
+    paimon_pipe->set_priority(sirius::exec::queue_priority{10});
+
+    auto other_scan_pipe = make_pipe(other_sink);
+    pl::sirius_pipeline_build_state{}.set_pipeline_source(*other_scan_pipe, other_scan_src);
+    other_scan_pipe->set_query_id(id);
+    other_scan_pipe->set_priority(sirius::exec::queue_priority{10});
+    REQUIRE_FALSE(other_scan_pipe->feeds_join());
+
+    auto consumer_pipe = make_pipe(drain_sink);
+    consumer_pipe->set_query_id(id);
+    consumer_pipe->set_priority(sirius::exec::queue_priority{1});
+
+    auto paimon_state = std::make_shared<oom_test_global_state>();
+    paimon_state->set_pipeline(paimon_pipe);
+    paimon_state->set_priority(sirius::exec::queue_priority{10});
+    paimon_state->set_completion_handler(f.completion);
+
+    auto other_scan_state = std::make_shared<oom_test_global_state>();
+    other_scan_state->set_pipeline(other_scan_pipe);
+    other_scan_state->set_priority(sirius::exec::queue_priority{10});
+    other_scan_state->set_completion_handler(f.completion);
+
+    auto consumer_state = std::make_shared<oom_test_global_state>();
+    consumer_state->set_pipeline(consumer_pipe);
+    consumer_state->set_priority(sirius::exec::queue_priority{1});
+    consumer_state->set_completion_handler(f.completion);
+
+    struct handoff_state {
+      std::atomic<bool> blocker_started{false}, blocker_release{false};
+      std::atomic<bool> paimon_done{false}, other_done{false}, paimon_ran_first{false};
+      std::atomic<uint32_t> observed_reparks{0};
+      cucascade::memory::memory_space* space{nullptr};
+      std::mutex hold_mutex;
+      std::unique_ptr<cucascade::memory::reservation> preempt_hold;
+      size_t preempt_bytes{};
+    };
+    struct handoff_task final : oom_test_task_base {
+      using oom_test_task_base::oom_test_task_base;
+      enum class role { blocker, paimon, non_paimon_scan, consumer } kind{};
+      size_t bytes{};
+      std::shared_ptr<handoff_state> shared;
+      pl::reservation_size_info get_estimated_reservation_size_info(
+        cucascade::memory::memory_space const*) const override
+      {
+        pl::reservation_size_info info;
+        info.reservation_size = bytes;
+        if (kind == role::paimon) {
+          info.paimon_scan_floor = bytes;
+          auto const& ticket =
+            _local_state->cast<pl::gpu_pipeline_task_local_state>().paimon_ticket;
+          if (ticket) {
+            shared->observed_reparks.store(ticket->reparks.load(std::memory_order_relaxed));
+          }
+        }
+        return info;
+      }
+      void execute(::cuda::stream_ref) override
+      {
+        auto& local      = _local_state->cast<pl::gpu_pipeline_task_local_state>();
+        auto reservation = local.release_reservation();
+        if (!reservation || reservation->size() < bytes) {
+          throw std::logic_error("short reservation in handoff test");
+        }
+        if (kind == role::blocker) {
+          shared->blocker_started.store(true);
+          while (!shared->blocker_release.load()) {
+            std::this_thread::sleep_for(1ms);
+          }
+          return;
+        }
+        if (kind == role::consumer) {
+          // Downstream consumer completes promptly while leaving memory temporarily tight.
+          reservation.reset();
+          std::lock_guard lock(shared->hold_mutex);
+          shared->preempt_hold = shared->space->make_reservation_or_null(shared->preempt_bytes);
+          shared->other_done.store(true);
+          return;
+        }
+        if (kind == role::paimon) {
+          if (!shared->other_done.load()) shared->paimon_ran_first.store(true);
+          shared->paimon_done.store(true);
+          return;
+        }
+        shared->other_done.store(true);
+      }
+    };
+
+    auto until = [](auto condition) {
+      auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (!condition() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+      return condition();
+    };
+
+    auto const limit = f.mem_space->get_max_memory();
+    REQUIRE(limit > 2 * kReservationSize);
+    auto hold = f.mem_space->make_reservation_or_null(limit - kReservationSize / 2);
+    REQUIRE(hold);
+    f.executor->start();
+
+    auto shared           = std::make_shared<handoff_state>();
+    shared->space         = f.mem_space;
+    shared->preempt_bytes = limit - kReservationSize / 2;
+
+    // 1. Park Paimon scan and age it past the 50 ms priority threshold.
+    {
+      auto p1 = std::make_unique<handoff_task>(
+        1, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), paimon_state);
+      p1->kind   = handoff_task::role::paimon;
+      p1->bytes  = kReservationSize;
+      p1->shared = shared;
+      f.executor->schedule(std::move(p1));
+    }
+    REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 1; }));
+    std::this_thread::sleep_for(65ms);
+
+    // 2. Occupy the sole worker thread so admitted tasks queue at the handoff boundary.
+    {
+      auto b = std::make_unique<handoff_task>(
+        2, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), consumer_state);
+      b->kind   = handoff_task::role::blocker;
+      b->bytes  = kReservationSize / 8;
+      b->shared = shared;
+      f.executor->schedule(std::move(b));
+    }
+    REQUIRE(until([&] { return shared->blocker_started.load(); }));
+
+    // 3. Free memory so admission_loop probes ready == true, reschedules P1, and arms handoff.
+    hold.reset();
+    REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
+
+    if (competing_scan) {
+      // Queue a competing non-Paimon GPU_SCAN source directly onto the GPU executor ahead of P1.
+      // It must yield once to the in-flight aged Paimon handoff so P1 runs first without
+      // re-parking.
+      auto s = std::make_unique<handoff_task>(
+        3, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), other_scan_state);
+      s->kind   = handoff_task::role::non_paimon_scan;
+      s->bytes  = limit - kReservationSize / 2;
+      s->shared = shared;
+      f.executor->visit_executors([&](int, auto& exec) { REQUIRE(exec.schedule(std::move(s))); });
+
+      shared->blocker_release.store(true);
+      REQUIRE(until([&] { return shared->paimon_done.load() && shared->other_done.load(); }));
+      CHECK(shared->paimon_ran_first.load());
+      CHECK(shared->observed_reparks.load() == 0);
+    } else {
+      // A higher-priority downstream non-scan consumer MUST NOT be blocked by the handoff.
+      // Preempt twice so P1 exercises reparks == 2 and its bounded exponential micro-backoff.
+      for (uint32_t round = 1; round <= 2; ++round) {
+        if (round == 2) {
+          shared->blocker_started.store(false);
+          shared->blocker_release.store(false);
+          auto b2 = std::make_unique<handoff_task>(
+            20 + round,
+            std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr),
+            consumer_state);
+          b2->kind   = handoff_task::role::blocker;
+          b2->bytes  = kReservationSize / 8;
+          b2->shared = shared;
+          f.executor->schedule(std::move(b2));
+          REQUIRE(until([&] { return shared->blocker_started.load(); }));
+          {
+            std::lock_guard lock(shared->hold_mutex);
+            shared->preempt_hold.reset();
+          }
+          REQUIRE(until([&] { return f.lifecycle.diagnostics().back().memory_waiters == 0; }));
+        }
+        shared->other_done.store(false);
+        auto c = std::make_unique<handoff_task>(
+          10 + round, std::make_unique<pl::gpu_pipeline_task_local_state>(nullptr), consumer_state);
+        c->kind   = handoff_task::role::consumer;
+        c->bytes  = kReservationSize / 8;
+        c->shared = shared;
+        f.executor->schedule(std::move(c));
+        shared->blocker_release.store(true);
+        REQUIRE(until([&] {
+          return shared->other_done.load() && f.lifecycle.diagnostics().back().memory_waiters == 1;
+        }));
+      }
+      {
+        std::lock_guard lock(shared->hold_mutex);
+        shared->preempt_hold.reset();
+      }
+      REQUIRE(until([&] { return shared->paimon_done.load(); }));
+      CHECK(shared->observed_reparks.load() >= 2);
+    }
+
+    REQUIRE_FALSE(f.completion->has_error());
+    sirius::test::retire_scheduler_query(f.lifecycle, *f.executor, id, true, f.creator.get());
+    f.executor->stop();
+    REQUIRE(f.mem_space->get_total_reserved_memory() == 0);
+  }
 }

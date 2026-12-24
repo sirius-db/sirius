@@ -316,8 +316,14 @@ std::unique_ptr<prepared_group> prepare_reserved(group_owner owner,
     footers += extent;
     check_stop(stop);
     parquet_footer_timing timing;
-    auto proof = resolve_parquet_metadata_with_identity(
-      *src.datasource, contract, f.path, options, nullptr, stop.token(), t ? &timing : nullptr);
+    auto proof = resolve_parquet_metadata_with_identity(*src.datasource,
+                                                        contract,
+                                                        f.path,
+                                                        options,
+                                                        nullptr,
+                                                        stop.token(),
+                                                        t ? &timing : nullptr,
+                                                        static_cast<std::size_t>(extent));
     if (t) {
       t->loads = timing.loads;
       t->fetch = std::chrono::duration_cast<ns>(timing.fetch).count();

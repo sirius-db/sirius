@@ -35,6 +35,7 @@
 #include <absl/cleanup/cleanup.h>
 #include <util/stream_check_wrapper.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -168,6 +169,46 @@ bool gpu_pipeline_executor::yield_to_older_scan(gpu_pipeline_task_local_state co
          std::chrono::steady_clock::now() - first->since >= std::chrono::milliseconds{50};
 }
 
+bool gpu_pipeline_executor::yield_non_paimon_scan_to_handoff(gpu_pipeline_task& task,
+                                                             size_t bytes_needs)
+{
+  if (!_task_creator) return false;
+  auto const* local = dynamic_cast<gpu_pipeline_task_local_state const*>(task.local_state());
+  if (!local || local->_start_operator_index != 0 || local->retry_count != 0) return false;
+  auto const* pipe = task.get_pipeline();
+  // Never yield downstream memory-draining pipelines or blocking join-build producers:
+  // only fresh independent GPU_SCAN source tasks can safely defer behind an already-queued
+  // equal-or-higher-priority aged Paimon scan without creating a hold-and-wait cycle or queue spin.
+  if (!pipe || pipe->feeds_join()) return false;
+  auto const source_op = pipe->get_source();
+  if (!source_op || source_op->type != op::SiriusPhysicalOperatorType::GPU_SCAN) return false;
+  auto const max_reservable = _memory_space->get_max_memory();
+  auto const reserved       = _memory_space->get_total_reserved_memory();
+  auto const unreserved     = max_reservable > reserved ? max_reservable - reserved : size_t{0};
+  auto const available      = std::min(_memory_space->get_available_memory(), unreserved);
+  auto const now            = std::chrono::steady_clock::now();
+  std::lock_guard lock(_release_mutex);
+  if (!_admitted_handoff) return false;
+  if (now >= _admitted_handoff->expires || _admitted_handoff->remaining_yields == 0) {
+    _admitted_handoff.reset();
+    return false;
+  }
+  if (task.get_priority() < _admitted_handoff->priority ||
+      available >= memory::saturating_add(bytes_needs, _admitted_handoff->bytes)) {
+    return false;
+  }
+  if (--_admitted_handoff->remaining_yields == 0) { _admitted_handoff.reset(); }
+  return true;
+}
+
+void gpu_pipeline_executor::clear_admitted_handoff(uint64_t ticket_number) noexcept
+{
+  std::lock_guard lock(_release_mutex);
+  if (_admitted_handoff && _admitted_handoff->ticket_number == ticket_number) {
+    _admitted_handoff.reset();
+  }
+}
+
 void gpu_pipeline_executor::validate_query_empty(query_id_t query)
 {
   itask_executor::validate_query_empty(query);
@@ -226,6 +267,7 @@ void gpu_pipeline_executor::on_stopped()
     std::lock_guard lock(_release_mutex);
     abandoned.swap(_pending);
     _oldest.reset();
+    _admitted_handoff.reset();
     _waiting_for_release = false;
   }
   // Task destruction can finalize the last pipeline and signal success.
@@ -282,12 +324,14 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
     }
     bool const priority = std::chrono::steady_clock::now() - owner->since >= 50ms;
     bool dispatched     = false;
+    auto next_wake      = std::chrono::steady_clock::time_point::max();
     auto remaining      = _pending.size();
     while (it != _pending.end() && remaining-- && !shutdown.stop_requested()) {
       auto& entry = **it;
       lock.unlock();
       auto const* gpu_task  = cast_to_gpu_pipeline_task(entry.task.get());
       auto const* pipe      = gpu_task ? gpu_task->get_pipeline() : nullptr;
+      auto const task_prio  = gpu_task ? gpu_task->get_priority() : exec::queue_priority{};
       bool const limit_done = pipe && pipe->feeds_exhausted_limit();
       bool drop =
         entry.stop.stop_requested() || !_query_lifecycle.accepts_work(entry.query) || limit_done;
@@ -301,8 +345,11 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
         try {
           // Do not transfer a task with an outstanding request. Poll all
           // waiters so a late error still reaches the originating query.
-          auto const now = std::chrono::steady_clock::now();
-          if (entry.spill.settled(now) && eligible) {
+          auto const now     = std::chrono::steady_clock::now();
+          bool const settled = entry.spill.settled(now);
+          if (now < entry.retry_after) {
+            next_wake = std::min(next_wake, entry.retry_after);
+          } else if (settled && eligible) {
             auto probe = _memory_space->make_reservation_or_null(entry.bytes);
             ready      = probe && probe->size() >= entry.bytes;
             probe.reset();
@@ -321,32 +368,54 @@ void gpu_pipeline_executor::admission_loop(std::stop_token shutdown)
         ++it;
         continue;
       }
-      auto selected        = std::move(*it);
-      it                   = _pending.erase(it);
-      _waiting_for_release = !_pending.empty();
-      lock.unlock();
-      selected->activity.reset();
+      auto selected              = std::move(*it);
+      it                         = _pending.erase(it);
+      _waiting_for_release       = !_pending.empty();
       bool const limit_exhausted = limit_done || (pipe && pipe->feeds_exhausted_limit());
-      if (!drop && !limit_exhausted && !shutdown.stop_requested() && _running.load() &&
-          !selected->stop.stop_requested() && _query_lifecycle.accepts_work(selected->query)) {
+      bool const can_dispatch    = !drop && !limit_exhausted && !shutdown.stop_requested() &&
+                                _running.load() && !selected->stop.stop_requested() &&
+                                _query_lifecycle.accepts_work(selected->query);
+      uint64_t armed_ticket = 0;
+      if (can_dispatch && (priority || selected->reparks > 0)) {
+        armed_ticket      = selected->order->number;
+        _admitted_handoff = admitted_handoff{
+          armed_ticket,
+          selected->bytes,
+          task_prio,
+          std::chrono::steady_clock::now() + 50ms,
+        };
+      }
+      lock.unlock();
+      if (can_dispatch) {
         try {
           _task_creator->reschedule(std::move(selected->task));
           dispatched = true;
         } catch (...) {
+          if (armed_ticket) clear_admitted_handoff(armed_ticket);
           _query_lifecycle.report_failure(std::current_exception(), selected->query);
           if (selected->completion) selected->completion->report_error(std::current_exception());
         }
       } else if (!drop && !limit_exhausted) {
         fail_unsubmitted(*selected);
       }
+      selected->activity.reset();
       selected.reset();
       lock.lock();
     }
     owner.reset();
     // cuCascade does not publish external frees. Silence is not evidence
     // of deadlock: a producer outside the executor may still own the bytes.
-    if (!_pending.empty())
-      _released.wait_for(lock, shutdown, 25ms, [&] { return _release_epoch.load() != epoch; });
+    if (!_pending.empty()) {
+      auto wait_budget = std::chrono::nanoseconds{25ms};
+      if (next_wake != std::chrono::steady_clock::time_point::max()) {
+        auto const now = std::chrono::steady_clock::now();
+        wait_budget    = now < next_wake ? std::min(wait_budget, next_wake - now) : 0ns;
+      }
+      if (wait_budget > 0ns) {
+        _released.wait_for(
+          lock, shutdown, wait_budget, [&] { return _release_epoch.load() != epoch; });
+      }
+    }
   }
 }
 
@@ -395,7 +464,6 @@ void gpu_pipeline_executor::process_task(
            .manager_thread       = {.target = manager_thread_handle.id(), .data = {}},
       });
     };
-    if (!paimon) reserving();
     // Only the accepted scan and its materialization are mandatory. A
     // cold estimate or exponential pre-take retry can exceed capacity.
     auto const capacity = _memory_space->get_max_memory();
@@ -434,6 +502,24 @@ void gpu_pipeline_executor::process_task(
       bytes_needs                       = capacity;
       reservation_info.reservation_size = capacity;
     }
+    if (!paimon) {
+      if (yield_non_paimon_scan_to_handoff(*gpu_task, bytes_needs)) {
+        auto const stop =
+          iteration_completion ? iteration_completion->execution_stop_token() : std::stop_token{};
+        if (stop.stop_requested() || !_query_lifecycle.accepts_work(query_id) ||
+            (pipe && pipe->feeds_exhausted_limit())) {
+          return;
+        }
+        slot = exec::bounded_thread_pool::slot{};
+        gpu_task->telemetry_fsm().routing({
+          .preferred_device_id = _memory_space->get_device_id(),
+          .manager_thread      = {manager_thread_handle.id()},
+        });
+        _task_creator->reschedule(std::move(pipeline_task));
+        return;
+      }
+      reserving();
+    }
     SIRIUS_LOG_TRACE(
       "[GPU:{}] GPU Pipeline Executor: Acquiring memory reservation for pipeline {} of {} bytes "
       "for task {}. Memory available: {}, total reserved: {}, max: {}",
@@ -468,6 +554,7 @@ void gpu_pipeline_executor::process_task(
         iteration_completion ? iteration_completion->execution_stop_token() : std::stop_token{};
       if (stop.stop_requested() || !_query_lifecycle.accepts_work(query_id) ||
           (pipe && pipe->feeds_exhausted_limit())) {
+        if (local.paimon_ticket) clear_admitted_handoff(local.paimon_ticket->number);
         return;
       }
       if (!reservation || reservation->size() < bytes_needs) {
@@ -488,20 +575,46 @@ void gpu_pipeline_executor::process_task(
           _task_creator->reschedule(std::move(pipeline_task));
           return;
         }
-        auto const join_input = older ? !yield : pipe && pipe->feeds_join();
-        if (!local.paimon_ticket) {
-          local.paimon_ticket = std::make_shared<ticket const>(
-            ticket{++_next_ticket, std::chrono::steady_clock::now()});
+        auto const join_input   = older ? !yield : pipe && pipe->feeds_join();
+        bool const was_admitted = local.paimon_ticket != nullptr;
+        if (!was_admitted) {
+          local.paimon_ticket =
+            std::make_shared<ticket const>(++_next_ticket, std::chrono::steady_clock::now());
           local.set_preferred_device_id(_memory_space->get_device_id());
         }
-        SIRIUS_LOG_DEBUG("Paimon scan {} unit {} task {} ticket {} epoch {} needs {} granted {}",
-                         reservation_info.paimon_scan_id,
-                         reservation_info.paimon_unit,
-                         gpu_task->get_task_id(),
-                         local.paimon_ticket->number,
-                         epoch,
-                         bytes_needs,
-                         actual);
+        uint32_t const reparks =
+          was_admitted ? local.paimon_ticket->reparks.fetch_add(1, std::memory_order_relaxed) + 1
+                       : 0;
+        auto const backoff =
+          reparks >= 2 ? std::chrono::milliseconds{1u << std::min<uint32_t>(reparks - 2, 4u)}
+                       : std::chrono::milliseconds{0};
+        auto const retry_after = backoff.count() ? std::chrono::steady_clock::now() + backoff
+                                                 : std::chrono::steady_clock::time_point{};
+        SIRIUS_LOG_DEBUG(
+          "Paimon scan {} unit {} task {} ticket {} epoch {} reparks {} backoff_ms {} needs {} "
+          "granted {}",
+          reservation_info.paimon_scan_id,
+          reservation_info.paimon_unit,
+          gpu_task->get_task_id(),
+          local.paimon_ticket->number,
+          epoch,
+          reparks,
+          backoff.count(),
+          bytes_needs,
+          actual);
+        if (reparks >= 4 && (reparks & (reparks - 1)) == 0) {
+          SIRIUS_LOG_WARN(
+            "Paimon scan {} unit {} task {} ticket {} re-parked {} times after admission "
+            "preemption (needs {}, granted {}, backoff {} ms)",
+            reservation_info.paimon_scan_id,
+            reservation_info.paimon_unit,
+            gpu_task->get_task_id(),
+            local.paimon_ticket->number,
+            reparks,
+            bytes_needs,
+            actual,
+            backoff.count());
+        }
         if (!_admission_thread.joinable())
           _admission_thread =
             std::jthread([this](std::stop_token token) { admission_loop(token); });
@@ -514,9 +627,15 @@ void gpu_pipeline_executor::process_task(
                            local.paimon_ticket,
                            std::move(memory_wait_activity),
                            std::stop_callback{stop, wake_admission{this}},
-                           {}});
+                           {},
+                           {},
+                           reparks,
+                           retry_after});
         {
           std::lock_guard lock(_release_mutex);
+          if (_admitted_handoff && _admitted_handoff->ticket_number == pending->order->number) {
+            _admitted_handoff.reset();
+          }
           auto pos = _pending.begin();
           while (pos != _pending.end() && (*pos)->order->number < pending->order->number)
             ++pos;
@@ -528,6 +647,7 @@ void gpu_pipeline_executor::process_task(
         _released.notify_one();
         return;
       }
+      if (local.paimon_ticket) clear_admitted_handoff(local.paimon_ticket->number);
       local.paimon_ticket.reset();
       local.paimon_tried_devices = 0;
       reserving();

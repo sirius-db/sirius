@@ -94,8 +94,10 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
   uint32_t retry_count = 0;
   // A reservation miss returns this same unconsumed task to the scheduler.
   struct admission_ticket {
+    admission_ticket(uint64_t n, std::chrono::steady_clock::time_point s) : number(n), since(s) {}
     uint64_t number;
     std::chrono::steady_clock::time_point since;
+    mutable std::atomic<uint32_t> reparks{0};
   };
   std::shared_ptr<admission_ticket const> paimon_ticket;
   uint64_t paimon_tried_devices = 0;

@@ -83,8 +83,16 @@ class column_chunk_range_cache {
   std::unique_ptr<cudf::io::parquet::experimental::hybrid_scan_reader> _reader;
 };
 
-// Optional diagnostic for a single call. General readers interleave reads
-// and decode. Only bulk has a distinct logical device-read completion.
+/// Optional diagnostic for a single materialization call:
+///   - @c issued, @c joined, and @c device_read_bytes are populated only on the
+///     @c bulk route (where vectored device reads complete before decode begins).
+///     They remain zero/default on the @c general route (which interleaves I/O
+///     and decode inside @c cudf::io::read_parquet) and on all-pruned or
+///     constant-only batches that read zero physical column chunks.
+///   - @c decode_begin is stamped immediately before @c materialize_all_columns
+///     (@c bulk), before @c cudf::io::read_parquet (@c general), or by the
+///     caller when synthesizing an all-pruned empty table or constant-only
+///     projection; @c retired is stamped by the caller once stream work joins.
 struct parquet_read_metrics {
   using clock = std::chrono::steady_clock;
   clock::time_point issued{}, joined{}, decode_begin{}, retired{};

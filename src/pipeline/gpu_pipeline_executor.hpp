@@ -35,6 +35,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <thread>
 
@@ -218,17 +219,29 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
     std::stop_callback<wake_admission> cancel;
     std::unique_ptr<parallel::itask> task;
     scan_downgrade spill{};
+    uint32_t reparks{};
+    std::chrono::steady_clock::time_point retry_after{};
+  };
+  struct admitted_handoff {
+    uint64_t ticket_number{};
+    size_t bytes{};
+    exec::queue_priority priority{};
+    std::chrono::steady_clock::time_point expires{};
+    uint32_t remaining_yields{4};
   };
   void fail_unsubmitted(pending_scan const& entry);
   void admission_loop(std::stop_token stop);
   void on_stopped() override;
   bool yield_to_older_scan(gpu_pipeline_task_local_state const& local);
+  bool yield_non_paimon_scan_to_handoff(gpu_pipeline_task& task, size_t bytes_needs);
+  void clear_admitted_handoff(uint64_t ticket_number) noexcept;
   std::mutex _release_mutex;
   std::condition_variable_any _released;
   std::atomic<uint64_t> _release_epoch{};
   std::atomic<bool> _waiting_for_release{};
   uint64_t _next_ticket{};
   std::weak_ptr<ticket const> _oldest;
+  std::optional<admitted_handoff> _admitted_handoff;
   std::list<std::unique_ptr<pending_scan>> _pending;
   std::jthread _admission_thread;
 };

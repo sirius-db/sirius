@@ -204,8 +204,8 @@ class append_progress {
     }
     --pending_;
     // Projected bytes already sum all row groups. Budget files against bytes per file.
-    chunks_     = std::max<uint64_t>(1, chunks / accepted + (chunks % accepted != 0));
-    shortened_  = from.first < from.end ? accepted : SIZE_MAX;
+    chunks_    = std::max<uint64_t>(1, chunks / accepted + (chunks % accepted != 0));
+    shortened_ = from.first < from.end ? accepted : SIZE_MAX;
   }
 
   bool finished(size_t count)
@@ -347,11 +347,13 @@ bool open_with_pressure(Open open, bool can_cut, open_pressure& pressure)
           e.code() != std::make_error_code(std::errc::too_many_files_open_in_system))
         throw;
       if (pressure.error != EMFILE) pressure.error = e.code().value();
+      // When a prefix is already open (`can_cut`), shorten immediately so execution
+      // can drain and close those descriptors instead of holding them while waiting.
       if (can_cut) return false;
       if (pressure.retries) throw;
       ++pressure.retries;
-      // Give a retiring owner a chance to close. Never sleep holding a
-      // partial descriptor or wait for a release that may depend on us.
+      // On the first indivisible file, yield once to catch an in-flight close()
+      // without sleeping on a preparation worker or holding partial descriptors.
       std::this_thread::yield();
     }
   }

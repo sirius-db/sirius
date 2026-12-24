@@ -169,6 +169,45 @@ class crypto_reader {
   std::vector<uint8_t> original_logical_annotations_;
   std::vector<uint8_t> original_required_fields_;
 };
+std::unique_ptr<cudf::io::datasource::buffer> fetch_plaintext_parquet_footer_with_hint(
+  cudf::io::datasource& source,
+  scan_contract_id contract,
+  std::string const& identity,
+  std::optional<std::size_t> known_footer_bytes)
+{
+  try {
+    if (known_footer_bytes) {
+      auto const size = source.size();
+      if (!*known_footer_bytes || size < *known_footer_bytes + 12) {
+        throw std::runtime_error("Invalid pre-verified Parquet footer extent: " + identity);
+      }
+      auto footer = source.host_read(size - 8 - *known_footer_bytes, *known_footer_bytes);
+      if (!footer || footer->size() != *known_footer_bytes) {
+        throw std::runtime_error("Short Parquet footer read: " + identity);
+      }
+      return footer;
+    }
+    return cudf::io::parquet::fetch_footer_to_host(source);
+  } catch (...) {
+    auto original  = std::current_exception();
+    bool encrypted = false;
+    try {
+      if (source.size() >= 4) {
+        auto trailer = source.host_read(source.size() - 4, 4);
+        encrypted    = trailer && trailer->size() == 4 &&
+                    std::string_view(reinterpret_cast<char const*>(trailer->data()), 4) == "PARE";
+      }
+    } catch (...) { /* preserve the original IO failure */
+    }
+    if (encrypted)
+      throw unsupported_physical_input(
+        contract,
+        identity,
+        verdict_reason::parquet_encrypted,
+        "Encrypted Parquet footer is not GPU-decodable: " + identity);
+    std::rethrow_exception(original);
+  }
+}
 }  // namespace
 parquet_encryption_evidence inspect_parquet_encryption(std::span<uint8_t const> footer)
 {
@@ -185,7 +224,8 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   cudf::io::parquet_reader_options const& options,
   bool* cache_hit,
   std::stop_token stop,
-  parquet_footer_timing* timing)
+  parquet_footer_timing* timing,
+  std::optional<std::size_t> known_footer_bytes)
 {
   auto const observed_identity = source.get_io_object().identity_cache_key();
   // Profile all schema-affecting reader options. Custom nested column schemas
@@ -241,9 +281,10 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   }
   if (cache_hit) *cache_hit = false;
   auto build = [&]() -> std::shared_ptr<cucascade::io::io_object_metadata> {
-    using clock  = std::chrono::steady_clock;
-    auto start   = timing ? clock::now() : clock::time_point{};
-    auto footer  = fetch_plaintext_parquet_footer(source, contract, identity);
+    using clock = std::chrono::steady_clock;
+    auto start  = timing ? clock::now() : clock::time_point{};
+    auto footer =
+      fetch_plaintext_parquet_footer_with_hint(source, contract, identity, known_footer_bytes);
     auto fetched = timing ? clock::now() : clock::time_point{};
     crypto_reader probe({footer->data(), footer->size()});
     auto encryption = probe.read();
@@ -293,6 +334,7 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   // carrying format-specific clear/retry logic.
   if (use_cache && result->built_for_identity != observed_identity && source.io_ctx()) {
     if (cache_hit) *cache_hit = false;
+    known_footer_bytes.reset();
     source.io_ctx()->metadata_store().invalidate(source.get_io_object().object_path(),
                                                  cache_namespace);
     result = std::dynamic_pointer_cast<parquet_metadata>(build());
@@ -318,27 +360,7 @@ std::shared_ptr<parquet_metadata> resolve_parquet_metadata(
 std::unique_ptr<cudf::io::datasource::buffer> fetch_plaintext_parquet_footer(
   cudf::io::datasource& source, scan_contract_id contract, std::string const& identity)
 {
-  try {
-    return cudf::io::parquet::fetch_footer_to_host(source);
-  } catch (...) {
-    auto original  = std::current_exception();
-    bool encrypted = false;
-    try {
-      if (source.size() >= 4) {
-        auto trailer = source.host_read(source.size() - 4, 4);
-        encrypted    = trailer && trailer->size() == 4 &&
-                    std::string_view(reinterpret_cast<char const*>(trailer->data()), 4) == "PARE";
-      }
-    } catch (...) { /* preserve the original IO failure */
-    }
-    if (encrypted)
-      throw unsupported_physical_input(
-        contract,
-        identity,
-        verdict_reason::parquet_encrypted,
-        "Encrypted Parquet footer is not GPU-decodable: " + identity);
-    std::rethrow_exception(original);
-  }
+  return fetch_plaintext_parquet_footer_with_hint(source, contract, identity, std::nullopt);
 }
 
 namespace {

@@ -28,7 +28,6 @@
 
 #include <fstream>
 #include <map>
-#include <sstream>
 #endif
 
 #include <cudf/utilities/memory_resource.hpp>
@@ -51,6 +50,7 @@
 #include <filesystem>
 #include <iostream>
 #include <semaphore>
+#include <sstream>
 #include <stop_token>
 
 namespace {
@@ -228,6 +228,39 @@ TEST_CASE("Paimon append prunes physical row groups without applying the residua
     CHECK(some < full);
     CHECK(read(append_range{41, -5, -1}, 0, 0) == 0);
     CHECK(f.lease.expired());
+  }
+  SECTION("uncached footer preparation reuses the validated trailer extent without double-reading")
+  {
+    auto ctx   = std::make_shared<sirius::test::tracking_local_ioctx>(false);
+    auto group = f.open(0, ctx);
+    CHECK(ctx->counts->calls.load() == 2);
+    CHECK(ctx->counts->bytes.load() == 8 + group->footer_bytes);
+    group.reset();
+    REQUIRE(f.lease.expired());
+    auto cached = f.open(0, ctx);
+    CHECK(ctx->counts->calls.load() == 3);
+    CHECK(ctx->counts->bytes.load() == 16 + cached->footer_bytes);
+  }
+  SECTION("DV trace formatter caps large deleted_positions arrays while preserving small fixtures")
+  {
+    auto render = [](std::vector<uint8_t> const* bits) {
+      std::ostringstream out;
+      format_dv_trace_fields(out, bits);
+      return out.str();
+    };
+    CHECK(render(nullptr) == R"(,"has_dv":false,"deleted_positions":[],"deleted_rows":0)");
+    std::vector<uint8_t> small{0b10000101u};
+    CHECK(render(&small) == R"(,"has_dv":true,"deleted_positions":[0,2,7],"deleted_rows":3)");
+    std::vector<uint8_t> boundary(max_traced_deleted_positions / 8, 0xFFu);
+    auto const exact = render(&boundary);
+    CHECK(exact.find(R"("deleted_positions_truncated")") == std::string::npos);
+    CHECK(exact.find(R"(,"deleted_rows":1024)") != std::string::npos);
+    // 1,000,000 rows with 500,000 deletions (every even row) must stay bounded in RAM.
+    std::vector<uint8_t> huge(125000, 0x55u);
+    auto const capped = render(&huge);
+    CHECK(capped.size() < 12000);
+    CHECK(capped.find(R"(,"deleted_positions_truncated":true,"deleted_rows":500000)") !=
+          std::string::npos);
   }
 }
 
@@ -1522,6 +1555,59 @@ TEST_CASE("Paimon append retries the unconsumed packed file after a workspace sp
       check_output(*batch, *f.split, first);
     }
     REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+
+    // Pack the reordered ZSTD file ahead of a schema-A GZIP file: if preparation entered the
+    // GZIP file's row-group loop before breaking on `!fits`, batch 0 would fail early instead
+    // of rolling back file 2's footer bytes and isolating `"Unsupported Paimon column chunk"`
+    // to file 2's own group.
+    f.write(100, "GZIP");
+    f.split->files[2].schema_id = 2;
+    f.split->files[2].mapping   = same_mapping;
+    auto gzip_split             = std::make_shared<append_split>(*f.split);
+    gzip_split->files           = {f.split->files[1], f.split->files[2]};
+    auto gzip_layout            = std::make_shared<read_layout>();
+    gzip_layout->ends           = {1, 2};
+    group_hooks gzip_hooks      = hooks;
+    gzip_hooks.window           = 1;
+    gzip_hooks.available        = [&] {
+      return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 1};
+    };
+    std::weak_ptr<int> live;
+    auto gzip_source = make_packed_append_source(
+      {gzip_split},
+      42,
+      17,
+      f.limits,
+      [&](auto const&) {
+        auto grant = std::make_shared<int>(1);
+        live       = grant;
+        return grant;
+      },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      gzip_hooks,
+      {},
+      gzip_layout);
+    auto first_prepared = std::get<sm::preparation_job>(gzip_source.try_claim()).run({});
+    size_t cursor       = 0;
+    auto first_step     = gzip_source.coalescer->advance(*first_prepared, cursor, 1);
+    REQUIRE(first_step.batch);
+    auto first_batch = decode_scheduled(*first_step.batch,
+                                        42,
+                                        17,
+                                        stream,
+                                        cudf::get_current_device_resource_ref(),
+                                        {},
+                                        gzip_split.get());
+    REQUIRE(first_batch->source().first_file == 0);
+    REQUIRE(first_batch->source().charge.files == 1);
+    REQUIRE(std::string_view{first_batch->source().shrink} == "schema");
+    REQUIRE(first_batch->source().footer_bytes == second_footer);
+    check_output(*first_batch, *f.split, 1);
+
+    auto second_job = std::get<sm::preparation_job>(gzip_source.try_claim());
+    REQUIRE_THROWS_WITH(second_job.run({}), "Unsupported Paimon column chunk");
+    REQUIRE(live.expired());
   }
 }
 
@@ -2726,6 +2812,76 @@ TEST_CASE("Paimon retries only before taking the scheduled DV input",
     auto step     = source.coalescer->advance(*prepared, cursor, 1);
     REQUIRE(step.batch);
     REQUIRE(tried_dv == std::vector<uint64_t>{25, 10});
+  }
+  SECTION("high-survival DV mask fits within tight reduction_bytes and capped default resource")
+  {
+    limits.workspace_bytes = 1 << 20;
+    auto const charge      = next_group(split->files, 2, limits, true);
+    limits.device_bytes    = charge.device_bytes;
+    auto layout            = std::make_shared<read_layout>();
+    layout->ends           = {2};
+    group_hooks hooks{};
+    hooks.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1}; };
+    keyed_read keyed{};
+    keyed.read = [](prepared_group const& g, sm::preparation_stop_token) {
+      REQUIRE(g.charge.files == 2);
+      // Mark 1 row deleted in every file's byte window while retaining the majority (5/7 rows).
+      return std::vector<file_deletions>{
+        {g.positions.domain()->files.at(0), std::vector<uint8_t>{1}},
+        {g.positions.domain()->files.at(1), std::vector<uint8_t>{1}}};
+    };
+    auto source = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [](group_size const& g) { return std::make_shared<group_size>(g); },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      keyed,
+      layout);
+    auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*prepared, cursor, 1);
+    REQUIRE(step.batch);
+
+    rmm::cuda_stream stream;
+    cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{
+      cudf::get_current_device_resource_ref()};
+    rmm::mr::limiting_resource_adaptor total_cap{upstream, charge.device_bytes};
+    auto total_ref = ::cuda::mr::device_resource_ref{total_cap};
+    struct restore_device {
+      cuda::mr::any_resource<cuda::mr::device_accessible> previous;
+      ~restore_device() { cudf::set_current_device_resource(std::move(previous)); }
+    } restore{cudf::set_current_device_resource(total_ref)};
+
+    auto decoded  = decode_scheduled(*step.batch, 42, 17, stream, total_ref, {}, split.get());
+    auto const& g = decoded->source();
+    REQUIRE(g.charge.device_bytes == charge.device_bytes);
+    rmm::mr::limiting_resource_adaptor dv_cap{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{total_ref}, g.charge.reduction_bytes};
+    auto const raw_view  = decoded->view();
+    auto masks           = decoded->take_deletions();
+    auto const positions = g.positions;
+    auto const mask_cap  = deletion_mask_bytes{g.charge.bitmap_bytes,
+                                              g.charge.reduction_bytes - g.charge.delivery_bytes};
+    auto visible_out =
+      apply_deletion_vectors(sirius::op::scan::owning_table_view{std::move(decoded), raw_view},
+                             positions,
+                             std::move(masks),
+                             mask_cap,
+                             stream,
+                             ::cuda::mr::device_resource_ref{dv_cap});
+    REQUIRE(dv_cap.get_allocated_bytes() <= g.charge.reduction_bytes);
+    auto delivered = visible_out.release(stream, total_ref);
+    stream.synchronize();
+    REQUIRE(delivered->num_rows() == 5);
+    visible_out = {};
+    delivered.reset();
+    stream.synchronize();
+    CHECK(dv_cap.get_allocated_bytes() == 0);
+    CHECK(total_cap.get_allocated_bytes() == 0);
   }
   SECTION("fixed DV files have independent jobs and physical coordinates")
   {

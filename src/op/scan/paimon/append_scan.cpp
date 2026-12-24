@@ -216,17 +216,15 @@ void trace_decode(prepared_group const& g,
 #ifdef SIRIUS_PAIMON_DV
     if (split.admission == append_split::eligibility::raw_dv) {
       auto bits = std::get_if<std::vector<uint8_t>>(&g.deletions.at(i).mask);
-      line << R"(,"has_dv":)" << (bits ? "true" : "false") << R"(,"deleted_positions":[)";
-      size_t count = 0;
-      if (bits) {
-        for (size_t j = 0; j < bits->size(); ++j)
-          for (unsigned b = (*bits)[j]; b; b &= b - 1)
-            line << (count++ ? "," : "") << j * 8 + std::countr_zero(b);
-      }
-      line << R"(],"deleted_rows":)" << count;
+      format_dv_trace_fields(line, bits);
     }
 #endif
     finish_event(line);
+    if (batch.tellp() >= 65536) {
+      auto chunk = std::move(batch).str();
+      batch      = std::ostringstream{};
+      write_records(path, chunk);
+    }
   }
   auto records = std::move(batch).str();
   write_records(path, records);
@@ -237,8 +235,11 @@ void trace_decode(prepared_group const& g,
 // Anchor its allocator there too, and keep it until the filtered table is gone.
 // Explicit `mr` allocations (run-window descriptors, compacted bitmap windows,
 // the BOOL8 keep mask, and compacted output columns) are bounded by
-// `reduction_bytes`, while cuDF's transient stream-compaction scratch uses the
-// stream-attached task reservation (after Parquet decode workspace has retired).
+// `reduction_bytes`. cuDF's transient O(rows) stream-compaction scratch uses
+// `cudf::get_current_device_resource_ref()`, backed in task execution by the
+// stream-attached reservation (after Parquet decode's caller-supplied
+// `limits.workspace_bytes` + `compressed_bytes` have retired; e.g. `#3150`
+// provisions 160 MiB on `raw_dv` vs 64 MiB on `raw`).
 struct visibility_input {
   std::unique_ptr<decoded_group> decoded;
   rmm::mr::limiting_resource_adaptor device;

@@ -12,10 +12,41 @@
 
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
+#include <ostream>
+#include <vector>
 
 namespace sirius::op::scan::paimon_parquet {
+inline constexpr std::size_t max_traced_deleted_positions = 1024;
+
+// Cap serialized DV position arrays so high-delete multi-million-row files
+// cannot exhaust host memory when SIRIUS_PAIMON_TRACE is enabled, while
+// preserving exact position lists for small conformance and unit fixtures.
+inline void format_dv_trace_fields(std::ostream& line,
+                                   std::vector<uint8_t> const* bits,
+                                   std::size_t limit = max_traced_deleted_positions)
+{
+  std::size_t total = 0;
+  if (bits) {
+    for (uint8_t byte : *bits)
+      total += static_cast<std::size_t>(std::popcount(byte));
+  }
+  line << R"(,"has_dv":)" << (bits ? "true" : "false") << R"(,"deleted_positions":[)";
+  std::size_t emitted = 0;
+  if (bits && limit > 0) {
+    for (std::size_t j = 0; j < bits->size() && emitted < limit; ++j) {
+      for (unsigned b = (*bits)[j]; b && emitted < limit; b &= b - 1)
+        line << (emitted++ ? "," : "") << j * 8 + std::countr_zero(b);
+    }
+  }
+  line << "]";
+  if (total > emitted) line << R"(,"deleted_positions_truncated":true)";
+  line << R"(,"deleted_rows":)" << total;
+}
 // Necessary closed BIGINT interval on a stable field ID. The caller still
 // evaluates the entire predicate. Only independent Append may use the hint.
 struct append_range {

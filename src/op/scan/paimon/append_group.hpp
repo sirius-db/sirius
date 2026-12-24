@@ -257,6 +257,10 @@ inline group_size next_group(std::span<file const> files,
       // Unknown hits at admission. W is bounded by the full packed bitmap.
       // One 16-byte run per full file shares the upload. BOOL8 is separate.
       // apply_deletion_vectors charges only selected windows, zero on no hits.
+      // `reduction` bounds explicit `mr` buffers; cuDF's transient O(rows)
+      // stream-compaction scratch uses the default stream resource, so callers
+      // must size `limits.workspace_bytes` (plus retired `compressed_bytes`)
+      // to cover O(rows) compaction temporaries for the admitted group rows.
       auto masks = rounded_device_bytes(bitmap + 16 * (g.files + 1)) + rounded_device_bytes(rows);
       if (masks > remaining || delivery > (remaining - masks) / 2) break;
       reduction = masks + delivery;
