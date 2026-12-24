@@ -54,6 +54,14 @@ include(cmake/sirius-duckdb-provider.cmake)
 include(cmake/sirius-dependencies.cmake)
 
 add_library(sirius_objects OBJECT)
+# Optional Paimon C++ SDK components, default OFF. ON builds the bound-snapshot
+# planner and its [paimon_append_plan] Catch2 tests. It does not enable SQL
+# routing or GPU reads. Point Paimon_DIR at one SDK installation and use its
+# headers and shared libraries together. If the SDK ships
+# split_read_descriptor.h, CMake requires the SplitReadDescriptorBuilder,
+# UseLookupMerge() and optional-bitmap declarations (an older header fails the
+# configure step), then enables SIRIUS_PAIMON_SPLIT_DESCRIPTOR, which needs
+# Arrow C headers (set SIRIUS_PAIMON_ARROW_INCLUDE_DIR if they are not found).
 option(SIRIUS_ENABLE_PAIMON_SDK
        "Build Paimon SDK components (does not enable SQL routing)" OFF)
 set(SIRIUS_PAIMON_SPLIT_DESCRIPTOR OFF)

@@ -1121,6 +1121,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     }
 #endif
     dir /= "bucket-" + std::to_string(data->Bucket());
+    // A MOR bucket must arrive as one split so every competing version merges
+    // together. Several splits for the same partition and bucket decline.
     if (mor && !mor_buckets.insert(dir).second) declined = true;
     paimon_plan_split group{
       data->Bucket(), {}, paimon_split_decision::missing_split_eligibility, out->splits.size()};

@@ -20,6 +20,15 @@ class SplitReadDescriptor;
 namespace sirius::op::scan {
 void check_paimon_stop(scan_manager::preparation_stop_token const&);
 
+// Refusals raised as paimon_planning_error (see #2211):
+// - unsupported: the binding cannot use this planner. Reject it before planning.
+// - limit: the same request can never fit. Report it without waiting.
+// - pressure: a transient reservation refusal. A retry needs a fresh budget.
+// A recognized capability gap found during planning returns
+// paimon_split_decision::missing_split_eligibility instead of throwing. Only
+// the SQL adapter may then keep the original CPU plan. Missing files, corrupt
+// metadata, permission errors and cancellation must propagate. Never treat
+// every planning exception as a fallback.
 enum class paimon_refusal { unsupported, limit, pressure };
 class paimon_planning_error : public std::runtime_error {
  public:

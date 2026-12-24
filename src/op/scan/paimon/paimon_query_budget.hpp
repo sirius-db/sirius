@@ -16,6 +16,14 @@ namespace sirius::op::scan {
 
 // One per statement attempt. Slot numbers are local to this query. The caller
 // supplies the actual reservation owner and one coordinator for all scans.
+//
+// Protocol: charge host_request() once per slot in the statement envelope,
+// call prepare() with the same ledger for every slot, then pass reserve_pool()
+// to the planner. register_plan() reserves each scan's largest indivisible
+// unit before any group starts; only the remaining capacity is shared. Unused
+// slot allowance returns to the budget, but an open pool keeps its full grant
+// until its last owner releases it. Credits cover declared sizes only and do
+// not cap physical memory use.
 class paimon_query_budget {
  public:
   struct scan_limit {
