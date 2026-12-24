@@ -2075,11 +2075,14 @@ TEST_CASE("Paimon credits only unused pool allowance to the host balance", "[pai
       CHECK_THROWS_AS(managed.pool->Malloc(1, 64), paimon_pool_exhausted);
       CHECK_THROWS_AS(managed.pool->Malloc(0, 64), paimon_pool_exhausted);
       CHECK_THROWS_AS(managed.pool->Realloc(kept, 64, 64, 64), paimon_pool_exhausted);
+      CHECK_FALSE(managed.refused());
       REQUIRE_THROWS_AS(shrink_budget.shrink_pool(0, 257), std::logic_error);
       shrink_budget.shrink_pool(0, retained_bytes);
       REQUIRE_THROWS_AS(shrink_budget.shrink_pool(0, retained_bytes), std::logic_error);
       refuses(paimon_refusal::limit,
               [&] { shrink_budget.register_plan(0, {192, 4, 192, 1, 0, 65}); });
+      managed.pool->Free(kept, 64);
+      CHECK(managed.pool->CurrentUsage() == 0);
     }
     {
       budget shrink_budget(256, {4, 4, 4, 4, 4}, {{256, 192, 4}});

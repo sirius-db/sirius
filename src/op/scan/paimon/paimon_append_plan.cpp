@@ -375,6 +375,7 @@ class planning_pool final : public paimon::MemoryPool {
   uint64_t shrink_to_current()
   {
     std::lock_guard lock(counters_->mutex);
+    seal();
     shrunk_ = true;
     limit_  = counters_->inner->CurrentUsage();
     return limit_;

@@ -71,6 +71,9 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
   find_package(Paimon CONFIG REQUIRED)
   get_target_property(_paimon_headers Paimon::paimon_shared
                       INTERFACE_INCLUDE_DIRECTORIES)
+  if(_paimon_headers MATCHES "[$]<")
+    message(FATAL_ERROR "Paimon SDK detection requires concrete installed include directories")
+  endif()
   set(_paimon_descriptor_header "")
   foreach(dir IN LISTS _paimon_headers)
     if(EXISTS "${dir}/paimon/table/source/split_read_descriptor.h")
@@ -79,9 +82,6 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
       break()
     endif()
   endforeach()
-  if(NOT _paimon_descriptor_header AND _paimon_headers MATCHES "[$]<")
-    message(FATAL_ERROR "Paimon SDK detection requires a concrete installed include directory")
-  endif()
   if(_paimon_descriptor_header)
     find_path(SIRIUS_PAIMON_ARROW_INCLUDE_DIR arrow/c/abi.h REQUIRED)
     include(CheckCXXSourceCompiles)
@@ -94,7 +94,7 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
     set(CMAKE_REQUIRED_INCLUDES ${_paimon_headers}
                                 "${SIRIUS_PAIMON_ARROW_INCLUDE_DIR}")
     set(CMAKE_REQUIRED_DEFINITIONS "")
-    set(CMAKE_REQUIRED_FLAGS "${CMAKE_CXX20_STANDARD_COMPILE_OPTION}")
+    set(CMAKE_REQUIRED_FLAGS "")
     set(CMAKE_REQUIRED_LIBRARIES "")
     set(CMAKE_REQUIRED_LINK_OPTIONS "")
     check_cxx_source_compiles(
@@ -111,6 +111,7 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
       #endif
       #include <memory>
       #include <optional>
+      #include <string>
       #include <type_traits>
       #include <vector>
 
@@ -123,16 +124,46 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
       {
         auto builder = paimon::SplitReadDescriptorBuilder::Create(std::move(ctx));
         auto desc = builder.value()->Build(split, caps);
+        auto const& d = desc.value();
+        paimon::SplitReadDescriptor::ReadType read_type = d.GetReadType();
+        paimon::Result<std::unique_ptr<::ArrowSchema>> read_schema = d.GetReadSchema();
+        std::vector<paimon::PartitionValue> const& parts = d.Partition();
+        std::vector<paimon::FileReadDescriptor> const& files = d.Files();
+        paimon::MergeReadInfo const* merge_info = d.GetMergeReadInfo();
+
+        paimon::MergeEngine engine = spec.GetMergeEngine();
+        paimon::Result<std::unique_ptr<::ArrowSchema>> pk_schema = spec.GetPrimaryKeySchema();
+        paimon::Result<std::unique_ptr<::ArrowSchema>> seq_schema = spec.GetSequenceFieldSchema();
+        paimon::SortOrder sort_order = spec.GetSequenceFieldSortOrder();
+        bool ignore_del = spec.IgnoreDelete();
         bool lookup = spec.UseLookupMerge();
+        bool has_dv = spec.HasDeletionVector();
+
         static_assert(std::is_same_v<decltype(paimon::RowSelection::bitmap),
                                      std::optional<paimon::RoaringBitmap64>>);
+        paimon::SimpleDataFileMeta const& meta = file.FileMeta();
+        std::string const& fmt = file.FileFormat();
         paimon::Result<std::unique_ptr<::ArrowSchema>> schema = file.GetFileReadSchema();
         std::vector<paimon::FieldReadInfo> const& mapping = file.FieldMapping();
+        paimon::Predicate const* pred = file.GetPushDownPredicate();
         paimon::Result<paimon::RowSelection> selection = file.ReadRowSelection();
-        (void)desc;
+        (void)read_type;
+        (void)read_schema;
+        (void)parts;
+        (void)files;
+        (void)merge_info;
+        (void)engine;
+        (void)pk_schema;
+        (void)seq_schema;
+        (void)sort_order;
+        (void)ignore_del;
         (void)lookup;
+        (void)has_dv;
+        (void)meta;
+        (void)fmt;
         (void)schema;
         (void)mapping;
+        (void)pred;
         (void)selection;
         static_assert(paimon::SpecialFieldIds::SEQUENCE_NUMBER >
                         paimon::SpecialFieldIds::VALUE_KIND &&
