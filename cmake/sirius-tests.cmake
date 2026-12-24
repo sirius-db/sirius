@@ -4,6 +4,12 @@ if(CMAKE_GENERATOR STREQUAL "Ninja")
   add_subdirectory(test/cmake/duckdb_free)
 endif()
 
+set_property(
+  SOURCE test/cpp/integration/test_ducklake_connector.cpp
+  APPEND
+  PROPERTY COMPILE_DEFINITIONS
+           "SIRIUS_TEST_DUCKLAKE_PATH=\"${SIRIUS_DUCKLAKE_LIBRARY}\"")
+
 # BFD scans archives in link order, exposing missing plan-builder linker roots.
 add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
                test/cmake/installed_consumer/substrait.c)
