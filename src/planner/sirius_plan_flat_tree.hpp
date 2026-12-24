@@ -127,6 +127,12 @@ bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_equality(
   duckdb::Expression const& predicate);
 
+/// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
+/// scans.
+[[nodiscard]] std::optional<std::vector<std::size_t>> match_leaves(duckdb::ClientContext& context,
+                                                                   flat_tree const& a,
+                                                                   flat_tree const& b);
+
 /// Whether @p a and @p b hold the same rows over their leaf columns. Returns, for each leaf of
 /// @p b, the leaf of @p a that reads the same rows, or nullopt when sameness is not proven.
 ///
