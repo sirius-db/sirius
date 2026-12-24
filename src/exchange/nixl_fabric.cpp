@@ -920,6 +920,10 @@ void nixl_fabric::make_lanes()
       nixl_mem_list_t mems;
       nixl_b_params_t params;
       check(l->agent->getPluginParams("UCX", mems, params), "getPluginParams(UCX lane)");
+      // On each release of memory, UCX searches the registration cache of every context in the
+      // process under a lock. With many lanes the query's threads spend their time there, and a
+      // lane has no use for its cache: it registers its slots and the mirror itself.
+      params["engine_config"] = "RCACHE_ENABLE=n";
       check(l->agent->createBackend("UCX", params, l->backend), "createBackend(UCX lane)");
     }
     l->slot_bytes = _send.frame_bytes();
