@@ -14,11 +14,12 @@
  * limitations under the License.
  */
 
-// Which inner joins planner/build_side_choice.hpp builds on their filtered side, on DuckDB's
+// Which joins planner/build_side_choice.hpp builds on their other side, on DuckDB's
 // optimized plans with Sirius's optimizer settings, and that DuckDB's CPU engine returns the
 // original rows from the swapped plan.
 
 #include "planner/build_side_choice.hpp"
+#include "transparent/parquet_footer_statistics.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>  // IWYU pragma: keep
@@ -40,6 +41,8 @@ namespace {
 /// What the fixture's optimizer extension does to the next plans DuckDB optimizes.
 struct swap_request : duckdb::OptimizerExtensionInfo {
   bool enabled = false;
+  /// Give the scans their footers' statistics, as parquet_footer_statistics does.
+  bool footer_statistics = false;
   /// Swap from the first join down, as if its output were the plan's, whose column order a
   /// CTE read, a set operation or the query's result depends on.
   bool from_first_join          = false;
@@ -59,8 +62,15 @@ void rewrite(duckdb::OptimizerExtensionInput& input,
     from = from->children[0].get();
   }
   request.swapped =
-    sirius::planner::swap_unfiltered_builds(input.context, *from, request.min_build_bytes).size();
+    sirius::planner::swap_large_builds(input.context, *from, request.min_build_bytes).size();
   request.plan = plan->ToString();
+}
+
+void read_footers(duckdb::OptimizerExtensionInput& input,
+                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan)
+{
+  if (!static_cast<swap_request&>(*input.info).footer_statistics) { return; }
+  (void)sirius::transparent::add_parquet_footer_statistics(input.context, *plan);
 }
 
 /// Parquet files read through views, as Sirius plans TPC-H.
@@ -109,8 +119,9 @@ struct build_side_fixture {
                   "'d' || i AS c4, 'e' || i AS c5, 'f' || i AS c6 FROM range(4000) t(i)");
 
     duckdb::OptimizerExtension extension;
-    extension.optimize_function = rewrite;
-    extension.optimizer_info    = request;
+    extension.pre_optimize_function = read_footers;
+    extension.optimize_function     = rewrite;
+    extension.optimizer_info        = request;
     duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*db.instance),
                                          std::move(extension));
   }
@@ -201,7 +212,7 @@ TEST_CASE_METHOD(build_side_fixture,
   expect_swapped(1, sql, 6'000);
   // ExtractPlan runs the column binding resolver after the optimizer hook above.
   auto plan = con.ExtractPlan(sql);
-  CHECK(sirius::planner::swap_unfiltered_builds(*con.context, *plan, 6'000).empty());
+  CHECK(sirius::planner::swap_large_builds(*con.context, *plan, 6'000).empty());
 }
 
 TEST_CASE_METHOD(build_side_fixture,
@@ -216,4 +227,142 @@ TEST_CASE_METHOD(build_side_fixture,
                  "[build_side_choice]")
 {
   expect_swapped(0, items_by_year(""), 1);
+}
+
+namespace {
+
+/// Sales of five years, a calendar of 200 years and the returns of some sales, as in TPC-DS q78.
+///
+/// 40,000 sales of 5 BIGINT columns, 8,000 of them in year 100 of the calendar, and 10,000 returns
+/// of 2. DuckDB estimates the sales of one year at 1/200 of all, so it builds the anti join on
+/// them. Some keys are NULL on either side.
+struct anti_join_fixture : build_side_fixture {
+  anti_join_fixture()
+  {
+    request->footer_statistics = true;
+    parquet_table("calendar",
+                  "SELECT i::BIGINT AS d_day, (i // 365)::BIGINT AS d_year FROM range(73000) t(i)");
+    sales_from_day(36500, 1825);
+    parquet_table("returns",
+                  "SELECT CASE WHEN i % 97 = 0 THEN NULL ELSE i * 3 END::BIGINT AS r_ticket, "
+                  "(i * 3 % 50)::BIGINT AS r_item FROM range(10000) t(i)");
+  }
+
+  /// @p rows returns of 16 bytes: more than DuckDB estimates for the sales of any filter below.
+  void many_returns(int rows)
+  {
+    parquet_table("many_returns",
+                  "SELECT (i * 3)::BIGINT AS r_ticket, (i * 3 % 50)::BIGINT AS r_item FROM range(" +
+                    std::to_string(rows) + ") t(i)");
+  }
+
+  void sales_from_day(int first, int days)
+  {
+    run("DROP VIEW IF EXISTS sales");
+    parquet_table("sales",
+                  "SELECT CASE WHEN i % 89 = 0 THEN NULL ELSE i END::BIGINT AS s_ticket, (i % "
+                  "50)::BIGINT AS s_item, (i % 700)::BIGINT AS s_customer, (i % 13)::BIGINT AS "
+                  "s_quantity, (" +
+                    std::to_string(first) + " + i % " + std::to_string(days) +
+                    ")::BIGINT AS s_day FROM range(40000) t(i)");
+  }
+
+  /// Checks that the anti join of the sales of one year without a return, which DuckDB builds on
+  /// the sales, is swapped or not, and that the rows stay the same.
+  void expect_unreturned_swapped(bool swapped,
+                                 std::string const& returns    = "returns",
+                                 std::uint64_t min_build_bytes = 100'000,
+                                 std::string const& calendar   = "d_year = 100")
+  {
+    auto const sql =
+      "select d_year, s_item, s_customer, count(*), sum(s_quantity) from sales left join " +
+      returns +
+      " on r_ticket = s_ticket and r_item = s_item join calendar on s_day = d_day where r_ticket "
+      "is null and " +
+      calendar + " group by all order by all";
+    auto const plan = con.Query("EXPLAIN " + sql)->ToString();
+    INFO(plan);
+    REQUIRE(plan.find("RIGHT_ANTI") != std::string::npos);
+    expect_swapped(swapped ? 1 : 0, sql, min_build_bytes);
+    CHECK((request->plan.find("RIGHT_ANTI") == std::string::npos) == swapped);
+  }
+};
+
+}  // namespace
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join gives up a kept side that its scan's key range shows to be larger",
+                 "[build_side_choice]")
+{
+  expect_unreturned_swapped(true);
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join swaps where its column order is read by position",
+                 "[build_side_choice]")
+{
+  request->from_first_join = true;
+  expect_unreturned_swapped(true);
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps a kept side that can be held",
+                 "[build_side_choice]")
+{
+  expect_unreturned_swapped(false, "returns", 10'000'000);
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps its side when the scan covers the whole calendar",
+                 "[build_side_choice]")
+{
+  sales_from_day(0, 40000);
+  expect_unreturned_swapped(false);
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps its side when the other side is filtered",
+                 "[build_side_choice]")
+{
+  expect_unreturned_swapped(false, "(from returns where r_item < 40)");
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps its side without footer statistics",
+                 "[build_side_choice]")
+{
+  request->footer_statistics = false;
+  expect_unreturned_swapped(false);
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps a large kept side that is smaller than the other side",
+                 "[build_side_choice]")
+{
+  // The sales of the year are estimated at 8,000 rows of 40 bytes.
+  many_returns(60'000);
+  expect_unreturned_swapped(false, "many_returns");
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps its side under a filter DuckDB cannot rate",
+                 "[build_side_choice]")
+{
+  // One year of sales. DuckDB counts the range as a fifth of the ten-year calendar, 730 days, which
+  // would be 16,000 of the sales by their range of five years: more bytes than the returns.
+  run("DROP VIEW calendar");
+  parquet_table("calendar",
+                "SELECT i::BIGINT AS d_day, (i // 365)::BIGINT AS d_year FROM range(35000, 38650) "
+                "t(i)");
+  many_returns(30'000);
+  expect_unreturned_swapped(false, "many_returns", 100'000, "d_year >= 104");
+}
+
+TEST_CASE_METHOD(anti_join_fixture,
+                 "an anti join keeps its side when the other side is not a scan",
+                 "[build_side_choice]")
+{
+  expect_unreturned_swapped(false,
+                            "(select r_ticket, r_item from returns join range(50) i(r) on r_item = "
+                            "r)");
 }

@@ -158,7 +158,7 @@ struct plan_description {
 
 /// A number for the operators of @p plan and how they nest, before any exchange is in it.
 /// A hash join adds its type and the dynamic filter keys it publishes. The logical joins in
-/// @p swapped_joins changed sides before lowering (swap_unfiltered_builds). The physical shape
+/// @p swapped_joins changed sides before lowering (swap_large_builds). The physical shape
 /// alone cannot distinguish the two orientations of a self-join.
 [[nodiscard]] std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan,
                                              std::span<std::uint64_t const> swapped_joins = {});

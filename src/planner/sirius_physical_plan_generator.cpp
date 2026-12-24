@@ -2878,7 +2878,7 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
       // With the GPU memory unknown, nothing is swapped.
       if (auto const budget = sirius_ctx->get_config().smallest_gpu_downgrade_threshold();
           budget > 0) {
-        swapped_joins = sirius::planner::swap_unfiltered_builds(context, *op, budget);
+        swapped_joins = sirius::planner::swap_large_builds(context, *op, budget);
       }
     }
   }

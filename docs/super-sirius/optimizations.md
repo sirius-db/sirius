@@ -499,18 +499,21 @@ Both feed the same `resolve_mark_join_result()`, which scatters the match indice
 
 **Config:** `mark_join_build_switch_ratio` (default: 8.0; `0` disables), settable via YAML and the `mark_join_build_switch_ratio` SET option
 
-### Join Side for a Large Unfiltered Scan
+### Join Side for a Large Build
 
 **Motivation:** A hash join collects its build side whole before the probe side starts, and holds it until the probe arrives. DuckDB chooses the build side from estimated sizes, and its estimate for a filter it cannot rate is a fifth of the table. TPC-H Q9 at SF100000 then builds its last join on all of `orders` (1.8 TB, read and partitioned before the `lineitem` side starts) and probes with the 0.9 TB that survive the `part` filter.
 
-**Mechanism:** No estimate of the filtered side is used.
-- At plan time, an INNER equality join whose build side has no filter below it and is not a CTE read, and whose probe side has one, is built on the probe side instead, when the build's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A build that fits in one GPU keeps the side DuckDB chose, and so does a join whose column order a CTE read, a set operation or the query result depends on.
+DuckDB also spreads the keys of a filtered dimension over that table's whole range. TPC-DS Q78 keeps one year of `store_sales`; `date_dim` holds 200 years and the sales five, so at SF100000 the estimate is 1.7 billion rows and the real number about 55 billion. DuckDB then builds the anti join with `store_returns` (29 billion rows, two columns) on the sales.
+
+**Mechanism:**
+- At plan time, an INNER equality join whose build side has no filter below it and is not a CTE read, and whose probe side has one, is built on the probe side instead, when the build's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A build that fits in one GPU keeps the side DuckDB chose, and so does a join whose column order a CTE read, a set operation or the query result depends on. No estimate of the filtered side is used.
+- A RIGHT_ANTI join, which builds on the rows it keeps, is turned into an ANTI join on the other side when all of this holds: the kept side is a Parquet scan joined on one key with a second table that has an equality filter; the other side is a scan without a filter; and the kept side, estimated from the range of the scan's join key, is larger than the other side and reaches the same threshold. The estimate is the scan's rows times the second table's rows over the values between the smallest and the largest key in the scan's footers. A filter other than an equality is left out because DuckDB counts one it cannot rate as a fifth of the table. It needs `parquet_footer_statistics`; without it, the join keeps its side.
 - The physical planner chooses sides before resolving column bindings to positions. If a fragment already reads columns by position, the planner preserves their order.
 - Distributed workers include the positions of swapped joins in the plan fingerprint. If their GPU thresholds lead to different choices, they reject the query before exchanging rows. This also covers self-joins whose scans read the same files with different filters.
 
-The two sides are not compared while the join runs: when the filter keeps more than the scan holds, the join builds on the larger side.
+The two sides are not compared while the join runs. An INNER join builds on the larger side when the filter keeps more than the scan holds, and an anti join does when the second table's keys lie outside the scan's range, for example a year without sales.
 
-**Code path:** `src/planner/build_side_choice.cpp` — `swap_unfiltered_builds()`
+**Code path:** `src/planner/build_side_choice.cpp` — `swap_large_builds()`
 
 **Config:** none. It applies whenever a GPU capacity is configured, in one process as in distributed execution. With no GPU capacity configured, nothing is swapped.
 

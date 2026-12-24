@@ -22,6 +22,7 @@
 namespace duckdb {
 class LogicalComparisonJoin;
 class LogicalGet;
+class Expression;
 class LogicalOperator;
 }  // namespace duckdb
 
@@ -35,6 +36,12 @@ namespace sirius::planner {
  * @brief Mirrors DuckDB's join-filter test for GET filters, FILTER, TOP_N, or a containing subtree
  */
 [[nodiscard]] bool build_subtree_is_filtering(duckdb::LogicalOperator const& op);
+
+/**
+ * @brief Whether a filter pushed into a scan leaves the column it tests a single value: the column
+ * equals a constant, alone or among conditions that must all hold
+ */
+[[nodiscard]] bool keeps_one_value(duckdb::Expression const& condition);
 
 /**
  * @brief Tests for a CTE_REF behind projections or ordinary deduplication.
