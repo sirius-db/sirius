@@ -44,9 +44,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace sirius::planner {
 namespace {
@@ -60,9 +64,17 @@ struct prepare_test_hooks {
   testing::paimon_plan_hook plan;
   testing::paimon_limit_hook limits;
   testing::paimon_make_scan_hook make_scan;
-  prepare_test_hooks const* previous = nullptr;
 };
-std::atomic<prepare_test_hooks const*> active_prepare_hooks{nullptr};
+std::atomic<bool> has_prepare_hooks{false};
+std::mutex hook_mutex;
+std::vector<std::shared_ptr<prepare_test_hooks const>> hook_stack;
+
+std::shared_ptr<prepare_test_hooks const> current_prepare_hooks()
+{
+  if (!has_prepare_hooks.load(std::memory_order_acquire)) return {};
+  std::lock_guard lock(hook_mutex);
+  return hook_stack.empty() ? nullptr : hook_stack.back();
+}
 
 bool is_merge_capacity_decline(paimon_planning_error const& error) noexcept
 {
@@ -77,7 +89,8 @@ bool is_merge_capacity_decline(paimon_planning_error const& error) noexcept
 bool is_merge_capacity_decline(std::length_error const& error) noexcept
 {
   std::string_view const msg(error.what());
-  return msg == "Paimon merge run limit" || msg == "Paimon MERGE split exceeds budget" ||
+  return msg == "Paimon merge run limit" || msg == "Paimon merge row limit" ||
+         msg == "Paimon MERGE split exceeds budget" ||
          msg == "Paimon MERGE workspace exceeds budget" ||
          msg == "Paimon file exceeds decode budget" || msg.starts_with("Paimon MERGE needs ") ||
          msg.starts_with("Paimon group needs ");
@@ -473,6 +486,9 @@ std::shared_ptr<paimon_append_plan const> plan_input(retained_scan const& scan,
     env.reserve_pool = [budget = *scan.budget, slot = scan.slot](uint64_t bytes) {
       return budget.reserve_pool(slot, bytes);
     };
+    env.shrink_pool = [budget = *scan.budget, slot = scan.slot](uint64_t bytes) {
+      budget.shrink_pool(slot, bytes);
+    };
   }
   auto result = plan_paimon_append(metadata, input.field_ids, std::move(env), stop);
   if (!result || result->snapshot_id != m.snapshot_id || result->schema_id != m.schema_id ||
@@ -566,9 +582,9 @@ std::optional<sm::preparation_request> prepare(op::sirius_physical_table_scan& s
     },
     [&data, contract, &context, views = scan.read_views, types = scan.duckdb_types](
       std::shared_ptr<sm::preparation_admission> admission) {
-      auto const* hooks = active_prepare_hooks.load(std::memory_order_acquire);
-      auto plan         = hooks && hooks->plan ? hooks->plan(data.slot) : plan_bound(data, context);
-      auto& limits      = data.group_limits;
+      auto const hooks = current_prepare_hooks();
+      auto plan        = hooks && hooks->plan ? hooks->plan(data.slot) : plan_bound(data, context);
+      auto& limits     = data.group_limits;
       if (hooks && hooks->limits)
         hooks->limits(data.slot, limits.handle_share, limits.compressed_bytes);
       auto const merge = data.route == paimon_split_decision::merge;
@@ -728,35 +744,29 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower(op::sirius_physical_table
   auto const expected = data.scans;
   auto const views    = scan.read_views;
   auto result         = lower_prepared_scan(std::move(data.prepared), scan, params, context, mode);
-  if (views && views->paimon_events && ++views->paimon_events->lowered == expected)
+  if (views && views->paimon_events &&
+      views->paimon_events->lowered.fetch_add(1, std::memory_order_acq_rel) + 1 == expected)
     views->paimon_events->flush_binds();
   return result;
 }
 }  // namespace
 
 namespace testing {
-namespace {
-std::mutex hook_mutex;
-std::vector<std::unique_ptr<prepare_test_hooks>> hook_stack;
-}  // namespace
 scoped_paimon_prepare_hooks::scoped_paimon_prepare_hooks(paimon_plan_hook plan,
                                                          paimon_limit_hook limits,
                                                          paimon_make_scan_hook make_scan)
 {
+  auto frame = std::make_shared<prepare_test_hooks const>(
+    prepare_test_hooks{std::move(plan), std::move(limits), std::move(make_scan)});
   std::lock_guard lock(hook_mutex);
-  auto frame = std::make_unique<prepare_test_hooks>(
-    prepare_test_hooks{std::move(plan),
-                       std::move(limits),
-                       std::move(make_scan),
-                       active_prepare_hooks.load(std::memory_order_relaxed)});
-  active_prepare_hooks.store(frame.get(), std::memory_order_release);
   hook_stack.push_back(std::move(frame));
+  has_prepare_hooks.store(true, std::memory_order_release);
 }
 scoped_paimon_prepare_hooks::~scoped_paimon_prepare_hooks()
 {
   std::lock_guard lock(hook_mutex);
-  active_prepare_hooks.store(hook_stack.back()->previous, std::memory_order_release);
   hook_stack.pop_back();
+  has_prepare_hooks.store(!hook_stack.empty(), std::memory_order_release);
 }
 }  // namespace testing
 

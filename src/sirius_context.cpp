@@ -2533,10 +2533,12 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
     // Before validate_gpu_plan moves the one-shot logical plan, transient HOST
     // contention from non-Paimon queries, spills or pinned tables can exhaust
     // observed blocks. Drop both paimon_grant_(query) and admission_(query)
-    // before backing off so concurrent consumers and unpin maintenance can
-    // make progress; post-move host_guard races inside validate_gpu_plan still
-    // fail closed until engine-wide HOST backpressure (#2181) lands.
-    constexpr size_t max_host_attempts = 8;
+    // (while retaining the Paimon FIFO permit) over a bounded ~205 ms backoff
+    // window (2, 4, 8, 16, 25... ms across 12 attempts) so concurrent consumers
+    // and unpin maintenance can make progress; prolonged exhaustion or post-move
+    // host_guard races inside validate_gpu_plan still fail closed until
+    // engine-wide HOST backpressure (#2181) lands.
+    constexpr size_t max_host_attempts = 12;
     for (size_t attempt = 0;; ++attempt) {
       execution_slot   = admission_.acquire(admission::access::query, check_wait);
       auto grant_owner = std::make_shared<admission::permit>(
@@ -2556,8 +2558,9 @@ std::optional<SiriusContext::AdmittedQuery> SiriusContext::prepare_paimon(
         if (pressure.bound_exceeded || attempt + 1 >= max_host_attempts) throw;
       }
       execution_slot.reset();
-      auto const delay = std::chrono::milliseconds(std::min<size_t>(10, 2 * (attempt + 1)));
-      auto const until = std::chrono::steady_clock::now() + delay;
+      auto const step_ms = attempt < 4 ? (size_t{2} << attempt) : size_t{25};
+      auto const delay   = std::chrono::milliseconds(step_ms);
+      auto const until   = std::chrono::steady_clock::now() + delay;
       while (std::chrono::steady_clock::now() < until) {
         check_wait();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

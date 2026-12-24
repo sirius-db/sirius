@@ -229,9 +229,10 @@ std::map<int32_t, int64_t> paimon_sql_request::input::partition_equals(
 // are rejected). It only requests native planning; each paimon_scan must still
 // verify the pinned signed provider, keep its bound snapshot and schema, pass
 // resource admission and receive eligible SDK splits (including whole-split
-// merge-on-read handle and capacity bounds). Transient pre-validation HOST
-// pressure backs off without holding an execution slot, whereas post-grant
-// host_guard slack loss inside plan validation still fails closed (#2181).
+// merge-on-read handle and capacity bounds). Short transient pre-validation
+// HOST pressure backs off over a bounded ~205 ms window without holding an
+// execution slot, whereas prolonged exhaustion or post-grant host_guard slack
+// loss inside plan validation still fails closed (#2181).
 // A changed binding fails even with fallback enabled. When a scan declines
 // before execution, the outcome follows the existing settings, and Sirius
 // never binds paimon_scan again:

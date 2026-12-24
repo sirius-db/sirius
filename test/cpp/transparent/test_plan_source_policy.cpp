@@ -2005,6 +2005,7 @@ TEST_CASE("Paimon MERGE admits whole splits by file demand and validates their r
                             "Paimon MERGE workspace exceeds budget",
                             "Paimon file exceeds decode budget",
                             "Paimon merge run limit",
+                            "Paimon merge row limit",
                             "Paimon MERGE needs 2048 device bytes, available 1024",
                             "Paimon group needs 2048 device bytes, available 1024"}) {
       CAPTURE(msg);
@@ -3030,7 +3031,7 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
     CHECK(after.fallback_replans == before.fallback_replans);
     CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
   };
-  // Independent row oracles dv04_history4_filter and mor02_q15_mor_0_1_filtered.
+  // Independent row oracles across DV compaction/re-insert and MOR multi-run/compaction snapshots.
   char const* dv  = nullptr;
   char const* mor = nullptr;
 #ifndef SIRIUS_PAIMON_DV
@@ -3039,8 +3040,13 @@ TEST_CASE("Paimon native SQL requires the selected keyed reader before admission
 #ifndef SIRIUS_PAIMON_MOR
   mor = "native MOR disabled";
 #endif
+  check("history", 2, dv, {{"186789", "134707"}});
   check("history", 4, dv, {{"3552389", "93107"}});
+  check("history", 6, dv, {{"2", "78007"}, {"3552389", "93107"}});
   check("mor", 1, mor, {{"1", "107"}, {"2", "207"}, {"3", "307"}});
+  check("mor", 2, mor, {{"4", "407"}});
+  check("mor", 3, mor, {{"2", "607"}});
+  check("mor", 4, mor, {{"2", "607"}});
 #ifdef SIRIUS_PAIMON_MOR
   {
     sirius::test::scoped_temp_directory temp;
