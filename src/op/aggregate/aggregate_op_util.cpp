@@ -20,7 +20,7 @@
 #include "duckdb/common/assert.hpp"
 #include "expression/aggregate_id.hpp"
 #include "expression/ast/node.hpp"
-#include "op/cudf_sort_order.hpp"
+#include "op/cudf_order_modifier.hpp"
 #include "sirius/exception.hpp"
 
 #include <cudf/binaryop.hpp>
