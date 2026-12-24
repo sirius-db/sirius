@@ -25,6 +25,7 @@
 #include <dlfcn.h>
 #include <paimon/memory/memory_pool.h>
 #include <paimon/metrics.h>
+#include <paimon/predicate/predicate_builder.h>
 #include <paimon/read_context.h>
 #include <paimon/table/source/scan_metrics.h>
 #include <paimon/utils/special_field_ids.h>
@@ -118,6 +119,40 @@ int field_precision(std::string_view type)
   throw paimon_planning_error(paimon_refusal::unsupported, "Unsupported Paimon field");
 }
 
+void validate_filter_tree(paimon_parquet::filter_node const& node,
+                          std::vector<paimon_plan_field> const& all,
+                          size_t depth = 0)
+{
+  using op   = paimon_parquet::filter_node::op;
+  using kind = paimon_parquet::filter_literal::kind;
+  require(depth <= 32, "Paimon filter nesting exceeds limit");
+  if (node.operation == op::and_op || node.operation == op::or_op) {
+    require(!node.children.empty() && node.children.size() <= 64 && node.literals.empty(),
+            "Invalid Paimon compound filter");
+    for (auto const& child : node.children)
+      validate_filter_tree(child, all, depth + 1);
+    return;
+  }
+  require(node.children.empty() && node.field_id >= 0 && size_t(node.field_id) < all.size(),
+          "Invalid Paimon leaf filter field");
+  auto const& field_type = all[size_t(node.field_id)].type;
+  auto const expected_kind =
+    field_type == "BIGINT" ? kind::bigint
+                           : (field_type == "DECIMAL(12, 2)" ? kind::decimal12 : kind::decimal15);
+  if (node.operation == op::is_null || node.operation == op::is_not_null) {
+    require(node.literals.empty(), "Invalid Paimon null filter literals");
+    return;
+  }
+  if (node.operation == op::in_list || node.operation == op::not_in_list) {
+    require(!node.literals.empty() && node.literals.size() <= 64,
+            "Invalid Paimon IN filter literals");
+  } else {
+    require(node.literals.size() == 1, "Invalid Paimon comparison filter literal");
+  }
+  for (auto const& lit : node.literals)
+    require(lit.type == expected_kind, "Paimon filter literal type mismatch");
+}
+
 void table_option(std::string const& key, std::string const& value)
 {
   require((key == "file.format" && value == "parquet") ||
@@ -190,7 +225,8 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   profile.primary_keys   = keys("primaryKeys");
   auto const partitioned = !profile.partition_keys.empty();
 #if !defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
-  require(!partitioned && !profile.keyed(), "Paimon reads require a physical read plan");
+  require(!partitioned && !profile.keyed() && !m.filter.has_value(),
+          "Paimon reads require a physical read plan");
 #endif
   auto opts   = yyjson_obj_get(root, "options");
   auto option = [&](char const* key) { return text(yyjson_obj_get(opts, key)); };
@@ -294,6 +330,7 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   require(profile.partitions.size() < count, "Paimon scan requires a physical field");
   for (auto const& [id, value] : m.partition_equals)
     require(profile.is_partition(id), "Not a Paimon partition field");
+  if (m.filter) validate_filter_tree(*m.filter, all);
   if (profile.keyed()) {
     auto const& pk = profile.primary_keys;
     require(count == profile.partitions.size() + 2 && pk.size() == count - 1 &&
@@ -859,10 +896,62 @@ std::shared_ptr<void> load_paimon_append_modules()
 }
 
 namespace {
+std::shared_ptr<paimon::Predicate> build_sdk_predicate(
+  paimon_parquet::filter_node const& node,
+  std::vector<paimon_plan_field> const& all,
+  planning_filesystem const& fs)
+{
+  using op   = paimon_parquet::filter_node::op;
+  using kind = paimon_parquet::filter_literal::kind;
+  if (node.operation == op::and_op || node.operation == op::or_op) {
+    std::vector<std::shared_ptr<paimon::Predicate>> children;
+    children.reserve(node.children.size());
+    for (auto const& child : node.children)
+      children.push_back(build_sdk_predicate(child, all, fs));
+    if (children.size() == 1) return std::move(children.front());
+    return node.operation == op::and_op ? checked(paimon::PredicateBuilder::And(children), fs)
+                                        : checked(paimon::PredicateBuilder::Or(children), fs);
+  }
+  auto const& f = all.at(static_cast<size_t>(node.field_id));
+  auto const ft = f.type == "BIGINT" ? paimon::FieldType::BIGINT : paimon::FieldType::DECIMAL;
+  auto make_lit = [](paimon_parquet::filter_literal const& lit) {
+    if (lit.type == kind::bigint) return paimon::Literal(lit.unscaled);
+    int32_t const prec = lit.type == kind::decimal12 ? 12 : 15;
+    return paimon::Literal(paimon::Decimal::FromUnscaledLong(lit.unscaled, prec, 2));
+  };
+  switch (node.operation) {
+    case op::is_null: return paimon::PredicateBuilder::IsNull(f.id, f.name, ft);
+    case op::is_not_null: return paimon::PredicateBuilder::IsNotNull(f.id, f.name, ft);
+    case op::equal:
+      return paimon::PredicateBuilder::Equal(f.id, f.name, ft, make_lit(node.literals[0]));
+    case op::not_equal:
+      return paimon::PredicateBuilder::NotEqual(f.id, f.name, ft, make_lit(node.literals[0]));
+    case op::less_than:
+      return paimon::PredicateBuilder::LessThan(f.id, f.name, ft, make_lit(node.literals[0]));
+    case op::less_or_equal:
+      return paimon::PredicateBuilder::LessOrEqual(f.id, f.name, ft, make_lit(node.literals[0]));
+    case op::greater_than:
+      return paimon::PredicateBuilder::GreaterThan(f.id, f.name, ft, make_lit(node.literals[0]));
+    case op::greater_or_equal:
+      return paimon::PredicateBuilder::GreaterOrEqual(f.id, f.name, ft, make_lit(node.literals[0]));
+    case op::in_list:
+    case op::not_in_list: {
+      std::vector<paimon::Literal> lits;
+      lits.reserve(node.literals.size());
+      for (auto const& l : node.literals)
+        lits.push_back(make_lit(l));
+      return node.operation == op::in_list ? paimon::PredicateBuilder::In(f.id, f.name, ft, lits)
+                                           : paimon::PredicateBuilder::NotIn(f.id, f.name, ft, lits);
+    }
+    default: throw std::logic_error("Unexpected Paimon filter node");
+  }
+}
+
 void bind_raw(paimon_append_plan& out,
               std::shared_ptr<paimon_plan_owner> const& owner,
               table_profile const& profile,
               paimon_parquet::plan_mappings layouts,
+              physical_read::plan_file_filters file_filters,
               token stop)
 {
   namespace pq       = paimon_parquet;
@@ -922,9 +1011,14 @@ void bind_raw(paimon_append_plan& out,
     auto& mappings = layouts.at(s.split_index);
     if (mappings.size() != s.files.size())
       throw std::runtime_error("Incomplete Paimon file layouts");
+    auto* filters =
+      s.split_index < file_filters.size() ? &file_filters[s.split_index] : nullptr;
+    if (filters && filters->size() != s.files.size())
+      throw std::runtime_error("Incomplete Paimon file filters");
     for (size_t i = 0; i < s.files.size(); ++i) {
       if (profile.keyed()) physical_read::keyed_projection(mappings[i], mor);
       s.files[i].mapping = std::move(mappings[i]);
+      if (filters && !mor) s.files[i].pushdown_filter = std::move((*filters)[i]);
     }
     owner->raw.push_back(std::move(s));
   }
@@ -952,6 +1046,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   auto out = std::make_shared<paimon_append_plan>();
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
   paimon_parquet::plan_mappings layouts;
+  physical_read::plan_file_filters file_filters;
+  std::shared_ptr<paimon::Predicate> sdk_predicate;
 #endif
   table_profile profile;
   out->fields = bind_fields(m, ids, profile);
@@ -987,6 +1083,9 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   options[paimon::Options::SCAN_MANIFEST_ENTRY_CACHE_MAX_SNAPSHOTS] = "0";
   check_paimon_stop(stop);
   try {
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    if (m.filter) sdk_predicate = build_sdk_predicate(*m.filter, profile.fields, *fs);
+#endif
     paimon::ScanContextBuilder builder(m.path);
     if (!m.partition_equals.empty()) {
       std::map<std::string, std::string> filter;
@@ -994,6 +1093,9 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
         filter.emplace(profile.fields[id].name, std::to_string(value));
       builder.SetPartitionFilter({filter});
     }
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+    if (sdk_predicate) builder.SetPredicate(sdk_predicate);
+#endif
     // Let the restricted filesystem verify the stored schema against the binding.
     auto context = checked(builder.SetOptions(options)
                              .WithFileSystem(fs)
@@ -1049,16 +1151,16 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     fs->seal();
     if (!splits.empty()) {
       check_paimon_stop(stop);
-      auto read = checked(paimon::ReadContextBuilder(m.path)
-                            .SetOptions(options)
-                            .SetTableSchema(m.schema_json)
-                            .SetReadFieldIds(read_ids)
-                            .WithFileSystem(fs)
-                            .WithMemoryPool(pool)
-                            .WithExecutor(executor)
-                            .EnablePrefetch(false)
-                            .Finish(),
-                          *fs);
+      paimon::ReadContextBuilder read_builder(m.path);
+      read_builder.SetOptions(options)
+        .SetTableSchema(m.schema_json)
+        .SetReadFieldIds(read_ids)
+        .WithFileSystem(fs)
+        .WithMemoryPool(pool)
+        .WithExecutor(executor)
+        .EnablePrefetch(false);
+      if (sdk_predicate) read_builder.SetPredicate(sdk_predicate);
+      auto read = checked(read_builder.Finish(), *fs);
       if (!read || read->GetReadFieldIds() != read_ids)
         throw std::runtime_error("Paimon read context changed the projection");
       auto builder = checked(paimon::SplitReadDescriptorBuilder::Create(std::move(read)), *fs);
@@ -1076,7 +1178,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
                                          caps,
                                          mor,
                                          profile.dv && owner->has_index,
-                                         [&] { check_paimon_stop(stop); });
+                                         [&] { check_paimon_stop(stop); },
+                                         sdk_predicate ? &file_filters : nullptr);
     if (!admitted) {
       out->admission = paimon_split_decision::missing_split_eligibility;
       return out;
@@ -1090,9 +1193,9 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   // before any entry-level filter. Both lists were admitted and cache is off.
   if (profile.keyed() && owner->plan->Splits().empty()) {
     auto pruned = [&] {
-      if (m.partition_equals.empty()) return false;
+      if (m.partition_equals.empty() && !m.filter.has_value()) return false;
       if (mor) return true;  // Ordinary deduplication scans retain every level.
-      if (fs->read_data_manifest()) return false;
+      if (m.partition_equals.empty() || fs->read_data_manifest()) return false;
       auto metrics = scan->GetMetrics();
       if (!metrics) return false;
       auto matches = [&](char const* name, uint64_t expected) {
@@ -1189,7 +1292,7 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
   if (!out->splits.empty()) {
 #if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
     if (out->descriptor(0)) {
-      bind_raw(*out, owner, profile, std::move(layouts), stop);
+      bind_raw(*out, owner, profile, std::move(layouts), std::move(file_filters), stop);
       for (auto& split : out->splits)
         split.admission = out->admission;
     }
@@ -1197,7 +1300,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     out->admission = paimon_split_decision::missing_split_eligibility;
 #endif
   }
-  out->partition_pruned_empty = !m.partition_equals.empty() && out->splits.empty();
+  out->partition_pruned_empty =
+    (!m.partition_equals.empty() || m.filter.has_value()) && out->splits.empty();
   // Retire TableScan scratch before publishing the remaining DV capacity.
   owner->storage = env.filesystem;
   scan.reset();

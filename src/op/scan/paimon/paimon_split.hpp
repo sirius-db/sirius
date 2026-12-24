@@ -44,10 +44,38 @@ struct mapped_field {
 };
 using file_mapping  = std::vector<mapped_field>;
 using plan_mappings = std::vector<std::vector<file_mapping>>;
+struct filter_literal {
+  enum class kind : uint8_t { bigint, decimal12, decimal15 };
+  kind type{kind::bigint};
+  int64_t unscaled{0};
+  bool operator==(filter_literal const&) const = default;
+};
+struct filter_node {
+  enum class op : uint8_t {
+    and_op,
+    or_op,
+    equal,
+    not_equal,
+    less_than,
+    less_or_equal,
+    greater_than,
+    greater_or_equal,
+    in_list,
+    not_in_list,
+    is_null,
+    is_not_null
+  };
+  op operation{op::and_op};
+  int32_t field_id{-1};
+  std::vector<filter_literal> literals{};
+  std::vector<filter_node> children{};
+  bool operator==(filter_node const&) const = default;
+};
 struct file {
   std::string path;
   int64_t file_size, row_count, schema_id;
   file_mapping mapping{};
+  std::optional<filter_node> pushdown_filter{};
 };
 struct append_split {
   enum class eligibility { unknown, independent_append, merge, raw_dv };

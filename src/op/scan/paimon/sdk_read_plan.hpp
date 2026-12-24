@@ -5,6 +5,12 @@
 #include "op/scan/paimon/sdk_row_selection.hpp"
 
 #include <arrow/c/abi.h>
+#include <paimon/data/decimal.h>
+#include <paimon/predicate/compound_predicate.h>
+#include <paimon/predicate/function.h>
+#include <paimon/predicate/leaf_predicate.h>
+#include <paimon/predicate/literal.h>
+#include <paimon/predicate/predicate.h>
 #include <paimon/table/source/split_read_descriptor.h>
 #include <paimon/utils/special_field_ids.h>
 
@@ -123,10 +129,105 @@ inline std::optional<paimon_parquet::field> fixed_field(column const& c)
   return paimon_parquet::field{c.id, c.name, precision, precision ? 2 : 0, c.nullable};
 }
 
-inline std::optional<paimon_parquet::file_mapping> map_file(auto const& file,
-                                                            std::vector<column> const& logical,
-                                                            auto const& partitions,
-                                                            bool merge)
+inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
+  paimon::Predicate const* pred, std::vector<column> const& fields)
+{
+  using namespace paimon_parquet;
+  using fn = paimon::Function::Type;
+  if (!pred) return std::nullopt;
+  auto const type = pred->GetFunction().GetType();
+  if (type == fn::AND || type == fn::OR) {
+    auto const* compound = dynamic_cast<paimon::CompoundPredicate const*>(pred);
+    if (!compound || compound->Children().empty()) return std::nullopt;
+    std::vector<filter_node> children;
+    children.reserve(compound->Children().size());
+    for (auto const& child : compound->Children()) {
+      auto converted = convert_sdk_predicate(child.get(), fields);
+      if (!converted) {
+        if (type == fn::OR) return std::nullopt;
+        continue;
+      }
+      children.push_back(std::move(*converted));
+    }
+    if (children.empty()) return std::nullopt;
+    if (children.size() == 1) return std::move(children.front());
+    return filter_node{type == fn::AND ? filter_node::op::and_op : filter_node::op::or_op,
+                       -1,
+                       {},
+                       std::move(children)};
+  }
+  auto const* leaf = dynamic_cast<paimon::LeafPredicate const*>(pred);
+  if (!leaf || leaf->FieldIndex() < 0 || static_cast<size_t>(leaf->FieldIndex()) >= fields.size())
+    return std::nullopt;
+  auto const& col = fields[static_cast<size_t>(leaf->FieldIndex())];
+  if (col.name != leaf->FieldName()) return std::nullopt;
+  filter_literal::kind lit_kind{};
+  int32_t expected_prec = 0;
+  if (col.format == "l" && leaf->GetFieldType() == paimon::FieldType::BIGINT) {
+    lit_kind = filter_literal::kind::bigint;
+  } else if (col.format == "d:12,2" && leaf->GetFieldType() == paimon::FieldType::DECIMAL) {
+    lit_kind      = filter_literal::kind::decimal12;
+    expected_prec = 12;
+  } else if (col.format == "d:15,2" && leaf->GetFieldType() == paimon::FieldType::DECIMAL) {
+    lit_kind      = filter_literal::kind::decimal15;
+    expected_prec = 15;
+  } else {
+    return std::nullopt;
+  }
+  auto convert_literal = [&](paimon::Literal const& lit) -> std::optional<filter_literal> {
+    if (lit.IsNull()) return std::nullopt;
+    if (lit_kind == filter_literal::kind::bigint) {
+      if (lit.GetType() != paimon::FieldType::BIGINT) return std::nullopt;
+      return filter_literal{lit_kind, lit.GetValue<int64_t>()};
+    }
+    if (lit.GetType() != paimon::FieldType::DECIMAL) return std::nullopt;
+    auto const dec = lit.GetValue<paimon::Decimal>();
+    if (dec.Precision() != expected_prec || dec.Scale() != 2 || !dec.IsCompact())
+      return std::nullopt;
+    return filter_literal{lit_kind, dec.ToUnscaledLong()};
+  };
+  auto const& raw_lits = leaf->Literals();
+  if (type == fn::IS_NULL || type == fn::IS_NOT_NULL) {
+    if (!raw_lits.empty()) return std::nullopt;
+    return filter_node{
+      type == fn::IS_NULL ? filter_node::op::is_null : filter_node::op::is_not_null, col.id};
+  }
+  std::vector<filter_literal> lits;
+  lits.reserve(raw_lits.size());
+  for (auto const& raw : raw_lits) {
+    auto converted = convert_literal(raw);
+    if (!converted) return std::nullopt;
+    lits.push_back(*converted);
+  }
+  auto single = [&](filter_node::op op) -> std::optional<filter_node> {
+    if (lits.size() != 1) return std::nullopt;
+    return filter_node{op, col.id, std::move(lits), {}};
+  };
+  switch (type) {
+    case fn::EQUAL: return single(filter_node::op::equal);
+    case fn::NOT_EQUAL: return single(filter_node::op::not_equal);
+    case fn::LESS_THAN: return single(filter_node::op::less_than);
+    case fn::LESS_OR_EQUAL: return single(filter_node::op::less_or_equal);
+    case fn::GREATER_THAN: return single(filter_node::op::greater_than);
+    case fn::GREATER_OR_EQUAL: return single(filter_node::op::greater_or_equal);
+    case fn::IN:
+      if (lits.empty()) return std::nullopt;
+      return filter_node{filter_node::op::in_list, col.id, std::move(lits), {}};
+    case fn::NOT_IN:
+      if (lits.empty()) return std::nullopt;
+      return filter_node{filter_node::op::not_in_list, col.id, std::move(lits), {}};
+    default: return std::nullopt;
+  }
+}
+
+using plan_file_filters = std::vector<std::vector<std::optional<paimon_parquet::filter_node>>>;
+
+inline std::optional<paimon_parquet::file_mapping> map_file(
+  auto const& file,
+  std::vector<column> const& logical,
+  auto const& partitions,
+  bool merge,
+  std::optional<paimon_parquet::filter_node>* pushdown_out = nullptr)
 {
   using namespace paimon_parquet;
   auto fields         = schema(file.GetFileReadSchema());
@@ -204,7 +305,9 @@ inline std::optional<paimon_parquet::file_mapping> map_file(auto const& file,
   auto expected = std::count_if(
     mapping.begin(), mapping.end(), [](auto const& m) { return m.source == source::FILE; });
   if (fields.size() != static_cast<size_t>(expected)) supported = false;
-  if (!supported || file.GetPushDownPredicate()) return std::nullopt;
+  if (!supported || (!pushdown_out && file.GetPushDownPredicate())) return std::nullopt;
+  if (pushdown_out && !merge)
+    *pushdown_out = convert_sdk_predicate(file.GetPushDownPredicate(), fields);
   return result;
 }
 
@@ -235,12 +338,17 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
   auto const& caps,
   bool merge,
   bool defer_selection,
-  auto check_stop)
+  auto check_stop,
+  plan_file_filters* file_filters = nullptr)
 {
   check_stop();
   if (splits.size() != count) throw std::runtime_error("Paimon split count changed");
   paimon_parquet::plan_mappings layouts;
   layouts.reserve(count);
+  if (file_filters) {
+    file_filters->clear();
+    file_filters->reserve(count);
+  }
   bool supported = true;
   for (auto const& split : splits) {
     check_stop();
@@ -276,10 +384,16 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
     if (info) supported &= caps.SupportsMerge(info->merge_spec);
     auto& files = layouts.emplace_back();
     files.reserve(split.Files().size());
+    auto* split_filters = file_filters ? &file_filters->emplace_back() : nullptr;
+    if (split_filters) split_filters->reserve(split.Files().size());
     for (auto const& file : split.Files()) {
       check_stop();
-      auto mapping =
-        map_file(file, logical, split.Partition(), merge && logical.size() == expected);
+      std::optional<paimon_parquet::filter_node> pushed_filter;
+      auto mapping = map_file(file,
+                              logical,
+                              split.Partition(),
+                              merge && logical.size() == expected,
+                              split_filters ? &pushed_filter : nullptr);
       if (file.FileMeta().row_count < 0) throw std::runtime_error("Invalid Paimon file row count");
       // The storage binding still authenticates only schema 0. Never use
       // synthetic history or a renamed field to bypass that qualification.
@@ -293,6 +407,7 @@ inline std::optional<paimon_parquet::plan_mappings> admit(
             supported = false;
         }
         files.push_back(std::move(*mapping));
+        if (split_filters) split_filters->push_back(std::move(pushed_filter));
       }
       // All versions must remain available for strict sequence validation.
       // Without the visibility decoder, RAW also requires an explicit ALL.

@@ -2785,9 +2785,62 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
     CHECK(result->splits.empty());
     CHECK_FALSE(result->owner);
     CHECK(mor_plan.retained.expired());
+
+    // SDK predicate pushdown prunes 33/34 non-matching files down to 1 split (admitted!)
+    // and prunes an out-of-range key to an empty plan (partition_pruned_empty = true).
+    using fn  = paimon_parquet::filter_node;
+    using lit = paimon_parquet::filter_literal;
+    mor_plan.metadata.filter = fn{fn::op::equal, 0, {{lit::kind::bigint, 7}}, {}};
+    auto single_mor          = mor_plan.run({0, 1});
+    REQUIRE(single_mor->admission == paimon_split_decision::merge);
+    CHECK_FALSE(single_mor->partition_pruned_empty);
+    REQUIRE(single_mor->raw_splits.size() == 1);
+    CHECK(single_mor->raw_splits.front()->files.size() == 1);
+    single_mor.reset();
+    REQUIRE(mor_plan.retained.expired());
+
+    mor_plan.metadata.filter = fn{fn::op::equal, 0, {{lit::kind::bigint, 999}}, {}};
+    auto empty_mor           = mor_plan.run({0, 1});
+    CHECK(empty_mor->admission == paimon_split_decision::empty);
+    CHECK(empty_mor->partition_pruned_empty);
+    CHECK(empty_mor->splits.empty());
+    CHECK(empty_mor->raw_splits.empty());
+    empty_mor.reset();
+    REQUIRE(mor_plan.retained.expired());
   }
 #endif
   p.metadata.path                 = p.root.string();
   p.env.limits.max_manifest_bytes = 16384;
   REQUIRE(p.run()->snapshot_id == 2);
 }
+
+#if defined(SIRIUS_PAIMON_SPLIT_DESCRIPTOR)
+TEST_CASE("Paimon SDK predicate pushdown validates filters and binds per-file descriptors",
+          "[paimon_append_plan][paimon_descriptor]")
+{
+  using fn  = paimon_parquet::filter_node;
+  using lit = paimon_parquet::filter_literal;
+  planner p;
+  p.env.modules = load_paimon_append_modules();
+
+  auto bad_filter   = p.metadata;
+  bad_filter.filter = fn{fn::op::equal, 99, {{lit::kind::bigint, 1}}, {}};
+  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(bad_filter, {0, 1}); });
+  bad_filter.filter = fn{fn::op::equal, 0, {{lit::kind::decimal12, 100}}, {}};
+  refuses(paimon_refusal::unsupported, [&] { classify_paimon_read(bad_filter, {0, 1}); });
+
+  p.metadata.filter = fn{fn::op::greater_or_equal, 1, {{lit::kind::decimal12, 700}}, {}};
+  auto pushed_plan  = p.run({0, 1});
+  REQUIRE(pushed_plan->admission == paimon_split_decision::raw);
+  CHECK_FALSE(pushed_plan->partition_pruned_empty);
+  REQUIRE_FALSE(pushed_plan->raw_splits.empty());
+  auto const& first_file = pushed_plan->raw_splits.front()->files.front();
+  REQUIRE(first_file.pushdown_filter.has_value());
+  CHECK(first_file.pushdown_filter->operation == fn::op::greater_or_equal);
+  CHECK(first_file.pushdown_filter->field_id == 1);
+  REQUIRE(first_file.pushdown_filter->literals.size() == 1);
+  CHECK(first_file.pushdown_filter->literals.front() == lit{lit::kind::decimal12, 700});
+  pushed_plan.reset();
+  REQUIRE(p.retained.expired());
+}
+#endif
