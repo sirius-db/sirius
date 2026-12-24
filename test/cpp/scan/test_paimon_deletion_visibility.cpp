@@ -445,6 +445,16 @@ TEST_CASE("Paimon deletion vectors keep nullable payloads aligned across thread 
     rmm::mr::statistics_resource_adaptor scratch_stats{
       cuda::mr::any_resource<cuda::mr::device_accessible>{
         rmm::device_async_resource_ref{scratch_cap}}};
+    struct stream_sync_guard {
+      rmm::cuda_stream& s;
+      ~stream_sync_guard() noexcept
+      {
+        try {
+          s.synchronize();
+        } catch (...) {
+        }
+      }
+    } sync_before_adaptor_dtor{gpu.stream};
     {
       default_mr_guard guard{rmm::device_async_resource_ref{scratch_stats}};
       rmm::device_async_resource_ref capped_mr{cap};

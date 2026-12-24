@@ -50,7 +50,8 @@ inline auto read_selection(auto const& file, std::shared_mutex* gate, auto check
 
 // Classify known corruption diagnostics into static labels without echoing paths.
 // Match anchored message prefixes and status categories so table paths containing
-// substrings such as "crc" cannot trigger false classifications.
+// substrings such as "crc" cannot trigger false classifications. Lowercase
+// cardinality/position prefixes cover append_file_compaction_planner.cpp.
 inline char const* failure_detail(paimon::Status const& status)
 {
   auto const text = status.message();
@@ -58,6 +59,9 @@ inline char const* failure_detail(paimon::Status const& status)
     if (text.starts_with("Deletion vector CRC32 mismatch") ||
         text.starts_with("Deletion vector CRC mismatch"))
       return " (CRC mismatch)";
+    if (text.starts_with("Invalid bitmap length:") ||
+        text.starts_with("Size not match, actual size:"))
+      return " (invalid bitmap)";
     if (text.starts_with("Deletion vector cardinality mismatch") ||
         text.starts_with("deletion vector cardinality") ||
         text.starts_with("invalid deletion vector cardinality"))

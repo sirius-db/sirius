@@ -615,6 +615,12 @@ TEST_CASE("Paimon descriptor rejects a missing referenced index without exposing
     CHECK(std::string_view(dv::failure_detail(close_err)) == " (truncated index)");
     CHECK(std::string_view(dv::failure_detail(
             paimon::Status::IOError("Truncated deletion vector"))) == " (truncated index)");
+    CHECK(std::string_view(dv::failure_detail(
+            paimon::Status::Invalid("Invalid bitmap length: -1"))) == " (invalid bitmap)");
+    CHECK(std::string_view(dv::failure_detail(paimon::Status::Invalid(
+            "Size not match, actual size: 4 vs 8"))) == " (invalid bitmap)");
+    CHECK(std::string_view(dv::failure_detail(
+            paimon::Status::IOError("Invalid bitmap length: /tmp/private-table/index-0"))) == "");
     CHECK(std::string_view(dv::failure_detail(paimon::Status::IOError(
             "Cannot open /tmp/crc_table/Truncated deletion/index-0"))) == "");
     CHECK(std::string_view(dv::failure_detail(paimon::Status::Invalid(
