@@ -434,7 +434,8 @@ struct operator_params {
   bool stream_right_joins = true;
 
   /// Compute two inner-join regions that hold the same rows under one operator once, as a
-  /// materialized CTE read in both places. See `share_equal_joins`.
+  /// materialized CTE read in both places, and likewise equal aggregates. See `share_equal_joins`
+  /// and `share_equal_aggregates`.
   bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
 
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
