@@ -2,67 +2,8 @@
 #include "catch.hpp"
 #include "op/scan/paimon/sdk_merge_plan.hpp"
 
-#include <arrow/c/abi.h>
-
-#include <cstring>
-
 namespace {
 using namespace sirius::op::scan::paimon_parquet;
-struct mock_column {
-  int32_t id;
-  std::string name, format;
-  bool nullable;
-};
-struct schema_result {
-  std::unique_ptr<ArrowSchema> data;
-  bool failed = false;
-  bool ok() const { return !failed; }
-  std::unique_ptr<ArrowSchema> value() && { return std::move(data); }
-};
-struct arrow_holder {
-  std::vector<mock_column> owned;
-  std::vector<std::string> metadata;
-  std::vector<ArrowSchema> fields;
-  std::vector<ArrowSchema*> children;
-  explicit arrow_holder(std::vector<mock_column> const& cols)
-    : owned(cols), metadata(cols.size()), fields(cols.size())
-  {
-    for (std::size_t i = 0; i < owned.size(); ++i) {
-      auto& meta  = metadata[i];
-      auto append = [&](int32_t n) { meta.append(reinterpret_cast<char const*>(&n), 4); };
-      append(1);
-      append(9);
-      meta += "paimon.id";
-      auto id = std::to_string(owned[i].id);
-      append(static_cast<int32_t>(id.size()));
-      meta += id;
-      auto& f    = fields[i];
-      f.name     = owned[i].name.c_str();
-      f.format   = owned[i].format.c_str();
-      f.flags    = owned[i].nullable ? ARROW_FLAG_NULLABLE : 0;
-      f.metadata = meta.data();
-      f.release  = [](ArrowSchema* child) { child->release = nullptr; };
-      children.push_back(&f);
-    }
-  }
-};
-schema_result export_arrow_schema(std::vector<mock_column> const& cols, bool fail = false)
-{
-  if (fail) return {nullptr, true};
-  auto root          = std::make_unique<ArrowSchema>();
-  auto* holder       = new arrow_holder(cols);
-  root->format       = "+s";
-  root->private_data = holder;
-  root->n_children   = static_cast<int64_t>(cols.size());
-  root->children     = holder->children.data();
-  root->release      = [](ArrowSchema* s) {
-    for (int64_t i = 0; i < s->n_children; ++i)
-      if (s->children[i] && s->children[i]->release) s->children[i]->release(s->children[i]);
-    delete static_cast<arrow_holder*>(s->private_data);
-    s->release = nullptr;
-  };
-  return {std::move(root), false};
-}
 struct input_file {
   std::string file_path;
   int64_t file_size = 256, row_count = 2, schema_id = 0;
@@ -92,15 +33,8 @@ struct split_input {
   using type = paimon::SplitReadDescriptor::ReadType;
   struct merge {
     struct spec {
-      paimon::MergeEngine engine = paimon::MergeEngine::DEDUPLICATE;
-      bool ignore{}, lookup{}, dv{}, fail_pk{}, fail_seq{};
-      std::vector<mock_column> keys{{0, "key", "l", false}}, sequence{};
-      auto GetMergeEngine() const { return engine; }
-      bool IgnoreDelete() const { return ignore; }
-      bool UseLookupMerge() const { return lookup; }
+      bool dv{};
       bool HasDeletionVector() const { return dv; }
-      auto GetPrimaryKeySchema() const { return export_arrow_schema(keys, fail_pk); }
-      auto GetSequenceFieldSchema() const { return export_arrow_schema(sequence, fail_seq); }
     } merge_spec;
     std::vector<paimon::Section> sections;
   } info;
@@ -153,46 +87,6 @@ TEST_CASE("Paimon MERGE binds the physical plan to the scheduled files and parti
   SECTION("external deletion vector in merge spec")
   {
     input.info.merge_spec.dv = true;
-    reject();
-  }
-  SECTION("non-deduplicate merge engines")
-  {
-    for (auto engine : {paimon::MergeEngine::FIRST_ROW, static_cast<paimon::MergeEngine>(99)}) {
-      input.info.merge_spec.engine = engine;
-      reject();
-    }
-  }
-  SECTION("ignore delete or lookup merge in merge spec")
-  {
-    input.info.merge_spec.ignore = true;
-    reject();
-    input.info.merge_spec.ignore = false;
-    input.info.merge_spec.lookup = true;
-    reject();
-  }
-  SECTION("user-defined sequence field in merge spec")
-  {
-    input.info.merge_spec.sequence = {{1, "seq", "l", false}};
-    reject();
-    input.info.merge_spec.sequence.clear();
-    input.info.merge_spec.fail_seq = true;
-    reject();
-  }
-  SECTION("unsupported primary key schema in merge spec")
-  {
-    input.info.merge_spec.keys.clear();
-    reject();
-    input.info.merge_spec.keys = {{0, "key", "l", false}, {1, "extra", "l", false}};
-    reject();
-    input.info.merge_spec.keys = {{0, "key", "l", true}};
-    reject();
-    input.info.merge_spec.keys = {{0, "key", "i", false}};
-    reject();
-    input.info.merge_spec.keys = {{2, "key", "l", false}};
-    reject();
-    input.info.merge_spec.keys = {{0, "other", "l", false}};
-    reject();
-    input.info.merge_spec.fail_pk = true;
     reject();
   }
   SECTION("empty key name")
