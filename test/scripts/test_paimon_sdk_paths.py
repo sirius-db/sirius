@@ -399,7 +399,13 @@ class SplitReadDescriptorBuilder {
 
             def probe():
                 return subprocess.run(
-                    ["bash", str(script), "probe-descriptor", str(sdk_inc), str(arrow_inc)],
+                    [
+                        "bash",
+                        str(script),
+                        "probe-descriptor",
+                        str(sdk_inc),
+                        str(arrow_inc),
+                    ],
                     capture_output=True,
                     text=True,
                 )
@@ -407,7 +413,9 @@ class SplitReadDescriptorBuilder {
             ok = probe()
             self.assertEqual(ok.returncode, 0, ok.stderr)
             for broken in (
-                header.replace("std::optional<RoaringBitmap64> bitmap;", "RoaringBitmap64 bitmap;"),
+                header.replace(
+                    "std::optional<RoaringBitmap64> bitmap;", "RoaringBitmap64 bitmap;"
+                ),
                 header.replace("bool UseLookupMerge() const;", ""),
                 header.replace("bool HasDeletionVector() const;", ""),
                 header.replace("SortOrder GetSequenceFieldSortOrder() const;", ""),
@@ -418,7 +426,5 @@ class SplitReadDescriptorBuilder {
                 desc_file.write_text(broken)
                 self.assertNotEqual(probe().returncode, 0)
             desc_file.write_text(header)
-            special_file.write_text(
-                special_header.replace("2147483547", "2147483647")
-            )
+            special_file.write_text(special_header.replace("2147483547", "2147483647"))
             self.assertNotEqual(probe().returncode, 0)

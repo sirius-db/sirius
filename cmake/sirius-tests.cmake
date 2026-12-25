@@ -27,7 +27,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK)
      AND SIRIUS_PAIMON_NATIVE_SCAN
      AND SIRIUS_PAIMON_DV
      AND SIRIUS_PAIMON_MOR)
-    target_sources(sirius_unittest PRIVATE test/cpp/scan/test_paimon_read_plan.cpp)
+    target_sources(sirius_unittest
+                   PRIVATE test/cpp/scan/test_paimon_read_plan.cpp)
   endif()
 endif()
 # Stock SDK tests can run independently of the native planner.

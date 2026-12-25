@@ -604,9 +604,7 @@ if (mode == "exit" and not listing) or (mode=="discovery-exit" and listing) or (
                     self.assertEqual(report["state"], "PASS", report)
                     self.assertEqual(report["sdk_mode"], "descriptor")
                     self.assertEqual(report["direct_decode"], "PASS")
-                    self.assertEqual(
-                        report["loaded_module_identity"]["state"], "PASS"
-                    )
+                    self.assertEqual(report["loaded_module_identity"]["state"], "PASS")
                     self.assertEqual(
                         report["ci_build"],
                         {"event": "pull_request", "revisions": expected_ci_revs},
