@@ -36,6 +36,7 @@ distributed_session::settings distributed_session::settings::from(operator_param
           .frame_bytes          = params.exchange_frame_bytes,
           .send_frames          = params.exchange_send_frames,
           .recv_frames_per_peer = params.exchange_recv_frames_per_peer,
+          .max_queued_bytes     = params.exchange_max_queued_bytes,
           .tcp_lanes            = params.exchange_tcp_lanes};
 }
 

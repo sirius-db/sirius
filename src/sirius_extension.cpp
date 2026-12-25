@@ -2902,6 +2902,16 @@ static void SetExchangeRecvFramesPerPeer(ClientContext& context, SetScope scope,
     ring_frames("sirius_exchange_recv_frames_per_peer", parameter);
 }
 
+static void SetExchangeMaxQueuedBytes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_exchange_max_queued_bytes", parameter);
+  auto const bytes = UBigIntValue::Get(parameter);
+  if (bytes == 0) {
+    throw InvalidInputException("sirius_exchange_max_queued_bytes must be positive");
+  }
+  get_operator_params(context, scope)->exchange_max_queued_bytes = bytes;
+}
+
 static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto const worker = UBigIntValue::Get(parameter);
@@ -4267,6 +4277,15 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(8),
     SetExchangeRecvFramesPerPeer);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_max_queued_bytes",
+    "Distributed execution: an exchange sink's send waits while more bytes than this are queued "
+    "to peers; the queued batches hold GPU memory. Set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(1ull << 30),
+    SetExchangeMaxQueuedBytes);
   add_sirius_option(config,
                     option_visibility::distributed,
                     "sirius_distributed_query_id",

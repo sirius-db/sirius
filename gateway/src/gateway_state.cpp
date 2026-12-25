@@ -404,6 +404,7 @@ std::vector<std::string> worker_setup_sql(start_options const& options,
     sql.push_back("SET sirius_exchange_send_frames = " + std::to_string(options.send_frames));
     sql.push_back("SET sirius_exchange_recv_frames_per_peer = " +
                   std::to_string(options.recv_frames));
+    sql.push_back("SET sirius_exchange_max_queued_bytes = " + std::to_string(options.queued_bytes));
     sql.push_back("SET sirius_exchange_peers = " + KeywordHelper::WriteQuoted(peers));
     sql.push_back("SET sirius_exchange_worker = " + std::to_string(index));
   }
@@ -581,6 +582,8 @@ void read_settings(ClientContext& context, start_options& options)
     std::stoull(setting(context, "sirius_gateway_exchange_send_frames", "16")));
   options.recv_frames = static_cast<uint32_t>(
     std::stoull(setting(context, "sirius_gateway_exchange_recv_frames_per_peer", "8")));
+  options.queued_bytes =
+    std::stoull(setting(context, "sirius_gateway_exchange_max_queued_bytes", "1073741824"));
   options.log_dir     = setting(context, "sirius_gateway_log_dir", "");
   options.boot_id_sql = setting(context, "sirius_gateway_worker_boot_id_sql", "");
   options.joined_sql  = setting(context, "sirius_gateway_worker_joined_sql", "");

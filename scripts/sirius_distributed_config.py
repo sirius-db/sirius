@@ -35,6 +35,7 @@ KEYS = {
         "exchange",
         "recv_frames_per_peer",
     ): "SIRIUS_GATEWAY_EXCHANGE_RECV_FRAMES_PER_PEER",
+    ("exchange", "max_queued_bytes"): "SIRIUS_GATEWAY_EXCHANGE_MAX_QUEUED_BYTES",
     ("ucx", "tls"): "UCX_TLS",
     ("ucx", "net_devices"): "UCX_NET_DEVICES",
     ("ucx", "rails"): "SIRIUS_UCX_RAILS",

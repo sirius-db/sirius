@@ -181,13 +181,15 @@ TEST_CASE(
   "[exchange][distributed_session]")
 {
   sirius::operator_params params;
-  params.exchange_peers        = {"a:1", "b:2"};
-  params.exchange_worker       = 1;
-  params.exchange_host_staging = sirius::exchange::host_staging::always;
-  auto const wanted            = distributed_session::settings::from(params);
+  params.exchange_peers            = {"a:1", "b:2"};
+  params.exchange_worker           = 1;
+  params.exchange_host_staging     = sirius::exchange::host_staging::always;
+  params.exchange_max_queued_bytes = 4 * KiB;
+  auto const wanted                = distributed_session::settings::from(params);
   CHECK(wanted.peers == params.exchange_peers);
   CHECK(wanted.worker == 1);
   CHECK(wanted.host_staging == sirius::exchange::host_staging::always);
+  CHECK(wanted.max_queued_bytes == 4 * KiB);
 
   two_workers c;
   distributed_session session;
@@ -207,6 +209,7 @@ TEST_CASE(
   };
   for (auto const& other : {changed([](auto& p) { p.exchange_peers.push_back("c:3"); }),
                             changed([](auto& p) { p.exchange_worker = 0; }),
+                            changed([](auto& p) { p.exchange_max_queued_bytes = 8 * KiB; }),
                             changed([](auto& p) {
                               p.exchange_host_staging = sirius::exchange::host_staging::never;
                             })}) {
