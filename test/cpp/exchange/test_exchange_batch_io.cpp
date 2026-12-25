@@ -21,6 +21,7 @@
 #include "catch.hpp"
 #include "data/spill_io_stats.hpp"
 #include "exchange/batch_io.hpp"
+#include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_test_utils.hpp"
 #include "sirius/exception.hpp"
 
@@ -38,6 +39,7 @@
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/topology_discovery.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -235,6 +237,32 @@ TEST_CASE("a batch lands on host when the GPU has no room", "[exchange][batch_io
   auto const read_back = stats.snapshot();
   CHECK(read_back.from_host_batches - landed.from_host_batches == 1);
   CHECK(read_back.from_host_stored_bytes - landed.from_host_stored_bytes == host_bytes);
+}
+
+TEST_CASE("a worker finds its host memory whatever NUMA node its GPU is on", "[exchange][batch_io]")
+{
+  static_cast<void>(env());  // its resources stay the current ones once this test's are gone
+  cucascade::memory::topology_discovery discovery;
+  REQUIRE(discovery.discover());
+  auto topology       = discovery.get_topology();
+  int const real_node = topology.gpus.at(0).numa_node;
+  auto const node     = GENERATE(0, 1);
+  CAPTURE(node);
+  topology.gpus[0].numa_node = node;
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(64 * MiB)
+    .set_per_numa_region_capacity(8 * MiB)
+    .use_numa_id_as_host_id()
+    .set_host_pool_features(MiB, 4, 1)
+    .set_host_memory_resource_factory([real_node](int, std::size_t capacity) {
+      return cucascade::memory::make_default_host_memory_resource(real_node, capacity);
+    });
+  sirius::memory::sirius_memory_reservation_manager memory{builder.build(topology)};
+  auto const* host = sirius::exchange::worker_host_space(memory);
+  REQUIRE(host != nullptr);
+  CHECK(host->get_tier() == Tier::HOST);
+  CHECK(host->get_device_id() == node);
 }
 
 TEST_CASE("a host landing spread over several host blocks keeps every value and NULL",

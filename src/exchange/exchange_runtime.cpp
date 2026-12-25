@@ -23,6 +23,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
@@ -107,6 +108,15 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
 }
 
 }  // namespace
+
+cucascade::memory::memory_space* worker_host_space(
+  cucascade::memory::memory_reservation_manager& memory)
+{
+  auto const spaces = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  return spaces.empty() ? nullptr
+                        : memory.get_memory_space(cucascade::memory::Tier::HOST,
+                                                  spaces.front()->get_device_id());
+}
 
 std::shared_ptr<exchange_service> make_nixl_exchange(worker_t worker,
                                                      std::vector<std::string> peers,
