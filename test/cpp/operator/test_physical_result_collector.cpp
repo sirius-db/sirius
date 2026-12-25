@@ -245,7 +245,7 @@ TEST_CASE("sirius_physical_materialized_collector sink with host input",
     duckdb::make_uniq<sirius::op::sirius_physical_dummy_scan>(sirius::from_duckdb_vec(types), 0);
   auto sirius_prepared =
     duckdb::make_shared_ptr<sirius_prepared_statement_data>(prepared, std::move(plan));
-  sirius::op::sirius_physical_materialized_collector collector(*sirius_prepared, *con.context);
+  sirius::op::sirius_physical_materialized_collector collector(sirius_prepared, *con.context);
 
   collector.sink(pipelineable_operator_data({batch}), cudf::get_default_stream());
   auto result = collector.get_result();
@@ -307,7 +307,7 @@ TEST_CASE("sirius_physical_materialized_collector sink converts GPU input",
     duckdb::make_uniq<sirius::op::sirius_physical_dummy_scan>(sirius::from_duckdb_vec(types), 0);
   auto sirius_prepared =
     duckdb::make_shared_ptr<sirius_prepared_statement_data>(prepared, std::move(plan));
-  sirius::op::sirius_physical_materialized_collector collector(*sirius_prepared, *con.context);
+  sirius::op::sirius_physical_materialized_collector collector(sirius_prepared, *con.context);
 
   collector.sink(pipelineable_operator_data({batch}), stream);
   auto result = collector.get_result();
@@ -402,7 +402,7 @@ TEST_CASE("sirius_physical_materialized_collector sink supports concurrent appen
     duckdb::make_uniq<sirius::op::sirius_physical_dummy_scan>(sirius::from_duckdb_vec(types), 0);
   auto sirius_prepared =
     duckdb::make_shared_ptr<sirius_prepared_statement_data>(prepared, std::move(plan));
-  sirius::op::sirius_physical_materialized_collector collector(*sirius_prepared, *con.context);
+  sirius::op::sirius_physical_materialized_collector collector(sirius_prepared, *con.context);
 
   std::atomic<int> ready{0};
   std::atomic<bool> go{false};

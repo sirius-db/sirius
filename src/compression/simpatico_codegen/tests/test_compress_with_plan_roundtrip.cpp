@@ -11,7 +11,6 @@
 
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <nvcomp/version.h>
 
@@ -134,8 +133,7 @@ compressed_table roundtrip_once(cudf::table_view input,
 // free is reported; this case gives those tools the scenario to catch.
 void test_async_mr_free_safety()
 {
-  rmm::mr::cuda_async_memory_resource async_mr{};
-  auto prev = cudf::set_current_device_resource(rmm::device_async_resource_ref{async_mr});
+  auto prev = cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{});
   try {
     auto t = make_int32_table(3, 8192, 21);
     std::string dsl =
@@ -907,8 +905,8 @@ int main()
         auto const caps = simpatico::probe_column(*ct.columns[0].plan_tree);
         expect(caps.can_answer_equality,
                "dict_equality_nulls: nullable dictionary answers equality");
-        expect(caps.compact_route == sirius::codegen::decode_route::full,
-               "dict_equality_nulls: a nullable column never reports a compacted route");
+        expect(caps.compact_route == sirius::codegen::decode_route::dict_codes,
+               "dict_equality_nulls: validity does not change the compacted route");
 
         for (auto const& wanted : std::vector<std::vector<std::string>>{
                {"alpha"}, {"beta", "delta"}, {"alpha", "beta", "gamma", "delta"}, {"absent"}}) {

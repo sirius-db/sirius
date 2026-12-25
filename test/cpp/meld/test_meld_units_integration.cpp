@@ -19,6 +19,7 @@
 // every sum is exact whatever order the batches are added in, and the answers compare exactly.
 
 #include "meld/meld_unit.hpp"
+#include "meld/meld_units_pass.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -28,6 +29,7 @@
 #include <utils/pinned_entry_census.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -48,7 +50,9 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
       "CASE WHEN i % 5 = 0 THEN NULL ELSE i % 1009 END::BIGINT AS l_suppkey, "
       "DATE '1994-01-01' + (i % 30)::INTEGER AS l_shipdate, "
       "(i % 50000)::BIGINT AS l_orderkey, "
-      "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 13) * 0.5 END::DOUBLE AS l_tax "
+      "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 13) * 0.5 END::DOUBLE AS l_tax, "
+      "CASE WHEN i % 13 = 0 THEN NULL ELSE ['A', 'N', 'returned'][i % 3 + 1] END "
+      "AS l_returnflag "
       "FROM range(200000) t(i);");
     run_ok("CHECKPOINT;");
     run_ok("SET meld_units = true;");
@@ -412,6 +416,102 @@ TEST_CASE_METHOD(MeldUnitsFixture, "Meld does not support FIRST", "[meld_units][
   // l_quantity is l_orderkey % 50, so any of a group's values is its value.
   compare_without_meld(
     "SELECT l_orderkey, first(l_quantity), count(*) FROM lineitem GROUP BY l_orderkey");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers the rows of filters and projections over a scan",
+                 "[meld_units][integration]")
+{
+  // DuckDB keeps a filter on an expression above the scan.
+  std::string const rows =
+    "SELECT l_orderkey, l_returnflag, l_extendedprice * l_discount AS revenue FROM lineitem "
+    "WHERE l_extendedprice * l_discount > 0.5";
+  SECTION("into the result") { compare_in_meld(rows); }
+  SECTION("into an ORDER BY")
+  {
+    auto const before = sirius::meld::meld_unit::batches_run();
+    compare_gpu_vs_cpu_ordered(rows + " ORDER BY revenue, l_orderkey, l_returnflag");
+    CHECK(sirius::meld::meld_unit::batches_run() > before);
+  }
+  SECTION("into a TOP_N")
+  {
+    auto const before = sirius::meld::meld_unit::batches_run();
+    compare_gpu_vs_cpu_ordered(rows + " ORDER BY revenue DESC, l_orderkey, l_returnflag LIMIT 20");
+    CHECK(sirius::meld::meld_unit::batches_run() > before);
+  }
+  SECTION("into a join")
+  {
+    run_ok("CREATE TABLE lines AS SELECT i::INTEGER AS k FROM range(1, 5) t(i);");
+    run_ok("CHECKPOINT;");
+    compare_in_meld(
+      "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
+      "JOIN lines ON l_linenumber = lines.k "
+      "WHERE l_extendedprice * l_discount > 0.5 GROUP BY l_linenumber");
+  }
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs an inner hash join and what is above it",
+                 "[meld_units][integration]")
+{
+  // Some orders have no lines and some lines no order; o_limit is NULL for every seventh order.
+  run_ok(
+    "CREATE TABLE orders AS SELECT (i * 3)::BIGINT AS o_orderkey, "
+    "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 40)::DOUBLE END AS o_limit "
+    "FROM range(20000) t(i);");
+  run_ok("CHECKPOINT;");
+  auto const joins_in_meld = [] {
+    auto const placements = sirius::meld::latest_placements();
+    return std::count_if(placements.begin(), placements.end(), [](auto const& placed) {
+      return placed.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN && placed.in_meld();
+    });
+  };
+  SECTION("into an ORDER BY, with a condition beside the key")
+  {
+    compare_gpu_vs_cpu_ordered(
+      "SELECT l_orderkey, l_quantity, o_limit, l_extendedprice * 2 AS twice FROM lineitem "
+      "JOIN orders ON l_orderkey = o_orderkey AND l_quantity < o_limit "
+      "WHERE l_discount > 0.03 ORDER BY l_orderkey, l_quantity, twice");
+    CHECK(joins_in_meld() == 1);
+  }
+  SECTION("into an aggregate")
+  {
+    compare_in_meld(
+      "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
+      "JOIN orders ON l_orderkey = o_orderkey GROUP BY l_linenumber");
+    CHECK(joins_in_meld() == 1);
+  }
+  SECTION("with the table built once for the probe batches")
+  {
+    // Lines in many batches against orders in few, which runs the join BUILD_PROBE.
+    sirius::test::scoped_setting small_batches(*con, "scan_task_batch_size", 256 * 1024);
+    sirius::test::scoped_setting small_concat(*con, "concat_batch_bytes", 256 * 1024);
+    auto const tables  = sirius::meld::meld_unit::tables_built();
+    auto const batches = sirius::meld::meld_unit::batches_run();
+    compare_in_meld(
+      "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
+      "JOIN orders ON l_orderkey = o_orderkey GROUP BY l_linenumber");
+    CHECK(joins_in_meld() == 1);
+    auto const built = sirius::meld::meld_unit::tables_built() - tables;
+    INFO("tables built " << built << ", batches run "
+                         << sirius::meld::meld_unit::batches_run() - batches);
+    CHECK(built > 0);
+    CHECK(sirius::meld::meld_unit::batches_run() - batches > 2 * built);
+  }
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers the rows of a projection over the groups Sirius merged",
+                 "[meld_units][integration]")
+{
+  // Meld does not support the floating point key, so what it runs is the projection. A quantity of
+  // 1 divides by zero.
+  auto const before = sirius::meld::meld_unit::batches_run();
+  compare_gpu_vs_cpu_ordered(
+    "SELECT l_quantity, sum(l_extendedprice) / (l_quantity - 1) AS share, "
+    "sum(l_extendedprice) / count(*) AS price FROM lineitem GROUP BY l_quantity "
+    "ORDER BY l_quantity");
+  CHECK(sirius::meld::meld_unit::batches_run() > before);
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,

@@ -29,6 +29,8 @@
 #include <rmm/mr/cuda_async_view_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <absl/cleanup/cleanup.h>
 #include <cucascade/error.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
@@ -165,8 +167,7 @@ TEST_CASE("pool policy rejects invalid inputs and unknown allocation domains", "
   SECTION("a resource without a pool remains unavailable")
   {
     config.mr_factory_fn = [](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-        rmm::mr::cuda_memory_resource{}};
+      return ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}};
     };
     cucascade::memory::memory_space unknown{config};
     REQUIRE(unknown.get_memory_resource_of<Tier::GPU>()->pool_handle() == nullptr);
@@ -177,7 +178,7 @@ TEST_CASE("pool policy rejects invalid inputs and unknown allocation domains", "
     rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
     rmm::mr::cuda_async_memory_resource backing{32ULL << 20};
     config.mr_factory_fn = [&](int, std::size_t) {
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+      return ::cuda::mr::any_device_resource{
         rmm::mr::cuda_async_view_memory_resource{backing.pool_handle()}};
     };
     cucascade::memory::memory_space unknown{config};
@@ -225,8 +226,7 @@ TEST_CASE(
   auto manager = sirius::test::operator_utils::initialize_memory_manager(
     2, {.gpu_resource_factory = [](int device, std::size_t) {
       rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-        rmm::mr::cuda_memory_resource{}};
+      return ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}};
     }});
   auto& first            = *manager->get_memory_space(Tier::GPU, 0);
   auto& second           = *manager->get_memory_space(Tier::GPU, 1);
@@ -243,8 +243,7 @@ TEST_CASE(
   sirius::test::accumulation::fixture fixture{
     {.devices = 2, .gpu_resource_factory = [](int device, std::size_t) {
        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-       return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-         rmm::mr::cuda_memory_resource{}};
+       return ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}};
      }}};
   std::vector batches{fixture.make_batch(0, 0, 8), fixture.make_batch(1, 8, 8)};
   auto const before_admission = fixture.allocated_bytes();

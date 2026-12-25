@@ -32,6 +32,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -60,8 +61,8 @@ namespace test {
 template <typename Traits>
 inline std::unique_ptr<cudf::column> vector_to_cudf_column(
   const std::vector<typename Traits::type>& values,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   auto size = static_cast<cudf::size_type>(values.size());
 
@@ -189,8 +190,8 @@ inline std::unique_ptr<cudf::column> vector_to_cudf_column(
 inline std::vector<std::unique_ptr<cudf::table>> make_random_striped_split(
   std::unique_ptr<cudf::table> input,
   std::size_t num_splits,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   if (num_splits == 0) { return {}; }
 

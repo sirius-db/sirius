@@ -89,6 +89,7 @@ TEST_CASE("select_plan_blocks - picks blocks by full-table index in pinned order
 #include <scan_manager/sirius_scan_manager.hpp>
 #include <unistd.h>
 #include <utils/dynamic_filter_test_utils.hpp>
+#include <utils/log_test_utils.hpp>
 #include <utils/pinned_entry_census.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -797,7 +798,7 @@ TEST_CASE("pin_table compression - decode-time pure-filter column omission prese
 
   // k is the filter column (range % 1000); d is a DECIMAL whose values narrow to DECIMAL32 at pin
   // time, so serving it restores a carrier; v is a plain payload; s is a dictionary string column;
-  // n is a dictionary string column with nulls, which a filtered decode cannot compact.
+  // n is a dictionary string column with nulls.
   sirius::test::mgpu::generate_parquet_surface(
     tmp,
     "SELECT (range % 1000)::INTEGER AS k, ((range % 997) * 1.25)::DECIMAL(15,2) AS d, "
@@ -849,8 +850,7 @@ TEST_CASE("pin_table compression - decode-time pure-filter column omission prese
          // Unselective range: whether the decode compacts 90% of the rows or gives up depends on
          // the selectivity ceilings; neither may move the answer.
          "SELECT SUM(d), SUM(v) " + from + " WHERE k < 900",
-         // A projected null-masked column fails the decode after its filter ran, so the scan gets
-         // every column back and filters them itself.
+         // A projected null-masked column comes back compacted with its validity.
          "SELECT n, v " + from + " WHERE k < 5 ORDER BY v",
          // No projected column: the row count rides on the filter column, which stays.
          "SELECT count(*) " + from + " WHERE k < 5",
@@ -877,6 +877,105 @@ TEST_CASE("pin_table compression - decode-time pure-filter column omission prese
         before.membership_filters_built);
 
   run_ok(con, "CALL unpin_table('t_dropfilter');", "unpin dropfilter");
+
+  fs::remove_all(tmp);
+}
+
+// The TPC-DS q88 shape: a nullable foreign key on a GPU-pinned compressed fact table, joined to a
+// selective dimension. The filtered decode probes the key column while decoding, so a NULL key
+// must never match an inner or semi join even though the value stored under it may be a member
+// (NULL slots decode to 0 here, and the dimension holds key 0). Joins that keep NULL probe rows
+// (anti, left, IS NOT DISTINCT FROM) must still see them.
+TEST_CASE("pin_table compression - decode-time join filter on a nullable key preserves results",
+          "[compression][pin_table][isolated_context]")
+{
+  if (no_gpu()) { return; }
+
+  auto [tmp, yaml_path] = make_comp_env("nullfk");
+
+  // fk is NULL on every 7th row and otherwise a multiple of 4 in [0, 20000); k is a range filter
+  // column; v is a payload; n is a nullable dictionary string carried through the decode.
+  sirius::test::mgpu::generate_parquet_surface(
+    tmp,
+    "SELECT CASE WHEN range % 7 = 0 THEN NULL ELSE ((range % 5000) * 4)::BIGINT END AS fk, "
+    "(range % 1000)::INTEGER AS k, range::BIGINT AS v, CASE WHEN range % 3 = 0 THEN NULL ELSE "
+    "'n_' || (range % 30)::VARCHAR END AS n FROM range(20000)",
+    1);
+  // tag = 'x' keeps one key in five, including 0; one extra NULL key matches only under
+  // IS NOT DISTINCT FROM.
+  auto const dim_dir = tmp / "dim";
+  sirius::test::mgpu::generate_parquet_surface(
+    dim_dir,
+    "SELECT (range * 4)::BIGINT AS key, CASE WHEN range % 5 = 0 THEN 'x' ELSE 'y' END AS tag "
+    "FROM range(5000) UNION ALL SELECT NULL::BIGINT, 'x'",
+    1);
+
+  sirius::test::mgpu::scoped_mgpu_env env(yaml_path);
+  auto con  = env.make_connection();
+  auto glob = sirius::test::mgpu::parquet_glob(tmp);
+
+  run_ok(con, "SET pin_table_compression = true;", "set compression");
+  run_ok(con, "SET pin_table_compression_min_batch_size_bytes = 0;", "set min_batch");
+  run_ok(con, "SET pin_table_compression_max_compressed_fraction = 1.5;", "set fraction");
+  // A fifth of the rows survive the join filter; lift the caps so the decode answers it.
+  run_ok(con, "SET fused_scan_max_selectivity = 1;", "set max selectivity");
+  run_ok(con, "SET fused_scan_full_route_max_selectivity = 1;", "set full-route selectivity");
+
+  auto plan_dir = tmp / "plans";
+  write_plan_file(
+    plan_dir,
+    "t_nullfk",
+    bitpack_plan(3) +
+      "---\ninput -> dictionary -> keys_offsets, keys_chars, indices\n"
+      "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n");
+  run_ok(
+    con, "SET pin_table_input_compression_plan_dir = '" + plan_dir.string() + "';", "set plan_dir");
+
+  auto pin = con.Query("CALL pin_table('" + glob + "', tier='gpu', name='t_nullfk');");
+  require_ok(pin, "pin nullfk");
+  auto const census = sirius::test::census_entry(con, "t_nullfk");
+  REQUIRE(census.chunks > 0);
+  REQUIRE(census.compressed_chunks == census.chunks);
+
+  auto const fact   = "read_parquet('" + glob + "')";
+  auto const dim    = "read_parquet('" + sirius::test::mgpu::parquet_glob(dim_dir) + "')";
+  auto const before = sirius::test::get_dynamic_filter_stats_snapshot(con);
+  sirius::test::scoped_recording_log_sink logs{"debug"};
+  for (auto const& query : std::vector<std::string>{
+         // Inner joins: NULL keys drop, with and without a carried nullable column and a range.
+         "SELECT count(*), SUM(t.v) FROM " + fact + " t JOIN " + dim +
+           " d ON t.fk = d.key WHERE d.tag = 'x'",
+         "SELECT t.v, t.n FROM " + fact + " t JOIN " + dim +
+           " d ON t.fk = d.key WHERE d.tag = 'x' ORDER BY t.v",
+         "SELECT count(*), SUM(t.v), count(t.n) FROM " + fact + " t JOIN " + dim +
+           " d ON t.fk = d.key WHERE d.tag = 'x' AND t.k < 500",
+         // Semi join.
+         "SELECT count(*), SUM(v) FROM " + fact + " WHERE fk IN (SELECT key FROM " + dim +
+           " WHERE tag = 'x')",
+         // A range on the nullable key itself.
+         "SELECT count(*), SUM(v) FROM " + fact + " WHERE fk < 400",
+         // Joins that keep NULL probe rows.
+         "SELECT count(*), SUM(v) FROM " + fact + " t WHERE NOT EXISTS (SELECT 1 FROM " + dim +
+           " d WHERE d.key = t.fk AND d.tag = 'x')",
+         "SELECT count(*), count(d.key) FROM " + fact + " t LEFT JOIN (SELECT key FROM " + dim +
+           " WHERE tag = 'x') d ON t.fk = d.key",
+         "SELECT count(*), SUM(t.v), count(t.fk) FROM " + fact + " t JOIN " + dim +
+           " d ON t.fk IS NOT DISTINCT FROM d.key WHERE d.tag = 'x'"}) {
+    CAPTURE(query);
+    sirius::test::mgpu::require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+  }
+  CHECK(sirius::test::get_dynamic_filter_stats_snapshot(con).membership_filters_built >
+        before.membership_filters_built);
+  // The nullable key chunks must not decline the decode. With no range or equality, a decode
+  // applies only when a join probe was accepted, since one that declines every probe is refused.
+  auto const records = logs.records();
+  CHECK(std::any_of(records.begin(), records.end(), [](auto const& r) {
+    return r.message.find("decode APPLIED") != std::string::npos &&
+           r.message.find("ranges=0 equalities=0 join_filters=") != std::string::npos &&
+           r.message.find("join_filters=0") == std::string::npos;
+  }));
+
+  run_ok(con, "CALL unpin_table('t_nullfk');", "unpin nullfk");
 
   fs::remove_all(tmp);
 }

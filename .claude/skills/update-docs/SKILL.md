@@ -33,7 +33,8 @@ For each classified change:
 
 - **Component rename/restructure**: Update class names, file paths, method names in affected docs
 - **Functional/design changes**: Update the relevant component document with new behavior
-- **New operators**: Add to `operators.md`; if custom `get_next_task_hint()`, also update `task-creator.md`
+- **New operators**: Add to `operators.md`.
+- **Operator scheduling**: Update `task-creator.md` when a change affects the contract for readiness, input claims or completion.
 - **New optimizations**: Add entry to `optimizations.md` with: PR#, motivation, mechanism, code path, config
 - **Pipeline splitting changes**: Update `physical-plan-generation.md` Part 3
 - **Config changes**: Update `configuration.md`

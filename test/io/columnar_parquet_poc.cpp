@@ -55,6 +55,8 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/types.hpp>
@@ -347,7 +349,7 @@ std::unique_ptr<cudf::table> columnar_parquet_parser(
   std::vector<cudf::io::parquet::FileMetaData const*> const& decode_metadata,
   std::vector<cudf::size_type> const& row_groups,
   stream_pool_t& streams,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   sirius::exec::scoped_dispatcher& disp,
   phase_timers& timers)
 {

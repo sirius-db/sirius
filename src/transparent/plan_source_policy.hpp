@@ -32,7 +32,8 @@ enum class byte_source_class : uint8_t {
   sirius_owned_s3,
   duckdb_native,
   stream,
-  unclassified
+  unclassified,
+  declared_scan
 };
 struct scan_source_policy {
   std::string function_name;

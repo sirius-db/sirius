@@ -1230,6 +1230,67 @@ TEST_CASE("an empty sizing side installs a single-partition placement", "[physic
   CHECK_FALSE(partitioned.get_preferred_device_id().has_value());
 }
 
+TEST_CASE("a build-driven RIGHT join whose build finishes empty does not fold its probe",
+          "[physical_partition][physical_concat]")
+{
+  auto* space  = get_shared_mem_space();
+  auto fixture = create_test_hash_join(duckdb::JoinType::RIGHT, {duckdb::LogicalType::INTEGER});
+  fixture.hash_join->set_active_gpu_ids({space->get_device_id()});
+  fixture.hash_join->set_right_may_stream(true);
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition build(
+    types, 4, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, true));
+  sirius_physical_partition probe(
+    types, 9, sirius::test::operator_utils::hash_partition_spec(*fixture.hash_join, false));
+  // As the planner makes them for a RIGHT join: the probe folds whole, the build does not.
+  sirius_physical_concat build_concat(types, 4, false);
+  sirius_physical_concat probe_concat(types, 9, true);
+  size_t next_id = 100;
+  number_operator_tree(build, next_id);
+  number_operator_tree(probe, next_id);
+  number_operator_tree(build_concat, next_id);
+  number_operator_tree(probe_concat, next_id);
+  build.add_next_port_after_sink({&build_concat, "input"});
+  probe.add_next_port_after_sink({&probe_concat, "input"});
+
+  auto finished_build_source = create_unfinished_source_pipeline();
+  finished_build_source.pipeline->set_finished(true);
+  cucascade::shared_data_repository build_repo;
+  cucascade::shared_data_repository probe_repo;
+  auto attach = [](sirius_physical_operator& op,
+                   cucascade::shared_data_repository& repo,
+                   std::shared_ptr<mock_gpu_pipeline> source) {
+    auto port          = std::make_unique<sirius_physical_operator::port>();
+    port->type         = MemoryBarrierType::FULL;
+    port->repo         = &repo;
+    port->src_pipeline = std::move(source);
+    op.add_port("default", std::move(port));
+  };
+  attach(build, build_repo, finished_build_source.pipeline);
+  attach(probe, probe_repo, nullptr);
+
+  bind_partition_inputs(*fixture.hash_join, build, probe, &build_concat, false, &probe_concat);
+  CHECK_FALSE(probe.get_next_task_hint().has_value());
+  CHECK_FALSE(fixture.hash_join->is_build_probe_mode());
+  CHECK(*fixture.hash_join->placement() == partition_placement::unpinned(1));
+  CHECK_FALSE(probe_concat.concat_all());
+
+  // The lone partition holds a probe over the cuDF row limit: it leaves in groups, where a folded
+  // partition would throw before the join could drop it.
+  cucascade::shared_data_repository concat_repo;
+  attach_concat_port(probe_concat, concat_repo);
+  auto first  = make_host_metadata_batch(std::numeric_limits<cudf::size_type>::max() - 1);
+  auto second = make_host_metadata_batch(2);
+  concat_repo.add_data_batch(first, 0);
+  concat_repo.add_data_batch(second, 0);
+  std::unique_ptr<operator_data> group;
+  REQUIRE_NOTHROW(group = probe_concat.get_next_task_input_data());
+  REQUIRE(group != nullptr);
+  CHECK(dynamic_cast<pipelineable_operator_data&>(*group).get_data_batches() ==
+        std::vector<std::shared_ptr<data_batch>>{first});
+}
+
 //===----------------------------------------------------------------------===//
 // 4. Multithreading tests
 //===----------------------------------------------------------------------===//
@@ -1648,7 +1709,7 @@ TEST_CASE("distributed kept joins check the worker's measured share before foldi
     join.max_build_probe_resident_bytes = bytes + (scenario == "fits" ? 1 : 0);
     build_repo.add_data_batch(std::move(batch), 0);
   }
-  bind_partition_inputs(join, build, probe, &build_concat, false, &probe_concat);
+  bind_partition_inputs(join, build, probe, &build_concat, false, &probe_concat, &probe_concat);
   bool const fits = scenario == "fits";
   // Build completion may be the last scheduling request. A READY hint followed by a
   // null claim would strand the probe producer, so check the very first hint.

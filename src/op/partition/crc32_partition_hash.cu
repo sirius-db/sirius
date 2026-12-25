@@ -22,6 +22,7 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -283,7 +284,7 @@ rmm::device_uvector<uint32_t> crc32_partition_hash::compute(
   cudf::table_view const& keys,
   std::vector<decimal_key> const& decimal_keys,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const ncols = keys.num_columns();
   if (ncols == 0) {

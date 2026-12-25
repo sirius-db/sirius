@@ -77,15 +77,14 @@ struct exchange_spec {
 };
 
 /**
- * @brief Sends its pipeline's output to the workers of an exchange: the sending half of an
- * exchange, paired with an EXCHANGE_SOURCE of the same stream on every worker.
+ * @brief Sends its pipeline's output to the receiving workers of an exchange.
  *
  * Each batch is split by the spec and each slice sent to its worker; this worker's own slice is
  * handed over without a copy. When the pipeline finishes, every worker that may receive is told the
  * stream has ended: all workers, or for a gather only the target.
  *
- * In a plan it is the child of its EXCHANGE_SOURCE, so it ends the pipeline of its producer
- * subtree, and that pipeline feeds the source's (dataless) port.
+ * Under an EXCHANGE_SOURCE it ends the producer pipeline and feeds the source's dependency
+ * port. At the root of a separate sender plan it ends that execution, not the transport.
  */
 class sirius_physical_exchange_sink : public sirius_physical_operator {
  public:
@@ -121,6 +120,14 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   {
     return _range_layout;
   }
+
+  /// PIPELINE behind a partial aggregate, so its output is sent while the scans below it still
+  /// run; the base rule otherwise. Behind the default FULL barrier a worker first held everything
+  /// its partial aggregate made, which for a key with many groups is about the size of the
+  /// table, and spilled it before sending the first row. Not PARTIAL: the spill order ranks a
+  /// PARTIAL input with its unfinished producer until the consumer has created a task.
+  [[nodiscard]] MemoryBarrierType input_barrier_for(
+    sirius_physical_operator const& producer) const override;
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()

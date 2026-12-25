@@ -3,6 +3,8 @@
 
 #include "op/scan/detail/read_retirement.hpp"
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -137,7 +139,7 @@ void apply_materialization_residual(materialized_batch& batch,
                                     materialization_program const& program,
                                     semantic_options const& options,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    ::cuda::mr::device_resource_ref mr)
 {
   if (!program.catalogue) throw std::invalid_argument("residual requires a bound catalogue");
   struct selection_state {
@@ -210,7 +212,7 @@ void apply_materialization_projection(materialized_batch& batch,
                                       std::vector<std::string> const& partitions,
                                       semantic_options const& options,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   if (program.validate_output_schema && program.output_types.empty()) {
     if (batch.table.n_columns()) {
@@ -238,7 +240,7 @@ static decode_result materialize_impl(prepared_split const& split,
                                       decode_fn const& decode,
                                       cucascade::memory::memory_space const& space,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr,
+                                      ::cuda::mr::device_resource_ref mr,
                                       bool default_completion)
 {
   if (!decode || !inputs.mapping || !inputs.mapping->program || !split.plan)
@@ -526,7 +528,7 @@ decode_result materialize_shared(prepared_split const& split,
                                  decode_fn const& decode,
                                  cucascade::memory::memory_space const& space,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   return materialize_impl(split, inputs, decode, space, stream, mr, false);
 }
@@ -535,7 +537,7 @@ decode_result default_reader::materialize(prepared_split const& split,
                                           materializer_inputs const& inputs,
                                           cucascade::memory::memory_space const& space,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr) const
+                                          ::cuda::mr::device_resource_ref mr) const
 {
   return materialize_impl(split, inputs, _decode, space, stream, mr, true);
 }

@@ -258,6 +258,13 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
 
+Behind a partial aggregate (`HASH_GROUP_BY`) the sink takes a PIPELINE barrier
+(`input_barrier_for()`), so the partials are sent while the scans below still run. Behind the
+default FULL barrier a worker would hold everything its partial aggregate makes before it sends
+the first row. The barrier is PIPELINE and not PARTIAL because the spill order
+(`make_spill_order`) ranks a PARTIAL input with its unfinished producer until the consumer has
+created a task.
+
 `EXCHANGE_SOURCE` starts a pipeline with what every expected sender sent:
 
 - **Hint chaining.** Its child sink's pipeline wires a port into it that carries no data. While
@@ -335,7 +342,7 @@ has two forms:
 - `all_gather()` is the same with a wait, for a caller that may block: it returns once every
   worker's table has arrived.
 
-It is used three ways:
+It is used four ways:
 
 - **`SORT_SAMPLE` in distributed mode**, without waiting. Each worker shares up to 1024 evenly
   spaced rows of its sorted sample, and every worker merges them all in worker order. From the same
@@ -451,6 +458,16 @@ It is used three ways:
   go of a summary it copied from host memory.
 - **The description check** (below), with a wait, on the client thread.
 - **The Bloom merge** (below), with a wait.
+- **The complete-group HAVING proof** (`complete_group_pass` in `distributed_plan.cpp`), with a
+  wait, while the plan is built: every worker joins one all-gather for each HAVING above a merge,
+  with or without a key of its own, and sends the key it chose and its files' key ranges. Each
+  worker opens no footer when its share of a scan has more than 1,024 remote or 16,384 local
+  files (`complete_group_footer_limits`, engine-owned). Every attempted open counts, since a
+  cache entry is not a verified hit for the current file. On missing or invalid bounds or an
+  overlap within its shard, the worker stops scheduling reads and reports no proof in the same
+  all-gather. Split files count once in the
+  global range check; repeated occurrences of a file still count separately. See
+  `enable_complete_group_having` in [Configuration](configuration.md).
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
 the others send. A worker that would ignore the gathered tables uses it, so it never waits on a peer
@@ -545,9 +562,11 @@ Running such an operator on each worker's share would return a wrong answer.
   because every worker runs the same statements.
 - **Description check.** Before running, every worker all-gathers a hash of the bytes of the
   plan description that it built: the operator tree's fingerprint, the exchanges, the join
-  decisions, the sort sample sizes, and each scan's record. Every worker fails the query
-  if any differs, and none runs before every worker has built its plan. A worker that was given
-  a description by `sirius_worker_use_plan` builds that one and hashes it. Before that it
+  decisions, the sort sample sizes, and each scan's record. The payload is one `INT64` column
+  with two non-null rows (the hash and the complete-group HAVING flag). An incompatible payload,
+  including the older hash-only payload, fails the query even when the optimization is off.
+  Every worker fails the query if any hash differs, and none runs before every worker has built
+  its plan. A worker given a description by `sirius_worker_use_plan` builds and hashes it. First it
   compares its scans with the description's, one by one in the order they are lowered: the record
   it made of a scan (the files, their sizes, the shards) must be the description's. It stops on
   a difference (see [Shared plan](distributed-gateway.md#shared-plan)).

@@ -17,8 +17,8 @@
 #pragma once
 
 #include <rmm/aligned.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -30,7 +30,7 @@ template <class T>
 class rmm_cuco_allocator {
  public:
   using value_type = T;
-  explicit rmm_cuco_allocator(rmm::device_async_resource_ref mr) noexcept : _mr{mr} {}
+  explicit rmm_cuco_allocator(::cuda::mr::device_resource_ref mr) noexcept : _mr{mr} {}
   template <class U>
   rmm_cuco_allocator(rmm_cuco_allocator<U> const& other) noexcept : _mr{other.resource()}
   {
@@ -46,10 +46,10 @@ class rmm_cuco_allocator {
     _mr.deallocate(
       ::cuda::stream_ref{stream.get()}, p, n * sizeof(value_type), rmm::CUDA_ALLOCATION_ALIGNMENT);
   }
-  [[nodiscard]] rmm::device_async_resource_ref resource() const noexcept { return _mr; }
+  [[nodiscard]] ::cuda::mr::device_resource_ref resource() const noexcept { return _mr; }
 
  private:
-  rmm::device_async_resource_ref _mr;
+  ::cuda::mr::device_resource_ref _mr;
 };
 
 }  // namespace sirius

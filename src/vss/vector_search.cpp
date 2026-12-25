@@ -32,6 +32,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
@@ -54,7 +55,7 @@ std::unique_ptr<cudf::table> make_empty_vss_output(
 void restore_native_carriers(std::vector<std::unique_ptr<cudf::column>>& cols,
                              const std::vector<sirius::logical_type>& native_types,
                              ::cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             ::cuda::mr::device_resource_ref mr)
 {
   auto const n = std::min(cols.size(), native_types.size());
   for (std::size_t j = 0; j < n; ++j) {

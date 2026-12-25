@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -709,4 +710,159 @@ TEST_CASE("mixed stddev grouping states merge across batches including empty par
         Approx(static_cast<double>(std::sqrt(m2 / (expected_values.size() - 1)))).epsilon(1e-4));
     }
   }
+}
+
+TEST_CASE("grouped merge combines the keys that repeat in one batch of a grouped PARTITION",
+          "[physical_grouped_aggregate_merge][partition_input_group]")
+{
+  using Traits = gpu_type_traits<int32_t>;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto stream = default_stream();
+  auto mr     = get_resource_ref(*space);
+  auto defs =
+    sirius::test::create_aggregate_expressions<Traits>({0, 1}, {"min", "max", "count"}, {2, 2, 2});
+  sirius_physical_grouped_aggregate local(
+    std::move(defs.output_types), std::move(defs.aggregates), std::move(defs.groups), 4);
+  shared_data_repository partials;
+  sirius_physical_grouped_aggregate_merge merge(&local);
+  // The planner's PARTITION for an aggregate: two keys, so it may group its input batches.
+  auto partition = duckdb::make_uniq<sirius_physical_partition>(
+    local.types, 4, partition_spec{local.get_output_grouping_indices(), {}, true});
+  auto port  = std::make_unique<sirius_physical_operator::port>();
+  port->type = MemoryBarrierType::PARTIAL;
+  port->repo = &partials;
+  partition->add_port("default", std::move(port));
+  partition->set_fixed_layout({partition_mode::hash, partition_placement::unpinned(2)});
+  auto* const router = partition.get();
+  merge.children.push_back(std::move(partition));
+
+  // Two batches of partials, each with every key once; its value is 10 * key0 + key1 + offset.
+  for (int32_t const offset : {0, 1000}) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(vector_to_cudf_column<Traits>({1, 1, 2, 2}, stream, mr));
+    cols.push_back(vector_to_cudf_column<Traits>({1, 2, 1, 2}, stream, mr));
+    cols.push_back(vector_to_cudf_column<Traits>(
+      {offset + 11, offset + 12, offset + 21, offset + 22}, stream, mr));
+    auto batch   = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
+                                         *space,
+                                         stream,
+                                         sirius::telemetry::batch_telemetry_info{});
+    auto partial = local.execute(pipelineable_operator_data({std::move(batch)}), stream);
+    partials.add_data_batch(
+      dynamic_cast<pipelineable_operator_data&>(*partial).get_data_batches()[0]);
+  }
+  auto group = router->get_next_task_input_data();
+  REQUIRE(group);
+  auto routed = router->execute(*group, stream);
+  REQUIRE(router->max_input_batches_per_output() == 2);
+
+  std::set<std::pair<int32_t, int32_t>> seen;
+  for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(*routed).get_data_batches()) {
+    auto result         = merge.execute(pipelineable_operator_data({batch}), stream);
+    auto const& outputs = dynamic_cast<pipelineable_operator_data&>(*result).get_data_batches();
+    REQUIRE(outputs.size() == 1);
+    auto ro           = outputs[0]->to_read_only();
+    auto view         = ro.get_data()->cast<gpu_table_representation>().get_table_view();
+    auto const key0   = copy_column_to_host<int32_t>(view.column(0));
+    auto const key1   = copy_column_to_host<int32_t>(view.column(1));
+    auto const lows   = copy_column_to_host<int32_t>(view.column(2));
+    auto const highs  = copy_column_to_host<int32_t>(view.column(3));
+    auto const counts = copy_column_to_host<int64_t>(view.column(4));
+    for (std::size_t row = 0; row < key0.size(); ++row) {
+      CHECK(seen.emplace(key0[row], key1[row]).second);
+      CHECK(lows[row] == 10 * key0[row] + key1[row]);
+      CHECK(highs[row] == 10 * key0[row] + key1[row] + 1000);
+      CHECK(counts[row] == 2);
+    }
+  }
+  CHECK(seen.size() == 4);
+}
+
+TEST_CASE("grouped merge sums HUGEINT partials that a grouped PARTITION left in one batch",
+          "[physical_grouped_aggregate_merge][partition_input_group][decimal_sum_overflow]")
+{
+  using Key    = gpu_type_traits<int32_t>;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto stream = default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  // SELECT k0, k1, SUM(h) ... GROUP BY k0, k1 over a HUGEINT column h.
+  auto const hugeint = duckdb::LogicalType::HUGEINT;
+  duckdb::vector<sirius::logical_type> output_types;
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> groups;
+  for (std::size_t key = 0; key < 2; ++key) {
+    output_types.push_back(sirius::from_duckdb(Key::logical_type()));
+    groups.push_back(sirius::ast::from_duckdb(
+      *duckdb::make_uniq<duckdb::BoundReferenceExpression>(Key::logical_type(), key)));
+  }
+  output_types.push_back(sirius::from_duckdb(hugeint));
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> sum_children;
+  sum_children.push_back(duckdb::make_uniq<duckdb::BoundReferenceExpression>(hugeint, 2));
+  duckdb::vector<std::unique_ptr<sirius::ast::node>> aggregates;
+  aggregates.push_back(
+    sirius::ast::from_duckdb(*duckdb::make_uniq<duckdb::BoundAggregateExpression>(
+      duckdb::BoundAggregateFunction(sirius::test::MakeDummyAggregate("sum", {hugeint}, hugeint)),
+      std::move(sum_children),
+      nullptr,
+      nullptr,
+      duckdb::AggregateType::NON_DISTINCT)));
+  sirius_physical_grouped_aggregate local(
+    std::move(output_types), std::move(aggregates), std::move(groups), 4);
+  shared_data_repository partials;
+  sirius_physical_grouped_aggregate_merge merge(&local);
+  auto partition = duckdb::make_uniq<sirius_physical_partition>(
+    local.types, 4, partition_spec{local.get_output_grouping_indices(), {}, true});
+  auto port  = std::make_unique<sirius_physical_operator::port>();
+  port->type = MemoryBarrierType::PARTIAL;
+  port->repo = &partials;
+  partition->add_port("default", std::move(port));
+  partition->set_fixed_layout({partition_mode::hash, partition_placement::unpinned(2)});
+  auto* const router = partition.get();
+  merge.children.push_back(std::move(partition));
+
+  // Two batches of partials for one key, one row each: 2^126 and 2^64, or 2^126 and 2^126 - 1.
+  // Their sum fits HUGEINT, the second one exactly; twice the larger one does not.
+  constexpr auto big = __int128_t{1} << 126;
+  auto const small   = GENERATE(__int128_t{1} << 64, (__int128_t{1} << 126) - 1);
+  for (auto const value : {big, small}) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(vector_to_cudf_column<Key>({7}, stream, mr));
+    cols.push_back(vector_to_cudf_column<Key>({9}, stream, mr));
+    auto sum = cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::DECIMAL128, 0}, 1, cudf::mask_state::UNALLOCATED, stream, mr);
+    REQUIRE(cudaMemcpy(sum->mutable_view().data<__int128_t>(),
+                       &value,
+                       sizeof(value),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    cols.push_back(std::move(sum));
+    partials.add_data_batch(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
+                                                    *space,
+                                                    stream,
+                                                    sirius::telemetry::batch_telemetry_info{}));
+  }
+  auto group = router->get_next_task_input_data();
+  REQUIRE(group);
+  REQUIRE(dynamic_cast<pipelineable_operator_data&>(*group).get_data_batches().size() == 2);
+  auto routed = router->execute(*group, stream);
+  REQUIRE(router->max_input_batches_per_output() == 2);
+
+  std::vector<__int128_t> sums;
+  for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(*routed).get_data_batches()) {
+    // No fallback to DuckDB: the merge must not refuse a sum that fits.
+    std::unique_ptr<operator_data> result;
+    REQUIRE_NOTHROW(result = merge.execute(pipelineable_operator_data({batch}), stream));
+    auto const& outputs = dynamic_cast<pipelineable_operator_data&>(*result).get_data_batches();
+    REQUIRE(outputs.size() == 1);
+    auto ro   = outputs[0]->to_read_only();
+    auto view = ro.get_data()->cast<gpu_table_representation>().get_table_view();
+    for (auto const sum : copy_column_to_host<__int128_t>(view.column(2))) {
+      sums.push_back(sum);
+    }
+  }
+  REQUIRE(sums.size() == 1);
+  CHECK(sums[0] == big + small);
 }

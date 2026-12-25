@@ -10,7 +10,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DUCKDB="${SWEEP_DUCKDB:-$PROJECT_DIR/sirius-duckdb/build/release/duckdb}"
 SIRIUS_EXTENSION="${SIRIUS_EXTENSION_PATH:-$PROJECT_DIR/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension}"
 DUCKDB_ARGS=(-unsigned -bail -cmd "LOAD '${SIRIUS_EXTENSION//\'/\'\'}';")
-QUERY_DIR="${SWEEP_QUERY_DIR:-$PROJECT_DIR/test/performance/tpch_queries/orig}"
+QUERY_DIR="${SWEEP_QUERY_DIR:-}"
 SF="${SWEEP_SF:-100_rg2m}"
 PARQUET_DIR="${SWEEP_PARQUET_DIR:-$PROJECT_DIR/test_datasets/tpch_parquet_sf${SF}}"
 if [ -n "${SWEEP_OUTPUT_DIR:-}" ]; then
@@ -252,6 +252,10 @@ print_summary() {
 
 main() {
     [ -x "$DUCKDB" ] || { die "DuckDB binary is not executable: $DUCKDB"; return 1; }
+    if [ -z "$QUERY_DIR" ]; then
+        # q11.sql holds the SF1 fraction; queries.py writes the files with 0.0001 / SF.
+        QUERY_DIR="$(python3 "$SCRIPT_DIR/queries.py" render "$SF")" || return 1
+    fi
     [ -d "$QUERY_DIR" ] || { die "query directory not found: $QUERY_DIR"; return 1; }
     [ -d "$PARQUET_DIR" ] || { die "parquet directory not found: $PARQUET_DIR"; return 1; }
 

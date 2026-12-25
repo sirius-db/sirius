@@ -52,6 +52,13 @@
 
 namespace sirius::transparent {
 
+// DuckDB's test compares lowercase scheme prefixes, so alone it takes the `S3://` spelling that
+// Sirius's S3 file system serves for a local file.
+bool is_remote_file(std::string const& path)
+{
+  return io::s3::can_handle_s3_path(path) || duckdb::FileSystem::IsRemoteFile(path);
+}
+
 namespace {
 
 std::atomic<std::size_t> live_records{0};
@@ -84,13 +91,6 @@ bool is_strong_etag(std::string_view tag)
                               [](unsigned char c) { return c == '"' || c < 0x21 || c == 0x7F; });
 }
 
-/// Whether \p path names a remote file. DuckDB's test compares lowercase scheme prefixes, so alone
-/// it takes the `S3://` spelling that Sirius's S3 file system serves for a local file.
-bool is_remote(std::string const& path)
-{
-  return io::s3::can_handle_s3_path(path) || duckdb::FileSystem::IsRemoteFile(path);
-}
-
 /// Text that is equal for two sightings of \p path only if they saw the same bytes, or nullopt when
 /// \p metadata cannot promise that. A remote file needs a strong ETag: a weak one allows different
 /// bytes, and a remote modification time may be absent or coarse. A local file's version tag holds
@@ -99,7 +99,7 @@ bool is_remote(std::string const& path)
 std::optional<std::string> version_of(std::string const& path, duckdb::FileMetadata const& metadata)
 {
   if (metadata.file_size < 0 || metadata.version_tag.empty()) { return std::nullopt; }
-  if (is_remote(path)) {
+  if (is_remote_file(path)) {
     if (!is_strong_etag(metadata.version_tag)) { return std::nullopt; }
   } else if (!duckdb::ExternalFileCache::IsValid(/*validate=*/true,
                                                  /*cached_version_tag=*/"",
@@ -388,7 +388,7 @@ scan_statistics cached_statistics(duckdb::ClientContext& context,
   bool const stop_over_local  = local_limit >= 0 && statistics_cache_unbounded();
   for (std::size_t i = 0; i < files.size(); ++i) {
     ++result.inspected;
-    bool const remote = is_remote(files[i].path);
+    bool const remote = is_remote_file(files[i].path);
     result.keys[i]    = cache_key(options_identity, files[i].path);
     result.listed[i]  = listed_metadata(files[i]);
     if (result.listed[i]) {
@@ -698,10 +698,53 @@ void remember_value_bounds(duckdb::MultiFileList const* list,
   }
 }
 
+/// What a planning concluded for one scan's files and reader options. A planning often scans the
+/// same files several times, as a view referenced more than once does; its other scans take this
+/// instead of checking every file again.
+struct scan_outcome {
+  /// The scan's parameters. Different ones can print the same, as the list `['a', 'b']` and the
+  /// glob `'[a, b]'` do, so a match on the key alone does not make two scans' files the same.
+  decltype(duckdb::LogicalGet::parameters) parameters;
+  decltype(duckdb::MultiFileBindData::names) names;
+  decltype(duckdb::MultiFileBindData::types) types;
+  /// False when the scan was over a read limit, and gets nothing.
+  bool admitted    = false;
+  std::size_t rows = 0;
+  std::vector<string_size> string_sizes;
+  /// Null when the files give no `column_statistics` value.
+  std::shared_ptr<column_bounds const> value_bounds;
+  /// The `column_statistics` value, or NULL for a one-file scan or files that say nothing it can
+  /// carry.
+  duckdb::Value statistics{};
+};
+
+/// Keyed by the reader options' identity and the scan's parameters.
+using planning_outcomes = std::unordered_map<std::string, scan_outcome>;
+
+bool same_parameters(decltype(duckdb::LogicalGet::parameters) const& left,
+                     decltype(duckdb::LogicalGet::parameters) const& right)
+{
+  return std::ranges::equal(left, right, [](duckdb::Value const& l, duckdb::Value const& r) {
+    return l.type() == r.type() && duckdb::Value::NotDistinctFrom(l, r);
+  });
+}
+
+/// Gives the scan bound as \p bind what \p outcome concluded, and whether it gained statistics.
+bool apply(duckdb::MultiFileBindData& bind, scan_outcome const& outcome)
+{
+  if (!outcome.admitted) { return false; }
+  remember_row_count(bind.file_list, outcome.rows, outcome.string_sizes);
+  if (outcome.value_bounds) { remember_value_bounds(bind.file_list.get(), outcome.value_bounds); }
+  if (outcome.statistics.IsNull()) { return false; }
+  bind.file_options.column_statistics = outcome.statistics;
+  return true;
+}
+
 bool add_statistics(duckdb::ClientContext& context,
                     duckdb::LogicalGet& get,
                     footer_read_limits const& limits,
-                    bool admission_sizes)
+                    bool admission_sizes,
+                    planning_outcomes& outcomes)
 {
   if (!is_parquet_scan(get)) { return false; }
   auto* bind = dynamic_cast<duckdb::MultiFileBindData*>(get.bind_data.get());
@@ -724,8 +767,18 @@ bool add_statistics(duckdb::ClientContext& context,
     dynamic_cast<duckdb::TableFunctionFileReader const*>(bind->initial_reader.get());
   if (!reader || !reader->bind_data) { return false; }
   auto const& parquet_options = duckdb::ParquetScanFunction::GetFileOptions(*reader->bind_data);
-  auto const all_files        = bind->file_list->GetAllFiles();
-  auto scan = cached_statistics(context, all_files, parquet_options, limits.local);
+  auto const scan_key         = merge_cache_key(get);
+  auto outcome_key            = op::scan::parquet_options_identity(parquet_options);
+  outcome_key += '\0';
+  outcome_key += scan_key;
+  if (auto const found = outcomes.find(outcome_key);
+      found != outcomes.end() && same_parameters(found->second.parameters, get.parameters) &&
+      found->second.names == bind->names && found->second.types == bind->types) {
+    return apply(*bind, found->second);
+  }
+  scan_outcome outcome{get.parameters, bind->names, bind->types};
+  auto const all_files = bind->file_list->GetAllFiles();
+  auto scan            = cached_statistics(context, all_files, parquet_options, limits.local);
   // All or nothing: the statistics of some files say nothing true about the scan, and the
   // optimizer takes what it is given as fact.
   if (!within(limits.remote, scan.remote_reads) || !within(limits.local, scan.local_reads)) {
@@ -738,19 +791,18 @@ bool add_statistics(duckdb::ClientContext& context,
       scan.inspected,
       limits.remote,
       limits.local);
+    outcomes.insert_or_assign(std::move(outcome_key), std::move(outcome));
     return false;
   }
   read_unresolved(context, all_files, parquet_options, scan);
-  std::size_t total_rows = 0;
+  outcome.admitted = true;
   for (auto const& file : scan.files) {
-    total_rows += file->num_rows;
+    outcome.rows += file->num_rows;
   }
   // Only GPU admission reads the string sizes, and matching them to the scan's columns is a
   // search of every file's list per column.
-  remember_row_count(
-    bind->file_list,
-    total_rows,
-    admission_sizes ? string_sizes_of(*bind, scan.files) : std::vector<string_size>{});
+  if (admission_sizes) { outcome.string_sizes = string_sizes_of(*bind, scan.files); }
+  std::optional<merged_facts> merged;
   if (single_file) {
     // DuckDB has the statistics on the original reader. A copied bind loses that reader.
     column_bounds bounds(bind->names.size());
@@ -759,30 +811,32 @@ bool add_statistics(duckdb::ClientContext& context,
         bounds[i] = bounds_of(*column);
       }
     }
-    remember_value_bounds(bind->file_list.get(),
-                          std::make_shared<column_bounds const>(std::move(bounds)));
-    return false;
-  }
-  auto const scan_key = merge_cache_key(get);
-  if (auto hit = cached_merge(scan_key, scan, *bind)) {
-    remember_value_bounds(bind->file_list.get(), std::move(hit->value_bounds));
-    options.column_statistics = std::move(hit->statistics);
+    outcome.value_bounds = std::make_shared<column_bounds const>(std::move(bounds));
+  } else if (auto hit = cached_merge(scan_key, scan, *bind)) {
+    outcome.value_bounds = std::move(hit->value_bounds);
+    outcome.statistics   = std::move(hit->statistics);
   } else {
-    auto merged = merged_statistics(*bind, scan.files);
+    merged = merged_statistics(*bind, scan.files);
     // Files that say nothing the option can carry give no range either.
-    if (merged.statistics.IsNull()) { return false; }
-    remember_value_bounds(bind->file_list.get(), merged.value_bounds);
-    options.column_statistics = merged.statistics;
-    options.VerifyColumnStatistics(bind->names, bind->types);
-    remember_merge(scan_key, scan, *bind, merged);
+    if (!merged->statistics.IsNull()) {
+      outcome.value_bounds = merged->value_bounds;
+      outcome.statistics   = merged->statistics;
+    }
   }
-  return true;
+  bool const added = apply(*bind, outcome);
+  if (added && merged) {
+    options.VerifyColumnStatistics(bind->names, bind->types);
+    remember_merge(scan_key, scan, *bind, *merged);
+  }
+  outcomes.insert_or_assign(std::move(outcome_key), std::move(outcome));
+  return added;
 }
 
 void visit(duckdb::ClientContext& context,
            duckdb::LogicalOperator& op,
            footer_read_limits const& limits,
            bool admission_sizes,
+           planning_outcomes& outcomes,
            std::size_t& added)
 {
   if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
@@ -790,7 +844,7 @@ void visit(duckdb::ClientContext& context,
     auto* bind          = dynamic_cast<duckdb::MultiFileBindData*>(get.bind_data.get());
     bool const supplied = bind && !bind->file_options.column_statistics.IsNull();
     try {
-      if (add_statistics(context, get, limits, admission_sizes)) { ++added; }
+      if (add_statistics(context, get, limits, admission_sizes, outcomes)) { ++added; }
     } catch (std::exception const& e) {
       // Withdraw what this call installed; statistics the caller supplied stay.
       if (bind && !supplied) { bind->file_options.column_statistics = duckdb::Value(); }
@@ -799,7 +853,7 @@ void visit(duckdb::ClientContext& context,
     }
   }
   for (auto& child : op.children) {
-    visit(context, *child, limits, admission_sizes, added);
+    visit(context, *child, limits, admission_sizes, outcomes, added);
   }
 }
 
@@ -810,10 +864,12 @@ std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
                                           bool gpu_candidate)
 {
   std::size_t added = 0;
+  planning_outcomes outcomes;
   visit(context,
         plan,
         footer_read_limits_of(context),
         gpu_candidate && planner::admission_estimate_needed(context),
+        outcomes,
         added);
   return added;
 }

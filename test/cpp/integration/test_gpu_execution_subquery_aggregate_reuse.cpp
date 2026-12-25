@@ -231,9 +231,9 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
                  "gpu_execution TPC-H Q18 reuses its IN-subquery sums",
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {
-  compare_reused_and_not(sirius::test::kTpchQ18, reuse::FIRES);
+  compare_reused_and_not(sirius::test::read_tpch_query_file(18), reuse::FIRES);
   // A lower threshold keeps more orders.
-  auto lower = std::string(sirius::test::kTpchQ18);
+  auto lower = sirius::test::read_tpch_query_file(18);
   lower.replace(lower.find("> 300"), 5, "> 250");
   compare_reused_and_not(lower, reuse::FIRES);
 }
@@ -643,7 +643,7 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
   sirius::test::scoped_sirius_setting pushdown{*con, "enable_partial_aggregate_below_join", true};
   SECTION("Q18 is reused first, whether or not pushdown then applies")
   {
-    compare_reused_and_not(sirius::test::kTpchQ18, reuse::FIRES);
+    compare_reused_and_not(sirius::test::read_tpch_query_file(18), reuse::FIRES);
     compare_reused_and_not(q18_query{}.sql(), reuse::FIRES);
   }
   SECTION("a sum of orders, which reuse leaves alone, is pushed below the join with customer")

@@ -429,6 +429,10 @@ struct operator_params {
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
   bool enable_delim_aggregate_reuse = config::DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE;
 
+  /// Size RIGHT hash joins from their build side so a build that fits runs BUILD_PROBE, streaming
+  /// the probe instead of folding each probe partition whole.
+  bool stream_right_joins = true;
+
   /// Compute two inner-join regions that hold the same rows under one operator once, as a
   /// materialized CTE read in both places. See `share_equal_joins`.
   bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
@@ -457,6 +461,17 @@ struct operator_params {
   /// Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also
   /// reads, and keep the outer rows that have a group. See `answer_exists_from_aggregate`.
   bool enable_exists_from_aggregate = config::DEFAULT_ENABLE_EXISTS_FROM_AGGREGATE;
+
+  /// Compute a projection's expression below the inner join under it when that narrows the rows.
+  /// See `push_narrowing_expressions`.
+  bool enable_narrowing_expression_pushdown = true;
+  /// Join a lookup table whose columns are only GROUP BY keys after the aggregation. See
+  /// `join_dimensions_after_aggregate`.
+  bool enable_late_dimension_join = false;
+
+  /// Distributed execution: apply a HAVING above a grouped aggregate's merge to the partial
+  /// groups that the Parquet footers prove already whole (see op::complete_group_having).
+  bool enable_complete_group_having = true;
 
   /// Engine-owned histogram budget; 0 = derive from GPU tier capacity. A key range that
   /// does not fit declines the fusion, leaving the ordinary join + aggregate.
@@ -659,6 +674,10 @@ struct sirius_config {
 
   [[nodiscard]] const std::vector<cucascade::memory::memory_space_config>&
   get_memory_space_configs() const noexcept;
+
+  /// The smallest GPU's downgrade threshold: the bytes a GPU holds before Sirius starts moving
+  /// data off it. 0 when no GPU capacity is configured.
+  [[nodiscard]] std::uint64_t smallest_gpu_downgrade_threshold() const;
 
   [[nodiscard]] const creator::task_creator_config& get_task_creator_config() const noexcept;
 

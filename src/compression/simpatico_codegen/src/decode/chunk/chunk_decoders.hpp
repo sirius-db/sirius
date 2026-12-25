@@ -8,8 +8,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -55,7 +54,7 @@ class leaf_access {
                                           ::cuda::stream_ref stream) = 0;
 
   /// Resource for decoder state and scratch.
-  [[nodiscard]] virtual rmm::device_async_resource_ref mr() const noexcept = 0;
+  [[nodiscard]] virtual ::cuda::mr::device_resource_ref mr() const noexcept = 0;
 };
 
 /// The rows one decode call covers: chunks [chunk_begin, chunk_end), minus the first skip_head
@@ -266,7 +265,7 @@ std::unique_ptr<leaf_access> make_staged_leaf_access(
   std::shared_ptr<const hpln_description> description,
   std::size_t column,
   std::shared_ptr<payload_source> payload,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 /// Device bytes currently staged by an access made by make_staged_leaf_access.
 [[nodiscard]] std::size_t staged_bytes_held(leaf_access const& access);
 /// What decompress_column_chunks does to its cursor's access at the end of every call.

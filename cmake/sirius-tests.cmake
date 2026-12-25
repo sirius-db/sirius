@@ -68,7 +68,9 @@ endif()
 add_library(
   sirius_public_api_test OBJECT
   test/cpp/config/test_context_config.cpp
+  test/cpp/config/test_public_arrow_includes.cpp
   test/cpp/config/test_public_context.cpp
+  test/cpp/config/public_arrow_reader.c
   test/cpp/object_store_scope/test_cpp_object_store.cpp
   test/cpp/plan/test_cpp_substrait.cpp
   test/cpp/plan/substrait.c)
@@ -84,7 +86,8 @@ set_target_properties(
 target_include_directories(
   sirius_public_api_test BEFORE
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
-          ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+          ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+          ${SIRIUS_DUCKDB_SOURCE_DIR}/src/include)
 target_link_libraries(sirius_public_api_test PRIVATE sirius_core Catch2::Catch2)
 if(VCPKG_BUILD)
   set_target_properties(sirius_public_api_test
@@ -235,6 +238,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/scan_manager/test_memory_prefetcher_health.cpp
     test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
+    test/cpp/exec/test_shutdown_device_selection_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
     test/cpp/utils/test_cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
@@ -258,6 +262,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--allow-multiple-definition"
     "LINKER:--wrap=cudaStreamWaitEvent"
     "LINKER:--wrap=cudaDeviceSynchronize"
+    "LINKER:--wrap=cudaSetDevice"
     "LINKER:--wrap=cudaEventSynchronize"
     "LINKER:--wrap=cudaMemPoolGetAccess"
     "LINKER:--wrap=cudaMemcpyAsync"

@@ -237,11 +237,11 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_engine::get_result()
   return res;
 }
 
-void sirius_engine::initialize(duckdb::unique_ptr<op::sirius_physical_operator> plan)
+void sirius_engine::initialize(duckdb::unique_ptr<op::sirius_physical_operator>&& plan)
 {
   SIRIUS_LOG_DEBUG("Initializing sirius_engine");
   reset();
-  sirius_owned_plan = std::shared_ptr<op::sirius_physical_operator>(plan.release());
+  sirius_owned_plan = std::move(plan);
   runtime_.get_query_lifecycle_registry().retain_resources(query_id_, sirius_owned_plan);
   initialize_internal(*sirius_owned_plan);
 }

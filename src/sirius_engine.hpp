@@ -99,8 +99,9 @@ class sirius_engine {
   bool has_result_collector();
   //! Returns the query result - can only be used if `HasResultCollector` returns true
   duckdb::unique_ptr<duckdb::QueryResult> get_result();
-  //! Initialize the sirius engine
-  void initialize(duckdb::unique_ptr<op::sirius_physical_operator> physical_plan);
+  /// Bind the fragment's exact root pointer type by reference. If control-block
+  /// allocation fails, the fragment still owns the operators its session borrows.
+  void initialize(duckdb::unique_ptr<op::sirius_physical_operator>&& plan);
   //! Initialize the sirius engine internally
   void initialize_internal(op::sirius_physical_operator& physical_result_collector);
   //! Execute the sirius engine

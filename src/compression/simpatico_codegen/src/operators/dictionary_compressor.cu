@@ -34,6 +34,7 @@
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cuda/functional>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -99,7 +100,7 @@ struct matching_key_width {
 // thread's pinned staging slab; returns after @p stream completes.
 int64_t measure_constant_key_width(cudf::strings_column_view const& keys,
                                    ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   ::cuda::mr::device_resource_ref mr)
 {
   if (keys.size() <= 0) return 0;
   matching_key_width const matching_width{
@@ -633,7 +634,7 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
 }
 
 std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
-  cudf::column_view const& col, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view const& col, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   if (col.type().id() != cudf::type_id::STRING) {
     throw std::runtime_error("dictionary_compressor: column must be STRING, got '" +
@@ -671,7 +672,7 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
 std::unique_ptr<cudf::column> make_constant_width_offsets(cudf::size_type rows,
                                                           std::int32_t width,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   if (rows < 0 || width < 0) {
     throw std::invalid_argument("constant-width offsets: negative row count or width");
@@ -694,7 +695,7 @@ std::unique_ptr<cudf::column> make_constant_width_offsets(cudf::size_type rows,
 std::unique_ptr<dictionary_compressed_representation>
 dictionary_compressed_representation::from_encoded_column(std::unique_ptr<cudf::column> dict_col,
                                                           ::cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          ::cuda::mr::device_resource_ref mr)
 {
   if (!dict_col) throw std::invalid_argument("dictionary construction: missing column");
   auto result = std::make_unique<dictionary_compressed_representation>(std::move(dict_col));
@@ -806,7 +807,7 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress_p
 std::unique_ptr<compressed_representation> dictionary_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   return dictionary_compress_impl(column_to_compress, stream, mr);
 }

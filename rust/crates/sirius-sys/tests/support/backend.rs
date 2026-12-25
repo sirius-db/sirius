@@ -215,7 +215,7 @@ unsafe extern "C" fn sirius_schema_field(
             name: name.as_ptr().cast(),
             name_size: name.len(),
             type_: SIRIUS_TYPE_INT64,
-            nullable: 1,
+            nullable: SIRIUS_FIELD_NULLABLE,
         };
     }
     SIRIUS_SUCCESS

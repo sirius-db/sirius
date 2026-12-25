@@ -22,6 +22,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
@@ -194,7 +195,7 @@ extern "C" __global__ void sirius_nvrtc_filter_scatter_kernel(
 [[nodiscard]] std::unique_ptr<cudf::table> make_empty_projected_table(
   cudf::table_view const& projected_input,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (projected_input.num_columns() == 0) {
     return std::make_unique<cudf::table>(std::vector<std::unique_ptr<cudf::column>>{});
@@ -204,7 +205,7 @@ extern "C" __global__ void sirius_nvrtc_filter_scatter_kernel(
 }
 
 [[nodiscard]] std::unique_ptr<cudf::column> make_empty_survivors(::cuda::stream_ref stream,
-                                                                 rmm::device_async_resource_ref mr)
+                                                                 ::cuda::mr::device_resource_ref mr)
 {
   return cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::INT32}, 0, cudf::mask_state::UNALLOCATED, stream, mr);
@@ -363,7 +364,7 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
                                         cudf::table_view const& projected_input,
                                         bool want_survivors,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr,
+                                        ::cuda::mr::device_resource_ref mr,
                                         sink_options const& options,
                                         operand_position predicate_position)
 {

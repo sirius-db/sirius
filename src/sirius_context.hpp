@@ -40,7 +40,7 @@
 #include "transparent/connection_provenance.hpp"
 #include "util/env_guard.hpp"
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <duckdb/common/enums/optimizer_type.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -665,6 +665,9 @@ class SiriusContext : public ClientContextState {
     friend class SiriusContext;
   };
 
+  [[nodiscard]] std::optional<sirius::query_id_t> active_query_for(
+    ClientContext const& outer) const;
+
   [[nodiscard]] static internal_connection open_internal_connection(ClientContext& outer);
 
   // Installed and cleared with no replay in flight; only invoked by the internal test option.
@@ -1184,7 +1187,7 @@ class SiriusContext : public ClientContextState {
     small_pinned_allocator_view_{};
   // Previous cuDF pinned resource and threshold — restored in release_resources() before the view
   // and allocator are destroyed to prevent dangling references.
-  std::optional<rmm::host_device_async_resource_ref> prev_pinned_mr_{};
+  std::optional<::cuda::mr::host_device_resource_ref> prev_pinned_mr_{};
   std::size_t prev_pinned_threshold_{0};
   std::shared_ptr<const sirius::telemetry::telemetry_context> telemetry_context_;
   /// One data repository manager per in-flight query, keyed by query_id.

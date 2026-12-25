@@ -52,7 +52,7 @@ fragment_spec spec;
 spec.plan_source = my_plan_source;     // ClientContext& -> bound_plan
 spec.outputs     = {0};                // omit for a result fragment
 streaming_fragment frag(client, std::move(spec));
-frag.build();                          // plans; holds the slot only for create_plan
+frag.build();                          // shared planning access during create_plan
 frag.run();                            // opens the query window, blocks, closes it
 drain(frag, 0);                        // pull() until drained
 ```
@@ -146,12 +146,21 @@ on 0 or 1 outputs fails at `build()` instead of silently routing every row to on
 
 **`build()`** declares the inputs on fresh repositories, runs `plan_source`, generates the
 physical plan, and roots it in a `sirius_physical_streaming_sink` or
-`sirius_physical_materialized_collector`. The root waits in `_plan_root` until `run()`.
+`sirius_physical_materialized_collector`. The root stays in `_plan_root` until engine initialization.
 
-- **No query window.** It holds the query-lifecycle slot (`SlotGuard`) only around
-  `create_plan()`, which reads the pinned-table registry, and records that registry's epoch. The
-  transparent path usually plans this way too, but re-plans inside the window when the epoch
-  changed or a prepared statement executes again. Any number of fragments can be built before any runs.
+- **No query window.** `build()` takes shared planning access while it records the pinned-table
+  registry's epoch and calls `create_plan()`. This excludes pin changes but allows execution on
+  another connection to continue. `plan_source` runs before this guard; callers that write the
+  same catalog view must coordinate those transactions through commit or rollback.
+- **Queued maintenance blocks new planning.** Even with a spare query slot, ordinary planning
+  waits behind pending exclusive maintenance. An existing guarded writer can continue planning
+  so it can finish and release its writer permit. See [Admission, planning and
+  maintenance](concurrent-queries.md#admission-planning-and-maintenance).
+- **Planning resource limitation.** The [fragment planning target (#2987)](https://github.com/sirius-db/sirius/issues/2987)
+  is to require neither remote reads nor GPU allocations. Shared access alone does not meet that
+  target. Iceberg equality deletes can require remote reads and GPU tables, and distributed
+  planning allocates GPU buffers to compare plan descriptions across workers. These allocations
+  can compete with an active execution for GPU memory.
 - **A failed `build()` cannot be retried.** The session keeps partial registrations; create a new
   fragment.
 - **Every declared input must be read by the plan.** An unread input throws; nothing would ever
@@ -168,20 +177,23 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
 **`run()`**
 
 - Requires every input closed; otherwise it throws and the fragment stays runnable. Waiting inside
-  the window would block every other query on the engine.
+  the window could occupy the last slot needed by a producer.
 - Opens a `StandaloneQueryScope`, rejects the plan if a table was pinned or unpinned since
   `build()`, builds the `sirius_engine` on the window's query id, executes, and calls `finish()`
-  before returning. Another fragment's concurrent `run()` waits for the slot; a second `run()` of
-  the same fragment throws.
+  before returning. Runs on separate connections obey the configured query limit; a second
+  `run()` of the same fragment throws.
 - On an exception it poisons every output, then closes the window and rethrows; otherwise a peer
   in `wait()` would block forever (the S2/S3 hazard in
   [Streaming Sessions](streaming-sessions.md#execbatch_stream)). A result whose `QueryResult`
   carries an error also fails the run. A failed `run()` is final, and `pull()` rethrows its cause.
-- After `run()` the engine owns the plan and the fragment owns the engine, so outputs stay
-  pullable; query-window cleanup does not destroy them.
+- Both execution modes keep the session's borrowed operators alive across window cleanup.
+  The engine binds directly to `_plan_root` during initialization. If allocating the shared
+  control block fails, `_plan_root` still owns the plan. Once the transfer succeeds, the
+  fragment's engine owns it even if registration or pipeline construction fails. Either
+  owner keeps the sink available to report the original error through `pull()`.
 
-Do not open a `StandaloneQueryScope` around `build()` or `run()`: on the same thread both fail
-with "nested execution window"; on another thread they wait for the slot.
+Do not open a `StandaloneQueryScope` around `build()` or `run()`: both reject an active
+execution window on the same connection. Moving the call to another thread is not sufficient.
 
 **`relay_from(source, source_stream, input_stream, sender)`** moves every batch parked on
 `source`'s output into this fragment's input, then closes `sender`. Before anything moves it
@@ -193,10 +205,54 @@ the same as "ended"; relaying early would close the input after zero batches. On
 after a batch moves: if the input already ended, the first push is refused and that batch is lost.
 `pull`, `close_input`, and `drained` wrap the session, which is not public.
 
-**Member declaration order is the lifetime contract** (C++ destroys in reverse; reordering is a
-use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` references it), then
-`_plan_root` and the engine (one owns the plan, whose operators the session points at), then
-`_session`, which is destroyed first.
+`drained(id)` reports clean EOS only after the fragment succeeds and the closed output
+has no batches left. A sink can close an empty output while the asynchronous worker is
+still committing its transaction. During that interval `drained(id)` returns false and
+`pull(id)` rejects the read. If commit fails, the output stays poisoned and `drained(id)`
+remains false. Unknown output ids still throw. Use `wait()` to join the worker and callback.
+
+**Member declaration order protects the borrowed operators.** C++ destroys members in
+reverse order. The last member, `_worker`, stops and joins first. Then `_session` is
+destroyed before the plan it borrows from. The repositories outlive both `_plan_root` and
+the engine. A result collector owns its prepared plan for as long as the collector lives.
+
+### Internal asynchronous execution
+
+After the build transaction ends and all inputs are closed, lend the fragment an idle
+connection exclusively from `start(on_complete, token)` through the join in `wait()` or
+destruction. On the calling thread, `start()` resets the previous query's interrupt state
+before creating the worker. This clears a stale interrupt and re-enables interrupts after
+an explicit `COMMIT`. Validation or thread creation failure preserves the connection state
+and fragment phase, with no notification.
+
+Successful thread creation accepts the execution. Only `Connection::Interrupt()` may use the
+connection concurrently after acceptance. Use the token for cancellation before submission.
+The worker starts its own transaction without resetting interrupts, waits for admission,
+runs the plan and retires the window. The host can share a token across fragments on
+separate connections. Cancelling that token stops all listeners. Destroying one fragment
+requests a stop only for its own worker and leaves the host token unchanged. A connection
+interrupt also applies only to the execution on that connection. These signals work during
+admission and execution. Use the join to establish that retirement has finished.
+
+The execution thread invokes the optional callback once after transaction cleanup, with a null
+exception pointer on success or the final exception on failure. It can run before `start()`
+returns. Use the callback for notification only. It must never access, wait on or destroy the
+fragment. A callback exception cannot change the outcome. Call `wait()` once to join and
+rethrow any failure, then use `take_result()` or `pull()` as after a successful `run()`.
+
+After the join, the host can reuse the connection and the retired window's admission slot,
+including for another fragment built in the same transaction. Keep the owning connection,
+its DuckDB `ClientContext` and its registered `SiriusContext` alive through fragment destruction.
+The fragment keeps its output repositories and the engine that owns the plan. Its stream
+session is destroyed before the engine, whose destructor still accesses the runtime. The
+repositories outlive the engine. If a caller takes a result or pulls a batch, it must keep
+any backing resources that output borrows alive until it releases the output.
+
+Both modes use `exec::execute_once` in `src/exec/execution_driver.hpp`. The Native Plan API
+also uses this function and shares `submit_execution` with `start()`. The native engine is local
+to the execution scope and dies before retirement. Its Arrow reader waits for the materialized
+outcome. A fragment retains its engine and chooses its own output sink. Synchronous `run()`
+still executes inline in the caller's transaction, including calls from the embedder API.
 
 ## Embedder API: `sirius::ffi::Context` plus `Fragment`
 
@@ -214,7 +270,7 @@ build():  ┌─ in_transaction ────────────────
           │ streaming_fragment ctor    validates outputs and partition mode
           │ streaming_fragment::build()
           │   declare inputs; plan source: create_stream_views(), lower_substrait()
-          │   create_plan under the slot; erase the declared ids
+          │   create_plan under shared planning access; erase the declared ids
           └───────────────────────────────────────────────────────────────────┘
 run():    ┌─ in_transaction ─ streaming_fragment::run() ───────────────────────┐
           └───────────────────────────────────────────────────────────────────┘
@@ -228,9 +284,9 @@ run():    ┌─ in_transaction ─ streaming_fragment::run() ──────
   rolls back and rethrows the original error, even if the rollback fails. Rolling back discards
   views a failed `build()` already created. The `streaming_fragment` is handed to `Fragment` only
   after the commit, so a failed FFI `build()` leaves the `Fragment` unbuilt and retryable.
-- **One transaction at a time per `Context`.** Fragments share the connection, and a second
-  `BEGIN` would fail and invalidate the open transaction. `in_transaction` holds the `Context`'s
-  `conn_mutex`, so concurrent `build()`, `run()`, and `execute_substrait` calls wait for each other.
+- **One transaction at a time per `Context`.** `conn_mutex` serializes the transactions for
+  `build()`, `run()`, and `execute_substrait` on the shared connection. This does not make
+  concurrent mutation of the same `Fragment` safe.
 
 `run()` holds a query admission permit through execution and retirement. `build()` does not
 retain one. The FFI Context still serializes its connection; concurrent SQL admission does not
@@ -242,11 +298,37 @@ establish a concurrent streaming producer/consumer contract.
 |---|---|---|
 | `test/cpp/exec/test_stream_bind_catalog.cpp` | `[stream_bind_catalog]` | Catalog verbs |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
+| `test/cpp/exec/test_streaming_fragment.cpp` | `[isolated_context][streaming_fragment]` | Build during execution on another connection with the same input stream ID and different data (FRAG-19); unpin waits for planning, invalidates the plan, and a rebuilt fragment returns the expected rows (FRAG-20) |
+| `test/cpp/integration/test_pin_table_mvcc_update.cpp` | `[pin_table_mvcc_update]` | A guarded writer builds a fragment while maintenance waits for the writer to finish |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in
 `test/cpp/unittest.cpp` pauses the shared test environments around them.
+
+The opt-in `[fragment_plan_adoption]` test fails the allocation of the plan's shared
+control block on both the caller and worker threads. It first checks ownership without
+dereferencing a potentially destroyed sink. Run it separately on an unstripped Linux
+x86-64 GCC Release build with the default single query slot. The helper matches the
+return address of the one direct `operator new` call in `sirius_engine::initialize`.
+Recompute the address after each link. If the compiler emits a different sequence,
+the address check stops the command.
+
+```bash
+pixi run bash <<'SH'
+set -euo pipefail
+ut=build/release/test/cpp/sirius_unittest
+read -r start size < <(nm -SC --defined-only "$ut" |
+  awk '/ [Tt] sirius::sirius_engine::initialize\(/ && !/clone/ {print $1, $2}')
+pc=$(objdump -Cd --no-show-raw-insn --start-address="0x$start" \
+  --stop-address="$((16#$start + 16#$size))" "$ut" |
+  awk '/call.*operator new\(unsigned long\)/ {getline; sub(/:$/, "", $1); print $1}')
+[[ $pc =~ ^[[:xdigit:]]+$ ]]
+SIRIUS_HOST_FAULT_SHELL_RANGE="$pc:1" \
+  LD_PRELOAD="$PWD/build/release/libsirius_host_allocation_fault.so" \
+  "$ut" '[fragment_plan_adoption]'
+SH
+```
 
 ## Not yet ported
 

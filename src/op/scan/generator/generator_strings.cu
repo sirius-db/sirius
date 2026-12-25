@@ -23,6 +23,8 @@
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/utilities/bit.hpp>
 
+#include <cuda/memory_resource>
+
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -94,7 +96,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   // generate_batch has validated the column already; this guards direct callers.
   check_column(column);

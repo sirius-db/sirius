@@ -33,6 +33,7 @@
 #include <cuco/static_set.cuh>
 #include <cuco/storage.cuh>
 #include <cuda/dynamic_filter_fused_probe.cuh>
+#include <cuda/memory_resource>
 #include <cuda/sirius_rmm_cuco_allocator.cuh>
 #include <cuda/std/functional>
 #include <cuda/std/limits>
@@ -100,7 +101,7 @@ using set_storage = std::variant<set_owner<std::int32_t>,
 
 template <class KeyT>
 set_owner<KeyT> make_set(std::size_t capacity,
-                         rmm::device_async_resource_ref mr,
+                         ::cuda::mr::device_resource_ref mr,
                          cuda::stream_ref stream)
 {
   return set_owner<KeyT>(
@@ -118,7 +119,7 @@ template <class KeyT>
 set_owner<KeyT> build_set(membership_key_domain const& domain,
                           cudf::column_view const& keys,
                           std::size_t capacity,
-                          rmm::device_async_resource_ref mr,
+                          ::cuda::mr::device_resource_ref mr,
                           cuda::stream_ref stream)
 {
   auto set = make_set<KeyT>(capacity, mr, stream);
@@ -191,7 +192,7 @@ struct sirius_dynamic_in_list_filter::set_impl {
 
 sirius_dynamic_in_list_filter::sirius_dynamic_in_list_filter(cudf::column_view const& keys,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr)
+                                                             ::cuda::mr::device_resource_ref mr)
 {
   // Classifies, checks the DECIMAL128 fit, compacts null build keys out, and names the source
   // device; `build.compacted` stays alive until insert_async is queued on `stream`.
@@ -362,7 +363,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_in_list_filter::compute_mask(
   std::uint32_t const* prior_mask_words,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(probe, prior_mask_words, nullptr, device_id, stream, mr);
 }
@@ -372,7 +373,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_in_list_filter::compute_mask_if(
   cudf::column_view const& prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return compute_mask_impl(
     probe, nullptr, detail::checked_prior_keep(probe, prior_keep), device_id, stream, mr);
@@ -384,7 +385,7 @@ std::unique_ptr<cudf::column> sirius_dynamic_in_list_filter::compute_mask_impl(
   bool const* prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  ::cuda::mr::device_resource_ref mr) const
 {
   return detail::compute_membership_mask(_set.get(),
                                          _domain,
