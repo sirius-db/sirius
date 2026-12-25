@@ -172,8 +172,7 @@ TEST_CASE("LIMIT expansion optimizes only proven unordered input",
     duckdb::unique_ptr<sirius_physical_operator> plan =
       duckdb::make_uniq<sirius::op::sirius_physical_streaming_limit>(
         duckdb::vector<sirius::logical_type>{sirius::from_duckdb(duckdb::LogicalType::BIGINT)},
-        duckdb::BoundLimitNode::ConstantValue(7),
-        duckdb::BoundLimitNode::ConstantValue(2),
+        sirius::op::limit_spec{.limit = 7, .offset = 2},
         100,
         true);
     plan->set_physical_types({cudf::data_type{cudf::type_id::INT32}});
@@ -188,8 +187,8 @@ TEST_CASE("LIMIT expansion optimizes only proven unordered input",
       CHECK_FALSE(plan->is_source());
       CHECK(plan->children[0]->type == SiriusPhysicalOperatorType::INVALID);
       auto& limit = plan->Cast<sirius::op::sirius_physical_unordered_streaming_limit>();
-      CHECK(limit.limit_val.GetConstantValue() == 7);
-      CHECK(limit.offset_val.GetConstantValue() == 2);
+      CHECK(limit.spec.limit == 7);
+      CHECK(limit.spec.offset == 2);
     } else {
       REQUIRE(plan->type == SiriusPhysicalOperatorType::STREAMING_LIMIT);
       CHECK(plan->is_source());
@@ -207,11 +206,11 @@ TEST_CASE("LIMIT over a streaming source uses unordered execution",
   duckdb::Connection connection(db);
   sirius::planner::sirius_physical_plan_generator generator(*connection.context);
   duckdb::unique_ptr<sirius_physical_operator> plan =
-    duckdb::make_uniq<sirius_physical_streaming_limit>(duckdb::vector<sirius::logical_type>{},
-                                                       duckdb::BoundLimitNode::ConstantValue(7),
-                                                       duckdb::BoundLimitNode::ConstantValue(2),
-                                                       100,
-                                                       true);
+    duckdb::make_uniq<sirius_physical_streaming_limit>(
+      duckdb::vector<sirius::logical_type>{},
+      sirius::op::limit_spec{.limit = 7, .offset = 2},
+      100,
+      true);
   auto source = duckdb::make_uniq<sirius_physical_streaming_source>(
     duckdb::vector<sirius::logical_type>{},
     100,

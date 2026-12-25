@@ -1642,6 +1642,60 @@ TEST_CASE_METHOD(FooterAdmissionFixture,
   CHECK(footer_detail::footer_read_count() - before == 2);
 }
 
+TEST_CASE_METHOD(FooterAdmissionFixture,
+                 "Footer walk checks the files of a planning's repeated scans once",
+                 "[integration][gpu_execution][parquet_footer_statistics][footer_walk]")
+{
+  add_files(4);
+  int limit             = -1;
+  bool other_options    = false;
+  std::size_t inspected = 4 + 3, reads = 4;
+  std::optional<std::size_t> rows_of_four = 400, rows_of_three = 300;
+  SECTION("admitted") {}
+  SECTION("other reader options read their own")
+  {
+    other_options = true;
+    inspected     = 4 + 4 + 3;
+    reads         = 8;
+  }
+  SECTION("rejected")
+  {
+    limit         = 0;
+    inspected     = 1 + 1;
+    reads         = 0;
+    rows_of_four  = std::nullopt;
+    rows_of_three = std::nullopt;
+  }
+  local_limit(limit);
+  auto const visits = footer_detail::inspected_file_count();
+  auto const before = footer_detail::footer_read_count();
+  // A different projection keeps DuckDB from sharing the equal scans as one subplan.
+  auto second = scan({0, 1, 2, 3}, other_options);
+  second.replace(0, std::string("SELECT x").size(), "SELECT x + 1");
+  auto result = plan(scan({0, 1, 2, 3}) + " UNION ALL " + second + " UNION ALL " + scan({1, 2, 3}));
+  CHECK(footer_detail::inspected_file_count() - visits == inspected);
+  CHECK(footer_detail::footer_read_count() - before == reads);
+  std::vector<duckdb::LogicalGet const*> gets;
+  std::function<void(duckdb::LogicalOperator const&)> collect = [&](auto const& op) {
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+      gets.push_back(&op.template Cast<duckdb::LogicalGet>());
+    }
+    for (auto const& child : op.children) {
+      collect(*child);
+    }
+  };
+  collect(*result);
+  REQUIRE(gets.size() == 3);
+  std::vector<std::optional<std::size_t>> rows;
+  for (auto const* get : gets) {
+    rows.push_back(sirius::transparent::parquet_scan_row_count(*get));
+    auto const& bind = get->bind_data->Cast<duckdb::MultiFileBindData>();
+    CHECK(bind.file_options.column_statistics.IsNull() == !rows.back().has_value());
+  }
+  std::ranges::sort(rows);
+  CHECK(rows == std::vector<std::optional<std::size_t>>{rows_of_three, rows_of_four, rows_of_four});
+}
+
 TEST_CASE_METHOD(ParquetFilesFixture,
                  "Remote footer opens distinguish the inclusive default from unlimited admission",
                  "[integration][gpu_execution][parquet_footer_statistics][footer_defaults]")
@@ -2284,7 +2338,7 @@ TEST_CASE_METHOD(
     std::ranges::sort(paths);
     manifests.emplace(std::move(paths), sum);
   }
-  auto const* query        = number == 2 ? sirius::test::kTpchQ2 : sirius::test::kTpchQ20;
+  auto const query         = sirius::test::read_tpch_query_file(number == 2 ? 2 : 20);
   auto reference           = footer_query_ok(*con, query);
   auto const expected_rows = collect_rows(*reference);
   setup("SET gpu_execution=true");

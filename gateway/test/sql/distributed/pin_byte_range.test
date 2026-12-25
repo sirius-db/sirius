@@ -1,0 +1,78 @@
+# name: test/sql/distributed/pin_byte_range.test
+# description: a pin of a one-file table must not serve each worker's byte range of it whole
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+test-env SIRIUS_EXTENSION_PATH ../sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+set ignore_error_messages
+
+# One file of ten row groups: two workers split it by byte range, five row groups each.
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(0, 100000) t(i)) TO '{TEST_DIR}/pin_range_one.parquet' (ROW_GROUP_SIZE 10000, COMPRESSION UNCOMPRESSED);
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '{SIRIUS_EXTENSION_PATH}';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/pin_byte_range';
+
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19870, exchange_base_port := 27870) WHERE state = 'up';
+----
+2
+
+# Before any pin: each row once.
+query II
+FROM sirius_gateway_run('SELECT count(v), sum(v) FROM read_parquet(''{TEST_DIR}/pin_range_one.parquet'')');
+----
+100000	14999850000
+
+statement ok
+FROM sirius_gateway_run('CALL pin_table(''{TEST_DIR}/pin_range_one.parquet'', tier=''gpu'', name=''pin_range_one'')');
+
+# With the pin on both workers: still each row once.
+query II
+FROM sirius_gateway_run('SELECT count(v), sum(v) FROM read_parquet(''{TEST_DIR}/pin_range_one.parquet'')');
+----
+100000	14999850000
+
+# Each worker plans alone: the same answer.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query II
+FROM sirius_gateway_run('SELECT count(v), sum(v) FROM read_parquet(''{TEST_DIR}/pin_range_one.parquet'')');
+----
+100000	14999850000
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+statement ok
+FROM sirius_gateway_run('CALL unpin_table(''pin_range_one'')');
+
+query II
+FROM sirius_gateway_run('SELECT count(v), sum(v) FROM read_parquet(''{TEST_DIR}/pin_range_one.parquet'')');
+----
+100000	14999850000
+
+query I
+FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');
+----
+true
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0

@@ -26,6 +26,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -332,7 +333,7 @@ TEST_CASE("Arrow reader outputs retain one backing through publication and impor
     auto import         = [&](size_t i, auto const& input, auto& lane) {
       import_gate_scope scope(holds[i]);
       return import_arrow_host(
-        input->batch, program, lane, rmm::device_async_resource_ref{output_resource});
+        input->batch, program, lane, ::cuda::mr::device_resource_ref{output_resource});
     };
     outputs[0] = import(0, a, first_lane);
     REQUIRE(holds[0].await());

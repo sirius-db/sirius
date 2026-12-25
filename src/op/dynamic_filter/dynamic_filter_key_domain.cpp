@@ -23,6 +23,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <stdexcept>
@@ -117,7 +118,7 @@ cudf::data_type membership_rep_type(membership_key_domain const& domain) noexcep
 
 bool membership_build_fits_rep(cudf::column_view const& keys,
                                ::cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               ::cuda::mr::device_resource_ref mr)
 {
   auto const domain = classify_membership_key(keys.type());
   if (!domain.has_value()) { return false; }
@@ -210,7 +211,7 @@ std::optional<std::int64_t> host_integer(cudf::scalar const& value, ::cuda::stre
 
 std::optional<dynamic_filter_key_range> membership_key_range_of(cudf::column_view const& keys,
                                                                 ::cuda::stream_ref stream,
-                                                                rmm::device_async_resource_ref mr)
+                                                                ::cuda::mr::device_resource_ref mr)
 {
   auto const family = key_range_family(keys.type());
   if (!family.has_value()) { return std::nullopt; }
@@ -243,7 +244,7 @@ std::optional<dynamic_filter_key_range> membership_key_range_of(cudf::scalar con
 membership_build_keys prepare_membership_build(std::string_view filter_name,
                                                cudf::column_view const& keys,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   auto const prefix = std::string{filter_name};
   auto const domain = classify_membership_key(keys.type());

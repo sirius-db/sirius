@@ -69,6 +69,10 @@ target_sources(
           scan/table_scan/bound_read_view.cpp
           scan/table_scan/field_mapper.cpp
           scan/table_scan/parquet_physical_profile.cpp
+          scan/lake/lake_scan_catalog.cpp
+          scan/lake/lake_scan_outcome.cpp
+          scan/lake/lake_scan_request.cpp
+          scan/lake/lake_scan_validation.cpp
           scan/iceberg_metadata_reader.cpp
           scan/parquet_delete_reader.cpp
           scan/puffin_reader.cpp
@@ -97,6 +101,7 @@ target_sources(
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
           join_cross_schedule.cpp
+          join/match_tracker.cpp
           plan_snapshot.cpp
           plan_walk.cpp
           sirius_physical_hash_join.cpp
@@ -114,6 +119,7 @@ target_sources(
           sirius_physical_replicate.cpp
           sirius_physical_parquet_sink.cpp
           sirius_physical_result_collector.cpp
+          sirius_physical_arrow_result_collector.cpp
           sirius_physical_sort_key_sample.cpp
           sirius_physical_sort_partition.cpp
           sirius_physical_sort_sample.cpp
@@ -131,10 +137,12 @@ target_sources(
           aggregate/average.cu
           aggregate/wide_integer_sum.cu
           join/kept_build_marks.cu
+          join/match_bits.cu
           join/output_slices.cu
           join/probe_ranges.cu
           partition/crc32_partition_hash.cu
           replicate/gpu_replicate_impl.cu
+          right_join_build_matches.cu
           scan/equality_delete_mask.cu)
 
 add_subdirectory(scan/arrow)

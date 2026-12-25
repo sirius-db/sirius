@@ -31,6 +31,8 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 
 #include <algorithm>
@@ -55,7 +57,7 @@ struct test_row {
 std::unique_ptr<cudf::column> make_nullable_i32(
   std::vector<std::optional<std::int32_t>> const& vals,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                        static_cast<cudf::size_type>(vals.size()),
@@ -97,7 +99,7 @@ std::unique_ptr<cudf::column> make_nullable_i32(
 std::unique_ptr<cudf::table> make_test_table(std::vector<test_row> const& rows,
                                              bool partitioned,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::optional<std::int32_t>> ids;
   std::vector<std::optional<std::int32_t>> groups;

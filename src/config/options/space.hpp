@@ -163,9 +163,9 @@ struct disk_space_options : block_base<disk_space_options> {
       .fallback(ubytes(detail::disk_space_defaults().memory_capacity))
       .describe("maximum disk space for spill files")
       .build();
-  /// false: the spill files are always read and written through io_uring.
+  /// Sirius requires an explicit opt-in even when cuCascade allows GDS by default.
   config_option<bool> allow_gds = option<bool>("allow_gds")
-                                    .fallback(detail::disk_space_defaults().allow_gds)
+                                    .fallback(false)
                                     .describe("let spills use GPUDirect Storage where it is served")
                                     .build();
 

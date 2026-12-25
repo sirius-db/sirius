@@ -99,6 +99,16 @@ workflow.
 
 ## 4. Visualize
 
+Wait for the recording to finish before opening it. The native server and browser viewer
+validate each query, task, and data batch. If a sequence of state transitions is invalid or
+incomplete, the analyzer rejects the recording for that engine and reports the entity type
+and UUID.
+
+Recordings from older Quent versions may be incompatible. A single incompatible recording
+can prevent the analyzer server from discovering any engines in the same directory. Keep
+recordings with different schemas in separate directories by configuring
+`sirius.telemetry.output_directory` accordingly.
+
 Start the Quent analyzer server over the telemetry directory. The `quent` Pixi task runs the
 telemetry server with the UI enabled and defaults to `./telemetry_data` as the telemetry data directory:
 
@@ -123,6 +133,9 @@ pixi run -e browser quent-browser-bundle /path/to/telemetry_data out.quent-brows
 The input directory should have data from exactly one engine. If you have telemetry from
 multiple runs, move each into its own directory before converting.
 
+The converter refuses to overwrite an existing bundle. To replace it, append `-- --force`
+to the Pixi command. The viewer validates the recorded state transitions when it opens the bundle.
+
 See the [browser crate README](../../rust/crates/telemetry/browser/README.md#hosting-guidance)
 for the analyzer build and hosting contract.
 
@@ -131,14 +144,17 @@ for the analyzer build and hosting contract.
 **Default view** — the query plan on the left and the per-resource execution timeline
 (executor threads, task-manager loops, task queues) on the right.
 
-Resources are grouped into a collapsible tree by GPU device: each `gpu-N` group (declared once per
-GPU at engine startup) contains per-thread-type buckets (`executor_thread`,
-`task_manager_loop_thread`) plus that executor's task queue, and a `shared` group under the engine
-holds threads with no single GPU (e.g. the task-scheduler thread). The tree shape is entirely
-data-driven via each resource's `parent_group_id`; to inspect it offline run:
+The schema assigns memory spaces, channels, task queues, and thread groups to a worker.
+The analyzer uses their optional GPU references to group them under the corresponding
+`gpu-N` device in the timeline. Resources without a GPU reference stay under the worker.
+For example, the task scheduler runs in the worker's `shared-thread-group`.
+
+To inspect the tree offline, set `CONTEXT_DIR` to the UUID-named directory under
+`output_directory` that contains the engine initialization event. From the repository root, run:
 
 ```bash
-pixi run bash -c "cd rust && cargo run -p sirius-telemetry-analyzer --example print_resource_tree -- <output_dir>/<session_uuid>"
+pixi run cargo run --manifest-path rust/Cargo.toml -p sirius-telemetry-analyzer \
+  --example print_resource_tree -- "$CONTEXT_DIR"
 ```
 
 ![Quent standard view](quent-screenshots/standard.png)

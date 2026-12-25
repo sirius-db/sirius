@@ -24,6 +24,7 @@
 #include <planner/sirius_physical_plan_generator.hpp>
 #include <sirius_context.hpp>
 #include <transparent/sirius_optimizer_extension.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
@@ -64,6 +65,48 @@ std::uint64_t run_plan_fingerprint(duckdb::Connection& con, std::string const& s
 }
 
 }  // namespace
+
+TEST_CASE("distributed self-joins distinguish a build side swap even with identical scans",
+          "[planner][distributed][build_side_choice]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  sirius::test::scratch_dir scratch{"describe_self_join"};
+  auto const file = scratch.file_literal("rows.parquet");
+  auto con        = sirius::test::g_integration_env->make_connection();
+  run_ok(con, "SET gpu_execution = false");
+  run_ok(
+    con,
+    "COPY (SELECT range % 10 AS k, range AS v FROM range(100)) TO " + file + " (FORMAT PARQUET)");
+  sirius::test::disabled_optimizers_guard shape{
+    con, "statistics_propagation,join_order,build_side_probe_side"};
+  sirius::test::scoped_sirius_setting no_dynamic_filter{con, "enable_dynamic_filter", false};
+  run_ok(con, "SET sirius_exchange_worker = 0");
+  run_ok(con, "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'");
+
+  // Force the same physical shape in both cases. A filter on a moves to the build in a
+  // swap, while a filter on b is already there. The original side matters for agreement.
+  auto const describe = [&](std::string const& side) {
+    auto const scan = "read_parquet(" + file + ", explicit_cardinality=100000000000)";
+    auto const sql  = "SELECT sum(a.v - b.v) FROM " + scan + " a JOIN " + scan +
+                     " b ON a.k = b.k WHERE " + side + ".v < 8";
+    auto const value = run_ok(con,
+                              "SELECT description FROM sirius_worker_describe(" +
+                                sirius::test::sql_literal(sql) + ")")
+                         ->Fetch()
+                         ->GetValue(0, 0);
+    return sirius::planner::decode(duckdb::StringValue::Get(value));
+  };
+  auto swapped    = describe("a");
+  auto const kept = describe("b");
+  REQUIRE(swapped.joins.size() == 1);
+  REQUIRE(swapped.scans.size() == 2);
+  CHECK(swapped.scans[0] == swapped.scans[1]);
+  CHECK(swapped == describe("a"));
+  CHECK(swapped.fingerprint != kept.fingerprint);
+  swapped.fingerprint = kept.fingerprint;
+  CHECK(swapped == kept);
+}
 
 TEST_CASE("sirius_worker_describe describes the plan that the statement runs",
           "[planner][distributed]")

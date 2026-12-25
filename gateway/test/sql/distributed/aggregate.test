@@ -29,6 +29,10 @@ COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(100000, 15
 statement ok
 COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(150000, 200000) t(i)) TO '{TEST_DIR}/distributed_aggregate_fact_3.parquet';
 
+statement ok
+COPY (SELECT i::INTEGER AS x, 99::BIGINT AS file_row_number FROM range(3) t(i))
+TO '{TEST_DIR}/distributed_aggregate_rows.parquet' (FORMAT PARQUET, FIELD_IDS {x: 10, file_row_number: 11});
+
 # The runner's own DuckDB reads the same files: its answers are the expected ones.
 statement ok
 CREATE VIEW fact AS FROM read_parquet('{TEST_DIR}/distributed_aggregate_fact_*.parquet');
@@ -88,6 +92,24 @@ FROM sirius_gateway_run('SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GR
 
 query III rowsort filtered
 SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d;
+----
+
+# The schema hides the stored 99 and the scan generates row numbers 0, 1 and 2 in its place.
+# Each worker reads one copy, so each group passes HAVING only after the counts are merged.
+query II rowsort row_numbers
+FROM sirius_gateway_run('SELECT file_row_number, count(*)
+    FROM read_parquet([''{TEST_DIR}/distributed_aggregate_rows.parquet'', ''{TEST_DIR}/distributed_aggregate_rows.parquet''],
+        schema = MAP {10: {name: ''x'', type: ''INTEGER'', default_value: NULL}},
+        file_row_number = true, hive_partitioning = false)
+    GROUP BY file_row_number HAVING count(*) > 1');
+----
+
+query II rowsort row_numbers
+SELECT file_row_number, count(*)
+FROM read_parquet(['{TEST_DIR}/distributed_aggregate_rows.parquet', '{TEST_DIR}/distributed_aggregate_rows.parquet'],
+    schema = MAP {10: {name: 'x', type: 'INTEGER', default_value: NULL}},
+    file_row_number = true, hive_partitioning = false)
+GROUP BY file_row_number HAVING count(*) > 1;
 ----
 
 # The queries ran as distributed plans: worker 0 joined the exchange.

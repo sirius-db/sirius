@@ -15,9 +15,12 @@
  */
 
 #include "catch.hpp"
+#include "cuda/gpu_completion.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "exec/query_lifecycle_registry.hpp"
 #include "helper/type_conversions.hpp"
+#include "log/logging.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/held_gpu_memory.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -27,6 +30,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "pipeline/completion_handler.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/pipeline_memory_history.hpp"
@@ -56,15 +60,25 @@
 #include <planner/late_mat_plan_pass.hpp>
 #include <scan_manager/sirius_scan_manager.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
+#include <source_location>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -171,6 +185,29 @@ class prepare_oom_input : public sirius::op::operator_data {
       throw sirius::memory::host_staging_out_of_memory("injected HOST staging OOM");
     }
     throw rmm::out_of_memory("injected prepare OOM");
+  }
+
+ private:
+  bool host_staging_;
+};
+
+/// Input whose row-preserving replacement fails. That is the last step of a deferred-column
+/// restore, so the failure leaves the restore as one of its own allocations or copies would: a
+/// shortage of pinned HOST staging with @p host_staging, of GPU memory otherwise.
+class restore_oom_input : public sirius::op::pipelineable_operator_data {
+ public:
+  restore_oom_input(std::vector<std::shared_ptr<cucascade::data_batch>> batches, bool host_staging)
+    : pipelineable_operator_data(std::move(batches)), host_staging_(host_staging)
+  {
+  }
+
+  [[nodiscard]] std::unique_ptr<sirius::op::pipelineable_operator_data>
+  with_batches_preserving_rows(std::vector<std::shared_ptr<cucascade::data_batch>>) const override
+  {
+    if (host_staging_) {
+      throw sirius::memory::host_staging_out_of_memory("injected HOST staging OOM");
+    }
+    throw rmm::out_of_memory("injected restore OOM");
   }
 
  private:
@@ -1111,6 +1148,71 @@ TEST_CASE(
 }
 
 // ---------------------------------------------------------------------------
+// Test: an input whose port opted out of GPU materialization runs through the task where it is.
+//
+// The task's bookkeeping around execute() (the per-operator data log, the output schema check)
+// must not assume a GPU table.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("gpu_pipeline_task runs an operator over a host batch left in its tier",
+          "[gpu_pipeline_task][history][residency_policy_e2e]")
+{
+  constexpr std::size_t kNumRows = 1000;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  rmm::cuda_stream stream, stream_data_init;
+  auto input_batch = f.create_host_data_batch(kNumRows, stream_data_init);
+  // Output checks take a read lock while the task still holds the input lock.
+  auto output_batch = f.create_host_data_batch(kNumRows, stream_data_init);
+
+  for (bool emit_host_output : {false, true}) {
+    INFO("operator emits a host batch: " << emit_host_output);
+    auto ctx = create_pipeline_context();
+    std::optional<std::size_t> rows_seen;
+    ctx.stub_op->on_execute = [&](const sirius::op::operator_data& input, ::cuda::stream_ref) {
+      auto& pipelineable = dynamic_cast<const sirius::op::pipelineable_operator_data&>(input);
+      std::vector<cucascade::read_only_data_batch> transient;
+      auto const batches = pipelineable.read_only_batch_view(transient);
+      REQUIRE(batches.size() == 1);
+      CHECK(batches[0].get_current_tier() == cucascade::memory::Tier::HOST);
+      rows_seen = sirius::representation_num_rows(batches[0].get_data());
+      std::vector<std::shared_ptr<cucascade::data_batch>> output;
+      if (emit_host_output) { output.push_back(output_batch); }
+      return std::make_unique<sirius::op::pipelineable_operator_data>(std::move(output));
+    };
+    auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+      ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+    auto op_data = std::make_unique<sirius::op::pipelineable_operator_data>(
+      std::vector<std::shared_ptr<cucascade::data_batch>>{input_batch});
+    op_data->set_materialize_on_gpu(false);
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      /*task_id=*/1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(op_data)),
+      global_state);
+    auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+    auto reservation = f.manager->request_reservation(
+      cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, 1ULL << 20);
+    REQUIRE(reservation != nullptr);
+    auto* ls =
+      dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(task->local_state());
+    REQUIRE(ls != nullptr);
+    ls->set_reservation(std::move(reservation), info);
+    advance_to_reserving(*task);
+
+    REQUIRE_NOTHROW(task->execute(stream));
+    CHECK(rows_seen == std::optional<std::size_t>{kNumRows});
+    task.reset();
+    CHECK(input_batch->to_read_only().get_current_tier() == cucascade::memory::Tier::HOST);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Test: a prepare OOM resumes at the attempt's current start index.
 //
 // prepare_for_processing runs before any operator in this attempt, so the input
@@ -1441,6 +1543,11 @@ TEST_CASE("gpu_pipeline_task does not reschedule dynamic filter cleanup with unj
   REQUIRE(local != nullptr);
   local->set_reservation(std::move(reservation), info);
   advance_to_reserving(*task);
+  sirius::gpu_completion_test_hooks completion_hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> retained_inputs;
+  completion_hooks.retain = [&](void* owner, void (*destroy)(void*)) {
+    retained_inputs.emplace_back(owner, destroy);
+  };
   REQUIRE_THROWS_AS(task->execute(stream), sirius::unjoined_gpu_work);
   REQUIRE(execute_calls == 1);
   REQUIRE(sink_calls == 0);
@@ -1454,6 +1561,7 @@ TEST_CASE("gpu_pipeline_task does not reschedule dynamic filter cleanup with unj
                   .has_value());
   task.reset();
   REQUIRE_FALSE(batch->try_to_mutable().has_value());
+  retained_inputs.clear();
   retained.reset();
   REQUIRE(batch->try_to_mutable().has_value());
 }
@@ -1567,6 +1675,9 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
     FAIL("prepare OOM must reschedule the task");
   } catch (sirius::pipeline::oom_reschedule_exception& ex) {
     CHECK(ex.get_resume_operator_index() == 0);
+    // The type tells the executor whether the task's GPU memory was short.
+    CHECK((dynamic_cast<sirius::pipeline::host_staging_reschedule_exception*>(&ex) != nullptr) ==
+          host_staging);
     CHECK(ex.release_intermediate_data().get() == installed);
   }
   if (host_staging) {
@@ -1575,6 +1686,110 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
   } else {
     CHECK(local->get_retry_reservation_floor() >= 2 * reservation_bytes);
     CHECK(global->get_memory_history().size() == history_before + 1);
+  }
+}
+
+// The restore of deferred columns copies from another GPU through the same pinned HOST staging.
+// It runs before the operator that reads the columns and before the sink, and a shortage there is
+// handled as in prepare: retried, with the retry floor and the memory history left alone.
+TEST_CASE("gpu_pipeline_task restore HOST staging OOM retries without growing the GPU reservation",
+          "[gpu_pipeline_task][late_mat][prepare_oom_resume]")
+{
+  constexpr std::size_t kPinRows         = 16;
+  constexpr std::size_t kBatchRows       = 8;
+  constexpr std::size_t kReservationSize = 1ULL * 1024 * 1024;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  auto const host_staging = GENERATE(true, false);
+  auto const at_sink      = GENERATE(false, true);
+  CAPTURE(host_staging, at_sink);
+
+  rmm::cuda_stream stream;
+  deferral_test_pin pin(kPinRows, stream);
+  auto ctx = create_pipeline_context();
+  REQUIRE(sirius::planner::install_deferral(
+    *ctx.stub_source,
+    *ctx.stub_op,
+    sirius::late_mat::make_defer_pair(
+      deferred_schema(), {0, 1}, deferred_schema(), {0, 1}, {pin.origin(0), pin.origin(1)})));
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto* const global = global_state.get();
+
+  // The task starts at the operator that restores, or at the sink sentinel, where only the
+  // sink-side restore runs.
+  auto const operators   = ctx.pipeline->get_operators();
+  std::size_t port_index = operators.size();
+  for (std::size_t i = 0; i < operators.size(); ++i) {
+    if (&operators[i].get() == ctx.stub_op.get()) { port_index = i; }
+  }
+  REQUIRE(port_index < operators.size());
+  auto const start_index = at_sink ? operators.size() : port_index;
+
+  auto input = std::make_unique<restore_oom_input>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{
+      make_riding_batch(kBatchRows, kPinRows, f.gpu_space, stream)},
+    host_staging);
+  auto* const installed = input.get();
+  auto state = std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input),
+                                                                                 start_index);
+  auto* const local = state.get();
+  auto task         = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    /*task_id=*/1,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::move(state),
+    std::move(global_state));
+
+  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto reservation = f.manager->request_reservation(
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, kReservationSize);
+  REQUIRE(reservation != nullptr);
+  auto const reservation_bytes = reservation->size();
+  local->set_reservation(std::move(reservation), info);
+  auto const history_before = global->get_memory_history().size();
+
+  advance_to_reserving(*task);
+  if (at_sink && host_staging) {
+    const bool fail_cleanup = GENERATE(false, true);
+    CAPTURE(fail_cleanup);
+    if (fail_cleanup) {
+      sirius::gpu_completion_test_hooks hooks;
+      std::vector<std::unique_ptr<void, void (*)(void*)>> owners;
+      // The restore retires its partial output first. Fail the task's wait before rescheduling.
+      int waits  = 0;
+      hooks.fail = [&](auto point) {
+        return point == sirius::gpu_completion_point::failure && ++waits == 2;
+      };
+      hooks.retain = [&](void* ptr, void (*destroy)(void*)) { owners.emplace_back(ptr, destroy); };
+      CHECK_THROWS_AS(task->execute(stream), sirius::unjoined_gpu_work);
+      CHECK(std::any_of(
+        owners.begin(), owners.end(), [&](auto const& owner) { return owner.get() == installed; }));
+      owners.clear();
+      f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>()
+        ->reset_stream_reservation(stream);
+      return;
+    }
+  }
+  try {
+    task->execute(stream);
+    FAIL("a failed restore must reschedule the task");
+  } catch (sirius::pipeline::oom_reschedule_exception& ex) {
+    CHECK(ex.get_resume_operator_index() == start_index);
+    CHECK((dynamic_cast<sirius::pipeline::host_staging_reschedule_exception*>(&ex) != nullptr) ==
+          host_staging);
+    CHECK(ex.release_intermediate_data().get() == installed);
+  }
+  if (host_staging) {
+    CHECK(local->get_retry_reservation_floor() == 0);
+    CHECK(global->get_memory_history().size() == history_before);
+  } else {
+    // A GPU OOM is recorded at both places; only the operator loop raises the floor.
+    CHECK(global->get_memory_history().size() == history_before + 1);
+    if (!at_sink) { CHECK(local->get_retry_reservation_floor() >= 2 * reservation_bytes); }
   }
 }
 
@@ -2370,4 +2585,440 @@ TEST_CASE(
   }
   retry.reset();
   REQUIRE(source_lifetime.expired());
+}
+
+TEST_CASE("GPU task retains live data when completion cannot be confirmed",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  // Prepare, operator completion, operator OOM cleanup, sink completion and sink OOM cleanup.
+  auto mode = GENERATE(0, 1, 2, 3, 4);
+  CAPTURE(mode);
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto ctx    = create_pipeline_context();
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto batch                                 = f.create_gpu_data_batch(8, stream);
+  std::weak_ptr<cucascade::data_batch> input = batch;
+  std::weak_ptr<cucascade::data_batch> output;
+  int calls = 0;
+  int sinks = 0;
+  ctx.stub_op->on_execute =
+    [&](auto const&, ::cuda::stream_ref task_stream) -> std::unique_ptr<sirius::op::operator_data> {
+    ++calls;
+    if (mode == 2) throw rmm::out_of_memory("operator failed after submitting work");
+    auto result = f.create_gpu_data_batch(8, task_stream);
+    output      = result;
+    return std::make_unique<sirius::op::pipelineable_operator_data>(
+      std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(result)});
+  };
+  ctx.stub_op->on_sink = [&](auto const&, ::cuda::stream_ref) {
+    ++sinks;
+    if (mode == 4) throw rmm::out_of_memory("sink failed after submitting work");
+  };
+  auto task = create_pipeline_task(f, global, std::move(batch), 1ULL << 20, 1);
+  sirius::gpu_completion_test_hooks hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> owners;
+  using enum sirius::gpu_completion_point;
+  auto const expected_point = mode == 0   ? prepare
+                              : mode == 1 ? execute
+                              : mode == 3 ? sink
+                                          : failure;
+  hooks.status              = [expected_point](auto point) {
+    return point == expected_point ? cudaErrorIllegalAddress : cudaSuccess;
+  };
+  hooks.retain = [&](void* owner, void (*destroy)(void*)) { owners.emplace_back(owner, destroy); };
+  try {
+    task->execute(stream);
+    FAIL("expected unconfirmed completion");
+  } catch (sirius::unjoined_gpu_work const& error) {
+    CHECK(error.error_code() == cudaErrorIllegalAddress);
+    CHECK(error.point() == expected_point);
+    if (mode == 2)
+      CHECK(std::string(error.prior_error()).find("operator failed") != std::string::npos);
+    if (mode == 4) CHECK(std::string(error.prior_error()).find("sink failed") != std::string::npos);
+  }
+  REQUIRE(hooks.joined);
+  REQUIRE_FALSE(owners.empty());
+  CHECK(calls == (mode == 0 ? 0 : 1));
+  CHECK(sinks == (mode >= 3 ? 1 : 0));
+  if (mode <= 2) CHECK_FALSE(input.expired());
+  if (mode == 1 || mode >= 3) CHECK_FALSE(output.expired());
+  CHECK(global->get_memory_history().size() == 0);
+  // The injected failure follows a successful real wait, so tests may explicitly reclaim it.
+  owners.clear();
+  f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>()
+    ->reset_stream_reservation(stream);
+  task.reset();
+  CHECK(input.expired());
+  CHECK(output.expired());
+}
+
+TEST_CASE("GPU task keeps the cause nested in an operator's unjoined error",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto ctx    = create_pipeline_context();
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto batch = f.create_gpu_data_batch(8, stream);
+  // Accumulation cleanup reports unjoined work this way, with the original failure nested.
+  ctx.stub_op->on_execute = [](auto const&,
+                               ::cuda::stream_ref) -> std::unique_ptr<sirius::op::operator_data> {
+    try {
+      throw std::runtime_error("accumulation failed");
+    } catch (...) {
+      std::throw_with_nested(sirius::unjoined_gpu_work{});
+    }
+  };
+  auto task = create_pipeline_task(f, global, std::move(batch), 1ULL << 20, 1);
+  sirius::gpu_completion_test_hooks hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> owners;
+  hooks.retain = [&](void* owner, void (*destroy)(void*)) { owners.emplace_back(owner, destroy); };
+  try {
+    task->execute(stream);
+    FAIL("expected unconfirmed completion");
+  } catch (sirius::unjoined_gpu_work const& error) {
+    try {
+      std::rethrow_if_nested(error);
+      FAIL("the nested cause was dropped");
+    } catch (std::runtime_error const& cause) {
+      CHECK(std::string(cause.what()) == "accumulation failed");
+    }
+  }
+  REQUIRE_FALSE(owners.empty());
+  owners.clear();
+  f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>()
+    ->reset_stream_reservation(stream);
+  task.reset();
+}
+
+TEST_CASE("GPU task parked behind a retained reader stops with its query",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  using namespace std::chrono_literals;
+  // A diagnostic sink that throws must not replace the stopped wait.
+  bool const sink_throws = GENERATE(false, true);
+  CAPTURE(sink_throws);
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream, stream_data_init;
+  auto batch = f.create_host_data_batch(8, stream_data_init);
+  // A sibling input whose GPU completion was never confirmed keeps its shared lock, so this
+  // task's in-place upgrade to the GPU cannot take the exclusive one.
+  std::optional<cucascade::read_only_data_batch> retained = batch->to_read_only();
+
+  auto ctx    = create_pipeline_context();
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto completion = std::make_shared<sirius::pipeline::completion_handler>();
+  global->set_completion_handler(completion);
+  int calls               = 0;
+  ctx.stub_op->on_execute = [&](auto const&,
+                                ::cuda::stream_ref) -> std::unique_ptr<sirius::op::operator_data> {
+    ++calls;
+    return nullptr;
+  };
+  auto task = create_pipeline_task(f, global, batch, 1ULL << 20, 1);
+
+  // Every ERROR logged while the stopped task unwinds, at any layer.
+  class error_sink : public sirius::log::sink {
+   public:
+    void set_level(sirius::log::level) override {}
+    explicit error_sink(bool throws) : throws(throws) {}
+    bool should_log(sirius::log::level level) const override
+    {
+      return level == sirius::log::level::error || level == sirius::log::level::debug;
+    }
+    void log(sirius::log::level level,
+             const std::source_location&,
+             std::string_view message) override
+    {
+      if (level == sirius::log::level::debug) {
+        // Only the operator layer's diagnostic, not the task layer's.
+        if (message.find("pipelineable_operator_data: stopped preparing batch") ==
+            std::string_view::npos) {
+          return;
+        }
+        ++operator_debug;
+        if (throws) {
+          ++thrown;
+          throw std::runtime_error("diagnostic sink failed");
+        }
+        return;
+      }
+      std::lock_guard lock(mutex);
+      errors += std::string(message) + "\n";
+    }
+    bool flush() override { return true; }
+    bool const throws;
+    std::atomic<int> operator_debug{0}, thrown{0};
+    std::string logged()
+    {
+      std::lock_guard lock(mutex);
+      return errors;
+    }
+
+   private:
+    std::mutex mutex;
+    std::string errors;
+  };
+  auto previous_sink = sirius::log::get_sink();
+  auto sink          = std::make_shared<error_sink>(sink_throws);
+  sirius::log::set_sink(sink);
+  struct restore_sink {
+    std::shared_ptr<sirius::log::sink> previous;
+    ~restore_sink() { sirius::log::set_sink(previous); }
+  } restore{previous_sink};
+
+  auto run = std::async(std::launch::async, [&] { task->execute(stream); });
+  CHECK(run.wait_for(100ms) == std::future_status::timeout);
+  // The query fails elsewhere, as it does when the sibling reports unconfirmed completion.
+  completion->report_error("query failed in another task");
+  auto const status = run.wait_for(5s);
+  // Unblock a regressed implementation before its thread leaves the fixture.
+  if (status != std::future_status::ready) { retained.reset(); }
+  REQUIRE(status == std::future_status::ready);
+  CHECK_THROWS_AS(run.get(), sirius::wait_stopped);
+  CHECK(calls == 0);
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_ERROR
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_DEBUG
+  // The operator layer logged its diagnostic once. When the sink threw there, the task above
+  // still received wait_stopped, not the logging error.
+  CHECK(sink->operator_debug.load() == 1);
+  CHECK(sink->thrown.load() == (sink_throws ? 1 : 0));
+#endif
+  CHECK(sink->logged().find("Unknown error in prepare_for_processing") == std::string::npos);
+  // The query already has its error; no layer reports the stopped wait as another one.
+  // Unrelated ERROR lines, such as this direct call's missing executor telemetry, do not count.
+  INFO(sink->logged());
+  CHECK(sink->logged().find("the query stopped while another reader held the batch") ==
+        std::string::npos);
+#endif
+  // The stopped task released nothing that the reader still depends on.
+  REQUIRE(retained.has_value());
+  CHECK(retained->get_current_tier() == cucascade::memory::Tier::HOST);
+  retained.reset();
+  task.reset();
+}
+
+TEST_CASE("scan read retirement records its wait on the prepared error",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  namespace detail = sirius::op::scan::detail;
+  // The real wait succeeds and the join is only reported as failed, so the owner can be kept
+  // and destroyed by the test.
+  struct reported_failure {
+    std::unique_ptr<int> kept;
+    bool fails_join(bool) noexcept { return true; }
+    void retain(std::unique_ptr<int>& state) noexcept { kept = std::move(state); }
+  } faults;
+  rmm::cuda_stream stream;
+  auto const prepared = detail::prepare_unjoined_failure();
+  auto state          = std::make_unique<int>(7);
+  try {
+    detail::retire_reads(state, stream, prepared, faults, false);
+    FAIL("expected unconfirmed completion");
+  } catch (sirius::unjoined_gpu_work const& error) {
+    CHECK(error.point() == sirius::gpu_completion_point::scan_read);
+    // No CUDA status is invented for a wait that succeeded.
+    CHECK(error.error_code() == cudaSuccess);
+  }
+  REQUIRE(faults.kept);
+  CHECK(*faults.kept == 7);
+
+  // A failed wait records its status on the prepared error instead of creating a new one.
+  auto const failed = detail::prepare_unjoined_failure();
+  sirius::exec::query_lifecycle_registry registry;
+  auto id = sirius::make_query_id(1);
+  registry.open_query(id);
+  try {
+    sirius::rethrow_unjoined(
+      failed, cudaErrorIllegalAddress, sirius::gpu_completion_point::scan_read);
+    FAIL("expected unconfirmed completion");
+  } catch (sirius::unjoined_gpu_work const& error) {
+    CHECK(error.point() == sirius::gpu_completion_point::scan_read);
+    CHECK(error.error_code() == cudaErrorIllegalAddress);
+    // Report what propagated, as production does; it need not be the prepared object.
+    REQUIRE(registry.report_failure(std::current_exception(), id));
+  }
+  CHECK(registry.runtime_failure_message().find("scan read") != std::string::npos);
+  CHECK(registry.runtime_failure_message().find("cudaErrorIllegalAddress") != std::string::npos);
+}
+
+TEST_CASE("bytes_to_materialize_input skips inputs that do not materialize on GPU",
+          "[gpu_pipeline_task][history][residency_policy]")
+{
+  constexpr std::size_t kInputNumRows = 1024;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+
+  rmm::cuda_stream stream;
+  auto make_local_state = [](std::shared_ptr<cucascade::data_batch> batch, bool materialize) {
+    auto input = std::make_unique<sirius::op::pipelineable_operator_data>(
+      std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(batch)});
+    input->set_materialize_on_gpu(materialize);
+    return std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input));
+  };
+
+  SECTION("HOST input that materializes counts its upload size")
+  {
+    auto batch = f.create_host_data_batch(kInputNumRows, stream);
+    std::size_t materialization_bytes;
+    {
+      auto ro               = batch->to_read_only();
+      materialization_bytes = sirius::peak_materialization_bytes(ro.get_data());
+    }
+    REQUIRE(materialization_bytes > 0);
+
+    auto local_state = make_local_state(batch, true);
+    CHECK(local_state->get_estimated_bytes_to_materialize_input(nullptr) == materialization_bytes);
+    CHECK(local_state->get_estimated_bytes_to_materialize_input(f.gpu_space) ==
+          materialization_bytes);
+  }
+
+  SECTION("HOST input left in place counts nothing")
+  {
+    auto local_state = make_local_state(f.create_host_data_batch(kInputNumRows, stream), false);
+    CHECK(local_state->get_estimated_bytes_to_materialize_input(nullptr) == 0);
+    CHECK(local_state->get_estimated_bytes_to_materialize_input(f.gpu_space) == 0);
+  }
+
+  SECTION("GPU input in another memory space left in place counts nothing")
+  {
+    // The fixture has one GPU space, so the host space stands in for the other target: the
+    // estimator only compares memory space ids.
+    auto batch = f.create_gpu_data_batch(kInputNumRows, stream);
+    REQUIRE(f.host_space->get_id() != f.gpu_space->get_id());
+    CHECK(make_local_state(batch, true)->get_estimated_bytes_to_materialize_input(f.host_space) >
+          0);
+    CHECK(make_local_state(batch, false)->get_estimated_bytes_to_materialize_input(f.host_space) ==
+          0);
+  }
+
+  SECTION("reservation size info carries no materialization bytes")
+  {
+    auto ctx          = create_pipeline_context();
+    auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+      ctx.pipeline, sirius::test::make_test_telemetry_context());
+    auto batch       = f.create_host_data_batch(kInputNumRows, stream);
+    auto create_task = [&](bool materialize, int task_id) {
+      return std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+        task_id,
+        std::vector<cucascade::shared_data_repository*>{},
+        make_local_state(batch, materialize),
+        global_state);
+    };
+
+    auto const materialized = create_task(true, 1)->get_estimated_reservation_size_info(nullptr);
+    auto const in_place     = create_task(false, 2)->get_estimated_reservation_size_info(nullptr);
+    REQUIRE(materialized.bytes_to_materialize_input > 0);
+    CHECK(in_place.bytes_to_materialize_input == 0);
+    CHECK(in_place.input_basis == materialized.input_basis);
+    CHECK(in_place.peak_memory_estimate == materialized.peak_memory_estimate);
+    CHECK(in_place.reservation_size ==
+          materialized.reservation_size - materialized.bytes_to_materialize_input);
+  }
+}
+
+TEST_CASE("an operator that restores deferred columns takes its input on the GPU",
+          "[gpu_pipeline_task][history][residency_policy][late_mat]")
+{
+  constexpr std::size_t kPinRows   = 1024;
+  constexpr std::size_t kBatchRows = 256;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  rmm::cuda_stream stream;
+  deferral_test_pin pin(kPinRows, stream);
+
+  // A port that leaves its input in place; with a deferral the operator restores columns from
+  // that input, which reads it as a GPU table.
+  const bool restores = GENERATE(false, true);
+  CAPTURE(restores);
+  auto ctx = create_pipeline_context();
+  cucascade::shared_data_repository repo;
+  auto port  = std::make_unique<sirius::op::sirius_physical_operator::port>();
+  port->type = sirius::op::MemoryBarrierType::PIPELINE;
+  port->repo = &repo;
+  port->residency.materialize_inputs_on_gpu = false;
+  ctx.stub_op->add_port("default", std::move(port));
+  if (restores) {
+    auto pair = sirius::late_mat::make_defer_pair(deferred_schema(),
+                                                  /*scan_positions=*/{0, 1},
+                                                  deferred_schema(),
+                                                  /*port_positions=*/{0, 1},
+                                                  {pin.origin(0), pin.origin(1)},
+                                                  cudf::type_id::UINT64);
+    REQUIRE(pair.valid());
+    REQUIRE(sirius::planner::install_deferral(*ctx.stub_source, *ctx.stub_op, std::move(pair)));
+  }
+  repo.add_data_batch(make_riding_batch(kBatchRows, kPinRows, f.gpu_space, stream));
+
+  auto input = ctx.stub_op->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  auto const* pipelineable =
+    dynamic_cast<const sirius::op::pipelineable_operator_data*>(input.get());
+  REQUIRE(pipelineable != nullptr);
+  CHECK(pipelineable->materializes_on_gpu() == restores);
+}
+
+TEST_CASE("restoring deferred columns from an input left in place names the operator",
+          "[gpu_pipeline_task][history][residency_policy][late_mat]")
+{
+  constexpr std::size_t kPinRows   = 16;
+  constexpr std::size_t kBatchRows = 8;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  rmm::cuda_stream stream;
+  deferral_test_pin pin(kPinRows, stream);
+  auto ctx = create_pipeline_context();
+  REQUIRE(sirius::planner::install_deferral(
+    *ctx.stub_source,
+    *ctx.stub_op,
+    sirius::late_mat::make_defer_pair(
+      deferred_schema(), {0, 1}, deferred_schema(), {0, 1}, {pin.origin(0), pin.origin(1)})));
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+  // What an operator that builds its own input must not do: leave the input of a restore in
+  // place. The batch is in host memory, so the restore cannot read it as a GPU table.
+  auto in_place = std::make_unique<sirius::op::pipelineable_operator_data>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{
+      f.create_host_data_batch(kBatchRows, stream)});
+  in_place->set_materialize_on_gpu(false);
+
+  // Resume at the sink sentinel: only the sink-side restoration runs.
+  auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    2,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+      std::move(in_place), ctx.pipeline->get_operators().size()),
+    global);
+  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto reservation = f.manager->request_reservation(
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, 1ULL << 20);
+  REQUIRE(reservation != nullptr);
+  auto* local =
+    dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(task->local_state());
+  REQUIRE(local != nullptr);
+  local->set_reservation(std::move(reservation), info);
+  advance_to_reserving(*task);
+  REQUIRE_THROWS_WITH(task->execute(stream),
+                      Catch::Matchers::ContainsSubstring("stub_operator") &&
+                        Catch::Matchers::ContainsSubstring("must take its task input on the GPU"));
 }

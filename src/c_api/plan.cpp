@@ -2,7 +2,7 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "io/s3/scope_policy.hpp"
-#include "sirius/exception.hpp"
+#include "sirius/message_exception.hpp"
 
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
@@ -143,6 +143,9 @@ std::string describe(const sirius_plan_node& root)
     } else if (const auto* value = std::get_if<filter>(&node->value)) {
       result += "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")\n";
       node = value->input.get();
+    } else if (const auto* collector = std::get_if<output>(&node->value)) {
+      result += "Output(name=" + quoted(collector->name) + ")\n";
+      node = collector->input.get();
     } else {
       throw sirius::not_implemented_exception("Plan description does not support this plan node");
     }
@@ -195,8 +198,11 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
       field_type_name(fields[i].type);
-      require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
-      result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
+      require(
+        fields[i].nullable == SIRIUS_FIELD_REQUIRED || fields[i].nullable == SIRIUS_FIELD_NULLABLE,
+        "Nullability must be 0 or 1");
+      result.push_back(
+        {std::move(name), fields[i].type, fields[i].nullable == SIRIUS_FIELD_NULLABLE});
     }
     return new sirius_schema(std::move(result));
   });
@@ -215,7 +221,10 @@ sirius_status sirius_schema_field(const sirius_schema* schema,
     require(schema && out_field, "Schema or output pointer is NULL");
     require(index < schema->fields.size(), "Field index is out of range");
     const auto& field = schema->fields[index];
-    *out_field = {field.name.c_str(), field.name.size(), field.type, uint32_t{field.nullable}};
+    *out_field        = {field.name.c_str(),
+                         field.name.size(),
+                         field.type,
+                  field.nullable ? SIRIUS_FIELD_NULLABLE : SIRIUS_FIELD_REQUIRED};
   });
 }
 sirius_status sirius_plan_scan_parquet(const char* location,
@@ -295,12 +304,31 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input && predicate, "Filter input or predicate is NULL");
+    require(!std::holds_alternative<output>(input->value),
+            "Filter input must be a nonterminal node");
     require(predicate->type == SIRIUS_TYPE_BOOLEAN, "Filter predicate is not Boolean");
     require(!predicate->scope || predicate->scope.get() == input,
             "Filter predicate belongs to another input scope");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     return new sirius_plan_node(
       acquire(input->schema.get()), filter{acquire(input), acquire(predicate)}, input->depth + 1);
+  });
+}
+sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                 const char* name,
+                                 size_t name_size,
+                                 sirius_plan_node** out_node,
+                                 sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Output input is NULL");
+    require(!std::holds_alternative<output>(input->value),
+            "Output input must be a nonterminal node");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    auto label = bytes(name, name_size);
+    require(is_valid_utf8(label), "Output name is not UTF-8");
+    return new sirius_plan_node(
+      acquire(input->schema.get()), output{std::move(label), acquire(input)}, input->depth + 1);
   });
 }
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
@@ -316,12 +344,14 @@ sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) no
   if (!node) { return 0; }
   if (std::holds_alternative<parquet_scan>(node->value)) { return SIRIUS_NODE_PARQUET_SCAN; }
   if (std::holds_alternative<filter>(node->value)) { return SIRIUS_NODE_FILTER; }
+  if (std::holds_alternative<output>(node->value)) { return SIRIUS_NODE_OUTPUT; }
   return 0;
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {
   if (node) {
     if (auto value = std::get_if<filter>(&node->value)) { return value->input.get(); }
+    if (auto collector = std::get_if<output>(&node->value)) { return collector->input.get(); }
   }
   return nullptr;
 }

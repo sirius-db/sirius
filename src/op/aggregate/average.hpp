@@ -19,8 +19,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <memory>
@@ -47,13 +46,13 @@ namespace sirius::op {
 std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
                                                 cudf::column_view const& count,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr);
+                                                ::cuda::mr::device_resource_ref mr);
 
 /// Finalize list AVG from a DECIMAL128 sum and INT64 count using DuckDB's rounding.
 std::unique_ptr<cudf::column> list_average_as_double(cudf::column_view const& sum,
                                                      cudf::column_view const& count,
                                                      bool use_double,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr);
+                                                     ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

@@ -17,14 +17,19 @@
 #pragma once
 
 #include "exchange/fabric.hpp"
+#include "io/scoped_object_store_configs.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "transparent/parquet_footer_statistics.hpp"
+
+#include <cudf/io/parquet_schema.hpp>
 
 #include <duckdb/main/client_context_state.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,6 +72,11 @@ namespace sirius::planner {
 
 struct connector;
 class plan_scans;
+
+/// Reads the footer of the Parquet file @p path; @p planned, when set, is the S3 configuration the
+/// scan of the file was planned with, which it opens with instead of the path's current one.
+using parquet_footer_reader = std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(
+  std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned)>;
 
 /// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
 /// the table's files). In the shard of a remote table, whose files have no sizes, a split is a
@@ -147,9 +157,11 @@ struct plan_description {
 [[nodiscard]] plan_description decode(std::string_view bytes);
 
 /// A number for the operators of @p plan and how they nest, before any exchange is in it.
-/// A hash join adds its type and the dynamic filter keys it publishes: what its record depends
-/// on besides the estimates.
-[[nodiscard]] std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan);
+/// A hash join adds its type and the dynamic filter keys it publishes. The logical joins in
+/// @p swapped_joins changed sides before lowering (swap_unfiltered_builds). The physical shape
+/// alone cannot distinguish the two orientations of a self-join.
+[[nodiscard]] std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan,
+                                             std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief Decides how @p plan, after insert_gpu_pipeline_operators, runs on @p world workers.
@@ -158,18 +170,23 @@ struct plan_description {
  * rewrite" in docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange.
  *
  * @param sort_sample_bytes As distribute_plan's.
+ * @param swapped_joins As plan_fingerprint's.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer.
  */
 [[nodiscard]] plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                                              std::size_t world,
-                                             std::uint64_t sort_sample_bytes = 0);
+                                             std::uint64_t sort_sample_bytes              = 0,
+                                             std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief Builds @p description into @p plan: this worker's exchanges, filter merges and sort
  * boundaries, on @p service, with the stream ids of @p query. It decides nothing.
  *
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param prefetch Reads the footers of each INNER hash join's plain Parquet probe scan into the
+ *        scan manager's cache before the scan needs them; empty reads none.
+ * @param swapped_joins As plan_fingerprint's, from this worker's own plan.
  * @throws sirius::invalid_input_exception if @p description was made for another plan: its
  *         fingerprint is not this plan's, or one of its records does not fit its place.
  */
@@ -178,22 +195,47 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       std::shared_ptr<exchange::exchange_service> service,
                       cucascade::memory::memory_space& gpu,
                       std::uint64_t query,
-                      exec::query_lifecycle_registry& lifecycle);
+                      exec::query_lifecycle_registry& lifecycle,
+                      parquet_footer_reader prefetch               = {},
+                      std::span<std::uint64_t const> swapped_joins = {});
 
 /**
  * @brief Fails @p query on every worker unless every worker built the same description.
  *
  * Every worker of @p service calls it before it runs the query, with the description that it
  * built: its own, or the one it was given. It blocks until every worker has called it, in an
- * all-gather of a hash of the descriptions' bytes on the query's last stream id.
+ * all-gather of a hash of the descriptions' bytes and of @p complete_groups on the query's last
+ * stream id.
  *
- * @throws sirius::invalid_input_exception when another worker's description differs, on every
- *         worker; the exchange's error if the query was aborted meanwhile.
+ * @param complete_groups Whether this worker can take part in the proofs of the plan's
+ *        complete-group HAVINGs (operator_params.enable_complete_group_having).
+ * @return Whether every worker can. The proofs gather from every worker, so every worker takes
+ *         part or none does.
+ * @throws sirius::invalid_input_exception when another worker's payload is incompatible or its
+ *         description differs; the exchange's error if the query was aborted meanwhile.
  */
-void require_same_description(plan_description const& description,
+bool require_same_description(plan_description const& description,
                               exchange::exchange_service& service,
                               cucascade::memory::memory_space& gpu,
-                              std::uint64_t query);
+                              std::uint64_t query,
+                              bool complete_groups = false);
+
+/// The most footers the complete-group HAVING proof opens on one worker for one scan, of remote
+/// and of local files; past either the worker opens none and the proof fails on every worker.
+/// Engine-owned: every planned open counts, since a cached footer is not known to be current.
+inline constexpr transparent::footer_read_limits complete_group_footer_limits{.remote = 1024,
+                                                                              .local  = 16384};
+
+/// What the complete-group HAVING proof asks the engine on each worker; an empty one answers no.
+struct complete_group_guards {
+  /// Whether a GPU pin could serve this worker's scan of @p files. A pin is a snapshot, so the
+  /// rows it serves can differ from what the current footers describe; such a worker proves
+  /// nothing, and so no worker does.
+  std::function<bool(std::span<std::string const> files)> pinned;
+  /// Whether the query was cancelled. The proof then schedules no more footer reads: on a slow
+  /// store the rest could outlast the gateway's cancellation grace period.
+  std::function<bool()> interrupted;
+};
 
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
@@ -204,6 +246,13 @@ void require_same_description(plan_description const& description,
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
+ *
+ * A HAVING over a grouped aggregate whose group key a Parquet scan reads also drops, before the
+ * exchange, the partial groups already whole and failing it, when @p footers shows that no key
+ * strictly inside a row group's key range is in another row group (see complete_group_having).
+ * That is proved as the plan starts, with or without a given description: every worker sends the
+ * key ranges of the files of its shard in an all-gather, and blocks until every worker has. No
+ * worker does unless every worker has @p footers; the workers agree on that with the descriptions.
  *
  * Every worker must build the same plan: this blocks before it returns until every worker of
  * @p service has built one, comparing the bytes of their descriptions in an all-gather. So no
@@ -224,19 +273,30 @@ void require_same_description(plan_description const& description,
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param footers Reads a Parquet file's footer for the complete-group HAVING proof; may be empty.
+ * @param prefetch As instantiate_plan's.
+ * @param swapped_joins As plan_fingerprint's, from this worker's own plan.
+ * @param limits Caps attempted remote and local footer opens separately for each worker's scan;
+ *        tests lower it.
+ * @param guards When the complete-group HAVING proof must give up on this worker.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
- * @throws sirius::invalid_input_exception when another worker's description differs, on every
- *         worker.
+ * @throws sirius::invalid_input_exception when another worker's description differs or its
+ *         payload is incompatible.
  */
 void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0,
-                     plan_scans* scans               = nullptr,
-                     plan_description const* given   = nullptr);
+                     std::uint64_t sort_sample_bytes              = 0,
+                     plan_scans* scans                            = nullptr,
+                     plan_description const* given                = nullptr,
+                     parquet_footer_reader footers                = {},
+                     parquet_footer_reader prefetch               = {},
+                     std::span<std::uint64_t const> swapped_joins = {},
+                     transparent::footer_read_limits limits       = complete_group_footer_limits,
+                     complete_group_guards guards                 = {});
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before

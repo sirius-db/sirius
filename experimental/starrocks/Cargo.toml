@@ -28,6 +28,7 @@ heck = "0.5"
 prettyplease = "0.3.0"
 proc-macro2 = "1"
 quote = "1"
+sha2 = "0.10"
 syn = { version = "3", features = ["full", "parsing"] }
 substrait = { version = "0.65.0", features = ["protox"] }
 thiserror = "2"
@@ -44,8 +45,8 @@ uuid = "1"
 # (`--no-default-features`) to keep the pure-Rust thrift/translator build and
 # tests buildable without a Sirius build tree or a GPU.
 default = ["sirius-engine"]
-# Bring up an embedded Sirius engine context for the compute node.
-sirius-engine = ["dep:sirius-ffi"]
+# Build the native plan converter alongside the embedded engine.
+sirius-engine = ["dep:sirius-ffi", "starrocks-plan-translator/native-plan"]
 
 [dependencies]
 anyhow.workspace = true
@@ -56,6 +57,7 @@ clap.workspace = true
 mysql_async.workspace = true
 parquet.workspace = true
 prost.workspace = true
+sha2.workspace = true
 # Optional: links the local Sirius engine build tree (gated by the
 # `sirius-engine` feature). Path dependency on the sibling `rust/` workspace.
 sirius-ffi = { path = "../../rust/crates/sirius-ffi", optional = true }

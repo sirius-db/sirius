@@ -19,6 +19,7 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -153,7 +154,7 @@ size_t plan_tree_compressed_bytes(PlanTree const& tree, ::cuda::stream_ref strea
 bool measure_compressed_bytes(cudf::column_view input,
                               std::string_view plan_dsl,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr,
+                              ::cuda::mr::device_resource_ref mr,
                               size_t& compressed_bytes_out,
                               std::string* err_out)
 {
@@ -174,7 +175,7 @@ bool measure_compressed_bytes(cudf::column_view input,
 bool round_trip_time_rr(cudf::column_view input,
                         std::string_view plan_dsl,
                         ::cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr,
+                        ::cuda::mr::device_resource_ref mr,
                         double& compress_ms_out,
                         double& decompress_ms_out,
                         size_t& compressed_bytes_out,
@@ -226,7 +227,7 @@ struct rt_stats {
 bool round_trip_time_stats(cudf::column_view input,
                            std::string_view plan_dsl,
                            ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr,
+                           ::cuda::mr::device_resource_ref mr,
                            size_t warmup,
                            size_t iters,
                            rt_stats& out,
@@ -371,7 +372,7 @@ std::string format_output_names(std::vector<compressible_output> const& outs)
 operator_trial try_operator(std::string const& name,
                             cudf::column_view col,
                             ::cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            ::cuda::mr::device_resource_ref mr)
 {
   operator_trial r;
 
@@ -538,7 +539,7 @@ void prune_beam(std::vector<std::unique_ptr<bfs_candidate>>& beam, size_t cap, s
 exploration_result explore_column_compression(cudf::column_view input,
                                               exploration_config const& config,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              ::cuda::mr::device_resource_ref mr)
 {
   // Explore the column as compress_column will actually see it. The BFS calls
   // compress_single_op directly, bypassing the plan walk's strip, so without

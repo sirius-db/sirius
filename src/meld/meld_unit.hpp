@@ -22,8 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <chrono>
@@ -37,6 +36,7 @@
 
 namespace cucascade {
 class idata_representation;
+class read_only_data_batch;
 }  // namespace cucascade
 
 namespace simpatico {
@@ -47,15 +47,28 @@ namespace sirius {
 struct compressed_device_blob;
 }  // namespace sirius
 
+namespace sirius::op {
+class operator_data;
+}  // namespace sirius::op
+
+namespace sirius::telemetry {
+struct batch_telemetry_info;
+}  // namespace sirius::telemetry
+
 namespace sirius::meld {
 
 /**
  * @brief A Meld plan that stands in for a run of Sirius operators: one root reading one table,
- * run on the GPU over each batch of it.
+ * run on the GPU over each batch of it, and joining it to a build batch if the run starts with a
+ * join.
  *
  * The plan names the batch's columns, and a batch is bound to them in the order @p column_names
  * gives at check(). Meld compiles a plan once and keeps the code for every run of it after.
  */
+/// The table a join pairs its build batch's rows by, which meld_unit::build() builds once for
+/// every probe batch run against that batch. Holds the device memory it was built in.
+struct meld_join_table;
+
 class meld_unit {
  public:
   /**
@@ -67,6 +80,13 @@ class meld_unit {
    */
   static std::unique_ptr<meld_unit> check(std::string plan,
                                           std::vector<std::string> column_names,
+                                          std::string& why);
+
+  /// The same, for a plan that joins the batches to a build batch whose columns
+  /// @p build_column_names names.
+  static std::unique_ptr<meld_unit> check(std::string plan,
+                                          std::vector<std::string> column_names,
+                                          std::vector<std::string> build_column_names,
                                           std::string& why);
 
   /// The types of the answer's columns: per batch, a row per group, or one for an ungrouped
@@ -93,7 +113,34 @@ class meld_unit {
    */
   [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
+
+  /// Runs a plan that joins over @p batch and the build batch @p build, as run() does.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
+                                                 cudf::table_view const& build,
+                                                 ::cuda::stream_ref stream,
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
+
+  /**
+   * @brief Builds the table a plan that joins pairs @p build's rows by, for each batch run against
+   * @p build to read rather than build afresh.
+   *
+   * Built on the GPU from the build keys there, in memory from @p mr, which has to outlast it.
+   * Throws the rmm::out_of_memory @p mr threw when Meld runs out of memory, and
+   * sirius::internal_exception otherwise.
+   */
+  [[nodiscard]] std::shared_ptr<meld_join_table const> build(
+    cudf::table_view const& build,
+    ::cuda::stream_ref stream,
+    ::cuda::mr::device_resource_ref const& mr) const;
+
+  /// Runs a plan that joins over @p batch and @p build, as run() does, reading @p table, which
+  /// build() built over @p build.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
+                                                 cudf::table_view const& build,
+                                                 meld_join_table const& table,
+                                                 ::cuda::stream_ref stream,
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   /**
    * @brief Runs the plan over a compressed batch on the GPU, whose column `i` is column
@@ -106,13 +153,35 @@ class meld_unit {
   [[nodiscard]] std::unique_ptr<cudf::table> run(simpatico::compressed_table const& batch,
                                                  std::span<std::size_t const> columns,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   /// Runs the plan over a batch's data: a table on the GPU, or a compressed one there, whose
   /// encodings are kept with its chunk for the next batch of it.
   [[nodiscard]] std::unique_ptr<cudf::table> run(cucascade::idata_representation const& batch,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
+
+  /**
+   * @brief Runs the plan over each of @p input's batches, for the Meld operator standing in for
+   * what it computes, answering a batch for each in the memory space it came from.
+   */
+  [[nodiscard]] std::unique_ptr<op::operator_data> execute(
+    op::operator_data const& input,
+    ::cuda::stream_ref stream,
+    telemetry::batch_telemetry_info const& telemetry) const;
+
+  /// build() over a build batch on the GPU, in memory from its memory space.
+  [[nodiscard]] std::shared_ptr<meld_join_table const> build(
+    cucascade::read_only_data_batch const& build, ::cuda::stream_ref stream) const;
+
+  /// Answers @p probe joined to @p build through @p table, which build() built over @p build, as
+  /// a batch in @p probe's memory space.
+  [[nodiscard]] std::unique_ptr<op::operator_data> probe(
+    cucascade::read_only_data_batch const& probe,
+    cucascade::read_only_data_batch const& build,
+    meld_join_table const& table,
+    ::cuda::stream_ref stream,
+    telemetry::batch_telemetry_info const& telemetry) const;
 
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
@@ -127,6 +196,9 @@ class meld_unit {
   /// How many columns every unit in this process has read as they were compressed.
   static std::uint64_t columns_read_encoded();
 
+  /// How many join tables build() has built for every unit in this process.
+  static std::uint64_t tables_built();
+
   /// How many times a unit in this process has parsed its plan: once at check(), and again only
   /// for a run that starts while every copy parsed before is in use.
   static std::uint64_t plans_parsed();
@@ -136,6 +208,7 @@ class meld_unit {
  private:
   meld_unit(std::string plan,
             std::vector<std::string> column_names,
+            std::vector<std::string> build_column_names,
             std::vector<cudf::data_type> answer_types,
             std::chrono::nanoseconds check_time);
 
@@ -147,10 +220,11 @@ class meld_unit {
                                                  compressed_device_blob const* blob,
                                                  std::span<std::size_t const> columns,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref const& mr) const;
+                                                 ::cuda::mr::device_resource_ref const& mr) const;
 
   std::string _plan;
   std::vector<std::string> _column_names;
+  std::vector<std::string> _build_column_names;
   std::vector<cudf::data_type> _answer_types;
   std::chrono::nanoseconds _check_time;
 

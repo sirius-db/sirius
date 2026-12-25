@@ -24,6 +24,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -41,7 +42,7 @@ inline std::pair<std::unique_ptr<column_data_buffer>, std::size_t> nvcomp_compre
   batched_codec_ops const& ops,
   cudf::column_view const& col,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (!cudf::is_fixed_width(col.type())) {
     throw std::runtime_error("nvcomp simple compressor: only fixed-width columns supported");

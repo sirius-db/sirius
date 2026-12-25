@@ -21,8 +21,7 @@
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <expression/function_id.hpp>
@@ -44,7 +43,7 @@ namespace sirius::temporal {
  */
 [[nodiscard]] std::unique_ptr<cudf::column> finite_mask(cudf::column_view const& input,
                                                         ::cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr);
+                                                        ::cuda::mr::device_resource_ref mr);
 
 /**
  * True for the timestamp precision casts cast_timestamp_checked() implements: every cast to a
@@ -62,7 +61,7 @@ namespace sirius::temporal {
   cudf::column_view const& input,
   cudf::data_type target,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 // Applies a bound DATE/day signature. Offsets preserve NULL and infinity and
 // throw invalid_input_exception on finite overflow, on an infinity-sentinel result,
@@ -76,6 +75,6 @@ namespace sirius::temporal {
   date_arithmetic_operation operation,
   cudf::size_type row_count,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::temporal

@@ -27,6 +27,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/memory>
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
@@ -163,7 +164,7 @@ kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view
                                                 std::span<const cudf::order> column_order,
                                                 std::span<const cudf::null_order> null_precedence,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                ::cuda::mr::device_resource_ref mr)
 {
   if (key_windows.empty()) {
     throw std::invalid_argument("kway_key_comparator: at least one key window is required");

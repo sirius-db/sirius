@@ -11,6 +11,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <rmm/mr/per_device_resource.hpp>
+
+#include <cuda/memory_resource>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -57,8 +61,8 @@ class compressed_table {
   ///
   /// Equivalent to calling the free function simpatico::decompress(*this, ...).
   std::unique_ptr<cudf::table> decompress(
-    ::cuda::stream_ref stream         = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref()) const;
+    ::cuda::stream_ref stream          = cudf::get_default_stream(),
+    ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref()) const;
 };
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -88,7 +92,7 @@ compressed_table compress_with_plan(
   cudf::table_view table,
   std::string_view plan_dsl,
   ::cuda::stream_ref stream             = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr     = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::mr::device_resource_ref mr    = rmm::mr::get_current_device_resource_ref(),
   std::vector<std::string> column_names = {});
 
 /// Compress all columns in parallel using @p column_threads worker threads.
@@ -107,7 +111,7 @@ compressed_table compress_with_plan(
   cudf::table_view table,
   std::string_view plan_dsl,
   int column_threads,
-  rmm::device_async_resource_ref mr     = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::mr::device_resource_ref mr    = rmm::mr::get_current_device_resource_ref(),
   std::vector<std::string> column_names = {});
 
 /// Compress all columns in parallel using a caller-owned stream pool.
@@ -125,7 +129,7 @@ compressed_table compress_with_plan(
   cudf::table_view table,
   std::string_view plan_dsl,
   simpatico::stream_pool& pool,
-  rmm::device_async_resource_ref mr     = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::mr::device_resource_ref mr    = rmm::mr::get_current_device_resource_ref(),
   std::vector<std::string> column_names = {});
 
 // ── Decompression ─────────────────────────────────────────────────────────────
@@ -139,8 +143,8 @@ compressed_table compress_with_plan(
 /// @throws std::runtime_error on GPU error.
 std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress all columns in parallel using @p column_threads worker threads.
 ///
@@ -151,7 +155,7 @@ std::unique_ptr<cudf::table> decompress(
 std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
   int column_threads,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress all columns in parallel using a caller-owned stream pool.
 ///
@@ -162,7 +166,7 @@ std::unique_ptr<cudf::table> decompress(
 std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
   simpatico::stream_pool& pool,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 // ── Selective decompression ───────────────────────────────────────────────────
 //
@@ -175,22 +179,22 @@ std::unique_ptr<cudf::table> decompress(
 std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
   std::span<const std::size_t> selected_columns,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress a column subset in parallel using @p column_threads worker threads.
 std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
   std::span<const std::size_t> selected_columns,
   int column_threads,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress a column subset in parallel using a caller-owned stream pool.
 std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
   std::span<const std::size_t> selected_columns,
   simpatico::stream_pool& pool,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 // ── Predicate-pushdown decompression ─────────────────────────────────────────
 
@@ -217,7 +221,7 @@ std::unique_ptr<cudf::table> decompress(
   std::span<const std::size_t> selected_columns,
   std::span<const decode_predicate> predicates,
   simpatico::stream_pool& pool,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress a column subset with the caller's row filter applied DURING the
 /// decode (experimental, query policy enable_fused_scan_filter). @p request
@@ -234,8 +238,13 @@ std::unique_ptr<cudf::table> decompress(
 /// selection mask/offsets, and the gather map (row_indices) it used. The returned table is
 /// uniformly survivor-sized, so the caller only has to skip its own filter pass.
 ///
+/// Nullable columns take part on every route. A range or equality source never selects a null row
+/// (the conjunct is NULL there). A membership probe receives its keys with their validity and
+/// decides a null row by its own NULL policy. A delivered nullable column comes back with its
+/// validity compacted to the survivors.
+///
 /// When the gate is off, @p request is empty, or any precondition fails
-/// (non-bitpack filter column, nulls, ...), this is EXACTLY the unfiltered
+/// (non-bitpack filter column, ...), this is EXACTLY the unfiltered
 /// decompress(table, selected_columns, pool, mr) — same kernels, same
 /// allocations — returned as released columns, and result.applied is false.
 /// result.status refines the applied=false cases: `refused` (unsupported request or completed
@@ -252,8 +261,7 @@ std::unique_ptr<cudf::table> decompress(
 /// substitution columns exactly like the ordinary pushdown, never a plain
 /// decode (the dictionary win survives every fallback). Callers must therefore
 /// be ready for BOOL8 at those columns whenever result.applied is false.
-/// Unsupported nullable selection is an explicit completed policy decline. Malformed output shape
-/// or assembly failures throw; a caller never sees a half-filtered batch.
+/// Malformed output shape or assembly failures throw; a caller never sees a half-filtered batch.
 ///
 /// When the filtering applied, all work the call queued has completed before it returns, so the
 /// caller may free or rebind the inputs immediately. The filtered path queues nothing on @p stream;
@@ -305,7 +313,7 @@ std::unique_ptr<cudf::column> decompress_column_rows(
   std::size_t column_index,
   sirius::codegen::chunk_row_set const& rows,
   ::cuda::stream_ref stream                  = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr          = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::mr::device_resource_ref mr         = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out                     = nullptr,
   validity_sidecar const** stripped_validity = nullptr);
 
@@ -321,7 +329,7 @@ std::unique_ptr<cudf::column> decompress_column_compacted(
   std::size_t column_index,
   sirius::codegen::selection_mask const& mask,
   ::cuda::stream_ref stream                  = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr          = rmm::mr::get_current_device_resource_ref(),
+  ::cuda::mr::device_resource_ref mr         = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out                     = nullptr,
   validity_sidecar const** stripped_validity = nullptr);
 
@@ -330,9 +338,9 @@ std::unique_ptr<cudf::column> decompress_column_compacted(
 std::unique_ptr<cudf::column> decompress_column_full(
   const compressed_table& table,
   std::size_t column_index,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr);
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out             = nullptr);
 
 /// On an applied decode the table holds the request's delivered prefix of @p selected_columns (see
 /// `sirius::codegen::scan_filter_request::delivered_prefix`); every successful non-applied return
@@ -343,9 +351,9 @@ std::unique_ptr<cudf::table> decompress_scan_filter(
   sirius::codegen::scan_filter_request const& request,
   sirius::codegen::scan_filter_result& result,
   simpatico::stream_pool& pool,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr);
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out             = nullptr);
 
 // ── Decompression across borrowed streams ────────────────────────────────────
 //
@@ -367,7 +375,7 @@ std::unique_ptr<cudf::table> decompress(
   const compressed_table& table,
   std::span<const std::size_t> selected_columns,
   std::span<const ::cuda::stream_ref> streams,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress a column subset with predicate pushdown across borrowed streams.
 std::unique_ptr<cudf::table> decompress(
@@ -375,7 +383,7 @@ std::unique_ptr<cudf::table> decompress(
   std::span<const std::size_t> selected_columns,
   std::span<const decode_predicate> predicates,
   std::span<const ::cuda::stream_ref> streams,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress a column subset across borrowed streams, honoring per-slot output types.
 ///
@@ -389,7 +397,7 @@ std::unique_ptr<cudf::table> decompress(
   std::span<const decode_predicate> predicates,
   std::span<const std::optional<cudf::data_type>> output_types,
   std::span<const ::cuda::stream_ref> streams,
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 /// Decompress a column subset with the scan's row filter applied, across borrowed streams.
 std::unique_ptr<cudf::table> decompress_scan_filter(
@@ -398,7 +406,7 @@ std::unique_ptr<cudf::table> decompress_scan_filter(
   sirius::codegen::scan_filter_request const& request,
   sirius::codegen::scan_filter_result& result,
   std::span<const ::cuda::stream_ref> streams,
-  ::cuda::stream_ref stream         = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref());
+  ::cuda::stream_ref stream          = cudf::get_default_stream(),
+  ::cuda::mr::device_resource_ref mr = rmm::mr::get_current_device_resource_ref());
 
 }  // namespace simpatico

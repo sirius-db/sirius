@@ -49,19 +49,21 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
 
 }  // namespace
 
-duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_plan(const prepared_node& root,
-                                                                     const operator_params& options,
-                                                                     duckdb::SiriusContext& runtime)
+duckdb::unique_ptr<op::sirius_physical_arrow_result_collector> lower_prepared_plan(
+  const prepared_output& collector,
+  const operator_params& options,
+  duckdb::SiriusContext& runtime,
+  std::shared_ptr<output::arrow_result_state> result,
+  op::arrow_batch_observer observe,
+  output::host_buffer_allocator allocate)
 {
   auto provenance                  = standalone_scan_contract_provenance();
   provenance.host_export_available = false;
   uint64_t next_scan_id            = 0;
-  return lower_node(root,
-                    options,
-                    runtime,
-                    std::make_shared<transparent::read_view_registry>(),
-                    provenance,
-                    next_scan_id);
+  const auto read_views            = std::make_shared<transparent::read_view_registry>();
+  auto input = lower_node(*collector.input, options, runtime, read_views, provenance, next_scan_id);
+  return duckdb::make_uniq<op::sirius_physical_arrow_result_collector>(
+    std::move(input), std::move(result), std::move(observe), std::move(allocate));
 }
 
 }  // namespace sirius::planner
