@@ -27,8 +27,9 @@
 #include <vector>
 
 namespace cucascade::memory {
+class memory_reservation_manager;
 class memory_space;
-}
+}  // namespace cucascade::memory
 
 namespace sirius::exchange {
 
@@ -60,6 +61,11 @@ struct nixl_exchange_options {
   std::uint32_t tcp_lanes = 0;
   transport::options transport_options;
 };
+
+/// The host memory space of a worker, which runs on one GPU; nullptr when it has none. Host spaces
+/// are numbered by NUMA node, so a worker whose GPU is not on node 0 has no space 0.
+[[nodiscard]] cucascade::memory::memory_space* worker_host_space(
+  cucascade::memory::memory_reservation_manager& memory);
 
 /**
  * @brief This process's exchange over NIXL: its rings, its fabric, connected to every peer, and
