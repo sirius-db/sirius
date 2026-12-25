@@ -548,5 +548,11 @@ set(TEST_SOURCES
 # test/cpp/orphan_test_allowlist.txt.
 
 if(SIRIUS_ENABLE_PAIMON_SDK)
-  list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_append_plan.cpp)
+  list(
+    APPEND
+    TEST_SOURCES
+    test/cpp/scan/test_paimon_append_plan.cpp
+    test/cpp/scan/test_paimon_append_corrupt_inputs.cpp
+    test/cpp/scan/test_paimon_query_budget.cpp
+    test/cpp/scan/test_paimon_budget_coordinator.cpp)
 endif()
