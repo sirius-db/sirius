@@ -340,8 +340,9 @@ std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref str
            : use == plan_use::pin ? kStringSplitRawCharsPlan
                                   : kStringSplitPlan;
   }
-  if (!cudf::is_fixed_width(column.type())) { return kStoredPlan; }
-  auto const type  = column.type();
+  auto const type = column.type();
+  // Bitpack takes every fixed-width type but BOOL8, and one refused column fails the whole batch.
+  if (!cudf::is_fixed_width(type) || type.id() == cudf::type_id::BOOL8) { return kStoredPlan; }
   auto const bytes = static_cast<std::size_t>(column.size()) * cudf::size_of(type);
   if (bytes > kMaxBitpackColumnBytes) { return kStoredPlan; }
   bool const integer_valued =
