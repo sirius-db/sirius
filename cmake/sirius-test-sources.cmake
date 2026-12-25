@@ -542,7 +542,8 @@ set(TEST_SOURCES
     test/cpp/integration/test_s3_tpch.cpp)
 list(APPEND TEST_SOURCES
      test/cpp/scan/test_paimon_merge_group.cpp
-     test/cpp/scan/test_paimon_deduplicate.cpp)
+     test/cpp/scan/test_paimon_deduplicate.cpp
+     test/cpp/scan/test_paimon_merge_owned.cpp)
 if(SIRIUS_PAIMON_MOR)
   list(APPEND TEST_SOURCES test/cpp/scan/test_paimon_sdk_merge.cpp)
   set_property(
