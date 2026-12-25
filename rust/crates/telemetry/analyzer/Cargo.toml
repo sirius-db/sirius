@@ -9,24 +9,34 @@ default = ["filesystem"]
 # `wasm32-unknown-unknown`, where events arrive through a browser bundle instead.
 filesystem = [
     "dep:quent-io",
-    "dep:quent-store",
-    "sirius-telemetry-store/filesystem",
+    "quent-analyzer/io-ndjson",
 ]
 
 [dependencies]
-sirius-telemetry-store = { path = "../store", default-features = false }
-quent-analyzer = { workspace = true }
+indexmap = "2"
+petgraph = "0.8"
+quent-analyzer = { workspace = true, features = ["serde"] }
 quent-dynamic-attributes = { workspace = true }
-quent-events = { workspace = true }
+quent-events = { workspace = true, features = ["serde"] }
 quent-io = { workspace = true, features = ["ndjson"], optional = true }
 quent-query-engine-analyzer = { workspace = true }
 quent-query-engine-ui = { workspace = true }
-quent-store = { workspace = true, features = ["io-ndjson"], optional = true }
+quent-resource = { workspace = true, features = ["analysis"] }
 quent-time = { workspace = true }
 quent-ui = { workspace = true }
 rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+smallvec = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["serde"] }
+
+[build-dependencies]
+quent-analyzer-build = { workspace = true }
+quent-build-info = { workspace = true }
+quent-schema = { workspace = true, features = ["serde"] }
+quent-yaml = { workspace = true }
+serde_json = "1"
+sha2 = "0.11"
 
 [[example]]
 name = "print_resource_tree"

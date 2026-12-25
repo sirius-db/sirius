@@ -79,12 +79,11 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   std::string GetName() const override { return "SIRIUS_GPU_EXECUTION"; }
 
  private:
-  /// A reusable copy of the optimized logical plan.
-  /// DuckDB can execute the same prepared physical operator multiple times, so
-  /// we rebuild a fresh Sirius physical plan from this template for each run.
-  /// May be null when the plan contains a non-Copy()-able LogicalGet (a table
-  /// function whose bind_data has no serializer) — in that case we fall back to
-  /// re-planning from `unbound_statement_`.
+  /// A reusable copy of the optimized logical plan, for an execution that cannot use
+  /// `validated_sirius_plan_`. Null for a parameterless SELECT, which such an execution plans
+  /// again from `query_sql_` through the optimizer hooks, and when the plan contains a
+  /// non-Copy()-able LogicalGet (a table function whose bind_data has no serializer), which it
+  /// plans again from `query_sql_` without them.
   /// Mutable: GetDataInternal is `const` per the DuckDB interface, but on the
   /// first execute we may discover Copy() throws and need to clear this so
   /// future executes skip straight to the replan path.

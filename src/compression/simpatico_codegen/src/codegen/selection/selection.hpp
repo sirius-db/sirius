@@ -348,4 +348,29 @@ void mask_from_bool8(uint8_t const* flags,
                      uint32_t* mask_words,
                      ::cuda::stream_ref stream);
 
+// ── Validity helpers. `validity` is a cudf-layout bitmask of the batch's rows (same bit order as a
+// selection mask) holding at least ceil(num_rows / 32) words; null means every row is null. The
+// helpers read a validity word only where the mask word is non-zero, which with the tail-zero
+// invariant keeps every read inside those ceil(num_rows / 32) words.
+
+// mask_words[w] &= validity[w] over the full WordsFor(num_rows) strip: a null row stops selecting.
+void and_validity_into_mask(uint32_t* mask_words,
+                            uint32_t const* validity,
+                            int64_t num_rows,
+                            ::cuda::stream_ref stream);
+
+// *count += the rows set in both mask and validity. Asynchronous, like count_masked_rows.
+void count_valid_survivors(selection_mask const& mask,
+                           uint32_t const* validity,
+                           uint32_t* count,
+                           ::cuda::stream_ref stream);
+
+// Bit i of out_bitmask = validity bit of the mask's i-th survivor, for i < mask.survivor_count.
+// Requires run_selection_cnt to have filled chunk_offsets. out_bitmask must be zeroed and hold
+// ceil(survivor_count / 32) words.
+void compact_validity(selection_mask const& mask,
+                      uint32_t const* validity,
+                      uint32_t* out_bitmask,
+                      ::cuda::stream_ref stream);
+
 }  // namespace sirius::codegen

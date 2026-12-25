@@ -6,6 +6,7 @@
 
 #include <cudf/binaryop.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -413,12 +415,10 @@ void membership_cascade(simpatico::stream_pool& pool,
     sc::scan_filter_result result;
     auto output =
       simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
-    expect(result.applied && result.survivor_count == 30,
-           "concurrent declined probe is an AND identity");
-    expect(trace.priors.size() == 2 && std::all_of(trace.priors.begin(),
-                                                   trace.priors.end(),
-                                                   [](auto const& prior) { return prior.empty(); }),
-           "concurrent probes receive no prior");
+    expect(result.applied && result.survivor_count == 30, "a declined probe is an AND identity");
+    expect(trace.priors.size() == 2 && trace.priors[0].empty(), "the first probe has no prior");
+    expect_rows(
+      trace.priors[1], [](int row) { return row < 30; }, "the first probe primes the prior");
     verify_values(output->view(), first_rows(30), stream);
   }
 
@@ -433,7 +433,7 @@ void membership_cascade(simpatico::stream_pool& pool,
     auto output =
       simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
     expect(!result.applied && result.status == sc::scan_filter_status::refused,
-           "all-declined concurrent probes refuse the selection");
+           "all-declined probes refuse the selection");
     verify_values(output->view(), first_rows(row_count), stream);
   }
 }
@@ -629,9 +629,71 @@ void bool8_delivery(simpatico::stream_pool& pool,
     expect((flags[i] != 0) == (i % 97 != 0), "unselected BOOL8 predicate value");
 }
 
-void nullable_bool8_declines(simpatico::stream_pool& pool,
-                             ::cuda::stream_ref stream,
-                             ::cuda::mr::device_resource_ref mr)
+// INT32 column of @p values, null where @p valid is false (no mask when @p valid is empty).
+std::unique_ptr<cudf::column> int32_column(std::vector<std::int32_t> const& values,
+                                           std::vector<bool> const& valid,
+                                           ::cuda::stream_ref stream,
+                                           ::cuda::mr::device_resource_ref mr)
+{
+  auto const n = static_cast<cudf::size_type>(values.size());
+  auto column  = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, n, cudf::mask_state::UNALLOCATED, stream, mr);
+  cuda_check(cudaMemcpyAsync(column->mutable_view().head<std::int32_t>(),
+                             values.data(),
+                             values.size() * sizeof(values[0]),
+                             cudaMemcpyHostToDevice,
+                             stream.get()));
+  if (!valid.empty()) {
+    std::vector<cudf::bitmask_type> words(static_cast<std::size_t>(cudf::num_bitmask_words(n)), 0);
+    cudf::size_type nulls = 0;
+    for (cudf::size_type i = 0; i < n; ++i) {
+      if (valid[i]) {
+        words[i / 32] |= cudf::bitmask_type{1} << (i % 32);
+      } else {
+        ++nulls;
+      }
+    }
+    auto mask = cudf::create_null_mask(n, cudf::mask_state::UNINITIALIZED, stream, mr);
+    cuda_check(cudaMemcpyAsync(mask.data(),
+                               words.data(),
+                               words.size() * sizeof(words[0]),
+                               cudaMemcpyHostToDevice,
+                               stream.get()));
+    column->set_null_mask(std::move(mask), nulls);
+  }
+  stream.sync();
+  return column;
+}
+
+// The column's mask bits as stored, whatever its null_count says; all true without a mask.
+std::vector<bool> stored_validity(cudf::column_view column)
+{
+  std::vector<bool> valid(static_cast<std::size_t>(column.size()), true);
+  if (column.null_mask() == nullptr) return valid;
+  std::vector<cudf::bitmask_type> words(
+    static_cast<std::size_t>(cudf::num_bitmask_words(column.size())));
+  cuda_check(cudaMemcpy(
+    words.data(), column.null_mask(), words.size() * sizeof(words[0]), cudaMemcpyDeviceToHost));
+  for (cudf::size_type i = 0; i < column.size(); ++i)
+    valid[i] = (words[i / 32] >> (i % 32)) & 1U;
+  return valid;
+}
+
+// @p column holds @p expected_valid's pattern in its mask and its null_count.
+void expect_validity(cudf::column_view column,
+                     std::vector<bool> const& expected_valid,
+                     char const* message)
+{
+  auto const nulls = std::count(expected_valid.begin(), expected_valid.end(), false);
+  expect(column.null_count() == nulls, message);
+  expect(stored_validity(column) == expected_valid, message);
+}
+
+// An equality on a null row is null, so the dictionary-answered source never selects it, even
+// where the string stored under the null matches.
+void nullable_bool8_applies(simpatico::stream_pool& pool,
+                            ::cuda::stream_ref stream,
+                            ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::string> strings(row_count, "other");
   std::vector<bool> valid(row_count, true);
@@ -639,14 +701,25 @@ void nullable_bool8_declines(simpatico::stream_pool& pool,
     if (i % 97 == 0) strings[i] = "match";
     if (i % 31 == 0) valid[i] = false;
   }
+  // make_strings_column stores no characters under a null, so every null row holds the empty
+  // string; row 1 holds a valid one.
+  strings[1]    = "";
   auto nullable = make_strings_column(strings, valid, stream);
   // The validity rides the plan tree's sidecar; the dictionary itself is null-free.
   auto dictionary = simpatico::compress_with_plan(
-    cudf::table_view{{nullable->view()}}, "input -> dictionary\n", stream, mr);
+    cudf::table_view{{nullable->view()}},
+    "input -> dictionary -> keys_offsets, keys_chars, indices\ndictionary.indices -> bitpack\n",
+    stream,
+    mr);
   auto compressed = simpatico::compress_with_plan(
     cudf::table_view{{sequence(0, stream, mr)->view()}}, "input -> identity\n", stream, mr);
   compressed.columns.push_back(std::move(dictionary.columns[0]));
   stream.sync();
+  expect(!valid[0] && valid[1], "fixture has a null row and a valid empty string");
+
+  std::vector<std::int32_t> matched;
+  for (int i = 0; i < row_count; ++i)
+    if (valid[i] && strings[i] == "match") matched.push_back(i);
 
   std::array<std::size_t, 2> selected{1, 0};
   sc::scan_filter_request request;
@@ -655,21 +728,73 @@ void nullable_bool8_declines(simpatico::stream_pool& pool,
   sc::scan_filter_result result;
   auto output =
     simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
-  expect(!result.applied && result.status == sc::scan_filter_status::refused,
-         "nullable BOOL8 source declines the selection");
-  expect(output->num_columns() == 2 && output->num_rows() == row_count,
-         "nullable BOOL8 decline preserves the full row domain");
+  expect(result.applied && result.survivor_count == static_cast<std::int64_t>(matched.size()),
+         "nullable BOOL8 source drops null rows");
   auto const predicate = output->view().column(0);
-  expect(predicate.type().id() == cudf::type_id::BOOL8,
-         "nullable BOOL8 decline preserves predicate substitution");
-  expect(predicate.null_count() == nullable->null_count() && host_validity_bits(predicate) == valid,
-         "nullable BOOL8 decline preserves exact predicate validity");
+  expect(predicate.type().id() == cudf::type_id::BOOL8 && predicate.null_count() == 0,
+         "nullable BOOL8 survivors are valid");
   auto const flags = read<std::uint8_t>(predicate, stream);
-  for (int i = 0; i < row_count; ++i)
-    if (valid[i])
-      expect((flags[i] != 0) == (strings[i] == "match"), "nullable BOOL8 predicate value");
-  expect(read<std::int32_t>(output->view().column(1), stream) == first_rows(row_count),
-         "nullable BOOL8 decline preserves companion values and row order");
+  expect(std::all_of(flags.begin(), flags.end(), [](auto flag) { return flag != 0; }),
+         "nullable BOOL8 survivor values");
+  expect(read<std::int32_t>(output->view().column(1), stream) == matched,
+         "nullable BOOL8 companion values and row order");
+  output.reset();
+
+  // The predicate flags of a selected request are in survivor order and the stored bitmask is not,
+  // so a ballot on a null-masked column is refused rather than ANDed with the wrong rows.
+  {
+    auto mask = result.view();
+    simpatico::decode_selection selection;
+    selection.mask           = &mask;
+    selection.survivor_count = mask.survivor_count;
+    selection.survivor_indices =
+      cudf::column_view{cudf::data_type{cudf::type_id::INT32},
+                        static_cast<cudf::size_type>(mask.survivor_count),
+                        result.row_indices.data(),
+                        nullptr,
+                        0};
+    selection.route                      = sc::decode_route::full;
+    selection.caller_reattaches_validity = true;
+    rmm::device_buffer words(
+      cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(mask.survivor_count)),
+      stream,
+      mr);
+    simpatico::decode_session session(pool.refs(), mr);
+    expect(throws<simpatico::unsupported_nullable_selection>([&] {
+             session.append(simpatico::column_decode_request{
+               .source = std::cref(*compressed.columns[1].plan_tree),
+               .result = simpatico::predicate_result{simpatico::decode_predicate{{"match"}},
+                                                     simpatico::mask_destination{
+                                                       static_cast<std::uint32_t*>(words.data()),
+                                                       mask.survivor_count}},
+               .selection =
+                 simpatico::validated_selection(*compressed.columns[1].plan_tree, selection)});
+             (void)session.finish();
+           }),
+           "a selected ballot on a null-masked column is refused");
+  }
+
+  // Every null row stores the empty string, so only the validity keeps them out.
+  request.bool8_filters.front().equals_any = {""};
+  output =
+    simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
+  expect(result.applied && result.survivor_count == 1, "empty needle skips the null rows");
+  expect(output->view().column(0).null_count() == 0 &&
+           read<std::uint8_t>(output->view().column(0), stream) == std::vector<std::uint8_t>{1},
+         "empty needle survivor is a valid true");
+  expect(read<std::int32_t>(output->view().column(1), stream) == std::vector<std::int32_t>{1},
+         "empty needle keeps the valid empty string");
+  output.reset();
+
+  // An unselective batch still declines with the predicated decode, which keeps the validity.
+  request.bool8_filters.front().equals_any = {"other"};
+  output =
+    simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
+  expect(result.status == sc::scan_filter_status::declined_unselective &&
+           output->num_rows() == row_count,
+         "unselective nullable BOOL8 declines");
+  expect(validity_equal(output->view().column(0), nullable->view()),
+         "nullable BOOL8 decline preserves exact predicate validity");
 
   rmm::device_buffer ballot(cudf::bitmask_allocation_size_bytes(row_count), stream, mr);
   std::array<simpatico::mask_destination, 2> const malformed{{
@@ -695,11 +820,11 @@ void nullable_bool8_declines(simpatico::stream_pool& pool,
   }
 }
 
-// Row selection has no null model: a null-masked `full` column declines the batch after its decode
-// discovers the nulls, and the plain decode keeps the validity.
-void nullable_full_route_declines(simpatico::stream_pool& pool,
-                                  ::cuda::stream_ref stream,
-                                  ::cuda::mr::device_resource_ref mr)
+// A null-masked `full` column decodes full width, gathers its values and gets its validity
+// compacted to the same survivors.
+void nullable_full_route_applies(simpatico::stream_pool& pool,
+                                 ::cuda::stream_ref stream,
+                                 ::cuda::mr::device_resource_ref mr)
 {
   auto compressed = simpatico::compress_with_plan(
     cudf::table_view{{sequence(0, stream, mr)->view()}}, "input -> bitpack\n", stream, mr);
@@ -720,13 +845,287 @@ void nullable_full_route_declines(simpatico::stream_pool& pool,
   sc::scan_filter_result result;
   auto output =
     simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
-  expect(!result.applied && result.status == sc::scan_filter_status::refused,
-         "a null-masked full route declines the selection");
-  expect(output->num_rows() == row_count && output->view().column(1).null_count() == 1,
-         "the declined batch decodes plainly with its validity");
+  expect(result.applied && result.survivor_count == 20, "a null-masked full route applies");
+  verify_values(output->view(), first_rows(20), stream);
+  std::vector<bool> valid(20, true);
+  valid[3] = false;
+  expect_validity(output->view().column(1), valid, "full route compacts validity");
+}
+
+// Range sources on nullable columns never select a null row, whatever value is stored under it,
+// and every carried column comes back with its survivors' validity: mixed, all null, and none.
+// Both enumerations of the compacted bitpack route are exercised.
+void nullable_range_and_carried(simpatico::stream_pool& pool,
+                                ::cuda::stream_ref stream,
+                                ::cuda::mr::device_resource_ref mr)
+{
+  std::vector<std::int32_t> filter(row_count), mixed(row_count), clean(row_count);
+  std::vector<bool> filter_valid(row_count), mixed_valid(row_count);
+  for (int i = 0; i < row_count; ++i) {
+    filter_valid[i] = i % 5 != 0;
+    // Under a null the stored value is inside the range, so only validity can reject the row.
+    filter[i]      = filter_valid[i] ? i : 7;
+    mixed_valid[i] = i % 3 != 0;
+    mixed[i]       = 10000 + i;
+    clean[i]       = 20000 + i;
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(int32_column(filter, filter_valid, stream, mr));
+  columns.push_back(int32_column(mixed, mixed_valid, stream, mr));
+  columns.push_back(int32_column(clean, std::vector<bool>(row_count, false), stream, mr));
+  columns.push_back(int32_column(clean, {}, stream, mr));
+  cudf::table input{std::move(columns)};
+  auto compressed = simpatico::compress_with_plan(
+    input.view(),
+    "input -> bitpack\n---\ninput -> bitpack\n---\ninput -> bitpack\n---\n"
+    "input -> delta -> differences\ndelta.differences -> bitpack\n",
+    stream,
+    mr);
+  expect(compressed.columns[2].plan_tree->validity.kind == simpatico::validity_kind::all_null,
+         "fixture has an all-null column");
+  expect(simpatico::probe_column(*compressed.columns[1].plan_tree).compact_route ==
+           sc::decode_route::bitpack_mask,
+         "validity does not change the route");
+
+  std::vector<std::int32_t> rows;
+  for (int i = 0; i < 100; ++i)
+    if (filter_valid[i]) rows.push_back(i);
+  std::vector<bool> expected_mixed;
+  for (auto const row : rows)
+    expected_mixed.push_back(mixed_valid[row]);
+
+  std::array<std::size_t, 4> selected{0, 1, 2, 3};
+  for (double const index_walk : {1e-9, 0.99}) {
+    sc::scan_filter_request request;
+    request.fused_scan.index_walk_max_selectivity = index_walk;
+    request.routes                                = {sc::decode_route::bitpack_mask,
+                                                     sc::decode_route::bitpack_mask,
+                                                     sc::decode_route::bitpack_mask,
+                                                     sc::decode_route::delta_mask};
+    request.filters.push_back({0, {0, 99}});
+    sc::scan_filter_result result;
+    auto output =
+      simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
+    expect(result.applied && result.survivor_count == static_cast<std::int64_t>(rows.size()),
+           "nullable range source drops null rows");
+    auto const view = output->view();
+    expect(read<std::int32_t>(view.column(0), stream) == rows, "nullable range survivors");
+    expect_validity(
+      view.column(0), std::vector<bool>(rows.size(), true), "range source survivors are valid");
+    auto const mixed_out = read<std::int32_t>(view.column(1), stream);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      expect(mixed_out[i] == 10000 + rows[i], "carried nullable values");
+    expect_validity(view.column(1), expected_mixed, "carried nullable validity");
+    expect_validity(
+      view.column(2), std::vector<bool>(rows.size(), false), "carried all-null validity");
+    auto const clean_out = read<std::int32_t>(view.column(3), stream);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      expect(clean_out[i] == 20000 + rows[i], "carried clean values");
+    expect(view.column(3).null_count() == 0, "carried clean column has no nulls");
+  }
+
+  // A range over the all-null column selects nothing.
+  sc::scan_filter_request request;
+  request.routes = {sc::decode_route::bitpack_mask,
+                    sc::decode_route::bitpack_mask,
+                    sc::decode_route::bitpack_mask,
+                    sc::decode_route::delta_mask};
+  request.filters.push_back(
+    {2, {std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()}});
+  sc::scan_filter_result result;
+  auto output =
+    simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
+  expect(result.applied && result.survivor_count == 0 && output->num_rows() == 0,
+         "a range over an all-null column selects nothing");
+
+  // The standalone range ballot follows the same rule.
+  rmm::device_buffer words(
+    static_cast<std::size_t>(sc::selection_mask::AllocWordsFor(row_count)) * sizeof(std::uint32_t),
+    stream,
+    mr);
+  std::string error;
+  expect(simpatico::decompress_column_selection_mask(*compressed.columns[0].plan_tree,
+                                                     {0, 99},
+                                                     static_cast<std::uint32_t*>(words.data()),
+                                                     stream,
+                                                     mr,
+                                                     &error),
+         error.c_str());
+  std::vector<std::uint32_t> host((row_count + 31) / 32);
+  cuda_check(
+    cudaMemcpy(host.data(), words.data(), host.size() * sizeof(host[0]), cudaMemcpyDeviceToHost));
+  expect_rows(
+    host, [&](int row) { return row < 100 && filter_valid[row]; }, "standalone ballot drops nulls");
+}
+
+// A membership probe receives its keys with their validity and decides a null row by its own
+// policy: a NULL-rejecting key drops it, a NULL-preserving one keeps it. The values stored under
+// the nulls would decide the other way, so a probe of those values is caught. Covers the
+// concurrent (membership-only) and the cascaded (behind a range) submissions, and the key column
+// delivered with its validity compacted.
+void nullable_membership(simpatico::stream_pool& pool,
+                         ::cuda::stream_ref stream,
+                         ::cuda::mr::device_resource_ref mr)
+{
+  std::vector<std::int32_t> keys(row_count);
+  std::vector<bool> valid(row_count);
+  for (int i = 0; i < row_count; ++i) {
+    valid[i] = i % 16 != 0;
+    // Under a null: a member on every other null row, a non-member on the rest.
+    keys[i] = valid[i] ? i : ((i / 16) % 2 != 0 ? 0 : 100000);
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(sequence(0, stream, mr));
+  columns.push_back(int32_column(keys, valid, stream, mr));
+  cudf::table input{std::move(columns)};
+  auto compressed = simpatico::compress_with_plan(
+    input.view(), "input -> bitpack\n---\ninput -> bitpack\n", stream, mr);
+  std::array<std::size_t, 2> selected{0, 1};
+
+  for (bool const keep_nulls : {false, true}) {
+    // keys < 150, with a null key deciding by policy, as compute_mask does.
+    auto limit  = std::make_shared<cudf::numeric_scalar<std::int32_t>>(150, true, stream, mr);
+    auto policy = std::make_shared<cudf::numeric_scalar<bool>>(keep_nulls, true, stream, mr);
+    stream.sync();
+    cudf::size_type seen_nulls = -1;
+    auto probe                 = [limit, policy, &seen_nulls](cudf::column_view k,
+                                              std::uint32_t const*,
+                                              ::cuda::stream_ref lane,
+                                              ::cuda::mr::device_resource_ref resource) {
+      seen_nulls      = k.null_count();
+      auto const less = cudf::binary_operation(k,
+                                               *limit,
+                                               cudf::binary_operator::LESS,
+                                               cudf::data_type{cudf::type_id::BOOL8},
+                                               lane,
+                                               resource);
+      return cudf::replace_nulls(less->view(), *policy, lane, resource);
+    };
+    // A `full` key column is the one wave 1 already decoded: an applied decode gathers it, and a
+    // declined one hands it to the plain decode, which must still restore its nulls.
+    for (auto const key_route : {sc::decode_route::bitpack_mask, sc::decode_route::full}) {
+      for (bool const cascade : {false, true}) {
+        for (bool const declined : {false, true}) {
+          sc::scan_filter_request request;
+          request.routes                     = {sc::decode_route::bitpack_mask, key_route};
+          request.fused_scan.max_selectivity = declined ? 1e-9 : 1.0;
+          request.fused_scan.full_route_max_selectivity = declined ? 1e-9 : 1.0;
+          if (cascade) request.filters.push_back({0, {0, 99}});
+          request.membership_filters.push_back({1, probe});
+          sc::scan_filter_result result;
+          auto output = simpatico::decompress_scan_filter(
+            compressed, selected, request, result, pool, stream, mr);
+          expect(seen_nulls == (row_count + 15) / 16, "probe sees the keys' nulls");
+          auto const out_keys = read<std::int32_t>(output->view().column(1), stream);
+          if (declined) {
+            expect(!result.applied && result.status == sc::scan_filter_status::declined_unselective,
+                   "nullable membership declines");
+            std::vector<std::int32_t> all(row_count);
+            std::iota(all.begin(), all.end(), 0);
+            expect(read<std::int32_t>(output->view().column(0), stream) == all,
+                   "declined nullable membership rows");
+            expect_validity(output->view().column(1), valid, "declined key validity");
+            for (int i = 0; i < row_count; ++i)
+              if (valid[i]) expect(out_keys[i] == keys[i], "declined key values");
+            continue;
+          }
+          std::vector<std::int32_t> rows;
+          std::vector<bool> rows_valid;
+          for (int i = 0; i < row_count; ++i) {
+            bool const keep = (!cascade || i < 100) && (valid[i] ? i < 150 : keep_nulls);
+            if (keep) {
+              rows.push_back(i);
+              rows_valid.push_back(valid[i]);
+            }
+          }
+          expect(result.applied && result.survivor_count == static_cast<std::int64_t>(rows.size()),
+                 "nullable membership survivors");
+          expect(read<std::int32_t>(output->view().column(0), stream) == rows,
+                 "nullable membership rows");
+          expect_validity(output->view().column(1), rows_valid, "nullable membership key validity");
+          for (std::size_t i = 0; i < rows.size(); ++i)
+            if (rows_valid[i]) expect(out_keys[i] == rows[i], "nullable membership key values");
+        }
+      }
+    }
+  }
+}
+
+// A delivered `full` key column that wave 1 decoded for its probe is reused, by the gather of an
+// applied decode or by the plain decode of a declined one. Either way it keeps its logical type,
+// which the walk's integer storage does not carry. Only the key is delivered, so the scan supplies
+// one output type while the declined decode returns the trailing range column too.
+void kept_key_types(simpatico::stream_pool& pool,
+                    ::cuda::stream_ref stream,
+                    ::cuda::mr::device_resource_ref mr)
+{
   std::vector<std::int32_t> all(row_count);
   std::iota(all.begin(), all.end(), 0);
-  verify_values(output->view(), all, stream);
+  for (auto const type : {cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                          cudf::data_type{cudf::type_id::DECIMAL32, -2},
+                          cudf::data_type{cudf::type_id::INT32}}) {
+    for (auto const* plan : {"input -> identity\n", "input -> bitpack\n"}) {
+      auto key = cudf::make_fixed_width_column(type, row_count, cudf::mask_state::UNALLOCATED);
+      cuda_check(cudaMemcpy(key->mutable_view().head<std::int32_t>(),
+                            all.data(),
+                            all.size() * sizeof(all[0]),
+                            cudaMemcpyHostToDevice));
+      auto compressed =
+        simpatico::compress_with_plan(cudf::table_view{{key->view()}}, plan, stream, mr);
+      auto range = simpatico::compress_with_plan(
+        cudf::table_view{{sequence(0, stream, mr)->view()}}, "input -> bitpack\n", stream, mr);
+      compressed.columns.push_back(std::move(range.columns[0]));
+      stream.sync();
+
+      auto limit = std::make_shared<cudf::numeric_scalar<std::int32_t>>(990, true, stream, mr);
+      stream.sync();
+      cudf::data_type seen{cudf::type_id::EMPTY};
+      auto probe = [limit, &seen](cudf::column_view keys,
+                                  std::uint32_t const*,
+                                  ::cuda::stream_ref lane,
+                                  ::cuda::mr::device_resource_ref resource) {
+        seen = keys.type();
+        return cudf::binary_operation(cudf::bit_cast(keys, cudf::data_type{cudf::type_id::INT32}),
+                                      *limit,
+                                      cudf::binary_operator::LESS,
+                                      cudf::data_type{cudf::type_id::BOOL8},
+                                      lane,
+                                      resource);
+      };
+      std::array<std::size_t, 2> selected{0, 1};
+      for (bool const declined : {false, true}) {
+        sc::scan_filter_request request;
+        request.routes           = {sc::decode_route::full, sc::decode_route::bitpack_mask};
+        request.delivered_prefix = 1;
+        request.output_types     = {type};
+        request.fused_scan.max_selectivity            = declined ? 1e-9 : 1.0;
+        request.fused_scan.full_route_max_selectivity = declined ? 1e-9 : 1.0;
+        request.filters.push_back({1, {0, 1023}});
+        request.membership_filters.push_back({0, probe});
+        sc::scan_filter_result result;
+        auto output = simpatico::decompress_scan_filter(
+          compressed, selected, request, result, pool, stream, mr);
+        expect(seen == type, "probe sees the key's logical type");
+        auto const view = output->view();
+        if (declined) {
+          expect(result.status == sc::scan_filter_status::declined_unselective &&
+                   view.num_columns() == 2 && view.num_rows() == row_count,
+                 "declined decode returns every selected column");
+          expect(view.column(0).type() == type, "declined kept key keeps its logical type");
+          expect(read<std::int32_t>(view.column(0), stream) == all, "declined kept key values");
+          expect(view.column(1).type() == cudf::data_type{cudf::type_id::INT32} &&
+                   read<std::int32_t>(view.column(1), stream) == all,
+                 "declined trailing range column");
+          continue;
+        }
+        expect(result.applied && view.num_columns() == 1 && view.num_rows() == 990,
+               "applied decode returns the delivered key");
+        expect(view.column(0).type() == type, "gathered kept key keeps its logical type");
+        expect(read<std::int32_t>(view.column(0), stream) == first_rows(990),
+               "gathered kept key values");
+      }
+    }
+  }
 }
 
 // Borrowed lanes may repeat and may include the output stream, as lanes taken from a shared pool
@@ -1005,10 +1404,13 @@ int main()
     membership_cascade(pool, stream, resource);
     membership_measurement(pool, stream, resource);
     bool8_delivery(pool, stream, resource);
-    nullable_bool8_declines(pool, stream, resource);
+    nullable_bool8_applies(pool, stream, resource);
     dict_codes_gather(pool, stream, resource);
     dict_codes_lifts_full_route_ceiling(pool, stream, resource);
-    nullable_full_route_declines(pool, stream, resource);
+    nullable_full_route_applies(pool, stream, resource);
+    nullable_range_and_carried(pool, stream, resource);
+    nullable_membership(pool, stream, resource);
+    kept_key_types(pool, stream, resource);
     aliased_borrowed_lanes(pool, stream, resource);
     cuda_check(pool.sync_all());
     stream.synchronize();

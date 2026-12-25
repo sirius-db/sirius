@@ -57,6 +57,7 @@
 #include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/lake_scan_source.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
@@ -2555,6 +2556,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   // it wherever Sirius is loaded, not just on the FFI's embedded DuckDB, so a fragment plan binds
   // on the transparent path too.
   sirius::exec::register_stream_source_function(instance);
+  sirius::planner::register_lake_scan_function(instance);
   // sirius_generate(...): synthetic data produced on the GPU by the GENERATOR source.
   sirius::op::scan::generator::register_generate_function(instance);
   // COPY ... (FORMAT sirius_discard): runs a query and drops its rows.
@@ -3343,6 +3345,14 @@ static void SetEnableLateDimensionJoin(ClientContext& context, SetScope scope, V
                    params->enable_late_dimension_join);
 }
 
+static void SetEnableCompleteGroupHaving(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                         = get_operator_params(context, scope);
+  params->enable_complete_group_having = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_COMPLETE_GROUP_HAVING to {}",
+                   params->enable_complete_group_having);
+}
+
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   // 0 is meaningful: it restores the derived budget (a share of GPU tier capacity).
@@ -4065,6 +4075,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_late_dimension_join),
                     SetEnableLateDimensionJoin);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_complete_group_having",
+                    "distributed: drop partial groups proven whole that fail the HAVING",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_complete_group_having),
+                    SetEnableCompleteGroupHaving);
   add_sirius_option(config,
                     option_visibility::internal,
                     "dense_count_join_max_bytes",

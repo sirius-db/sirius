@@ -1,24 +1,28 @@
 //! Print the resource tree of one YAML-schema telemetry context.
 
-use quent_analyzer::{Entity, resource::tree::ResourceTreeNode};
-use quent_query_engine_analyzer::{QueryEngineModel, ui::UiAnalyzer};
-use quent_store::{
+use quent_analyzer::{
     context::ContextSet,
     event::{CombinedEventLoader, filesystem::Loader},
 };
-use sirius_telemetry_analyzer::SiriusUiAnalyzer;
-use sirius_telemetry_store::{Sirius, SiriusEvent};
+use quent_query_engine_analyzer::ui::UiAnalyzer;
+use quent_query_engine_ui::EntityRef;
+use quent_ui::resource::ResourceTree;
+use sirius_telemetry_analyzer::{
+    SiriusUiAnalyzer,
+    schema::{Sirius, SiriusEvent},
+};
 use uuid::Uuid;
 
-fn print_node(node: &ResourceTreeNode, depth: usize) {
-    println!(
-        "{}{}{}",
-        "  ".repeat(depth),
-        if node.is_resource { "<" } else { "[" },
-        node.entity_id
-    );
-    for child in &node.children {
-        print_node(child, depth + 1);
+fn print_node(node: &ResourceTree<EntityRef>, depth: usize) {
+    let indent = "  ".repeat(depth);
+    match node {
+        ResourceTree::Resource(id) => println!("{indent}{id:?}"),
+        ResourceTree::ResourceGroup(group) => {
+            println!("{indent}{:?}", group.id);
+            for child in &group.children {
+                print_node(child, depth + 1);
+            }
+        }
     }
 }
 
@@ -34,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("invalid context id")?
         .parse()?;
     let root = dir.parent().ok_or("missing context root")?;
-    let events = Loader::<Sirius>::new(root, ContextSet::one(context_id))
+    let events = Loader::<Sirius>::try_new(root, ContextSet::one(context_id))?
         .combined_events()?
         .collect::<Result<Vec<_>, _>>()?;
     let engine_id = events
@@ -42,8 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .find_map(|event| matches!(event.data, SiriusEvent::Engine(_)).then_some(event.id))
         .ok_or("missing engine event")?;
     let analyzer = SiriusUiAnalyzer::try_new(engine_id, events.into_iter())?;
-    let tree = ResourceTreeNode::try_new(&analyzer.model)?;
-    println!("engine {}", analyzer.model.engine()?.id());
+    let tree = analyzer.model.resource_tree()?;
     print_node(&tree, 0);
     Ok(())
 }

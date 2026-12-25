@@ -238,8 +238,13 @@ std::unique_ptr<cudf::table> decompress(
 /// selection mask/offsets, and the gather map (row_indices) it used. The returned table is
 /// uniformly survivor-sized, so the caller only has to skip its own filter pass.
 ///
+/// Nullable columns take part on every route. A range or equality source never selects a null row
+/// (the conjunct is NULL there). A membership probe receives its keys with their validity and
+/// decides a null row by its own NULL policy. A delivered nullable column comes back with its
+/// validity compacted to the survivors.
+///
 /// When the gate is off, @p request is empty, or any precondition fails
-/// (non-bitpack filter column, nulls, ...), this is EXACTLY the unfiltered
+/// (non-bitpack filter column, ...), this is EXACTLY the unfiltered
 /// decompress(table, selected_columns, pool, mr) — same kernels, same
 /// allocations — returned as released columns, and result.applied is false.
 /// result.status refines the applied=false cases: `refused` (unsupported request or completed
@@ -256,8 +261,7 @@ std::unique_ptr<cudf::table> decompress(
 /// substitution columns exactly like the ordinary pushdown, never a plain
 /// decode (the dictionary win survives every fallback). Callers must therefore
 /// be ready for BOOL8 at those columns whenever result.applied is false.
-/// Unsupported nullable selection is an explicit completed policy decline. Malformed output shape
-/// or assembly failures throw; a caller never sees a half-filtered batch.
+/// Malformed output shape or assembly failures throw; a caller never sees a half-filtered batch.
 ///
 /// When the filtering applied, all work the call queued has completed before it returns, so the
 /// caller may free or rebind the inputs immediately. The filtered path queues nothing on @p stream;

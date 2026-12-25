@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use sirius_telemetry_browser::{MODEL_NAME, generate::generate_bundle, quent_revision};
+use sirius_telemetry_browser::{
+    MODEL_NAME, generate::generate_bundle_with_overwrite, quent_revision,
+};
 
 /// Convert a Sirius telemetry directory or Quent ZIP into a browser bundle.
 ///
@@ -26,6 +28,9 @@ struct Args {
     /// Browser bundle to write.
     #[arg(short, long)]
     output: PathBuf,
+    /// Replace an existing output file after successful conversion.
+    #[arg(long)]
+    force: bool,
 }
 
 fn main() -> ExitCode {
@@ -40,7 +45,14 @@ fn main() -> ExitCode {
         eprintln!("input and output cannot be the same");
         return ExitCode::FAILURE;
     }
-    match generate_bundle(&args.input, &args.output) {
+    if !args.force && args.output.exists() {
+        eprintln!(
+            "{} already exists. Use --force to replace it.",
+            args.output.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    match generate_bundle_with_overwrite(&args.input, &args.output, args.force) {
         Ok(summary) => {
             println!("wrote {}", args.output.display());
             println!("model_name: {MODEL_NAME}");

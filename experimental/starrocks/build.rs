@@ -152,10 +152,7 @@ impl ServiceGenerator for BrpcServiceGenerator {
                     let request = #input_type::decode(request_bytes.as_slice())
                         .map_err(|err| crate::prpc::Error::invalid_request(methods::#const_ident, err))?;
                     let reply = inner.#method_ident(request, attachment).await?;
-                    Ok(crate::prpc::Response::with_attachment(
-                        reply.message.encode_to_vec(),
-                        reply.attachment,
-                    ))
+                    Ok(reply.into_response())
                 }
             }
         });

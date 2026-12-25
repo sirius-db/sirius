@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/telemetry/bridge",
     "crates/telemetry/model",
-    "crates/telemetry/store",
     "crates/telemetry/analyzer",
     "crates/telemetry/browser",
     "crates/telemetry/server",
@@ -32,27 +31,27 @@ sirius-plan-builder = { path = "crates/sirius-plan-builder" }
 # quent-query-engine-browser depends on wasm-bindgen, so a quent update that
 # bumps wasm-bindgen must also update wasm-bindgen-cli in pixi.toml
 # and wasm_bindgen_futures in browser/Cargo.toml.
-nvtx-injection = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-nvtx-server = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-analyzer = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-browser-bundle = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-browser-bundle-build = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-build-info = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-dynamic-attributes = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-events = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-instrumentation = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-instrumentation-build = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-io = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7", default-features = false }
-quent-nvtx-bridge = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-nvtx-events = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-query-engine-analyzer = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-query-engine-browser = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-query-engine-server = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-query-engine-ui = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-schema = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-schema-codegen-cpp = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-store = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7", default-features = false }
-quent-store-build = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-time = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-ui = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
-quent-yaml = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
+nvtx-injection = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+nvtx-server = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-analyzer = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354", default-features = false }
+quent-analyzer-build = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-browser-bundle = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-browser-bundle-build = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-build-info = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-dynamic-attributes = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-events = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-instrumentation = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-instrumentation-build = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-io = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354", default-features = false }
+quent-nvtx-bridge = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-nvtx-events = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-query-engine-analyzer = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-query-engine-browser = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-query-engine-server = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-query-engine-ui = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-resource = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354", default-features = false }
+quent-schema = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-schema-codegen-cpp = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-time = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-ui = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }
+quent-yaml = { git = "https://github.com/rapidsai/quent.git", rev = "7daf45af2ec49250dacf4a9753f4b3a477b53354" }

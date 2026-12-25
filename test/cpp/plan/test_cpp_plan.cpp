@@ -37,7 +37,7 @@ auto c_handle(void (*release)(T*) noexcept, auto create, Args... args)
 
 std::string c_plan_description()
 {
-  const sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, 1};
+  const sirius_field field = {"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
   auto schema              = c_handle(sirius_schema_release, sirius_schema_create, &field, 1);
   constexpr std::string_view path = "missing.parquet";
   auto scan                       = c_handle(
@@ -78,6 +78,19 @@ TEST_CASE("A C++ plan and its inspected handles own their inputs", "[cpp_plan]")
   CHECK(field.name == "id");
   CHECK(field.type == DataType::int64);
   CHECK(field.nullable);
+}
+
+TEST_CASE("C++ Boolean field nullability survives the C descriptor boundary", "[cpp_plan]")
+{
+  using namespace sirius;
+  for (bool nullable : {false, true}) {
+    const Field fields[] = {{"id", DataType::int64, nullable}};
+    auto schema          = Schema::create(fields);
+    REQUIRE(schema.has_value());
+    auto field = schema->field(0);
+    REQUIRE(field.has_value());
+    CHECK(field->nullable == nullable);
+  }
 }
 
 TEST_CASE("C++ plan construction propagates invalid argument diagnostics", "[cpp_plan]")

@@ -54,6 +54,10 @@
 #include <utility>
 #include <vector>
 
+namespace sirius::op::scan::lake {
+struct scan_observer;
+class statement_report;
+}  // namespace sirius::op::scan::lake
 namespace sirius::scan_manager {
 class sirius_scan_manager;
 }  // namespace sirius::scan_manager
@@ -71,6 +75,12 @@ namespace sirius::op::scan {
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
+struct declared_read {
+  std::vector<std::uint64_t> file_bytes;          ///< In resolved_file_paths order.
+  std::shared_ptr<lake::scan_observer> observer;  ///< May be null.
+  std::shared_ptr<lake::statement_report> report;
+};
+
 /**
  * @brief Parquet scan description; factory for @c parquet_gpu_ingestible.
  */
@@ -111,17 +121,21 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// @ref resolved_file_paths; empty when no split sized the files. Every worker cut from the
   /// same sizes, so a file of another size at read time is not the file the split was made for.
   std::vector<std::uint64_t> resolved_file_bytes;
+  /// Indices in the distributed scan's original file list, parallel to resolved_file_paths.
+  /// Splits of one occurrence share an index. Repeated paths have distinct indices.
+  std::vector<std::size_t> distributed_file_indices;
 
-  /// Sets the splits this scan reads: its files and, parallel to them, each file's byte ranges
-  /// and the size the ranges were cut from. The one writer of the three lists once a plan gives
-  /// a scan its splits: a distributed plan's shard, or the ranges a Substrait plan carries.
+  /// Sets this scan's files and byte ranges, with sizes and original indices for distributed
+  /// splits. A Substrait scan supplies its own ranges without distributed indices.
   void set_splits(std::vector<std::string> files,
                   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> ranges,
-                  std::vector<std::uint64_t> bytes = {})
+                  std::vector<std::uint64_t> bytes = {},
+                  std::vector<std::size_t> indices = {})
   {
-    resolved_file_paths  = std::move(files);
-    resolved_file_ranges = std::move(ranges);
-    resolved_file_bytes  = std::move(bytes);
+    resolved_file_paths      = std::move(files);
+    resolved_file_ranges     = std::move(ranges);
+    resolved_file_bytes      = std::move(bytes);
+    distributed_file_indices = std::move(indices);
   }
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
@@ -153,6 +167,8 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// A pinned table is matched by file set and column names; it knows neither the scan's byte
   /// ranges nor a declared type.
   bool cached_rows_allowed = true;
+  /// Only Lake scans carry a declaration here. A bound Parquet scan also checks its schema.
+  std::shared_ptr<declared_read const> declared;
 
   parquet_ingestible_table_info() = default;
 

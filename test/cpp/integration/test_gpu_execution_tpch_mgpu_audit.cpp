@@ -43,6 +43,7 @@
 #include <log/logging.hpp>  // IWYU pragma: keep
 #include <unistd.h>
 #include <utils/sirius_test_env.hpp>
+#include <utils/tpch_queries.hpp>
 
 #include <algorithm>  // Phase 9: std::set_intersection for cross-GPU batch_id disjointedness
 #include <cstdlib>
@@ -96,21 +97,6 @@ std::map<int, AuditCounts> parse_audit_log(const fs::path& log_dir)
   }
   return by_gpu;
 }
-
-// TPC-H Q1 body — multi-batch lineitem aggregation. Same predicate shipped by
-// the existing TPC-H Q1 TEST_CASE in test_gpu_execution_tpch.cpp so we exercise
-// the exact same query surface.
-constexpr auto kTpchQ1 =
-  "select l_returnflag, l_linestatus, sum(l_quantity) as sum_qty, "
-  "sum(l_extendedprice) as sum_base_price, "
-  "sum(l_extendedprice * (1 - l_discount)) as sum_disc_price, "
-  "sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) as sum_charge, "
-  "avg(l_quantity) as avg_qty, avg(l_extendedprice) as avg_price, "
-  "avg(l_discount) as avg_disc, count(*) as count_order "
-  "from lineitem "
-  "where l_shipdate <= date '1995-08-19' "
-  "group by l_returnflag, l_linestatus "
-  "order by l_returnflag, l_linestatus;";
 
 // ATTACH the DuckDB-format integration database on the fresh connection so
 // TPC-H Q1 runs through the DuckDB-native scan path.
@@ -209,7 +195,8 @@ TEST_CASE("gpu_execution - [mgpu-audit] per-GPU distribution on TPC-H Q1",
     REQUIRE(disable_fallback);
     REQUIRE_FALSE(disable_fallback->HasError());
 
-    auto gpu_sql    = std::string{"CALL gpu_execution(\""} + kTpchQ1 + "\")";
+    auto gpu_sql =
+      std::string{"CALL gpu_execution(\""} + sirius::test::read_tpch_query_file(1) + "\")";
     auto gpu_result = con->Query(gpu_sql);
     if (gpu_result && !gpu_result->HasError()) {
       gpu_query_ok = true;

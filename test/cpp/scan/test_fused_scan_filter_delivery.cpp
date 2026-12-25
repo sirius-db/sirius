@@ -20,8 +20,8 @@
  *
  * Codec cases check delivered_prefix; engine cases drop trailing filter-only columns only when the
  * scan's whole filter was applied. Join-filter acceptance or refusal does not complete a partially
- * applied scan filter. Nullable selected values decline compaction and preserve the original rows
- * and validity.
+ * applied scan filter. Nullable selected values compact with their validity, and a join filter on
+ * a nullable key decides a null row by the filter's own NULL policy.
  */
 
 #include "api/simpatico_codegen.hpp"
@@ -79,7 +79,7 @@ constexpr char const* kStringSourcePlans =
   "input -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 
 /// The validity of "n" travels beside its encoded column (plan/validity.cpp), so the plan names no
-/// null_mask channel; "n" decodes full width and is then gathered to the survivors.
+/// null_mask channel; the filtered decode compacts it beside the values.
 constexpr char const* kNullableStringSourcePlans =
   "input -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n"
   "---\n"
@@ -541,7 +541,7 @@ TEST_CASE("empty fused requests retain diagnostics through narrowing",
   }
 }
 
-TEST_CASE("a filtered decode over a null-masked column returns every selected column",
+TEST_CASE("a filtered decode over a null-masked column compacts its validity with its values",
           "[fused_scan_filter][delivery]")
 {
   ::cuda::stream_ref const stream = cudf::get_default_stream();
@@ -550,17 +550,20 @@ TEST_CASE("a filtered decode over a null-masked column returns every selected co
   simpatico::stream_pool pool;
   REQUIRE(pool.init(4));
 
-  // A compacted decode cannot carry the stored bitmask of "n" (it spans the whole chunk), so the
-  // filtered decode is refused before any device work and every column decodes in full.
+  // The stored bitmask of "n" spans the whole chunk; whichever route decodes the values, the
+  // survivors' bits are compacted beside them.
+  auto const route = GENERATE(sc::decode_route::full, sc::decode_route::dict_codes);
+  CAPTURE(static_cast<int>(route));
   auto request      = range_request(kOutputWidth);
-  request.routes[1] = sc::decode_route::full;
+  request.routes[1] = route;
   sc::scan_filter_result result;
   auto out = simpatico::decompress_scan_filter(ct, kSelected, request, result, pool, stream, mr);
 
-  REQUIRE_FALSE(result.applied);
-  REQUIRE(result.status == sc::scan_filter_status::refused);
-  require_columns(
-    out->view(), string_rows_where(every_row, /*nullable=*/true), kSelected.size(), stream);
+  REQUIRE(result.applied);
+  auto const expected = string_rows_where(in_filter_range, /*nullable=*/true);
+  REQUIRE(out->view().column(1).null_count() ==
+          std::ranges::count_if(expected.n, [](auto const& n) { return !n.has_value(); }));
+  require_columns(out->view(), expected, kOutputWidth, stream);
 }
 
 TEST_CASE("a delivered prefix outside [1, selected] refuses the filtered decode",
@@ -786,7 +789,7 @@ TEST_CASE("a join filter does not complete a partly carried filter",
   require_columns(decoded.table->view(), rows_where(in_range_and_keys), kSelected.size(), stream);
 }
 
-TEST_CASE("a nullable-selection refusal with a join filter keeps every row and column",
+TEST_CASE("a join filter beside a null-masked column applies and keeps the column's nulls",
           "[fused_scan_filter][delivery]")
 {
   ::cuda::stream_ref const stream = cudf::get_default_stream();
@@ -801,15 +804,105 @@ TEST_CASE("a nullable-selection refusal with a join filter keeps every row and c
                                               {},
                                               {.measure = true, .complete = true});
 
-  CHECK_FALSE(decoded.outcome.row_filtered);
-  CHECK_FALSE(decoded.outcome.filter_only_columns_dropped);
-  // The refusal returns every row, so it measured nothing and reports the join filter as skipped.
-  CHECK_FALSE(decoded.outcome.membership_keep.has_value());
-  CHECK(decoded.outcome.membership_skipped);
-  require_columns(decoded.table->view(),
-                  string_rows_where(every_row, /*nullable=*/true),
-                  kSelected.size(),
-                  stream);
+  CHECK(decoded.outcome.row_filtered);
+  CHECK(decoded.outcome.filter_only_columns_dropped);
+  CHECK(decoded.outcome.membership_keep.has_value());
+  CHECK_FALSE(decoded.outcome.membership_skipped);
+  require_columns(
+    decoded.table->view(),
+    string_rows_where([](cudf::size_type i) { return in_filter_range(i) && in_key_set(i % 100); },
+                      /*nullable=*/true),
+    kOutputWidth,
+    stream);
+}
+
+namespace {
+
+/// Like the range source, with "k" = i % 50 null on every seventh row.
+simpatico::compressed_table compress_nullable_key_source(::cuda::stream_ref stream)
+{
+  auto table = make_source_table(
+    stream, cudf::data_type{cudf::type_id::INT32}, std::optional<std::int32_t>{kFilterModulus});
+  std::vector<cudf::bitmask_type> words(static_cast<std::size_t>(cudf::num_bitmask_words(kRows)),
+                                        0);
+  cudf::size_type nulls = 0;
+  for (cudf::size_type i = 0; i < kRows; ++i) {
+    if (null_in_nullable_source(i)) {
+      ++nulls;
+    } else {
+      cudf::set_bit_unsafe(words.data(), i);
+    }
+  }
+  auto mask = cudf::create_null_mask(kRows, cudf::mask_state::UNINITIALIZED, stream);
+  REQUIRE(cudaMemcpyAsync(mask.data(),
+                          words.data(),
+                          words.size() * sizeof(cudf::bitmask_type),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  table->get_column(1).set_null_mask(std::move(mask), nulls);
+  stream.sync();
+  return simpatico::compress_with_plan(
+    table->view(), kRangeSourcePlans, stream, cudf::get_current_device_resource_ref());
+}
+
+}  // namespace
+
+TEST_CASE("a join filter on a nullable key applies its NULL policy while decoding",
+          "[fused_scan_filter][delivery]")
+{
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  decode_environment environment{stream};
+  auto const ct = compress_nullable_key_source(stream);
+  REQUIRE(simpatico::column_null_count(ct, 1).value_or(0) > 0);
+
+  // Ordinary equality drops a null key; a NULL-preserving key (IS NOT DISTINCT FROM) keeps it for
+  // the join to decide. The value stored under a null is never probed.
+  auto const preserve_nulls = GENERATE(false, true);
+  CAPTURE(preserve_nulls);
+  auto keys = make_key_set(stream);
+  keys->set_preserve_nulls(preserve_nulls);
+  auto const decoded = decompress_with_probes(environment,
+                                              ct,
+                                              covered_request(kOutputWidth),
+                                              one_probe(1, key_set_probe(std::move(keys))),
+                                              stream,
+                                              {},
+                                              {.measure = true, .complete = true});
+
+  CHECK(decoded.outcome.row_filtered);
+  CHECK_FALSE(decoded.outcome.membership_skipped);
+  auto const keep = [&](cudf::size_type i) {
+    if (!in_filter_range(i)) { return false; }
+    return null_in_nullable_source(i) ? preserve_nulls : in_key_set(i % 50);
+  };
+  auto const expected = rows_where(keep);
+  auto const out      = decoded.table->view();
+  REQUIRE(out.num_columns() == static_cast<cudf::size_type>(kOutputWidth));
+  CHECK(column_to_host(out.column(0), stream) == expected.v);
+  REQUIRE(out.column(1).size() == static_cast<cudf::size_type>(expected.k.size()));
+  std::vector<cudf::bitmask_type> words(
+    static_cast<std::size_t>(cudf::num_bitmask_words(out.column(1).size())));
+  if (out.column(1).nullable()) {
+    REQUIRE(cudaMemcpy(words.data(),
+                       out.column(1).null_mask(),
+                       words.size() * sizeof(cudf::bitmask_type),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+  }
+  auto const values              = column_to_host(out.column(1), stream);
+  cudf::size_type expected_nulls = 0;
+  std::size_t row                = 0;
+  for (cudf::size_type i = 0; i < kRows; ++i) {
+    if (!keep(i)) { continue; }
+    bool const is_null = null_in_nullable_source(i);
+    expected_nulls += is_null ? 1 : 0;
+    bool const valid = !out.column(1).nullable() ||
+                       cudf::bit_is_set(words.data(), static_cast<cudf::size_type>(row));
+    CHECK(valid == !is_null);
+    if (!is_null) { CHECK(values[row] == i % 50); }
+    ++row;
+  }
+  CHECK(out.column(1).null_count() == expected_nulls);
+  CHECK((expected_nulls > 0) == preserve_nulls);
 }
 
 TEST_CASE("a decode with a join filter and a visibility mask consumes both",
@@ -1113,7 +1206,8 @@ TEST_CASE("a decode without an output prefix keeps every column", "[fused_scan_f
   require_columns(decoded.table->view(), rows_where(in_filter_range), kSelected.size(), stream);
 }
 
-TEST_CASE("each chunk of one scan decides its own delivery", "[fused_scan_filter][delivery]")
+TEST_CASE("chunks with and without nulls deliver the same filtered prefix",
+          "[fused_scan_filter][delivery]")
 {
   ::cuda::stream_ref const stream = cudf::get_default_stream();
   decode_environment environment{stream};
@@ -1137,8 +1231,8 @@ TEST_CASE("each chunk of one scan decides its own delivery", "[fused_scan_filter
                   kOutputWidth,
                   stream);
 
-  // The same request over a chunk whose "n" is null-masked refuses nullable selection after
-  // filtering, so the scan gets the whole chunk back and filters it itself.
+  // The same request over a chunk whose "n" is null-masked filters the same rows and carries the
+  // nulls of the rows it keeps.
   auto const kept = sirius::decompress_chunk(nullable,
                                              kSelected,
                                              &scan,
@@ -1147,10 +1241,12 @@ TEST_CASE("each chunk of one scan decides its own delivery", "[fused_scan_filter
                                              environment.tracking_scope,
                                              stream,
                                              mr);
-  CHECK_FALSE(kept.outcome.row_filtered);
-  CHECK_FALSE(kept.outcome.filter_only_columns_dropped);
-  require_columns(
-    kept.table->view(), string_rows_where(every_row, /*nullable=*/true), kSelected.size(), stream);
+  CHECK(kept.outcome.row_filtered);
+  CHECK(kept.outcome.filter_only_columns_dropped);
+  require_columns(kept.table->view(),
+                  string_rows_where(in_filter_range, /*nullable=*/true),
+                  kOutputWidth,
+                  stream);
 }
 
 TEST_CASE("an equality-only pure-filter column past the prefix is dropped with its answer",

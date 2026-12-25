@@ -12,13 +12,11 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 sirius-telemetry-instrumentation = { package = "instrumentation-model", path = "../model", features = ["collector"] }
 sirius-telemetry-analyzer = { path = "../analyzer" }
-sirius-telemetry-store = { path = "../store" }
 nvtx-server = { workspace = true }
-quent-analyzer = { workspace = true }
+quent-analyzer = { workspace = true, features = ["io-ndjson"] }
 quent-io = { workspace = true, features = ["ndjson"] }
 quent-query-engine-analyzer = { workspace = true }
 quent-query-engine-server = { workspace = true }
-quent-store = { workspace = true, features = ["io-ndjson"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 tracing = "0.1"
 

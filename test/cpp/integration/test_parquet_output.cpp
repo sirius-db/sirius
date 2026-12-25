@@ -160,6 +160,38 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "A nonconstant LIMIT declines multipart COPY before export starts",
+                 "[parquet_export_gpu][integration][limit]")
+{
+  export_directory root;
+  run_ok("SET gpu_execution=false");
+  run_ok("CREATE TABLE export_limit AS SELECT i FROM range(10) t(i)");
+  run_ok("CHECKPOINT");
+  run_ok("SET gpu_execution=true");
+  auto sql = "COPY (SELECT * FROM export_limit LIMIT (3 + 0 * random())) TO " +
+             quote(root.path / "out") + " (FORMAT PARQUET, PER_THREAD_OUTPUT true)";
+
+  run_ok("SET enable_duckdb_fallback=false");
+  auto refused = con->Query(sql);
+  REQUIRE(refused->HasError());
+  REQUIRE(refused->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+  REQUIRE(refused->GetError().find("Streaming limit requires constant limit/offset") !=
+          std::string::npos);
+  REQUIRE_FALSE(std::filesystem::exists(root.path / "out"));
+
+  run_ok("SET enable_duckdb_fallback=true");
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  run_ok(sql);
+  auto after = sirius::test::get_transparent_execution_stats(*con);
+  sirius::test::require_transparent_execution_delta(before, after, 0, 1, 0);
+  REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks);
+  run_ok("SET gpu_execution=false");
+  auto rows = con->Query("SELECT * FROM read_parquet(" + quote(root.path / "out/*.parquet") + ")");
+  REQUIRE_FALSE(rows->HasError());
+  REQUIRE(rows->RowCount() == 3);
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Small-decimal COPY preserves the scan fallback policy",
                  "[parquet_export_gpu][integration][copy_small_decimal]")
 {

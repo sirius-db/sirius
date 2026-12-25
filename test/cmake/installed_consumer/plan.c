@@ -10,7 +10,7 @@ int plan_example(void)
   sirius_expression *column = NULL, *ten = NULL, *predicate = NULL;
   sirius_plan* plan    = NULL;
   sirius_error* error  = NULL;
-  sirius_field field   = {"id", 2, SIRIUS_TYPE_INT64, 1};
+  sirius_field field   = {"id", 2, SIRIUS_TYPE_INT64, SIRIUS_FIELD_NULLABLE};
   sirius_status status = sirius_schema_create(&field, 1, &schema, &error);
   if (status != SIRIUS_SUCCESS) goto cleanup;
   status = sirius_plan_scan_parquet("data.parquet", 12, schema, &scan, &error);

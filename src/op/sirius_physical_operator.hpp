@@ -41,6 +41,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -163,6 +164,14 @@ class operator_data {
     return _delivery ? &*_delivery : nullptr;
   }
   void set_delivery(delivery_metadata metadata) noexcept { _delivery = metadata; }
+
+  /// Stop signal for waits inside prepare_for_processing(). The pipeline task binds its query's
+  /// execution stop token before preparing; without one those waits block as before.
+  void set_preparation_stop(std::stop_token stop) noexcept { _preparation_stop = std::move(stop); }
+  [[nodiscard]] std::stop_token const& preparation_stop() const noexcept
+  {
+    return _preparation_stop;
+  }
 
   /**
    * @brief Identify the concrete subclass at runtime.
@@ -289,6 +298,7 @@ class operator_data {
   // Optional while constructing an input; overwritten for each task invocation,
   // including after row-preserving materialization or a downstream task boundary.
   std::optional<delivery_metadata> _delivery;
+  std::stop_token _preparation_stop;
   /// Producer-assigned device preference; nullopt until set_preferred_device_id.
   std::optional<int> _preferred_device_id;
 };
@@ -325,6 +335,15 @@ class pipelineable_operator_data : public operator_data {
    * reuse this object. `dynamic_filter_publication_session` uses them to deduplicate contributions.
    */
   [[nodiscard]] std::vector<std::uint64_t> original_batch_ids() const;
+
+  /**
+   * @brief Whether every row of each Parquet row group behind these batches is in one batch.
+   *
+   * Set by a Parquet scan, whose batches hold whole row groups, and kept by operators that drop
+   * rows or columns but never move a row to another batch. A row-preserving replacement keeps it.
+   */
+  [[nodiscard]] bool whole_row_groups() const noexcept { return _whole_row_groups; }
+  void set_whole_row_groups(bool whole) noexcept { _whole_row_groups = whole; }
 
   /**
    * @brief Returns a new task input of the same type that holds @p batches in place of this one's
@@ -482,6 +501,7 @@ class pipelineable_operator_data : public operator_data {
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
   std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  bool _whole_row_groups{false};
   /// See set_materialize_on_gpu().
   bool _materialize_on_gpu{true};
 };

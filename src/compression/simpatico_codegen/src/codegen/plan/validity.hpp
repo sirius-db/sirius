@@ -47,6 +47,12 @@ struct validity_sidecar {
 
   /// True when there is nothing to reattach (the common, all-valid case).
   bool empty() const { return kind == validity_kind::all_valid; }
+
+  /// The stored bitmask as 32-bit words, or null when none is stored (all_valid, all_null).
+  std::uint32_t const* words() const
+  {
+    return kind == validity_kind::mask ? static_cast<std::uint32_t const*>(mask.data()) : nullptr;
+  }
 };
 
 /// Detach @p input's validity into @p out and return the same column with its

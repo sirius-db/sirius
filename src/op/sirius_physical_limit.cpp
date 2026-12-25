@@ -82,19 +82,14 @@ std::unique_ptr<operator_data> execute_slice(const pipelineable_operator_data& i
 
 sirius_physical_unordered_streaming_limit::sirius_physical_unordered_streaming_limit(
   duckdb::vector<sirius::logical_type> types,
-  duckdb::BoundLimitNode limit_val_p,
-  duckdb::BoundLimitNode offset_val_p,
+  limit_spec spec_p,
   std::size_t estimated_cardinality,
   bool parallel)
   : sirius_physical_operator(TYPE, std::move(types), estimated_cardinality),
-    limit_val(std::move(limit_val_p)),
-    offset_val(std::move(offset_val_p)),
+    spec(spec_p),
     parallel(parallel),
-    _remaining_offset(offset_val.Type() == duckdb::LimitNodeType::CONSTANT_VALUE
-                        ? offset_val.GetConstantValue()
-                        : 0),
-    _remaining_limit(
-      limit_val.Type() == duckdb::LimitNodeType::CONSTANT_VALUE ? limit_val.GetConstantValue() : 0)
+    _remaining_offset(spec.offset.value_or(0)),
+    _remaining_limit(spec.limit)
 {
 }
 
@@ -145,11 +140,6 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_unordered_streaming_limit::execute"};
-  if (limit_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE ||
-      (offset_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE &&
-       offset_val.Type() != duckdb::LimitNodeType::UNSET)) {
-    throw not_implemented_exception("Streaming limit requires constant limit/offset");
-  }
   auto const& input   = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto const& batches = input.get_data_batches();
   if (batches.size() > 1) { return execute_batches(input, stream); }
@@ -206,24 +196,16 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
 
 sirius_physical_streaming_limit::sirius_physical_streaming_limit(
   duckdb::vector<sirius::logical_type> types,
-  duckdb::BoundLimitNode limit_val_p,
-  duckdb::BoundLimitNode offset_val_p,
+  limit_spec spec_p,
   std::size_t estimated_cardinality,
   bool parallel)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::STREAMING_LIMIT, std::move(types), estimated_cardinality),
-    limit_val(std::move(limit_val_p)),
-    offset_val(std::move(offset_val_p)),
+    spec(spec_p),
     parallel(parallel),
-    _remaining_offset(0),
-    _remaining_limit(0)
+    _remaining_offset(spec.offset.value_or(0)),
+    _remaining_limit(spec.limit)
 {
-  if (limit_val.Type() == duckdb::LimitNodeType::CONSTANT_VALUE) {
-    _remaining_limit = limit_val.GetConstantValue();
-  }
-  if (offset_val.Type() == duckdb::LimitNodeType::CONSTANT_VALUE) {
-    _remaining_offset = offset_val.GetConstantValue();
-  }
 }
 
 std::unique_ptr<operator_data> sirius_physical_streaming_limit::get_next_task_input_data()
@@ -231,11 +213,6 @@ std::unique_ptr<operator_data> sirius_physical_streaming_limit::get_next_task_in
   std::lock_guard<std::mutex> guard(_claim_mutex);
   if (!is_source_pipeline_finished()) {
     throw internal_exception("STREAMING_LIMIT requires a completed producer");
-  }
-  if (limit_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE ||
-      (offset_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE &&
-       offset_val.Type() != duckdb::LimitNodeType::UNSET)) {
-    throw not_implemented_exception("Streaming limit requires constant limit/offset");
   }
   auto* repo = get_port("default")->repo;
   if (!_positions && repo->get_ordering() == cucascade::data_repository_ordering::ORDERED) {

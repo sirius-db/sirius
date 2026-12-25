@@ -15,6 +15,12 @@ The physical plan generator rewrites a supported `TABLE_SCAN` into a `GPU_SCAN` 
 
 A caller without a DuckDB binding builds the same Parquet source from an owned description: `planner::make_bound_parquet_scan` takes the files, their byte ranges, the declared columns and the output order, and returns the `GPU_SCAN` leaf. See [Bound Parquet scan](#bound-parquet-scan).
 
+A [Lake Scan Request](lake-scan.md) records a host's selection for a snapshot. Its builder
+returns an internal declaration, not a scan operator. `lake::declare_scans` installs a batch
+on one connection. On that connection `sirius_lake_scan(BIGINT)` reads an installed ID:
+the planner lowers it to a local Parquet `GPU_SCAN`, or to typed empty `GPU_VALUES` if the
+request has no files. Neither path uses pinned rows or permits CPU replay.
+
 Before a query runs, `sirius_scan_manager::prepare_for_query` walks the plan's `GPU_SCAN` operators. For each it either (a) matches a pinned-table cache entry and serves the scan from cached batches, or (b) builds a `split_provider` over the operator's ingestible. Scan workers prepare metadata while `preparation_coordinator` coalesces ready inputs, balances each batch onto a GPU, and publishes splits to each operator's `split_connector`.
 
 Data reaches the GPU through cuCascade's IO layer (`cucascade::io::ioctx` / `cucascade::io::datasource`, with the pinned-memory `fs_cache` under `cache.mode: cucs`) — see [IO Layer (cuCascade io)](#io-layer-cucascade-io). The scan path consumes that layer: each split carries prefetch hints, and the read for a split goes through the `ioctx` its backend resolves to. The target device travels with the request.
@@ -166,7 +172,8 @@ A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not c
 
 These checks are about names, not about positions or field IDs. Without a reader projection cuDF decodes the columns in the file's order, and such a read is still refused for a file of one of the two shapes above. What is not checked is that the file holds the scan's columns in that order, nor, for a `schema` argument that identifies columns by field ID, that a name the scan reads belongs to the column with that ID.
 
-A bound Parquet scan declares the file's own names, and its declaration is checked instead.
+A bound Parquet scan and a Lake scan declare the file's own names. Each checks its declaration
+instead, including columns the query does not project.
 
 ### Bound Parquet scan
 
@@ -883,7 +890,7 @@ S3 has no direct-to-device transport in this backend. Device reads allocate enou
 
 Pages are processed as they arrive, so listing memory is bounded by one page plus the matches retained for DuckDB. `list_max_scanned` limits inspected objects and `list_max_matches` limits retained matches. Reaching either limit raises an error instead of returning an incomplete file list. Results are sorted by URI, and LIST metadata lets globbed parquet files use the footer-probe open without a separate HEAD.
 
-**DuckDB's external file cache.** What DuckDB reads through `sirius_httpfs` passes through DuckDB's external file cache (EFC). By default (`scan_manager.httpfs_external_file_cache: false`) the file system reports a freshness deadline that forbids reuse: DuckDB requests the needed ranges and retains no EFC byte blocks; the probe stash and metadata caches remain separate. With `true`, DuckDB may fetch an object no larger than its remote cache block whole (2 MiB by default), which after a footer probe requires another data GET when the whole-file range is not already in the stash, and it can serve a later read of the unchanged object from the cache; without it, a planning that reads an Iceberg Parquet position-delete file through the CPU reader can fetch the same bytes again. The ETag and size the file system reports are the same either way, and DuckDB's own validation of them is unaffected. The policy is taken when a file is opened, so it belongs in the configuration the database starts with. GPU Parquet column-data reads use cuCascade directly; bind-time footer reads, the footer-statistics pass with `sirius_analyze_parquet` and `pin_table`, and the CPU Parquet delete reader use this file-system path.
+**DuckDB's external file cache.** What DuckDB reads through `sirius_httpfs` passes through DuckDB's external file cache (EFC). By default (`scan_manager.httpfs_external_file_cache: true`) DuckDB may fetch an object no larger than its remote cache block whole (2 MiB by default), which after a footer probe requires another data GET when the whole-file range is not already in the stash, and it can serve a later read of the unchanged object from the cache, so a query that runs again in the same process does not fetch the same footers again. With `false` the file system reports a freshness deadline that forbids reuse: DuckDB requests the needed ranges and retains no EFC byte blocks; the probe stash and metadata caches remain separate, and a planning that reads an Iceberg Parquet position-delete file through the CPU reader can fetch the same bytes again. `false` suits many small objects, where the extra GET after each footer probe costs more than reuse saves. The ETag and size the file system reports are the same either way, and DuckDB's own validation of them is unaffected. The policy is taken when a file is opened, so it belongs in the configuration the database starts with. GPU Parquet column-data reads use cuCascade directly; bind-time footer reads, the footer-statistics pass with `sirius_analyze_parquet` and `pin_table`, and the CPU Parquet delete reader use this file-system path.
 
 **Authorization.** cuCascade's `request_authorizer` signs each request attempt and returns the request URL and headers. LIST uses the separate `authorize_list` entry point, which custom authorizers must implement if they support glob expansion.
 
