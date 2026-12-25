@@ -136,10 +136,14 @@ merge_load sender_load(exchange::input_estimate const& input,
           bytes(expected_bytes)};
 }
 
+// A load adds up rounded fractions of keys, so one that fills whole ranges can come out just above
+// them, depending on the summary's rows and on the platform's long double. That excess is not work
+// for another range.
 std::size_t range_count(long double load)
 {
+  auto const rounding = load * (32 * std::numeric_limits<double>::epsilon());
   return static_cast<std::size_t>(
-    std::min<long double>(std::ceil(load), std::numeric_limits<cudf::size_type>::max()));
+    std::min<long double>(std::ceil(load - rounding), std::numeric_limits<cudf::size_type>::max()));
 }
 
 // How much more work to assign to the cuts, subject to the planner or sample cap.
