@@ -3415,7 +3415,7 @@ TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees
     REQUIRE(plan);
     duckdb::LogicalOperator const* filter_parent = nullptr;
     duckdb::LogicalGet const* get_op             = nullptr;
-    auto walk = [&](auto const& self,
+    auto walk                                    = [&](auto const& self,
                     duckdb::LogicalOperator const& cur,
                     duckdb::LogicalOperator const* par) -> void {
       if (cur.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
@@ -3481,12 +3481,12 @@ TEST_CASE("Paimon conservative predicate translator extracts safe pushdown trees
   con.Rollback();
 
   // Direct BoundBetweenExpression and COMPARE_NOT_IN expression shapes.
-  req::input direct_in{9,
-                       std::nullopt,
-                       {{0, "k", false, kind::bigint, false},
-                        {1, "amt", true, kind::decimal12, false}},
-                       {0, 1},
-                       nullptr};
+  req::input direct_in{
+    9,
+    std::nullopt,
+    {{0, "k", false, kind::bigint, false}, {1, "amt", true, kind::decimal12, false}},
+    {0, 1},
+    nullptr};
   duckdb::LogicalFilter direct_filter;
   direct_filter.expressions.push_back(duckdb::BoundBetweenExpression::Create(
     duckdb::make_uniq<duckdb::BoundColumnRefExpression>(

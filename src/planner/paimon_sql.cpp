@@ -233,8 +233,7 @@ std::optional<paimon_sql_request::filter_node> paimon_sql_request::input::filter
   using namespace duckdb;
   using node = paimon_sql_request::filter_node;
   using op   = node::op;
-  if (!parent || parent->type != LogicalOperatorType::LOGICAL_FILTER ||
-      parent->expressions.empty())
+  if (!parent || parent->type != LogicalOperatorType::LOGICAL_FILTER || parent->expressions.empty())
     return std::nullopt;
 
   auto matches_type = [](field::kind kind, LogicalType const& type) {
@@ -250,7 +249,8 @@ std::optional<paimon_sql_request::filter_node> paimon_sql_request::input::filter
     auto const index = ref.Binding().column_index.GetIndex();
     if (index >= field_ids.size()) mismatch();
     auto const id = field_ids[index];
-    auto it = std::find_if(schema.begin(), schema.end(), [id](auto const& f) { return f.id == id; });
+    auto it =
+      std::find_if(schema.begin(), schema.end(), [id](auto const& f) { return f.id == id; });
     if (it == schema.end() || it->type == field::kind::unsupported ||
         !matches_type(it->type, expr.GetReturnType()))
       return nullptr;
@@ -280,7 +280,8 @@ std::optional<paimon_sql_request::filter_node> paimon_sql_request::input::filter
     }
   };
 
-  auto translate = [&](auto const& self, Expression const& expr, size_t depth) -> std::optional<node> {
+  auto translate =
+    [&](auto const& self, Expression const& expr, size_t depth) -> std::optional<node> {
     if (depth > 30) return std::nullopt;
     auto const et = expr.GetExpressionType();
     auto const ec = expr.GetExpressionClass();
@@ -329,15 +330,13 @@ std::optional<paimon_sql_request::filter_node> paimon_sql_request::input::filter
       if (!BoundBetweenExpression::HasValidBindData(fn)) return std::nullopt;
       auto const* col = resolve_col(BoundBetweenExpression::Input(fn));
       if (!col) return std::nullopt;
-      auto const lo = resolve_lit(*col, BoundBetweenExpression::LowerBound(fn));
-      auto const hi = resolve_lit(*col, BoundBetweenExpression::UpperBound(fn));
+      auto const lo    = resolve_lit(*col, BoundBetweenExpression::LowerBound(fn));
+      auto const hi    = resolve_lit(*col, BoundBetweenExpression::UpperBound(fn));
       auto const lo_op = cmp_op_for(BoundBetweenExpression::LowerComparisonType(fn), false);
       auto const hi_op = cmp_op_for(BoundBetweenExpression::UpperComparisonType(fn), false);
       if (!lo || !hi || !lo_op || !hi_op) return std::nullopt;
-      return node{op::and_op,
-                  -1,
-                  {},
-                  {node{*lo_op, col->id, {*lo}, {}}, node{*hi_op, col->id, {*hi}, {}}}};
+      return node{
+        op::and_op, -1, {}, {node{*lo_op, col->id, {*lo}, {}}, node{*hi_op, col->id, {*hi}, {}}}};
     }
 
     if (ec == ExpressionClass::BOUND_OPERATOR) {
@@ -369,15 +368,16 @@ std::optional<paimon_sql_request::filter_node> paimon_sql_request::input::filter
           children.size() >= 2 && children.size() <= 65) {
         auto const* col = resolve_col(*children[0]);
         if (!col) return std::nullopt;
-        std::vector<filter_literal> lits;
-        lits.reserve(children.size() - 1);
+        std::vector<filter_literal> values;
+        values.reserve(children.size() - 1);
         for (size_t i = 1; i < children.size(); ++i) {
           auto lit = resolve_lit(*col, *children[i]);
           if (!lit) return std::nullopt;
-          lits.push_back(*lit);
+          values.push_back(*lit);
         }
-        return node{
-          et == ExpressionType::COMPARE_IN ? op::in_list : op::not_in_list, col->id, std::move(lits)};
+        return node{et == ExpressionType::COMPARE_IN ? op::in_list : op::not_in_list,
+                    col->id,
+                    std::move(values)};
       }
     }
 

@@ -63,9 +63,9 @@ validated_gpu_plan validate_gpu_plan(
       originals.push_back(
         {binding.table_index, std::make_shared<op::scan::bound_read_view const>(binding.view)});
     for (auto& binding : copies)
-      candidates.push_back({binding.table_index,
-                            std::make_shared<op::scan::bound_read_view const>(
-                              std::move(binding.view))});
+      candidates.push_back(
+        {binding.table_index,
+         std::make_shared<op::scan::bound_read_view const>(std::move(binding.view))});
     for (auto const& view : physical_original_views) {
       if (!view.identity) throw duckdb::InvalidInputException("Missing original Paimon identity");
       fingerprints.push_back(view.identity->fingerprint);

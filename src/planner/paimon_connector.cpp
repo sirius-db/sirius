@@ -223,9 +223,10 @@ pq::filter_node to_plan_filter(paimon_sql_request::filter_node const& src)
   pq::filter_node dst{map_op(src.operation), src.field_id, {}, {}};
   dst.literals.reserve(src.literals.size());
   for (auto const& lit : src.literals) {
-    auto const k = lit.type == src_kind::bigint
-                     ? dst_kind::bigint
-                     : (lit.type == src_kind::decimal12 ? dst_kind::decimal12 : dst_kind::decimal15);
+    auto const k =
+      lit.type == src_kind::bigint
+        ? dst_kind::bigint
+        : (lit.type == src_kind::decimal12 ? dst_kind::decimal12 : dst_kind::decimal15);
     dst.literals.push_back({k, lit.unscaled});
   }
   dst.children.reserve(src.children.size());

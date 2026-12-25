@@ -288,8 +288,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       native = std::move(validated_sirius_plan_);
     } else {
       duckdb::SiriusContext::CpuFallbackGuard guard(context.client);
-      state.result.emplace(run_cpu_fallback_plan(
-        context.client, *cpu_fallback_prepared_, state.cpu_executor));
+      state.result.emplace(
+        run_cpu_fallback_plan(context.client, *cpu_fallback_prepared_, state.cpu_executor));
     }
   }
   auto& validated = native ? native : validated_sirius_plan_;
@@ -417,7 +417,8 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       } else {
         for (auto const& scan : source_policy_.scans) {
           if (scan.source == byte_source_class::native_reader)
-            throw duckdb::InvalidInputException("Paimon validated plan expired; refusing SQL rebind");
+            throw duckdb::InvalidInputException(
+              "Paimon validated plan expired; refusing SQL rebind");
         }
         SIRIUS_LOG_INFO("Transparent execution: rebuilding Sirius plan at execute ({})",
                         logical_plan_ ? "from logical plan template" : "from SQL replan");
