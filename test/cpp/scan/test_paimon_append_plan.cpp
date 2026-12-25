@@ -2788,8 +2788,8 @@ TEST_CASE("Paimon preserves corrupt input failures through later refusals and re
 
     // SDK predicate pushdown prunes 33/34 non-matching files down to 1 split (admitted!)
     // and prunes an out-of-range key to an empty plan (partition_pruned_empty = true).
-    using fn  = paimon_parquet::filter_node;
-    using lit = paimon_parquet::filter_literal;
+    using fn                 = paimon_parquet::filter_node;
+    using lit                = paimon_parquet::filter_literal;
     mor_plan.metadata.filter = fn{fn::op::equal, 0, {{lit::kind::bigint, 7}}, {}};
     auto single_mor          = mor_plan.run({0, 1});
     REQUIRE(single_mor->admission == paimon_split_decision::merge);

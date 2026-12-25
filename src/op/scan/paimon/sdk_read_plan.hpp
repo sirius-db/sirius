@@ -192,16 +192,16 @@ inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
     return filter_node{
       type == fn::IS_NULL ? filter_node::op::is_null : filter_node::op::is_not_null, col.id};
   }
-  std::vector<filter_literal> lits;
-  lits.reserve(raw_lits.size());
+  std::vector<filter_literal> values;
+  values.reserve(raw_lits.size());
   for (auto const& raw : raw_lits) {
     auto converted = convert_literal(raw);
     if (!converted) return std::nullopt;
-    lits.push_back(*converted);
+    values.push_back(*converted);
   }
   auto single = [&](filter_node::op op) -> std::optional<filter_node> {
-    if (lits.size() != 1) return std::nullopt;
-    return filter_node{op, col.id, std::move(lits), {}};
+    if (values.size() != 1) return std::nullopt;
+    return filter_node{op, col.id, std::move(values), {}};
   };
   switch (type) {
     case fn::EQUAL: return single(filter_node::op::equal);
@@ -211,11 +211,11 @@ inline std::optional<paimon_parquet::filter_node> convert_sdk_predicate(
     case fn::GREATER_THAN: return single(filter_node::op::greater_than);
     case fn::GREATER_OR_EQUAL: return single(filter_node::op::greater_or_equal);
     case fn::IN:
-      if (lits.empty()) return std::nullopt;
-      return filter_node{filter_node::op::in_list, col.id, std::move(lits), {}};
+      if (values.empty()) return std::nullopt;
+      return filter_node{filter_node::op::in_list, col.id, std::move(values), {}};
     case fn::NOT_IN:
-      if (lits.empty()) return std::nullopt;
-      return filter_node{filter_node::op::not_in_list, col.id, std::move(lits), {}};
+      if (values.empty()) return std::nullopt;
+      return filter_node{filter_node::op::not_in_list, col.id, std::move(values), {}};
     default: return std::nullopt;
   }
 }

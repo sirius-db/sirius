@@ -72,7 +72,9 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
   get_target_property(_paimon_headers Paimon::paimon_shared
                       INTERFACE_INCLUDE_DIRECTORIES)
   if(_paimon_headers MATCHES "[$]<")
-    message(FATAL_ERROR "Paimon SDK detection requires concrete installed include directories")
+    message(
+      FATAL_ERROR
+        "Paimon SDK detection requires concrete installed include directories")
   endif()
   set(_paimon_descriptor_header "")
   foreach(dir IN LISTS _paimon_headers)
@@ -182,7 +184,8 @@ if(SIRIUS_ENABLE_PAIMON_SDK)
       )
     endif()
     set(SIRIUS_PAIMON_SPLIT_DESCRIPTOR ON)
-    target_compile_definitions(sirius_objects PRIVATE SIRIUS_PAIMON_SPLIT_DESCRIPTOR=1)
+    target_compile_definitions(sirius_objects
+                               PRIVATE SIRIUS_PAIMON_SPLIT_DESCRIPTOR=1)
   endif()
 endif()
 

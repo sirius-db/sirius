@@ -567,7 +567,7 @@ TEST_CASE("A reservation can outlive consumption without taking a permit",
 {
   test_reservation_provider provider;
   bool returned_after_grant = false;
-  auto ledger = std::make_unique<preparation_ledger>(provider);
+  auto ledger               = std::make_unique<preparation_ledger>(provider);
   CHECK_FALSE(ledger->reservation_lifetime());
   auto decision = ledger->admit(sample(), host);
   REQUIRE(decision.deferred);

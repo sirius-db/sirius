@@ -896,10 +896,9 @@ std::shared_ptr<void> load_paimon_append_modules()
 }
 
 namespace {
-std::shared_ptr<paimon::Predicate> build_sdk_predicate(
-  paimon_parquet::filter_node const& node,
-  std::vector<paimon_plan_field> const& all,
-  planning_filesystem const& fs)
+std::shared_ptr<paimon::Predicate> build_sdk_predicate(paimon_parquet::filter_node const& node,
+                                                       std::vector<paimon_plan_field> const& all,
+                                                       planning_filesystem const& fs)
 {
   using op   = paimon_parquet::filter_node::op;
   using kind = paimon_parquet::filter_literal::kind;
@@ -936,12 +935,13 @@ std::shared_ptr<paimon::Predicate> build_sdk_predicate(
       return paimon::PredicateBuilder::GreaterOrEqual(f.id, f.name, ft, make_lit(node.literals[0]));
     case op::in_list:
     case op::not_in_list: {
-      std::vector<paimon::Literal> lits;
-      lits.reserve(node.literals.size());
+      std::vector<paimon::Literal> values;
+      values.reserve(node.literals.size());
       for (auto const& l : node.literals)
-        lits.push_back(make_lit(l));
-      return node.operation == op::in_list ? paimon::PredicateBuilder::In(f.id, f.name, ft, lits)
-                                           : paimon::PredicateBuilder::NotIn(f.id, f.name, ft, lits);
+        values.push_back(make_lit(l));
+      return node.operation == op::in_list
+               ? paimon::PredicateBuilder::In(f.id, f.name, ft, values)
+               : paimon::PredicateBuilder::NotIn(f.id, f.name, ft, values);
     }
     default: throw std::logic_error("Unexpected Paimon filter node");
   }
@@ -1011,8 +1011,7 @@ void bind_raw(paimon_append_plan& out,
     auto& mappings = layouts.at(s.split_index);
     if (mappings.size() != s.files.size())
       throw std::runtime_error("Incomplete Paimon file layouts");
-    auto* filters =
-      s.split_index < file_filters.size() ? &file_filters[s.split_index] : nullptr;
+    auto* filters = s.split_index < file_filters.size() ? &file_filters[s.split_index] : nullptr;
     if (filters && filters->size() != s.files.size())
       throw std::runtime_error("Incomplete Paimon file filters");
     for (size_t i = 0; i < s.files.size(); ++i) {
@@ -1171,15 +1170,16 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
       }
     }
     check_paimon_stop(stop);
-    auto admitted = physical_read::admit(owner->descriptors,
-                                         splits.size(),
-                                         out->fields,
-                                         profile.partitions,
-                                         caps,
-                                         mor,
-                                         profile.dv && owner->has_index,
-                                         [&] { check_paimon_stop(stop); },
-                                         sdk_predicate ? &file_filters : nullptr);
+    auto admitted = physical_read::admit(
+      owner->descriptors,
+      splits.size(),
+      out->fields,
+      profile.partitions,
+      caps,
+      mor,
+      profile.dv && owner->has_index,
+      [&] { check_paimon_stop(stop); },
+      sdk_predicate ? &file_filters : nullptr);
     if (!admitted) {
       out->admission = paimon_split_decision::missing_split_eligibility;
       return out;
