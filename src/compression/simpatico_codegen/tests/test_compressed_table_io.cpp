@@ -29,6 +29,7 @@
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
@@ -187,7 +188,7 @@ simpatico::compressed_table memory_reread(
   char const* label,
   simpatico::compressed_table const& ct,
   std::string& rerr,
-  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt)
+  std::optional<::cuda::mr::device_resource_ref> leaf_mr = std::nullopt)
 {
   ::cuda::stream_ref stream = cudf::get_default_stream();
   auto mr                   = rmm::mr::get_current_device_resource_ref();
@@ -1250,7 +1251,7 @@ void test_terminal_outputs_unnamed()
 }
 
 struct aligned_leaf_resource {
-  rmm::device_async_resource_ref upstream;
+  ::cuda::mr::device_resource_ref upstream;
   std::vector<std::size_t>* allocations;
   std::size_t offset    = 0;
   std::size_t max_bytes = std::numeric_limits<std::size_t>::max();
@@ -1342,7 +1343,7 @@ void test_oversized_leaf_rejected_before_allocation()
         stream,
         mr,
         &error,
-        rmm::device_async_resource_ref{bounded_resource});
+        ::cuda::mr::device_resource_ref{bounded_resource});
     } catch (std::invalid_argument const& exception) {
       rejected =
         std::string_view(exception.what()).find("leaf row count") != std::string_view::npos;
@@ -1431,7 +1432,7 @@ void test_onpair_corrupt_metadata()
   aligned_leaf_resource leaf_resource{mr, &allocations};
   std::string reread_error;
   auto aligned = memory_reread(
-    "onpair aligned reload", ct, reread_error, rmm::device_async_resource_ref{leaf_resource});
+    "onpair aligned reload", ct, reread_error, ::cuda::mr::device_resource_ref{leaf_resource});
   expect(reread_error.empty() && !aligned.columns.empty() && !allocations.empty(),
          "onpair reload retains aligned leaf allocations");
   std::vector<std::size_t> advertised_allocations;
@@ -1452,7 +1453,7 @@ void test_onpair_corrupt_metadata()
                                       static_cast<cudf::size_type>(channels[2].second),
                                       cudf::mask_state::UNALLOCATED,
                                       allocation_stream,
-                                      rmm::device_async_resource_ref{misaligned_resource});
+                                      ::cuda::mr::device_resource_ref{misaligned_resource});
       expect(reinterpret_cast<std::uintptr_t>(dict->view().head<void>()) % 8 != 0,
              "dictionary fixture is misaligned for vector loads");
       allocation_stream.sync();

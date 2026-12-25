@@ -94,6 +94,7 @@ from performance_test import (
     log,
 )
 from queries import queries_for_scale_factor
+import expected_answers
 from tpch_pin_columns import QUERY_COLUMNS, union_columns_by_table
 from tpch_query_streams import load_stream
 from tpch_stream_permutations import default_streams, stream_order
@@ -595,16 +596,8 @@ def stash_gpu_rows(run_dir, label, rows_by_q):
 # reference directory holds one <label>.pickle per state plus manifest.json,
 # written last, carrying the fingerprint of what the states were built from.
 
-REFERENCE_FORMAT = 1
-REFERENCE_MANIFEST = "manifest.json"
-
-
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(1 << 24):
-            h.update(chunk)
-    return h.hexdigest()
+REFERENCE_FORMAT = expected_answers.FORMAT
+REFERENCE_MANIFEST = expected_answers.MANIFEST
 
 
 def reference_refresh_files(throughput_streams):
@@ -625,10 +618,9 @@ def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams)
     enough to hash.
     """
     refresh = {
-        name: _sha256(refresh_file(refresh_dir, name))
+        name: expected_answers.sha256_file(refresh_file(refresh_dir, name))
         for name in reference_refresh_files(throughput_streams)
     }
-    st = os.stat(input_path)
     queries = json.dumps(
         [[q, s] for q, s in plan if q not in REFRESH_INVARIANT_QUERIES]
     )
@@ -637,7 +629,7 @@ def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams)
         "sf": sf,
         "throughput_streams": throughput_streams,
         "queries_sha256": hashlib.sha256(queries.encode()).hexdigest(),
-        "input": {"size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        "input": expected_answers.path_identity(input_path),
         "refresh_sha256": refresh,
     }
 
@@ -653,10 +645,7 @@ def save_reference_state(ref_dir, label, rows_by_q):
 
 
 def write_reference_manifest(ref_dir, fingerprint, labels):
-    tmp = os.path.join(ref_dir, REFERENCE_MANIFEST + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump({"fingerprint": fingerprint, "labels": labels}, f, indent=2)
-    os.replace(tmp, os.path.join(ref_dir, REFERENCE_MANIFEST))
+    expected_answers.write_manifest(ref_dir, fingerprint, labels)
     log(f"Reference written to {ref_dir} ({len(labels)} states)")
 
 
@@ -666,14 +655,13 @@ def load_reference_manifest(ref_dir):
     Runs before the benchmark, so an incomplete reference is rejected before
     any timing instead of after it.
     """
-    path = os.path.join(ref_dir, REFERENCE_MANIFEST)
+    manifest = expected_answers.read_manifest(ref_dir)
     try:
-        with open(path) as f:
-            manifest = json.load(f)
         streams = manifest["fingerprint"]["throughput_streams"]
-        listed = set(manifest["labels"])
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except KeyError as e:
+        path = os.path.join(ref_dir, REFERENCE_MANIFEST)
         raise SystemExit(f"--reference: unreadable {path}: {e}") from None
+    listed = set(manifest["labels"])
     needed = {"after_rf1", "after_rf2"}
     if streams:
         needed |= set(throughput_snapshot_labels(streams))
@@ -740,10 +728,8 @@ def _compare_with_reference(args, run_dir, throughput_streams):
     current = reference_fingerprint(
         args.input, args.refresh_dir, args.sf, plan, stored["throughput_streams"]
     )
-    if current != stored:
-        diff = sorted(
-            k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
-        )
+    diff = expected_answers.mismatch(stored, current)
+    if diff:
         return reference_rejection(
             f"fingerprint mismatch in {diff}; rebuild with --save-reference",
             throughput_streams,

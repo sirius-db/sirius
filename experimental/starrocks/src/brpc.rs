@@ -12,7 +12,8 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -152,7 +153,7 @@ where
     #[instrument(skip_all, fields(peer = %peer))]
     async fn handle_connection(
         mut service: S,
-        mut stream: TcpStream,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
         peer: SocketAddr,
         shutdown: CancellationToken,
     ) {
@@ -215,7 +216,43 @@ mod tests {
     };
 
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::mpsc::{self, error::TryRecvError},
+    };
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn fetch_delivery_shutdown_drops_in_flight_completion() {
+        let (written, mut outcome) = mpsc::unbounded_channel();
+        let service = tower::service_fn(move |_| {
+            let written = written.clone();
+            ready(Ok(prpc::Response::from(vec![1]).on_written(move || {
+                let _ = written.send(());
+            })))
+        });
+        let shutdown = CancellationToken::new();
+        let (mut client, server) = tokio::io::duplex(1);
+        let connection = tokio::spawn(BrpcServiceServer::handle_connection(
+            service,
+            server,
+            "127.0.0.1:1234".parse().unwrap(),
+            shutdown.clone(),
+        ));
+        let request =
+            prpc::Frame::for_request("PInternalService", "fetch_data", vec![], vec![], Some(7));
+        client.write_all(&request.encode().unwrap()).await.unwrap();
+        // The first byte proves the connection is writing. The remaining
+        // frame cannot fit in the one-byte pipe while the client stops reading.
+        assert_eq!(client.read_u8().await.unwrap(), b'P');
+        assert_eq!(outcome.try_recv(), Err(TryRecvError::Empty));
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.try_recv(), Err(TryRecvError::Disconnected));
+    }
 
     /// A malformed frame from one peer must close only that connection; the server keeps
     /// accepting and serving later connections instead of crashing the whole process.
@@ -257,7 +294,7 @@ mod tests {
             Some(7),
         );
         let mut good = StdTcpStream::connect(addr).unwrap();
-        good.write_all(&request.encode()).unwrap();
+        good.write_all(&request.encode().unwrap()).unwrap();
         let response = prpc::Frame::read(&mut good).unwrap();
         assert!(
             response.is_some(),

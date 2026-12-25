@@ -24,8 +24,8 @@
 #include "codegen/device_buffer.hpp"
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -108,7 +108,7 @@ std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_byt
   void const* src,
   std::size_t n_bytes,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 // Decompress a frame produced by batched_compress_bytes into device `dst`, which
 // must hold exactly `out_bytes` (the original uncompressed size). No-op when

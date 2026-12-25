@@ -8,6 +8,9 @@
 #include <cudf/column/column_factories.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/error.hpp>
+
+#include <cuda/memory_resource>
 
 #include <catch.hpp>
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
@@ -26,7 +29,7 @@ TEST_CASE("Validated lineage shares immutable storage and rechecks reconstructed
 {
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource tracked(cudf::get_current_device_resource_ref(), stream);
-  rmm::device_async_resource_ref mr{tracked};
+  ::cuda::mr::device_resource_ref mr{tracked};
   auto domain                            = std::make_shared<lineage_domain>();
   domain->files                          = {{"A", 100}};
   domain->file_runs                      = {{0, 20, 10}};
@@ -119,7 +122,7 @@ TEST_CASE("Canonical lineage import retires every failed allocation",
   row_lineage raw{row_position_state::per_row, domain, {}, std::move(column)};
   stream.synchronize();
   sirius::test::tracked_scan_resource reference(mr, stream);
-  auto imported          = raw.validated_copy(3, stream, rmm::device_async_resource_ref{reference});
+  auto imported = raw.validated_copy(3, stream, ::cuda::mr::device_resource_ref{reference});
   auto const allocations = reference.state->attempts;
   REQUIRE(allocations > 0);
   CHECK(imported.ordinals_on(stream) == std::vector<int64_t>{7, 1, 5});
@@ -129,7 +132,7 @@ TEST_CASE("Canonical lineage import retires every failed allocation",
     CAPTURE(failure, allocations);
     sirius::test::tracked_scan_resource failing(mr, stream);
     failing.state->fail_at = failure;
-    CHECK_THROWS(raw.validated_copy(3, stream, rmm::device_async_resource_ref{failing}));
+    CHECK_THROWS(raw.validated_copy(3, stream, ::cuda::mr::device_resource_ref{failing}));
     CHECK(cudaStreamQuery(stream.value()) == cudaSuccess);
     CHECK(failing.state->live == 0);
     CHECK_FALSE(failing.state->wrong_stream);
@@ -182,7 +185,7 @@ TEST_CASE("Every lineage selection allocation failure retires partial GPU work",
     source.validated_copy(16, stream, mr).select(std::array<int64_t, 3>{15, 3, 7}, stream, mr);
   sirius::test::tracked_scan_resource reference(mr, stream);
   auto successful = validated.select(
-    std::array<int64_t, 2>{2, 0}, stream, rmm::device_async_resource_ref{reference});
+    std::array<int64_t, 2>{2, 0}, stream, ::cuda::mr::device_resource_ref{reference});
   auto allocations = reference.state->attempts;
   REQUIRE(allocations > 0);
   CHECK(successful.ordinals_on(stream) == std::vector<int64_t>{7, 15});
@@ -193,7 +196,7 @@ TEST_CASE("Every lineage selection allocation failure retires partial GPU work",
     sirius::test::tracked_scan_resource failing(mr, stream);
     failing.state->fail_at = failure;
     CHECK_THROWS(validated.select(
-      std::array<int64_t, 2>{2, 0}, stream, rmm::device_async_resource_ref{failing}));
+      std::array<int64_t, 2>{2, 0}, stream, ::cuda::mr::device_resource_ref{failing}));
     CHECK(cudaStreamQuery(stream.value()) == cudaSuccess);
     CHECK(failing.state->live == 0);
     CHECK_FALSE(failing.state->wrong_stream);
@@ -246,7 +249,7 @@ TEST_CASE("Host lineage transfers retain storage until completion is established
   CAPTURE(operation, failure);
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource resource(cudf::get_current_device_resource_ref(), stream);
-  rmm::device_async_resource_ref mr{resource};
+  ::cuda::mr::device_resource_ref mr{resource};
   auto source = identity("A", 8).validated_copy(8, stream, mr);
   if (operation != 0) source = source.select(std::array<int64_t, 3>{7, 1, 5}, stream, mr);
   std::weak_ptr<cudf::column const> source_life = source.per_row();
@@ -326,7 +329,7 @@ TEST_CASE("Compact composition validates the entire sequence without device allo
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource resource(cudf::get_current_device_resource_ref(), stream);
   resource.state->fail_at = 0;
-  rmm::device_async_resource_ref mr{resource};
+  ::cuda::mr::device_resource_ref mr{resource};
   auto before          = identity("A", rows + 2, 0, rows);
   auto delivered       = std::make_shared<lineage_domain>(*before.domain());
   auto const split     = std::min(int64_t{256}, rows);
@@ -350,7 +353,7 @@ TEST_CASE("Compact composition preserves reordered selections across files and i
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource resource(cudf::get_current_device_resource_ref(), stream);
   resource.state->fail_at = 0;
-  rmm::device_async_resource_ref mr{resource};
+  ::cuda::mr::device_resource_ref mr{resource};
   auto const large  = (int64_t{1} << 40);
   auto domain       = std::make_shared<lineage_domain>();
   domain->files     = {{"A", INT64_MAX}, {"B", 1000}};
@@ -556,7 +559,7 @@ TEST_CASE("Compact lineage allocates no device rows and rejects domain overflow"
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource resource(cudf::get_current_device_resource_ref(), stream);
   resource.state->fail_at = 0;
-  rmm::device_async_resource_ref mr{resource};
+  ::cuda::mr::device_resource_ref mr{resource};
   auto a = identity("A", 1000000000);
   auto b = identity("B", 1000000000);
   std::array parts{a, b};
@@ -592,7 +595,7 @@ TEST_CASE("Canonical conversion budgets unique scratch above the transferred rea
   bool const multi = GENERATE(false, true);
   rmm::cuda_stream stream;
   sirius::test::tracked_scan_resource resource(cudf::get_current_device_resource_ref(), stream);
-  rmm::device_async_resource_ref mr{resource};
+  ::cuda::mr::device_resource_ref mr{resource};
   auto positions         = std::make_unique<gpu_row_positions>();
   auto const first_count = multi ? rows / 2 : rows;
   positions->sources     = {{"A", first_count, {{0, first_count}}}};

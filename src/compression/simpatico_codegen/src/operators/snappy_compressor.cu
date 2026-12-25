@@ -6,6 +6,8 @@
 #include "nvcomp_batched_codec.hpp"
 #include "nvcomp_simple_compressor.hpp"
 
+#include <cuda/memory_resource>
+
 #include <nvcomp/snappy.h>
 
 namespace simpatico {
@@ -74,7 +76,7 @@ std::unique_ptr<cudf::column> snappy_compressed_representation::decompress(
 }
 
 std::unique_ptr<compressed_representation> snappy_compressor::compress(
-  cudf::column_view col, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view col, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   auto const dt = col.type();
   auto const n  = col.size();

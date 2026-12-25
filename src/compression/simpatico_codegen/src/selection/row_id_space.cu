@@ -16,6 +16,7 @@
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -146,7 +147,7 @@ __global__ void to_local_kernel(std::uint64_t const* __restrict__ ids,
 sorted_unique_ids sort_unique_global_ids(std::uint64_t const* ids,
                                          std::int64_t count,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         ::cuda::mr::device_resource_ref mr)
 {
   sorted_unique_ids out;
   out.original_count = count;
@@ -247,7 +248,7 @@ std::vector<std::int64_t> split_sorted_ids_by_batch(
   std::vector<std::int64_t> const& batch_row_start,
   std::int64_t* count_out,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (batch_row_start.size() < 2) {
     throw std::runtime_error("row_id_space: split needs at least one batch");

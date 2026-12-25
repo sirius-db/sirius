@@ -43,8 +43,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -78,7 +77,7 @@ void check_port_batch_is_not_orphaned(port_materialize_directive const& directiv
   port_materialize_directive const& directive,
   cudf::table_view const& batch,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   transfer_context transfers = {});
 
 }  // namespace sirius::late_mat

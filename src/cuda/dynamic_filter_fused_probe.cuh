@@ -32,6 +32,7 @@
 #include <cuco/static_set.cuh>
 #include <cuco/storage.cuh>
 #include <cuda/dynamic_filter_probe.cuh>
+#include <cuda/memory_resource>
 #include <cuda/sirius_rmm_cuco_allocator.cuh>
 #include <cuda/std/functional>
 
@@ -354,7 +355,7 @@ template <class Store>
   bool const* prior_keep,
   int device_id,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   bool preserve_nulls = false)
 {
   std::unique_ptr<cudf::column> result;

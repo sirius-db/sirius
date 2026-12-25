@@ -21,6 +21,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
@@ -55,7 +56,7 @@ std::unique_ptr<cudf::column> cast_date_to_timestamp(cudf::column_view const& in
                                                      cudf::data_type target,
                                                      bool try_cast,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   if (input.type().id() != cudf::type_id::TIMESTAMP_DAYS) {
     throw internal_exception("Expected a DATE cast input");

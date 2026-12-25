@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: v0.84.2
           environments: bindings browser
@@ -54,8 +54,8 @@ jobs:
         run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --target wasm32-unknown-unknown -- -D warnings
       - name: Lint telemetry browser native targets
         run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --features generate --all-targets -- -D warnings
-      - name: Test telemetry browser
-        run: pixi run --locked -e browser cargo test --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --features generate
+      - name: Test telemetry analyzer and browser
+        run: pixi run --locked -e browser cargo test --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-analyzer -p sirius-telemetry-browser --features sirius-telemetry-browser/generate
       - name: Lint telemetry server
         run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-server --all-targets -- -D warnings
 
@@ -96,7 +96,7 @@ jobs:
           cat /tmp/harness.log >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           cache: false
           locked: true
@@ -196,7 +196,7 @@ jobs:
             git -C sirius-duckdb/vcpkg fetch --unshallow
           fi
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           cache: false
           locked: true

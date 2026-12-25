@@ -34,7 +34,6 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <catch.hpp>
 #include <expression_evaluator/nvrtc/constant_list.hpp>

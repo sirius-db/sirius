@@ -62,14 +62,15 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
-#include <cudf/transform.hpp>
+#include <cudf/transform_compat.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 // rmm
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 // standard library
 #include <algorithm>
@@ -98,7 +99,7 @@ template <typename Value>
 std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
                                                  Value const& value,
                                                  ::cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 ::cuda::mr::device_resource_ref mr)
 {
   if (type.id() == cudf::type_id::DECIMAL128 && type.scale() == 0) {
     return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
@@ -134,7 +135,7 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
                                                              evaluate_result const& left_result,
                                                              evaluate_result const& right_result,
                                                              ::cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr)
+                                                             ::cuda::mr::device_resource_ref mr)
 {
   if ((!left_result.is_scalar() && left_result.get_column_view().is_empty()) ||
       (!right_result.is_scalar() && right_result.get_column_view().is_empty())) {
@@ -271,7 +272,7 @@ std::optional<unsigned __int128> constant_magnitude(value const& payload)
 // The largest magnitude among @p column's values, 0 when it has none. Synchronizes the stream.
 std::optional<unsigned __int128> column_magnitude(cudf::column_view const& column,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  ::cuda::mr::device_resource_ref mr)
 {
   if (column.is_empty() || column.null_count() == column.size()) { return 0; }
   auto const range = compute_exact_numeric_range(column, stream, mr);
@@ -297,7 +298,7 @@ std::optional<unsigned __int128> bounded_product(unsigned __int128 a, unsigned _
 // Synchronizes the stream.
 bool holds_signed_minimum(cudf::column_view const& column,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   if (!cudf::is_integral(column.type()) || cudf::is_unsigned(column.type()) || column.is_empty()) {
     return false;
@@ -336,7 +337,7 @@ void require_in_small_integer_range(cudf::column_view const& exact,
                                     logical_type const& type,
                                     cudf::binary_operator op,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    ::cuda::mr::device_resource_ref mr)
 {
   struct bounds {
     __int128_t minimum;
@@ -370,7 +371,7 @@ std::unique_ptr<cudf::column> checked_wide_arithmetic(
   cudf::binary_operator op,
   cudf::size_type rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const [cpp_type, name] = [&] {
     switch (type.id()) {
@@ -384,7 +385,7 @@ std::unique_ptr<cudf::column> checked_wide_arithmetic(
                          : op == cudf::binary_operator::SUB ? "sub_overflow"
                                                             : "mul_overflow";
   auto const udf       = std::string{"#include <cuda/numeric>\nusing T = "} + cpp_type + R"(;
-__device__ cudf::errc checked_arithmetic(T* out, T left, T right)
+extern "C" __device__ cudf::errc sirius_transform(T* out, T left, T right)
 {
   auto const result = cuda::)" +
                    operation + R"((left, right);
@@ -395,17 +396,7 @@ __device__ cudf::errc checked_arithmetic(T* out, T left, T right)
 )";
   cudf::transform_output const output{type, cudf::output_nullability::PRESERVE};
   try {
-    auto result = cudf::transform(udf,
-                                  cudf::udf_source_type::CUDA,
-                                  cudf::null_aware::NO,
-                                  std::nullopt,
-                                  inputs,
-                                  std::span(&output, 1),
-                                  {},
-                                  rows,
-                                  stream,
-                                  mr);
-    return std::move(result->release().front());
+    return cudf_compat::transform(udf, cudf::null_aware::NO, inputs, output, rows, stream, mr);
   } catch (cudf::evaluation_error const& error) {
     if (error.error_code() != cudf::errc::ARITHMETIC_OVERFLOW) { throw; }
     throw invalid_input_exception("Overflow in {} of {}", arithmetic_name(op), name);

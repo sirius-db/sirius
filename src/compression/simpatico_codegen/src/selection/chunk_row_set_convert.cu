@@ -16,6 +16,7 @@
 #include "codegen/selection/selection.hpp"
 
 #include <cub/device/device_scan.cuh>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -90,7 +91,7 @@ void row_set_to_mask(chunk_row_set const& rows,
                      std::uint32_t* mask_words,
                      std::uint32_t* all_chunk_offsets,
                      ::cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr)
+                     ::cuda::mr::device_resource_ref mr)
 {
   if (mask_words == nullptr || all_chunk_offsets == nullptr || rows.num_rows <= 0) {
     throw std::runtime_error("chunk_row_set_convert: mask expansion over unbound buffers");

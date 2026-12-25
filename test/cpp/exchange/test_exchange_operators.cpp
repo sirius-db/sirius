@@ -36,8 +36,11 @@
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/distributed_plan.hpp"
+#include "planner/query.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "utils/telemetry_utils.hpp"
+#include "utils/test_physical_operator.hpp"
 
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
@@ -616,6 +619,89 @@ TEST_CASE("an unordered gather delivers every row to its target", "[exchange][op
   CHECK(drain(*sources[0]).empty());
 }
 
+TEST_CASE("a paired exchange starts only from the producer", "[exchange][operators][plan_ends]")
+{
+  workers c(1);
+  auto values = duckdb::make_uniq<sirius::op::sirius_physical_gpu_values>(
+    key_value_types(), 1, /*produce_single_row=*/true);
+  auto sink = duckdb::make_uniq<sirius_physical_exchange_sink>(
+    key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::gather});
+  sirius_physical_exchange_source source(key_value_types(), 0, c.all[0].service, 7, {0}, false);
+  values->operator_id = 0;
+  sink->operator_id   = 1;
+  source.operator_id  = 2;
+
+  sirius::pipeline::pipeline_build_context ctx{nullptr};
+  sirius::pipeline::sirius_pipeline_build_state build;
+  auto producer = std::make_shared<sirius::pipeline::sirius_pipeline>(ctx);
+  build.add_pipeline_operator(*producer, *sink);
+  build.add_pipeline_operator(*producer, *values);
+  producer->is_ready();
+  auto receiver = std::make_shared<sirius::pipeline::sirius_pipeline>(ctx);
+  receiver->set_pipeline_id(1);
+  build.add_pipeline_operator(*receiver, source);
+  receiver->is_ready();
+  sink->children.push_back(std::move(values));
+  source.children.push_back(std::move(sink));
+  sirius::planner::sirius_physical_plan_generator::set_parent_ops(source, nullptr);
+
+  auto telemetry = sirius::test::make_test_telemetry_context();
+  auto const id  = sirius::make_query_id(1);
+  sirius::planner::query query(
+    {producer, receiver},
+    telemetry->context(),
+    id,
+    sirius::telemetry::query_telemetry_info{quent::now_v7(), telemetry->worker_id().raw(), id});
+  auto const scans = query.get_scan_operators();
+  REQUIRE(scans.size() == 1);
+  CHECK(scans.front() == producer->get_source().get());
+}
+
+TEST_CASE("an exchange sink takes a partial aggregate's batches while its producer still runs",
+          "[exchange][operators]")
+{
+  using sirius::op::MemoryBarrierType;
+  using sirius::op::SiriusPhysicalOperatorType;
+  using sirius::op::TaskCreationHint;
+  struct producer_pipeline : sirius::pipeline::sirius_pipeline {
+    using sirius_pipeline::sirius_pipeline;
+    bool is_pipeline_finished() const override { return false; }
+  };
+  workers c(1);
+  sirius::op::test_physical_operator partial{
+    SiriusPhysicalOperatorType::HASH_GROUP_BY, key_value_types(), 0};
+  sirius::op::test_physical_operator projection{
+    SiriusPhysicalOperatorType::PROJECTION, key_value_types(), 0};
+  stub_operator scan{SiriusPhysicalOperatorType::TABLE_SCAN, key_value_types(), 0};
+  auto producer =
+    std::make_shared<producer_pipeline>(sirius::pipeline::pipeline_build_context{nullptr, true});
+  sirius::pipeline::sirius_pipeline_build_state{}.add_pipeline_operator(*producer, scan);
+  // The hint of a sink behind @p child with one batch waiting and its producer not finished.
+  auto const hint_behind = [&](sirius::op::sirius_physical_operator const& child) {
+    sirius_physical_exchange_sink sink(
+      key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
+    cucascade::shared_data_repository repo;
+    repo.add_data_batch(key_value_batch(0, 0));
+    auto port          = std::make_unique<sirius::op::sirius_physical_operator::port>();
+    port->type         = sink.input_barrier_for(child);
+    port->repo         = &repo;
+    port->src_pipeline = producer;
+    sink.add_port("default", std::move(port));
+    auto const hint = sink.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    return hint->hint;
+  };
+  CHECK(hint_behind(partial) == TaskCreationHint::READY);
+  CHECK(hint_behind(projection) == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+
+  // PIPELINE, not PARTIAL: the spill order ranks a PARTIAL input with its unfinished producer
+  // until its consumer has created a task, and these batches are ready to send.
+  sirius_physical_exchange_sink sink(
+    key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
+  CHECK(sink.input_barrier_for(partial) == MemoryBarrierType::PIPELINE);
+  CHECK(sink.input_barrier_for(projection) == MemoryBarrierType::FULL);
+}
+
 TEST_CASE("an exchange source hints READY with data, waits while open, ends when done",
           "[exchange][operators]")
 {
@@ -780,8 +866,7 @@ TEST_CASE("an exchange source ends its pipeline under a merge of partial results
   CHECK_FALSE(alone->is_sink());
 
   // Pipelined behind the source instead, a merge would run once per arriving batch.
-  sirius::op::sirius_physical_ungrouped_aggregate_merge aggregate(
-    key_value_types(), {}, 0, duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+  sirius::op::sirius_physical_ungrouped_aggregate_merge aggregate(key_value_types(), {}, 0);
   aggregate.children.push_back(source());
   sirius_physical_plan_generator::set_parent_ops(aggregate, nullptr);
   CHECK(aggregate.children[0]->is_sink());

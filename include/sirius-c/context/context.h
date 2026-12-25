@@ -10,9 +10,12 @@ extern "C" {
 #endif
 /** An owning handle to an initialized engine.
  * Only one active Sirius engine context per process is supported, including
- * other Sirius integrations. This restriction is not enforced: callers must
- * ensure engine lifetimes do not overlap. Prepared plans retain the engine even
- * after this handle is destroyed. Multiple configurations may coexist.
+ * other Sirius integrations. Callers must ensure engine lifetimes do not overlap.
+ * Before creating another engine, destroy this context and all of its prepared plans,
+ * executions, native batch readers, and Arrow streams. Destroy readers and release
+ * streams even after they reach end of output.
+ * Exported Arrow batches own independent host memory. Releasing the last engine owner
+ * shuts it down on the releasing thread. Multiple configurations may coexist.
  * Do not destroy a context concurrently with its use. Forking with an active
  * engine is unsupported.
  *
@@ -45,7 +48,7 @@ SIRIUS_EXPORT sirius_status sirius_context_create(const sirius_context_config* c
                                                   sirius_context** out_context,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Release this handle's reference to the engine. A null handle is allowed.
- * The last owner releases the engine resources.
+ * Releasing the last engine owner shuts down the engine on the calling thread.
  * An unrecoverable failure to stop workers or destroy resources terminates the process.
  * The handle must not be used or destroyed again after this call.
  * @code{.c}

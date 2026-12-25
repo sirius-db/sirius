@@ -319,7 +319,7 @@ All commands run from the **project root** directory.
 
 ### TPC-H benchmark with performance_test.py (primary runner)
 
-`performance_test.py` is the canonical TPC-H runner shared by the `benchmark` and `profile-analyzer` skills. Pass `--scale-factor` explicitly so Q11's `FRACTION` parameter is rendered as `0.0001 / SF`; omitting it temporarily defaults to SF1 with a warning for compatibility. With `--data-source parquet` (default) it registers TPC-H tables as parquet views over a single in-memory DuckDB connection per engine; with `--data-source duckdb` it opens a `.duckdb` file directly (read-only) and queries its native tables (GPU-native `seq_scan`). Either way it runs each query for N iterations and produces a structured per-query benchmark directory, and pinning works for both sources.
+`performance_test.py` is the canonical TPC-H runner shared by the `benchmark` and `profile-analyzer` skills. Pass `--scale-factor` explicitly so Q11's `FRACTION` parameter is rendered as `0.0001 / SF` to 4 significant digits; omitting it temporarily defaults to SF1 with a warning for compatibility. With `--data-source parquet` (default) it registers TPC-H tables as parquet views over a single in-memory DuckDB connection per engine; with `--data-source duckdb` it opens a `.duckdb` file directly (read-only) and queries its native tables (GPU-native `seq_scan`). Either way it runs each query for N iterations and produces a structured per-query benchmark directory, and pinning works for both sources.
 
 ```bash
 export SIRIUS_CONFIG_FILE=$(pwd)/test/cpp/integration/integration.yaml
@@ -628,7 +628,7 @@ rows the power run left behind. This matches the spec's continuous sequence and 
 copy and pin. The single modes each pin a fresh copy of the input.
 
 Substitution parameters are fixed by default: every stream runs the same literals from
-`queries.py`, so passes stay comparable and validation can diff GPU vs CPU. `--vary-predicates`
+`queries.py` (the TPC-H validation parameters), so passes stay comparable and validation can diff GPU vs CPU. `--vary-predicates`
 instead runs the per-stream query sets that `generate_tpch_queries.sh` builds with `qgen`, the
 reference parameter generator, which is what an official run requires. Stream seeding follows
 spec clause 2.1.3.3: stream n is generated with `qgen -r <seed0 + n>` (the power stream 0 runs on
@@ -901,6 +901,17 @@ Output (under `test/performance/output/tpch_power_<ts>_sf<SF>_s<N>/`): `metrics.
 metrics), `run_info.txt`, `config.yml`, `power/q<N>/result_{clean,postrf1,postrf2}.txt`, and
 `log_dir/` (Sirius logs).
 
+## Distributed Sirius on one GB200 node
+
+[distributed/](distributed/README.md) runs the 22 TPC-H queries on distributed Sirius: a gateway
+and one rank per GPU on one Slurm node, at SF10000, SF30000 or SF100000. It writes
+`metadata.json` and `csv/runtimes.csv` in the layout of `performance_test.py`, with engine
+`d-sirius`:
+
+```bash
+DATA=<SF10000 dataset> REF=<its expected answers> ~/dsirius-tpch/distributed/run_tpch.sh nightly-sf10k sf10k
+```
+
 ## Profiling with Nsight Systems
 
 A suite of scripts for GPU performance profiling and analysis using NVIDIA Nsight Systems (nsys).
@@ -976,7 +987,9 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 
 ## Query Files
 
-- `tpch_queries/orig/q*.sql` — Plain SQL queries used by both Sirius and DuckDB runners
+- `tpch_queries/q*.sql` — the 22 TPC-H queries with the validation parameters, as DuckDB's
+  `tpch_queries()` gives them. `queries.py` reads them, and `queries.py render <SF>` writes a copy
+  with Q11's fraction set to `0.0001 / SF` (4 significant digits) for the shell runners.
 
 ## Key Files
 
@@ -1000,6 +1013,7 @@ Output: `reports/<label>_<YYYYMMDD_HHMMSS>/` containing `report.md`, `summary.js
 | `rewrite_parquet.py` | Rewrite parquet with GPU-optimized row groups (cudf or pyarrow fallback) |
 | `performance_test.py` | Python-based benchmark with result verification |
 | `queries.py` | TPC-H query definitions (base SQL) |
+| `expected_answers.py` | Expected answers of the benchmarks: `compare_parquet()`, a row compare of a run's Parquet answer with the expected one in DuckDB (float tolerance, and a rule for rows tied at a `LIMIT`), used by `distributed/bench.py`; and the manifest of stored expected answers with the identity of the inputs they were made from, used by `tpch_power_throughput.py` |
 | `tpch_pin_columns.py` | Per-query and union column → table mapping for `--pinning-mode per-query` / `pinned-hot` (union helpers also used by the round-robin orderings, i.e. `--profile cold|lukewarm`); emits `CALL pin_table(...)` / `CALL unpin_table(...)` SQL |
 | `generate_test_data.py` | Generate test data via dbgen |
 | `generate_test_data_tpchgen-rs.py` | Generate test data via tpchgen-rs Python wrapper + query files |

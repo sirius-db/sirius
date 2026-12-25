@@ -34,6 +34,7 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <api/compressed_table_io.hpp>
@@ -178,7 +179,7 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   if (!gpu_mr) {
     throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
   }
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
   // `subset` already holds only the projected columns, so the scan's request —
   // which is indexed by projected position — lines up with 0..num_columns.
   std::vector<std::size_t> selection(subset.num_columns());
@@ -347,7 +348,7 @@ std::unique_ptr<cucascade::idata_representation> decompress_local_device_to_gpu(
   auto const& ct      = rep.table();
   auto* const gpu_mr  = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (!gpu_mr) { throw std::logic_error("decompress_device_to_gpu: missing GPU allocator"); }
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
 
   // Projected column count — what the scan's request is indexed by.
   auto const n_selected =

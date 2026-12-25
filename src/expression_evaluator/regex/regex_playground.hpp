@@ -20,8 +20,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/transform.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 namespace sirius {
@@ -30,7 +29,7 @@ namespace regex {
 class regex_playground {
  public:
   static std::unique_ptr<cudf::column> jit_transform_clickbench_q28_regex(
-    const cudf::column_view& input, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+    const cudf::column_view& input, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr);
 };
 
 }  // namespace regex

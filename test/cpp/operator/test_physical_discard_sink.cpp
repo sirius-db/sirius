@@ -15,12 +15,16 @@
  */
 
 #include "catch.hpp"
+#include "compression/simpatico_compressed_representation.hpp"
+#include "compression/spill_compression.hpp"
+#include "data/convertible_data_batch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_discard_sink.hpp"
 #include "operator_test_utils.hpp"
 #include "sirius/exception.hpp"
 #include "utils/log_test_utils.hpp"
+#include "utils/sirius_test_env.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
@@ -29,7 +33,11 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+
+#include <cucascade/data/data_repository.hpp>
+#include <cucascade/memory/common.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -637,6 +645,266 @@ TEST_CASE("sirius_physical_discard_sink logs its summary once even without an or
            "[discard_sink] rows=4 bytes=32 order_violations=0 order_checked=0 ranges_checked=0";
   });
   CHECK(summary == 1);
+}
+
+namespace {
+
+/// Wires a "default" input port to @p sink the way the repository wiring does, policy included.
+void attach_input_port(sirius_physical_discard_sink& sink, cucascade::shared_data_repository& repo)
+{
+  auto port           = std::make_unique<sirius_physical_operator::port>();
+  port->type          = MemoryBarrierType::PIPELINE;
+  port->repo          = &repo;
+  port->src_pipeline  = nullptr;
+  port->dest_pipeline = nullptr;
+  port->residency     = sink.input_residency_policy("default");
+  sink.add_port("default", std::move(port));
+}
+
+/// Where a batch that the sink reads in place lies when its task runs.
+enum class spilled_form { disk, compressed_host, compressed_disk };
+
+/// Sets spill compression for one test and switches it off afterwards. When @p enabled, every
+/// batch is a candidate and every encode is kept.
+struct scoped_spill_compression {
+  explicit scoped_spill_compression(bool enabled)
+  {
+    sirius::compression::spill_compression_settings settings;
+    settings.enabled                 = enabled;
+    settings.min_batch_bytes         = 0;
+    settings.max_compressed_fraction = 2.0;
+    sirius::compression::set_spill_compression_settings(settings);
+  }
+  ~scoped_spill_compression() { sirius::compression::set_spill_compression_settings({}); }
+  scoped_spill_compression(const scoped_spill_compression&)            = delete;
+  scoped_spill_compression& operator=(const scoped_spill_compression&) = delete;
+};
+
+/// Spills the GPU batch @p batch to the host and, for a disk form, on to disk, as downgrades do.
+/// The current spill compression settings decide whether it is stored compressed.
+void spill(tiered_memory_fixture& fixture,
+           const std::shared_ptr<data_batch>& batch,
+           spilled_form form,
+           ::cuda::stream_ref stream)
+{
+  sirius::convertible_data_batch convertible(batch);
+  REQUIRE(convertible.convert({fixture.host0}, stream, *fixture.manager, true).has_value());
+  if (form != spilled_form::compressed_host) {
+    REQUIRE(convertible.convert({fixture.disk0}, stream, *fixture.manager, true).has_value());
+  }
+  stream.sync();
+}
+
+}  // namespace
+
+TEST_CASE(
+  "sirius_physical_discard_sink input port skips GPU materialization unless it checks order",
+  "[physical_discard_sink]")
+{
+  auto const counting = make_sink(duckdb::LogicalType::BIGINT).input_residency_policy("default");
+  CHECK_FALSE(counting.materialize_inputs_on_gpu);
+  // The sink asks for no place of its own in the downgrade sweep.
+  CHECK(counting.downgrade_priority == 0);
+
+  auto const checking =
+    make_sink(duckdb::LogicalType::BIGINT, check_first_column()).input_residency_policy("default");
+  CHECK(checking.materialize_inputs_on_gpu);
+  CHECK(checking.downgrade_priority == 0);
+
+  // `check_order` without key columns checks nothing, so it needs nothing on the GPU.
+  auto const keyless =
+    make_sink(duckdb::LogicalType::BIGINT, {.check_order = true}).input_residency_policy("default");
+  CHECK_FALSE(keyless.materialize_inputs_on_gpu);
+}
+
+TEST_CASE("sirius_physical_discard_sink counts a task whose batches all spilled, without an upload",
+          "[physical_discard_sink]")
+{
+  tiered_memory_fixture fixture;
+  REQUIRE(fixture.setup());
+  rmm::cuda_stream stream;
+  auto const rows = tiered_memory_fixture::default_num_rows;
+
+  auto sink = make_sink(duckdb::LogicalType::BIGINT);
+  cucascade::shared_data_repository repo;
+  attach_input_port(sink, repo);
+
+  auto host_batch = fixture.make_host_batch(stream);
+  sink.push_data_batch_at_position("default", host_batch, 6);
+
+  auto input = sink.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  CHECK(sink.get_next_task_input_data() == nullptr);
+  auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
+  CHECK_FALSE(task_input.materializes_on_gpu());
+  CHECK(task_input.get_position() == std::optional<std::size_t>{6});
+  // A row-preserving replacement of the sink's own input type is read the same way.
+  CHECK_FALSE(
+    task_input.with_batches_preserving_rows(task_input.get_data_batches())->materializes_on_gpu());
+
+  // What the task does: prepare for its GPU memory space, then run.
+  input->prepare_for_processing(fixture.gpu0, stream);
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = task_input.read_only_batch_view(transient);
+  REQUIRE(batches.size() == 1);
+  CHECK(transient.empty());
+  CHECK(host_batch->get_read_only_count() == 1);
+  CHECK(batches.front().get_current_tier() == cucascade::memory::Tier::HOST);
+  auto output = sink.execute(*input, stream);
+  CHECK(batches.front().get_current_tier() == cucascade::memory::Tier::HOST);
+  CHECK(sink.rows_discarded() == rows);
+  CHECK(sink.bytes_discarded() == rows * sizeof(std::int64_t));
+
+  // The count row is in the task's memory space, not derived from an input batch.
+  auto const& counted = dynamic_cast<const pipelineable_operator_data&>(*output);
+  CHECK(counted.get_position() == std::optional<std::size_t>{6});
+  REQUIRE(counted.get_data_batches().size() == 1);
+  auto const count_row = counted.get_data_batches().front()->to_read_only();
+  CHECK(count_row.get_current_tier() == cucascade::memory::Tier::GPU);
+  CHECK(count_row.get_memory_space() == fixture.gpu0);
+  auto const view = sirius::get_cudf_table_view(count_row);
+  REQUIRE(view.num_rows() == 1);
+  CHECK(copy_column_to_host<std::int64_t>(view.column(0)).front() ==
+        static_cast<std::int64_t>(rows));
+}
+
+TEST_CASE("sirius_physical_discard_sink counts a batch on disk or stored compressed where it lies",
+          "[physical_discard_sink]")
+{
+  auto const form =
+    GENERATE(spilled_form::disk, spilled_form::compressed_host, spilled_form::compressed_disk);
+  CAPTURE(form);
+  auto const compressed = form != spilled_form::disk;
+  auto const tier       = form == spilled_form::compressed_host ? cucascade::memory::Tier::HOST
+                                                                : cucascade::memory::Tier::DISK;
+
+  tiered_memory_fixture fixture;
+  REQUIRE(fixture.setup(1, /*with_disk=*/true));
+  rmm::cuda_stream stream;
+  auto const rows = tiered_memory_fixture::default_num_rows;
+  scoped_spill_compression compression(compressed);
+
+  auto sink = make_sink(duckdb::LogicalType::BIGINT);
+  cucascade::shared_data_repository repo;
+  attach_input_port(sink, repo);
+
+  auto batch = fixture.make_gpu_batch(stream);
+  spill(fixture, batch, form, stream);
+  // The form the task finds the batch in, and the decoded size that form records.
+  auto const spilled_bytes = [&](const cucascade::read_only_data_batch& spilled) {
+    REQUIRE(spilled.get_current_tier() == tier);
+    REQUIRE(sirius::is_simpatico_compressed_representation(spilled.get_data()) == compressed);
+    return spilled.get_data()->get_uncompressed_data_size_in_bytes();
+  };
+  auto const decoded_bytes = spilled_bytes(batch->to_read_only());
+  sink.push_data_batch_at_position("default", batch, 2);
+
+  auto input = sink.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  input->prepare_for_processing(fixture.gpu0, stream);
+  auto output = sink.execute(*input, stream);
+
+  // Counted from the metadata of that form, which the task leaves as it found it.
+  CHECK(sink.rows_discarded() == rows);
+  CHECK(sink.bytes_discarded() == decoded_bytes);
+  auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = task_input.read_only_batch_view(transient);
+  REQUIRE(batches.size() == 1);
+  CHECK(spilled_bytes(batches.front()) == decoded_bytes);
+
+  auto const& counted = dynamic_cast<const pipelineable_operator_data&>(*output);
+  REQUIRE(counted.get_data_batches().size() == 1);
+  auto const count_row = counted.get_data_batches().front()->to_read_only();
+  CHECK(count_row.get_memory_space() == fixture.gpu0);
+  auto const view = sirius::get_cudf_table_view(count_row);
+  REQUIRE(view.num_rows() == 1);
+  CHECK(copy_column_to_host<std::int64_t>(view.column(0)).front() ==
+        static_cast<std::int64_t>(rows));
+}
+
+TEST_CASE("sirius_physical_discard_sink counts and drops a batch that lies on another GPU",
+          "[physical_discard_sink][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) { return; }
+  tiered_memory_fixture fixture;
+  REQUIRE(fixture.setup(2));
+  auto const rows = tiered_memory_fixture::default_num_rows;
+
+  auto sink = make_sink(duckdb::LogicalType::BIGINT);
+  cucascade::shared_data_repository repo;
+  attach_input_port(sink, repo);
+
+  // The batch is produced on GPU 1.
+  rmm::cuda_set_device_raii source_device{rmm::cuda_device_id{fixture.gpu1->get_device_id()}};
+  rmm::cuda_stream source_stream;
+  auto const gpu1_available_empty = fixture.gpu1->get_available_memory();
+  auto batch                      = fixture.make_gpu_batch(*fixture.gpu1, source_stream);
+  source_stream.synchronize();
+  REQUIRE(fixture.gpu1->get_available_memory() < gpu1_available_empty);
+  auto const batch_bytes = batch->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  sink.push_data_batch_at_position("default", batch, 0);
+
+  // The sink's task runs on GPU 0, with a stream of that device.
+  rmm::cuda_set_device_raii target_device{rmm::cuda_device_id{fixture.gpu0->get_device_id()}};
+  rmm::cuda_stream target_stream;
+  auto input = sink.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  input->prepare_for_processing(fixture.gpu0, target_stream);
+  auto output = sink.execute(*input, target_stream);
+  target_stream.synchronize();
+
+  // Counted from the table's metadata; the batch was not cloned to the task's GPU.
+  CHECK(sink.rows_discarded() == rows);
+  CHECK(sink.bytes_discarded() == batch_bytes);
+  auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
+  REQUIRE(task_input.get_data_batches().size() == 1);
+  CHECK(task_input.get_data_batches().front() == batch);
+  std::vector<cucascade::read_only_data_batch> transient;
+  auto const batches = task_input.read_only_batch_view(transient);
+  REQUIRE(batches.size() == 1);
+  CHECK(batches.front().get_memory_space() == fixture.gpu1);
+
+  auto const& counted = dynamic_cast<const pipelineable_operator_data&>(*output);
+  REQUIRE(counted.get_data_batches().size() == 1);
+  {
+    auto const count_row = counted.get_data_batches().front()->to_read_only();
+    CHECK(count_row.get_memory_space() == fixture.gpu0);
+    auto const view = sirius::get_cudf_table_view(count_row);
+    REQUIRE(view.num_rows() == 1);
+    CHECK(copy_column_to_host<std::int64_t>(view.column(0)).front() ==
+          static_cast<std::int64_t>(rows));
+  }
+
+  // The task drops its input while GPU 0 is the current device; GPU 1 gets its memory back.
+  input.reset();
+  batch.reset();
+  CHECK(fixture.gpu1->get_available_memory() == gpu1_available_empty);
+}
+
+TEST_CASE("sirius_physical_discard_sink order check has its spilled input brought to the GPU",
+          "[physical_discard_sink]")
+{
+  tiered_memory_fixture fixture;
+  REQUIRE(fixture.setup());
+  rmm::cuda_stream stream;
+  auto const rows = tiered_memory_fixture::default_num_rows;
+
+  auto sink = make_sink(duckdb::LogicalType::BIGINT, check_first_column());
+  cucascade::shared_data_repository repo;
+  attach_input_port(sink, repo);
+
+  auto host_batch = fixture.make_host_batch(stream);
+  sink.push_data_batch_at_position("default", host_batch, 0);
+
+  auto input = sink.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  CHECK(dynamic_cast<const pipelineable_operator_data&>(*input).materializes_on_gpu());
+  input->prepare_for_processing(fixture.gpu0, stream);
+  auto output = sink.execute(*input, stream);
+  CHECK(sink.rows_discarded() == rows);
+  // The fixture's batch holds random values, so the check ran and found it unsorted.
+  CHECK(sink.order_violations() == 1);
 }
 
 TEST_CASE("sirius_physical_discard_sink declares the count it emits, not the schema it drops",

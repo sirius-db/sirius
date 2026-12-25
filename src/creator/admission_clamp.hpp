@@ -26,15 +26,14 @@
 namespace sirius::creator {
 
 /// The last step of the task creator's device choice: keeps a task on its query's admitted GPUs.
-/// The scheduler treats a preference as binding, and gives a task without one to whichever
-/// executor asks first, so both a preference for an excluded GPU and no preference at all can put
-/// a task on a GPU its query was not admitted to.
+/// The scheduler treats a preference as binding and can give unbound work to any ready GPU.
+/// Both an excluded preference and a missing preference can therefore violate admission.
 class admission_clamp {
  public:
   /// `preferred`, unless it names an excluded GPU, or is empty while the query runs on fewer
   /// than `full_gpu_count` GPUs. Those tasks take the next admitted GPU of one counter that they
   /// all share. A query on every GPU keeps its unpreferred tasks unpreferred: a pin costs the
-  /// scheduler's freedom to place them wherever frees up first.
+  /// scheduler's freedom to choose among ready GPUs.
   [[nodiscard]] std::optional<int> confine(std::optional<int> preferred,
                                            sirius::memory::admitted_gpu_set admitted,
                                            std::size_t full_gpu_count)

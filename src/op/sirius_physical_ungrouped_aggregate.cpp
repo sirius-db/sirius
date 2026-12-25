@@ -49,7 +49,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/memory_resource>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
@@ -65,7 +65,6 @@ sirius_physical_ungrouped_aggregate::sirius_physical_ungrouped_aggregate(
   duckdb::vector<sirius::logical_type> types,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
   std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*distinct_validity*/,
   std::vector<std::optional<std::uint64_t>> aggregate_input_max_abs_p)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE, std::move(types), estimated_cardinality),
@@ -351,7 +350,7 @@ std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
                                               const cudf::column_view& count_view,
                                               const duckdb::LogicalType& return_type,
                                               ::cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref memory_resource)
+                                              ::cuda::mr::device_resource_ref memory_resource)
 {
   // The merged sum/count columns are already single-row, so divide them on-device
   // rather than copying scalars to the host and converting through long double.
@@ -375,7 +374,7 @@ std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
 std::unique_ptr<cudf::column> make_count_distinct_column(
   const cudf::column_view& set_view,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref memory_resource)
+  ::cuda::mr::device_resource_ref memory_resource)
 {
   auto count = cudf::cast(
     cudf::lists::count_elements(cudf::lists_column_view{set_view}, stream, memory_resource)->view(),
@@ -698,16 +697,14 @@ sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_m
   : sirius_physical_ungrouped_aggregate_merge(
       ungrouped_aggregate->types,                         // copied by value
       copy_expressions(ungrouped_aggregate->aggregates),  // deep copy
-      ungrouped_aggregate->estimated_cardinality,
-      duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES)  // default - not stored in source
+      ungrouped_aggregate->estimated_cardinality)
 {
 }
 
 sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_merge(
   duckdb::vector<sirius::logical_type> types,
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions,
-  std::size_t estimated_cardinality,
-  duckdb::TupleDataValidityType /*distinct_validity*/)
+  std::size_t estimated_cardinality)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::MERGE_AGGREGATE, std::move(types), estimated_cardinality),
     aggregates(std::move(expressions))

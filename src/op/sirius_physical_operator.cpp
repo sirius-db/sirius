@@ -40,21 +40,28 @@ namespace op {
 // operator_data
 //===--------------------------------------------------------------------===//
 
-std::uint64_t pipelineable_operator_data::original_batch_id_at(std::size_t position) const
+std::vector<std::uint64_t> pipelineable_operator_data::original_ids_by_position() const
 {
-  auto const replaced =
-    std::ranges::find(_replaced_batch_ids, position, &std::pair<std::size_t, std::uint64_t>::first);
-  return replaced != _replaced_batch_ids.end() ? replaced->second
-                                               : _data_batches[position]->get_batch_id();
+  // The ID each batch has now, then the recorded replacements over them: one pass each, where a
+  // search of the replacements per position is quadratic for a group that was cloned whole.
+  std::vector<std::uint64_t> ids(_data_batches.size());
+  for (std::size_t position = 0; position < _data_batches.size(); ++position) {
+    if (_data_batches[position]) { ids[position] = _data_batches[position]->get_batch_id(); }
+  }
+  for (auto const& [position, original] : _replaced_batch_ids) {
+    ids[position] = original;
+  }
+  return ids;
 }
 
 std::vector<std::uint64_t> pipelineable_operator_data::original_batch_ids() const
 {
-  std::vector<std::uint64_t> ids;
-  ids.reserve(_data_batches.size());
+  auto ids         = original_ids_by_position();
+  std::size_t kept = 0;
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
-    if (_data_batches[position]) { ids.push_back(original_batch_id_at(position)); }
+    if (_data_batches[position]) { ids[kept++] = ids[position]; }
   }
+  ids.resize(kept);
   return ids;
 }
 
@@ -69,13 +76,16 @@ void pipelineable_operator_data::adopt_row_identity(pipelineable_operator_data c
       "pipelineable_operator_data: a row-preserving replacement must replace each batch in place");
   }
   if (auto const device = source.get_preferred_device_id()) { set_preferred_device_id(*device); }
-  _position = source._position;
+  _position         = source._position;
+  _whole_row_groups = source._whole_row_groups;
+  // The replacement holds the same rows for the same consumer, so it is read the same way.
+  _materialize_on_gpu = source._materialize_on_gpu;
   _replaced_batch_ids.clear();
+  auto const originals = source.original_ids_by_position();
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
     if (!_data_batches[position]) { continue; }
-    auto const original = source.original_batch_id_at(position);
-    if (_data_batches[position]->get_batch_id() != original) {
-      _replaced_batch_ids.emplace_back(position, original);
+    if (_data_batches[position]->get_batch_id() != originals[position]) {
+      _replaced_batch_ids.emplace_back(position, originals[position]);
     }
   }
 }
@@ -167,6 +177,11 @@ void pipelineable_operator_data::prepare_for_processing(
 
   std::vector<cucascade::read_only_data_batch> ro_batches;
   ro_batches.reserve(_data_batches.size());
+  // The positions replaced before this call, as a retry's are: looked up once, not per clone.
+  std::vector<bool> replaced(_data_batches.size());
+  for (auto const& entry : _replaced_batch_ids) {
+    replaced[entry.first] = true;
+  }
 
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
     auto& batch = _data_batches[position];
@@ -175,32 +190,33 @@ void pipelineable_operator_data::prepare_for_processing(
         "pipelineable_operator_data: null batch encountered during prepare_for_processing");
     }
     try {
+      // An input the consumer reads itself is read-locked where it is: no conversion, no
+      // cross-GPU clone.
       if (std::optional<pipeline::lock_and_prepare_batch_result> maybe_result =
-            pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)) {
-        pipeline::lock_and_prepare_batch_result result = *maybe_result;
-
+            _materialize_on_gpu
+              ? pipeline::lock_and_prepare_batch(
+                  batch, requested_memory_space, stream, preparation_stop())
+              : pipeline::lock_batch_in_place(batch, requested_memory_space, stream)) {
         std::visit(
           cucascade::utils::overloaded{
             [&ro_batches](pipeline::lock_to_existing_batch& result) {
               ro_batches.push_back(std::move(result.ro_lock));
             },
-            [this, position, &batch, &ro_batches](pipeline::lock_to_new_batch& result) {
+            [this, position, &batch, &ro_batches, &replaced](pipeline::lock_to_new_batch& result) {
               // result has returned a read_only accessor to a clone (for the case of
               // cross-GPU input/target_mem_space), so the ro_lock accessor here references
               // a different batch than `batch` from `_data_batches`. Update the vector so
               // _data_batches now holds the new updated batch, upholding the invariant
               // that _data_batches[i] is the batch underlying accessor
               // _read_only_data_batches[i]. The first replacement keeps the original ID.
-              if (std::ranges::find(
-                    _replaced_batch_ids, position, &std::pair<std::size_t, std::uint64_t>::first) ==
-                  _replaced_batch_ids.end()) {
+              if (!replaced[position]) {
                 _replaced_batch_ids.emplace_back(position, batch->get_batch_id());
               }
               batch = std::move(result.new_batch);
               ro_batches.push_back(std::move(result.ro_lock));
             },
           },
-          result);
+          *maybe_result);
       } else {
         throw sirius::internal_exception(
           "pipelineable_operator_data: failed to lock batch {} for processing, state: {}",
@@ -208,18 +224,31 @@ void pipelineable_operator_data::prepare_for_processing(
           static_cast<int>(batch->get_state()));
       }
     } catch (const rmm::out_of_memory&) {
-      SIRIUS_LOG_ERROR(
-        "pipelineable_operator_data: OOM at batch {} preparing for processing, state: {}",
-        batch->get_batch_id(),
-        static_cast<int>(batch->get_state()));
+      // A diagnostic that throws must not replace the exception being rethrown.
+      log::log_noexcept([&] {
+        SIRIUS_LOG_ERROR(
+          "pipelineable_operator_data: OOM at batch {} preparing for processing, state: {}",
+          batch->get_batch_id(),
+          static_cast<int>(batch->get_state()));
+      });
+      throw;
+    } catch (const sirius::wait_stopped& e) {
+      // The query already failed or was cancelled; this task only stopped waiting for a batch.
+      log::log_noexcept([&] {
+        SIRIUS_LOG_DEBUG("pipelineable_operator_data: stopped preparing batch {}: {}",
+                         batch->get_batch_id(),
+                         e.what());
+      });
       throw;
     } catch (const std::exception& e) {
-      SIRIUS_LOG_ERROR(
-        "pipelineable_operator_data: Unknown error at batch {} preparing for processing, "
-        "state: {}: {}",
-        batch->get_batch_id(),
-        static_cast<int>(batch->get_state()),
-        e.what());
+      log::log_noexcept([&] {
+        SIRIUS_LOG_ERROR(
+          "pipelineable_operator_data: Unknown error at batch {} preparing for processing, "
+          "state: {}: {}",
+          batch->get_batch_id(),
+          static_cast<int>(batch->get_state()),
+          e.what());
+      });
       throw;
     }
   }
@@ -511,6 +540,11 @@ std::unique_ptr<operator_data> sirius_physical_operator::get_next_task_input_dat
   // port), do this repeatedly until all ports are empty
   std::vector<::std::shared_ptr<::cucascade::data_batch>> input_batch;
   std::optional<std::size_t> position;
+  // The materialize flag covers the whole task input, so the input skips GPU materialization only
+  // if every port that contributed a batch opted out (port::residency.materialize_inputs_on_gpu ==
+  // false). One contributing port that wants its batches on the GPU makes the whole input
+  // materialize. Ports that contributed nothing have no say.
+  bool materialize_on_gpu = false;
   for (auto& [port_name, port_ptr] : ports) {
     if (!port_ptr->repo) { continue; }  // dependency-only port; nothing to pop
     // For Pipeline barrier: need at least one data batch in the port's repository
@@ -522,10 +556,16 @@ std::unique_ptr<operator_data> sirius_physical_operator::get_next_task_input_dat
       }
       position = batch_position;
       input_batch.push_back(std::move(batch));
+      materialize_on_gpu = materialize_on_gpu || port_ptr->residency.materialize_inputs_on_gpu;
     }
   }
   if (input_batch.empty()) { return nullptr; }
-  return std::make_unique<pipelineable_operator_data>(input_batch, position);
+  // Deferred columns are restored from GPU tables, so an operator that restores them takes its
+  // input on the GPU whatever its ports ask for.
+  if (!_port_directive.empty()) { materialize_on_gpu = true; }
+  auto input = std::make_unique<pipelineable_operator_data>(input_batch, position);
+  input->set_materialize_on_gpu(materialize_on_gpu);
+  return input;
 }
 
 bool sirius_physical_operator::all_ports_empty()

@@ -15,6 +15,7 @@
  */
 
 #include "compression/compressed_representation.hpp"
+#include "data/sirius_converter_registry.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "late_mat/column_origin.hpp"
 #include "late_mat/defer_directive.hpp"
@@ -28,12 +29,16 @@
 #include "partitioned_join_test_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/late_mat_plan_pass.hpp"
+#include "sirius_context.hpp"
+#include "utils/compressed_materialization_recorder.hpp"
 #include "utils/data_utils.hpp"
+#include "utils/sirius_test_env.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <rmm/error.hpp>
 
 #include <catch.hpp>
+#include <cucascade/cudf/host_data_representation.hpp>
 #include <op/dynamic_filter/dynamic_filter_stats.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/sirius_physical_hash_join.hpp>
@@ -482,7 +487,8 @@ TEST_CASE(
 
 namespace {
 
-/// Counts batch lookups and records whether any batch left before accumulation was decided.
+/// Counts the batch lookups made, and records whether any batch left, before accumulation was
+/// decided.
 class observed_build_repository final : public cucascade::shared_data_repository {
  public:
   explicit observed_build_repository(dynamic_filter_stats const& counters) : stats{counters} {}
@@ -490,17 +496,28 @@ class observed_build_repository final : public cucascade::shared_data_repository
   cucascade::positioned_data_batch get_data_batch_by_id_unlocked(
     std::uint64_t id, std::size_t partition = 0) const override
   {
-    ++lookups;
+    if (undecided()) { ++lookups; }
     return data_repository::get_data_batch_by_id_unlocked(id, partition);
   }
 
   cucascade::positioned_data_batch pop_next_data_batch_unlocked(std::size_t partition = 0) override
   {
-    auto const counters = stats.snapshot();
-    if (counters.accumulations_started == 0 && counters.accumulations_skipped_inventory == 0) {
-      popped_before_decision.store(true);
-    }
+    if (undecided()) { popped_before_decision.store(true); }
     return data_repository::pop_next_data_batch_unlocked(partition);
+  }
+
+  // A group of batches leaves by ID.
+  cucascade::positioned_data_batch pop_data_batch_by_id_unlocked(std::uint64_t id,
+                                                                 std::size_t partition = 0) override
+  {
+    if (undecided()) { popped_before_decision.store(true); }
+    return data_repository::pop_data_batch_by_id_unlocked(id, partition);
+  }
+
+  [[nodiscard]] bool undecided() const
+  {
+    auto const counters = stats.snapshot();
+    return counters.accumulations_started == 0 && counters.accumulations_skipped_inventory == 0;
   }
 
   dynamic_filter_stats const& stats;
@@ -748,8 +765,10 @@ TEST_CASE("build PARTITION certifies its pushed input once before any batch leav
     std::launch::async, [&] { return fixture.tree.build_partition->get_next_task_input_data(); });
   auto input_a = pull_a.get();
   auto input_b = pull_b.get();
-  REQUIRE(input_a);
-  REQUIRE(input_b);
+  // One of them takes both batches as the input of one task.
+  REQUIRE((input_a == nullptr) != (input_b == nullptr));
+  auto const& input = input_a ? input_a : input_b;
+  REQUIRE(dynamic_cast<pipelineable_operator_data const&>(*input).get_data_batches().size() == 2);
   REQUIRE_FALSE(fixture.repository.popped_before_decision.load());
   REQUIRE(fixture.repository.lookups.load() == 0);
   auto counters = fixture.stats.snapshot();
@@ -757,11 +776,11 @@ TEST_CASE("build PARTITION certifies its pushed input once before any batch leav
   REQUIRE(counters.accumulation_expected_contributions == 2);
 
   // The probe side never accumulates.
-  fixture.execute(*fixture.tree.probe_partition, *input_a);
+  fixture.execute(*fixture.tree.probe_partition, *input);
   REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
 
-  fixture.contribute(*input_a);
-  fixture.contribute(*input_b);
+  // Each batch of the task input contributes; the task publishes once.
+  fixture.contribute(*input);
   fixture.tree.build_partition->finalize_operator();
   counters = fixture.stats.snapshot();
   REQUIRE(counters.accumulation_completed_contributions == 2);
@@ -813,13 +832,6 @@ TEST_CASE("build PARTITION declines inputs it cannot account for",
   partition_accumulation_fixture fixture;
   auto const first  = fixture.push({1, 3});
   auto const second = fixture.push({7, 9});
-  SECTION("a multi-batch task input fails the task before it can contribute")
-  {
-    REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
-    REQUIRE_THROWS(fixture.contribute(pipelineable_operator_data({first, second})));
-    REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
-    fixture.tree.join->cancel_dynamic_filter_publication();
-  }
   SECTION("a null-bearing task input")
   {
     REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
@@ -999,7 +1011,7 @@ TEST_CASE("drained finalization closes and releases unfinished accumulated input
   auto const second     = fixture.push({7, 9});
   auto const* allocator = fixture.gpu->get_memory_resource_of<Tier::GPU>();
   auto const baseline   = allocator->get_total_allocated_bytes();
-  REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+  // One pull takes both batches.
   REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
   REQUIRE(fixture.repository.total_size() == 0);
   auto const stream = fixture.gpu->acquire_stream();
@@ -1429,6 +1441,370 @@ TEST_CASE("partition sizing counts decoded compressed payload and exact host row
   REQUIRE(f.consumer.measured_rows == std::vector<std::optional<uint64_t>>{1100});
   REQUIRE(f.consumer.resident_bytes ==
           std::vector<std::optional<uint64_t>>{f.received_bytes + 4000});
+}
+
+namespace {
+
+/// A repository that counts the batch IDs get_batch_ids() hands out.
+struct id_counting_repository : cucascade::shared_data_repository {
+  mutable std::size_t ids_copied = 0;
+
+ protected:
+  std::vector<uint64_t> get_batch_ids_unlocked(size_t partition_idx) const override
+  {
+    auto ids = cucascade::shared_data_repository::get_batch_ids_unlocked(partition_idx);
+    ids_copied += ids.size();
+    return ids;
+  }
+};
+
+/// A hash PARTITION over one INTEGER key with @p partitions destinations, its input port on
+/// @p input and its output on @p consumer.
+struct grouped_partition_fixture {
+  duckdb::vector<sirius::logical_type> types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition router;
+  sirius::op::test_physical_operator consumer{SiriusPhysicalOperatorType::WINDOW, types, 6};
+  id_counting_repository input;
+  cucascade::shared_data_repository consumer_repo;
+
+  explicit grouped_partition_fixture(partition_spec spec,
+                                     std::size_t partitions          = 4,
+                                     duckdb::SiriusContext* observer = nullptr)
+    : router(types, 6, std::move(spec), MemoryBarrierType::FULL, observer)
+  {
+    auto in  = std::make_unique<sirius_physical_operator::port>();
+    in->type = MemoryBarrierType::PARTIAL;
+    in->repo = &input;
+    router.add_port("default", std::move(in));
+    auto out  = std::make_unique<sirius_physical_operator::port>();
+    out->type = MemoryBarrierType::FULL;
+    out->repo = &consumer_repo;
+    consumer.add_port("default", std::move(out));
+    router.add_next_port_after_sink({&consumer, "default"});
+    router.set_fixed_layout({partition_mode::hash, partition_placement::unpinned(partitions)});
+  }
+};
+
+}  // namespace
+
+TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  grouped_partition_fixture f(partition_spec{{0}});
+  // Five small batches, as five pieces of one batch that an exchange cut by worker.
+  std::vector<int32_t> sent;
+  for (auto const& values :
+       std::vector<std::vector<int32_t>>{{1, 2, 1}, {2, 3, 1}, {7}, {4, 4, 5, 6}, {3, 9}}) {
+    f.input.add_data_batch(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+    sent.insert(sent.end(), values.begin(), values.end());
+  }
+
+  auto input = f.router.get_next_task_input_data();
+  REQUIRE(input);
+  auto& claimed = dynamic_cast<pipelineable_operator_data&>(*input);
+  CHECK(claimed.get_data_batches().size() == 5);
+  CHECK(f.input.total_size() == 0);
+  CHECK_FALSE(f.router.get_next_task_input_data());
+
+  auto output = f.router.execute(*input, default_stream());
+  f.router.sink(*output, default_stream());
+  // One batch per partition, not one per input batch and partition.
+  REQUIRE(f.consumer_repo.num_partitions() == 4);
+  CHECK(f.consumer_repo.total_size() == 4);
+  std::vector<int32_t> received;
+  std::unordered_map<int32_t, std::size_t> destinations;
+  for (std::size_t partition = 0; partition < 4; ++partition) {
+    while (auto batch = f.consumer_repo.pop_next_data_batch(partition)) {
+      for (auto key : copy_column_to_host<int32_t>(sirius::get_cudf_table_view(*batch).column(0))) {
+        // A key keeps to one partition.
+        CHECK(destinations.emplace(key, partition).first->second == partition);
+        received.push_back(key);
+      }
+    }
+  }
+  std::sort(sent.begin(), sent.end());
+  std::sort(received.begin(), received.end());
+  CHECK(received == sent);
+}
+
+TEST_CASE("a hash PARTITION's input group stops at concat_batch_bytes",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto const batch_of_100 = [&] {
+    return make_numeric_batch<int32_t>(*space, std::vector<int32_t>(100, 1), cudf::type_id::INT32);
+  };
+  uint64_t batch_bytes;
+  {
+    auto const probe = batch_of_100();
+    batch_bytes      = probe->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  }
+  REQUIRE(batch_bytes > 0);
+  // Two batches fit the budget, the third does not; a budget of 0 groups nothing.
+  auto const budget = GENERATE_COPY(2 * batch_bytes, uint64_t{0});
+  auto const expected =
+    budget == 0 ? std::vector<std::size_t>{1, 1, 1} : std::vector<std::size_t>{2, 1};
+
+  grouped_partition_fixture f(partition_spec{{0}});
+  auto params                = std::make_shared<sirius::operator_params>();
+  params->concat_batch_bytes = budget;
+  f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  for (int i = 0; i < 3; ++i) {
+    f.input.add_data_batch(batch_of_100());
+  }
+  std::vector<std::size_t> claimed;
+  while (auto input = f.router.get_next_task_input_data()) {
+    claimed.push_back(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size());
+  }
+  CHECK(claimed == expected);
+}
+
+TEST_CASE("a hash PARTITION's input group leaves its GPU room for the task's working set",
+          "[physical_partition][partition_input_group]")
+{
+  // A GPU of 220 MiB and batches of 40 MB. A task holds its inputs, a reordered copy of each and
+  // its outputs at once: this GPU has room for that with one batch per task (200 MB with the other
+  // batch waiting), not with both batches in one task (240 MB).
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(
+    1, {.gpu_bytes = std::size_t{220} << 20, .gpu_reservation_fraction = 0.9});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto const fixture_with_budget = [](grouped_partition_fixture& f) {
+    // The byte budget alone would take every batch below in one task.
+    auto params                = std::make_shared<sirius::operator_params>();
+    params->concat_batch_bytes = uint64_t{1} << 30;
+    f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+      sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  };
+  auto const batch_of = [&](int rows) {
+    std::vector<int32_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    return make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32);
+  };
+
+  {
+    grouped_partition_fixture f(partition_spec{{0}});
+    fixture_with_budget(f);
+    constexpr int rows = 10'000'000;
+    f.input.add_data_batch(batch_of(rows));
+    f.input.add_data_batch(batch_of(rows));
+    std::size_t tasks    = 0;
+    std::size_t received = 0;
+    while (auto input = f.router.get_next_task_input_data()) {
+      CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() == 1);
+      std::unique_ptr<operator_data> output;
+      REQUIRE_NOTHROW(output = f.router.execute(*input, default_stream()));
+      f.router.sink(*output, default_stream());
+      output.reset();
+      // The consumer takes the task's output before the next task runs.
+      for (std::size_t partition = 0; partition < f.consumer_repo.num_partitions(); ++partition) {
+        while (auto batch = f.consumer_repo.pop_next_data_batch(partition)) {
+          received += static_cast<std::size_t>(sirius::get_cudf_table_view(*batch).num_rows());
+        }
+      }
+      ++tasks;
+    }
+    CHECK(tasks == 2);
+    CHECK(received == 2 * std::size_t{rows});
+  }
+
+  // Batches that are a small part of the GPU are still taken together, up to an eighth of what it
+  // may use (25.9 MB here): two of 10 MB, not three.
+  grouped_partition_fixture f(partition_spec{{0}});
+  fixture_with_budget(f);
+  for (int i = 0; i < 3; ++i) {
+    f.input.add_data_batch(batch_of(2'500'000));
+  }
+  std::vector<std::size_t> claimed;
+  while (auto input = f.router.get_next_task_input_data()) {
+    claimed.push_back(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size());
+  }
+  CHECK(claimed == std::vector<std::size_t>{2, 1});
+}
+
+TEST_CASE("a hash PARTITION's next input group starts at the first batch still waiting",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  auto* host   = manager->get_memory_space(Tier::HOST, 0);
+  REQUIRE(space);
+  REQUIRE(host);
+  auto const batch_of_100 = [&] {
+    return make_numeric_batch<int32_t>(*space, std::vector<int32_t>(100, 1), cudf::type_id::INT32);
+  };
+  uint64_t batch_bytes;
+  {
+    auto const probe = batch_of_100();
+    batch_bytes      = probe->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  }
+  // Two batches fit the budget, the third does not.
+  grouped_partition_fixture f(partition_spec{{0}});
+  auto params                = std::make_shared<sirius::operator_params>();
+  params->concat_batch_bytes = 2 * batch_bytes;
+  f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  auto const claim = [&] {
+    std::vector<Tier> tiers;
+    if (auto input = f.router.get_next_task_input_data()) {
+      for (auto const& batch :
+           dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches()) {
+        tiers.push_back(batch->to_read_only().get_current_tier());
+      }
+    }
+    return tiers;
+  };
+  using tiers = std::vector<Tier>;
+
+  SECTION("batches that arrive between two tasks join the later one")
+  {
+    for (int i = 0; i < 3; ++i) {
+      f.input.add_data_batch(batch_of_100());
+    }
+    CHECK(claim() == tiers{Tier::GPU, Tier::GPU});
+    for (int i = 0; i < 2; ++i) {
+      f.input.add_data_batch(batch_of_100());
+    }
+    CHECK(claim() == tiers{Tier::GPU, Tier::GPU});
+    CHECK(claim() == tiers{Tier::GPU});
+    CHECK(claim().empty());
+    f.input.add_data_batch(batch_of_100());
+    CHECK(claim() == tiers{Tier::GPU});
+  }
+  SECTION("a batch of another memory space, passed over by one group, starts the next")
+  {
+    f.input.add_data_batch(batch_of_100());
+    auto spilled      = batch_of_100();
+    auto const stream = space->acquire_stream();
+    default_stream().sync();
+    {
+      auto writable = spilled->to_mutable();
+      writable.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host, stream);
+    }
+    f.input.add_data_batch(spilled);
+    for (int i = 0; i < 3; ++i) {
+      f.input.add_data_batch(batch_of_100());
+    }
+    CHECK(claim() == tiers{Tier::GPU, Tier::GPU});
+    CHECK(claim() == tiers{Tier::HOST});
+    CHECK(claim() == tiers{Tier::GPU, Tier::GPU});
+    CHECK(claim().empty());
+  }
+}
+
+TEST_CASE("a hash PARTITION walks a queue of alternating memory spaces without copying it again",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  auto* host   = manager->get_memory_space(Tier::HOST, 0);
+  REQUIRE(space);
+  REQUIRE(host);
+  // No second batch fits the budget, so a task takes the first batch still waiting, passes over
+  // the next one (of the other memory space) and stops at the one after.
+  grouped_partition_fixture f(partition_spec{{0}});
+  auto params                = std::make_shared<sirius::operator_params>();
+  params->concat_batch_bytes = 1;
+  f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  constexpr std::size_t batches = 200;
+  auto const stream             = space->acquire_stream();
+  std::vector<Tier> queued;
+  for (std::size_t i = 0; i < batches; ++i) {
+    auto batch =
+      make_numeric_batch<int32_t>(*space, std::vector<int32_t>(100, 1), cudf::type_id::INT32);
+    if (i % 2 == 1) {
+      default_stream().sync();
+      auto writable = batch->to_mutable();
+      writable.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host, stream);
+    }
+    queued.push_back(i % 2 == 1 ? Tier::HOST : Tier::GPU);
+    f.input.add_data_batch(std::move(batch));
+  }
+
+  std::vector<Tier> claimed;
+  while (auto input = f.router.get_next_task_input_data()) {
+    auto const& group = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
+    REQUIRE(group.size() == 1);
+    claimed.push_back(group.front()->to_read_only().get_current_tier());
+  }
+  CHECK(claimed == queued);
+  // The walk goes back to the batch it passed over. Copying the IDs again for every task would
+  // hand out batches * (batches + 1) / 2 of them.
+  CHECK(f.input.ids_copied <= 2 * batches);
+}
+
+TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  partition_spec spec{{0}};
+  spec.preserve_input_order = true;
+  grouped_partition_fixture f(std::move(spec));
+  for (auto const& values : std::vector<std::vector<int32_t>>{{1, 2}, {3, 4}, {5}}) {
+    f.input.add_data_batch(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+  }
+  std::size_t tasks = 0;
+  while (auto input = f.router.get_next_task_input_data()) {
+    CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() == 1);
+    auto output = f.router.execute(*input, default_stream());
+    f.router.sink(*output, default_stream());
+    ++tasks;
+  }
+  CHECK(tasks == 3);
+  CHECK(f.consumer_repo.total_size() == 12);
+}
+
+TEST_CASE("a hash PARTITION counts the narrow columns of every batch of its input group",
+          "[physical_partition][partition_input_group]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  auto con = sirius::test::g_integration_env->make_connection();
+  auto ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  // The INTEGER key may arrive as INT16: a narrow carrier.
+  auto const native = [&] {
+    return make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32);
+  };
+  auto const narrow = [&] {
+    return make_numeric_batch<int16_t>(*space, {4, 5}, cudf::type_id::INT16);
+  };
+  struct group_case {
+    std::vector<bool> narrow_batches;
+    uint64_t expected;
+  };
+  auto const group = GENERATE(group_case{{true}, 1},
+                              group_case{{false, true}, 1},
+                              group_case{{true, false, true}, 2},
+                              group_case{{false, false}, 0});
+
+  grouped_partition_fixture f(partition_spec{{0}}, 4, ctx.get());
+  f.router.set_physical_types({cudf::data_type{cudf::type_id::INT16}});
+  for (bool const is_narrow : group.narrow_batches) {
+    f.input.add_data_batch(is_narrow ? narrow() : native());
+  }
+  sirius::test::compressed_materialization_recorder recorder(ctx->get_event_publisher());
+  auto input = f.router.get_next_task_input_data();
+  REQUIRE(input);
+  REQUIRE(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() ==
+          group.narrow_batches.size());
+  auto output = f.router.execute(*input, default_stream());
+  CHECK(recorder.snapshot().partition_narrow_columns == group.expected);
 }
 
 TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an opaque consumer",

@@ -24,6 +24,7 @@
 #include "op/sirius_physical_column_data_scan.hpp"
 #include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_generator.hpp"
+#include "op/sirius_physical_gpu_values.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"  // IWYU pragma: keep
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -408,6 +409,7 @@ char const* dump_source_kind(op::scan::source_kind kind)
     case op::scan::source_kind::parquet_s3: return "parquet_s3";
     case op::scan::source_kind::stream_source: return "stream_source";
     case op::scan::source_kind::generator: return "generator";
+    case op::scan::source_kind::lake_scan: return "lake_scan";
   }
   return "unknown";
 }
@@ -468,19 +470,24 @@ char const* dump_evidence_scope(op::scan::certificate_evidence_scope scope)
 //! the scan manager later matches against pinned entries.
 void dump_scan_identity(std::ostringstream& out, const op::sirius_physical_operator& op)
 {
-  // Stream and generator leaves have no ingestible; their identity is the contract alone.
+  // Leaves without an ingestible retain their identity in the contract alone.
   if (op.type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE ||
-      op.type == op::SiriusPhysicalOperatorType::GENERATOR) {
+      op.type == op::SiriusPhysicalOperatorType::GENERATOR ||
+      op.type == op::SiriusPhysicalOperatorType::GPU_VALUES) {
     std::shared_ptr<transparent::read_view_registry> registry;
     op::scan::scan_contract_id id = 0;
     if (op.type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
       auto const& stream = op.Cast<op::sirius_physical_streaming_source>();
       registry           = stream.read_views();
       id                 = stream.contract_id();
-    } else {
+    } else if (op.type == op::SiriusPhysicalOperatorType::GENERATOR) {
       auto const& generator = op.Cast<op::sirius_physical_generator>();
       registry              = generator.read_views();
       id                    = generator.contract_id();
+    } else {
+      auto const& values = op.Cast<op::sirius_physical_gpu_values>();
+      registry           = values.read_views();
+      id                 = values.contract_id();
     }
     if (id != 0 && registry) {
       auto const& entry    = registry->entry(id);
@@ -494,6 +501,7 @@ void dump_scan_identity(std::ostringstream& out, const op::sirius_physical_opera
           << " source=" << (identity ? identity->source.function_name : "unknown")
           << " kind=" << (identity ? dump_source_kind(identity->source.kind) : "unknown")
           << " hash=" << (identity ? identity->fingerprint.hash : 0)
+          << (op.type == op::SiriusPhysicalOperatorType::GPU_VALUES ? " input=none" : "")
           << " depth=" << dump_evidence_depth(entry.eligibility.depth)
           << " profile=" << entry.eligibility.materializer.profile << " pushdown_mode="
           << (contract.predicates.pushdown_mode.empty() ? "none"
@@ -606,7 +614,7 @@ void dump_scan_identity(std::ostringstream& out, const op::sirius_physical_opera
 // Aggregate every GPU-plan scan, independently of whichever pipeline is printed first.
 void dump_plan_replay_policy(std::ostringstream& out, pipeline_conversion_result const& result)
 {
-  bool s3 = false, stream = false, incomplete = false;
+  bool s3 = false, stream = false, declared = false, incomplete = false;
   auto visit = [&](op::sirius_physical_operator const& node) {
     std::shared_ptr<transparent::read_view_registry> registry;
     op::scan::scan_contract_id id = 0;
@@ -622,6 +630,11 @@ void dump_plan_replay_policy(std::ostringstream& out, pipeline_conversion_result
       auto const& scan = node.Cast<op::sirius_physical_generator>();
       registry         = scan.read_views();
       id               = scan.contract_id();
+    } else if (node.type == op::SiriusPhysicalOperatorType::GPU_VALUES) {
+      auto const& values = node.Cast<op::sirius_physical_gpu_values>();
+      if (!values.contract_id()) return;
+      registry = values.read_views();
+      id       = values.contract_id();
     } else
       return;
     if (!registry || !id || !registry->entry(id).contract.view) {
@@ -630,21 +643,25 @@ void dump_plan_replay_policy(std::ostringstream& out, pipeline_conversion_result
     }
     auto const& policy = registry->entry(id).contract.view->replay_policy;
     if (policy.permits_cpu_replay) return;
-    s3 |= policy.source == transparent::byte_source_class::sirius_owned_s3;
-    stream |= policy.source == transparent::byte_source_class::stream;
-    incomplete |= policy.source != transparent::byte_source_class::sirius_owned_s3 &&
-                  policy.source != transparent::byte_source_class::stream;
+    switch (policy.source) {
+      case transparent::byte_source_class::sirius_owned_s3: s3 = true; break;
+      case transparent::byte_source_class::stream: stream = true; break;
+      case transparent::byte_source_class::declared_scan: declared = true; break;
+      default: incomplete = true; break;
+    }
   };
   for (auto const& pipeline : result.scheduled_pipelines) {
     if (pipeline->get_source()) visit(*pipeline->get_source());
     for (auto const& node : pipeline->get_operators())
       visit(node.get());
   }
-  out << "plan_cpu_replay=" << (s3 || stream || incomplete ? "forbidden" : "permitted") << " veto=";
-  if (!s3 && !stream && !incomplete) out << "none";
+  auto const vetoed = s3 || stream || declared || incomplete;
+  out << "plan_cpu_replay=" << (vetoed ? "forbidden" : "permitted") << " veto=";
+  if (!vetoed) out << "none";
   if (s3) out << "s3";
   if (stream) out << (s3 ? ",stream" : "stream");
-  if (incomplete) out << (s3 || stream ? ",incomplete" : "incomplete");
+  if (declared) out << (s3 || stream ? ",declared_scan" : "declared_scan");
+  if (incomplete) out << (s3 || stream || declared ? ",incomplete" : "incomplete");
   out << " scope=gpu_plan\n";
 }
 

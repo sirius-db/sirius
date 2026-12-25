@@ -25,7 +25,7 @@ class ThroughputValidationTests(unittest.TestCase):
             "CREATE TABLE supplier AS SELECT 1 s_suppkey, 'name' s_name, 'address' s_address, 'phone' s_phone"
         )
         con.execute(
-            "CREATE TABLE lineitem AS SELECT 1 l_suppkey, 100::DECIMAL(12,2) l_extendedprice, 0.1::DECIMAL(12,2) l_discount, DATE '1993-06-01' l_shipdate"
+            "CREATE TABLE lineitem AS SELECT 1 l_suppkey, 100::DECIMAL(12,2) l_extendedprice, 0.1::DECIMAL(12,2) l_discount, DATE '1996-02-01' l_shipdate"
         )
         statements = [queries_for_scale_factor(1)["q15"]]
         _, measured = throughput.timed_query(con, statements, 0)

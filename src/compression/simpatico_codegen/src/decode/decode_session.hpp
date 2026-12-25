@@ -4,6 +4,7 @@
 #include "codegen/jit/kernel_cache.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <array>
@@ -28,6 +29,13 @@ struct mask_destination {
 };
 
 /**
+ * @brief Retag a decoded column with its stored logical type when only the interpretation of
+ * identical bits differs, for example the INT64 storage of a DECIMAL64 column. No bytes change.
+ */
+std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
+                                           cudf::data_type stored);
+
+/**
  * @brief The result of a column_decode_request is either a value_result or a predicate_result.
  *
  * A value_result represents a column of the requested type, optionally restored from a stored type.
@@ -43,7 +51,7 @@ struct value_result {
 };
 struct predicate_result {
   decode_predicate predicate;
-  /// Also write selection bits; this requires a null-free predicate result.
+  /// Also write selection bits; a null row writes 0.
   std::optional<mask_destination> ballot;
 };
 
@@ -84,15 +92,22 @@ struct column_decode_request {
 /**
  * @brief A membership probe over the plan's decoded key column.
  *
+ * The keys carry the plan's validity, so the probe decides a null row by its own NULL policy.
+ *
  * `prior_mask_words` is handed to `probe` as its optional prior keep mask, letting rows it already
  * excludes skip the lookup; it must be written by work ordered before the request on its stream,
  * and must stay valid until the probe's work on that stream completes. The destination receives
  * only the probe's result, so the caller ANDs it with the prior.
+ *
+ * When `decoded_keys` is set, it receives the decoded key column once the probe is queued: the
+ * walk's null-free values, owned by the request's stream, which the caller must not read before
+ * the session completes and must free on that stream.
  */
 struct membership_source {
   decltype(sirius::codegen::membership_filter_directive::probe) probe;
   cudf::data_type stored_type;
-  std::uint32_t const* prior_mask_words = nullptr;
+  std::uint32_t const* prior_mask_words       = nullptr;
+  std::unique_ptr<cudf::column>* decoded_keys = nullptr;
 };
 
 /**
@@ -116,9 +131,9 @@ enum class mask_source_status { ACCEPTED, DECLINED };
  *
  * The frame owns no device memory. Decoders hold device temporaries in RAII owners allocated on
  * stream() and let them release at scope end, even while work that reads them is still queued. This
- * is safe because deallocation through a `device_async_resource_ref` is stream-ordered: the memory
- * is reused only after earlier work on the same stream. A temporary must therefore never be read or
- * written by work queued on another stream.
+ * is safe because deallocation through a `cuda::mr::device_resource_ref` is stream-ordered: the
+ * memory is reused only after earlier work on the same stream. A temporary must therefore never be
+ * read or written by work queued on another stream.
  *
  * Storage from host_array() and kernels passed to keep_kernel() stay valid until the owning
  * decode_session has drained its streams. All calls run on the session's CPU thread.
@@ -129,7 +144,7 @@ class decode_frame final {
   decode_frame& operator=(decode_frame const&) = delete;
 
   [[nodiscard]] ::cuda::stream_ref stream() const noexcept { return stream_; }
-  [[nodiscard]] rmm::device_async_resource_ref mr() const noexcept { return mr_; }
+  [[nodiscard]] ::cuda::mr::device_resource_ref mr() const noexcept { return mr_; }
 
   /**
    * @brief Allocate host storage for the source of an asynchronous upload.
@@ -184,10 +199,10 @@ class decode_frame final {
 
  private:
   friend class decode_session;
-  decode_frame(::cuda::stream_ref stream, rmm::device_async_resource_ref mr) noexcept;
+  decode_frame(::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr) noexcept;
   std::span<std::byte> host_bytes(std::size_t bytes);
   ::cuda::stream_ref stream_;
-  rmm::device_async_resource_ref mr_;
+  ::cuda::mr::device_resource_ref mr_;
   std::vector<std::unique_ptr<std::byte[]>> uploads_;
   // Dropping the final module handle can synchronize the CUDA context.
   std::vector<std::shared_ptr<codegen::jit::CompiledKernel const>> kernels_;
@@ -219,10 +234,10 @@ class decode_session final {
    * @param streams Nonempty list of borrowed streams, assigned to requests in rotation (see
    * next_stream())
    * @param mr Borrowed resource for device allocations; it must honor the stream-ordered
-   * deallocation contract of `device_async_resource_ref` (a synchronous resource may block on
+   * deallocation contract of `cuda::mr::device_resource_ref` (a synchronous resource may block on
    * release)
    */
-  decode_session(std::span<const ::cuda::stream_ref> streams, rmm::device_async_resource_ref mr);
+  decode_session(std::span<const ::cuda::stream_ref> streams, ::cuda::mr::device_resource_ref mr);
   /**
    * @brief Attempt to complete pending work before releasing results and host state; log cleanup
    * errors without throwing.
@@ -286,10 +301,10 @@ class decode_session final {
  */
 [[nodiscard]] std::unique_ptr<cudf::column> decode_one(column_decode_request const& request,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr);
+                                                       ::cuda::mr::device_resource_ref mr);
 mask_source_status decode_one(mask_decode_request const& request,
                               ::cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr);
+                              ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Decode one column request on the frame's stream.
@@ -301,8 +316,9 @@ mask_source_status decode_one(mask_decode_request const& request,
 mask_source_status decode_request(mask_decode_request const& request, decode_frame& frame);
 
 /**
- * @brief Thrown when selected values or predicate ballots contain nulls. Row selection has no null
- * model, so a caller may decline the selection instead of failing.
+ * @brief Thrown when a selection over a nullable column does not set
+ * decode_selection::caller_reattaches_validity: the decode cannot align the stored bitmask with
+ * selected rows, so a caller may decline the selection instead of failing.
  */
 class unsupported_nullable_selection final : public std::invalid_argument {
  public:
