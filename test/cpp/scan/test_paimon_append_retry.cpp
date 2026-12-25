@@ -1,0 +1,894 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/append_packed_source.hpp"
+#include "op/scan/paimon/append_packing.hpp"
+#include "scan/paimon_append_test_fixture.hpp"
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#ifdef SIRIUS_PAIMON_MOR
+#include "op/scan/paimon/merge_admission.hpp"
+#endif
+#include "memory/device_transfer.hpp"
+#include "op/scan/paimon/append_scan.hpp"
+#include "pipeline/gpu_pipeline_task.hpp"
+#include "pipeline/oom_reschedule_exception.hpp"
+#include "pipeline/repository_wiring.hpp"
+#include "pipeline/sirius_pipeline.hpp"
+#include "sirius/exception.hpp"
+#include "utils/telemetry_utils.hpp"
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
+
+#include <thrust/system/system_error.h>
+
+#include <catch.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace sirius::op::scan::paimon_parquet;
+using namespace sirius::op::scan::paimon_parquet::append_test;
+using namespace std::chrono_literals;
+
+struct failing_append_reader final : sirius::op::sirius_physical_operator {
+  append_split const* expected;
+  bool launch;
+  bool staging{};
+  int calls{};
+  std::weak_ptr<cucascade::io::datasource> file;
+  failing_append_reader(append_split const* expected, bool launch)
+    : sirius_physical_operator(sirius::op::SiriusPhysicalOperatorType::FILTER, {}, 0),
+      expected(expected),
+      launch(launch)
+  {
+  }
+  sirius::OrderPreservationType output_order_preservation() const override
+  {
+    return sirius::OrderPreservationType::NO_ORDER;
+  }
+  std::string get_name() const override { return "append_fault"; }
+  std::unique_ptr<sirius::op::operator_data> execute(sirius::op::operator_data const& input,
+                                                     ::cuda::stream_ref stream) override
+  {
+    auto const& info =
+      dynamic_cast<sirius::op::scan::scan_operator_input const&>(input).get_scan_info();
+    auto fail_launch = [] {
+      throw thrust::system_error(static_cast<int>(cudaErrorLaunchOutOfResources),
+                                 thrust::cuda_category(),
+                                 "append launch fault");
+    };
+    if (++calls == 1) {
+      if (staging) throw sirius::memory::host_staging_out_of_memory("before append take");
+      if (launch) fail_launch();
+      throw rmm::out_of_memory("before append take");
+    }
+    auto mr    = cudf::get_current_device_resource_ref();
+    auto batch = decode_scheduled(info, 42, 17, stream, mr, {}, expected);
+    file       = batch->source().sources.front().datasource;
+    if (staging) throw sirius::memory::host_staging_out_of_memory("after append take");
+    if (launch) fail_launch();
+    auto view = batch->view();
+    sirius::op::scan::owning_table_view owned{std::move(batch), view};
+    (void)owned.release(stream, mr);
+    throw std::logic_error("missed append copy fault");
+  }
+};
+
+TEST_CASE("Paimon admission follows producer wiring to a join source",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  namespace pl = sirius::pipeline;
+  using type   = sirius::op::SiriusPhysicalOperatorType;
+  failing_append_reader input(nullptr, false), concat(nullptr, false), join(nullptr, false);
+  input.type    = type::PARTITION;
+  concat.type   = type::CONCAT;
+  join.type     = GENERATE(type::HASH_JOIN, type::NESTED_LOOP_JOIN);
+  auto pipeline = [](auto& op) {
+    auto p = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
+    pl::sirius_pipeline_build_state build;
+    build.add_pipeline_operator(*p, op);
+    p->is_ready();
+    return p;
+  };
+  auto scan   = pipeline(input);
+  auto bridge = pipeline(concat);
+  bridge->add_dependency(scan);
+  CHECK_FALSE(scan->feeds_join());
+  {
+    auto consumer = pipeline(input);
+    pl::sirius_pipeline_build_state build;
+    build.set_pipeline_source(*consumer, join);
+    REQUIRE(consumer->get_sink()->type != join.type);
+    consumer->add_dependency(bridge);
+    CHECK(scan->feeds_join());
+    failing_append_reader probe_input(nullptr, false), probe_concat(nullptr, false);
+    probe_input.type  = type::PARTITION;
+    probe_concat.type = type::CONCAT;
+    auto probe_scan   = pipeline(probe_input);
+    auto probe_bridge = pipeline(probe_concat);
+    probe_bridge->add_dependency(probe_scan);
+    consumer->add_dependency(probe_bridge);
+    CHECK(scan->feeds_join());
+    CHECK_FALSE(probe_scan->feeds_join());
+  }
+  CHECK_FALSE(scan->feeds_join());
+}
+
+void check_retry(bool launch,
+                 group_limits limits,
+                 std::shared_ptr<append_split> const& split,
+                 keyed_read keyed,
+                 auto verify,
+                 bool staging = false)
+{
+  namespace pipe   = sirius::pipeline;
+  namespace detail = sirius::op::scan::detail;
+  rmm::cuda_stream stream;
+  failing_append_reader reader(split.get(), launch);
+  reader.staging = staging;
+  auto pipeline  = std::make_shared<pipe::sirius_pipeline>(pipe::pipeline_build_context{nullptr});
+  pipeline->set_pipeline_id(1);
+  pipe::sirius_pipeline_build_state build;
+  build.set_pipeline_source(*pipeline, reader);
+  build.add_pipeline_operator(*pipeline, reader);
+  pipe::assign_operator_ids({pipeline});
+  auto global = std::make_shared<pipe::gpu_pipeline_task_global_state>(
+    pipeline, sirius::test::make_test_telemetry_context());
+  auto compute = [&](pipe::gpu_pipeline_task& task) {
+    task.telemetry_fsm().queued(
+      {.queue = {.target = quent::task_queue::TaskQueueId{quent::nil_uuid()},
+                 .data   = {.entries = 1}}});
+    task.telemetry_fsm().reserving(
+      {.requested_bytes      = 0,
+       .input_basis          = 0,
+       .peak_estimate        = 0,
+       .bytes_to_materialize = 0,
+       .manager_thread       = {
+               .target = quent::task_manager_loop_thread::TaskManagerLoopThreadId{quent::nil_uuid()},
+               .data   = {}}});
+    task.telemetry_fsm().preparing(
+      {.origin_tier     = {},
+       .target_tier     = "GPU",
+       .input_bytes     = 0,
+       .executor_thread = {.target = quent::executor_thread::ExecutorThreadId{quent::nil_uuid()},
+                           .data   = {}},
+       .reservation     = {.target = quent::memory_space::MemorySpaceId{quent::nil_uuid()},
+                           .data   = {.bytes = 0}}});
+    auto output = task.compute_task(stream);
+    REQUIRE_FALSE(output);
+  };
+  scheduled_scan run;
+  run.start(limits, {split}, {}, false, keyed);
+  auto input     = run.next();
+  auto* original = input.get();
+  std::unique_ptr<pipe::gpu_pipeline_task> retry_task;
+  {
+    auto local  = std::make_unique<pipe::gpu_pipeline_task_local_state>(std::move(input));
+    auto* prior = local.get();
+    original->set_preferred_device_id(0);
+    prior->set_preferred_device_id(0);
+    pipe::gpu_pipeline_task first(1, {}, std::move(local), global);
+    CHECK_FALSE(first.redirect_append_scan(0, {0}));
+    CHECK_FALSE(first.redirect_append_scan(0, {1, 3}));
+    REQUIRE(first.redirect_append_scan(0, {3, 0}));
+    CHECK(first.get_preferred_device_id() == 3);
+    CHECK_FALSE(first.redirect_append_scan(3, {3, 0}));
+    prior->paimon_tried_devices = 0;
+    prior->set_preferred_device_id(0);
+    REQUIRE(first.redirect_append_scan(0, {0, 2, 3}));
+    CHECK(first.get_preferred_device_id() == 2);
+    REQUIRE(first.redirect_append_scan(2, {0, 2, 3}));
+    CHECK(first.get_preferred_device_id() == 3);
+    CHECK_FALSE(first.redirect_append_scan(3, {0, 2, 3}));
+    prior->paimon_tried_devices = 0;
+    prior->set_preferred_device_id(0);
+    auto cold = first.get_estimated_reservation_size_info(nullptr);
+    REQUIRE(cold.paimon_scan_floor == run.requested_device.load());
+    REQUIRE(cold.reservation_size >= cold.paimon_scan_floor);
+    REQUIRE(cold.input_basis == metadata(*original).estimated_bytes());
+    global->get_memory_history().record({cold.input_basis, 1, cold.input_basis});
+    auto warm = first.get_estimated_reservation_size_info(nullptr);
+    REQUIRE(warm.had_history);
+    REQUIRE(warm.reservation_size >= cold.paimon_scan_floor);
+    REQUIRE(run.starts.load() == 0);
+    prior->set_reservation(nullptr, {.exclude_from_history = true});
+    try {
+      compute(first);
+      FAIL("missing pre-take retry");
+    } catch (pipe::task_reschedule_exception& error) {
+      if (launch) {
+        auto const& retry = dynamic_cast<pipe::cuda_launch_reschedule_exception const&>(error);
+        REQUIRE(retry.get_cuda_error_code() == static_cast<int>(cudaErrorLaunchOutOfResources));
+      } else {
+        REQUIRE(dynamic_cast<pipe::oom_reschedule_exception*>(&error) != nullptr);
+        REQUIRE((dynamic_cast<pipe::host_staging_reschedule_exception*>(&error) != nullptr) ==
+                staging);
+        if (staging) REQUIRE(prior->get_retry_reservation_floor() == 0);
+      }
+      REQUIRE(error.get_resume_operator_index() == 0);
+      input = error.release_intermediate_data();
+      REQUIRE(input.get() == original);
+      auto next = std::make_unique<pipe::gpu_pipeline_task_local_state>(
+        std::move(input), error.get_resume_operator_index());
+      next->retry_count      = prior->retry_count + 1;
+      next->original_task_id = first.get_task_id();
+      next->inherit_retry_reservation_floor(*prior);
+      next->set_reservation(nullptr, {.exclude_from_history = true});
+      retry_task = first.create_rescheduled_task(2, std::move(next));
+    }
+  }
+  REQUIRE(retry_task);
+  REQUIRE_FALSE(reader.finalized.load());
+  REQUIRE_FALSE(pipeline->is_pipeline_finished());
+  REQUIRE(run.live.load() == 1);
+  {
+    detail::read_retirement_test_hooks hooks(detail::read_checkpoint::COPY);
+    try {
+      compute(*retry_task);
+      FAIL("missing terminal failure");
+    } catch (sirius::memory::host_staging_out_of_memory const& error) {
+      REQUIRE(staging);
+      REQUIRE(std::string_view(error.what()).find("after append take") != std::string_view::npos);
+    } catch (rmm::out_of_memory const& error) {
+      REQUIRE_FALSE(staging);
+      REQUIRE_FALSE(launch);
+      REQUIRE(hooks.checkpoint_reached);
+      REQUIRE(std::string_view(error.what()).find("injected scan read failure") !=
+              std::string_view::npos);
+    } catch (thrust::system_error const& error) {
+      REQUIRE(launch);
+      REQUIRE(error.code().value() == static_cast<int>(cudaErrorLaunchOutOfResources));
+      REQUIRE(std::string_view(error.what()).find("append launch fault") != std::string_view::npos);
+    }
+  }
+  retry_task.reset();
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE(run.out->connector->is_closed());
+  REQUIRE(reader.calls == 2);
+  REQUIRE(run.starts.load() == 1);
+  REQUIRE(reader.file.expired());
+  REQUIRE(run.opened.load() == split->files.size());
+  REQUIRE(run.live.load() == 0);
+  REQUIRE(run.claims.load() == 1);
+  REQUIRE(run.requested_files.load() == split->files.size());
+  REQUIRE(run.finishes.load() == 1);
+  if (split->admission != append_split::eligibility::independent_append) {
+    group_size expected;
+#ifdef SIRIUS_PAIMON_MOR
+    if (keyed.merge)
+      expected = whole_merge_group(split->files, keyed.merge(0), limits);
+    else
+#endif
+      expected = next_group(split->files, 2, limits, true);
+    REQUIRE(expected.device_bytes < limits.device_bytes);
+    REQUIRE(run.requested_device.load() == expected.device_bytes);
+  }
+  scheduled_scan fresh;
+  fresh.start(limits, {split}, {}, false, keyed);
+  auto reopened = fresh.next();
+  auto result   = decode_scheduled(
+    metadata(*reopened), 42, 17, stream, cudf::get_current_device_resource_ref(), {}, split.get());
+  auto const& source = result->source();
+  REQUIRE(source.buffer_limit + limits.workspace_bytes == source.charge.decode_bytes());
+  REQUIRE(source.charge.device_bytes == fresh.requested_device.load());
+  verify(*result);
+  result.reset();
+  fresh.runner.finish();
+  REQUIRE_FALSE(fresh.runner.completion.has_error());
+  REQUIRE(fresh.out->connector->is_closed());
+  REQUIRE(fresh.opened.load() == split->files.size());
+  REQUIRE(fresh.claims.load() == 1);
+  REQUIRE(fresh.live.load() == 0);
+}
+
+TEST_CASE("Paimon retries only before the scheduled append take",
+          "[scan][paimon_append][paimon_append_retry]")
+{
+  enum class fault { gpu, launch, staging };
+  auto const mode = GENERATE(fault::gpu, fault::launch, fault::staging);
+  CAPTURE(mode);
+  fixture f;
+  f.write(4097);
+  check_retry(
+    mode == fault::launch,
+    f.limits,
+    f.split,
+    {},
+    [&](decoded_group const& result) { check_output(result, *f.split, 0); },
+    mode == fault::staging);
+}
+
+#ifdef SIRIUS_PAIMON_MOR
+TEST_CASE("Paimon retries only before taking the scheduled MOR input",
+          "[scan][paimon_append][paimon_keyed_retry]")
+{
+  auto dir = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
+  group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
+  auto split =
+    std::make_shared<append_split>(append_split{2,
+                                                0,
+                                                0,
+                                                {{0, "o_orderkey", 0, 0, false},
+                                                 {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+                                                 {2147483645, "_VALUE_KIND", 0, 0, false, true},
+                                                 {1, "o_custkey", 0, 0, true},
+                                                 {1073741823, "_KEY_o_orderkey", 0, 0, false}},
+                                                {{(dir / "mor-a.parquet").string(), 1717, 51, 0},
+                                                 {(dir / "mor-b.parquet").string(), 1698, 51, 0}},
+                                                append_split::eligibility::merge,
+                                                append_split::mapping::field_ids,
+                                                4});
+  auto layout = [split](size_t i) {
+    if (i) throw std::logic_error("unexpected split");
+    return merge_layout{{{split->files[0].path, 51, 2, 994}, {split->files[1].path, 51, 2, 994}},
+                        {{{{0}, {1}}}}};
+  };
+
+  group_hooks budget;
+  std::weak_ptr<uint64_t> storage;
+  budget.reserve_resident = [&](uint64_t bytes) {
+    auto token = std::make_shared<uint64_t>(bytes);
+    storage    = token;
+    return token;
+  };
+  SECTION("resident denial precedes descriptor access and failure returns backing")
+  {
+    size_t calls = 0;
+    auto bind    = [&](group_hooks hooks) {
+      return make_append_source(
+        {split},
+        42,
+        17,
+        limits,
+        [](group_size const&) { return std::make_shared<int>(); },
+        [](auto) {},
+        [](std::string_view) { return sirius::test::make_test_local_ioctx(); },
+        {.merge = [&](size_t) -> merge_layout {
+          ++calls;
+          throw std::runtime_error("layout conversion");
+        }},
+        std::move(hooks));
+    };
+    group_hooks denied;
+    denied.reserve_resident = [](uint64_t) { return std::shared_ptr<void const>{}; };
+    REQUIRE_THROWS_AS(bind(denied), std::length_error);
+    REQUIRE(calls == 0);
+    REQUIRE_THROWS_WITH(bind(budget), "layout conversion");
+    REQUIRE(calls == 1);
+    REQUIRE(storage.expired());
+  }
+  SECTION("two complete MOR groups can be claimed before either worker finishes")
+  {
+    auto second = std::make_shared<append_split>(*split);
+    ++second->split_index;
+    for (auto& file : second->files)
+      file.path += ".other";
+    size_t layout_calls = 0;
+    std::vector<std::weak_ptr<void const>> leases;
+    auto source = make_append_source(
+      {split, second},
+      42,
+      17,
+      limits,
+      [&](group_size const& g) -> std::shared_ptr<void const> {
+        REQUIRE(g.files == 2);
+        REQUIRE(g.reduction_bytes > 0);
+        auto grant = std::make_shared<int>();
+        leases.emplace_back(grant);
+        return grant;
+      },
+      [](auto) {},
+      [](std::string_view) { return sirius::test::make_test_local_ioctx(); },
+      {.merge =
+         [split, second, &layout_calls](size_t i) {
+           ++layout_calls;
+           auto const& files = (i == 0 ? split : second)->files;
+           return merge_layout{{{files[0].path, 51, 2, 994}, {files[1].path, 51, 2, 994}},
+                               {{{{0}, {1}}}}};
+         }},
+      budget);
+    REQUIRE(layout_calls == 2);
+    REQUIRE_FALSE(storage.expired());
+    {
+      auto a = source.try_claim();
+      auto b = source.try_claim();
+      REQUIRE(std::holds_alternative<sm::preparation_job>(a));
+      REQUIRE(std::holds_alternative<sm::preparation_job>(b));
+      REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+      REQUIRE(leases.size() == 2);
+      REQUIRE_FALSE(leases[0].expired());
+      REQUIRE_FALSE(leases[1].expired());
+    }
+    REQUIRE(layout_calls == 2);
+    REQUIRE(leases[0].expired());
+    REQUIRE(leases[1].expired());
+  }
+  SECTION("a denied whole group retries in place and a discarded job returns the grant")
+  {
+    size_t requests = 0;
+    std::weak_ptr<void const> live;
+    auto make_source = [&] {
+      return make_append_source(
+        {split},
+        42,
+        17,
+        limits,
+        [&](group_size const& g) -> std::shared_ptr<void const> {
+          REQUIRE(g.files == split->files.size());
+          REQUIRE(g.device_bytes == limits.device_bytes);
+          if (++requests == 1) return {};
+          auto grant = std::make_shared<int>();
+          live       = grant;
+          return grant;
+        },
+        [](auto) {},
+        [](std::string_view) { return sirius::test::make_test_local_ioctx(); },
+        {.merge = layout},
+        budget);
+    };
+    auto const decode   = next_group(split->files, 4, limits, false, true);
+    limits.device_bytes = decode.device_bytes + 2 * decoded_column_bytes(decode.rows) +
+                          deduplicate_workspace(layout(0), limits.files) - 1;
+    REQUIRE_THROWS_AS(make_source(), std::length_error);
+    REQUIRE(requests == 0);
+    ++limits.device_bytes;
+    auto source = make_source();
+    REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+    REQUIRE(live.expired());
+    {
+      auto job = source.try_claim();
+      REQUIRE(std::holds_alternative<sm::preparation_job>(job));
+      REQUIRE_FALSE(live.expired());
+    }
+    REQUIRE(live.expired());
+    REQUIRE(requests == 2);
+  }
+  SECTION("retry only before take")
+  {
+    bool const launch = GENERATE(false, true);
+    CAPTURE(launch);
+    check_retry(launch, limits, split, {.merge = layout}, [](decoded_group const& result) {
+      REQUIRE(result.source().merge_plan);
+      REQUIRE(result.view().num_rows() == 102);
+      auto keys = download<int64_t>(result.view().column(0).head(), 102);
+      REQUIRE(keys.front() == 2);
+      REQUIRE(keys.back() == 994);
+      REQUIRE(std::equal(keys.begin(), keys.begin() + 51, keys.begin() + 51));
+      REQUIRE(std::adjacent_find(keys.begin(), keys.begin() + 51, std::greater_equal<>{}) ==
+              keys.begin() + 51);
+      REQUIRE(result.view().column(2).type().id() == cudf::type_id::INT8);
+    });
+  }
+}
+#endif
+
+#ifdef SIRIUS_PAIMON_DV
+TEST_CASE("Paimon retries only before taking the scheduled DV input",
+          "[scan][paimon_append][paimon_keyed_retry]")
+{
+  auto dir = fs::canonical(fs::path(__FILE__).parent_path() / "data/paimon");
+  group_limits limits{8, 32 << 20, 64 << 20, 256 << 20, 2 << 20, 64 << 20};
+  auto split = std::make_shared<append_split>(append_split{
+    4,
+    0,
+    0,
+    {{0, "o_orderkey", 0, 0, false},
+     {1, "o_custkey", 0, 0, true},
+     {2147483646, "_SEQUENCE_NUMBER", 0, 0, false},
+     {2147483645, "_VALUE_KIND", 0, 0, false, true},
+     {1073741823, "_KEY_o_orderkey", 0, 0, false}},
+    {{(dir / "dv-a.parquet").string(), 1366, 4, 0}, {(dir / "dv-b.parquet").string(), 1281, 3, 0}},
+    append_split::eligibility::raw_dv,
+    append_split::mapping::field_ids,
+    2});
+
+  SECTION("out-of-order raw DV tasks retain their own descriptor offsets, masks and grants")
+  {
+    limits.execution_slots   = 2;
+    limits.preparation_depth = 2;
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {1, 2};
+    std::vector<uint64_t> reserved, returned;
+    group_hooks hooks{};
+    hooks.dv_capacity_bytes = 22;
+    hooks.available         = [&] {
+      return group_capacity{limits.host_bytes, limits.device_bytes, 2, 2, 22};
+    };
+    hooks.notify_prepared = [&](auto const& lease) {
+      returned.push_back(*std::static_pointer_cast<uint64_t const>(lease));
+    };
+    keyed_read keyed{};
+    keyed.scratch = [](size_t i, size_t offset) {
+      REQUIRE(offset == 0);
+      return 21 + i;
+    };
+    keyed.read = [](prepared_group const& g, sm::preparation_stop_token) {
+      REQUIRE(g.charge.files == 1);
+      return std::vector<file_deletions>{
+        {g.positions.domain()->files.at(0),
+         std::vector<uint8_t>{static_cast<uint8_t>(1 << g.first_file)}}};
+    };
+    auto source = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [&](group_size const& g) -> std::shared_ptr<void const> {
+        reserved.push_back(g.dv_bytes);
+        if (reserved.size() == 1) return {};
+        return std::make_shared<uint64_t>(g.dv_bytes);
+      },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      keyed,
+      layout);
+    REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+    auto a     = std::get<sm::preparation_job>(source.try_claim());
+    auto b     = std::get<sm::preparation_job>(source.try_claim()).run({});
+    auto first = a.run({});
+    REQUIRE(reserved == std::vector<uint64_t>{21, 21, 22});
+    REQUIRE(returned == std::vector<uint64_t>{22, 21});
+    rmm::cuda_stream stream;
+    for (size_t i : {1, 0}) {
+      size_t cursor = 0;
+      auto batch    = source.coalescer->advance(i ? *b : *first, cursor, 1).batch;
+      REQUIRE(batch);
+      REQUIRE(append_identity(*batch)->files == 1);
+      auto result = decode_scheduled(
+        *batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {}, split.get());
+      auto const& data = result->source();
+      REQUIRE(data.first_file == i);
+      REQUIRE(data.positions.resolve(0) == std::pair<size_t, int64_t>{0, 0});
+      REQUIRE(data.deletions.at(0).source.identity == split->files.at(i).path);
+      REQUIRE(std::get<std::vector<uint8_t>>(data.deletions.at(0).mask).at(0) == (1 << i));
+    }
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  }
+
+  SECTION("a packed DV read can shorten inside its first descriptor and resume the tail")
+  {
+    fixture tmp;
+    auto seed = split->files.front();
+    split->files.resize(1);
+    for (int i = 1; i <= 2; ++i) {
+      auto copy = seed;
+      copy.path = (fs::path(tmp.dir) / std::to_string(i)).string();
+      fs::copy_file(seed.path, copy.path);
+      split->files.push_back(copy);
+    }
+    auto layout     = std::make_shared<read_layout>();
+    layout->ends    = {2, 3};
+    uint64_t chunks = 0;
+    uint64_t footer = 0;
+    std::vector<size_t> seen;
+    auto build = [&] {
+      return make_packed_append_source(
+        {split},
+        42,
+        17,
+        limits,
+        [](auto const&) { return std::make_shared<int>(1); },
+        [](auto) {},
+        [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+        {.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1}; }},
+        {.read =
+           [&](prepared_group const& g, sm::preparation_stop_token) {
+             REQUIRE(g.charge.files == 1);
+             if (limits.handle_share == 6 && !g.first_file) {
+               REQUIRE(g.attempted_files == 3);
+               REQUIRE(std::string_view{g.shrink} == "workspace");
+               REQUIRE(g.footer_bytes == footer);
+             }
+             seen.push_back(g.first_file);
+             chunks = g.projected_chunks;
+             footer = g.footer_bytes;
+             return std::vector<file_deletions>{
+               {g.positions.domain()->files.at(0), no_deletions{}}};
+           }},
+        layout);
+    };
+    auto advance = [](auto& source) {
+      auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+      size_t cursor = 0;
+      REQUIRE(source.coalescer->advance(*prepared, cursor, 1).batch);
+    };
+    limits.handle_share = 2;
+    {
+      auto single = build();
+      advance(single);
+    }
+    REQUIRE(chunks > 0);
+    seen.clear();
+    limits.workspace_bytes = chunks;
+    limits.handle_share    = 6;
+    auto source            = build();
+    for (int i = 0; i < 3; ++i)
+      advance(source);
+    REQUIRE(seen == std::vector<size_t>{0, 1, 2});
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+  }
+  SECTION("reserve_prefix recheck refreshes DV scratch snapshot before re-claiming")
+  {
+    fixture tmp;
+    auto third = split->files.back();
+    third.path = (fs::path(tmp.dir) / "dv-c.parquet").string();
+    fs::copy_file(split->files.back().path, third.path);
+    split->files.push_back(std::move(third));
+    limits.execution_slots   = 1;
+    limits.preparation_depth = 1;
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {1, 2, 3};
+    uint64_t live_dv         = 30;
+    std::vector<uint64_t> tried_dv;
+    group_hooks hooks{};
+    hooks.dv_capacity_bytes = 30;
+    hooks.available         = [&] {
+      return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1, live_dv};
+    };
+    keyed_read keyed{};
+    keyed.scratch = [](size_t segment, size_t offset) -> uint64_t {
+      REQUIRE(offset == 0);
+      return segment == 0 ? 10 : (segment == 1 ? 12 : 25);
+    };
+    keyed.read = [](prepared_group const& g, sm::preparation_stop_token) {
+      REQUIRE(g.charge.files == 1);
+      REQUIRE(g.reserve_attempts == 2);
+      REQUIRE(g.available.dv_bytes == 11);
+      return std::vector<file_deletions>{{g.positions.domain()->files.at(0), no_deletions{}}};
+    };
+    auto source = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [&](group_size const& g) -> std::shared_ptr<void const> {
+        tried_dv.push_back(g.dv_bytes);
+        if (tried_dv.size() == 1) {
+          live_dv = 11;
+          return {};
+        }
+        if (g.dv_bytes > live_dv) return {};
+        return std::make_shared<uint64_t>(g.dv_bytes);
+      },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      keyed,
+      layout);
+    auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+    size_t cursor = 0;
+    REQUIRE(source.coalescer->advance(*prepared, cursor, 1).batch);
+    REQUIRE(tried_dv == std::vector<uint64_t>{25, 10});
+  }
+  SECTION("high-survival DV mask fits within tight reduction_bytes and capped default resource")
+  {
+    limits.workspace_bytes = 1 << 20;
+    auto const charge      = next_group(split->files, 2, limits, true);
+    limits.device_bytes    = charge.device_bytes;
+    auto layout            = std::make_shared<read_layout>();
+    layout->ends           = {2};
+    group_hooks hooks{};
+    hooks.available = [&] { return group_capacity{limits.host_bytes, limits.device_bytes, 1, 1}; };
+    keyed_read keyed{};
+    keyed.read = [](prepared_group const& g, sm::preparation_stop_token) {
+      REQUIRE(g.charge.files == 2);
+      return std::vector<file_deletions>{
+        {g.positions.domain()->files.at(0), std::vector<uint8_t>{1}},
+        {g.positions.domain()->files.at(1), std::vector<uint8_t>{1}}};
+    };
+    auto source = make_packed_append_source(
+      {split},
+      42,
+      17,
+      limits,
+      [](group_size const& g) { return std::make_shared<group_size>(g); },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      keyed,
+      layout);
+    auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*prepared, cursor, 1);
+    REQUIRE(step.batch);
+
+    rmm::cuda_stream stream;
+    auto const upstream_ref = cudf::get_current_device_resource_ref();
+    cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{upstream_ref};
+    rmm::mr::limiting_resource_adaptor total_cap{upstream, charge.device_bytes};
+    auto total_ref = ::cuda::mr::device_resource_ref{total_cap};
+    struct stream_sync_guard {
+      rmm::cuda_stream& s;
+      ~stream_sync_guard() noexcept { s.synchronize(); }
+    } sync_before_mr_teardown{stream};
+    struct restore_device {
+      cuda::mr::any_resource<cuda::mr::device_accessible> previous;
+      ~restore_device() { cudf::set_current_device_resource(std::move(previous)); }
+    } restore{cudf::set_current_device_resource(total_ref)};
+
+    auto decoded  = decode_scheduled(*step.batch, 42, 17, stream, total_ref, {}, split.get());
+    auto const& g = decoded->source();
+    REQUIRE(g.charge.device_bytes == charge.device_bytes);
+    rmm::mr::limiting_resource_adaptor dv_cap{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{total_ref}, g.charge.reduction_bytes};
+    stream_sync_guard sync_before_dv_cap{stream};
+    auto const raw_view  = decoded->view();
+    auto masks           = decoded->take_deletions();
+    auto const positions = g.positions;
+    auto const mask_cap  = deletion_mask_bytes{g.charge.bitmap_bytes,
+                                              g.charge.reduction_bytes - g.charge.delivery_bytes};
+    auto visible_out =
+      apply_deletion_vectors(sirius::op::scan::owning_table_view{std::move(decoded), raw_view},
+                             positions,
+                             std::move(masks),
+                             mask_cap,
+                             stream,
+                             ::cuda::mr::device_resource_ref{dv_cap});
+    REQUIRE(dv_cap.get_allocated_bytes() <= g.charge.reduction_bytes);
+    auto delivered = visible_out.release(stream, total_ref);
+    stream.synchronize();
+    REQUIRE(delivered->num_rows() == 5);
+    visible_out = {};
+    delivered.reset();
+    stream.synchronize();
+    CHECK(dv_cap.get_allocated_bytes() == 0);
+    CHECK(total_cap.get_allocated_bytes() == 0);
+
+    constexpr int64_t rows_64k = 65536;
+    file const synthetic_64k{"/dv-64k", 64 << 10, rows_64k, 0};
+    auto limits_64k         = limits;
+    limits_64k.device_bytes = 64 << 20;
+    auto const charge_64k   = next_group({&synthetic_64k, 1}, 2, limits_64k, true);
+    auto const scratch_max  = dv_compaction_scratch_bytes(rows_64k);
+    std::vector<std::unique_ptr<cudf::column>> cols_64k;
+    for (auto state : {cudf::mask_state::UNALLOCATED, cudf::mask_state::ALL_VALID}) {
+      cols_64k.push_back(cudf::make_fixed_width_column(
+        cudf::data_type{cudf::type_id::INT64}, rows_64k, state, stream, upstream_ref));
+      REQUIRE(cudaMemsetAsync(cols_64k.back()->mutable_view().head(),
+                              0,
+                              rows_64k * sizeof(int64_t),
+                              stream.value()) == cudaSuccess);
+    }
+    stream.synchronize();
+
+    auto domain_64k = std::make_shared<sirius::op::scan::lineage_domain>();
+    domain_64k->files.push_back({synthetic_64k.path, rows_64k});
+    domain_64k->file_runs.push_back({0, 0, rows_64k});
+    sirius::op::scan::row_lineage lineage_64k{sirius::op::scan::row_position_state::identity,
+                                              domain_64k};
+    std::vector<file_deletions> masks_64k{
+      {domain_64k->files.front(), std::vector<uint8_t>(rows_64k / 8, uint8_t{0x01})}};
+
+    rmm::mr::limiting_resource_adaptor dv_cap_64k{upstream, charge_64k.reduction_bytes};
+    rmm::mr::limiting_resource_adaptor scratch_cap_64k{upstream, scratch_max};
+    rmm::mr::statistics_resource_adaptor scratch_stats_64k{
+      cuda::mr::any_resource<cuda::mr::device_accessible>{
+        ::cuda::mr::device_resource_ref{scratch_cap_64k}}};
+    stream_sync_guard sync_64k{stream};
+    {
+      restore_device guard_64k{
+        cudf::set_current_device_resource(::cuda::mr::device_resource_ref{scratch_stats_64k})};
+      auto compacted_64k = apply_deletion_vectors(
+        sirius::op::scan::owning_table_view{std::make_unique<cudf::table>(std::move(cols_64k))},
+        lineage_64k,
+        std::move(masks_64k),
+        {charge_64k.bitmap_bytes, charge_64k.reduction_bytes - charge_64k.delivery_bytes},
+        stream,
+        ::cuda::mr::device_resource_ref{dv_cap_64k});
+      REQUIRE(compacted_64k.num_rows() == (rows_64k / 8) * 7);
+      CHECK(dv_cap_64k.get_allocated_bytes() <= charge_64k.reduction_bytes);
+      CHECK(scratch_cap_64k.get_allocated_bytes() == 0);
+      auto const peak = scratch_stats_64k.get_bytes_counter().peak;
+      CHECK(peak > 0);
+      CHECK(static_cast<uint64_t>(peak) <= scratch_max);
+    }
+    stream.synchronize();
+    CHECK(dv_cap_64k.get_allocated_bytes() == 0);
+    CHECK(scratch_cap_64k.get_allocated_bytes() == 0);
+  }
+  SECTION("fixed DV files have independent jobs and physical coordinates")
+  {
+    limits.handle_share = 2;
+    scheduled_scan run;
+    run.capacity = 2;
+    auto held    = run.runner.make_hold();
+    run.start(
+      limits,
+      {split},
+      {},
+      false,
+      {.read = [held](prepared_group const& g, sm::preparation_stop_token) {
+        if (!g.first_file) held->wait(10s);
+        return std::vector<file_deletions>{{g.positions.domain()->files.at(0), no_deletions{}}};
+      }});
+    auto guard = run.runner.shutdown_guard();
+    REQUIRE(held->await(10s));
+    auto later = run.next();
+    REQUIRE(append_identity(metadata(*later))->first_file == 1);
+    held->release();
+    auto earlier = run.next();
+    REQUIRE(append_identity(metadata(*earlier))->first_file == 0);
+    REQUIRE(run.live.load() == 2);
+    later.reset();
+    earlier.reset();
+    run.runner.finish();
+    REQUIRE_FALSE(run.runner.completion.has_error());
+    REQUIRE(run.live.load() == 0);
+    REQUIRE(run.claims.load() == 2);
+  }
+  SECTION("a stopped DV reader distinguishes normal EOS, cancellation and read errors")
+  {
+    enum class outcome { eos, cancel, failure };
+    auto const mode = GENERATE(outcome::eos, outcome::cancel, outcome::failure);
+    CAPTURE(mode);
+    scheduled_scan run;
+    auto held  = run.runner.make_hold();
+    auto error = std::make_exception_ptr(std::runtime_error("DV read failed"));
+    auto reason =
+      mode == outcome::cancel ? sm::stop_reason::user_cancel : sm::stop_reason::normal_eos;
+    run.start(
+      limits,
+      {split},
+      {},
+      true,
+      {.read = [held, mode, error](prepared_group const&,
+                                   sm::preparation_stop_token stop) -> std::vector<file_deletions> {
+        held->wait(10s);
+        if (!stop.stop_requested()) throw std::logic_error("expected stopped DV reader");
+        if (mode == outcome::failure) std::rethrow_exception(error);
+        throw sirius::query_interrupted{};
+      }});
+    REQUIRE(held->await(10s));
+    REQUIRE(run.requested_device.load() == next_group(split->files, 2, limits, true).device_bytes);
+    run.runner.coordinator.request_stop(reason);
+    held->release();
+    run.runner.finish();
+    REQUIRE(run.first_stop == reason);
+    REQUIRE_FALSE(run.published.try_acquire());
+    REQUIRE(run.out->connector->is_closed());
+    REQUIRE(run.live.load() == 0);
+    auto terminal = run.runner.completion.terminal_error();
+    if (mode == outcome::eos) {
+      REQUIRE_FALSE(terminal);
+    } else if (mode == outcome::failure) {
+      REQUIRE(terminal == error);
+    } else {
+      REQUIRE(terminal);
+      REQUIRE_THROWS_AS(std::rethrow_exception(terminal), sirius::query_interrupted);
+    }
+  }
+  SECTION("retry only before take")
+  {
+    bool const launch = GENERATE(false, true);
+    CAPTURE(launch);
+    auto read = [](prepared_group const& group, sm::preparation_stop_token) {
+      auto const& files = group.positions.domain()->files;
+      return std::vector<file_deletions>{{files.at(0), std::vector<uint8_t>{15}},
+                                         {files.at(1), no_deletions{}}};
+    };
+    check_retry(launch, limits, split, {.read = read}, [](decoded_group const& result) {
+      REQUIRE(result.view().num_rows() == 7);
+      REQUIRE(download<int64_t>(result.view().column(0).head(), 7) ==
+              std::vector<int64_t>{2, 6789, 186789, 3552389, 6789, 186789, 3552389});
+      REQUIRE(result.source().positions.domain()->file_runs.size() == 2);
+    });
+  }
+}
+#endif
+}  // namespace
+#endif

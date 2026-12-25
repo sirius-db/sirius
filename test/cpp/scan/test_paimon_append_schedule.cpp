@@ -1,0 +1,988 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "io/bulk_read.hpp"
+#include "op/scan/detail/read_retirement.hpp"
+#include "op/scan/paimon/append_packed_source.hpp"
+#include "op/scan/paimon/append_packing.hpp"
+#include "scan/paimon_append_test_fixture.hpp"
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+#include "op/scan/paimon/append_scan.hpp"
+#include "scan/paimon_test_inputs.hpp"
+
+#include <paimon/fs/file_system_factory.h>
+
+#include <fstream>
+#include <map>
+#endif
+
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/cuda_stream.hpp>
+
+#include <catch.hpp>
+#include <cucascade/memory/memory_reservation_manager.hpp>
+#include <cucascade/memory/reservation_manager_configurator.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <sstream>
+#include <stop_token>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace sirius::op::scan::paimon_parquet;
+using namespace sirius::op::scan::paimon_parquet::append_test;
+using namespace std::chrono_literals;
+
+TEST_CASE("Paimon append fails before publication on claim errors",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(10);
+  scheduled_scan run;
+  SECTION("late impossible file is rejected before scheduling")
+  {
+    f.limits.handle_share = 2;
+    f.write(20);
+    f.split->files.back().file_size = f.limits.compressed_bytes + 1;
+    REQUIRE_THROWS_AS(run.start(f.limits, {f.split}), std::length_error);
+    REQUIRE(run.claims.load() == 0);
+    REQUIRE_FALSE(run.runner.owner.joinable());
+  }
+  auto check_claim_error = [&](std::exception_ptr error) {
+    run.reserve_error = error;
+    int notifications = 0;
+    std::stop_callback observe(run.runner.completion.execution_stop_token(),
+                               [&] { ++notifications; });
+    run.start(f.limits, {f.split});
+    run.runner.finish();
+    REQUIRE(notifications == 1);
+    REQUIRE(run.runner.completion.terminal_error() == error);
+    REQUIRE(run.runner.completion.failure().cause ==
+            sirius::transparent::late_failure_cause::other);
+    REQUIRE(run.claims.load() == 1);
+    REQUIRE(run.opened.load() == 0);
+    REQUIRE(run.live.load() == 0);
+    REQUIRE_FALSE(run.published.try_acquire());
+    REQUIRE(run.out->connector->is_closed());
+  };
+  SECTION("limit")
+  {
+    check_claim_error(std::make_exception_ptr(std::length_error("query grant limit")));
+  }
+  SECTION("cancellation")
+  {
+    check_claim_error(std::make_exception_ptr(
+      std::system_error(std::make_error_code(std::errc::operation_canceled))));
+  }
+}
+
+TEST_CASE("Paimon append rejects a relabeled publication under either contract",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(10);
+  scheduled_scan run;
+  run.relabel = true;
+  run.start(f.limits, {f.split});
+  auto input       = run.next();
+  auto const& info = metadata(*input);
+  REQUIRE(info.contract_id() == 43);
+  rmm::cuda_stream stream;
+  for (auto contract : {42, 43})
+    REQUIRE_THROWS_AS(
+      decode_scheduled(info, contract, 17, stream, cudf::get_current_device_resource_ref(), {}),
+      std::invalid_argument);
+  input.reset();
+  run.runner.finish();
+  REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon append resumes bounded groups without skipping files under pressure",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  for (int rows : {4021, 21, 2120, 202, 317})
+    f.write(rows);
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  scheduled_scan run;
+  auto left  = std::make_shared<append_split>(*f.split);
+  auto right = std::make_shared<append_split>(*f.split);
+  left->files.resize(3);
+  right->files.erase(right->files.begin(), right->files.begin() + 3);
+  ++right->split_index;
+  run.start(f.limits, {left, right});
+  size_t unit = 0;
+  for (size_t first : {0, 2, 3}) {
+    auto input       = run.next();
+    auto const& info = metadata(*input);
+    REQUIRE(info.contract_id() == 42);
+    REQUIRE_THROWS_AS(decode_scheduled(info, 42, 18, stream, mr, {}), std::invalid_argument);
+    REQUIRE_THROWS_AS(decode_scheduled(info, 43, 17, stream, mr, {}), std::invalid_argument);
+    auto batch = decode_scheduled(info, 42, 17, stream, mr, {});
+    REQUIRE_THROWS_AS(decode_scheduled(info, 42, 17, stream, mr, {}), std::logic_error);
+    input.reset();
+    if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
+    REQUIRE(run.live.load() == 1);
+    const size_t count = first == 2 ? 1 : 2;
+    REQUIRE(run.opened.load() == static_cast<int>(first + count));
+    REQUIRE(batch->source().unit == unit++);
+    REQUIRE(batch->source().split == (first == 3 ? right : left));
+    REQUIRE(batch->source().first_file == (first == 3 ? 0 : first));
+    REQUIRE(batch->source().charge.files == count);
+    check_output(*batch, *f.split, first);
+  }
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE(run.out->connector->is_closed());
+  REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon publishes only settled claims and releases held work on stop",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  auto cancel = GENERATE(true, false);
+  fixture f;
+  f.write(50);
+  f.write(60);
+  f.limits.preparation_depth = 2;
+  f.limits.execution_slots   = 2;
+  scheduled_scan run;
+  run.capacity      = 2;
+  auto held         = run.runner.make_hold();
+  run.before_settle = [held](size_t i) {
+    if (i == 1)
+      held->wait(10s);
+    else if (!held->await(10s))
+      throw std::runtime_error("Missing second Paimon ticket");
+  };
+  run.start(f.limits, {f.split}, {}, false, {}, true);
+  auto guard = run.runner.shutdown_guard();
+  auto a     = run.next();
+  REQUIRE(append_identity(metadata(*a))->first_file == 0);
+  REQUIRE(append_identity(metadata(*a))->files == 1);
+  a.reset();
+  if (cancel) run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+  held->release();
+  if (!cancel) {
+    auto b = run.next();
+    REQUIRE(append_identity(metadata(*b))->first_file == 1);
+    REQUIRE(append_identity(metadata(*b))->files == 1);
+  }
+  run.runner.finish();
+  REQUIRE(run.runner.completion.has_error() == cancel);
+  REQUIRE(run.live.load() == 0);
+  REQUIRE_FALSE(run.published.try_acquire());
+}
+
+TEST_CASE("Paimon adaptive source retries a smaller group before the minimum or waiting",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  enum class race { narrower, minimum, pending };
+  auto mode            = GENERATE(race::narrower, race::minimum, race::pending);
+  const bool park      = mode == race::pending;
+  const size_t denials = park ? 3 : (mode == race::minimum ? 2 : 1);
+  CAPTURE(denials);
+  fixture f;
+  for (int i = 0; i < 36; ++i)
+    f.write(100);
+  f.limits.execution_slots   = 2;
+  f.limits.preparation_depth = 2;
+  f.limits.handle_share      = 32;
+  auto layout                = std::make_shared<read_layout>();
+  for (size_t i = 1; i <= f.split->files.size(); ++i)
+    layout->ends.push_back(i);
+  std::vector<size_t> attempts;
+  std::weak_ptr<int> live;
+  group_hooks hooks{};
+  hooks.window   = 2;
+  uint64_t floor = 0, sum = 0;
+  for (auto const& file : f.split->files) {
+    auto cost = file.file_size + footer_allowance(file, f.limits);
+    floor     = std::max(floor, cost);
+    sum += cost;
+  }
+  bool registered       = false;
+  hooks.register_bounds = [&](uint64_t h, uint64_t, uint64_t, uint64_t) {
+    REQUIRE(h == floor);
+    registered = true;
+  };
+  hooks.start_group = hooks.finish_group = [](auto const&) {};
+  auto four =
+    next_group(std::span{f.split->files}.first(4), f.split->projection().size(), f.limits);
+  hooks.available = [&] {
+    return group_capacity{attempts.size() == 1 ? four.host_bytes : f.limits.host_bytes,
+                          f.limits.device_bytes,
+                          hooks.window};
+  };
+  auto source = make_packed_append_source(
+    {f.split},
+    42,
+    17,
+    f.limits,
+    [&](group_size const& g) -> std::shared_ptr<void const> {
+      attempts.push_back(g.files);
+      if (attempts.size() <= denials || !live.expired()) return {};
+      auto token = std::make_shared<int>(1);
+      live       = token;
+      return token;
+    },
+    [](auto) {},
+    [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+    hooks,
+    {},
+    layout);
+  REQUIRE(registered);
+  REQUIRE(source.coalescer->target_batch_bytes() == (sum + 3) / 4);
+  if (park) REQUIRE(std::holds_alternative<sm::preparation_pending>(source.try_claim()));
+  size_t first = 0, unit = 0;
+  do {
+    auto claim = source.try_claim();
+    if (!first) {
+      REQUIRE(attempts.size() == denials + 1);
+      REQUIRE(attempts.front() == 16);
+      REQUIRE(attempts[1] == 4);
+      if (denials >= 2) REQUIRE(attempts[2] == 1);
+      if (park) REQUIRE(attempts.back() == attempts.front());
+    }
+    auto prepared = std::get<sm::preparation_job>(claim).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*prepared, cursor, 1);
+    REQUIRE(step.finished);
+    REQUIRE(step.batch);
+    auto identity = append_identity(*step.batch).value();
+    REQUIRE(identity.first_file == first);
+    REQUIRE(identity.files == attempts.back());
+    REQUIRE(identity.files > 0);
+    REQUIRE(identity.unit == unit++);
+    first += identity.files;
+    REQUIRE_FALSE(live.expired());
+    step.batch.reset();
+    REQUIRE(live.expired());
+  } while (!park && first < f.split->files.size());
+  if (!park) {
+    REQUIRE(first == f.split->files.size());
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+    return;
+  }
+  auto next = source.try_claim();
+  std::stop_source stop;
+  stop.request_stop();
+  REQUIRE_THROWS_AS(
+    std::get<sm::preparation_job>(next).run(sm::preparation_stop_token{stop.get_token()}),
+    std::system_error);
+  REQUIRE(live.expired());
+}
+
+TEST_CASE("Paimon append retries the unconsumed packed file after a workspace split",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  SECTION("workspace split rolls back unconsumed footer bytes")
+  {
+    fixture f;
+    f.write(5000);
+    f.write(5017);
+    uint64_t workspace     = 0;
+    uint64_t total_footers = 0;
+    {
+      auto group    = f.open();
+      total_footers = group->footer_bytes;
+      for (auto const& src : group->sources) {
+        REQUIRE(src.row_group_indices.size() > 1);
+        for (auto const& rg : src.metadata->row_groups)
+          for (auto const& c : rg.columns)
+            if (c.meta_data.path_in_schema.front() != "unused")
+              workspace += c.meta_data.total_uncompressed_size;
+      }
+    }
+    f.limits.workspace_bytes = workspace - 1;
+    scheduled_scan run;
+    run.start(f.limits, {f.split}, {}, false, {}, true);
+    rmm::cuda_stream stream;
+    uint64_t retained_footers = 0;
+    for (size_t first = 0; first < 2; ++first) {
+      auto input = run.next();
+      auto batch = decode_scheduled(metadata(*input),
+                                    42,
+                                    17,
+                                    stream,
+                                    cudf::get_current_device_resource_ref(),
+                                    {},
+                                    f.split.get());
+      REQUIRE(batch->source().charge.files == 1);
+      REQUIRE(batch->source().first_file == first);
+      REQUIRE(batch->source().unit == first);
+      REQUIRE(std::string_view{batch->source().shrink} == (first == 0 ? "workspace" : "none"));
+      REQUIRE(batch->source().footer_bytes > 0);
+      REQUIRE(batch->source().footer_bytes < total_footers);
+      retained_footers += batch->source().footer_bytes;
+      check_output(*batch, *f.split, first);
+      if (!first) REQUIRE(run.pressure.try_acquire_for(10s));
+    }
+    REQUIRE(retained_footers == total_footers);
+    run.runner.finish();
+    REQUIRE_FALSE(run.runner.completion.has_error());
+    REQUIRE(run.opened.load() == 3);
+    REQUIRE(run.live.load() == 0);
+  }
+  SECTION("schema split shortens before row-group pruning and rolls back footer bytes")
+  {
+    fixture f;
+    f.write(5000);
+    auto const& fields = f.split->fields;
+    auto const same_mapping =
+      std::vector<mapped_field>{{fields[0], fields[0]}, {fields[1], fields[1]}};
+    f.split->files[0].schema_id = 2;
+    f.split->files[0].mapping   = same_mapping;
+    auto const first_footer     = f.open(0)->footer_bytes;
+    auto const path             = (fs::path(f.dir) / "1_reordered.parquet").string();
+    auto res                    = f.con.Query(
+      "COPY (SELECT CASE WHEN i%5!=0 THEN (i%17-6)::DECIMAL(15,2) END AS v, i%13 AS k "
+                         "FROM range(2051) t(i)) TO " +
+      duckdb::Value(path).ToSQLString() +
+      " (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 2048, FIELD_IDS {v:11,k:41})");
+    if (res->HasError()) FAIL(res->GetError());
+    f.split->files.push_back(
+      {path, static_cast<int64_t>(fs::file_size(path)), 2051, 2, same_mapping});
+    auto const second_footer = f.open(1)->footer_bytes;
+    auto layout              = std::make_shared<read_layout>();
+    layout->ends             = {1, 2};
+    group_hooks hooks{};
+    hooks.window    = 2;
+    hooks.range     = append_range{41, 0, 12};
+    hooks.available = [&] { return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 2}; };
+    hooks.register_bounds = [](uint64_t, uint64_t, uint64_t, uint64_t) {};
+    hooks.start_group = hooks.finish_group = [](auto const&) {};
+    auto source                            = make_packed_append_source(
+      {f.split},
+      42,
+      17,
+      f.limits,
+      [](auto const&) { return std::make_shared<int>(1); },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      hooks,
+      {},
+      layout);
+    rmm::cuda_stream stream;
+    for (size_t first = 0; first < 2; ++first) {
+      auto prepared = std::get<sm::preparation_job>(source.try_claim()).run({});
+      size_t cursor = 0;
+      auto step     = source.coalescer->advance(*prepared, cursor, 1);
+      REQUIRE(step.batch);
+      auto batch = decode_scheduled(
+        *step.batch, 42, 17, stream, cudf::get_current_device_resource_ref(), {}, f.split.get());
+      REQUIRE(batch->source().first_file == first);
+      REQUIRE(batch->source().charge.files == 1);
+      REQUIRE(std::string_view{batch->source().shrink} == (first == 0 ? "schema" : "none"));
+      REQUIRE(batch->source().footer_bytes == (first == 0 ? first_footer : second_footer));
+      check_output(*batch, *f.split, first);
+    }
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+
+    f.write(100, "GZIP");
+    f.split->files[2].schema_id = 2;
+    f.split->files[2].mapping   = same_mapping;
+    auto gzip_split             = std::make_shared<append_split>(*f.split);
+    gzip_split->files           = {f.split->files[1], f.split->files[2]};
+    auto gzip_layout            = std::make_shared<read_layout>();
+    gzip_layout->ends           = {1, 2};
+    group_hooks gzip_hooks      = hooks;
+    gzip_hooks.window           = 1;
+    gzip_hooks.available        = [&] {
+      return group_capacity{f.limits.host_bytes, f.limits.device_bytes, 1};
+    };
+    std::weak_ptr<int> live;
+    auto gzip_source = make_packed_append_source(
+      {gzip_split},
+      42,
+      17,
+      f.limits,
+      [&](auto const&) {
+        auto grant = std::make_shared<int>(1);
+        live       = grant;
+        return grant;
+      },
+      [](auto) {},
+      [ctx = sirius::test::make_test_local_ioctx()](auto) { return ctx; },
+      gzip_hooks,
+      {},
+      gzip_layout);
+    auto first_prepared = std::get<sm::preparation_job>(gzip_source.try_claim()).run({});
+    size_t cursor       = 0;
+    auto first_step     = gzip_source.coalescer->advance(*first_prepared, cursor, 1);
+    REQUIRE(first_step.batch);
+    auto first_batch = decode_scheduled(*first_step.batch,
+                                        42,
+                                        17,
+                                        stream,
+                                        cudf::get_current_device_resource_ref(),
+                                        {},
+                                        gzip_split.get());
+    REQUIRE(first_batch->source().first_file == 0);
+    REQUIRE(first_batch->source().charge.files == 1);
+    REQUIRE(std::string_view{first_batch->source().shrink} == "schema");
+    REQUIRE(first_batch->source().footer_bytes == second_footer);
+    check_output(*first_batch, *f.split, 1);
+
+    auto second_job = std::get<sm::preparation_job>(gzip_source.try_claim());
+    REQUIRE_THROWS_WITH(second_job.run({}), "Unsupported Paimon column chunk");
+    REQUIRE(live.expired());
+  }
+}
+
+TEST_CASE("Paimon independent reads finish in reverse order without losing a shortened tail",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  bool const packed = GENERATE(false, true);
+  bool const cancel = GENERATE(false, true);
+  CAPTURE(packed, cancel);
+  fixture f;
+  f.write(5000);
+  f.write(5017);
+  uint64_t chunks = 0;
+  {
+    auto group = f.open();
+    for (auto const& src : group->sources)
+      for (auto const& rg : src.metadata->row_groups)
+        for (auto const& c : rg.columns)
+          if (c.meta_data.path_in_schema.front() != "unused")
+            chunks += c.meta_data.total_uncompressed_size;
+  }
+  auto left = std::make_shared<append_split>(*f.split);
+  if (packed) f.limits.workspace_bytes = chunks - 1;
+  f.write(12);
+  auto right = std::make_shared<append_split>(*f.split);
+  right->split_index += 2;
+  right->files     = {f.split->files.back()};
+  auto const grant = next_group(left->files, 2, f.limits);
+  scheduled_scan run;
+  run.capacity    = 2;
+  auto held       = run.runner.make_hold();
+  run.before_open = [held, left](std::string_view path) {
+    if (path == left->files.front().path) held->wait(10s);
+  };
+  run.start(f.limits, {left, right}, {}, false, {}, packed);
+  auto guard = run.runner.shutdown_guard();
+  REQUIRE(run.max_g == grant.device_bytes);
+  REQUIRE(run.max_h == grant.host_bytes);
+  REQUIRE(run.window_host == 2 * grant.host_bytes);
+  REQUIRE(held->await(10s));
+  auto other = run.next();
+  REQUIRE(append_identity(metadata(*other))->unit == 1);
+  REQUIRE(run.starts.load() == 0);
+  if (cancel) {
+    run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+    held->release();
+    other.reset();
+    run.runner.finish();
+    REQUIRE(run.runner.completion.has_error());
+    REQUIRE(run.live.load() == 0);
+    REQUIRE_FALSE(run.published.try_acquire());
+    return;
+  }
+  held->release();
+  auto first       = run.next();
+  auto const& info = metadata(*first);
+  REQUIRE(append_identity(info)->unit == 0);
+  REQUIRE(info.preparation_bytes() == grant.host_bytes);
+  REQUIRE(append_identity(info)->execution_bytes <= grant.device_bytes);
+  if (packed) REQUIRE(run.pressure.try_acquire_for(10s));
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  {
+    auto b = decode_scheduled(metadata(*other), 42, 17, stream, mr, {}, right.get());
+    check_output(*b, *f.split, 2);
+    auto a = decode_scheduled(info, 42, 17, stream, mr, {}, left.get());
+    REQUIRE(a->source().charge.files == (packed ? 1 : 2));
+    REQUIRE(a->source().granted_device == grant.device_bytes);
+    REQUIRE(append_identity(info)->execution_bytes == a->source().charge.device_bytes);
+    REQUIRE((append_identity(info)->execution_bytes < grant.device_bytes) == packed);
+    REQUIRE(a->source().charge.decode_bytes() >= f.limits.workspace_bytes);
+    check_output(*a, *f.split, 0);
+  }
+  if (packed) {
+    auto tail = run.next();
+    auto c    = decode_scheduled(metadata(*tail), 42, 17, stream, mr, {}, left.get());
+    REQUIRE(c->source().first_file == 1);
+    REQUIRE(c->source().unit == 2);
+    check_output(*c, *f.split, 1);
+  }
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE_FALSE(run.published.try_acquire());
+  REQUIRE(run.live.load() == 0);
+  REQUIRE(run.starts.load() == (packed ? 3 : 2));
+  REQUIRE(run.finishes.load() == run.starts.load());
+  REQUIRE(run.opened.load() == (packed ? 4 : 3));
+}
+
+TEST_CASE("Paimon append prepares the next footer during device materialization",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.limits.handle_share = 2;
+  f.write(5000);
+  f.write(3111);
+  rmm::cuda_stream stream;
+  scheduled_scan run;
+  using clock = std::chrono::steady_clock;
+  clock::time_point allocation, footer, ready;
+  std::thread::id worker, consumer;
+  run.start(f.limits, {f.split}, [&](int i) {
+    if (i == 2) {
+      worker = std::this_thread::get_id();
+      footer = clock::now();
+    }
+  });
+  auto guard = run.runner.shutdown_guard();
+  auto first = run.next();
+  REQUIRE(run.pressure.try_acquire_for(10s));
+  cancel_on_allocation mr{cudf::get_current_device_resource_ref(), {}};
+  std::stop_callback pulse(mr.stop.get_token(), [&] {
+    consumer     = std::this_thread::get_id();
+    allocation   = clock::now();
+    run.capacity = 2;
+    run.wake();
+    if (run.published.try_acquire_for(10s)) ready = clock::now();
+  });
+  auto a =
+    decode_scheduled(metadata(*first), 42, 17, stream, ::cuda::mr::device_resource_ref{mr}, {});
+  auto done = clock::now();
+  REQUIRE(ready != clock::time_point{});
+  REQUIRE(worker != consumer);
+  REQUIRE(allocation < footer);
+  REQUIRE(footer < ready);
+  REQUIRE(ready <= done);
+  std::cout << "paimon_append next_footer_to_publication_ns="
+            << std::chrono::duration_cast<std::chrono::nanoseconds>(ready - footer).count()
+            << " allocation_to_decode_return_ns="
+            << std::chrono::duration_cast<std::chrono::nanoseconds>(done - allocation).count()
+            << '\n';
+  REQUIRE(run.live.load() == 2);
+  auto second = run.out->connector->get_next_split();
+  REQUIRE(second.has_value());
+  auto b = decode_scheduled(metadata(**second), 42, 17, stream, mr.upstream, {});
+  check_output(*a, *f.split, 0);
+  check_output(*b, *f.split, 1);
+  a.reset();
+  b.reset();
+  run.runner.finish();
+  REQUIRE_FALSE(run.runner.completion.has_error());
+  REQUIRE(run.live.load() == 0);
+}
+
+TEST_CASE("Paimon append retires a stopped job and late device failure before reopening",
+          "[scan][paimon_append][paimon_append_schedule]")
+{
+  fixture f;
+  f.write(4097);
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  {
+    scheduled_scan run;
+    SECTION("stop while opening the file")
+    {
+      f.write(279);
+      auto held = run.runner.make_hold();
+      run.start(f.limits, {f.split}, [held](int) { held->wait(10s); }, true);
+      REQUIRE(held->await(10s));
+      run.runner.coordinator.request_stop(sm::stop_reason::user_cancel);
+      auto cancellation = run.runner.completion.terminal_error();
+      held->release();
+      run.runner.finish();
+      REQUIRE(run.opened.load() == 1);
+      REQUIRE_FALSE(run.published.try_acquire());
+      REQUIRE(cancellation != nullptr);
+      REQUIRE(run.runner.completion.terminal_error() == cancellation);
+      REQUIRE(run.first_stop == sm::stop_reason::user_cancel);
+    }
+    SECTION("later metadata fails while the first output is borrowed")
+    {
+      f.write(279);
+      f.limits.handle_share = 2;
+      auto held             = run.runner.make_hold();
+      run.capacity          = 2;
+      run.before_open       = [held, second = f.split->files.back().path](std::string_view path) {
+        if (path == second) {
+          held->wait(10s);
+          throw std::runtime_error("second Paimon footer");
+        }
+      };
+      run.start(f.limits, {f.split});
+      auto input = run.next();
+      auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
+      REQUIRE(held->await(10s));
+      held->release();
+      run.runner.finish();
+      REQUIRE(run.runner.completion.has_error());
+      REQUIRE(run.runner.completion.failure().detail == "second Paimon footer");
+      REQUIRE_FALSE(run.published.try_acquire());
+      REQUIRE(run.live.load() == 1);
+      check_output(*batch, *f.split, 0);
+      f.limits.handle_share = 4;
+    }
+    SECTION("throw after the device read")
+    {
+      run.start(f.limits, {f.split});
+      auto input       = run.next();
+      namespace detail = sirius::op::scan::detail;
+      detail::read_retirement_test_hooks hooks(detail::read_checkpoint::BATCH);
+      REQUIRE_THROWS_AS(decode_scheduled(metadata(*input), 42, 17, stream, mr, {}),
+                        rmm::out_of_memory);
+      REQUIRE(hooks.checkpoint_reached);
+      run.runner.finish();
+    }
+    REQUIRE(run.live.load() == 0);
+  }
+  scheduled_scan retry;
+  retry.start(f.limits, {f.split});
+  auto input = retry.next();
+  auto batch = decode_scheduled(metadata(*input), 42, 17, stream, mr, {});
+  check_output(*batch, *f.split, 0);
+  retry.runner.finish();
+  REQUIRE_FALSE(retry.runner.completion.has_error());
+}
+
+#ifdef SIRIUS_PAIMON_NATIVE_SCAN
+void check_native_append_snapshot(fs::path const& root, bool require_multiple_groups)
+{
+  namespace scan = sirius::op::scan;
+  sirius::test::load_paimon_modules();
+  std::ifstream schema(root / "schema/schema-0");
+  REQUIRE(schema.good());
+  std::ostringstream json;
+  json << schema.rdbuf();
+  scan::paimon_read_metadata binding{root.string(), "main", json.str(), 0, 2, {}};
+  auto local = paimon::FileSystemFactory::Get("local", binding.path, {});
+  REQUIRE(local.ok());
+  scan::paimon_planning_environment environment{
+    std::make_shared<int>(1),
+    std::move(local).value(),
+    {16, 16, 16384, 4096, 4096, 1024, 8 << 20},
+    [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); }};
+  auto plan = scan::plan_paimon_append(binding, {0, 1}, environment, {});
+  REQUIRE(plan->admission == scan::paimon_append_plan::decision::raw);
+  REQUIRE(plan->snapshot_id == 2);
+  REQUIRE(plan->raw_splits.size() == 1);
+  REQUIRE(plan->descriptor(0));
+  REQUIRE(plan->raw_splits.front()->files.size() == 2);
+
+  if (require_multiple_groups) {
+    duckdb::DuckDB db{nullptr};
+    db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+    db.LoadStaticExtension<duckdb::ParquetExtension>();
+    duckdb::Connection con{db};
+    bool multiple = false;
+    for (auto const& file : plan->raw_splits.front()->files) {
+      auto info = con.Query("SELECT count(DISTINCT row_group_id) FROM parquet_metadata(" +
+                            duckdb::Value(file.path).ToSQLString() + ")");
+      REQUIRE(info != nullptr);
+      REQUIRE_FALSE(info->HasError());
+      auto chunk = info->Fetch();
+      REQUIRE_FALSE(info->HasError());
+      REQUIRE(chunk != nullptr);
+      REQUIRE(chunk->ColumnCount() == 1);
+      REQUIRE(chunk->size() == 1);
+      auto const value = chunk->GetValue(0, 0);
+      REQUIRE_FALSE(value.IsNull());
+      auto const count = value.GetValue<int64_t>();
+      auto tail        = info->Fetch();
+      REQUIRE_FALSE(info->HasError());
+      REQUIRE((!tail || tail->size() == 0));
+      REQUIRE(count > 0);
+      multiple |= count > 1;
+    }
+    REQUIRE(multiple);
+  }
+
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(2ULL << 30)
+    .set_reservation_fraction_per_gpu(0.75)
+    .set_per_numa_region_capacity(256ULL << 20)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(1.0);
+  cucascade::memory::memory_reservation_manager memory(builder.build());
+  auto const* space = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  rmm::cuda_stream stream;
+  auto ctx = sirius::test::make_test_local_ioctx();
+  sirius::io::bulk_read_registration registration;
+  bool const bulk = GENERATE(false, true);
+  if (bulk) registration = sirius::io::bulk_read_registration(*ctx);
+  for (uint64_t generation : {17, 18}) {
+    std::weak_ptr<void const> live;
+    int starts = 0, ends = 0;
+    bool registered = false;
+    {
+      auto reader = make_append_scan(
+        plan,
+        42,
+        {2, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
+        [&](group_size const& g) {
+          REQUIRE(registered);
+          REQUIRE(g.files == 2);
+          auto lease = std::make_shared<group_size>(g);
+          live       = lease;
+          return lease;
+        },
+        generation,
+        [](auto) {},
+        2,
+        [&](uint64_t h, uint64_t g, uint64_t window, uint64_t resident) {
+          REQUIRE(h > 0);
+          REQUIRE(g > 0);
+          REQUIRE(window == 2 * h);
+          REQUIRE(resident == 0);
+          registered = true;
+        },
+        [&](auto const& lease) {
+          REQUIRE(lease == live.lock());
+          ++starts;
+        },
+        [&](auto const& lease) {
+          if (lease == live.lock()) ++ends;
+        },
+        {});
+      auto source = reader->make_preparation_source([ctx](std::string_view) { return ctx; });
+      auto claim  = source.try_claim();
+      auto input  = std::get<sm::preparation_job>(claim).run({});
+      REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+      size_t cursor = 0;
+      auto step     = source.coalescer->advance(*input, cursor, 1);
+      REQUIRE(step.finished);
+      REQUIRE(step.batch);
+      REQUIRE(append_identity(*step.batch).value().scan_id == generation);
+      REQUIRE(starts == 0);
+      if (generation == 17) {
+        std::stop_source cancel;
+        cancel.request_stop();
+        REQUIRE_THROWS_AS(
+          reader->materialize_metadata_to_table(
+            *step.batch, *space, stream, false, nullptr, {}, {1, 0, cancel.get_token()}),
+          std::system_error);
+        REQUIRE(starts == 0);
+        REQUIRE(ends == 0);
+      } else {
+        auto output = reader->materialize_metadata_to_table(*step.batch, *space, stream);
+        REQUIRE(starts == 1);
+        REQUIRE(ends == 1);
+        REQUIRE_FALSE(live.expired());
+        auto table = reader->post_filter_and_project(std::move(output), *space, stream);
+        stream.synchronize();
+        auto view = table->view();
+        REQUIRE(view.num_rows() == 4);
+        REQUIRE(view.num_columns() == 2);
+        auto keys  = download<int64_t>(view.column(0).head(), 4);
+        auto cents = download<int64_t>(view.column(1).head(), 4);
+        REQUIRE(view.column(1).nullable());
+        auto valid = download<cudf::bitmask_type>(view.column(1).null_mask(), 1)[0];
+        std::vector<std::pair<int64_t, std::optional<int64_t>>> rows;
+        for (size_t i = 0; i != 4; ++i)
+          rows.emplace_back(keys[i], valid & (1u << i) ? std::optional{cents[i]} : std::nullopt);
+        std::sort(rows.begin(), rows.end());
+        REQUIRE(rows == decltype(rows){{1, 1000}, {1, 1000}, {2, std::nullopt}, {3, 500}});
+        REQUIRE_THROWS_AS(reader->materialize_metadata_to_table(*step.batch, *space, stream),
+                          std::logic_error);
+        REQUIRE(starts == 1);
+        REQUIRE(ends == 1);
+      }
+    }
+    REQUIRE(live.expired());
+  }
+}
+
+TEST_CASE("Native Append delivers the bound SDK snapshot after cancellation",
+          "[scan][paimon_append][paimon_native_append]")
+{
+  check_native_append_snapshot(sirius::test::paimon_reference_db() / "append_basic", false);
+}
+
+TEST_CASE("Native Append delivers multiple row groups from an SDK plan",
+          "[.][paimon_native_multi_rg]")
+{
+  auto const* root = std::getenv("SIRIUS_TEST_PAIMON_MULTI_RG_ROOT");
+  REQUIRE(root != nullptr);
+  REQUIRE(fs::path(root).is_absolute());
+  check_native_append_snapshot(root, true);
+}
+
+#if defined(SIRIUS_PAIMON_DV) && defined(SIRIUS_PAIMON_MOR)
+using partition_row   = std::vector<std::optional<int64_t>>;
+using partition_route = sirius::op::scan::paimon_append_plan::decision;
+
+void check_native_partition(std::string const& name,
+                            std::vector<int32_t> const& ids,
+                            std::vector<partition_row> expected,
+                            std::map<int32_t, int64_t> const& filters = {},
+                            partition_route route                     = partition_route::raw,
+                            int64_t snapshot                          = 2)
+{
+  namespace scan   = sirius::op::scan;
+  auto const* root = std::getenv("SIRIUS_TEST_PAIMON_PARTITION_ROOT");
+  REQUIRE(root != nullptr);
+  REQUIRE(fs::path(root).is_absolute());
+  sirius::test::load_paimon_modules();
+  auto path = fs::path(root) / name;
+  std::ifstream schema(path / "schema/schema-0");
+  REQUIRE(schema.good());
+  std::ostringstream json;
+  json << schema.rdbuf();
+  scan::paimon_read_metadata binding{path.string(), "main", json.str(), 0, snapshot, {}, filters};
+  auto local = paimon::FileSystemFactory::Get("local", binding.path, {});
+  REQUIRE(local.ok());
+  auto plan =
+    scan::plan_paimon_append(binding,
+                             ids,
+                             {std::make_shared<int>(1),
+                              std::move(local).value(),
+                              {256, 256, 4 << 20, 1 << 20, 1 << 20, 1 << 20, 32 << 20},
+                              [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); }},
+                             {});
+  REQUIRE(plan->admission == route);
+  REQUIRE(plan->snapshot_id == snapshot);
+  size_t grants = 0, registrations = 0, opens = 0;
+  auto bind = [&](uint64_t capacity) {
+    return make_append_scan(
+      plan,
+      42,
+      {16, 1 << 20, 4 << 20, 128 << 20, 1 << 20, 64 << 20},
+      [&](group_size const& g) {
+        ++grants;
+        return std::make_shared<group_size>(g);
+      },
+      17,
+      [](auto) {},
+      2,
+      [&](auto...) { ++registrations; },
+      [](auto const&) {},
+      [](auto const&) {},
+      [](uint64_t bytes) { return std::make_shared<uint64_t>(bytes); },
+      [capacity] { return group_capacity{4 << 20, 128 << 20, 1, 1, capacity}; },
+      {},
+      capacity);
+  };
+  if (name == "dv") {
+    try {
+      bind(0);
+      FAIL("expected a DV scratch refusal before registration");
+    } catch (scan::paimon_planning_error const& e) {
+      CHECK(e.reason == scan::paimon_refusal::limit);
+    }
+    REQUIRE(registrations == 0);
+    REQUIRE(grants == 0);
+  }
+  auto reader = bind(plan->dv_capacity_bytes());
+  REQUIRE(reader->materialized_column_order() == std::vector<size_t>(ids.begin(), ids.end()));
+  auto ctx    = sirius::test::make_test_local_ioctx();
+  auto source = reader->make_preparation_source([&](std::string_view) {
+    ++opens;
+    return ctx;
+  });
+  if (route == partition_route::empty) {
+    REQUIRE(plan->partition_pruned_empty);
+    REQUIRE(std::holds_alternative<sm::preparation_exhausted>(source.try_claim()));
+    REQUIRE(registrations == 0);
+    REQUIRE(grants == 0);
+    REQUIRE(opens == 0);
+    return;
+  }
+  REQUIRE(registrations == 1);
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(2ULL << 30)
+    .set_reservation_fraction_per_gpu(0.75)
+    .set_per_numa_region_capacity(256ULL << 20)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(1.0);
+  cucascade::memory::memory_reservation_manager memory(builder.build());
+  auto const* space = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  rmm::cuda_stream stream;
+  std::vector<partition_row> rows;
+  for (;;) {
+    auto claim = source.try_claim();
+    if (std::holds_alternative<sm::preparation_exhausted>(claim)) break;
+    REQUIRE(grants <= 4);
+    auto input    = std::get<sm::preparation_job>(claim).run({});
+    size_t cursor = 0;
+    auto step     = source.coalescer->advance(*input, cursor, 1);
+    REQUIRE(step.batch);
+    auto output = reader->materialize_metadata_to_table(*step.batch, *space, stream);
+    auto table  = reader->post_filter_and_project(std::move(output), *space, stream);
+    stream.synchronize();
+    auto view = table->view();
+    REQUIRE(size_t(view.num_columns()) == ids.size());
+    REQUIRE(view.num_rows() > 0);
+    auto base = rows.size();
+    rows.resize(base + view.num_rows(), partition_row(ids.size()));
+    for (size_t i = 0; i < ids.size(); ++i) {
+      auto column = view.column(i);
+      REQUIRE(column.type().id() == cudf::type_id::INT64);
+      if (column.null_count() == column.size()) continue;
+      REQUIRE(column.null_count() == 0);
+      auto values = download<int64_t>(column.head(), column.size());
+      for (size_t j = 0; j < values.size(); ++j)
+        rows[base + j][i] = values[j];
+    }
+  }
+  std::sort(rows.begin(), rows.end());
+  std::sort(expected.begin(), expected.end());
+  REQUIRE(rows == expected);
+}
+
+TEST_CASE("Native Paimon preserves partitions through RAW, masks and merge",
+          "[.][paimon_native_partitions]")
+{
+  SECTION("two constants, reordered, NULL distinct from zero")
+  {
+    check_native_partition("append_multi",
+                           {3, 1, 2, 0},
+                           {{10, 101, {}, 7},
+                            {10, 108, {}, 8},
+                            {10, 102, {}, 7},
+                            {10, 111, {}, 11},
+                            {20, 201, 0, 7},
+                            {20, 209, 0, 9},
+                            {20, 202, 0, 7},
+                            {20, 212, 0, 12}});
+  }
+  SECTION("partition only")
+  {
+    check_native_partition("append_multi", {3}, {{10}, {10}, {10}, {10}, {20}, {20}, {20}, {20}});
+  }
+  SECTION("filter with no projected partition")
+  {
+    check_native_partition("append", {1, 0}, {{101, 7}, {102, 7}, {108, 8}, {111, 11}}, {{2, 10}});
+  }
+  SECTION("empty SDK filter")
+  {
+    check_native_partition("append", {2}, {}, {{2, 999}}, partition_route::empty);
+  }
+  SECTION("First Row, DV and MOR have different winners")
+  {
+    std::string const name = GENERATE("first", "dv", "mor");
+    check_native_partition(name,
+                           {0, 1, 2},
+                           {{7, name == "first" ? 101 : 102, 10},
+                            {8, 108, 10},
+                            {11, 111, 10},
+                            {7, name == "first" ? 201 : 202, 20},
+                            {9, 209, 20},
+                            {12, 212, 20}},
+                           {},
+                           name == "mor" ? partition_route::merge : partition_route::raw_dv,
+                           name == "mor" ? 2 : 4);
+  }
+}
+#endif
+#endif
+}  // namespace

@@ -6,6 +6,8 @@ set(TEST_SOURCES
     test/cpp/scan/test_parquet_delete_reader.cpp
     test/cpp/scan/test_paimon_append_group.cpp
     test/cpp/scan/test_paimon_append_decoder.cpp
+    test/cpp/scan/test_paimon_append_schedule.cpp
+    test/cpp/scan/test_paimon_append_retry.cpp
     test/cpp/scan/bench_parquet_footer_cache.cpp
     test/cpp/io/test_parquet_metadata_retention.cpp
     test/cpp/scan_manager/test_preparation_readiness.cpp
